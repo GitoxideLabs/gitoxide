@@ -546,6 +546,13 @@ mod subsections {
             })
         }
 
+        /// The `gitoxide.objects.refreshAfter` key.
+        pub const REFRESH_AFTER: keys::DurationInMilliseconds =
+            keys::DurationInMilliseconds::new_duration("refreshAfter", &Gitoxide::OBJECTS)
+                .with_default(b"1000")
+                .with_note(
+                    "The minimum age of the last successful object database refresh before another object miss may refresh it, in milliseconds; 0 refreshes strictly on every miss",
+                );
         /// The `gitoxide.objects.replaceRefBase` key.
         ///
         /// The ref name prefix used to find replacement objects when opening a repository. The part
@@ -569,6 +576,7 @@ mod subsections {
                 &Self::CACHE_LIMIT,
                 &Self::MAX_DECODE_WORKSPACE_BYTES,
                 &Self::MAX_PACK_ENTRY_BYTES,
+                &Self::REFRESH_AFTER,
                 &Self::REPLACE_REF_BASE,
             ]
         }

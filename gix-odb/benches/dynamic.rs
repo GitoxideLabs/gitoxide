@@ -48,6 +48,7 @@ fn open(fixture: &OdbFixture, slots: gix_odb::store::init::Slots) -> gix_odb::Ha
 enum RefreshPolicy {
     Strict,
     Never,
+    Throttled,
 }
 
 impl RefreshPolicy {
@@ -57,6 +58,7 @@ impl RefreshPolicy {
         handle.refresh = match self {
             RefreshPolicy::Strict => gix_odb::store::RefreshMode::AfterAllIndicesLoaded,
             RefreshPolicy::Never => gix_odb::store::RefreshMode::Never,
+            RefreshPolicy::Throttled => gix_odb::store::RefreshMode::AfterDuration(Duration::MAX),
         };
     }
 
@@ -64,13 +66,14 @@ impl RefreshPolicy {
         match self {
             RefreshPolicy::Strict => "strict",
             RefreshPolicy::Never => "never",
+            RefreshPolicy::Throttled => "throttled",
         }
     }
 
     fn refreshes_per_miss(self) -> usize {
         match self {
             RefreshPolicy::Strict => 1,
-            RefreshPolicy::Never => 0,
+            RefreshPolicy::Never | RefreshPolicy::Throttled => 0,
         }
     }
 }
@@ -329,6 +332,12 @@ fn bench_concurrent(c: &mut Criterion) {
     let missing = fixture.manifest.missing_id();
     let base = open(&fixture, gix_odb::store::init::Slots::Limit(8));
     base.packed_object_count().expect("all indices load");
+    assert!(
+        base.try_find(&missing, &mut Vec::new())
+            .expect("the post-initialization refresh succeeds")
+            .is_none(),
+        "the setup miss starts the cooldown shared by all workers"
+    );
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     let worker_counts = [1, cores, cores.saturating_mul(2)].into_iter().collect::<BTreeSet<_>>();
 
@@ -338,6 +347,7 @@ fn bench_concurrent(c: &mut Criterion) {
             Workload::Hit,
             Workload::Missing(RefreshPolicy::Strict),
             Workload::Missing(RefreshPolicy::Never),
+            Workload::Missing(RefreshPolicy::Throttled),
         ] {
             let refreshes = base.store_ref().metrics().num_refreshes;
             run_workers(base.clone(), Arc::clone(&ids), missing, workers, 1, workload);

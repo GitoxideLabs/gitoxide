@@ -182,8 +182,22 @@ pub struct Store {
     pub(crate) num_disk_state_consolidation: AtomicUsize,
     /// The amount of completed disk-state consolidations, used to coalesce callers that waited for the same refresh.
     pub(crate) num_disk_state_consolidations_completed: AtomicUsize,
+    /// The number of times [`Self::mark_disk_state_stale()`] has invalidated the known disk state.
+    ///
+    /// A refresh samples this counter before acquiring `write` and checks it again under the lock.
+    /// If it changed, the caller skips the shortcuts that reuse another refresh's result (including
+    /// an error) or newly published catalog. For example, a pack may have been installed after the
+    /// other refresh scanned the directory, so reusing its result could miss that pack.
+    /// This counter is needed because marking the disk state stale does not replace the catalog.
+    pub(crate) num_disk_state_stale_marks: AtomicUsize,
     /// The most recent failed consolidation, shared only with callers that were already waiting for it.
     pub(crate) last_disk_state_consolidation_error: parking_lot::Mutex<Option<(usize, Arc<gix_error::Error>)>>,
+    /// The last successful post-initialization disk-state consolidation, used to throttle miss-triggered refreshes.
+    ///
+    /// Keep the `Instant` behind a mutex unless `dynamic/concurrent/throttled` shows a repeatable win.
+    /// A relaxed `AtomicU64` storing monotonic nanosecond ticks was about 5% slower in one macOS run
+    /// and 2–3% faster in another, at both 16 and 32 workers.
+    pub(crate) last_successful_disk_state_consolidation: parking_lot::Mutex<Option<std::time::Instant>>,
     /// If true, we are allowed to use multi-pack indices and they must have the `object_hash` or be ignored.
     use_multi_pack_index: bool,
     /// The hash kind to use for some operations

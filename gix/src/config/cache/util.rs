@@ -102,6 +102,26 @@ pub(crate) fn reflog_or_default(
 
 pub(crate) type ObjectCaches = (Option<usize>, Option<usize>, usize);
 
+pub(crate) fn parse_object_refresh_mode(
+    config: &gix_config::File,
+    lenient: bool,
+    filter_config_section: fn(&gix_config::file::Metadata) -> bool,
+) -> Result<gix_odb::store::RefreshMode> {
+    use config::tree::Key;
+
+    let key = &gitoxide::Objects::REFRESH_AFTER;
+    let refresh_after = match key
+        .try_into_duration(config.integer_filter(*key, filter_config_section))
+        .with_leniency(lenient)?
+    {
+        Some(duration) => duration,
+        None => key
+            .try_into_duration(gix_config::Integer::from_bytes(key.default_value_or_panic()).map(Some))?
+            .expect("an explicit default yields a duration"),
+    };
+    Ok(gix_odb::store::RefreshMode::AfterDuration(refresh_after))
+}
+
 /// Return `(static_pack_cache_limit, pack_cache_bytes, object_cache_bytes)` as parsed from gix-config.
 pub(crate) fn parse_object_caches(
     config: &gix_config::File,
