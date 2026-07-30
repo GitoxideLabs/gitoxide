@@ -4,6 +4,7 @@ use std::{
         Arc,
         atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering},
     },
+    time::SystemTime,
 };
 
 use arc_swap::ArcSwap;
@@ -148,9 +149,48 @@ pub(crate) enum OnDiskFileState<T: Clone> {
     Garbage(T),
     /// File is missing on disk and could not be loaded when we tried or turned missing after reconciling our state.
     Missing,
+    /// Loading failed while the file had the recorded modification time and length.
+    Failed {
+        error: Arc<std::io::Error>,
+        metadata: Option<(Option<SystemTime>, u64)>,
+    },
 }
 
 impl<T: Clone> OnDiskFile<T> {
+    fn metadata(&self) -> Option<(Option<SystemTime>, u64)> {
+        let metadata = std::fs::metadata(&*self.path).ok()?;
+        Some((metadata.modified().ok(), metadata.len()))
+    }
+
+    fn clone_error(error: &Arc<std::io::Error>) -> std::io::Error {
+        #[derive(Debug)]
+        struct SharedLoadError(Arc<std::io::Error>);
+
+        impl std::fmt::Display for SharedLoadError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                std::fmt::Display::fmt(&self.0, f)
+            }
+        }
+
+        impl std::error::Error for SharedLoadError {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(self.0.as_ref())
+            }
+        }
+
+        std::io::Error::new(error.kind(), SharedLoadError(Arc::clone(error)))
+    }
+
+    fn error_depends_on_content(error: &std::io::Error) -> bool {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+        ) || error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<gix_error::Error>())
+            .is_some_and(|error| error.downcast_any_ref::<std::io::Error>().is_none())
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -159,48 +199,55 @@ impl<T: Clone> OnDiskFile<T> {
         matches!(self.state, OnDiskFileState::Loaded(_) | OnDiskFileState::Garbage(_))
     }
 
+    pub fn is_missing(&self) -> bool {
+        matches!(self.state, OnDiskFileState::Missing)
+    }
+
+    pub fn is_failed(&self) -> bool {
+        matches!(self.state, OnDiskFileState::Failed { .. })
+    }
+
+    fn failure_is_unchanged(&self) -> bool {
+        matches!(&self.state, OnDiskFileState::Failed { metadata: Some(metadata), .. } if Some(*metadata) == self.metadata())
+    }
+
     /// Return true if we are to be collected as garbage
     pub fn is_disposable(&self) -> bool {
         matches!(self.state, OnDiskFileState::Garbage(_) | OnDiskFileState::Missing)
     }
 
-    // On error, always declare the file missing and return an error.
-    pub(crate) fn load_strict(&mut self, load: impl FnOnce(&Path) -> std::io::Result<T>) -> std::io::Result<()> {
-        use OnDiskFileState::*;
-        match self.state {
-            Unloaded | Missing => match load(&self.path) {
-                Ok(v) => {
-                    self.state = Loaded(v);
-                    Ok(())
-                }
-                Err(err) => {
-                    // TODO(odb-parallelism): only NotFound should become Missing; retain other failures
-                    // across shared handles and retry after file changes, using the branch's failure cache.
-                    self.state = Missing;
-                    Err(err)
-                }
-            },
-            Loaded(_) | Garbage(_) => Ok(()),
-        }
-    }
     /// If the file is missing, we don't consider this failure but instead return Ok(None) to allow recovery.
     /// when we know that loading is necessary. This also works around borrow check, which is a nice coincidence.
     pub fn load_with_recovery(&mut self, load: impl FnOnce(&Path) -> std::io::Result<T>) -> std::io::Result<Option<T>> {
         use OnDiskFileState::*;
-        match &mut self.state {
-            Loaded(v) | Garbage(v) => Ok(Some(v.clone())),
-            Missing => Ok(None),
-            Unloaded => match load(&self.path) {
-                Ok(v) => {
-                    self.state = OnDiskFileState::Loaded(v.clone());
-                    Ok(Some(v))
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    self.state = OnDiskFileState::Missing;
-                    Ok(None)
-                }
-                Err(err) => Err(err),
-            },
+        match &self.state {
+            Loaded(v) | Garbage(v) => return Ok(Some(v.clone())),
+            Missing => return Ok(None),
+            Failed { error, metadata }
+                if metadata.is_some() && Self::error_depends_on_content(error) && *metadata == self.metadata() =>
+            {
+                return Err(Self::clone_error(error));
+            }
+            Unloaded | Failed { .. } => {}
+        }
+        let metadata = self.metadata();
+        match load(&self.path) {
+            Ok(v) => {
+                self.state = OnDiskFileState::Loaded(v.clone());
+                Ok(Some(v))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.state = OnDiskFileState::Missing;
+                Ok(None)
+            }
+            Err(err) => {
+                let error = Arc::new(err);
+                self.state = Failed {
+                    error: Arc::clone(&error),
+                    metadata: metadata.filter(|before| Some(*before) == self.metadata()),
+                };
+                Err(Self::clone_error(&error))
+            }
         }
     }
 
@@ -208,7 +255,7 @@ impl<T: Clone> OnDiskFile<T> {
         use OnDiskFileState::*;
         match &self.state {
             Loaded(v) | Garbage(v) => Some(v),
-            Unloaded | Missing => None,
+            Unloaded | Missing | Failed { .. } => None,
         }
     }
 
@@ -216,14 +263,19 @@ impl<T: Clone> OnDiskFile<T> {
         match std::mem::replace(&mut self.state, OnDiskFileState::Missing) {
             OnDiskFileState::Garbage(v) => self.state = OnDiskFileState::Loaded(v),
             OnDiskFileState::Missing => self.state = OnDiskFileState::Unloaded,
-            other @ (OnDiskFileState::Loaded(_) | OnDiskFileState::Unloaded) => self.state = other,
+            other @ (OnDiskFileState::Loaded(_) | OnDiskFileState::Unloaded | OnDiskFileState::Failed { .. }) => {
+                self.state = other;
+            }
         }
     }
 
     pub fn trash(&mut self) {
         match std::mem::replace(&mut self.state, OnDiskFileState::Missing) {
             OnDiskFileState::Loaded(v) => self.state = OnDiskFileState::Garbage(v),
-            other @ (OnDiskFileState::Garbage(_) | OnDiskFileState::Unloaded | OnDiskFileState::Missing) => {
+            other @ (OnDiskFileState::Garbage(_)
+            | OnDiskFileState::Unloaded
+            | OnDiskFileState::Missing
+            | OnDiskFileState::Failed { .. }) => {
                 self.state = other;
             }
         }
@@ -303,6 +355,27 @@ impl IndexAndPacks {
         }
     }
 
+    pub(crate) fn index_is_missing(&self) -> bool {
+        match self {
+            Self::Index(bundle) => bundle.index.is_missing(),
+            Self::MultiIndex(bundle) => bundle.multi_index.is_missing(),
+        }
+    }
+
+    pub(crate) fn index_is_failed(&self) -> bool {
+        match self {
+            Self::Index(bundle) => bundle.index.is_failed(),
+            Self::MultiIndex(bundle) => bundle.multi_index.is_failed(),
+        }
+    }
+
+    pub(crate) fn index_failure_is_unchanged(&self) -> bool {
+        match self {
+            Self::Index(bundle) => bundle.index.failure_is_unchanged(),
+            Self::MultiIndex(bundle) => bundle.multi_index.failure_is_unchanged(),
+        }
+    }
+
     pub(crate) fn is_disposable(&self) -> bool {
         match self {
             Self::Index(bundle) => bundle.index.is_disposable() || bundle.data.is_disposable(),
@@ -314,13 +387,16 @@ impl IndexAndPacks {
 
     pub(crate) fn load_index(&mut self, object_hash: gix_hash::Kind) -> std::io::Result<()> {
         match self {
-            IndexAndPacks::Index(bundle) => bundle.index.load_strict(|path| {
-                gix_pack::index::File::at(path, object_hash)
-                    .map(Arc::new)
-                    .map_err(super::error_to_io)
-            }),
+            IndexAndPacks::Index(bundle) => bundle
+                .index
+                .load_with_recovery(|path| {
+                    gix_pack::index::File::at(path, object_hash)
+                        .map(Arc::new)
+                        .map_err(super::error_to_io)
+                })
+                .map(|_| ()),
             IndexAndPacks::MultiIndex(bundle) => {
-                bundle.multi_index.load_strict(|path| {
+                bundle.multi_index.load_with_recovery(|path| {
                     gix_pack::multi_index::File::at(path)
                         .map(Arc::new)
                         .map_err(super::error_to_io)
@@ -421,6 +497,72 @@ pub struct Metrics {
 mod tests {
     use super::*;
 
+    #[test]
+    fn cloned_load_errors_have_the_original_io_error_as_immediate_source() -> gix_error::TestResult {
+        use std::error::Error as _;
+
+        #[derive(Debug)]
+        struct RootCause;
+
+        impl std::fmt::Display for RootCause {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("root cause")
+            }
+        }
+        impl std::error::Error for RootCause {}
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("pack.idx");
+        std::fs::write(&path, b"unchanged")?;
+        let mut file: OnDiskFile<PathBuf> = OnDiskFile {
+            path: Arc::new(path),
+            state: OnDiskFileState::Unloaded,
+        };
+        for _attempt in 0..2 {
+            let err = file
+                .load_with_recovery(|_| Err(std::io::Error::new(std::io::ErrorKind::InvalidData, RootCause)))
+                .expect_err("the loader always fails");
+            let original = err
+                .source()
+                .and_then(|source| source.downcast_ref::<std::io::Error>())
+                .expect("the immediate source is the original I/O error");
+            assert_eq!(original.kind(), std::io::ErrorKind::InvalidData);
+            assert!(
+                original
+                    .get_ref()
+                    .is_some_and(|source| source.downcast_ref::<RootCause>().is_some()),
+                "the original error retains its own source chain"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_during_failed_load_is_retried() -> gix_error::TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("pack");
+        let replacement = dir.path().join("replacement");
+        std::fs::write(&path, b"broken")?;
+        std::fs::write(&replacement, b"valid replacement")?;
+        let mut file = OnDiskFile {
+            path: Arc::new(path),
+            state: OnDiskFileState::Unloaded,
+        };
+
+        file.load_with_recovery(|path| {
+            assert_eq!(std::fs::read(path)?, b"broken", "the load sees the malformed file");
+            std::fs::rename(&replacement, path)?;
+            Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "broken pack"))
+        })
+        .expect_err("the first load reports the old file's parse error");
+        assert_eq!(
+            file.load_with_recovery(|path| std::fs::read(path))?,
+            Some(b"valid replacement".to_vec()),
+            "the old error must not prevent opening the replacement"
+        );
+        Ok(())
+    }
+
     mod pack_id {
         use super::PackId;
 
@@ -447,5 +589,85 @@ mod tests {
             }
             .to_intrinsic_pack_id();
         }
+    }
+
+    #[test]
+    fn transient_io_failures_are_retried_without_content_changes() -> gix_error::TestResult {
+        use gix_error::ErrorExt;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("pack");
+        std::fs::write(&path, b"unchanged pack")?;
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::Interrupted,
+            std::io::ErrorKind::WouldBlock,
+            std::io::ErrorKind::Other,
+        ] {
+            for wrapped in [false, true] {
+                let mut file = OnDiskFile {
+                    path: Arc::new(path.clone()),
+                    state: OnDiskFileState::Unloaded,
+                };
+                let metadata = file.metadata();
+                let error = file
+                    .load_with_recovery(|_| {
+                        let error = std::io::Error::new(kind, "pack temporarily unavailable");
+                        Err(if wrapped {
+                            super::super::error_to_io(error.raise())
+                        } else {
+                            error
+                        })
+                    })
+                    .expect_err("the first load reports its transient failure");
+                assert_eq!(error.kind(), kind, "the original I/O error kind is preserved");
+                assert_eq!(
+                    file.load_with_recovery(|_| Ok(42))?,
+                    Some(42),
+                    "access can recover without changing the file contents"
+                );
+                assert_eq!(file.metadata(), metadata, "retrying needs no metadata change");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_load_failures_are_not_retried() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("pack");
+        std::fs::write(&path, b"broken")?;
+        let mut file = OnDiskFile {
+            path: Arc::new(path),
+            state: OnDiskFileState::Unloaded,
+        };
+        let mut attempts = 0;
+
+        for _ in 0..2 {
+            let err = file
+                .load_with_recovery(|_| {
+                    attempts += 1;
+                    Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "broken pack"))
+                })
+                .expect_err("an unchanged broken file remains unavailable");
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidData,
+                "the original error kind is preserved"
+            );
+        }
+        assert_eq!(attempts, 1, "an unchanged file is opened only once");
+
+        std::fs::write(file.path(), b"valid replacement")?;
+        assert_eq!(
+            file.load_with_recovery(|_| {
+                attempts += 1;
+                Ok(42)
+            })?,
+            Some(42),
+            "changed file metadata permits another load"
+        );
+        assert_eq!(attempts, 2, "the replacement is opened once");
+        Ok(())
     }
 }
