@@ -128,6 +128,11 @@ pub mod debug {
         },
         /// A refresh is about to acquire the Store write lock.
         RefreshLocking,
+        /// A lookup is about to return a miss because the shared freshness window is active.
+        /// No Store or slot lock is held.
+        RefreshThrottled,
+        /// A refresh read the shared completion counter and is about to snapshot the catalog.
+        RefreshCompletionObserved,
         /// A refresh acquired the Store write lock.
         ///
         /// The Store write lock is held while the hook runs.

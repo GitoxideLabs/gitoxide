@@ -93,11 +93,12 @@ impl super::Store {
         let catalog = self.catalog.load_full();
         let index = &catalog.index;
         if !index.is_initialized() {
-            return self.consolidate_with_disk_state(
+            let snapshot = self.consolidate_with_disk_state(
                 true,  /* needs_init */
                 false, /* load one new index */
                 loose_compression,
-            );
+            )?;
+            return Ok(snapshot.or_else(|| self.collect_snapshot_if_marker_changed(marker)));
         }
 
         if marker.generation != index.generation || marker.state_id != index.state_id() {
@@ -110,32 +111,41 @@ impl super::Store {
             if loaded.as_ref().is_ok_and(|loaded| *loaded) {
                 Ok(Some(self.collect_snapshot()))
             } else {
-                let current_catalog = self.catalog.load();
-                let current_index = &current_catalog.index;
-                if marker.generation != current_index.generation || marker.state_id != current_index.state_id() {
-                    return Ok(Some(self.collect_snapshot()));
-                }
                 // A failed index must not hide healthy packs published since the previous refresh.
                 let snapshot = match refresh_mode {
                     RefreshMode::Never => None,
                     RefreshMode::AfterDuration(refresh_after)
                         if !force_refresh && self.last_refresh_is_younger_than(refresh_after) =>
                     {
+                        #[cfg(feature = "test-support")]
+                        self.debug(crate::store::init::debug::Point::RefreshThrottled);
                         None
                     }
-                    RefreshMode::AfterAllIndicesLoaded | RefreshMode::AfterDuration(_) => self
-                        .consolidate_with_disk_state(
+                    RefreshMode::AfterAllIndicesLoaded | RefreshMode::AfterDuration(_) => {
+                        if let Some(snapshot) = self.collect_snapshot_if_marker_changed(marker) {
+                            return Ok(Some(snapshot));
+                        }
+                        self.consolidate_with_disk_state(
                             false, /* needs init */
                             true,  /* load one new index */
                             loose_compression,
-                        )?,
-                };
+                        )?
+                    }
+                }
+                // Publishing can race the freshness check or a coalesced refresh.
+                .or_else(|| self.collect_snapshot_if_marker_changed(marker));
                 match snapshot {
                     Some(snapshot) => Ok(Some(snapshot)),
                     None => loaded.map(|_| None),
                 }
             }
         }
+    }
+
+    fn collect_snapshot_if_marker_changed(&self, marker: types::SlotIndexMarker) -> Option<Snapshot> {
+        let catalog = self.catalog.load();
+        let index = &catalog.index;
+        (marker.generation != index.generation || marker.state_id != index.state_id()).then(|| self.collect_snapshot())
     }
 
     /// Check the shared refresh timestamp without taking the structural `write` lock.
@@ -323,6 +333,8 @@ impl super::Store {
     ) -> Result<Option<Snapshot>> {
         let stale_marks = self.num_disk_state_stale_marks.load(Ordering::Acquire);
         let completed_refreshes = self.num_disk_state_consolidations_completed.load(Ordering::Acquire);
+        #[cfg(feature = "test-support")]
+        self.debug(crate::store::init::debug::Point::RefreshCompletionObserved);
         let previous_catalog = self.catalog.load_full();
 
         // IMPORTANT: get a lock after we recorded the previous state.
