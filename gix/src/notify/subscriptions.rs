@@ -63,7 +63,7 @@ impl RepositoryMonitor {
         if dependencies_changed {
             let mut changes = Changes::default();
             for path in self.options.additional_paths.iter().chain(&additional_paths) {
-                changes.merge(path.changes.clone());
+                changes.merge_with_options(path.changes.clone(), &self.options);
             }
             self.pending_metadata.add(changes, now, &self.options, true);
         }
@@ -73,7 +73,7 @@ impl RepositoryMonitor {
             self.metadata_dirty = true;
             self.maintenance = Some(now);
             #[cfg(feature = "async-notify")]
-            self.wake.notify_one();
+            self.wake.notify_waiters();
         }
         Ok(())
     }
@@ -106,7 +106,7 @@ impl RepositoryMonitor {
             }
         }
         #[cfg(feature = "async-notify")]
-        self.wake.notify_one();
+        self.wake.notify_waiters();
         Ok(())
     }
 
@@ -121,6 +121,11 @@ impl RepositoryMonitor {
         if !enabled {
             self.pending_statistics.removed += self.worktree.registered.len();
             self.worktree = Domain::default();
+            #[cfg(target_os = "macos")]
+            {
+                self.pending_statistics.removed += self.external_ignores.registered_len();
+                self.external_ignores = Default::default();
+            }
             self.directories.clear();
             self.nested_repositories.clear();
             self.directory_inventory = None;

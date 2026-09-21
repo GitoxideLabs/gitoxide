@@ -22,8 +22,7 @@ pub(super) fn classify_dependencies(path: &Path, layout: &Layout, ignore_case: b
         if beneath(directory, path) {
             changes.layout = true;
         }
-        // HEAD selects branch-conditioned configuration includes, not just reference views.
-        for name in ["config", "config.worktree", "HEAD"] {
+        for name in ["config", "config.worktree"] {
             changes.configuration |= equal(path, &directory.join(name));
         }
         // HEAD lives in the current stack; shared symbolic refs may also affect branch includes.
@@ -97,26 +96,23 @@ pub(super) fn classify_metadata_scoped(
             if scope == MetadataScope::Other {
                 return (changes, refresh);
             }
-            let components: Vec<_> = relative.components().collect();
-            if components.len() <= 1 {
+            let mut components = relative.iter();
+            if let Some(name) = components.nth(1).map(Path::new) {
+                let direct = components.next().is_none();
+                let gitdir = direct && equal(name, Path::new("gitdir"));
+                let head = direct && equal(name, Path::new("HEAD"));
+                let stack = equal(name, Path::new("reftable"));
+                if gitdir || head || stack {
+                    // All-worktree discovery follows registrations via gitdir. A sibling moving
+                    // HEAD affects aggregate refs, but doesn't change the checkout layout.
+                    changes.references = true;
+                    changes.layout = gitdir || scope == MetadataScope::SelectedOnly;
+                    refresh |= stack && direct;
+                }
+            } else {
                 changes.layout = true;
                 changes.references = true;
                 refresh = true;
-            } else if components.len() == 2
-                && (equal(Path::new(components[1].as_os_str()), Path::new("HEAD"))
-                    || equal(Path::new(components[1].as_os_str()), Path::new("gitdir")))
-            {
-                changes.references = true;
-                changes.layout = true;
-            }
-            if components
-                .get(1)
-                .is_some_and(|component| equal(Path::new(component.as_os_str()), Path::new("reftable")))
-            {
-                // The foreign stack may contain HEAD, just like the loose file above.
-                changes.references = true;
-                changes.layout = true;
-                refresh |= components.len() == 2;
             }
             return (changes, refresh);
         }
@@ -204,13 +200,7 @@ pub(super) fn classify_metadata_scoped(
                         changes.layout = true;
                         refresh = true;
                     }
-                    b"HEAD" => {
-                        changes.references = true;
-                        // Branch-conditioned includes can change precedence without changing source paths.
-                        changes.configuration = true;
-                        refresh = true;
-                    }
-                    b"ORIG_HEAD" | b"FETCH_HEAD" | b"packed-refs" | b"shallow" => changes.references = true,
+                    b"HEAD" | b"ORIG_HEAD" | b"FETCH_HEAD" | b"packed-refs" | b"shallow" => changes.references = true,
                     b"MERGE_HEAD" | b"REBASE_HEAD" | b"CHERRY_PICK_HEAD" | b"REVERT_HEAD" | b"AUTO_MERGE" => {
                         changes.references = true;
                         changes.operations = true;
@@ -245,6 +235,7 @@ mod tests {
     fn main_layout() -> Layout {
         let git_dir = Path::new("/repo/.git").to_owned();
         Layout {
+            registration: None,
             common_dir: git_dir.clone(),
             index: git_dir.join("index"),
             git_dir,
@@ -255,6 +246,7 @@ mod tests {
 
     fn linked_layout() -> Layout {
         let mut layout = main_layout();
+        layout.registration = Some("selected".into());
         layout.git_dir = layout.common_dir.join("worktrees/selected");
         layout.index = layout.git_dir.join("index");
         layout.worktree = Some("/linked".into());
@@ -300,14 +292,8 @@ mod tests {
             ] {
                 assert_eq!(
                     classify_metadata(&layout.git_dir.join(name), &layout, false),
-                    (
-                        Changes {
-                            configuration: name == "HEAD",
-                            ..references()
-                        },
-                        matches!(name, "refs" | "HEAD")
-                    ),
-                    "{name} invalidates references and any branch-conditioned configuration"
+                    (references(), name == "refs"),
+                    "{name} invalidates references alone without branch-conditioned configuration"
                 );
             }
         }
@@ -540,20 +526,25 @@ mod tests {
     #[test]
     fn registration_hints_include_foreign_table_backed_heads() {
         for layout in [main_layout(), linked_layout()] {
-            for (name, refresh) in [
-                ("worktrees", true),
-                ("worktrees/other", true),
-                ("worktrees/other/HEAD", false),
-                ("worktrees/other/gitdir", false),
-                ("worktrees/other/reftable", true),
-                ("worktrees/other/reftable/tables.list", false),
-                ("worktrees/other/reftable/generated.ref", false),
+            for (name, refresh, registration) in [
+                ("worktrees", true, true),
+                ("worktrees/other", true, true),
+                ("worktrees/other/HEAD", false, false),
+                ("worktrees/other/gitdir", false, true),
+                ("worktrees/other/reftable", true, false),
+                ("worktrees/other/reftable/tables.list", false, false),
+                ("worktrees/other/reftable/generated.ref", false, false),
             ] {
                 let path = layout.common_dir.join(name);
                 for scope in [MetadataScope::SelectedOnly, MetadataScope::Primary] {
+                    let expected = if registration || scope == MetadataScope::SelectedOnly {
+                        membership()
+                    } else {
+                        references()
+                    };
                     assert_eq!(
                         classify_metadata_scoped(&path, &layout, false, scope),
-                        (membership(), refresh),
+                        (expected, refresh),
                         "{name} can change aggregate worktree reference views"
                     );
                 }
@@ -702,11 +693,10 @@ mod tests {
     }
 
     #[test]
-    fn dependency_classification_observes_loose_and_table_backed_heads() {
+    fn dependency_classification_observes_configuration_and_table_backed_heads() {
         for layout in [main_layout(), linked_layout()] {
             for root in [&layout.git_dir, &layout.common_dir] {
                 for name in [
-                    "HEAD",
                     "config",
                     "config.worktree",
                     "reftable",
@@ -1023,7 +1013,7 @@ mod tests {
                     (
                         Changes {
                             references: true,
-                            layout: true,
+                            layout: scope == MetadataScope::SelectedOnly || matches!(name, "" | "gitdir"),
                             ..Changes::default()
                         },
                         refresh_inventory,

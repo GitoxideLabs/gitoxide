@@ -17,7 +17,7 @@
             "gix/serde",
             "gix/sha256",
             "gix/tracing-detail",
-            "gix/notify",
+            "gix/status-monitor",
           ],
         },
       },
