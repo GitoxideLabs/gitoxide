@@ -16,7 +16,6 @@ fn dependency_classifier_ignores_unrelated_metadata() {
     for path in [
         ".git/config",
         ".git/config.worktree",
-        ".git/HEAD",
         ".git/commondir",
         ".git/gitdir",
         ".git/includes",
@@ -33,6 +32,7 @@ fn dependency_classifier_ignores_unrelated_metadata() {
         );
     }
     for path in [
+        "HEAD",
         "refs",
         "refs/heads/main",
         "rebase-merge",
@@ -112,7 +112,7 @@ fn all_coverage_reports_nested_git_topology_without_administrative_contents() {
             ("project/nested/.git", "project/nested", false),
             ("nested/.GIT", "nested", true),
         ] {
-            for kind in [EventKind::Create, EventKind::Remove, EventKind::Rename] {
+            for kind in [EventKind::Create, EventKind::Remove, EventKind::Rename, EventKind::Any] {
                 for path_kind in [PathKind::File, PathKind::Directory, PathKind::Any] {
                     let mut monitor = monitor();
                     monitor.options.metadata = metadata;
@@ -238,6 +238,7 @@ fn metadata_debounce_has_a_maximum_latency() {
 
 fn layout() -> Layout {
     Layout {
+        registration: None,
         git_dir: "/repo/.git".into(),
         common_dir: "/repo/.git".into(),
         worktree: Some("/repo".into()),
@@ -248,6 +249,8 @@ fn layout() -> Layout {
 
 fn monitor() -> RepositoryMonitor {
     RepositoryMonitor {
+        #[cfg(feature = "status-monitor")]
+        status: Default::default(),
         #[cfg(feature = "async-notify")]
         wake: gix_parallel::OwnShared::new(tokio::sync::Notify::new()),
         layout: layout(),
@@ -258,6 +261,8 @@ fn monitor() -> RepositoryMonitor {
             registered: BTreeMap::from([(PathBuf::from("/repo"), false), (PathBuf::from("/repo/src"), false)]),
             ..Domain::default()
         },
+        #[cfg(target_os = "macos")]
+        external_ignores: external_ignores::Watcher::default(),
         directories: inventory::directory_lookup([PathBuf::from("/repo"), PathBuf::from("/repo/src")]),
         nested_repositories: HashSet::new(),
         index_fingerprint: None,
@@ -280,6 +285,7 @@ fn monitor() -> RepositoryMonitor {
         retired_worktrees: Vec::new(),
         worktree_transition: None,
         maintenance_failed: false,
+        primary_missing: false,
         undiscovered_worktrees: BTreeMap::new(),
     }
 }
@@ -412,6 +418,10 @@ fn metadata_classifier_separates_linked_worktrees_and_ignores_housekeeping() {
             path.display()
         );
     }
+    layout.dependencies.push(Dependency {
+        path: layout.git_dir.join("HEAD"),
+        kind: DependencyKind::Configuration,
+    });
     let (head, rediscover) = classify_metadata(&layout.git_dir.join("HEAD"), &layout, false);
     assert!(
         head.references && head.configuration && rediscover,
@@ -476,10 +486,74 @@ fn file_scopes_are_literal_and_do_not_reopen_a_repository() {
 }
 
 #[test]
+fn ignored_file_events_are_filtered_before_scope_limits_and_status_publication() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args("make_notify_repo.sh", ["event-filter"])?;
+    let repo = crate::open_opts(
+        &fixture,
+        crate::open::Options::isolated().config_overrides(["core.ignoreCase=true"]),
+    )?;
+    let mut project = monitor();
+    project.options.worktree_coverage = Some(WorktreeCoverage::ExcludeIgnoredFiles);
+    project.options.max_scopes = 2;
+    project.layout = Layout::for_options(&repo, &project.options)?;
+    let root = project.layout.worktree.clone().expect("the fixture has a checkout");
+    {
+        let index = repo.index()?;
+        let mut dirs = inventory::worktree_directories(&repo, &index)?;
+        dirs.files = Some(Box::new(excludes::FileFilter::new(&repo, &root, &index, true)?));
+        project.directory_inventory = Some(dirs);
+    }
+    #[cfg(feature = "status-monitor")]
+    let status = {
+        let mut status = project.worktree_status(&repo, Default::default())?;
+        status.refresh(&repo, || false)?;
+        status
+    };
+    drop(repo);
+    let now = Instant::now();
+    for n in 0..=project.options.max_scopes {
+        let err = project.observe(&modified(root.join(format!("{n}.ignored"))), true, now);
+        assert!(err.is_none(), "ignore lookup succeeds for a file-only hint");
+    }
+    project.observe(
+        &event(root.join("drop.ignored"), EventKind::Modify, PathKind::Any),
+        true,
+        now,
+    );
+    let outcome = project.service(now, || panic!("ordinary file filtering must not reopen the repository"));
+    assert!(
+        outcome.changes.is_empty(),
+        "ignored files consume no publication budget"
+    );
+    #[cfg(feature = "status-monitor")]
+    assert!(!status.needs_refresh(), "ignored files leave the cached status current");
+
+    project.observe(
+        &event(root.join("unknown.ignored"), EventKind::Remove, PathKind::Any),
+        true,
+        now,
+    );
+    project.observe(&modified(root.join("MISSING.IGNORED")), true, now);
+    let outcome = project.service(now, || panic!("removal hints also use the cached rules"));
+    assert_eq!(
+        outcome.changes.worktree,
+        Some(Scope::Paths(vec![
+            path_change("MISSING.IGNORED", EventKind::Modify, PathKind::File),
+            path_change("unknown.ignored", EventKind::Remove, PathKind::Any),
+        ])),
+        "tracked names and unknown deletions that might be directories remain visible"
+    );
+    #[cfg(feature = "status-monitor")]
+    assert!(status.needs_refresh(), "a tracked path still invalidates status");
+    Ok(())
+}
+
+#[test]
 fn literal_scopes_preserve_native_hints_and_both_rename_endpoints() {
     let now = Instant::now();
-    for coverage in [WorktreeCoverage::IgnoreAware, WorktreeCoverage::All] {
+    for coverage in [WorktreeCoverage::ExcludeIgnoredFiles, WorktreeCoverage::All] {
         for kind in [
+            EventKind::Any,
             EventKind::Create,
             EventKind::Modify,
             EventKind::Remove,
@@ -532,6 +606,7 @@ fn filesystem_directory_inference_preserves_native_hints() -> TestResult {
     );
     let now = Instant::now();
     for kind in [
+        EventKind::Any,
         EventKind::Create,
         EventKind::Modify,
         EventKind::Remove,
@@ -830,6 +905,23 @@ fn directory_replacement_rebuilds_native_handles() {
 #[test]
 fn index_and_metadata_dependencies_are_separate() {
     let now = Instant::now();
+    let lock = event("/repo/.git/index.lock", EventKind::Any, PathKind::File);
+    for shared in [false, true] {
+        let mut monitor = monitor();
+        monitor.options.all_worktrees = shared;
+        monitor.observe(&lock, !shared, now);
+        if shared {
+            monitor.observe_index(&lock, now);
+        }
+        assert_eq!(
+            monitor.take_changes(now + monitor.options.metadata_debounce),
+            Changes {
+                index: true,
+                ..Changes::default()
+            },
+            "a possible index lock rename only invalidates the index (shared metadata: {shared})"
+        );
+    }
     let mut monitor = monitor();
     monitor.observe(&modified("/repo/.git/index"), true, now);
     assert!(
@@ -858,21 +950,180 @@ fn index_and_metadata_dependencies_are_separate() {
     );
 }
 
+fn batch(loss: Option<plumbing::Loss>, events: Vec<Event>) -> plumbing::Batch {
+    plumbing::Batch {
+        events,
+        loss,
+        error: None,
+        generation: 0,
+        sequence: 0,
+        more: false,
+    }
+}
+
 #[test]
-fn unknown_pathless_and_lost_coverage_invalidate_conservatively() {
+fn repeated_loss_recovers_at_a_fixed_deadline_without_delaying_other_streams() {
+    use plumbing::Loss;
+    let mut monitor = monitor();
+    let mut out = Outcome::default();
     let now = Instant::now();
-    for event in [
-        Event {
+    let interval = Duration::from_millis(75);
+    monitor.options.retry_interval = interval;
+    monitor.options.metadata_debounce = Duration::ZERO;
+    let deadline = now + interval;
+    monitor.process_batch(true, batch(Some(Loss::Rescan), vec![]), now, &mut out);
+    assert_eq!(
+        monitor.take_changes(now),
+        Changes::worktree_all(),
+        "first loss is immediate"
+    );
+    assert_eq!(monitor.maintenance.take(), Some(now));
+    assert_eq!(
+        monitor.next_timeout(now),
+        None,
+        "a cooldown alone does not wake the monitor"
+    );
+
+    for elapsed in [1, 30, 74] {
+        let at = now + Duration::from_millis(elapsed);
+        let root = event("/repo", EventKind::Any, PathKind::Any);
+        monitor.process_batch(true, batch(Some(Loss::Overflow), vec![root]), at, &mut out);
+        monitor.process_batch(true, batch(None, vec![modified("/repo/src/file")]), at, &mut out);
+        assert!(
+            monitor.take_changes(at).is_empty(),
+            "the full scan covers incomplete batches"
+        );
+        assert_eq!(monitor.maintenance, None, "no intermediate inventory rebuild");
+        assert_eq!(
+            monitor.coverage_status(),
+            CoverageStatus::Recovering {
+                retry_at: Some(deadline)
+            }
+        );
+        assert_eq!(monitor.next_timeout(at), Some(deadline - at));
+        #[cfg(any(feature = "async-notify", feature = "status-monitor"))]
+        assert_eq!(monitor.notification_deadline(at), Some(deadline));
+    }
+    monitor.process_batch(
+        false,
+        batch(None, vec![modified("/repo/.git/refs/heads/main")]),
+        deadline,
+        &mut out,
+    );
+    assert!(monitor.take_changes(deadline).references, "metadata is still live");
+    monitor.process_batch(true, batch(Some(Loss::Rescan), vec![]), deadline, &mut out);
+    assert_eq!(
+        monitor.take_changes(deadline),
+        Changes::worktree_all(),
+        "continuous loss cannot postpone recovery"
+    );
+    assert_eq!(monitor.maintenance.take(), Some(deadline));
+    monitor.process_batch(
+        true,
+        batch(Some(Loss::Overflow), vec![]),
+        deadline + Duration::from_millis(1),
+        &mut out,
+    );
+    monitor.process_batch(true, batch(None, vec![]), deadline + interval, &mut out);
+    assert_eq!(
+        monitor.take_changes(deadline + interval),
+        Changes::worktree_all(),
+        "a quiet stream also recovers"
+    );
+}
+
+#[test]
+fn pooled_loss_recovers_metadata_and_checkout_together() {
+    let mut project = monitor();
+    let mut out = Outcome::default();
+    let start = Instant::now();
+    let interval = project.options.retry_interval;
+    let loss = || batch(Some(plumbing::Loss::Rescan), vec![]);
+    for round in 0..3 {
+        let now = start + interval * round;
+        for worktree in [false, true] {
+            let batch = if round == 1 { batch(None, vec![]) } else { loss() };
+            project.process_batch(worktree, batch, now, &mut out);
+        }
+        let changes = project.take_changes(now);
+        assert!(
+            changes.layout && changes.worktree == Some(Scope::All),
+            "one scan covers both streams"
+        );
+        assert_eq!(project.maintenance.take(), Some(now));
+        assert_eq!(
+            project.next_timeout(now),
+            None,
+            "no trailing scan after a joint recovery"
+        );
+        let again = now + Duration::from_millis(1);
+        for worktree in [false, true] {
+            project.process_batch(worktree, loss(), again, &mut out);
+        }
+        assert!(
+            project.take_changes(again).is_empty(),
+            "both streams respect the new cooldown"
+        );
+    }
+}
+
+#[test]
+fn shared_metadata_loss_throttles_all_checkouts_but_not_forced_recovery() {
+    use plumbing::Loss;
+    for forced in [None, Some(Loss::BackendStopped)] {
+        let mut project = monitor();
+        let mut out = Outcome::default();
+        project.options.all_worktrees = true;
+        let key = PathBuf::from("/repo/.git/worktrees/other");
+        project.other_worktrees.insert(key.clone(), monitor());
+        let at = Instant::now();
+        project.process_batch(false, batch(Some(Loss::Rescan), vec![]), at, &mut out);
+        assert!(project.take_changes(at).layout);
+        let child = project.other_worktrees.get_mut(&key).expect("linked checkout");
+        assert!(child.take_changes(at).layout);
+        let again = at + Duration::from_millis(1);
+        project.process_batch(false, batch(Some(Loss::Overflow), vec![]), again, &mut out);
+        assert!(project.take_changes(again).is_empty());
+        assert!(
+            project
+                .other_worktrees
+                .get_mut(&key)
+                .expect("linked checkout")
+                .take_changes(again)
+                .is_empty()
+        );
+        match forced {
+            None => project.rescan(),
+            Some(loss) => project.process_batch(false, batch(Some(loss), vec![]), again, &mut out),
+        }
+        assert!(
+            project.take_changes(again.max(Instant::now())).layout,
+            "forced recovery bypasses the cooldown"
+        );
+        project.process_batch(
+            false,
+            batch(None, vec![]),
+            at + project.options.retry_interval,
+            &mut out,
+        );
+        assert!(
+            project.take_changes(at + project.options.retry_interval).is_empty(),
+            "forced recovery consumes pending loss"
+        );
+    }
+}
+
+#[test]
+fn pathless_events_and_lost_coverage_invalidate_conservatively() {
+    let now = Instant::now();
+    for kind in [EventKind::Modify, EventKind::Any] {
+        let event = Event {
             paths: Vec::new(),
-            kind: EventKind::Modify,
+            kind,
             path_kind: PathKind::File,
-        },
-        event("/repo/file", EventKind::Any, PathKind::Any),
-        event("/repo/file", EventKind::Any, PathKind::File),
-        event("/repo/src", EventKind::Any, PathKind::Directory),
-    ] {
+        };
         let mut monitor = monitor();
-        monitor.observe(&event, true, now);
+        monitor.process_batch(true, batch(None, vec![event]), now, &mut Outcome::default());
         assert_eq!(
             monitor.pending_worktree.worktree,
             Some(Scope::All),
@@ -895,6 +1146,29 @@ fn unknown_pathless_and_lost_coverage_invalidate_conservatively() {
         Some(Scope::All),
         "metadata loss can hide changed configuration or ignores"
     );
+}
+
+#[test]
+fn native_events_share_the_configured_scope_limits_until_publication() {
+    let now = Instant::now();
+    for (max_scopes, max_scope_bytes) in [(1, 10), (10, 3), (0, 10), (10, 0)] {
+        let mut project = monitor();
+        project.options.max_scopes = max_scopes;
+        project.options.max_scope_bytes = max_scope_bytes;
+        project.observe(&modified("/repo/one"), true, now);
+        if max_scopes > 0 && max_scope_bytes > 0 {
+            assert!(
+                matches!(project.pending_worktree.worktree, Some(Scope::Paths(_))),
+                "a single path at the limit stays scoped"
+            );
+            project.observe(&modified("/repo/two"), true, now);
+        }
+        assert_eq!(
+            project.take_changes(now).worktree,
+            Some(Scope::All),
+            "exceeding either budget ({max_scopes} paths, {max_scope_bytes} bytes) widens the checkout"
+        );
+    }
 }
 
 #[test]
@@ -935,22 +1209,37 @@ fn scope_memory_is_bounded() {
         merged.merge(expected.clone());
         assert_eq!(merged, expected, "an absent scope accepts incoming invalidations");
     }
-    for i in 0..MAX_SCOPES {
-        changes.insert_worktree_path(path_change(format!("file-{i}"), EventKind::Modify, PathKind::File));
+    let options = Options {
+        max_scopes: 3,
+        max_scope_bytes: 32,
+        ..Default::default()
+    };
+    let insert = |changes: &mut Changes, path| options.insert_worktree_path(&mut changes.worktree, path);
+    for i in 0..options.max_scopes {
+        insert(
+            &mut changes,
+            path_change(format!("file-{i}"), EventKind::Modify, PathKind::File),
+        );
     }
-    changes.insert_worktree_path(path_change("file-0", EventKind::Create, PathKind::Directory));
+    insert(
+        &mut changes,
+        path_change("file-0", EventKind::Create, PathKind::Directory),
+    );
     assert!(
-        matches!(&changes.worktree, Some(Scope::Paths(paths)) if paths.len() == MAX_SCOPES
+        matches!(&changes.worktree, Some(Scope::Paths(paths)) if paths.len() == options.max_scopes
             && paths[0] == path_change("file-0", EventKind::Any, PathKind::Any)),
         "the exact path-count budget permits duplicates and coalesces their hints without counting them again"
     );
-    changes.insert_worktree_path(path_change("one-too-many", EventKind::Create, PathKind::File));
+    insert(
+        &mut changes,
+        path_change("one-too-many", EventKind::Create, PathKind::File),
+    );
     assert_eq!(
         changes.worktree,
         Some(Scope::All),
         "too many scopes promote to a full invalidation"
     );
-    changes.insert_worktree_path(path_change("file-0", EventKind::Modify, PathKind::File));
+    insert(&mut changes, path_change("file-0", EventKind::Modify, PathKind::File));
     changes.merge(Changes {
         worktree: Some(Scope::Paths(vec![path_change(
             "new",
@@ -965,7 +1254,7 @@ fn scope_memory_is_bounded() {
         "insertion and merging cannot narrow a full invalidation"
     );
     let mut partial = Changes::default();
-    partial.insert_worktree_path(path_change("file", EventKind::Modify, PathKind::File));
+    insert(&mut partial, path_change("file", EventKind::Modify, PathKind::File));
     partial.merge(changes);
     assert_eq!(
         partial.worktree,
@@ -973,11 +1262,14 @@ fn scope_memory_is_bounded() {
         "an incoming full invalidation replaces path hints"
     );
     let mut changes = Changes::default();
-    changes.insert_worktree_path(path_change(
-        vec![b'x'; MAX_SCOPE_BYTES + 1],
-        EventKind::Modify,
-        PathKind::File,
-    ));
+    insert(
+        &mut changes,
+        path_change(
+            vec![b'x'; options.max_scope_bytes + 1],
+            EventKind::Modify,
+            PathKind::File,
+        ),
+    );
     assert_eq!(
         changes.worktree,
         Some(Scope::All),
@@ -985,30 +1277,33 @@ fn scope_memory_is_bounded() {
     );
     let mut changes = Changes::default();
     for byte in *b"xy" {
-        changes.insert_worktree_path(path_change(
-            vec![byte; MAX_SCOPE_BYTES / 2],
-            EventKind::Modify,
-            PathKind::File,
-        ));
+        insert(
+            &mut changes,
+            path_change(
+                vec![byte; options.max_scope_bytes / 2],
+                EventKind::Modify,
+                PathKind::File,
+            ),
+        );
     }
-    changes.merge(Changes {
-        worktree: Some(Scope::Paths(vec![path_change(
-            vec![b'x'; MAX_SCOPE_BYTES / 2],
-            EventKind::Remove,
-            PathKind::File,
-        )])),
-        ..Changes::default()
-    });
+    changes.merge_with_options(
+        Changes {
+            worktree: Some(Scope::Paths(vec![path_change(
+                vec![b'x'; options.max_scope_bytes / 2],
+                EventKind::Remove,
+                PathKind::File,
+            )])),
+            ..Changes::default()
+        },
+        &options,
+    );
     assert!(
         matches!(&changes.worktree, Some(Scope::Paths(paths)) if paths.len() == 2
-            && paths.iter().map(|change| change.path.len()).sum::<usize>() == MAX_SCOPE_BYTES
+            && paths.iter().map(|change| change.path.len()).sum::<usize>() == options.max_scope_bytes
             && paths[0].kind == EventKind::Any && paths[0].path_kind == PathKind::File),
         "the byte budget counts only distinct path bytes, not hints or duplicate observations merged at the limit"
     );
-    changes.merge(Changes {
-        worktree: Some(Scope::Paths(vec![path_change("z", EventKind::Create, PathKind::File)])),
-        ..Changes::default()
-    });
+    changes.merge_with_options(Changes::worktree_paths(["z"]), &options);
     assert_eq!(
         changes.worktree,
         Some(Scope::All),
@@ -1577,6 +1872,11 @@ fn metadata_watches_exclude_ancestors_and_external_configuration() -> TestResult
             watches.contains_key(&layout.common_dir.join("info")),
             "repository-local ignore and attribute files remain covered"
         );
+        assert_eq!(
+            watches.contains_key(&external_root),
+            !cfg!(target_os = "macos"),
+            "macOS external ignores leave their parent out of native repository roots"
+        );
     }
     std::fs::write(&config, "[monitor]\nvalue = after\n")?;
     assert_eq!(
@@ -1595,6 +1895,117 @@ fn metadata_watches_exclude_ancestors_and_external_configuration() -> TestResult
     assert!(
         inventory::metadata_watches(&layout, None, false)?.is_empty(),
         "a missing repository root does not broaden coverage to its parent"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn retargeting_an_external_ignore_watch_invalidates_ignores_only() -> TestResult {
+    let fixture = fixture()?;
+    let external = gix_testtools::tempfile::tempdir()?;
+    let root = external.path().canonicalize()?;
+    let ignore = root.join("ignore");
+    let old = root.join("old");
+    let new = root.join("new");
+    let replacement = root.join("replacement");
+    std::fs::write(&old, "ignored/\n")?;
+    std::fs::write(&new, "other/\n")?;
+    std::os::unix::fs::symlink(&old, &ignore)?;
+    std::os::unix::fs::symlink(&new, &replacement)?;
+    let open = || {
+        crate::open_opts(
+            fixture.path(),
+            crate::open::Options::isolated().config_overrides([format!("core.excludesFile={}", ignore.display())]),
+        )
+    };
+    let mut monitor = open()?.monitor(Options {
+        watch_pool: Some(plumbing::WatchPool::default()),
+        metadata_debounce: Duration::ZERO,
+        max_latency: Duration::ZERO,
+        ..Default::default()
+    })?;
+    let now = Instant::now();
+    let outcome = monitor.service(now, open);
+    assert!(outcome.errors.is_empty(), "registration succeeds: {:?}", outcome.errors);
+    let poll_ignores = |monitor: &mut RepositoryMonitor| {
+        monitor
+            .external_ignores
+            .poll(now, &monitor.options, &mut Outcome::default(), &mut monitor.backlog)
+    };
+    assert!(
+        !poll_ignores(&mut monitor),
+        "the initial scan already covers registration"
+    );
+    monitor.external_ignores.rescan(now, &mut Statistics::default());
+    assert!(
+        poll_ignores(&mut monitor),
+        "reinstallation must cover the gap in observation"
+    );
+    for _ in 0..2 {
+        let outcome = monitor.service(Instant::now(), open);
+        assert!(outcome.errors.is_empty(), "registration succeeds: {:?}", outcome.errors);
+    }
+    assert!(
+        !monitor.metadata.registered.keys().any(|path| root.starts_with(path)),
+        "the pool has no directory watch covering the external ignore file's parent"
+    );
+    assert_eq!(
+        monitor.external_ignores.registered_len(),
+        1,
+        "the symlink is watched by name"
+    );
+    // Observe the file watch without unrelated startup FSEvents from the new repository.
+    monitor.metadata.watcher = None;
+    monitor.worktree.watcher = None;
+    monitor.take_changes(Instant::now());
+    std::fs::rename(&replacement, &ignore)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let now = Instant::now();
+        let mut outcome = Outcome::default();
+        monitor.poll(now, &mut outcome);
+        assert!(
+            outcome.errors.is_empty(),
+            "atomic retargeting keeps coverage: {:?}",
+            outcome.errors
+        );
+        let changes = monitor.take_changes(now);
+        if changes.ignores {
+            assert_eq!(
+                changes,
+                Changes {
+                    ignores: true,
+                    worktree: Some(Scope::All),
+                    ..Changes::default()
+                },
+                "external file changes refresh ignore rules and worktree coverage"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the watcher observes the name being retargeted"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        monitor
+            .layout
+            .dependencies
+            .iter()
+            .any(|dependency| dependency.path == ignore)
+            && !monitor
+                .layout
+                .dependencies
+                .iter()
+                .any(|dependency| dependency.path == new),
+        "the external file watch owns the configured name across retargeting"
+    );
+    monitor.update_checkout_filter(Some(Vec::new()))?;
+    assert!(
+        monitor.external_ignores.native.is_none() && monitor.external_ignores.retry.is_none(),
+        "disabling checkout coverage releases the external ignore watch"
     );
     Ok(())
 }
@@ -2106,6 +2517,80 @@ fn head_changes_refresh_coverage_with_unchanged_dependency_paths() -> TestResult
 }
 
 #[test]
+fn a_missing_initial_watch_does_not_prevent_other_subscriptions() -> TestResult {
+    let root = gix_testtools::tempfile::tempdir()?;
+    let path = root.path().canonicalize()?;
+    let mut monitor = monitor();
+    monitor.options.watch_pool = Some(plumbing::WatchPool::default());
+    monitor.worktree.registered = BTreeMap::from([(path.join("vanished"), true)]);
+    monitor.metadata.registered.insert(path, false);
+    let mut out = Outcome::default();
+    monitor.install_initial_watches(&mut out);
+    assert_eq!(out.errors.len(), 1, "only the vanished path failed");
+    assert_eq!(out.statistics.added, 1, "only successful registrations count");
+    assert!(monitor.metadata.watcher.is_some(), "metadata remains watched");
+    assert!(monitor.worktree.rebuild, "checkout coverage needs repair");
+    Ok(())
+}
+
+#[test]
+fn pooled_worktrees_recheck_ignores_changed_during_registration() -> TestResult {
+    use gix_parallel::{Mutable, OwnShared, lock};
+
+    let fixture = gix_testtools::scripted_fixture_writable("make_notify_worktrees.sh")?;
+    let root = fixture.path().canonicalize()?;
+    let linked = root.join("linked-b");
+    let pool = plumbing::WatchPool::new(plumbing::Options {
+        backend: plumbing::BackendMode::Poll,
+        poll_interval: Duration::from_secs(60),
+        ..Default::default()
+    })?;
+    // The existing subscriber wakes synchronously when the physical union changes, after discovery.
+    let mut subscriber = pool.watcher();
+    subscriber.replace([plumbing::Watch {
+        path: root.join("bare.git"),
+        recursive: false,
+    }])?;
+    assert_eq!(
+        subscriber.drain(plumbing::Budget::default()).loss,
+        Some(plumbing::Loss::WatchSetChanged)
+    );
+    let change = OwnShared::new(Mutable::new(None::<PathBuf>));
+    subscriber.set_waker({
+        let change = change.clone();
+        move || {
+            if let Some(path) = lock(&change).take() {
+                std::fs::write(path, "").expect("the disposable checkout can be unignored during registration");
+            }
+        }
+    });
+    let main = root.join("main");
+    let mut monitor = open(&main)?.monitor(Options {
+        all_worktrees: true,
+        watch_pool: Some(pool),
+        worktree_coverage: Some(WorktreeCoverage::ExcludeIgnoredFiles),
+        ..Options::default()
+    })?;
+    *lock(&change) = Some(linked.join(".gitignore"));
+    let now = Instant::now();
+    let git_dir = main.join(".git/worktrees/linked-b");
+    let watched = |monitor: &RepositoryMonitor| {
+        monitor.other_worktrees[&git_dir]
+            .worktree
+            .registered
+            .contains_key(&linked.join("ignored"))
+    };
+    let initial = monitor.service(now, || open(&main));
+    assert!(initial.errors.is_empty(), "{:?}", initial.errors);
+    assert!(lock(&change).is_none(), "the change happened during registration");
+    assert!(!watched(&monitor), "discovery used the original ignores");
+    let verified = monitor.service(now, || open(&main));
+    assert!(verified.errors.is_empty(), "{:?}", verified.errors);
+    assert!(watched(&monitor), "verification covers the newly visible subtree");
+    Ok(())
+}
+
+#[test]
 fn all_worktrees_share_metadata_and_settle_without_reopening() -> TestResult {
     // Writable fixture copies emit FSEvents on their source; isolate this synthetic timeline.
     let (fixture, ()) = gix_testtools::scripted_fixture_read_only_with_post("make_notify_worktrees.sh", 3, |_| Ok(()))?;
@@ -2156,6 +2641,10 @@ fn all_worktrees_share_metadata_and_settle_without_reopening() -> TestResult {
     );
     for other in monitor.other_worktrees.values() {
         assert!(
+            other.directory_inventory.is_some() && other.inventory_verify,
+            "initial metadata registration preserves the newly discovered inventory for verification"
+        );
+        assert!(
             other.metadata.watcher.is_none(),
             "additional checkouts never allocate a metadata watcher"
         );
@@ -2188,6 +2677,38 @@ fn all_worktrees_share_metadata_and_settle_without_reopening() -> TestResult {
         "every inventory settles after verification"
     );
     monitor.service(now, || panic!("idle monitors must not reopen repositories"));
+    // A checkout root has both a shallow shared metadata watch and its own worktree watch.
+    let git_dir = monitor.layout.common_dir.join("worktrees/linked-a");
+    let worktree = monitor.other_worktrees[&git_dir]
+        .layout
+        .worktree
+        .clone()
+        .expect("linked checkout");
+    let changed = event(worktree.join("Cargo.lock"), EventKind::Any, PathKind::File);
+    monitor.observe(&changed, false, now);
+    for other in monitor.other_worktrees.values_mut() {
+        other.observe(&changed, false, now);
+        if other.layout.git_dir == git_dir {
+            other.observe(&changed, true, now);
+        }
+    }
+    let now = now + monitor.options.metadata_debounce;
+    let out = monitor.service(now, || panic!("a known file path requires no coverage repair"));
+    assert!(out.changes.is_empty(), "the primary checkout stays current");
+    let path = path_change("Cargo.lock", EventKind::Any, PathKind::File);
+    assert_eq!(
+        out.other_worktrees,
+        [WorktreeChanges {
+            registration: Some("linked-a".into()),
+            git_dir,
+            worktree,
+            kind: WorktreeChange::Changed(Changes {
+                worktree: Some(Scope::Paths(vec![path])),
+                ..Changes::default()
+            }),
+        }],
+        "an unknown operation only invalidates the file in its own checkout"
+    );
     monitor.coverage_lost(false, now);
     assert!(
         monitor
@@ -2212,7 +2733,7 @@ fn all_worktrees_share_metadata_and_settle_without_reopening() -> TestResult {
         "metadata-only service discovers private metadata streams"
     );
     let options = Options {
-        worktree_coverage: Some(WorktreeCoverage::IgnoreAware),
+        worktree_coverage: Some(WorktreeCoverage::ExcludeIgnoredFiles),
         ..monitor.options().clone()
     };
     drop(monitor);
@@ -2373,7 +2894,11 @@ fn disabled_checkout_coverage_retains_all_worktree_metadata_routing() -> TestRes
     // Isolate this synthetic timeline from native events emitted by writable fixture copies.
     let (fixture, ()) = gix_testtools::scripted_fixture_read_only_with_post("make_notify_worktrees.sh", 6, |_| Ok(()))?;
     let root = fixture.join("linked-a");
-    for coverage in [None, Some(WorktreeCoverage::All), Some(WorktreeCoverage::IgnoreAware)] {
+    for coverage in [
+        None,
+        Some(WorktreeCoverage::All),
+        Some(WorktreeCoverage::ExcludeIgnoredFiles),
+    ] {
         let mut monitor = open(&root)?.monitor(Options {
             all_worktrees: true,
             worktree_coverage: coverage,
@@ -2436,7 +2961,7 @@ fn disabled_checkout_coverage_retains_all_worktree_metadata_routing() -> TestRes
 fn worktree_replace_failure_invalidates_coverage_despite_latched_maintenance_failure() -> TestResult {
     use gix_parallel::{Mutable, OwnShared, lock};
 
-    for coverage in [WorktreeCoverage::All, WorktreeCoverage::IgnoreAware] {
+    for coverage in [WorktreeCoverage::All, WorktreeCoverage::ExcludeIgnoredFiles] {
         let fixture = gix_testtools::scripted_fixture_writable("make_notify_worktrees.sh")?;
         let root = fixture.path().join("linked-a");
         let mut monitor = open(&root)?.monitor(Options {
@@ -2670,7 +3195,7 @@ fn stale_worktree_registration_retries_do_not_invalidate_healthy_checkouts() -> 
             Ok(())
         })?;
     let root = fixture.join("main");
-    for coverage in [WorktreeCoverage::All, WorktreeCoverage::IgnoreAware] {
+    for coverage in [WorktreeCoverage::All, WorktreeCoverage::ExcludeIgnoredFiles] {
         let mut monitor = open(&root)?.monitor(Options {
             all_worktrees: true,
             worktree_coverage: Some(coverage),
@@ -2802,7 +3327,7 @@ fn child_maintenance_failure_and_same_layout_recovery_invalidate_only_that_child
     // A dedicated cache identity keeps native copy notifications out of this synthetic timeline.
     let (fixture, ()) = gix_testtools::scripted_fixture_read_only_with_post("make_notify_worktrees.sh", 2, |_| Ok(()))?;
     let root = fixture.join("main");
-    for coverage in [WorktreeCoverage::All, WorktreeCoverage::IgnoreAware] {
+    for coverage in [WorktreeCoverage::All, WorktreeCoverage::ExcludeIgnoredFiles] {
         let mut monitor = open(&root)?.monitor(Options {
             all_worktrees: true,
             worktree_coverage: Some(coverage),
@@ -2960,7 +3485,7 @@ fn checkout_selection_preserves_metadata_watches_and_only_replaces_affected_doma
     let root = fixture.join("main");
     let linked_a = open(&fixture.join("linked-a"))?.git_dir().canonicalize()?;
     let linked_b = open(&fixture.join("linked-b"))?.git_dir().canonicalize()?;
-    for coverage in [WorktreeCoverage::All, WorktreeCoverage::IgnoreAware] {
+    for coverage in [WorktreeCoverage::All, WorktreeCoverage::ExcludeIgnoredFiles] {
         let mut monitor = open(&root)?.monitor(Options {
             all_worktrees: true,
             checkout_filter: Some(vec![linked_a.clone()]),
@@ -3070,7 +3595,7 @@ fn metadata_only_all_worktree_maintenance_never_reads_checkout_indexes() -> Test
             Ok(())
         })?;
     let root = fixture.join("main");
-    for coverage in [None, Some(WorktreeCoverage::IgnoreAware)] {
+    for coverage in [None, Some(WorktreeCoverage::ExcludeIgnoredFiles)] {
         let mut monitor = open(&root)?.monitor(Options {
             all_worktrees: true,
             worktree_coverage: coverage,

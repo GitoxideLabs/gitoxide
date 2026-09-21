@@ -207,7 +207,7 @@ fn selection_updates_retire_and_add_checkouts_without_replacing_the_primary() ->
 fn selection_updates(repo: &gix::Repository, first: &std::path::Path, second: &std::path::Path) -> TestResult {
     let first = first.canonicalize()?;
     let second = second.canonicalize()?;
-    for coverage in [WorktreeCoverage::All, WorktreeCoverage::IgnoreAware] {
+    for coverage in [WorktreeCoverage::All, WorktreeCoverage::ExcludeIgnoredFiles] {
         let mut monitor = repo.monitor(Options {
             all_worktrees: true,
             worktree_coverage: Some(coverage),
@@ -233,12 +233,14 @@ fn selection_updates(repo: &gix::Repository, first: &std::path::Path, second: &s
             "deselection is not an incomplete registration: {:?}",
             removed.errors
         );
+        let retired = removed
+            .other_worktrees
+            .iter()
+            .find(|change| change.git_dir == second && change.kind == WorktreeChange::Removed)
+            .expect("an existing but excluded checkout is retired");
         assert!(
-            removed
-                .other_worktrees
-                .iter()
-                .any(|change| change.git_dir == second && change.kind == WorktreeChange::Removed),
-            "an existing but excluded checkout is retired"
+            monitor.worktree_by_id(retired.worktree_id()?)?.is_none(),
+            "lookup searches monitored layouts, not registrations that still exist on disk"
         );
         assert!(
             !removed.other_worktrees.iter().any(|change| change.git_dir == first
@@ -420,7 +422,7 @@ fn checkout_coverage_switches_without_retiring_worktree_metadata() -> TestResult
     let linked_b = gix::open_opts(fixture.join("linked-b"), crate::restricted())?
         .git_dir()
         .canonicalize()?;
-    for coverage in [WorktreeCoverage::All, WorktreeCoverage::IgnoreAware] {
+    for coverage in [WorktreeCoverage::All, WorktreeCoverage::ExcludeIgnoredFiles] {
         let mut monitor = repo.monitor(Options {
             all_worktrees: true,
             checkout_filter: Some(vec![linked_a.clone()]),

@@ -94,10 +94,11 @@ pub(super) fn watch_parent(layout: &Layout, watches: &mut BTreeMap<PathBuf, bool
     if let Some(parent) = path.parent() {
         if layout.contains(path) {
             watch_directory(layout, watches, parent, false);
-        } else if layout
-            .dependencies
-            .iter()
-            .any(|dependency| dependency.path == path && dependency.kind == DependencyKind::Ignore)
+        } else if !cfg!(target_os = "macos")
+            && layout
+                .dependencies
+                .iter()
+                .any(|dependency| dependency.path == path && dependency.kind == DependencyKind::Ignore)
         {
             // Global ignore files can be replaced atomically or created below missing parents.
             if let Some(parent) = parent.ancestors().find(|parent| parent.is_dir()) {
@@ -236,13 +237,14 @@ pub(super) fn recursive_root_watch(root: &Path) -> Result<Watch> {
 #[derive(Default)]
 pub(super) struct Directories {
     root: PathBuf,
+    pub(super) files: Option<Box<super::excludes::FileFilter>>,
     pub watches: BTreeMap<PathBuf, bool>,
     pub repositories: HashSet<PathBuf>,
     /// Known directory names, with whether their descendants have been discovered.
     pub paths: BTreeMap<PathBuf, bool>,
     ignored: std::collections::BTreeSet<crate::bstr::BString>,
     excluded: HashSet<PathBuf>,
-    disk_repositories: HashSet<PathBuf>,
+    pub(super) disk_repositories: HashSet<PathBuf>,
     #[cfg(test)]
     pub read_dir_calls: u32,
     recursive: HashSet<PathBuf>,
@@ -336,6 +338,7 @@ pub(super) fn worktree_directories_reusing(
     let lookup = caps.ignore_case.then(|| index.prepare_icase_backing());
     let mut directories = Directories {
         root: root.to_owned(),
+        files: None,
         watches: BTreeMap::from([(root.to_owned(), false)]),
         repositories: HashSet::new(),
         paths: previous.map_or_else(BTreeMap::new, |previous| previous.paths.clone()),

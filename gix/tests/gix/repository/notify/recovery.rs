@@ -65,6 +65,10 @@ fn coverage_status_distinguishes_inactivity_retry_and_verification() -> TestResu
     let now = Instant::now();
     let failed = monitor.service(now, || Err(message("deliberate discovery failure").raise()));
     assert_eq!(failed.errors.len(), 1, "the discovery failure is reported");
+    assert!(
+        !monitor.is_primary_missing(),
+        "a failed opener alone does not establish that the Git directory disappeared"
+    );
     let retry = now + monitor.options().retry_interval;
     let recovering = CoverageStatus::Recovering { retry_at: Some(retry) };
     assert_eq!(failed.coverage, recovering, "failure exposes its retry deadline");
@@ -134,6 +138,127 @@ fn shared_metadata_does_not_prevent_linked_coverage_from_becoming_healthy() -> T
         monitor.coverage_status(),
         coverage,
         "the getter agrees with the outcome for linked coverage"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "status-monitor")]
+#[test]
+fn primary_git_directory_changes_retire_status_handles() -> TestResult {
+    use std::{fs, path::Path, time::Duration};
+
+    use gix::{
+        notify::{Outcome, PrimaryChange, RepositoryMonitor},
+        status::WorktreeStatusHandle,
+    };
+
+    fn service_until(
+        monitor: &mut RepositoryMonitor,
+        status: &mut WorktreeStatusHandle,
+        checkout: &Path,
+        done: impl Fn(&Outcome) -> bool,
+    ) -> Outcome {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let outcome = monitor.service_with_status(
+                Instant::now(),
+                || gix::open_opts(checkout, crate::restricted()),
+                [&mut *status],
+            );
+            if done(&outcome) {
+                return outcome;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected a primary repository transition, last error: {:?}",
+                outcome.errors
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    let fixture = gix_testtools::tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    let checkout = root.join("checkout");
+    fs::create_dir(&checkout)?;
+    gix::init(&checkout)?;
+    let open = || gix::open_opts(&checkout, crate::restricted());
+    let repo = open()?;
+    let dot_git = repo.git_dir().to_owned();
+    let relocated = root.join("moved.git");
+    let mut monitor = repo.monitor(Options {
+        all_worktrees: true,
+        retry_interval: Duration::from_millis(75),
+        ..Options::default()
+    })?;
+    let mut status = monitor.worktree_status(&repo, Default::default())?;
+    service_until(&mut monitor, &mut status, &checkout, |_| true);
+    status.refresh(&repo, || false)?;
+    assert!(status.snapshot().is_some(), "a live checkout has a baseline");
+
+    fs::rename(&dot_git, &relocated)?;
+    let outcome = service_until(&mut monitor, &mut status, &checkout, |out| {
+        out.primary == Some(PrimaryChange::Missing)
+    });
+    assert!(outcome.changes.layout, "clients can invalidate the old layout");
+    let next = monitor.service_with_status(Instant::now(), open, [&mut status]);
+    assert_eq!(next.primary, None, "the disappearance is reported only once");
+    assert!(
+        monitor.is_primary_missing(),
+        "later service calls still know not to reacquire status for the missing checkout"
+    );
+    assert!(
+        status.is_closed() && status.snapshot().is_none(),
+        "a missing checkout retires the old baseline"
+    );
+
+    fs::rename(&relocated, &dot_git)?;
+    service_until(&mut monitor, &mut status, &checkout, |out| {
+        out.primary == Some(PrimaryChange::Restored)
+    });
+    assert!(!monitor.is_primary_missing(), "restoration permits a new subscription");
+    assert!(status.is_closed(), "restoration cannot revive the previous baseline");
+    assert_eq!(
+        status.coverage_status(),
+        CoverageStatus::Inactive,
+        "a retired handle has no watches even after the repository returns"
+    );
+    let repo = open()?;
+    let mut status = monitor.worktree_status(&repo, Default::default())?;
+    status.refresh(&repo, || false)?;
+    assert!(status.snapshot().is_some(), "a restored checkout gets a fresh baseline");
+
+    fs::rename(&dot_git, &relocated)?;
+    fs::write(&dot_git, format!("gitdir: {}\n", relocated.display()))?;
+    service_until(&mut monitor, &mut status, &checkout, |out| {
+        matches!(out.primary, Some(PrimaryChange::Relocated { .. }))
+    });
+    assert_eq!(
+        monitor.layout().git_dir,
+        relocated,
+        "all-worktree monitoring follows the same checkout"
+    );
+    assert!(
+        status.is_closed(),
+        "a retargeted checkout retires the old status handle"
+    );
+
+    let repo = open()?;
+    let mut status = monitor.worktree_status(&repo, Default::default())?;
+    status.refresh(&repo, || false)?;
+    fs::remove_dir_all(&relocated)?;
+    service_until(&mut monitor, &mut status, &checkout, |out| {
+        out.primary == Some(PrimaryChange::Missing)
+    });
+    assert!(status.is_closed(), "deleting the gitfile target retires status");
+    fs::remove_file(&dot_git)?;
+    gix::init(&checkout)?;
+    service_until(&mut monitor, &mut status, &checkout, |out| {
+        matches!(out.primary, Some(PrimaryChange::Relocated { .. }))
+    });
+    assert!(
+        !monitor.is_primary_missing(),
+        "rediscovery at a different Git directory clears the missing state without a Restored event"
     );
     Ok(())
 }

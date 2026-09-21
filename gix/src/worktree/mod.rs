@@ -201,7 +201,7 @@ impl<'repo> crate::Worktree<'repo> {
     }
 }
 
-fn id(git_dir: &std::path::Path, has_common_dir: bool) -> Option<&OsStr> {
+pub(crate) fn id(git_dir: &std::path::Path, has_common_dir: bool) -> Option<&OsStr> {
     if !has_common_dir {
         return None;
     }
