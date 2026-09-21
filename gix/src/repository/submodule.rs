@@ -4,6 +4,12 @@ use crate::error::{ErrorExt, ResultExt, message};
 use crate::{Repository, Result, submodule};
 use gix_fs::FileOrSymlink;
 
+enum ModulesSource {
+    Worktree(submodule::ModulesSnapshot),
+    Index(gix_hash::ObjectId),
+    Head,
+}
+
 impl Repository {
     /// Open the `.gitmodules` file as present in the worktree, or return `None` if no such file is available.
     /// Symlinked worktree `.gitmodules` files are silently ignored so content outside the repository
@@ -42,44 +48,46 @@ impl Repository {
     ///
     /// Note that git configuration is also contributing to the result based on the current snapshot.
     pub fn modules(&self) -> Result<Option<submodule::ModulesSnapshot>> {
-        let worktree_modules = match self.modules_path() {
-            Some(path) => self.modules.recent_snapshot(&path, gix_fs::Symlinks::Ignore, |file| {
-                self.read_modules_file(file, path.clone()).map(Some)
-            })?,
-            None => None,
-        };
-        match worktree_modules {
-            Some(m) => Ok(Some(m)),
-            None => {
-                let id = match self.try_index()?.and_then(|index| {
-                    index
-                        .entry_by_path(submodule::MODULES_FILE.into())
-                        .map(|entry| entry.id)
-                }) {
-                    Some(id) => id,
-                    None => match self
-                        .head()?
-                        .try_peel_to_id()?
-                        .map(|id| -> Result<Option<_>> {
-                            Ok(id
-                                .object()?
-                                .peel_to_commit()?
-                                .tree()?
-                                .find_entry(submodule::MODULES_FILE)
-                                .map(|entry| entry.inner.oid.to_owned()))
-                        })
-                        .transpose()?
-                        .flatten()
-                    {
-                        Some(id) => id,
-                        None => return Ok(None),
-                    },
+        let id = match self.modules_source()? {
+            ModulesSource::Worktree(modules) => return Ok(Some(modules)),
+            ModulesSource::Index(id) => id,
+            ModulesSource::Head => {
+                let Some(id) = self.head()?.try_peel_to_id()? else {
+                    return Ok(None);
                 };
-                Ok(Some(gix_parallel::OwnShared::new(
-                    self.modules_from_bytes(&self.find_object(id)?.data, None)?.into(),
-                )))
+                let tree = id.object()?.peel_to_commit()?.tree()?;
+                let Some(entry) = tree.find_entry(submodule::MODULES_FILE) else {
+                    return Ok(None);
+                };
+                entry.inner.oid.to_owned()
             }
+        };
+        Ok(Some(gix_parallel::OwnShared::new(
+            self.modules_from_bytes(&self.find_object(id)?.data, None)?.into(),
+        )))
+    }
+
+    #[cfg(feature = "status-monitor")]
+    pub(crate) fn modules_depend_on_head(&self) -> Result<bool> {
+        Ok(matches!(self.modules_source()?, ModulesSource::Head))
+    }
+
+    fn modules_source(&self) -> Result<ModulesSource> {
+        if let Some(path) = self.modules_path()
+            && let Some(modules) = self.modules.recent_snapshot(&path, gix_fs::Symlinks::Ignore, |file| {
+                self.read_modules_file(file, path.clone()).map(Some)
+            })?
+        {
+            return Ok(ModulesSource::Worktree(modules));
         }
+        Ok(self
+            .try_index()?
+            .and_then(|index| {
+                index
+                    .entry_by_path(submodule::MODULES_FILE.into())
+                    .map(|entry| entry.id)
+            })
+            .map_or(ModulesSource::Head, ModulesSource::Index))
     }
 
     fn modules_from_bytes(&self, bytes: &[u8], path: Option<std::path::PathBuf>) -> Result<gix_submodule::File> {
