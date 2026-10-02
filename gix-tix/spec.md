@@ -2831,6 +2831,9 @@ views.
   Full, configuration, layout, and status-target invalidations discard it.
   Failed or cancelled refreshes never publish a replacement. The cache retains
   no repository, object database, or open worktree index.
+- Status loads attributes for content filters and attribute-constrained
+  pathspecs, and ignore rules for directory walking. Ordinary pathspecs do not
+  eagerly load either kind of pattern file.
 - A successful refresh supplies the exact snapshot, delta and coverage used for
   display, even if the subscription closes before rendering. Incremental updates
   compare snapshots once and replace only changed rows. The monitor's coverage
