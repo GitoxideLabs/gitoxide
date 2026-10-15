@@ -176,6 +176,7 @@ fn prepare(repo: &gix::Repository, args: &Todo) -> Result<todo::Prepared> {
             true
         },
     )?;
+    crate::interrupt::check().or_error()?;
     let graph = graph.ok_or_raise(|| message("history traversal did not produce a graph"))?;
     // Pins can make traversal emit ancestors first; scope discovery needs topological row order.
     let rows = app
