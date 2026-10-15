@@ -336,6 +336,7 @@ impl HistoryGraph {
 
     fn inspect_edit_metadata(&mut self, repo: &gix::Repository) -> Result<()> {
         for commit_id in self.edit_commit_ids() {
+            gix::error::ensure!(!gix::interrupt::is_triggered(), "history loading was cancelled");
             if self.edit_metadata_checked.contains(&commit_id) {
                 continue;
             }
@@ -539,6 +540,7 @@ impl HistoryGraph {
         id: ObjectId,
         buf: &mut Vec<u8>,
     ) -> Result<CommitIndex> {
+        gix::error::ensure!(!gix::interrupt::is_triggered(), "history loading was cancelled");
         let index = self.intern(id)?;
         if self.commits[index.as_usize()].state & NODE_LOADED != 0 {
             return Ok(index);
@@ -901,6 +903,7 @@ impl HistoryGraph {
         let mut attributions = Vec::new();
         let mut newly_stored = Vec::new();
         while let Some((_time, index)) = queue.pop() {
+            gix::error::ensure!(!gix::interrupt::is_triggered(), "history loading was cancelled");
             let state = &mut states[index.as_usize()];
             let delta = state.flags & !state.expanded;
             if delta == 0 {
@@ -1169,6 +1172,7 @@ fn hidden_frontier(
         }
     }
     while queue.iter_unordered().any(|index| flags[index.as_usize()] & STALE == 0) {
+        gix::error::ensure!(!gix::interrupt::is_triggered(), "history loading was cancelled");
         let Some((_priority, index)) = queue.pop() else { break };
         let mut propagated = flags[index.as_usize()];
         if propagated & (VISIBLE | HIDDEN) == VISIBLE | HIDDEN {
@@ -1264,11 +1268,16 @@ pub(crate) fn load(
     mut should_interrupt: impl FnMut() -> bool,
     mut emit: impl FnMut(Event) -> bool,
 ) -> Result<()> {
+    let mut should_interrupt = || should_interrupt() || gix::interrupt::is_triggered();
     let refs = snapshot(repo, revisions, hidden_revisions, include_worktrees)?;
     let tips = refs.view_tips;
     let hidden_tips = refs.hidden_tips;
 
     if !emit(Event::Decorations(decorations(repo, &refs.pins, &refs.worktrees)?)) {
+        return Ok(());
+    }
+    if should_interrupt() {
+        emit(Event::Cancelled);
         return Ok(());
     }
     if tips.is_empty() && hidden_tips.is_empty() {
@@ -4008,6 +4017,59 @@ mod tests {
         assert!(
             matches!(cancelled.as_slice(), [Event::Decorations(_), Event::Cancelled]),
             "cancellation preserves decorations and stops before commits"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn global_interrupt_cancels_history_and_cached_refreshes() -> TestResult {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        if gix_testtools::run_in_isolated_process()? {
+            return Ok(());
+        }
+        let fixture = fixture()?;
+        let repo = crate::test_repository::open(&fixture)?;
+        let commit_id = repo.rev_parse_single("main")?.detach();
+        let mut graph = HistoryGraph::for_commits(&repo, &[commit_id])?;
+        let authors = gix::parallel::OwnShared::new(gix::parallel::Mutable::new(Authors::default()));
+        let local_cancel = AtomicBool::new(false);
+        let mut events = Vec::new();
+        load(
+            &repo,
+            &["main".into()],
+            &["topic".into()],
+            false,
+            &authors,
+            || local_cancel.load(Ordering::Relaxed),
+            |event| {
+                if matches!(&event, Event::Decorations(_)) {
+                    gix::interrupt::trigger();
+                }
+                events.push(event);
+                true
+            },
+        )?;
+        assert!(
+            matches!(events.as_slice(), [Event::Decorations(_), Event::Cancelled]),
+            "a process interrupt stops history before walking its hidden frontier"
+        );
+        assert!(
+            !local_cancel.load(Ordering::Relaxed),
+            "process interruption does not alter the view's cancellation flag"
+        );
+        let err = HistoryGraph::for_commits(&repo, &[commit_id])
+            .expect_err("explicit graph construction observes process interruption");
+        assert!(
+            err.to_string().contains("cancelled"),
+            "graph construction reports cancellation"
+        );
+        let err = graph
+            .refresh_graph(&repo, &["main".into()], &[])
+            .expect_err("cached graph refreshes also observe process interruption");
+        assert!(
+            err.to_string().contains("cancelled"),
+            "cached refresh reports cancellation"
         );
         Ok(())
     }

@@ -602,6 +602,7 @@ fn write_history(
             true
         },
     )?;
+    crate::interrupt::check().or_error()?;
     let graph = history_graph.ok_or_raise(|| message("history traversal did not complete"))?;
     let rows = app
         .start_lane_computation()
