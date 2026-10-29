@@ -170,6 +170,7 @@ where
             shallow_file: repo.common_dir().join("shallow"),
             shallow: &self.shallow,
             tags: con.remote.fetch_tags,
+            filter: self.filter,
             unrequested_shallow_updates: if reject_shallow {
                 UnrequestedShallowUpdates::Reject
             } else if is_initial_clone {
@@ -262,6 +263,12 @@ where
             remote_progress,
         )
         .await?;
+        if self.filter.is_some()
+            && let Some(path) = write_pack_bundle.as_ref().and_then(|bundle| bundle.data_path.as_ref())
+        {
+            std::fs::write(path.with_extension("promisor"), [])
+                .or_raise(|| message("Could not mark the received pack as promisor"))?;
+        }
         let negotiate = res.map(|v| outcome::Negotiate {
             graph: graph.detach(),
             rounds: v.negotiate.rounds,
