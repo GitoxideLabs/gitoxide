@@ -12,8 +12,9 @@ pub use gix_worktree_stream as stream;
 /// Add linked worktrees.
 #[cfg(feature = "worktree-mutation")]
 pub mod add;
+/// Materialize worktree contents from Git indexes and trees.
 #[cfg(feature = "worktree-mutation")]
-mod checkout;
+pub mod checkout;
 #[cfg(feature = "worktree-mutation")]
 fn strict_realpath_options(repo: &Repository) -> gix_path::realpath::Options<'static> {
     repo.realpath_options().with_allow_missing_parents(false)
