@@ -163,6 +163,23 @@ impl<'repo> Remote<'repo> {
 /// Access
 #[cfg(any(feature = "blocking-network-client", feature = "async-network-client"))]
 impl RemoteDetached {
+    /// Attach the fetch configuration to `repo`, preserving transient clone settings.
+    #[cfg(feature = "blocking-network-client")]
+    pub(crate) fn attach_for_fetch(self, repo: &crate::Repository) -> Remote<'_> {
+        Remote {
+            name: self.name,
+            urls: self.urls,
+            fetch_url_from_subsection: false,
+            url_push_aliases: Vec::new(),
+            push_urls: Vec::new(),
+            push_specs: Vec::new(),
+            fetch_specs: self.fetch_specs,
+            fetch_tags: self.fetch_tags,
+            command_environment: self.command_environment,
+            repo,
+        }
+    }
+
     pub(crate) fn configured_name(&self) -> Option<&remote::ConfiguredName> {
         self.name.as_ref()
     }
