@@ -45,17 +45,7 @@ pub mod index_as_worktree_with_renames;
 #[cfg(feature = "worktree-rewrites")]
 pub use index_as_worktree_with_renames::function::index_as_worktree_with_renames;
 
-/// A stack for read-only checks of symbolic links in parent components, with a configurable Windows junction policy.
-///
-/// It can efficiently validate paths when these are queried in sort-order, which leads to each component
-/// to only be checked once.
-pub struct SymlinkCheck {
-    /// Supports querying additional information, like the stack root.
-    pub inner: gix_fs::Stack,
-    junctions: gix_fs::symlink::Junctions,
-}
-
-mod stack;
+pub use gix_fs::SymlinkCheck;
 
 /// A worktree entry whose status could not be determined.
 /// The enclosing [`gix_error::Exn`] retains the underlying cause.
