@@ -11,6 +11,8 @@ mod attributes;
 #[cfg(feature = "blame")]
 mod blame;
 mod branch;
+#[cfg(feature = "worktree-mutation")]
+mod checkout;
 #[cfg(feature = "dirwalk")]
 mod clean;
 pub(crate) mod config;
