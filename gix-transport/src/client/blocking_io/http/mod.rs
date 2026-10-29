@@ -600,7 +600,7 @@ impl<H: Http> blocking_io::Transport for Transport<H> {
             }
             slot @ None => slot.insert(StreamingPeekableIter::new(body, &[PacketLineRef::Flush], self.trace)),
         };
-        Ok(RequestWriter::new_from_bufread(
+        Ok(RequestWriter::new_from_bufread_with_send(
             post_body,
             Box::new(HeadersThenBody {
                 http: &self.http,
