@@ -473,11 +473,18 @@ impl LooseWalk<'_> {
             }
         };
         let buf = &mut self.buf;
-        let target = std::fs::File::open(entry.path)
-            .and_then(|mut f| {
+        let read = if entry.is_symlink
+            && let Some(contents) = file::find::symbolic_link_ref_contents(entry.path)
+        {
+            *buf = contents;
+            Ok(())
+        } else {
+            std::fs::File::open(entry.path).and_then(|mut f| {
                 buf.clear();
-                f.read_to_end(buf)
+                f.read_to_end(buf).map(|_| ())
             })
+        };
+        let target = read
             .or_raise(|| file::find::read_reference_error(entry.path))
             .and_then(|_| {
                 loose::Reference::decode_target(buf, self.object_hash).or_raise(|| {

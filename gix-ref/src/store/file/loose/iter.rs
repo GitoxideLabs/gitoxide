@@ -13,12 +13,13 @@ use crate::{BString, FullNameRef, file::iter::LooseThenPacked, store_impl::file}
 
 /// A loose reference discovered during traversal, before its contents are read.
 ///
-/// Both fields borrow from the walk's reusable buffers.
+/// The path and name borrow from the walk's reusable buffers.
 pub(in crate::store_impl::file) struct LoosePath<'a> {
     /// The full native filesystem path used to open the reference file.
     pub path: &'a Path,
     /// The validated, base-relative Git ref name with `/` separators.
     pub name: &'a FullNameRef,
+    pub is_symlink: bool,
 }
 
 /// A sorted walk over loose refs that lends paths until the next advance.
@@ -31,7 +32,7 @@ pub(in crate::store_impl::file) struct SortedLoosePaths {
 
     open_root: bool,
     path_has_ref: bool,
-    peeked: Option<io::Result<()>>,
+    peeked: Option<io::Result<bool>>,
     prefix: Option<BString>,
     suffix: Option<BString>,
     precompose_unicode: bool,
@@ -49,6 +50,7 @@ struct Entry {
     file_name: Range<usize>,
     sort_name: Range<usize>,
     is_dir: bool,
+    is_symlink: bool,
 }
 
 impl Directory {
@@ -66,7 +68,8 @@ impl Directory {
                 }
             };
             let is_dir = kind.is_dir();
-            if !is_dir && !kind.is_file() {
+            let is_symlink = kind.is_symlink();
+            if !is_dir && !kind.is_file() && !is_symlink {
                 continue;
             }
             let native_name = entry.file_name();
@@ -89,6 +92,7 @@ impl Directory {
                 file_name,
                 sort_name,
                 is_dir,
+                is_symlink,
             });
         }
         self.entries.sort_unstable_by(|a, b| {
@@ -150,16 +154,17 @@ impl SortedLoosePaths {
         self.peeked.as_ref().map(|entry| {
             entry
                 .as_ref()
-                .map(|()| FullNameRef::new_unchecked(self.name.as_bstr()))
+                .map(|_| FullNameRef::new_unchecked(self.name.as_bstr()))
                 .map_err(|_| ())
         })
     }
 
     pub fn take_peeked(&mut self) -> Option<io::Result<LoosePath<'_>>> {
         self.peeked.take().map(|entry| {
-            entry.map(|()| LoosePath {
+            entry.map(|is_symlink| LoosePath {
                 path: &self.path,
                 name: FullNameRef::new_unchecked(self.name.as_bstr()),
+                is_symlink,
             })
         })
     }
@@ -173,7 +178,7 @@ impl SortedLoosePaths {
         Ok(())
     }
 
-    fn advance(&mut self, skip_worktree_private: bool) -> Option<io::Result<()>> {
+    fn advance(&mut self, skip_worktree_private: bool) -> Option<io::Result<bool>> {
         if std::mem::take(&mut self.path_has_ref) {
             self.path.pop();
         }
@@ -224,7 +229,7 @@ impl SortedLoosePaths {
                 }
             } else {
                 self.path_has_ref = true;
-                return Some(Ok(()));
+                return Some(Ok(entry.is_symlink));
             }
         }
         None
