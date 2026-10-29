@@ -145,6 +145,7 @@ where
             shallow_file: "no shallow file required as we reject it to keep it simple".into(),
             shared_repository_permissions: gix::fs::SharedPermissions::Umask,
             shallow: &Default::default(),
+            filter: None,
             tags: Default::default(),
             unrequested_shallow_updates: gix::protocol::fetch::UnrequestedShallowUpdates::Reject,
         },
