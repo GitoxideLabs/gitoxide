@@ -44,6 +44,7 @@ pub struct PathList {
 }
 
 mod access;
+mod tree;
 
 ///
 pub mod init;
