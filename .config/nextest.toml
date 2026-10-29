@@ -102,6 +102,7 @@ not (
     | (package(=gix-command) & test(=prepare::tests::inherited_path_is_used_for_both_probing_and_execution))
     | (package(=gix-filter) & test(=driver::apply::spawn_failure_retains_command_metadata_and_io_cause))
     | (package(=gix-hook) & test(=launch_failure_stops_later_hooks_but_shell_exit_does_not))
+    | (package(=gix-hook) & test(=prepared_execution_preserves_streams_and_combined_write_order))
     | (package(=gix-hook) & test(=shell_fallback_is_limited_to_executable_format_errors))
     | (package(=gix-object) & test(=signature::sign::tests::missing_signing_program_is_reported_only_in_metadata))
     | (package(=gix-tix) & test(=edit::tests::editor_errors_keep_command_context_without_repeating_metadata))
