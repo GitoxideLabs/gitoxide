@@ -1927,6 +1927,7 @@ dependencies = [
  "gix-worktree",
  "insta",
  "pretty_assertions",
+ "regex",
  "regex-automata",
  "serde",
 ]
