@@ -15,7 +15,9 @@
 #![forbid(unsafe_code)]
 
 mod types;
-pub use types::{BlameEntry, BlamePathEntry, BlameRanges, Options, Outcome, PreviousRevision, Start, Statistics};
+pub use types::{
+    BlameEntry, BlamePathEntry, BlameRanges, Options, Outcome, PreviousOrigin, PreviousRevision, Start, Statistics,
+};
 
 mod file;
 pub use file::function::{CommitMetadata, file};
