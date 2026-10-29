@@ -2640,6 +2640,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "gix-regex"
+version = "0.1.0"
+
+[[package]]
 name = "gix-reqwest"
 version = "0.1.0"
 dependencies = [
