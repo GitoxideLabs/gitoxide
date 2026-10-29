@@ -40,6 +40,15 @@ impl Repository {
         output: impl Write,
         should_interrupt: &AtomicBool,
     ) -> Result<Outcome> {
+        self.write_pack_with_interrupt(object_ids, output, &|| should_interrupt.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn write_pack_with_interrupt(
+        &self,
+        object_ids: impl IntoIterator<Item = ObjectId>,
+        output: impl Write,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Outcome> {
         let object_hash = self.object_hash();
         let compression = self.pack_compression()?;
         let mut seen = gix_hashtable::HashSet::default();
@@ -90,8 +99,8 @@ impl Repository {
     }
 }
 
-fn check_interrupt(should_interrupt: &AtomicBool) -> Result<()> {
-    if should_interrupt.load(Ordering::Relaxed) {
+fn check_interrupt(should_interrupt: &(dyn Fn() -> bool + Sync)) -> Result<()> {
+    if should_interrupt() {
         bail!(message("Pack generation interrupted").cancelled());
     }
     Ok(())
