@@ -157,17 +157,17 @@ pub fn file(
     let mut diff_state = gix_diff::tree::State::default();
     let mut previous_revisions = BTreeMap::new();
     let mut previous_entry: Option<(ObjectId, Option<BString>, (ObjectId, EntryMode))> = None;
-    let mut deferred = Vec::new();
-    let mut paths_may_differ = hunks_to_blame.iter().any(|hunk| hunk.source_file_name.is_some());
     let mut blame_path = if options.debug_track_path {
         Some(Vec::new())
     } else {
         None
     };
 
-    'outer: while let Some(suspect) = queue.pop_value() {
+    let mut deferred_hunks = Vec::new();
+    'outer: loop {
+        hunks_to_blame.append(&mut deferred_hunks);
+        let Some(suspect) = queue.pop_value() else { break };
         stats.commits_traversed += 1;
-        hunks_to_blame.append(&mut deferred);
         if hunks_to_blame.is_empty() {
             break;
         }
@@ -183,31 +183,25 @@ pub fn file(
         let current_file_path = source_file_name.as_deref().map_or(file_path, BStr::new);
 
         let commit_time = commit_time(graph, &suspect)?;
+        // A commit can be reached through different source paths. Scope every transfer to this
+        // origin so it cannot rename or attribute hunks which arrived through another history.
+        deferred_hunks.extend(hunks_to_blame.extract_if(.., |hunk| {
+            !hunk.has_suspect(&suspect) || hunk.source_file_name != source_file_name
+        }));
+        if deferred_hunks.iter().any(|hunk| hunk.has_suspect(&suspect)) {
+            queue.insert(commit_time, suspect);
+        }
 
         if let Some(since) = options.since
             && commit_time < since.seconds
         {
-            if unblamed_to_out_is_done(&mut hunks_to_blame, &mut out, suspect) {
+            if unblamed_to_out_is_done(&mut hunks_to_blame, &mut out, suspect) && deferred_hunks.is_empty() {
                 break 'outer;
             }
 
             continue;
         }
 
-        // Two sides of a merge can reach the same commit through different files.
-        // Only apply this file's diff to its own hunks, and revisit the others separately.
-        if paths_may_differ {
-            // Once all paths agree, only a rewrite can make them diverge again.
-            paths_may_differ = false;
-            deferred.extend(hunks_to_blame.extract_if(.., |hunk| {
-                let different_path = hunk.source_file_name != source_file_name;
-                paths_may_differ |= different_path;
-                different_path && hunk.has_suspect(&suspect)
-            }));
-            if !deferred.is_empty() {
-                queue.insert(commit_time, suspect);
-            }
-        }
         let mut entry = previous_entry
             .take()
             .filter(|(id, path, _)| *id == suspect && *path == source_file_name)
@@ -219,19 +213,18 @@ pub fn file(
         };
 
         if parent_ids.is_empty() {
-            if unblamed_to_out_is_done(&mut hunks_to_blame, &mut out, suspect) && deferred.is_empty() {
-                if let Some(ref mut blame_path) = blame_path {
-                    let blame_path_entry = BlamePathEntry {
-                        source_file_path: current_file_path.to_owned(),
-                        previous_source_file_path: None,
-                        commit_id: suspect,
-                        blob_id: entry.map_or(gix_hash::Kind::shortest().null(), |(id, _)| id),
-                        previous_blob_id: gix_hash::Kind::shortest().null(),
-                        parent_index: 0,
-                    };
-                    blame_path.push(blame_path_entry);
-                }
-
+            let done = unblamed_to_out_is_done(&mut hunks_to_blame, &mut out, suspect);
+            if let Some(ref mut blame_path) = blame_path {
+                blame_path.push(BlamePathEntry {
+                    source_file_path: current_file_path.to_owned(),
+                    previous_source_file_path: None,
+                    commit_id: suspect,
+                    blob_id: entry.map_or(gix_hash::Kind::shortest().null(), |(id, _)| id),
+                    previous_blob_id: gix_hash::Kind::shortest().null(),
+                    parent_index: 0,
+                });
+            }
+            if done && deferred_hunks.is_empty() {
                 break 'outer;
             }
             continue;
@@ -365,7 +358,9 @@ pub fn file(
                         // Do nothing under the assumption that this always (or almost always)
                         // implies that the file comes from a different parent, compared to which
                         // it was modified, not added.
-                    } else if unblamed_to_out_is_done(&mut hunks_to_blame, &mut out, suspect) && deferred.is_empty() {
+                    } else if unblamed_to_out_is_done(&mut hunks_to_blame, &mut out, suspect)
+                        && deferred_hunks.is_empty()
+                    {
                         if let Some(ref mut blame_path) = blame_path {
                             let blame_path_entry = BlamePathEntry {
                                 source_file_path: current_file_path.to_owned(),
@@ -467,7 +462,6 @@ pub fn file(
                         };
                         blame_path.push(blame_path_entry);
                     }
-                    paths_may_differ = true;
                     previous_revision.get_or_insert((*parent_id, Some(source_location)));
                 }
             }
@@ -536,6 +530,7 @@ pub fn file(
         }
     }
 
+    hunks_to_blame.append(&mut deferred_hunks);
     debug_assert_eq!(
         hunks_to_blame,
         vec![],
