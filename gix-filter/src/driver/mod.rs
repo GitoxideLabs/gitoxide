@@ -74,6 +74,11 @@ pub struct State {
     pub(crate) fail_on_clean_filter_error: bool,
     /// The context to pass to spawned filter programs, with `worktree_dir` as their working directory if set.
     pub context: gix_command::Context,
+    /// Environment overrides for newly launched filters, without changing the current process.
+    ///
+    /// Repeated keys use their last value. Repository context takes precedence. Set these before
+    /// launching any filters: already running process filters retain their original environment.
+    pub environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 }
 
 /// Initialization
@@ -92,6 +97,7 @@ impl Clone for State {
         State {
             context: self.context.clone(),
             fail_on_clean_filter_error: self.fail_on_clean_filter_error,
+            environment: self.environment.clone(),
             ..Default::default()
         }
     }
