@@ -1,4 +1,4 @@
-//! An abstraction over [fetching a pack](mod@fetch) from the server.
+//! Abstractions for [fetching](mod@fetch) packs and [pushing](push::Request) reference updates.
 //!
 //! Generally, there is the following order of operations.
 //!
@@ -8,6 +8,7 @@
 //!     - [list references](ls_refs)
 //!          - create a mapping between refspecs and references
 //!     - receive a pack
+//! * alternatively, [send reference updates and a pack](push::Request) to receive-pack
 //!
 //! ## Feature Flags
 #![cfg_attr(
