@@ -15,6 +15,8 @@ pub struct Options<'a> {
     pub shallow: &'a Shallow,
     /// Describe how to handle tags when fetching.
     pub tags: Tags,
+    /// Omit blobs from the received graph, except explicitly requested blob tips.
+    pub filter: Option<Filter>,
     /// How to handle shallow updates from the remote when `shallow` is [`Shallow::NoChange`].
     pub unrequested_shallow_updates: UnrequestedShallowUpdates,
 }
@@ -30,6 +32,22 @@ pub enum UnrequestedShallowUpdates {
     KeepLocal,
     /// Apply the remote's shallow updates to the local boundary. Use only for a newly created clone.
     Accept,
+}
+
+/// Object selection for a partial fetch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Filter {
+    /// Receive commits and trees, omitting blobs unless explicitly wanted.
+    BlobNone,
+}
+
+impl Filter {
+    /// Return the Git protocol spelling of this filter.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BlobNone => "blob:none",
+        }
+    }
 }
 
 /// For use in [`crate::Handshake::prepare_lsrefs_or_extract_refmap()`] and [`fetch`](crate::fetch()).
