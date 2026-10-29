@@ -270,6 +270,7 @@ impl Store {
                 slots: Arc::new(slots),
             }),
             slot_limit,
+            next_pack_id: Default::default(),
             use_multi_pack_index,
             object_hash,
             loose_compression,
