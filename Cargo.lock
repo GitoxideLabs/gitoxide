@@ -2055,6 +2055,7 @@ name = "gix-fsck"
 version = "0.29.0"
 dependencies = [
  "bstr",
+ "gix-config",
  "gix-error",
  "gix-hash",
  "gix-hashtable",
