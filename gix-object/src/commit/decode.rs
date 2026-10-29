@@ -37,15 +37,16 @@ pub fn message<'a>(i: &mut &'a [u8]) -> Result<&'a BStr> {
 /// the final message parse fails, `i` may already have been advanced past
 /// earlier successfully parsed fields.
 pub fn commit<'a>(i: &mut &'a [u8], object_hash: gix_hash::Kind) -> Result<CommitRef<'a>> {
-    commit_with_signed_data(i, object_hash).map(|(commit, _)| commit)
+    commit_with_signed_data::<false>(i, object_hash).map(|(commit, _)| commit)
 }
 
-pub(super) fn commit_with_signed_data<'a>(
+pub(super) fn commit_with_signed_data<'a, const WITH_SIGNED_DATA: bool>(
     i: &mut &'a [u8],
     object_hash: gix_hash::Kind,
 ) -> Result<(CommitRef<'a>, Option<crate::signature::SignedData<'a>>)> {
     let data = *i;
-    let mut signature_range = None;
+    let mut signature_ranges = SmallVec::<[std::ops::Range<usize>; 2]>::new();
+    let mut has_signature = false;
     let tree = parse::header_field(i, b"tree", |value| parse::hex_hash(value, object_hash))?;
 
     let mut parents = SmallVec::new();
@@ -78,8 +79,15 @@ pub(super) fn commit_with_signed_data<'a>(
         let Ok((name, value)) = parse::any_header_field(i) else {
             break;
         };
-        if signature_range.is_none() && name == super::signature_field_name(object_hash) {
-            signature_range = Some(start..data.len() - i.len());
+        if WITH_SIGNED_DATA && super::is_signature_field(name) {
+            if name == super::signature_field_name(object_hash) {
+                gix_error::ensure!(
+                    !has_signature,
+                    gix_error::validation("Duplicate active commit signature header")
+                );
+                has_signature = true;
+            }
+            signature_ranges.push(start..data.len() - i.len());
         }
         extra_headers.push((name, value.unfold()));
     }
@@ -97,6 +105,8 @@ pub(super) fn commit_with_signed_data<'a>(
             message,
             extra_headers,
         },
-        signature_range.map(|range| crate::signature::SignedData::new(data, range)),
+        has_signature
+            .then(|| crate::signature::SignedData::excluding(data, signature_ranges))
+            .flatten(),
     ))
 }
