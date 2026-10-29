@@ -43,6 +43,7 @@ pub struct PathList {
 }
 
 mod access;
+mod tree;
 
 /// Configuration for [`State::prepare_icase_backing()`].
 pub mod accelerate {
