@@ -179,3 +179,6 @@ mod name {
         Ok(())
     }
 }
+
+#[cfg(feature = "blocking-network-client")]
+mod environment;
