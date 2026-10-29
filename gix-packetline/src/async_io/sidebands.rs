@@ -30,6 +30,7 @@ where
     /// The state of the line that `poll_fill_buf()` is waiting for, or `None` if it isn't waiting.
     partial_line: Option<PartialLine>,
     handle_progress: Option<F>,
+    raw_progress: bool,
     pos: usize,
     cap: usize,
 }
@@ -53,6 +54,7 @@ where
             parent,
             partial_line: None,
             handle_progress: None,
+            raw_progress: false,
             pos: 0,
             cap: 0,
         }
@@ -73,9 +75,17 @@ where
             parent,
             partial_line: None,
             handle_progress: Some(handle_progress),
+            raw_progress: false,
             pos: 0,
             cap: 0,
         }
+    }
+
+    /// Create a sideband reader forwarding packet payloads unchanged, including trailing newlines.
+    pub fn with_raw_progress_handler(parent: &'a mut StreamingPeekableIter<T>, handle_progress: F) -> Self {
+        let mut reader = Self::with_progress_handler(parent, handle_progress);
+        reader.raw_progress = true;
+        reader
     }
 
     /// Create a new instance without a progress handler.
@@ -84,6 +94,7 @@ where
             parent,
             partial_line: None,
             handle_progress: None,
+            raw_progress: false,
             pos: 0,
             cap: 0,
         }
@@ -104,6 +115,13 @@ where
     /// Set or unset the progress handler.
     pub fn set_progress_handler(&mut self, handle_progress: Option<F>) {
         self.handle_progress = handle_progress;
+        self.raw_progress = false;
+    }
+
+    /// Set a handler receiving unchanged progress/error payload bytes, including trailing newlines.
+    pub fn set_progress_handler_raw(&mut self, handle_progress: Option<F>) {
+        self.handle_progress = handle_progress;
+        self.raw_progress = true;
     }
 
     /// Effectively forwards to the parent [`StreamingPeekableIter::peek_line()`], allowing to see what would be returned
@@ -272,7 +290,8 @@ where
                     Next::Fill { ofs, cap } => break (ofs, cap),
                     Next::Progress { is_err, payload } => {
                         let handle_progress = this.handle_progress.as_mut().expect("progress handler is set");
-                        let text = TextRef::from(&this.parent.buf[payload]).0;
+                        let data = &this.parent.buf[payload];
+                        let text = if this.raw_progress { data } else { TextRef::from(data).0 };
                         if handle_progress(is_err, text).is_break() {
                             return Poll::Ready(Err(io::Error::other("interrupted by user")));
                         }
