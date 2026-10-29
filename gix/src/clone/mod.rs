@@ -93,6 +93,7 @@ pub mod with_revision {
 impl PrepareFetch {
     /// Create a new repository at `path` with `create_opts` which is ready to clone from `url`, possibly after making additional adjustments to
     /// configuration and settings.
+    /// Initialization honors template settings as described in [`ThreadSafeRepository::init_opts()`][crate::ThreadSafeRepository::init_opts()].
     ///
     /// Pass the original URL bytes: rewrite rules match this spelling, and clone saves it in the remote's config.
     /// A bare filesystem path is first made absolute without resolving symlinks for matching and saving.
