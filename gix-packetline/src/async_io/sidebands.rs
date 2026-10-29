@@ -254,6 +254,9 @@ fn next_action(line: ReadLineResult<'_>, decode_sidebands: bool) -> io::Result<N
         let data = line
             .as_slice()
             .ok_or_else(|| io::Error::other("encountered non-data line in a data-line only context"))?;
+        if data.is_empty() {
+            return Ok(Next::ReadLine);
+        }
         return Ok(Next::Fill {
             ofs: U16_HEX_BYTES,
             cap: data.len(),
