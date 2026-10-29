@@ -108,6 +108,8 @@ fn hash_path(id: &gix_hash::oid, root: &Path) -> PathBuf {
 mod find;
 ///
 pub mod iter;
+/// Prune unprotected loose objects by modification time.
+pub mod prune;
 ///
 pub mod verify;
 
