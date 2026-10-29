@@ -379,12 +379,6 @@ static GIT_CONFIG: &[Record] = &[
         ),
     },
     Record {
-        config: "init.templateDir",
-        usage: NotPlanned(
-            "'git' expects this dir to be a valid git dir - I'd find additive template dirs more interesting, or changes done afterwards procedurally. Maybe this needs a 'init_or_open' semantic to be really useful",
-        ),
-    },
-    Record {
         config: "sparse.expectFilesOutsideOfPatterns",
         usage: NotPlanned("TODO"),
     },
