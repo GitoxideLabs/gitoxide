@@ -72,7 +72,7 @@ fn bundled_msys_shell_preserves_positional_arguments() -> TestResult {
     let args = ["{first,second}", "'repo name'", r"C:\example directory\", r#"a"b"#];
     let expected = format!("<{}>", args.join("><"));
     for mode in ["glob", "noglob"] {
-        let output = gix_command::prepare(r#"printf '<%s>' "$@""#)
+        let output = gix_command::prepare("printf '<%s>'")
             .with_shell()
             .env("MSYS", mode)
             .args(args)
