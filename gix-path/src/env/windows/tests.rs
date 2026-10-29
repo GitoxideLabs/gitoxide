@@ -218,6 +218,30 @@ mod system_prefix {
     }
 
     #[test]
+    fn git_launcher_ignores_a_credential_manager_only_runtime_directory() -> gix_testtools::TestResult {
+        let root = ExePath::new();
+        let prefix = root.create_subdir("ucrt64");
+        for runtime in ["mingw64", "ucrt64"] {
+            std::fs::create_dir_all(root.path.join(runtime).join("bin"))?;
+        }
+        std::fs::File::create_new(root.path.join("mingw64/bin/git-credential-manager.exe"))?;
+        std::fs::File::create_new(prefix.join("bin/git.exe"))?;
+        let launcher = root.path.join("cmd/git.exe");
+        assert_eq!(
+            system_prefix_from_git_launcher(&launcher),
+            Some(prefix),
+            "the launcher belongs to the only runtime containing Git"
+        );
+        std::fs::File::create_new(root.path.join("mingw64/bin/git.exe"))?;
+        assert_eq!(
+            system_prefix_from_git_launcher(&launcher),
+            None,
+            "two real runtimes cannot be disambiguated from the launcher"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn git_launcher_must_be_absolute() {
         for executable in ["git.exe", "cmd/git.exe", "./cmd/git.exe"] {
             assert_eq!(
