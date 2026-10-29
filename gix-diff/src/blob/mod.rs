@@ -6,6 +6,9 @@ use bstr::BString;
 pub use imara_diff::*;
 
 pub mod unified_diff;
+
+/// Match source lines for the optional section shown after unified diff hunk headers.
+pub mod hunk_header;
 pub use unified_diff::impls::UnifiedDiff;
 
 /// Compute a diff with Git's slider heuristics to produce more intuitive diffs.
