@@ -176,6 +176,7 @@ impl RemoteDetached {
             fetch_specs: self.fetch_specs,
             fetch_tags: self.fetch_tags,
             command_environment: self.command_environment,
+            working_dir: self.working_dir,
             repo,
         }
     }
@@ -248,6 +249,7 @@ impl From<Remote<'_>> for RemoteDetached {
             fetch_specs,
             fetch_tags,
             command_environment,
+            working_dir,
             push_urls: _,
             push_specs: _,
             repo: _,
@@ -259,6 +261,7 @@ impl From<Remote<'_>> for RemoteDetached {
             fetch_specs,
             fetch_tags,
             command_environment,
+            working_dir,
         }
     }
 }
