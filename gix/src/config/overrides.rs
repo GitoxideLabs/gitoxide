@@ -21,12 +21,8 @@ pub(crate) fn append(
                 "{input:?} is not a valid configuration key. Examples are 'core.abbrev' or 'remote.origin.url'"
             ))
         })?;
-        let mut section = if source == gix_config::Source::Cli {
-            // An include must take effect between the assignments surrounding it.
-            file.new_section(key.section_name, key.subsection_name.map(BString::from))?
-        } else {
-            file.section_mut_or_create_new(key.section_name, key.subsection_name)?
-        };
+        // Preserve assignment order across sections so includes and ordered consumers see the original sequence.
+        let mut section = file.new_section(key.section_name, key.subsection_name.map(BString::from))?;
         let comment = make_comment(key_value);
         let value = value.map(ByteSlice::as_bstr);
         match comment {
