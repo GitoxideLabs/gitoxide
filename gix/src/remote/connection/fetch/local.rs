@@ -243,7 +243,6 @@ where
         );
     }
     let mut destination = remote.repo.clone();
-    destination.make_paths_absolute()?;
     destination.objects.ignore_replacements = true;
     if ref_map.refspecs.is_empty() && ref_map.extra_refspecs.is_empty() {
         bail!(message("Cannot fetch without any refspecs").validation());
@@ -300,7 +299,11 @@ where
         .collect();
     // Unshallow also completes known client boundaries outside the selected refs.
     if options.shallow == fetch::Shallow::undo() && source_shallow.is_empty() {
-        tips.extend(previous.iter().filter(|id| source.objects.exists(id)).copied());
+        for object_id in &previous {
+            if source.objects.exists(object_id)? {
+                tips.push(*object_id);
+            }
+        }
     }
     let (boundary, traversal_boundary) = boundary(
         source,
@@ -355,7 +358,15 @@ where
     }
     let mut pack = if !options.dry_run && !missing.is_empty() {
         progress.set_name("receiving objects".into());
-        Some(install_pack(source, &destination, &missing, progress, interrupt)?)
+        let outcome = install_pack(source, &destination, &missing, progress, interrupt)?;
+        let store = destination.objects.store_ref();
+        store.mark_disk_state_stale();
+        // Making the destination absolute can reopen its object store.
+        let caller_store = remote.repo.objects.store_ref();
+        if !std::ptr::eq(store, caller_store) {
+            caller_store.mark_disk_state_stale();
+        }
+        Some(outcome)
     } else {
         None
     };
@@ -583,6 +594,14 @@ where
             decode_limits: destination.objects.store_ref().decode_limits(),
             compression: destination.config.loose_compression,
             shared_repository_permissions: destination.config.shared_repository_permissions,
+            pack_sync_method: destination
+                .config
+                .fsync
+                .method_for(crate::config::fsync::Components::PACK),
+            index_sync_method: destination
+                .config
+                .fsync
+                .method_for(crate::config::fsync::Components::PACK_METADATA),
         },
     )
 }

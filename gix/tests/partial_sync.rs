@@ -38,7 +38,7 @@ fn blobless_protocol_fetch_and_hydration() -> TestResult {
             .connect(Direction::Fetch)?
             .prepare_fetch(gix::progress::Discard, Default::default())?
             .with_filter(Some(fetch::Filter::BlobNone))
-            .receive(gix::progress::Discard, &AtomicBool::default())?;
+            .receive(gix::progress::Discard, &|| false)?;
         assert!(
             matches!(outcome.status, fetch::Status::Change { .. }),
             "filtered fetch transfers a pack"
@@ -49,13 +49,13 @@ fn blobless_protocol_fetch_and_hydration() -> TestResult {
             .object()?
             .peel_to_commit()?;
         let blob_id = tip.tree()?.find_entry("value").expect("fixture value").object_id();
-        assert!(!repo.has_object(blob_id), "tip blob is omitted by protocol {protocol}");
+        assert!(!repo.has_object(blob_id)?, "tip blob is omitted by protocol {protocol}");
         remote.replace_refspecs([BString::from(blob_id.to_string())], Direction::Fetch)?;
         remote
             .connect(Direction::Fetch)?
             .prepare_fetch(gix::progress::Discard, Default::default())?
             .with_filter(Some(fetch::Filter::BlobNone))
-            .receive(gix::progress::Discard, &AtomicBool::default())?;
+            .receive(gix::progress::Discard, &|| false)?;
         assert_eq!(
             repo.find_blob(blob_id)?.data,
             b"tip value\n",
@@ -104,7 +104,7 @@ fn partial_clone_push_does_not_require_advertised_historical_blobs() -> TestResu
             .find_entry("value")
             .expect("value")
             .object_id();
-        assert!(!repo.has_object(old_blob), "historical value remains promised");
+        assert!(!repo.has_object(old_blob)?, "historical value remains promised");
         let signature = gix::actor::Signature {
             name: "Author".into(),
             email: "author@example.com".into(),
@@ -167,7 +167,7 @@ fn partial_clone_push_does_not_require_advertised_historical_blobs() -> TestResu
         let receiver = gix::open_opts(&receiver_path, gix::open::Options::isolated())?;
         assert_eq!(receiver.head_id()?, commit_id, "receiver advances");
         assert!(
-            !repo.has_object(old_blob),
+            !repo.has_object(old_blob)?,
             "publication did not hydrate historical data"
         );
         let invalid_tree = gix::objs::Tree {
@@ -256,7 +256,7 @@ fn unsupported_filter_falls_back_to_full_objects_like_git() -> TestResult {
             .connect(Direction::Fetch)?
             .prepare_fetch(gix::progress::Discard, Default::default())?
             .with_filter(Some(fetch::Filter::BlobNone))
-            .receive(gix::progress::Discard, &AtomicBool::default())?;
+            .receive(gix::progress::Discard, &|| false)?;
         let tip = repo
             .find_reference("refs/remotes/origin/main")?
             .into_fully_peeled_id()?

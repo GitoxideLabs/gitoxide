@@ -174,7 +174,7 @@ impl Transaction<'_, '_> {
                     // Git stages symbolic updates even at the same tip. Repeating a creation is a no-op.
                     let changed =
                         existing.target != *new || (is_symbolic && !matches!(expected, PreviousValue::MustNotExist));
-                    if store.write_reflog != WriteReflog::Disable && (changed || log.mode == RefLog::Only) {
+                    if store.write_reflog != WriteReflog::Disable {
                         change.previous_oid = store.reflog_oid(&existing.target).or_raise(|| {
                             Message::new("Could not resolve existing reference for reflog")
                                 .with("reference", change.update.name.as_bstr())

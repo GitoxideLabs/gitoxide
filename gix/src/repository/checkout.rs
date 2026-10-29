@@ -67,7 +67,7 @@ impl Repository {
         P::SubProgress: gix_utils::progress::NestedProgress + 'static,
     {
         interrupted(should_interrupt)?;
-        let repo = self.with_absolute_paths()?;
+        let repo = self;
         ensure!(
             !baseline.is_sparse() && !target.is_sparse() && !index.is_sparse(),
             unsupported("Checkout requires expanded sparse indexes")
@@ -85,7 +85,7 @@ impl Repository {
         let ignore_case = checkout_options.fs.ignore_case;
         for state in [baseline, &*target] {
             state.verify_entries()?;
-            let lookup = state.prepare_icase_backing();
+            let lookup = state.prepare_icase_backing(gix_index::accelerate::Mode::Eager);
             for entry in state.entries() {
                 ensure!(
                     entry.stage() == Stage::Unconflicted && !entry.flags.contains(Flags::INTENT_TO_ADD),
@@ -132,7 +132,7 @@ impl Repository {
             },
             None,
             &mut gix_pathspec::Search::from_specs([], None, workdir)?,
-            &mut |_, _, _, _| false,
+            &mut |_, _, _, _| Ok(()),
         )?;
         if options.overwrite_tracked {
             for (position, entry) in baseline.entries().iter().enumerate() {
@@ -265,7 +265,7 @@ impl Repository {
                 gix_status::index_as_worktree::traits::HashEq,
                 NoSubmodules,
                 &mut progress.add_child("checking worktree"),
-                should_interrupt,
+                || should_interrupt.load(Ordering::Relaxed),
                 crate::status::index_worktree::Options {
                     dirwalk_options: None,
                     ..Default::default()
@@ -278,7 +278,7 @@ impl Repository {
                 rela_path,
                 status,
                 ..
-            } = record
+            } = record?
             else {
                 unreachable!("directory walking and rewrites are disabled")
             };
@@ -322,7 +322,7 @@ impl Repository {
                             } else {
                                 entry.mode
                             };
-                            desired.mode == mode && desired.id == content_change.unwrap_or(entry.id)
+                            desired.mode == mode && Some(desired.id) == content_change.unwrap_or(Some(entry.id))
                         }),
                         StatusChange::SubmoduleModification(()) => true,
                         StatusChange::Type { .. } => false,
@@ -364,7 +364,7 @@ impl Repository {
         if let Some(path) = staging_conflict {
             bail!(conflict(path.as_bstr(), "An unrelated staged entry would be replaced"));
         }
-        let lookup = ignore_case.then(|| baseline.prepare_icase_backing());
+        let lookup = ignore_case.then(|| baseline.prepare_icase_backing(gix_index::accelerate::Mode::Lazy));
         let owned_entry = |path: &BStr| {
             baseline.entry_by_path(path).or_else(|| {
                 lookup
@@ -456,24 +456,49 @@ impl Repository {
                             .is_none_or(|position| target.entries()[position].mode != Mode::COMMIT)
                     })
             });
-            let mut collect = gix_dir::walk::delegate::Collect::default();
+            struct Collect<'a>(gix_dir::walk::delegate::Collect, &'a AtomicBool);
+            impl gix_dir::walk::Delegate for Collect<'_> {
+                fn should_interrupt(&self) -> bool {
+                    self.1.load(Ordering::Relaxed)
+                }
+
+                fn can_recurse(&mut self, _entry: gix_dir::EntryRef<'_>, default: bool) -> bool {
+                    default
+                }
+
+                fn emit(
+                    &mut self,
+                    entry: gix_dir::EntryRef<'_>,
+                    directory_status: Option<gix_dir::entry::Status>,
+                ) -> gix_dir::walk::Action {
+                    self.0.emit(entry, directory_status)
+                }
+            }
+            let mut collect = Collect(Default::default(), should_interrupt);
             repo.dirwalk(
                 &check,
                 obstructions.iter().map(|path| literal(path.as_bstr())),
-                should_interrupt,
                 repo.dirwalk_options()?
-                    .for_deletion(
-                        options
-                            .overwrite_ignored
-                            .then_some(gix_dir::walk::ForDeletionMode::FindRepositoriesInIgnoredDirectories),
-                    )
-                    .classify_untracked_bare_repositories(options.overwrite_ignored)
+                    .for_deletion(Some(
+                        gix_dir::walk::ForDeletionMode::FindRepositoriesInIgnoredDirectories,
+                    ))
+                    .emit_pruned(true)
                     .emit_tracked(true)
                     .emit_ignored(Some(gix_dir::walk::EmissionMode::Matching))
                     .emit_empty_directories(true),
                 &mut collect,
             )?;
-            for (entry, _) in collect.into_entries_by_path() {
+            let obstructions: BTreeSet<_> = obstructions
+                .iter()
+                .map(|path| path_key(path.as_bstr(), ignore_case))
+                .collect();
+            for (entry, _) in collect.0.into_entries_by_path() {
+                let path = path_key(entry.rela_path.as_bstr(), ignore_case);
+                if !obstructions.contains(path.as_bstr())
+                    && !parents(path.as_bstr()).any(|parent| obstructions.contains(parent))
+                {
+                    continue;
+                }
                 if entry.disk_kind == Some(gix_dir::entry::Kind::Directory) {
                     if entry.property == Some(gix_dir::entry::Property::EmptyDirectory)
                         && !retained_directories.contains(entry.rela_path.as_bstr())
@@ -540,7 +565,7 @@ impl Repository {
                 gix_status::index_as_worktree::traits::HashEq,
                 NoSubmodules,
                 &mut progress.add_child("checking target content"),
-                should_interrupt,
+                || should_interrupt.load(Ordering::Relaxed),
                 crate::status::index_worktree::Options {
                     dirwalk_options: None,
                     ..Default::default()
@@ -548,7 +573,7 @@ impl Repository {
             )?;
             for record in recorded.records {
                 if let gix_status::index_as_worktree_with_renames::Entry::Modification { rela_path, status, .. } =
-                    record
+                    record?
                 {
                     ensure!(
                         matches!(status, EntryStatus::NeedsUpdate(_))

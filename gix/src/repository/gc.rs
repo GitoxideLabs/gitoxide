@@ -167,7 +167,6 @@ impl Repository {
     fn run_gc(&self, options: Options, mode: Mode, should_interrupt: &AtomicBool) -> Result<MaintenanceOutcome> {
         check_interrupt(should_interrupt)?;
         let mut repo = self.clone();
-        repo.make_paths_absolute()?;
         repo.clear_namespace();
         repo.objects.ignore_replacements = true;
         if repo.config_snapshot().try_boolean("extensions.preciousObjects")? == Some(true) {
@@ -198,7 +197,7 @@ impl Repository {
             && SystemTime::now()
                 .duration_since(metadata.modified().or_error()?)
                 .unwrap_or_default()
-                <= Duration::from_secs(12 * 60 * 60)
+                <= Duration::from_hours(12)
         {
             bail!(message("Another garbage collector may be running (gc.pid exists)").retryable());
         }

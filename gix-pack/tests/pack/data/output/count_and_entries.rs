@@ -508,7 +508,7 @@ fn malformed_objects_are_errors_during_expansion() -> gix_testtools::TestResult 
                 &db,
                 &mut std::iter::once(Ok(object_id)),
                 &progress::Discard,
-                &AtomicBool::new(false),
+                &|| false,
                 mode,
             )
             .expect_err("malformed commit and tag headers must return errors instead of panicking");

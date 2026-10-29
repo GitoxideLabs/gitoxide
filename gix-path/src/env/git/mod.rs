@@ -52,7 +52,11 @@ fn config_paths_from_environment(
         })
     {
         let executable = directory.join(EXE_NAME);
-        let resolved = || crate::realpath_opts(&executable, current_dir, crate::realpath::MAX_SYMLINKS).ok();
+        let resolved = || {
+            crate::realpath::Options::default()
+                .resolve_relative(&executable, current_dir)
+                .ok()
+        };
         #[cfg(not(windows))]
         {
             // Preserve a package manager's stable symlink prefix before trying the versioned
@@ -82,7 +86,7 @@ fn config_paths_from_environment(
     #[cfg(unix)]
     if let Some(directory) = directories.iter().find(|directory| directory.join(EXE_NAME).is_file())
         && let Ok(executable) =
-            crate::realpath_opts(&directory.join(EXE_NAME), current_dir, crate::realpath::MAX_SYMLINKS)
+            crate::realpath::Options::default().resolve_relative(directory.join(EXE_NAME), current_dir)
         && let Some((config, is_system)) = platform::config_path_from_executable(&executable)
         && config.is_file()
     {

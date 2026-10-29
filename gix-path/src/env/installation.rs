@@ -34,7 +34,7 @@ pub fn core_dir_from_environment(
             {
                 return Some(core);
             }
-            if let Ok(resolved) = crate::realpath_opts(&executable, current_dir, crate::realpath::MAX_SYMLINKS)
+            if let Ok(resolved) = crate::realpath::Options::default().resolve_relative(&executable, current_dir)
                 && let Some(core) = resolved.parent().and_then(core_from_bin)
             {
                 return Some(core);

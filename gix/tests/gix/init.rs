@@ -545,7 +545,7 @@ mod templates {
             "implicit template values are preserved even for bare repositories"
         );
         let repo: gix::Repository = gix::clone::PrepareFetch::new(
-            bare.git_dir(),
+            gix::path::into_bstr(bare.git_dir())?,
             tmp.path().join("clone"),
             gix::create::Kind::WithWorktree,
             Default::default(),

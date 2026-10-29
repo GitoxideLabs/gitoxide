@@ -153,7 +153,8 @@ impl Store {
     ) -> Result {
         let Some(new_oid) = self.reflog_oid(new).or_raise(|| {
             Message::new("Could not resolve new reference for reflog").with("reference", edit.update.name.as_bstr())
-        })? else {
+        })?
+        else {
             return Ok(());
         };
         self.reflog_create_or_append(

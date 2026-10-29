@@ -33,7 +33,7 @@ fn checkout_updates_only_changed_paths_and_does_not_persist_the_index() -> TestR
     fs::write(workdir.join("same"), b"unstaged")?;
     fs::write(workdir.join("untracked"), b"keep")?;
     let mut on_disk = gix::index::File::from_state(current.clone(), repo.index_path());
-    on_disk.write(Default::default(), Default::default())?;
+    on_disk.write(Default::default(), Default::default(), None)?;
     let index_before = fs::read(repo.index_path())?;
 
     let out = checkout(
@@ -148,11 +148,17 @@ fn staged_changes_at_target_paths_match_git_read_tree() -> TestResult {
                 target.entries_mut()[0].id = repo.write_blob(b"old")?.detach();
                 target.entries_mut()[0].mode = Mode::FILE_EXECUTABLE;
             }
-            gix::index::File::from_state(target.clone(), repo.index_path())
-                .write(Default::default(), Default::default())?;
+            gix::index::File::from_state(target.clone(), repo.index_path()).write(
+                Default::default(),
+                Default::default(),
+                None,
+            )?;
             let target_tree_id = gix_testtools::git(workdir, "write-tree")?;
-            gix::index::File::from_state(baseline.clone(), repo.index_path())
-                .write(Default::default(), Default::default())?;
+            gix::index::File::from_state(baseline.clone(), repo.index_path()).write(
+                Default::default(),
+                Default::default(),
+                None,
+            )?;
             let baseline_tree_id = gix_testtools::git(workdir, "write-tree")?;
             gix_testtools::git(workdir, &format!("read-tree --reset -u {}", baseline_tree_id.trim()))?;
             let mut current = (*repo.open_index()?).clone();
@@ -211,8 +217,11 @@ fn staged_changes_at_target_paths_match_git_read_tree() -> TestResult {
             } else if case == "deleted-at-target" {
                 fs::remove_file(workdir.join("path"))?;
             }
-            gix::index::File::from_state(current.clone(), repo.index_path())
-                .write(Default::default(), Default::default())?;
+            gix::index::File::from_state(current.clone(), repo.index_path()).write(
+                Default::default(),
+                Default::default(),
+                None,
+            )?;
             if file_to_directory || directory_to_file {
                 // Structural checks in read-tree require refreshed stat data for clean target entries.
                 gix_testtools::git(workdir, "update-index --ignore-missing --refresh")?;
@@ -233,8 +242,11 @@ fn staged_changes_at_target_paths_match_git_read_tree() -> TestResult {
                 output.status.success()
             } else {
                 let success = checkout(&repo, &baseline, &mut target, &mut current, Options::default()).is_ok();
-                gix::index::File::from_state(current, repo.index_path())
-                    .write(Default::default(), Default::default())?;
+                gix::index::File::from_state(current, repo.index_path()).write(
+                    Default::default(),
+                    Default::default(),
+                    None,
+                )?;
                 success
             };
             let expected_success = already_target
@@ -325,7 +337,7 @@ fn refuses_dirty_untracked_and_ignored_blockers_before_any_writes() -> TestResul
             assert!(err.is_validation(), "the refusal identifies a worktree conflict: {err}");
             assert!(
                 err.downcast_any_ref::<gix::worktree::checkout::Conflict>().is_some(),
-                "a typed conflict identifies refusals before any worktree changes: {err}"
+                "a typed conflict identifies {kind} refusals before any worktree changes: {err}"
             );
             assert_eq!(
                 fs::read(workdir.join("a-delete"))?,
@@ -357,11 +369,17 @@ fn overwriting_ignored_obstructions_matches_git_read_tree() -> TestResult {
                     &[("path", "new")]
                 },
             )?;
-            gix::index::File::from_state(target.clone(), repo.index_path())
-                .write(Default::default(), Default::default())?;
+            gix::index::File::from_state(target.clone(), repo.index_path()).write(
+                Default::default(),
+                Default::default(),
+                None,
+            )?;
             let target_tree_id = gix_testtools::git(workdir, "write-tree")?;
-            gix::index::File::from_state(baseline.clone(), repo.index_path())
-                .write(Default::default(), Default::default())?;
+            gix::index::File::from_state(baseline.clone(), repo.index_path()).write(
+                Default::default(),
+                Default::default(),
+                None,
+            )?;
             let baseline_tree_id = gix_testtools::git(workdir, "write-tree")?;
             gix_testtools::git(workdir, &format!("read-tree --reset -u {}", baseline_tree_id.trim()))?;
             fs::write(workdir.join(".gitignore"), "path\nignored-elsewhere\n")?;
@@ -394,8 +412,11 @@ fn overwriting_ignored_obstructions_matches_git_read_tree() -> TestResult {
                         ..Default::default()
                     },
                 )?;
-                gix::index::File::from_state(current, repo.index_path())
-                    .write(Default::default(), Default::default())?;
+                gix::index::File::from_state(current, repo.index_path()).write(
+                    Default::default(),
+                    Default::default(),
+                    None,
+                )?;
             }
             snapshots.push(gix_testtools::repository::snapshot(workdir)?);
         }
@@ -960,7 +981,11 @@ fn checkout_rejects_unmaterialized_inputs_before_mutation_and_keeps_unrelated_co
                 target.entries_mut()[0].mode = Mode::DIR;
                 target.entries_mut()[0].flags = Flags::SKIP_WORKTREE | Flags::EXTENDED;
                 let path = repo.git_dir().join("sparse-index");
-                gix::index::File::from_state(target, path.clone()).write(Default::default(), Default::default())?;
+                gix::index::File::from_state(target, path.clone()).write(
+                    Default::default(),
+                    Default::default(),
+                    None,
+                )?;
                 target = (*gix::index::File::at(path, repo.object_hash(), false, Default::default())?).clone();
                 assert!(target.is_sparse(), "decoding recognizes the compressed sparse index");
             }
@@ -1106,11 +1131,17 @@ fn clean_transitions_match_git_read_tree() -> TestResult {
             } else if matches!(case, "submodule" | "directory-submodule") {
                 target.entries_mut()[0].mode = Mode::COMMIT;
             }
-            gix::index::File::from_state(target.clone(), repo.index_path())
-                .write(Default::default(), Default::default())?;
+            gix::index::File::from_state(target.clone(), repo.index_path()).write(
+                Default::default(),
+                Default::default(),
+                None,
+            )?;
             let target_tree_id = gix_testtools::git(workdir, "write-tree")?;
-            gix::index::File::from_state(baseline.clone(), repo.index_path())
-                .write(Default::default(), Default::default())?;
+            gix::index::File::from_state(baseline.clone(), repo.index_path()).write(
+                Default::default(),
+                Default::default(),
+                None,
+            )?;
             let baseline_tree_id = gix_testtools::git(workdir, "write-tree")?;
             gix_testtools::git(workdir, &format!("read-tree --reset -u {}", baseline_tree_id.trim()))?;
             fs::write(workdir.join("untracked"), b"keep")?;
@@ -1122,8 +1153,11 @@ fn clean_transitions_match_git_read_tree() -> TestResult {
             } else {
                 let mut current = baseline.clone();
                 checkout(&repo, &baseline, &mut target, &mut current, Options::default())?;
-                gix::index::File::from_state(current, repo.index_path())
-                    .write(Default::default(), Default::default())?;
+                gix::index::File::from_state(current, repo.index_path()).write(
+                    Default::default(),
+                    Default::default(),
+                    None,
+                )?;
             }
             snapshots.push(gix_testtools::repository::snapshot(workdir)?);
         }

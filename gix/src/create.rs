@@ -160,8 +160,15 @@ fn default_object_hash() -> Option<gix_hash::Kind> {
 /// in
 /// [metadata](gix_error::Error::metadata()).
 pub fn into(directory: impl Into<PathBuf>, kind: Kind, options: Options) -> Result<gix_discover::repository::Path> {
-    into_with_capabilities(directory, kind, options, SharedPermissions::Umask, Settings::default(), None)
-        .map(|(path, _, _)| path)
+    into_with_capabilities(
+        directory,
+        kind,
+        options,
+        SharedPermissions::Umask,
+        Settings::default(),
+        None,
+    )
+    .map(|(path, _, _)| path)
 }
 
 pub(crate) fn into_with_capabilities(

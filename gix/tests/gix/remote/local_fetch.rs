@@ -134,12 +134,19 @@ fn native_fetch_depth_and_unshallow_match_git_without_git_in_path() -> TestResul
 
 #[test]
 fn native_fetch_dry_run_and_pruning_match_git() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
     let fixture = gix::path::realpath(gix_testtools::scripted_fixture_read_only(
         "make_native_local_fetch_repo.sh",
     )?)?;
     let dir = gix_testtools::tempfile::tempdir()?;
     gix_testtools::git(dir.path(), "init --bare")?;
-    let local = repo(dir.path())?;
+    let _cwd = gix_testtools::set_current_dir(dir.path())?;
+    let local = gix::open_opts(
+        ".",
+        gix::open::Options::isolated().config_overrides(["gitoxide.objects.refreshAfter=60000"]),
+    )?;
     let result = fetch(
         &local,
         &fixture.join("source"),
@@ -150,12 +157,13 @@ fn native_fetch_dry_run_and_pruning_match_git() -> TestResult {
     )?;
     assert_eq!(result.ref_map.mappings.len(), 1);
     assert!(local.try_find_reference("refs/remotes/origin/main")?.is_none());
-    assert!(
-        !local
-            .objects
-            .exists(result.ref_map.mappings[0].remote.as_id().expect("born remote"))
-    );
+    let remote_id = result.ref_map.mappings[0].remote.as_id().expect("born remote");
+    assert!(!local.objects.exists(remote_id)?);
     fetch(&local, &fixture.join("source"), Default::default())?;
+    assert!(
+        local.objects.exists(remote_id)?,
+        "the caller's relative object store can see the fetched pack after an earlier miss"
+    );
     let mut remote = local
         .remote_at(gix::path::into_bstr(fixture.join("empty"))?)?
         .with_fetch_tags(gix::remote::fetch::Tags::None);
@@ -555,7 +563,7 @@ fn native_clone_preserves_legacy_metadata_without_decoding_it() -> TestResult {
             output.stderr.as_bstr()
         );
         let mut prepare = gix::clone::PrepareFetch::new(
-            fixture.join("source"),
+            gix::path::into_bstr(fixture.join("source"))?,
             &native,
             gix::create::Kind::WithWorktree,
             Default::default(),
@@ -564,9 +572,7 @@ fn native_clone_preserves_legacy_metadata_without_decoding_it() -> TestResult {
         if let Some(depth) = depth {
             prepare = prepare.with_shallow(gix::remote::fetch::Shallow::DepthAtRemote(depth.try_into()?));
         }
-        let destination = prepare
-            .fetch_only(gix::progress::Discard, &std::sync::atomic::AtomicBool::default())?
-            .0;
+        let destination = prepare.fetch_only(gix::progress::Discard, &|| false)?.0;
         let expected = repo(&expected)?;
         assert_eq!(destination.head_id()?.detach(), expected.head_id()?.detach());
         assert_eq!(
@@ -828,10 +834,9 @@ fn native_blobless_fetch_and_explicit_hydration_without_git_in_path() -> TestRes
     )?;
     assert_eq!(local.head_id().ok(), None, "fetch does not create local HEAD");
     assert!(local.find_commit(tip.id).is_ok(), "metadata commits are available");
-    assert!(
-        blobs.iter().all(|blob_id| !local.objects.exists(blob_id)),
-        "blobs are promised"
-    );
+    for blob_id in &blobs {
+        assert!(!local.objects.exists(blob_id)?, "blob {blob_id} is promised");
+    }
     assert!(
         matches!(outcome.status, gix::remote::fetch::Status::Change { .. }),
         "filtered fetch transfers a pack"
@@ -859,10 +864,12 @@ fn native_blobless_fetch_and_explicit_hydration_without_git_in_path() -> TestRes
         gix::progress::Discard,
         &std::sync::atomic::AtomicBool::default(),
     )?;
-    assert!(
-        blobs.iter().all(|blob_id| local.objects.exists(blob_id)),
-        "explicitly wanted blobs are hydrated"
-    );
+    for blob_id in &blobs {
+        assert!(
+            local.objects.exists(blob_id)?,
+            "explicitly wanted blob {blob_id} is hydrated"
+        );
+    }
     let missing_object_id = "f".repeat(local.object_hash().len_in_hex());
     remote.replace_refspecs([missing_object_id.as_str()], Direction::Fetch)?;
     assert!(
@@ -964,7 +971,7 @@ fn relative_deepening_preserves_merge_depth_and_unrelated_boundaries() -> TestRe
         let spec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
         let output = gix_testtools::git_command(&expected)
             .args(["fetch", "--no-tags", flag])
-            .arg(&source)
+            .arg(source)
             .arg(&spec)
             .output()?;
         assert!(

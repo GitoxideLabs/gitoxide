@@ -59,7 +59,6 @@ impl Repository {
         };
         check_interrupt()?;
         let mut repo = self.clone();
-        repo.make_paths_absolute()?;
         repo.objects.ignore_replacements = true;
         let mut excluded_objects = HashSet::default();
         let mut excluded_commits = Vec::new();
@@ -143,7 +142,7 @@ impl Repository {
                 &repo.objects,
                 &mut object_ids.into_iter().map(Ok),
                 &expansion_progress,
-                should_interrupt,
+                &|| should_interrupt.load(Ordering::Relaxed),
                 ObjectExpansion::TreeContents,
             )
             .map(|(counts, _)| counts)

@@ -66,10 +66,9 @@ impl Repository {
             Ok(())
         };
         check_interrupt()?;
-        let mut repo = self.clone();
-        repo.make_paths_absolute()?;
-        let mut objects = repo
+        let mut objects = self
             .objects
+            .clone()
             .into_arc()
             .or_raise(|| message("Could not prepare the pack object database"))?;
         objects.ignore_replacements = true;

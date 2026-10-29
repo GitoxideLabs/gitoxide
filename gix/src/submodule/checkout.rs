@@ -69,7 +69,7 @@ impl Submodule<'_> {
         )
         .or_raise(|| message("Could not lock the index for submodule restoration"))?;
         let mut config = repo.config_file_mut(repo.config_path(crate::config::Source::Local)?)?;
-        connect(&work_dir, repo.git_dir(), recreate_git_link, repo.realpath_options())?;
+        connect(&work_dir, repo.git_dir(), recreate_git_link, &repo)?;
         let work_dir = gix_path::realpath(&work_dir).or_error()?;
         let git_dir = gix_path::realpath(repo.git_dir()).or_error()?;
         config.set_raw_value(

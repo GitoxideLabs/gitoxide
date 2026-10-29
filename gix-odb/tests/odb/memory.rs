@@ -283,7 +283,7 @@ fn pack_lookup_retains_memory_and_delegates_disk_locations() -> gix_testtools::T
     let odb = gix_odb::memory::Proxy::new(objects, gix_hash::Kind::Sha1);
     let mut buf = Vec::new();
     let blob_id = odb.write_buf(gix_object::Kind::Blob, b"pack from memory")?;
-    assert!(odb.contains(&blob_id), "pack lookup sees in-memory writes");
+    assert!(odb.contains(&blob_id)?, "pack lookup sees in-memory writes");
     let (data, location) = gix_pack::Find::try_find(&odb, &blob_id, &mut buf)?.expect("memory object is available");
     assert_eq!(data.data, b"pack from memory", "pack lookup retains object bytes");
     assert!(location.is_none(), "memory objects have no pack location");

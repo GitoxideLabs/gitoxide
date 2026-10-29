@@ -97,7 +97,12 @@ impl Repository {
         attributes_source: gix_worktree::stack::state::attributes::Source,
         worktree_root: impl Into<std::path::PathBuf>,
     ) -> Result<AttributeStack<'_>> {
-        self.attributes_only_with_base(index, attributes_source, Some(worktree_root.into()), self.pattern_file_base())
+        self.attributes_only_with_base(
+            index,
+            attributes_source,
+            Some(worktree_root.into()),
+            self.pattern_file_base(),
+        )
     }
 
     #[cfg(feature = "attributes")]

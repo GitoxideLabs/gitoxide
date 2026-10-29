@@ -25,6 +25,7 @@ fn read_and_write_git_cruft_tables_for_both_hashes() -> TestResult {
         let old = gix_hash::ObjectId::from_hex(old.trim().as_bytes())?;
         let new = gix_hash::ObjectId::from_hex(new.trim().as_bytes())?;
         for (position, entry) in index.iter().enumerate() {
+            let entry = entry?;
             let expected = if entry.oid == old {
                 978_307_200
             } else {

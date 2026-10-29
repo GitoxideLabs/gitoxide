@@ -58,7 +58,7 @@ fn write_tree_orders_directories_and_skips_intent_to_add_and_removals() -> TestR
     state.sort_entries();
     let actual = state.write_tree(&objects, Default::default())?;
     let mut index = gix_index::File::from_state(state, workdir.join(".git/index"));
-    index.write(Default::default(), Default::default())?;
+    index.write(Default::default(), Default::default(), None)?;
     let expected = gix_testtools::git(workdir, "write-tree")?;
     assert_eq!(
         actual.to_string(),
@@ -126,7 +126,7 @@ fn write_tree_requires_objects_except_gitlinks() -> TestResult {
         state.dangerously_push_entry(Default::default(), missing_id, Flags::empty(), mode, "missing".into());
         let actual = state.write_tree(&objects, Default::default());
         let mut index = gix_index::File::from_state(state, workdir.join(".git/index"));
-        index.write(Default::default(), Default::default())?;
+        index.write(Default::default(), Default::default(), None)?;
         let git_succeeds = gix_testtools::run_git(workdir, &["write-tree"])?.success();
         assert_eq!(
             actual.is_ok(),

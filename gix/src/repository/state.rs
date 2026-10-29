@@ -61,7 +61,6 @@ impl crate::Repository {
     /// changes to merge state must be prevented by the caller. Other I/O failures may leave partial cleanup.
     pub fn clear_merge_state(&self) -> Result<()> {
         let mut repo = self.clone();
-        repo.make_paths_absolute()?;
         repo.clear_namespace();
         if let Some(autostash) = repo.try_find_reference("MERGE_AUTOSTASH")? {
             let stash_commit_id = match autostash.target() {
@@ -98,7 +97,6 @@ impl crate::Repository {
     /// and affects only this worktree. The caller must prevent concurrent changes to operation state.
     pub fn clear_operation_state(&self) -> Result<()> {
         let mut repo = self.clone();
-        repo.make_paths_absolute()?;
         repo.clear_namespace();
         for name in ["rebase-apply", "rebase-merge", "sequencer"] {
             let path = repo.git_dir().join(name);

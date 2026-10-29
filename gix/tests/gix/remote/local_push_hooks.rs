@@ -104,7 +104,7 @@ exit 1
         }
         let remote = gix::open_opts(destination.path(), gix::open::Options::isolated())?;
         assert!(
-            !remote.has_object(tip_id),
+            !remote.has_object(tip_id)?,
             "rejected quarantine never publishes incoming objects"
         );
         assert!(remote.try_find_reference("refs/heads/topic")?.is_none());

@@ -71,7 +71,7 @@ fn hard_reset_matches_git_for_dirty_staged_and_unmerged_indexes() -> TestResult 
                         }
                     }
                     index.sort_entries();
-                    index.write(Default::default(), Default::default())?;
+                    index.write(Default::default(), Default::default(), None)?;
                     fs::write(root.join("changed"), "conflict markers\n")?;
                 }
                 "missing-index" => fs::remove_file(repo.index_path())?,
@@ -99,7 +99,7 @@ fn hard_reset_matches_git_for_dirty_staged_and_unmerged_indexes() -> TestResult 
                         "submodule".into(),
                     );
                     index.sort_entries();
-                    index.write(Default::default(), Default::default())?;
+                    index.write(Default::default(), Default::default(), None)?;
                     if case == "gitlink-file" {
                         fs::write(root.join("submodule"), "preserved\n")?;
                     } else {
@@ -162,7 +162,7 @@ fn hard_reset_refuses_locked_or_sparse_indexes_before_changing_anything() -> Tes
                     .entry_mut_by_path_and_stage("same".into(), Stage::Unconflicted)
                     .expect("tracked")
                     .flags |= Flags::EXTENDED | Flags::SKIP_WORKTREE;
-                index.write(Default::default(), Default::default())?;
+                index.write(Default::default(), Default::default(), None)?;
             }
             "sparse-config" => {
                 repo.config_snapshot_mut()

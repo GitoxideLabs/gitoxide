@@ -28,9 +28,7 @@ impl crate::Repository {
     /// each reference's observed target in one transaction, so a preparation failure leaves them intact.
     /// Return the performed edits, or the proposed edits when [`Options::dry_run`] is enabled.
     pub fn prune_fetch_refs(&self, ref_map: &RefMap, options: Options) -> Result<Vec<RefEdit>> {
-        let mut repo = self.clone();
-        repo.make_paths_absolute()?;
-        let mut references = repo.references()?.all()?.collect::<Result<Vec<_>>>()?;
+        let mut references = self.references()?.all()?.collect::<Result<Vec<_>>>()?;
         references.retain(|reference| reference.target().try_id().is_some());
         let supplied_destinations: BTreeSet<_> = ref_map
             .mappings
@@ -47,7 +45,10 @@ impl crate::Repository {
             gix_refspec::MatchGroup::from_fetch_specs(ref_map.refspecs.iter().map(gix_refspec::RefSpec::to_ref))
                 .match_rhs(references.iter().map(|reference| gix_refspec::match_group::Item {
                     full_ref_name: reference.name().as_bstr(),
-                    target: reference.inner.target.try_id(),
+                    target: match reference.target() {
+                        gix_ref::TargetRef::Object(object_id) => Some(object_id),
+                        gix_ref::TargetRef::Symbolic(_) => None,
+                    },
                     object: None,
                 }));
         let stale_indices: BTreeSet<_> = reverse
@@ -61,7 +62,7 @@ impl crate::Repository {
             })
             .filter_map(|mapping| mapping.item_index)
             .collect();
-        let checked_out = repo.checked_out_branches()?;
+        let checked_out = self.checked_out_branches()?;
         let mut edits = Vec::with_capacity(stale_indices.len());
         for index in stale_indices {
             let reference = &references[index];
@@ -79,7 +80,7 @@ impl crate::Repository {
         if options.dry_run || edits.is_empty() {
             return Ok(edits);
         }
-        repo.edit_references_as(edits, None)
+        self.edit_references_as(edits, None)
             .or_raise(|| message("Could not prune stale fetch references"))
     }
 }

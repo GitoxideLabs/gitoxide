@@ -663,7 +663,10 @@ impl Platform {
                             res.rela_path
                         )
                     })?;
-                    args.extend([res.id.unwrap_or(object_hash.null_ref()).to_string().into(), res.mode.as_octal_str().to_string().into()]);
+                    args.extend([
+                        res.id.unwrap_or(object_hash.null_ref()).to_string().into(),
+                        res.mode.as_octal_str().to_string().into(),
+                    ]);
                     let tmp = tmp.close().or_raise(|| {
                         message!(
                             "Could not close tempfile for \"{}\" while preparing external diff command",

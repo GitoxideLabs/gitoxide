@@ -80,7 +80,12 @@ impl File {
             shared_repository_permissions,
             resolve_resource,
             &|p, d, c| {
-                gix_tempfile::writable_at_with_optional_permissions(p, d, c, default_permissions(shared_repository_permissions))
+                gix_tempfile::writable_at_with_optional_permissions(
+                    p,
+                    d,
+                    c,
+                    default_permissions(shared_repository_permissions),
+                )
             },
         )?;
         Ok(File {
@@ -129,7 +134,12 @@ impl Marker {
             shared_repository_permissions,
             &keep_resource,
             &|p, d, c| {
-                gix_tempfile::mark_at_with_optional_permissions(p, d, c, default_permissions(shared_repository_permissions))
+                gix_tempfile::mark_at_with_optional_permissions(
+                    p,
+                    d,
+                    c,
+                    default_permissions(shared_repository_permissions),
+                )
             },
         )?;
         Ok(Marker {

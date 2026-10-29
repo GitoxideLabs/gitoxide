@@ -509,8 +509,8 @@ impl Pipeline {
                                 &self.path,
                                 &self.worktree_filter.driver_state_mut().context,
                             )
-                                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?
-                                .expect("always get cmd if command is set"),
+                            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?
+                            .expect("always get cmd if command is set"),
                             tmp_file,
                         ))
                     })

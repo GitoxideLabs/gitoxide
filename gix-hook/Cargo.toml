@@ -19,10 +19,10 @@ sha256 = ["gix-config/sha256"]
 
 [dependencies]
 gix-error = { version = "^0.5.2", path = "../gix-error", features = ["bstr"] }
-gix-command = { version = "^0.12.1", path = "../gix-command" }
-gix-config = { version = "^0.63.0", path = "../gix-config" }
-gix-path = { version = "^0.14.1", path = "../gix-path" }
-gix-sec = { version = "^0.17.0", path = "../gix-sec" }
+gix-command = { version = "^0.13.0", path = "../gix-command" }
+gix-config = { version = "^0.64.0", path = "../gix-config" }
+gix-path = { version = "^0.15.0", path = "../gix-path" }
+gix-sec = { version = "^0.18.0", path = "../gix-sec" }
 bstr = { version = "1.12.0", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]

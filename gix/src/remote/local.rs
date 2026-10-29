@@ -36,7 +36,6 @@ pub(super) fn open(remote: &Remote<'_>) -> Result<Option<Repository>> {
     options.api_config_overrides.clear();
     options.cli_config_overrides.clear();
     let mut repo = crate::open_opts(gix_path::from_bstr(url.path)?.into_owned(), options)?;
-    repo.make_paths_absolute()?;
     apply_namespace(remote, &mut repo)?;
     repo.objects.ignore_replacements = true;
     Ok(Some(repo))

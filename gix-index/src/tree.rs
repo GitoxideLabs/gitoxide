@@ -80,7 +80,7 @@ impl State {
                 validation(format!("Invalid index object ID {} at '{path}'", entry.id))
             );
             ensure!(
-                kind == EntryKind::Commit || objects.exists(&entry.id),
+                kind == EntryKind::Commit || objects.exists(&entry.id)?,
                 validation(format!("Index object {} at '{path}' could not be found", entry.id))
             );
             if entry.flags.intersects(Flags::INTENT_TO_ADD | Flags::REMOVE) {

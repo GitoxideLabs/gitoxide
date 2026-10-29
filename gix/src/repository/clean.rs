@@ -16,8 +16,9 @@ impl crate::Repository {
     ///
     /// Tracked paths, precious entries, nested repositories (including bare ones and
     /// repositories inside ignored directories), the worktree root and the current directory are
-    /// retained. Ignored expendable entries are included only with `options.ignored`. Symlink targets
-    /// are never traversed or removed. Bare repositories and sparse indexes are unsupported.
+    /// retained. Special files such as sockets also protect their enclosing directories from removal.
+    /// Ignored expendable entries are included only with `options.ignored`. Symlink targets are never
+    /// traversed or removed. Bare repositories and sparse indexes are unsupported.
     ///
     /// Execution locks the index before reading it and holds the lock through deletion, without
     /// writing the index. Callers must prevent concurrent worktree modifications. Interruption and
@@ -30,7 +31,7 @@ impl crate::Repository {
     ) -> Result<Vec<gix_dir::Entry>> {
         let check = || should_interrupt.load(Ordering::Relaxed);
         ensure!(!check(), gix_error::cancelled("Worktree cleanup interrupted"));
-        let repo = self.with_absolute_paths()?;
+        let repo = self;
         repo.workdir()
             .ok_or_raise(|| unsupported("A working tree is required to clean"))?;
         let _lock = (!options.dry_run)
@@ -62,6 +63,7 @@ impl crate::Repository {
         }
         let clean = repo
             .clean()
+            .protect_indexed_paths()
             .ignored(options.ignored)
             .directories(options.directories)
             .should_interrupt(&check);

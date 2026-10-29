@@ -797,7 +797,7 @@ fn entry_mutations_invalidate_the_tree_cache() -> gix_testtools::TestResult {
             index.tree().is_none(),
             "mutation {operation} must discard the cached tree"
         );
-        index.write(Default::default(), Default::default())?;
+        index.write(Default::default(), Default::default(), None)?;
         gix_testtools::git(root, "fsck --cache --no-reflogs")?;
     }
     Ok(())
@@ -846,6 +846,7 @@ fn writing_mutated_entries_matches_git_write_tree() -> gix_testtools::TestResult
                 ..Default::default()
             },
             Default::default(),
+            None,
         )?;
         assert_eq!(
             gix_testtools::git(root, "write-tree")?,

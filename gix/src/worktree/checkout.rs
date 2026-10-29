@@ -95,7 +95,7 @@ impl Worktree<'_> {
             .or_raise(|| message("Could not validate the worktree link"))
         })?;
         let root_tree_id = repo.head_tree_id_or_empty()?.detach();
-        connect(work_dir, git_dir, recreate_git_link, repo.realpath_options())?;
+        connect(work_dir, git_dir, recreate_git_link, repo)?;
         crate::worktree::add::checkout_tree(repo, &root_tree_id, progress, should_interrupt, None)
     }
 }
@@ -145,7 +145,7 @@ pub(crate) fn connect(
     work_dir: &std::path::Path,
     git_dir: &std::path::Path,
     recreate_git_link: bool,
-    paths: gix_path::realpath::Options<'_>,
+    repo: &crate::Repository,
 ) -> Result<()> {
     use gix_error::{ResultExt, message};
     use std::fs;
@@ -159,8 +159,8 @@ pub(crate) fn connect(
             .open(&dot_git)
             .or_raise(|| message("Could not recreate the worktree link"))?;
         // Relative forward links work independently of the registration's original link style.
-        let git_dir = paths.resolve(git_dir)?;
-        let work_dir = paths.resolve(work_dir)?;
+        let git_dir = repo.realpath(git_dir)?;
+        let work_dir = repo.realpath(work_dir)?;
         let relative = relative_path(&git_dir, &work_dir);
         file.write_all(b"gitdir: ").or_error()?;
         file.write_all(gix_path::os_str_into_bstr(relative.as_os_str()).or_error()?)

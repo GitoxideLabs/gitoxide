@@ -560,11 +560,7 @@ mod add {
             // occupancy invariant here so their first commits cannot unexpectedly share a branch.
             let destination = work_dir.join("gix-rejected");
             let err = repo
-                .prepare_add_worktree(
-                    &destination,
-                    gix::worktree::add::Head::Unborn(branch(name)),
-                    &|| false,
-                )
+                .prepare_add_worktree(&destination, gix::worktree::add::Head::Unborn(branch(name)), &|| false)
                 .expect_err("unborn creation must not replace or share a branch");
             assert!(
                 err.is_conflict(),
@@ -2498,7 +2494,7 @@ mod remove {
             &destination,
             gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
             gix::progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
         )?;
         std::fs::write(destination.join("a"), b"modified tracked content")?;
         std::fs::create_dir(destination.join("nested"))?;
@@ -2506,7 +2502,7 @@ mod remove {
         let missing = repo.register_worktree(
             work_dir.join("missing"),
             gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
-            &AtomicBool::default(),
+            &|| false,
         )?;
         std::fs::remove_dir_all(missing.workdir().expect("linked checkout"))?;
 
@@ -2552,7 +2548,7 @@ mod remove {
         let linked = repo.register_worktree(
             &destination,
             gix::worktree::add::Head::Unborn("refs/custom/unborn".try_into()?),
-            &AtomicBool::default(),
+            &|| false,
         )?;
         let original_link = std::fs::read(destination.join(".git"))?;
         let proxy = repo.worktree_proxy_by_id("linked")?.expect("registered worktree");
@@ -2594,7 +2590,7 @@ mod remove {
             let linked = repo.register_worktree(
                 &destination,
                 gix::worktree::add::Head::Unborn("refs/custom/unborn".try_into()?),
-                &AtomicBool::default(),
+                &|| false,
             )?;
             if missing_directory {
                 std::fs::remove_dir_all(&destination)?;
