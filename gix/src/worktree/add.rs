@@ -179,7 +179,7 @@ impl crate::Repository {
         &self,
         destination: &Path,
         head: Head,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &dyn Fn() -> bool,
         preserve_contents: bool,
     ) -> Result<PrepareCheckout> {
         let repo = self.with_absolute_paths()?;

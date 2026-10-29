@@ -106,6 +106,9 @@ pub fn file(
         cache.clear_resource_cache();
         cache
     });
+    // Keep the debug check from replacing either side of the caller's last comparison.
+    #[cfg(debug_assertions)]
+    let mut verification_resource_cache = resource_cache.clone();
     let mut stats = Statistics::default();
     let (mut buf, mut buf2, mut buf3) = (Vec::new(), Vec::new(), Vec::new());
 
@@ -251,12 +254,13 @@ pub fn file(
         {
             let source_blob = diffable_blob(
                 &odb,
-                resource_cache,
+                &mut verification_resource_cache,
                 entry_id,
                 entry_mode.kind(),
                 current_file_path.as_ref(),
                 ResourceKind::NewOrDestination,
             )?;
+            verification_resource_cache.clear_resource_cache_keep_allocation();
             let mut source_interner = gix_diff::blob::Interner::new(source_blob.len() / 100);
             let source_lines_as_tokens: Vec<_> = tokens_for_diffing(&source_blob)
                 .tokenize()

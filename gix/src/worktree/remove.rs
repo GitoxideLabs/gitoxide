@@ -72,10 +72,12 @@ impl Target<'_> {
         let Target { proxy, base, .. } = self;
         let work_dir = proxy.parent.current_dir().join(base);
         let git_dir = proxy.parent.current_dir().join(proxy.git_dir());
-        if force != Force::OverrideLock && proxy.is_locked() {
+        if force != Force::OverrideLock
+            && let Some(reason) = proxy.lock_reason()?
+        {
             bail!(Error::Locked {
                 path: work_dir,
-                reason: proxy.lock_reason()
+                reason: Some(reason),
             });
         }
         if force == Force::Never {
@@ -90,7 +92,7 @@ impl Target<'_> {
         let dot_git = work_dir.join(gix_discover::DOT_GIT_DIR);
         match std::fs::symlink_metadata(&dot_git) {
             Ok(_) => {
-                validate_backlink(&work_dir, &git_dir, proxy.parent.config.ignore_case)?;
+                validate_backlink(proxy.parent, &dot_git, &git_dir)?;
                 std::fs::remove_file(&dot_git)
                     .or_raise(|| message("Could not remove the linked worktree .git file"))?;
             }
@@ -179,16 +181,7 @@ impl Target<'_> {
                 bail!(err.and_raise(message("Could not read the location of a linked worktree")));
             }
             Ok(_) => {
-                let path = work_dir.join(gix_discover::DOT_GIT_DIR);
-                super::gitfile::validate(proxy.parent, &path, &git_dir, |expected, actual| {
-                    Error::BacklinkMismatch {
-                        path: path.clone(),
-                        expected,
-                        actual,
-                    }
-                    .raise()
-                })
-                .or_raise(|| message!("Could not validate the .git file at \"{}\"", path.display()))?;
+                validate_backlink(proxy.parent, &work_dir.join(gix_discover::DOT_GIT_DIR), &git_dir)?;
                 if force == Force::Never {
                     let linked_repo = proxy
                         .into_repo_with_possibly_inaccessible_worktree()
@@ -480,6 +473,18 @@ fn resolve<'repo>(repo: &'repo crate::Repository, target: &Path) -> Result<Targe
         }
         .raise()),
     }
+}
+
+fn validate_backlink(repo: &crate::Repository, path: &Path, git_dir: &Path) -> Result<()> {
+    super::gitfile::validate(repo, path, git_dir, |expected, actual| {
+        Error::BacklinkMismatch {
+            path: path.to_owned(),
+            expected,
+            actual,
+        }
+        .raise()
+    })
+    .or_raise(|| message!("Could not validate the .git file at \"{}\"", path.display()))
 }
 
 pub(super) fn path_eq(left: &Path, right: &Path, ignore_case: bool) -> bool {

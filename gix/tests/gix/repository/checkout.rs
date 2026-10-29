@@ -325,7 +325,7 @@ fn refuses_dirty_untracked_and_ignored_blockers_before_any_writes() -> TestResul
             assert!(err.is_validation(), "the refusal identifies a worktree conflict: {err}");
             assert!(
                 err.downcast_any_ref::<gix::worktree::checkout::Conflict>().is_some(),
-                "a typed conflict identifies refusals before any worktree changes: {err}"
+                "a typed conflict identifies {kind} refusals before any worktree changes: {err}"
             );
             assert_eq!(
                 fs::read(workdir.join("a-delete"))?,

@@ -1,4 +1,9 @@
-use std::{collections::BTreeSet, fs, io::Write, sync::atomic::AtomicBool};
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::Write,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use crate::{
     Repository, Result,
@@ -139,8 +144,15 @@ impl Repository {
             options.clone(),
         )?;
         options.overwrite_existing = true;
-        let outcome =
-            gix_worktree_state::checkout(&mut index, workdir, objects, &files, &bytes, should_interrupt, options)?;
+        let outcome = gix_worktree_state::checkout(
+            &mut index,
+            workdir,
+            objects,
+            &files,
+            &bytes,
+            &|| should_interrupt.load(Ordering::Relaxed),
+            options,
+        )?;
         interrupted(should_interrupt)?;
         ensure!(
             outcome.errors.is_empty()

@@ -142,7 +142,7 @@ fn receive_fsck_policy_matches_git_without_weakening_connectivity() -> TestResul
             let receiver = gix::open_opts(destination.path(), gix::open::Options::isolated())?;
             assert_eq!(receiver.try_find_reference("refs/heads/topic")?.is_some(), accepted);
             assert_eq!(
-                receiver.has_object(tip_id),
+                receiver.has_object(tip_id)?,
                 accepted,
                 "rejected incoming objects remain quarantined: {case}"
             );
@@ -285,7 +285,7 @@ fn fsck_skip_list_does_not_allow_missing_connectivity() -> TestResult {
         let receiver = gix::open_opts(destination.path(), gix::open::Options::isolated())?;
         assert!(receiver.try_find_reference("refs/heads/topic")?.is_none());
         assert!(
-            !receiver.has_object(tip_id),
+            !receiver.has_object(tip_id)?,
             "incomplete incoming graphs are never migrated"
         );
     }
@@ -327,8 +327,8 @@ fn fsck_rejection_precedes_hooks_and_quarantine_migration() -> TestResult {
             "fsck finishes before pre-receive"
         );
         let receiver = gix::open_opts(destination.path(), gix::open::Options::isolated())?;
-        assert!(!receiver.has_object(tip_id));
-        assert!(!receiver.has_object(tree_id));
+        assert!(!receiver.has_object(tip_id)?);
+        assert!(!receiver.has_object(tree_id)?);
         assert!(
             !std::fs::read_dir(destination.path().join("objects"))?
                 .any(|entry| entry.is_ok_and(|entry| entry.file_name().to_string_lossy().starts_with("incoming-"))),
@@ -399,7 +399,7 @@ fn dry_run_does_not_load_the_receivers_fsck_skip_lists() -> TestResult {
         }
         let receiver = gix::open_opts(destination.path(), gix::open::Options::isolated())?;
         assert!(receiver.try_find_reference("refs/heads/topic")?.is_none());
-        assert!(!receiver.has_object(tip_id));
+        assert!(!receiver.has_object(tip_id)?);
     }
     Ok(())
 }
@@ -462,7 +462,7 @@ fn skip_lists_accumulate_and_any_fsck_error_rejects_all_commands() -> TestResult
             let receiver = gix::open_opts(destination.path(), gix::open::Options::isolated())?;
             assert_eq!(receiver.try_find_reference("refs/heads/valid")?.is_some(), accepted);
             assert_eq!(receiver.try_find_reference("refs/heads/legacy")?.is_some(), accepted);
-            assert_eq!(receiver.has_object(tip_id), accepted);
+            assert_eq!(receiver.has_object(tip_id)?, accepted);
         }
     }
     Ok(())
@@ -603,7 +603,7 @@ fn incomplete_pushes_preserve_shallow_receiver_integrity() -> TestResult {
             .args(["update-ref", "refs/heads/shallow", &shallow_id.to_string()])
             .output()?;
         assert!(output.status.success());
-        assert!(!receiver.has_object(parent_id));
+        assert!(!receiver.has_object(parent_id)?);
         if native {
             let (result, _) = push(&source, destination.path(), parent_id);
             result.expect_err(
@@ -620,7 +620,7 @@ fn incomplete_pushes_preserve_shallow_receiver_integrity() -> TestResult {
         let receiver = gix::open_opts(destination.path(), gix::open::Options::isolated())?;
         assert!(receiver.try_find_reference("refs/heads/topic")?.is_none());
         assert!(
-            !receiver.has_object(parent_id),
+            !receiver.has_object(parent_id)?,
             "an incomplete push does not publish an object or reference"
         );
         assert_eq!(
