@@ -230,6 +230,7 @@ impl From<Remote<'_>> for RemoteDetached {
             url_push_aliases: _,
             fetch_specs,
             fetch_tags,
+            command_environment,
             push_urls: _,
             push_specs: _,
             repo: _,
@@ -240,6 +241,7 @@ impl From<Remote<'_>> for RemoteDetached {
             urls,
             fetch_specs,
             fetch_tags,
+            command_environment,
         }
     }
 }
