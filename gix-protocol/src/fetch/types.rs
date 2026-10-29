@@ -16,6 +16,7 @@ pub struct Options<'a> {
     /// Describe how to handle tags when fetching.
     pub tags: Tags,
     /// Omit blobs from the received graph, except explicitly requested blob tips.
+    /// Servers without filter support send the complete selection instead.
     pub filter: Option<Filter>,
     /// How to handle shallow updates from the remote when `shallow` is [`Shallow::NoChange`].
     pub unrequested_shallow_updates: UnrequestedShallowUpdates,
