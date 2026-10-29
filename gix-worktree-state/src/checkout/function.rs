@@ -10,6 +10,12 @@ use gix_worktree::{Stack, stack};
 
 use crate::checkout::{chunk, entry};
 
+pub(super) enum Selection<'a> {
+    All,
+    Paths(&'a BTreeSet<&'a BStr>),
+    Entries(&'a [usize]),
+}
+
 /// Checkout the entire `index` into `dir`, and resolve objects found in index entries with `objects` to write their content to their
 /// respective path in `dir`.
 /// Use `files` to count each fully checked out file, and count the amount written `bytes`. If `should_interrupt` returns `true`, the
@@ -57,29 +63,29 @@ where
     let res = checkout_inner(
         index,
         &paths,
+        selected.map_or(Selection::All, Selection::Paths),
         dir,
         objects,
         files,
         bytes,
         should_interrupt,
         options,
-        selected,
     );
     index.return_path_backing(paths);
     res
 }
 
 #[expect(clippy::too_many_arguments)]
-fn checkout_inner<Find>(
+pub(super) fn checkout_inner<Find>(
     index: &mut gix_index::State,
     paths: &gix_index::PathStorage,
+    selection: Selection<'_>,
     dir: impl Into<std::path::PathBuf>,
     objects: Find,
     files: &dyn gix_utils::progress::Count,
     bytes: &dyn gix_utils::progress::Count,
     should_interrupt: &(dyn Fn() -> bool + Sync),
     mut options: crate::checkout::Options,
-    selected: Option<&BTreeSet<&BStr>>,
 ) -> Result<crate::checkout::Outcome>
 where
     Find: gix_object::Find + Send + Clone,
@@ -89,7 +95,12 @@ where
     let dir = dir.into();
     let (chunk_size, thread_limit, num_threads) = gix_parallel::optimize_chunk_size_and_thread_limit(
         100,
-        selected.map_or_else(|| index.entries().len(), BTreeSet::len).into(),
+        match selection {
+            Selection::All => index.entries().len(),
+            Selection::Paths(paths) => paths.len(),
+            Selection::Entries(entries) => entries.len(),
+        }
+        .into(),
         options.thread_limit(),
         None,
     );
@@ -105,7 +116,7 @@ where
         index,
         paths,
     );
-    if !options.destination_is_initially_empty && selected.is_none() {
+    if !options.destination_is_initially_empty && !matches!(selection, Selection::Paths(_)) {
         path_cache.enable_terminal_symlink_check();
     }
     let mut ctx = chunk::Context {
@@ -115,15 +126,25 @@ where
         filters: options.filters,
         objects,
     };
-    if selected.is_some() {
+    if matches!(selection, Selection::Paths(_)) {
         ctx.options.overwrite = entry::Overwrite::Files;
     }
-    let entries_with_paths = index.entries_mut_with_paths_in(paths).filter(|(entry, path)| {
-        selected
-            .is_none_or(|selected| entry.stage() == gix_index::entry::Stage::Unconflicted && selected.contains(path))
-    });
-    let entries_with_paths = interrupt::Iter::new(entries_with_paths, should_interrupt);
-
+    let entries_with_paths = interrupt::Iter::new(
+        index
+            .entries_mut_with_paths_in(paths)
+            .enumerate()
+            .filter_map(|(position, (entry, path))| {
+                let selected = match selection {
+                    Selection::All => true,
+                    Selection::Paths(paths) => {
+                        entry.stage() == gix_index::entry::Stage::Unconflicted && paths.contains(path)
+                    }
+                    Selection::Entries(entries) => entries.binary_search(&position).is_ok(),
+                };
+                selected.then_some((entry, path))
+            }),
+        should_interrupt,
+    );
     let chunk::Outcome {
         mut collisions,
         mut errors,
