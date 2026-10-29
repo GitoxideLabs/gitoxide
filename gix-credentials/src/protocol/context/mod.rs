@@ -119,7 +119,7 @@ mod access {
         /// Compute a prompt to obtain the given value, omitting an empty username from the displayed URL.
         pub fn to_prompt(&self, field: &str) -> String {
             match self.to_url_with_username(self.username.as_deref().filter(|user| !user.is_empty())) {
-                Some(url) => format!("{field} for {url}: "),
+                Some(url) => format!("{field} for '{url}': "),
                 None => format!("{field}: "),
             }
         }

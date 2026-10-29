@@ -197,7 +197,7 @@ mod to_prompt {
             username: Some(String::new()),
             ..Default::default()
         };
-        assert_eq!(ctx.to_prompt("Password"), "Password for https://host: ");
+        assert_eq!(ctx.to_prompt("Password"), "Password for 'https://host': ");
         assert_eq!(ctx.to_url().expect("the context has a protocol"), "https://@host");
     }
 
@@ -210,7 +210,7 @@ mod to_prompt {
                 ..Default::default()
             }
             .to_prompt("Password"),
-            "Password for https://host: "
+            "Password for 'https://host': "
         );
     }
 }
