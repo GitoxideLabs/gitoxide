@@ -401,17 +401,22 @@ fn install_pack(
         gix_tempfile::AutoRemove::Tempfile,
     )
     .or_raise(|| message("Could not create temporary generated pack"))?;
-    repo.write_pack(object_ids.iter().copied(), &mut file, interrupt)?;
+    repo.write_pack(
+        object_ids.iter().copied(),
+        &mut file,
+        crate::progress::Discard,
+        interrupt,
+    )?;
     file.rewind().or_error()?;
     let outcome = gix_pack::Bundle::write_to_directory(
         &mut io::BufReader::new(file),
         Some(directory),
         &mut crate::progress::Discard,
-        interrupt,
+        &|| interrupt.load(Ordering::Relaxed),
         None::<&Repository>,
         repo.object_hash(),
         gix_pack::bundle::write::Options {
-            alloc_limit_bytes: repo.config.alloc_limit_bytes,
+            decode_limits: repo.objects.store_ref().decode_limits(),
             ..Default::default()
         },
     )?;
