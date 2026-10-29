@@ -58,6 +58,8 @@ pub fn main() -> Result<()> {
     let config_overrides = args.config;
     let repository = args.repository;
     let repository_path = repository.clone();
+    #[cfg(unix)]
+    let cache_daemon = super::credential_cache::launcher(&config_overrides.values)?;
     enum Mode {
         Strict,
         StrictWithGitInstallConfig,
@@ -67,6 +69,8 @@ pub fn main() -> Result<()> {
 
     let repository = {
         let config_overrides = config_overrides.clone();
+        #[cfg(unix)]
+        let cache_daemon = cache_daemon.clone();
         move |mode: Mode| -> Result<gix::Repository> {
             let strict_toggle = matches!(mode, Mode::Strict | Mode::StrictWithGitInstallConfig) || args.strict;
             let git_installation = matches!(
@@ -75,6 +79,10 @@ pub fn main() -> Result<()> {
             );
             let configure_open_options = |options: gix::open::Options| {
                 let mut options = options.strict_config(strict_toggle);
+                #[cfg(unix)]
+                {
+                    options = options.credential_cache_daemon(cache_daemon.clone());
+                }
                 options.permissions.config.git_binary = git_installation;
                 options.permissions.attributes.git_binary = git_installation;
                 config_overrides.apply(options)
@@ -114,7 +122,13 @@ pub fn main() -> Result<()> {
     let config = config_overrides.values;
     let auto_verbose = !args.no_verbose;
 
-    gix::interrupt::init_handler_default(1)?;
+    #[cfg(unix)]
+    let is_cache_daemon = matches!(&cmd, Subcommands::CredentialCacheDaemon(_));
+    #[cfg(not(unix))]
+    let is_cache_daemon = false;
+    if !is_cache_daemon {
+        gix::interrupt::init_handler_default(1)?;
+    }
     let should_interrupt = gix::interrupt::is_triggered;
 
     match cmd {
@@ -580,6 +594,8 @@ pub fn main() -> Result<()> {
                 ref_name,
                 revision,
                 shallow: shallow.into(),
+                #[cfg(unix)]
+                cache_daemon: Some(cache_daemon),
             };
             prepare_and_run(
                 "clone",
@@ -628,8 +644,20 @@ pub fn main() -> Result<()> {
                     credential::Subcommands::Approve => gix::credentials::program::main::Action::Store,
                     credential::Subcommands::Reject => gix::credentials::program::main::Action::Erase,
                 },
+                core::repository::credential::Options {
+                    config,
+                    #[cfg(unix)]
+                    cache_daemon: Some(cache_daemon),
+                },
             )
         }),
+        #[cfg(unix)]
+        Subcommands::CredentialCache(options) => super::credential_cache::client(options, &cache_daemon),
+        #[cfg(unix)]
+        Subcommands::CredentialCacheDaemon(options) => {
+            let config = gix::config(None, &gix::open::Options::default().cli_overrides(config))?;
+            super::credential_cache::daemon(options, &config)
+        }
         #[cfg(any(feature = "gitoxide-core-async-client", feature = "gitoxide-core-blocking-client"))]
         Subcommands::Remote(crate::plumbing::options::remote::Platform {
             name,
