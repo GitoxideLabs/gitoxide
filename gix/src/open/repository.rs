@@ -243,6 +243,8 @@ impl ThreadSafeRepository {
             use_repository_local_environment,
             current_dir: _,
             reload_worktree: _,
+            #[cfg(all(unix, feature = "credentials"))]
+            credential_cache_daemon: _,
         } = options;
         let mut git_dir_trust = git_dir_trust.expect("trust must be determined by now");
         if bail_if_untrusted && matches!(git_dir_trust, RepositoryTrust::Enforced(Trust::Reduced)) {
