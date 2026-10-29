@@ -11,6 +11,7 @@ impl Worktree<'_> {
     /// or a previous checkout.
     /// Missing directories and links are recreated, including relative registrations.
     /// Main worktrees are rejected. Callers must prevent concurrent changes to the destination.
+    /// An unborn HEAD creates an empty index without writing tracked files.
     /// The destination's sparse-checkout configuration and patterns are applied to a full index before checkout.
     ///
     /// Before checking out files, this may create and remove a temporary symlink in the worktree to probe
@@ -74,7 +75,7 @@ impl Worktree<'_> {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
             Err(err) => bail!(err.and_raise(message("Could not inspect the worktree link"))),
         };
-        let root_tree_id = repo.head_tree_id()?.detach();
+        let root_tree_id = repo.head_tree_id_or_empty()?.detach();
         fs::create_dir_all(work_dir).or_raise(|| message("Could not create the initial checkout destination"))?;
         if recreate_git_link {
             use std::io::Write;
