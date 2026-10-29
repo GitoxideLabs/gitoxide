@@ -428,6 +428,14 @@ fn size_in_memory() {
     } else {
         1544
     };
+    // The related-repository callback in `open::Options` brings the limit to 1512 bytes.
+    // A Unix credential-cache launcher occupies one pointer in `open::Options`.
+    let limit = limit
+        + if cfg!(all(unix, feature = "credentials")) {
+            std::mem::size_of::<usize>()
+        } else {
+            0
+        };
     assert!(
         actual_size <= limit,
         "size of Repository shouldn't change without us noticing, it's meant to be cloned: should have been at most {limit:?}, was {actual_size}"
