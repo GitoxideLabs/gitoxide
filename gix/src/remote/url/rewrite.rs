@@ -92,8 +92,7 @@ impl Rewrite {
             rewritten.extend_from_slice(&url[len..]);
             gix_url::parse(&rewritten).or_raise(|| {
                 let kind = error_kind.as_str();
-                let url = rewritten.as_bstr();
-                gix_error::message!("The rewritten {kind} url {url:?} failed to parse")
+                gix_error::message!("The rewritten {kind} URL failed to parse")
             })
         })
         .transpose()
