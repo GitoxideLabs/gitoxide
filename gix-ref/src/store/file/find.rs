@@ -244,6 +244,14 @@ impl file::Store {
         let content_buf = match self.ref_contents(full_name) {
             Ok(content_buf) => content_buf,
             Err(err) if err.kind() == io::ErrorKind::NotADirectory => return Ok(None),
+            Err(err)
+                if cfg!(windows)
+                    && err.kind() == io::ErrorKind::InvalidInput
+                    && std::str::from_utf8(full_name.as_bstr()).is_err() =>
+            {
+                // The byte name can exist in packed-refs even when it cannot name a loose file.
+                None
+            }
             Err(err) => {
                 return Err(err.and_raise(read_reference_error(self.reference_path(full_name)?)));
             }
