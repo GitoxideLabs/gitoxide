@@ -103,17 +103,21 @@ fn native_fallback_shell_retains_standard_argument_encoding() -> TestResult {
     );
 
     let arg = r"C:\example directory\";
-    let script = r#"printf '%s' "$1" "$@""#;
+    let script = "printf '%s'";
     let cmd = std::process::Command::try_from(
         gix_command::prepare(script)
             .with_shell()
             .env("PATH", root.path())
             .arg(arg),
     )?;
-    assert_eq!(cmd.get_program(), "sh.exe", "Rust resolves the fallback shell at spawn");
+    assert_eq!(
+        cmd.get_program(),
+        root.path().join("sh.exe"),
+        "the fallback shell resolves against the selected PATH during preparation"
+    );
     assert_eq!(
         cmd.get_args().collect::<Vec<_>>(),
-        ["-c", script, "sh.exe", arg],
+        ["-c", r#"printf '%s' "$@""#, script, arg],
         "the native fallback receives ordinary Windows arguments"
     );
     Ok(())
