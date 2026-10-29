@@ -21,6 +21,7 @@ use crate::client::blocking_io::http::{
 };
 
 fn classify_reqwest(err: reqwest::Error) -> Error {
+    let err = err.without_url();
     let class = match err.status() {
         Some(reqwest::StatusCode::FORBIDDEN) => Some(Class::PermissionDenied),
         Some(reqwest::StatusCode::CONFLICT) => Some(Class::Conflict),
@@ -143,7 +144,9 @@ impl ProxyRequest {
         }
         if let Some(proxy) = &proxy {
             // Validate the authenticated URL too: custom proxy callbacks cannot report parse errors.
-            reqwest::Proxy::all(proxy.to_bstring().to_string()).or_raise(|| message("Invalid proxy URL"))?;
+            reqwest::Proxy::all(proxy.to_bstring().to_string())
+                .map_err(classify_reqwest)
+                .or_raise(|| message("Invalid proxy URL"))?;
         }
         self.proxy = proxy;
         Ok(())
@@ -197,7 +200,14 @@ impl Default for Remote {
                     .no_proxy()
                     .proxy(reqwest::Proxy::custom({
                         let redirects = redirects.clone();
-                        move |_| redirects.lock().request.proxy.as_ref().map(|proxy| proxy.to_bstring().to_string())
+                        move |_| {
+                            redirects
+                                .lock()
+                                .request
+                                .proxy
+                                .as_ref()
+                                .map(|proxy| proxy.to_bstring().to_string())
+                        }
                     }))
                     .redirect(reqwest::redirect::Policy::custom({
                         let redirects = redirects.clone();
@@ -217,17 +227,18 @@ impl Default for Remote {
                                     {
                                         return attempt.stop();
                                     }
-                                    if prev_urls.last().is_some_and(|prev_url| authority_changed(curr_url, prev_url))
+                                    if prev_urls
+                                        .last()
+                                        .is_some_and(|prev_url| authority_changed(curr_url, prev_url))
                                         && !curr_url.as_str().ends_with(&redirects.tail)
                                     {
-                                        let curr_url = curr_url.as_str().to_owned();
-                                        let redirect_tail = &redirects.tail;
-                                        return attempt.error(format!(
-                                            "redirect url {curr_url:?} does not end with expected request suffix {redirect_tail:?}",
-                                        ));
+                                        return attempt
+                                            .error("redirect URL does not end with the expected request suffix");
                                     }
                                     let previous_proxy = redirects.request.proxy.clone();
-                                    if let Err(err) = redirects.request.finish_authentication(false)
+                                    if let Err(err) = redirects
+                                        .request
+                                        .finish_authentication(false)
                                         .and_then(|()| redirects.request.prepare(curr_url))
                                     {
                                         return attempt.error(std::io::Error::other(err));
@@ -640,7 +651,9 @@ fn proxy_url(config: &http::Options, routing: &ProxyRouting, scheme: &str) -> Re
         return Err(message("The reqwest backend only supports Basic HTTP proxy authentication").raise());
     }
     // Validate before constructing the client, without checking an unused destination scheme.
-    reqwest::Proxy::all(proxy.to_bstring().to_string()).or_raise(|| message("Invalid proxy URL"))?;
+    reqwest::Proxy::all(proxy.to_bstring().to_string())
+        .map_err(classify_reqwest)
+        .or_raise(|| message("Invalid proxy URL"))?;
     Ok(Some(proxy))
 }
 
