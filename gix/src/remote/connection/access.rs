@@ -228,7 +228,7 @@ pub(super) fn transport_options(
                 .context()
                 .and_then(|context| context.url.as_ref())
                 .expect("proxy configuration supplies a Get action with its URL");
-            let (mut cascade, _, mut prompt) = repo.config_snapshot().credential_helpers(gix_url::parse(url)?)?;
+            let (mut cascade, _, mut prompt) = repo.config_snapshot().credential_helpers(url.as_ref())?;
             for program in &mut cascade.programs {
                 program.current_dir = working_dir.map(std::path::Path::to_owned);
             }
@@ -348,7 +348,9 @@ mod tests {
                 .expect("proxy authentication is configured");
             let outcome = authenticate.lock().expect("no concurrent authentication")(action.clone())?
                 .expect("the relative helper supplies the proxy password");
-            assert_eq!(outcome.identity.password, "operation-secret");
+            assert!(
+                matches!(outcome.credentials, gix_sec::identity::Credentials::UsernamePassword { password, .. } if password == "operation-secret")
+            );
         }
         Ok(())
     }

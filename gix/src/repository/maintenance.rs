@@ -50,7 +50,7 @@ impl Repository {
                     roots.insert(target);
                 }
                 crate::head::Kind::Symbolic(reference) => {
-                    if let Some(object_id) = reference.target.try_id() {
+                    if let Some(object_id) = reference.target().try_id() {
                         roots.insert(object_id.to_owned());
                     }
                 }
@@ -90,15 +90,7 @@ impl Repository {
 }
 
 fn collect_index(repo: &Repository, path: &Path, roots: &mut BTreeSet<ObjectId>) -> Result<()> {
-    let index = match gix_index::File::at(
-        path,
-        repo.object_hash(),
-        false,
-        gix_index::decode::Options {
-            alloc_limit_bytes: repo.config.alloc_limit_bytes,
-            ..Default::default()
-        },
-    ) {
+    let index = match gix_index::File::at(path, repo.object_hash(), false, Default::default()) {
         Ok(index) => index,
         Err(err)
             if err

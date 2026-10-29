@@ -325,12 +325,12 @@ fn the_implicit_empty_tree_is_materialized_in_a_pack() -> TestResult {
 
     let repo = crate::named_subrepo_opts("make_basic_repo.sh", "unborn", gix::open::Options::isolated())?;
     let tree_id = gix::ObjectId::empty_tree(repo.object_hash());
-    assert!(!repo.objects.exists(&tree_id), "the source has no physical empty tree");
+    assert!(!repo.objects.exists(&tree_id)?, "the source has no physical empty tree");
     let mut bytes = Vec::new();
     let outcome = repo.write_pack([tree_id], &mut bytes, gix::progress::Discard, &AtomicBool::default())?;
     assert_eq!(outcome.num_objects, 1);
     assert!(
-        !repo.objects.exists(&tree_id),
+        !repo.objects.exists(&tree_id)?,
         "packing does not persist the implicit tree"
     );
     let destination = gix_testtools::tempfile::tempdir()?;

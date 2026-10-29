@@ -58,7 +58,7 @@ mod blocking_io {
                     .set("PATH", root.path().to_string_lossy())
                     .set("GIT_EXEC_PATH", root.path().to_string_lossy());
                 let mut prepare = gix::clone::PrepareFetch::new(
-                    fixture.join(source),
+                    gix::path::into_bstr(fixture.join(source))?,
                     &native_path,
                     if bare {
                         gix::create::Kind::Bare
@@ -135,7 +135,7 @@ mod blocking_io {
         let destination = root.path().join("clone");
         let _environment = gix_testtools::Env::new().set("PATH", root.path().to_string_lossy());
         let mut prepare = gix::clone::PrepareFetch::new(
-            fixture.join("source"),
+            gix::path::into_bstr(fixture.join("source"))?,
             &destination,
             gix::create::Kind::WithWorktree,
             Default::default(),
@@ -145,10 +145,10 @@ mod blocking_io {
                 "filter.environment.required=true".into(),
             ]),
         )?;
-        let (checkout, _) = prepare.fetch_then_checkout(gix::progress::Discard, &AtomicBool::default())?;
+        let (checkout, _) = prepare.fetch_then_checkout(gix::progress::Discard, &|| false)?;
         let (_, outcome) = checkout
             .with_command_environment([("GIX_CLONE_FILTER_VALUE".into(), "from child environment".into())])
-            .main_worktree(gix::progress::Discard, &AtomicBool::default())?;
+            .main_worktree(gix::progress::Discard, &|| false)?;
         assert!(
             outcome.errors.is_empty() && outcome.collisions.is_empty(),
             "checkout succeeded"

@@ -3,6 +3,7 @@ use gix_utils::AsBStr;
 use crate::{
     Remote, Result,
     bstr::BStr,
+    error::ResultExt,
     remote::{self, Direction, url::Location},
 };
 

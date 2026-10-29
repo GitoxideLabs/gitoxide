@@ -1,11 +1,11 @@
 use std::{path::Path, sync::atomic::AtomicBool};
 
+use gix::error::ErrorExt;
 use gix::{
     ObjectId, Repository,
     push::{Lease, Options, Outcome, Rejection, Status, Update},
 };
 use gix_testtools::TestResult;
-use gix::error::ErrorExt;
 
 fn update(name: &str, new_id: Option<ObjectId>) -> TestResult<Update> {
     Ok(Update {
@@ -347,6 +347,6 @@ fn sender_hook_observes_planned_updates_and_can_abort_before_transfer() -> TestR
         "receiver refs remain unchanged"
     );
     let receiver = gix::open_opts(destination.path(), gix::open::Options::isolated())?;
-    assert!(!receiver.has_object(tip_id), "hook rejection precedes object transfer");
+    assert!(!receiver.has_object(tip_id)?, "hook rejection precedes object transfer");
     Ok(())
 }

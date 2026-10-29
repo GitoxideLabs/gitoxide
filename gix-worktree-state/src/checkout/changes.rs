@@ -121,7 +121,7 @@ where
         objects,
         files,
         bytes,
-        should_interrupt,
+        &|| should_interrupt.load(AtomicOrdering::Relaxed),
         options,
     );
     index.return_path_backing(paths);

@@ -69,11 +69,11 @@ impl crate::Repository {
         let mut candidates = Candidates {
             inner: Default::default(),
             directories: options.directories || !patterns.is_empty(),
+            interrupt: should_interrupt,
         };
         repo.dirwalk(
             &index,
             patterns,
-            should_interrupt,
             repo.dirwalk_options()?
                 .for_deletion(Some(ForDeletionMode::FindRepositoriesInIgnoredDirectories))
                 .classify_untracked_bare_repositories(true)
@@ -137,12 +137,17 @@ impl crate::Repository {
     }
 }
 
-struct Candidates {
+struct Candidates<'a> {
     inner: walk::delegate::Collect,
     directories: bool,
+    interrupt: &'a AtomicBool,
 }
 
-impl Delegate for Candidates {
+impl Delegate for Candidates<'_> {
+    fn should_interrupt(&self) -> bool {
+        self.interrupt.load(Ordering::Relaxed)
+    }
+
     fn emit(&mut self, entry: EntryRef<'_>, collapsed_directory_status: Option<Status>) -> walk::Action {
         self.inner.emit(entry, collapsed_directory_status)
     }

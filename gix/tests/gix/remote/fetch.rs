@@ -1415,7 +1415,7 @@ mod prune {
                         .prepare_fetch(gix::progress::Discard, Default::default())?
                         .with_prune(true)
                         .with_dry_run(dry_run)
-                        .receive(gix::progress::Discard, &std::sync::atomic::AtomicBool::default())?;
+                        .receive(gix::progress::Discard, &|| false)?;
                     assert!(
                         outcome
                             .pruned
@@ -1450,14 +1450,14 @@ mod prune {
         remote
             .connect(Direction::Fetch)?
             .prepare_fetch(gix::progress::Discard, Default::default())?
-            .receive(gix::progress::Discard, &std::sync::atomic::AtomicBool::default())
+            .receive(gix::progress::Discard, &|| false)
             .expect_err("missing exact refs fail by default");
         let outcome = remote
             .connect(Direction::Fetch)?
             .prepare_fetch(gix::progress::Discard, Default::default())?
             .with_prune(true)
             .with_missing_refs_allowed(true)
-            .receive(gix::progress::Discard, &std::sync::atomic::AtomicBool::default())?;
+            .receive(gix::progress::Discard, &|| false)?;
         assert_eq!(outcome.pruned.len(), 1, "the missing ref's stale destination is pruned");
         assert!(repo.try_find_reference("refs/remotes/origin/stale")?.is_none());
         assert!(
@@ -1489,7 +1489,7 @@ fn forced_updates_respect_the_shallow_boundary() -> gix_testtools::TestResult {
         .connect(gix::remote::Direction::Fetch)?
         .prepare_fetch(gix::progress::Discard, Default::default())?
         .with_shallow(gix::remote::fetch::Shallow::DepthAtRemote(1.try_into()?))
-        .receive(gix::progress::Discard, &std::sync::atomic::AtomicBool::default())?;
+        .receive(gix::progress::Discard, &|| false)?;
     let updates = match outcome.status {
         gix::remote::fetch::Status::Change { update_refs, .. }
         | gix::remote::fetch::Status::NoPackReceived { update_refs, .. } => update_refs,
@@ -1529,7 +1529,7 @@ fn fetch_does_not_walk_through_present_parents_of_a_shallow_commit() -> gix_test
         .connect(gix::remote::Direction::Fetch)?
         .prepare_fetch(gix::progress::Discard, Default::default())?
         .with_shallow(gix::remote::fetch::Shallow::DepthAtRemote(1.try_into()?))
-        .receive(gix::progress::Discard, &std::sync::atomic::AtomicBool::default())?;
+        .receive(gix::progress::Discard, &|| false)?;
     let updates = match outcome.status {
         gix::remote::fetch::Status::Change { update_refs, .. }
         | gix::remote::fetch::Status::NoPackReceived { update_refs, .. } => update_refs,
@@ -1562,7 +1562,7 @@ fn fetch_fast_forward_checks_do_not_assume_monotonic_commit_times() -> gix_testt
     let outcome = remote
         .connect(gix::remote::Direction::Fetch)?
         .prepare_fetch(gix::progress::Discard, Default::default())?
-        .receive(gix::progress::Discard, &std::sync::atomic::AtomicBool::default())?;
+        .receive(gix::progress::Discard, &|| false)?;
     let updates = match outcome.status {
         gix::remote::fetch::Status::Change { update_refs, .. }
         | gix::remote::fetch::Status::NoPackReceived { update_refs, .. } => update_refs,

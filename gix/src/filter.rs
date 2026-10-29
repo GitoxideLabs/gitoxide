@@ -254,7 +254,7 @@ impl Pipeline<'_> {
             let file_for_git = self.convert_to_git(
                 gix_utils::interrupt::Read {
                     inner: file,
-                    should_interrupt,
+                    should_interrupt: || should_interrupt.load(Ordering::Relaxed),
                 },
                 rela_path_as_path.as_ref(),
                 index,
@@ -268,7 +268,7 @@ impl Pipeline<'_> {
                     let mut buf = repo.empty_reusable_buffer();
                     gix_utils::interrupt::Read {
                         inner: read,
-                        should_interrupt,
+                        should_interrupt: || should_interrupt.load(Ordering::Relaxed),
                     }
                     .read_to_end(&mut buf)
                     .or_error()?;

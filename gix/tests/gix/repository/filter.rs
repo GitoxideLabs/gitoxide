@@ -1,4 +1,4 @@
-use gix_testtools::{Result, TestResult};
+use gix_testtools::TestResult;
 use std::{path::Path, sync::atomic::AtomicBool};
 
 #[test]
@@ -420,7 +420,7 @@ fn worktree_file_to_id_matches_git_without_writing_objects() -> TestResult {
                 .kind();
             let expected_id = gix::ObjectId::from_hex(header.next().expect("object ID"))?;
             assert!(
-                !repo.has_object(expected_id),
+                !repo.has_object(expected_id)?,
                 "the fixture keeps oracle objects separate"
             );
             let (actual_id, actual_kind, metadata) = pipe
@@ -440,7 +440,7 @@ fn worktree_file_to_id_matches_git_without_writing_objects() -> TestResult {
                     .len(),
                 "returned metadata describes the worktree representation"
             );
-            assert!(!repo.has_object(actual_id), "hashing does not persist objects");
+            assert!(!repo.has_object(actual_id)?, "hashing does not persist objects");
         }
     }
     Ok(())

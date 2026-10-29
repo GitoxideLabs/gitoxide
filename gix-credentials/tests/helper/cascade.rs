@@ -43,6 +43,7 @@ wwwauth[]=Bearer
             .invoke(
                 Action::Get(context),
                 gix_prompt::Options {
+                    current_dir: None,
                     mode: gix_prompt::Mode::Hidden,
                     askpass: Some(gix_testtools::fixture_path("username.sh")),
                 },
@@ -118,6 +119,7 @@ credential=access-token
                 .invoke(
                     Action::Get(context.clone()),
                     gix_prompt::Options {
+                        current_dir: None,
                         mode: gix_prompt::Mode::Disable,
                         askpass: None,
                     },
@@ -219,6 +221,7 @@ password_expiry_utc=1
                         ..Default::default()
                     }),
                     gix_prompt::Options {
+                        current_dir: None,
                         mode: gix_prompt::Mode::Disable,
                         askpass: None,
                     },
@@ -649,6 +652,7 @@ password_expiry_utc=1
                         ..Default::default()
                     }),
                     gix_prompt::Options {
+                        current_dir: None,
                         mode: gix_prompt::Mode::Disable,
                         askpass: None,
                     },
@@ -818,13 +822,9 @@ mod invoke_with_prompt {
             ],
             "prompts use the normalized context, including the username just obtained"
         );
-        assert_eq!(
-            outcome.identity.username, "user",
-            "the username comes from the visible prompt"
-        );
-        assert_eq!(
-            outcome.identity.password, "password",
-            "the password comes from the hidden prompt"
+        assert!(
+            matches!(outcome.credentials, gix_sec::identity::Credentials::UsernamePassword { username, password, .. } if username == "user" && password == "password"),
+            "the username and password come from the visible and hidden prompts"
         );
         let saved = Context::try_from(&outcome.next)?;
         assert_eq!(
@@ -859,7 +859,10 @@ mod invoke_with_prompt {
                 },
             )?
             .expect("the helper and callback jointly supply an identity");
-        assert_eq!(outcome.identity.username, "helper", "the helper's username is retained");
+        assert!(
+            matches!(outcome.credentials, gix_sec::identity::Credentials::UsernamePassword { username, .. } if username == "helper"),
+            "the helper's username is retained"
+        );
         Ok(())
     }
 
@@ -971,8 +974,8 @@ fn operation_environment_combines_with_custom_prompt() -> gix_testtools::TestRes
             },
         )?
         .expect("helper and callback supply the identity");
-    assert_eq!(
-        outcome.identity.username, "operation-user",
+    assert!(
+        matches!(outcome.credentials, gix_sec::identity::Credentials::UsernamePassword { username, .. } if username == "operation-user"),
         "native helper output reaches the result"
     );
     assert_eq!(

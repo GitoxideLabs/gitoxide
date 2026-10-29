@@ -204,7 +204,9 @@ fn tracking_lease_includes_matches_git_for_raw_ids_and_destination_reflogs() -> 
         let source = fixture.join("source");
         let destination = fixture.join("destination");
         let repo = gix::open_opts(&source, gix::open::Options::isolated())?;
-        let remote = repo.find_remote("origin")?.with_push_url(destination.as_path())?;
+        let remote = repo
+            .find_remote("origin")?
+            .with_push_url(gix::path::into_bstr(destination.as_path())?)?;
         let new_id = repo.find_reference("refs/heads/source")?.id().detach();
         for (branch, included) in [
             ("included", true),
@@ -282,7 +284,9 @@ fn tracking_leases_handle_absence_deletion_staleness_and_literal_first_mapping()
     )?;
     let repo = gix::open_opts(fixture.path().join("source"), gix::open::Options::isolated())?;
     let destination = fixture.path().join("destination");
-    let remote = repo.find_remote("origin")?.with_push_url(destination.as_path())?;
+    let remote = repo
+        .find_remote("origin")?
+        .with_push_url(gix::path::into_bstr(destination.as_path())?)?;
     let rewritten_id = repo.find_reference("refs/heads/source")?.id().detach();
     let old_id = repo.find_reference("refs/remotes/origin/included")?.id().detach();
     let request = |branch: &str, id: Option<ObjectId>, force_if_includes| -> TestResult<Update> {
@@ -417,7 +421,9 @@ fn tracking_updates_follow_confirmed_results_and_preserve_remote_outcomes_on_loc
         gix::open::Options::isolated().config_overrides(["core.filesRefLockTimeout=0"]),
     )?;
     let destination = fixture.path().join("destination");
-    let remote = repo.find_remote("origin")?.with_push_url(destination.as_path())?;
+    let remote = repo
+        .find_remote("origin")?
+        .with_push_url(gix::path::into_bstr(destination.as_path())?)?;
     let old_id = repo.find_reference("refs/remotes/origin/included")?.id().detach();
     let new_id = repo.find_reference("refs/heads/source")?.id().detach();
     let mut request = update("refs/heads/included", Some(new_id))?;
@@ -507,7 +513,7 @@ fn tracking_updates_honor_each_proc_receive_report() -> TestResult {
     let repo = gix::open_opts(fixture.path().join("source"), gix::open::Options::isolated())?;
     let remote = repo
         .find_remote("origin")?
-        .with_push_url(fixture.path().join("destination").as_path())?;
+        .with_push_url(gix::path::into_bstr(fixture.path().join("destination").as_path())?)?;
     let new_id = repo.find_reference("refs/heads/source")?.id().detach();
     let reported_id = repo.find_reference("refs/remotes/origin/included")?.id().detach();
     let mut outcome = remote.push(
@@ -657,7 +663,7 @@ cat >/dev/null
         gix::config::Source::Api,
     )?;
     let tip_id = repo.head_id()?.detach();
-    let remote = repo.remote_at(destination.path())?;
+    let remote = repo.remote_at(gix::path::into_bstr(destination.path())?)?;
     for (name, explicit, expected) in [
         ("configured", Vec::new(), "2\nfirst\nsecond\n"),
         ("override", vec!["explicit".into()], "1\nexplicit\nunset\n"),
@@ -684,7 +690,7 @@ cat >/dev/null
     repo.config_snapshot_mut()
         .append_config(["push.pushOption"], gix::config::Source::Api)?;
     let error = repo
-        .remote_at(destination.path())?
+        .remote_at(gix::path::into_bstr(destination.path())?)?
         .push(
             [update("refs/heads/invalid", Some(tip_id))?],
             Options {
@@ -836,7 +842,7 @@ fn configured_push_protection_is_not_silently_ignored() -> TestResult {
             .append_config([setting], gix::config::Source::Api)?;
         let request = update("refs/heads/main", Some(repo.head_id()?.detach()))?;
         let error = repo
-            .remote_at(destination.path())?
+            .remote_at(gix::path::into_bstr(destination.path())?)?
             .push(
                 [request.clone()],
                 Options::default(),
@@ -866,7 +872,7 @@ fn configured_push_protection_is_not_silently_ignored() -> TestResult {
         let (mut repo, destination) = setup()?;
         repo.config_snapshot_mut()
             .append_config(settings, gix::config::Source::Api)?;
-        let outcome = repo.remote_at(destination.path())?.push(
+        let outcome = repo.remote_at(gix::path::into_bstr(destination.path())?)?.push(
             [update("refs/heads/main", Some(repo.head_id()?.detach()))?],
             Options::default(),
             gix::progress::Discard,
@@ -888,7 +894,7 @@ fn configured_push_protection_is_not_silently_ignored() -> TestResult {
         repo.config_snapshot_mut()
             .append_config([setting], gix::config::Source::Api)?;
         let error = repo
-            .remote_at(destination.path())?
+            .remote_at(gix::path::into_bstr(destination.path())?)?
             .push(
                 [update("refs/heads/main", Some(repo.head_id()?.detach()))?],
                 Options::default(),
@@ -934,13 +940,15 @@ fn follow_tags_matches_git_for_proposed_untouched_and_deleted_tips() -> TestResu
             }
             Ok(result)
         };
-        let outcome = repo.remote_at(fixture.path().join("destination"))?.push(
-            updates.clone(),
-            Options::default(),
-            gix::progress::Discard,
-            |_, _| Ok(()),
-            &AtomicBool::default(),
-        )?;
+        let outcome = repo
+            .remote_at(gix::path::into_bstr(fixture.path().join("destination"))?)?
+            .push(
+                updates.clone(),
+                Options::default(),
+                gix::progress::Discard,
+                |_, _| Ok(()),
+                &AtomicBool::default(),
+            )?;
         assert_eq!(
             snapshot("destination")?,
             std::fs::read_to_string(fixture.path().join("expected-refs"))?,
@@ -959,16 +967,18 @@ fn follow_tags_matches_git_for_proposed_untouched_and_deleted_tips() -> TestResu
             "missing annotated tags are added"
         );
         let initial = snapshot("dry-run")?;
-        let dry_run = repo.remote_at(fixture.path().join("dry-run"))?.push(
-            updates.clone(),
-            Options {
-                dry_run: true,
-                ..Options::default()
-            },
-            gix::progress::Discard,
-            |_, _| Ok(()),
-            &AtomicBool::default(),
-        )?;
+        let dry_run = repo
+            .remote_at(gix::path::into_bstr(fixture.path().join("dry-run"))?)?
+            .push(
+                updates.clone(),
+                Options {
+                    dry_run: true,
+                    ..Options::default()
+                },
+                gix::progress::Discard,
+                |_, _| Ok(()),
+                &AtomicBool::default(),
+            )?;
         assert_eq!(
             dry_run.updates,
             outcome
@@ -985,16 +995,18 @@ fn follow_tags_matches_git_for_proposed_untouched_and_deleted_tips() -> TestResu
             "dry runs plan the same tags"
         );
         assert_eq!(snapshot("dry-run")?, initial, "dry runs write no references");
-        let disabled = repo.remote_at(fixture.path().join("no-follow"))?.push(
-            updates.clone(),
-            Options {
-                follow_tags: Some(false),
-                ..Options::default()
-            },
-            gix::progress::Discard,
-            |_, _| Ok(()),
-            &AtomicBool::default(),
-        )?;
+        let disabled = repo
+            .remote_at(gix::path::into_bstr(fixture.path().join("no-follow"))?)?
+            .push(
+                updates.clone(),
+                Options {
+                    follow_tags: Some(false),
+                    ..Options::default()
+                },
+                gix::progress::Discard,
+                |_, _| Ok(()),
+                &AtomicBool::default(),
+            )?;
         assert_eq!(
             disabled.updates.len(),
             updates.len(),
@@ -1027,16 +1039,17 @@ fn follow_tags_matches_git_for_proposed_untouched_and_deleted_tips() -> TestResu
             "explicit tag following also works over receive-pack"
         );
         repo.config_snapshot_mut().set_raw_value("push.followTags", "false")?;
-        repo.remote_at(fixture.path().join("explicit-follow"))?.push(
-            updates,
-            Options {
-                follow_tags: Some(true),
-                ..Options::default()
-            },
-            gix::progress::Discard,
-            |_, _| Ok(()),
-            &AtomicBool::default(),
-        )?;
+        repo.remote_at(gix::path::into_bstr(fixture.path().join("explicit-follow"))?)?
+            .push(
+                updates,
+                Options {
+                    follow_tags: Some(true),
+                    ..Options::default()
+                },
+                gix::progress::Discard,
+                |_, _| Ok(()),
+                &AtomicBool::default(),
+            )?;
         assert_eq!(
             snapshot("explicit-follow")?,
             snapshot("destination")?,
@@ -1060,7 +1073,7 @@ fn pushes_an_in_memory_commit_with_an_implicit_empty_tree() -> TestResult {
     commit.parents.clear();
     let commit_id = repo.write_object(&commit)?.detach();
     assert!(
-        !repo.objects.exists(&commit.tree),
+        !repo.objects.exists(&commit.tree)?,
         "the empty tree is synthesized by the repository"
     );
     let destination = gix_testtools::tempfile::tempdir()?;

@@ -265,7 +265,7 @@ impl Repository {
                 gix_status::index_as_worktree::traits::HashEq,
                 NoSubmodules,
                 &mut progress.add_child("checking worktree"),
-                should_interrupt,
+                || should_interrupt.load(Ordering::Relaxed),
                 crate::status::index_worktree::Options {
                     dirwalk_options: None,
                     ..Default::default()
@@ -322,7 +322,7 @@ impl Repository {
                             } else {
                                 entry.mode
                             };
-                            desired.mode == mode && desired.id == content_change.unwrap_or(entry.id)
+                            desired.mode == mode && Some(desired.id) == content_change.unwrap_or(Some(entry.id))
                         }),
                         StatusChange::SubmoduleModification(()) => true,
                         StatusChange::Type { .. } => false,
@@ -456,11 +456,24 @@ impl Repository {
                             .is_none_or(|position| target.entries()[position].mode != Mode::COMMIT)
                     })
             });
-            let mut collect = gix_dir::walk::delegate::Collect::default();
+            struct Collect<'a>(gix_dir::walk::delegate::Collect, &'a AtomicBool);
+            impl gix_dir::walk::Delegate for Collect<'_> {
+                fn should_interrupt(&self) -> bool {
+                    self.1.load(Ordering::Relaxed)
+                }
+
+                fn emit(
+                    &mut self,
+                    entry: gix_dir::EntryRef<'_>,
+                    directory_status: Option<gix_dir::entry::Status>,
+                ) -> gix_dir::walk::Action {
+                    self.0.emit(entry, directory_status)
+                }
+            }
+            let mut collect = Collect(Default::default(), should_interrupt);
             repo.dirwalk(
                 &check,
                 obstructions.iter().map(|path| literal(path.as_bstr())),
-                should_interrupt,
                 repo.dirwalk_options()?
                     .for_deletion(
                         options
@@ -473,7 +486,7 @@ impl Repository {
                     .emit_empty_directories(true),
                 &mut collect,
             )?;
-            for (entry, _) in collect.into_entries_by_path() {
+            for (entry, _) in collect.0.into_entries_by_path() {
                 if entry.disk_kind == Some(gix_dir::entry::Kind::Directory) {
                     if entry.property == Some(gix_dir::entry::Property::EmptyDirectory)
                         && !retained_directories.contains(entry.rela_path.as_bstr())
@@ -540,7 +553,7 @@ impl Repository {
                 gix_status::index_as_worktree::traits::HashEq,
                 NoSubmodules,
                 &mut progress.add_child("checking target content"),
-                should_interrupt,
+                || should_interrupt.load(Ordering::Relaxed),
                 crate::status::index_worktree::Options {
                     dirwalk_options: None,
                     ..Default::default()

@@ -283,7 +283,7 @@ mod add {
                 let linked = repo.register_worktree(
                     &destination,
                     gix::worktree::add::Head::Unborn("refs/custom/unborn".try_into()?),
-                    &AtomicBool::default(),
+                    &std::sync::atomic::AtomicBool::default(),
                 )?;
                 assert_eq!(
                     std::fs::read(destination.join("nested/keep"))?,
@@ -325,7 +325,7 @@ mod add {
         repo.register_worktree(
             &destination,
             gix::worktree::add::Head::Unborn(branch("unborn")),
-            &AtomicBool::default(),
+            &std::sync::atomic::AtomicBool::default(),
         )
         .expect_err("an unreadable worktree config fails after link preparation");
         assert_eq!(
@@ -354,7 +354,7 @@ mod add {
             work_dir.join("gix-created"),
             gix::worktree::add::Head::Unborn(branch("gix-unborn")),
             gix::progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
         )?;
         assert_eq!(outcome.files_updated, 0, "an unborn HEAD has nothing to check out");
         for (repository, name) in [(&git_created, "git-unborn"), (&created, "gix-unborn")] {
@@ -388,7 +388,7 @@ mod add {
         let prepared = repo.prepare_add_worktree(
             work_dir.join("custom-unborn"),
             gix::worktree::add::Head::Unborn("refs/custom/unborn".try_into()?),
-            &AtomicBool::default(),
+            &|| false,
         )?;
         assert_eq!(
             prepared.repo().head_name()?.expect("symbolic HEAD").as_bstr(),
@@ -403,7 +403,7 @@ mod add {
         custom
             .worktree()
             .expect("linked worktree")
-            .checkout(gix::progress::Discard, &AtomicBool::default())?;
+            .checkout(gix::progress::Discard, &|| false)?;
         assert!(
             custom.index()?.entries().is_empty(),
             "deferred checkout also supports unborn HEAD"
@@ -426,11 +426,7 @@ mod add {
             // occupancy invariant here so their first commits cannot unexpectedly share a branch.
             let destination = work_dir.join("gix-rejected");
             let err = repo
-                .prepare_add_worktree(
-                    &destination,
-                    gix::worktree::add::Head::Unborn(branch(name)),
-                    &AtomicBool::default(),
-                )
+                .prepare_add_worktree(&destination, gix::worktree::add::Head::Unborn(branch(name)), &|| false)
                 .expect_err("unborn creation must not replace or share a branch");
             assert!(
                 err.is_conflict(),
@@ -2292,7 +2288,7 @@ mod remove {
             &destination,
             gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
             gix::progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
         )?;
         std::fs::write(destination.join("a"), b"modified tracked content")?;
         std::fs::create_dir(destination.join("nested"))?;
@@ -2300,7 +2296,7 @@ mod remove {
         let missing = repo.register_worktree(
             work_dir.join("missing"),
             gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
-            &AtomicBool::default(),
+            &std::sync::atomic::AtomicBool::default(),
         )?;
         std::fs::remove_dir_all(missing.workdir().expect("linked checkout"))?;
 
@@ -2346,7 +2342,7 @@ mod remove {
         let linked = repo.register_worktree(
             &destination,
             gix::worktree::add::Head::Unborn("refs/custom/unborn".try_into()?),
-            &AtomicBool::default(),
+            &std::sync::atomic::AtomicBool::default(),
         )?;
         let original_link = std::fs::read(destination.join(".git"))?;
         let proxy = repo.worktree_proxy_by_id("linked")?.expect("registered worktree");
@@ -2388,7 +2384,7 @@ mod remove {
             let linked = repo.register_worktree(
                 &destination,
                 gix::worktree::add::Head::Unborn("refs/custom/unborn".try_into()?),
-                &AtomicBool::default(),
+                &std::sync::atomic::AtomicBool::default(),
             )?;
             if missing_directory {
                 std::fs::remove_dir_all(&destination)?;

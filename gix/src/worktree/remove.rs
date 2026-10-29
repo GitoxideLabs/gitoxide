@@ -72,10 +72,12 @@ impl Target<'_> {
         let Target { proxy, base, .. } = self;
         let work_dir = proxy.parent.current_dir().join(base);
         let git_dir = proxy.parent.current_dir().join(proxy.git_dir());
-        if force != Force::OverrideLock && proxy.is_locked() {
+        if force != Force::OverrideLock
+            && let Some(reason) = proxy.lock_reason()?
+        {
             bail!(Error::Locked {
                 path: work_dir,
-                reason: proxy.lock_reason()
+                reason: Some(reason),
             });
         }
         if force == Force::Never {

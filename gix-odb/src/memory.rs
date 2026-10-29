@@ -163,8 +163,11 @@ impl<T> gix_pack::Find for Proxy<T>
 where
     T: gix_pack::Find,
 {
-    fn contains(&self, id: &gix_hash::oid) -> bool {
-        self.memory.as_ref().is_some_and(|map| map.borrow().contains_key(id)) || self.inner.contains(id)
+    fn contains(&self, id: &gix_hash::oid) -> Result<bool> {
+        if self.memory.as_ref().is_some_and(|map| map.borrow().contains_key(id)) {
+            return Ok(true);
+        }
+        self.inner.contains(id)
     }
 
     fn try_find_cached<'a>(
