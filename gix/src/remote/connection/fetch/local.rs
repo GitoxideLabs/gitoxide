@@ -26,7 +26,25 @@ impl Remote<'_> {
     pub fn fetch<P>(
         &self,
         options: fetch::Options,
+        progress: P,
+        should_interrupt: &AtomicBool,
+    ) -> Result<fetch::Outcome>
+    where
+        P: gix_utils::progress::NestedProgress,
+        P::SubProgress: 'static,
+    {
+        self.fetch_with_remote_progress(options, progress, |_, _| Ok(()), should_interrupt)
+    }
+
+    /// Like [`Self::fetch()`], additionally forwarding raw server sideband packets.
+    ///
+    /// The callback receives the error flag and unchanged packet bytes. Local fetches have no
+    /// server sideband; network fetches retain the behavior of [`fetch::Prepare::receive_with_remote_progress()`].
+    pub fn fetch_with_remote_progress<P>(
+        &self,
+        options: fetch::Options,
         mut progress: P,
+        remote_progress: impl FnMut(bool, &[u8]) -> std::io::Result<()>,
         should_interrupt: &AtomicBool,
     ) -> Result<fetch::Outcome>
     where
@@ -47,7 +65,7 @@ impl Remote<'_> {
         if let Some(message) = options.reflog_message {
             prepare = prepare.with_reflog_message(message);
         }
-        prepare.receive(progress, should_interrupt)
+        prepare.receive_with_remote_progress(progress, remote_progress, &|| should_interrupt.load(Ordering::Relaxed))
     }
 }
 
@@ -109,7 +127,7 @@ where
         } else {
             None
         };
-    let previous_shallow = gix_shallow::read(&shallow_path)?;
+    let previous_shallow = gix_shallow::read(&shallow_path, destination.object_hash())?;
     let previous: BTreeSet<_> = previous_shallow
         .as_ref()
         .map(|ids| ids.iter().copied().collect())
@@ -144,7 +162,7 @@ where
         };
         let (_, tag_id, peeled_id) = reference.unpack();
         if let Some(target_id) = peeled_id.or(tag_id)
-            && (objects.contains(target_id) || destination.objects.exists(target_id))
+            && (objects.contains(target_id) || destination.objects.exists(target_id)?)
             && let Some(tag_id) = tag_id
         {
             let mut object_id = tag_id.to_owned();
@@ -160,10 +178,12 @@ where
             }
         }
     }
-    let missing: Vec<_> = objects
-        .into_iter()
-        .filter(|id| !destination.objects.exists(id))
-        .collect();
+    let mut missing = Vec::new();
+    for object_id in objects {
+        if !destination.objects.exists(&object_id)? {
+            missing.push(object_id);
+        }
+    }
     let mut pack = if !options.dry_run && !missing.is_empty() {
         progress.set_name("receiving objects".into());
         Some(install_pack(source, &destination, &missing, progress, interrupt)?)
@@ -277,7 +297,7 @@ fn boundary(
             ObjectRef::Commit(commit) => {
                 let parents: Vec<_> = commit.parents().collect();
                 if source_shallow.contains(&object_id) {
-                    if !destination.objects.exists(&object_id) || previous.contains(&object_id) {
+                    if !destination.objects.exists(&object_id)? || previous.contains(&object_id) {
                         boundary.insert(object_id);
                     }
                 } else if depth == Some(distance) && !parents.is_empty() {
@@ -338,14 +358,14 @@ where
         &mut io::BufReader::new(file),
         Some(&directory),
         &mut progress,
-        interrupt,
+        &|| interrupt.load(Ordering::Relaxed),
         None::<&Repository>,
         source.object_hash(),
         gix_pack::bundle::write::Options {
             thread_limit: super::config::index_threads(destination)?,
             index_version: super::config::pack_index_version(destination)?,
             iteration_mode: gix_pack::data::input::Mode::Verify,
-            alloc_limit_bytes: destination.config.alloc_limit_bytes,
+            decode_limits: destination.objects.store_ref().decode_limits(),
             compression: destination.config.loose_compression,
             shared_repository_permissions: destination.config.shared_repository_permissions,
         },
