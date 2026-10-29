@@ -8,6 +8,7 @@ mod encode;
 mod header_boundaries;
 mod identity_date;
 mod object_ref;
+mod references;
 mod signature_format;
 mod tag;
 mod tree;
