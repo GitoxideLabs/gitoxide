@@ -80,7 +80,24 @@ impl Repository {
         index: &gix_index::State,
         attributes_source: gix_worktree::stack::state::attributes::Source,
     ) -> Result<AttributeStack<'_>> {
-        self.attributes_only_with_base(index, attributes_source, self.pattern_file_base())
+        self.attributes_only_with_base(index, attributes_source, None, self.pattern_file_base())
+    }
+
+    /// Like [`attributes_only()`](Self::attributes_only()), with an explicit root for attribute-file lookups.
+    ///
+    /// This supports virtual or alternate worktrees, including a working directory associated with a bare
+    /// object repository. Repository configuration and `info/attributes` still come from this repository;
+    /// per-directory attribute files are read below `worktree_root` according to `attributes_source`.
+    /// This does not change the repository's own worktree or the supplied index mappings.
+    /// Use `index` to resolve tracked attribute files when the source requires it.
+    #[cfg(feature = "attributes")]
+    pub fn attributes_only_with_root(
+        &self,
+        index: &gix_index::State,
+        attributes_source: gix_worktree::stack::state::attributes::Source,
+        worktree_root: impl Into<std::path::PathBuf>,
+    ) -> Result<AttributeStack<'_>> {
+        self.attributes_only_with_base(index, attributes_source, Some(worktree_root.into()), self.pattern_file_base())
     }
 
     #[cfg(feature = "attributes")]
@@ -88,6 +105,7 @@ impl Repository {
         &self,
         index: &gix_index::State,
         attributes_source: gix_worktree::stack::state::attributes::Source,
+        worktree_root: Option<std::path::PathBuf>,
         base_dir: &std::path::Path,
     ) -> Result<AttributeStack<'_>> {
         let case = if self.config.ignore_case {
@@ -103,13 +121,11 @@ impl Repository {
         )?;
         let state = gix_worktree::stack::State::AttributesStack(attributes);
         let attribute_list = state.id_mappings_from_index(index, index.path_backing(), case);
-        Ok(self.pattern_stack(gix_worktree::Stack::new(
-            self.pattern_stack_root(),
-            state,
-            case,
-            buf,
-            attribute_list,
-        )))
+        let stack = |root| gix_worktree::Stack::new(root, state, case, buf, attribute_list);
+        Ok(match worktree_root {
+            Some(root) => AttributeStack::new(stack(root), self),
+            None => self.pattern_stack(stack(self.pattern_stack_root().to_owned())),
+        })
     }
 
     /// Configure a file-system cache checking if files below the repository are excluded, reading `.gitignore` files from

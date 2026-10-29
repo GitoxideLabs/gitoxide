@@ -289,6 +289,7 @@ impl crate::Repository {
             .attributes_only_with_base(
                 &index,
                 gix_worktree::stack::state::attributes::Source::IdMapping,
+                None,
                 attributes_base,
             )?
             .detach();
