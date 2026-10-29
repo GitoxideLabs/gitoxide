@@ -299,6 +299,7 @@ impl crate::Repository {
             .attributes_only_with_base(
                 &index,
                 gix_worktree::stack::state::attributes::Source::IdMapping,
+                self.workdir().unwrap_or(self.git_dir()),
                 &attributes_base,
             )?
             .detach();
