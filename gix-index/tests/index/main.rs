@@ -13,6 +13,7 @@ mod fuzzed;
 mod init;
 mod metadata;
 mod path_list;
+mod tree;
 
 static SHA1_TO_SHA256_HASHES: std::sync::LazyLock<std::collections::HashMap<&str, &str>> =
     std::sync::LazyLock::new(|| {
