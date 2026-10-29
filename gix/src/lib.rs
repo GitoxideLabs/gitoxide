@@ -232,6 +232,8 @@ pub mod dirwalk;
 #[cfg(feature = "worktree-mutation")]
 pub mod discard;
 pub mod head;
+#[cfg(feature = "command")]
+pub use gix_hook as hook;
 pub mod id;
 pub mod object;
 #[cfg(feature = "attributes")]
