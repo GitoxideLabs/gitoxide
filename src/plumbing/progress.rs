@@ -215,14 +215,6 @@ static GIT_CONFIG: &[Record] = &[
         usage: Planned(""),
     },
     Record {
-        config: "fetch.prune",
-        usage: Planned(""),
-    },
-    Record {
-        config: "fetch.pruneTags",
-        usage: Planned(""),
-    },
-    Record {
         config: "fetch.writeCommitGraph",
         usage: Planned(""),
     },
