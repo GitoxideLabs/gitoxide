@@ -17,10 +17,12 @@ fn options(dry_run: bool) -> Options {
 }
 
 fn set_time(store: &Store, object_id: &gix_hash::oid, seconds: u64) -> TestResult {
-    filetime::set_file_mtime(
-        store.object_path(object_id),
-        filetime::FileTime::from_unix_time(seconds as i64, 0),
-    )?;
+    let mut file = std::fs::File::options();
+    file.read(true);
+    #[cfg(windows)]
+    file.write(true);
+    file.open(store.object_path(object_id))?
+        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))?;
     Ok(())
 }
 

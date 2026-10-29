@@ -47,7 +47,10 @@ impl crate::Repository {
             gix_refspec::MatchGroup::from_fetch_specs(ref_map.refspecs.iter().map(gix_refspec::RefSpec::to_ref))
                 .match_rhs(references.iter().map(|reference| gix_refspec::match_group::Item {
                     full_ref_name: reference.name().as_bstr(),
-                    target: reference.inner.target.try_id(),
+                    target: match reference.target() {
+                        gix_ref::TargetRef::Object(object_id) => Some(object_id),
+                        gix_ref::TargetRef::Symbolic(_) => None,
+                    },
                     object: None,
                 }));
         let stale_indices: BTreeSet<_> = reverse

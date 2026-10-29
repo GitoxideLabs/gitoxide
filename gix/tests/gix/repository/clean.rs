@@ -1217,6 +1217,7 @@ mod worktree_api {
                             .trim_end_matches('/')
                             .into()
                     })
+                    .filter(|path: &BString| path != "special-dir")
                     .collect();
                 expected.sort();
                 let options = Options {
@@ -1248,6 +1249,11 @@ mod worktree_api {
                 }
                 assert_eq!(fs::read(repo.index_path())?, before, "clean never changes the index");
                 assert!(path.join("tracked-dir/tracked").exists(), "tracked contents survive");
+                #[cfg(unix)]
+                assert!(
+                    path.join("special-file").exists() && path.join("special-dir/socket").exists(),
+                    "cleanup preserves special files even inside an untracked directory"
+                );
             }
         }
         Ok(())

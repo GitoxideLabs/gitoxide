@@ -143,7 +143,7 @@ impl Repository {
                 &repo.objects,
                 &mut object_ids.into_iter().map(Ok),
                 &expansion_progress,
-                should_interrupt,
+                &|| should_interrupt.load(Ordering::Relaxed),
                 ObjectExpansion::TreeContents,
             )
             .map(|(counts, _)| counts)

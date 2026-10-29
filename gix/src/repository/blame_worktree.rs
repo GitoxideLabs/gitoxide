@@ -85,7 +85,7 @@ impl Repository {
                     },
                 )?;
                 cache.set_resource(
-                    self.object_hash().null(),
+                    None,
                     mode,
                     &file_path,
                     gix_diff::blob::ResourceKind::NewOrDestination,
@@ -158,7 +158,7 @@ impl Repository {
                 }
                 let mut cache = self.diff_resource_cache_for_tree_diff()?;
                 gix_diff::index(
-                    &baseline,
+                    &*baseline,
                     &current,
                     |change| {
                         if let gix_diff::index::ChangeRef::Rewrite {
@@ -179,7 +179,7 @@ impl Repository {
                         rewrites,
                     }),
                     &mut gix_pathspec::Search::from_specs([], None, workdir)?,
-                    &mut |_, _, _, _| false,
+                    &mut |_, _, _, _| Ok(()),
                 )?;
             }
             origins.push(gix_blame::PreviousOrigin {

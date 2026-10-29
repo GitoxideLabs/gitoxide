@@ -703,7 +703,7 @@ fn automatic_index_slots_grow_without_invalidating_stable_handles() -> gix_testt
             multiplier: 1.0,
             minimum: 1,
         },
-        Slots::Given(1),
+        Slots::Limit(1),
     ] {
         let tmp = gix_testtools::tempfile::tempdir()?;
         let pack_dir = tmp.path().join("pack");
@@ -744,8 +744,8 @@ fn automatic_index_slots_grow_without_invalidating_stable_handles() -> gix_testt
         }
         let result = handle.try_find(&missing_id(&handle), &mut buf);
         match slots {
-            Slots::Given(_) => assert!(result.is_err(), "explicit capacity remains a hard limit"),
-            Slots::AsNeededByDiskState { .. } => {
+            Slots::Limit(_) => assert!(result.is_err(), "explicit capacity remains a hard limit"),
+            Slots::Growable { .. } | Slots::AsNeededByDiskState { .. } => {
                 assert!(result?.is_none());
                 assert_eq!(handle.store_ref().metrics().known_reachable_indices, 3);
                 assert_eq!(

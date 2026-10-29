@@ -110,8 +110,12 @@ fn relative_textconv_commands_run_at_the_repository_root() -> TestResult {
         ..Default::default()
     };
     assert_eq!(
-        repo.blame_file("history.dat".into(), repo.head_id()?, options.clone())?
-            .blob,
+        repo.blame_file(
+            "history.dat".into(),
+            gix::blame::Start::Commit(repo.head_id()?.detach()),
+            options.clone(),
+        )?
+        .blob,
         b"first\nSECOND\nTHIRD\n"
     );
     assert_eq!(
