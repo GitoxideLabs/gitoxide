@@ -1,11 +1,11 @@
 use std::fmt::Formatter;
 
+use gix_error::Result;
 use gix_hash::ObjectId;
 use gix_object::bstr::BString;
 
 use crate::{
     Target,
-    file::ReferenceExt,
     store_impl::{file, file::Transaction},
     transaction::RefEdit,
 };
@@ -73,20 +73,24 @@ impl std::borrow::BorrowMut<RefEdit> for Edit {
 }
 
 impl file::Store {
-    fn reflog_oid(&self, target: &Target) -> Option<ObjectId> {
-        match target {
-            Target::Object(id) => Some(*id),
-            Target::Symbolic(name) => {
-                // Git skips the reflog when the new target cannot be resolved, and uses a
-                // null ID for an unborn old target. A missing pack need not prevent loose lookup.
-                let packed = self.assure_packed_refs_uptodate().ok().flatten();
-                let packed = packed.as_ref().map(|buf| &***buf);
-                self.try_find_full_name(name.as_ref(), packed)
-                    .ok()??
-                    .follow_to_object_packed(self, packed)
-                    .ok()
-            }
+    fn reflog_oid(&self, target: &Target) -> Result<Option<ObjectId>> {
+        if let Target::Object(id) = target {
+            return Ok(Some(*id));
         }
+        let packed = self.assure_packed_refs_uptodate()?;
+        let packed = packed.as_ref().map(|buf| &***buf);
+        let mut target = target.clone();
+        // Dangling and cyclic chains have no object ID, while lookup errors must propagate.
+        for _ in 0..5 {
+            let Target::Symbolic(name) = target else {
+                break;
+            };
+            let Some(reference) = self.try_find_full_name(name.as_ref(), packed)? else {
+                return Ok(None);
+            };
+            target = reference.target;
+        }
+        Ok(target.try_id().map(ToOwned::to_owned))
     }
 }
 
