@@ -5,19 +5,19 @@ use std::{
 
 use bstr::BStr;
 use gix_error::Message;
-use gix_fs::{Stack, stack::ToNormalPathComponents, symlink::Junctions};
 
-use crate::SymlinkCheck;
+use crate::{Stack, SymlinkCheck, stack::ToNormalPathComponents, symlink::Junctions};
 
 const CANNOT_STEP_THROUGH_SYMLINK: &str = "Cannot step through symlink to perform an lstat";
 
-pub(crate) fn is_symlink_step_error(err: &std::io::Error) -> bool {
-    err.get_ref()
-        .and_then(|source| source.downcast_ref::<Message>())
-        .is_some_and(|err| gix_error::classify(err).is_validation() && err.message == CANNOT_STEP_THROUGH_SYMLINK)
-}
-
 impl SymlinkCheck {
+    /// Return whether `err` reports a parent symlink rejected by this checker.
+    pub fn is_symlink_step_error(err: &std::io::Error) -> bool {
+        err.get_ref()
+            .and_then(|source| source.downcast_ref::<Message>())
+            .is_some_and(|err| gix_error::classify(err).is_validation() && err.message == CANNOT_STEP_THROUGH_SYMLINK)
+    }
+
     /// Create a stack rooted at `root` with the given Windows junction policy.
     /// Use [`Junctions::Reject`] for containment checks. With [`Junctions::Allow`], junctions can lead outside `root`.
     pub fn new(root: PathBuf, junctions: Junctions) -> Self {
@@ -57,7 +57,7 @@ impl SymlinkCheck {
 
 struct Delegate(Junctions);
 
-impl gix_fs::stack::Delegate for Delegate {
+impl crate::stack::Delegate for Delegate {
     fn push_directory(&mut self, _stack: &Stack) -> std::io::Result<()> {
         Ok(())
     }

@@ -406,7 +406,7 @@ impl<'index> State<'_, 'index> {
         let relative = gix_path::from_byte_slice(rela_path).or_raise_typed(|| failure("decode index path"))?;
         let worktree_path = match self.path_stack.verified_path(relative) {
             Ok(path) => path,
-            Err(err) if crate::stack::is_symlink_step_error(&err) => return Ok(Some(Change::Removed.into())),
+            Err(err) if SymlinkCheck::is_symlink_step_error(&err) => return Ok(Some(Change::Removed.into())),
             Err(err) if gix_fs::io_err::is_not_found(err.kind(), err.raw_os_error()) => {
                 return Ok(Some(Change::Removed.into()));
             }
