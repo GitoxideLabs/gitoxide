@@ -56,6 +56,11 @@ impl Core {
         FsyncMethod::new_with_validate("fsyncMethod", &config::Tree::CORE, validate::FsyncMethod)
             .with_note("Defaults to `writeout-only` on Apple platforms, `batch` on Windows, and `fsync` elsewhere.")
             .with_deviation("Gitoxide accepts additional `best-effort` and `-best-effort` values.");
+    /// The `core.fsmonitor` boolean or hook command.
+    pub const FS_MONITOR: keys::Any = keys::Any::new("fsmonitor", &config::Tree::CORE);
+    /// The `core.fsmonitorHookVersion` key, selecting hook protocol 1 or 2.
+    pub const FS_MONITOR_HOOK_VERSION: keys::UnsignedInteger =
+        keys::UnsignedInteger::new_unsigned_integer("fsmonitorHookVersion", &config::Tree::CORE);
     /// The `core.ignoreCase` key.
     pub const IGNORE_CASE: keys::Boolean = keys::Boolean::new_boolean("ignoreCase", &config::Tree::CORE);
     /// The `core.configLockTimeout` key.
@@ -179,6 +184,8 @@ impl Section for Core {
             &Self::FS_CACHE,
             &Self::FSYNC,
             &Self::FSYNC_METHOD,
+            &Self::FS_MONITOR,
+            &Self::FS_MONITOR_HOOK_VERSION,
             &Self::IGNORE_CASE,
             &Self::CONFIG_LOCK_TIMEOUT,
             &Self::FILES_REF_LOCK_TIMEOUT,
