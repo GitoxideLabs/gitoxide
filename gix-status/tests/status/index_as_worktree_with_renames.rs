@@ -1027,6 +1027,7 @@ fn fixture_filtered_detailed(
                     Context {
                         pathspec: context.pathspec.clone(),
                         resource_cache: context.resource_cache.clone(),
+                        fsmonitor: context.fsmonitor,
                         dirwalk: DirwalkContext { ..context.dirwalk },
                     },
                     || false,
@@ -1248,6 +1249,7 @@ fn with_sorted_fixture<T>(
     let context = Context {
         pathspec: search,
         resource_cache,
+        fsmonitor: None,
         dirwalk: DirwalkContext {
             git_dir_realpath: &git_dir_real,
             current_dir: &cwd,
