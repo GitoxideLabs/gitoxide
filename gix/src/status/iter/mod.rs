@@ -150,7 +150,7 @@ where
                         let mut progress = progress;
                         let mut collect = Collect { tx };
                         let repo = repo.to_thread_local();
-                        let out = repo.index_worktree_status(
+                        let out = repo.index_worktree_status_inner(
                             &index,
                             patterns,
                             &mut collect,
@@ -160,7 +160,7 @@ where
                             || stop_workers.load(Ordering::Relaxed) || caller_interrupted(should_interrupt.as_deref()),
                             options,
                         );
-                        let result = out.map(|index_worktree| {
+                        let result = out.map(|(index_worktree, fsmonitor)| {
                             Box::new(Outcome {
                                 index_worktree,
                                 tree_index: None,
@@ -168,6 +168,7 @@ where
                                 changes: None,
                                 skip_hash,
                                 shared_repository_permissions: repo.config.shared_repository_permissions,
+                                fsmonitor,
                             })
                         });
                         // Publish the result and drop the sender before user-provided progress cleanup.
@@ -226,7 +227,7 @@ where
                 .map(Some)
             });
             let tree_index = check_serial_cancellation(tree_status, interrupted)?;
-            let out = repo.index_worktree_status(
+            let out = repo.index_worktree_status_inner(
                 &index,
                 patterns,
                 &mut collect,
@@ -236,7 +237,7 @@ where
                 interrupted,
                 options,
             );
-            let out = check_serial_cancellation(out, interrupted)?;
+            let (out, fsmonitor) = check_serial_cancellation(out, interrupted)?;
             let mut iter = Iter {
                 items: Vec::new().into_iter(),
                 index_changes: Vec::new(),
@@ -249,6 +250,7 @@ where
                 changes: None,
                 skip_hash,
                 shared_repository_permissions: self.repo.config.shared_repository_permissions,
+                fsmonitor,
             };
             items.extend(
                 collect
