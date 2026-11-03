@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use bstr::{BStr, BString};
 use gix_error::Result;
@@ -42,6 +42,10 @@ pub mod delegate {
 
         fn can_recurse(&mut self, _entry: EntryRef<'_>, default: bool) -> bool {
             default
+        }
+
+        fn can_omit_ignored_directories(&self) -> bool {
+            true
         }
 
         fn emit(&mut self, entry: EntryRef<'_>, dir_status: Option<entry::Status>) -> Action {
@@ -129,6 +133,15 @@ pub trait Delegate {
     /// `collapsed_directory_status` is that directory's status. Otherwise it is `None`.
     fn emit(&mut self, entry: EntryRef<'_>, collapsed_directory_status: Option<entry::Status>) -> Action;
 
+    /// Return `true` to allow partial [`CachedListing`] data to omit ignored or pruned directories.
+    ///
+    /// Their [`can_recurse`](Self::can_recurse) callbacks may be skipped. Only opt in when these
+    /// directories would neither be traversed nor observed by this delegate. Complete listings do
+    /// not require this permission, and incompatible walk options still disable partial listings.
+    fn can_omit_ignored_directories(&self) -> bool {
+        false
+    }
+
     /// Return whether to descend into a physical directory. `default` is the walker's decision
     /// based on the entry and walk options. `entry` carries its actual pathspec match.
     ///
@@ -136,7 +149,8 @@ pub trait Delegate {
     /// ancestor collapse. This also applies to ancestors of the traversal root.
     /// For other walks, a delegate can also request descent within the ignored-directory policy.
     /// A directory skipped in the main walk remains eligible for emission. Content checks only
-    /// call this at the directory being checked.
+    /// call this at the directory being checked. Partial listings can omit callbacks where
+    /// [`can_omit_ignored_directories`](Self::can_omit_ignored_directories) permits it.
     fn can_recurse(&mut self, entry: EntryRef<'_>, default: bool) -> bool;
 }
 
@@ -360,6 +374,30 @@ pub struct Options<'a> {
     pub protected_paths: Option<&'a BTreeSet<BString>>,
 }
 
+/// Directory listings whose names and file types are known to be unchanged.
+///
+/// Callers must include every immediate tracked and untracked entry, even entries they don't intend
+/// to emit: tracked siblings prevent an untracked directory from collapsing. Names must be single
+/// path components and use the Unicode composition selected by [`Options::precompose_unicode`].
+/// The caller is responsible for invalidating listings after filesystem, index, or ignore-rule changes,
+/// including configuration changes that alter which ignored entries may be omitted.
+#[derive(Debug, Default, Clone)]
+pub struct CachedListing {
+    /// Maps worktree-relative directory paths (empty for the root, `/` separated) to their entries.
+    pub directories: HashMap<BString, Vec<(BString, entry::Kind)>>,
+    /// Whether the listings also include ignored and otherwise pruned entries, making them complete.
+    ///
+    /// If `false`, ignored and pruned entries may be omitted. Such listings require the delegate's
+    /// [`can_omit_ignored_directories`](Delegate::can_omit_ignored_directories) permission and are only used with an
+    /// excludes stack, without pathspecs, and with options that cannot expose or depend on omissions:
+    /// no ignored, pruned, empty-directory, or collapsed-child output, and no deletion mode.
+    /// Empty partial listings are read from disk so omitted names cannot make a repository appear empty.
+    /// When collapsing untracked directories, partial listings containing subdirectories are also read
+    /// from disk, unless the worktree root or a tracked file prevents collapsing. This preserves the distinction
+    /// between empty descendants and descendants accompanied by omitted ignored files.
+    pub includes_ignored: bool,
+}
+
 /// All information that is required to perform a dirwalk, and classify paths properly.
 pub struct Context<'a> {
     /// The `git_dir` of the parent repository, after a call to [`gix_path::realpath()`].
@@ -420,6 +458,8 @@ pub struct Context<'a> {
     ///
     /// If the `traversal_root` is not in the `worktree_root` passed to [walk()](crate::walk()).
     pub explicit_traversal_root: Option<&'a std::path::Path>,
+    /// Directory listings known to be unchanged, used instead of reading those directories.
+    pub cached_listing: Option<&'a CachedListing>,
 }
 
 /// Additional information collected as outcome of [`walk()`](function::walk()).
@@ -431,6 +471,8 @@ pub struct Outcome {
     /// A nonzero value means the listing is incomplete; path and error details are available through tracing.
     /// Always zero for successful deletion walks.
     pub read_dir_errors: u32,
+    /// The number of directories read from [`CachedListing`] instead of the filesystem.
+    pub cached_dir_listings: u32,
     /// The amount of returned entries provided to the callback. This number can be lower than `seen_entries`.
     pub returned_entries: usize,
     /// The amount of entries, prior to pathspecs filtering them out or otherwise excluding them.

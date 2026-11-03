@@ -1,11 +1,12 @@
 use std::{
     borrow::Cow,
+    ffi::OsStr,
     io,
     path::{Path, PathBuf},
 };
 
 use bstr::{BStr, BString, ByteSlice};
-use gix_error::{ErrorExt, Result, bail, cancelled, message};
+use gix_error::{ErrorExt, Result, bail, cancelled, message, validation};
 
 use crate::{
     Entry, EntryRef, entry,
@@ -79,18 +80,67 @@ fn visit(
     if delegate.should_interrupt() {
         bail!(cancelled("Interrupted"));
     }
-    out.read_dir_calls += 1;
-    let Some(entries) = read_dir_result(
-        gix_fs::read_dir(current, false),
-        current,
-        current_bstr.as_bstr(),
-        opts.for_deletion,
-        out,
-        delegate,
-    )?
-    else {
-        return Ok((std::ops::ControlFlow::Continue(()), true));
+    let may_collapse = matches!(&mode, Mode::Entries { mark, .. } if mark.may_collapse);
+    let cached = ctx
+        .walk
+        .cached_listing
+        .filter(|listing| {
+            listing.includes_ignored
+                || (delegate.can_omit_ignored_directories()
+                    && opts.emit_ignored.is_none()
+                    && opts.ignored_directories == walk::IgnoredDirectories::Opaque
+                    && !opts.emit_pruned
+                    && !opts.emit_empty_directories
+                    && !opts.emit_collapsed
+                    && opts.for_deletion.is_none()
+                    && ctx.walk.pathspec.patterns().len() == 0
+                    && ctx.walk.excludes.is_some())
+        })
+        .and_then(|listing| {
+            listing.directories.get(current_bstr.as_bstr()).filter(|entries| {
+                listing.includes_ignored
+                    || (!entries.is_empty()
+                        && (!may_collapse
+                            || opts.emit_untracked != CollapseDirectory
+                            || entries.iter().all(|(_, kind)| !kind.is_dir())
+                            || (!opts.ignore_case
+                                && entries.iter().any(|(name, kind)| {
+                                    !kind.is_dir()
+                                        && !name.eq_ignore_ascii_case(b".git")
+                                        && ctx
+                                            .walk
+                                            .index
+                                            .entry_by_path(&gix_path::join_bstr_unix_pathsep(
+                                                current_bstr.as_bstr(),
+                                                name.as_bstr(),
+                                            ))
+                                            .is_some_and(|entry| !entry.mode.is_sparse())
+                                }))))
+            })
+        });
+    let disk = if cached.is_some() {
+        out.cached_dir_listings += 1;
+        None
+    } else {
+        out.read_dir_calls += 1;
+        let Some(entries) = read_dir_result(
+            gix_fs::read_dir(current, false),
+            current,
+            current_bstr.as_bstr(),
+            opts.for_deletion,
+            out,
+            delegate,
+        )?
+        else {
+            return Ok((std::ops::ControlFlow::Continue(()), true));
+        };
+        Some(entries)
     };
+    let entries = cached
+        .into_iter()
+        .flatten()
+        .map(|entry| Ok(DirectoryEntry::Cached(entry)))
+        .chain(disk.into_iter().flatten().map(|entry| entry.map(DirectoryEntry::Disk)));
 
     let mut num_entries = 0;
     let mut prevent_collapse = false;
@@ -113,17 +163,19 @@ fn visit(
         // That is, this should be independent of the kind.
         num_entries += 1;
 
-        let file_kind = || {
-            entry
+        let file_name = entry.file_name()?;
+        let file_kind = || match &entry {
+            DirectoryEntry::Cached((_, kind)) => Ok(*kind),
+            DirectoryEntry::Disk(entry) => entry
                 .file_type()
-                .map(|file_type| classify::disk_kind(file_type, opts.junctions, || entry.path()))
+                .map(|kind| classify::disk_kind(kind, opts.junctions, || entry.path())),
         };
         let disk_kind = if !matches!(mode, Mode::Entries { .. }) {
             match file_kind() {
                 Ok(kind) => Some(kind),
                 Err(err) => {
                     handle_error(
-                        &entry.path(),
+                        &current.join(&file_name),
                         Operation::ClassifyEntry { relative_path: None },
                         err.raise(),
                         opts.for_deletion,
@@ -137,7 +189,6 @@ fn visit(
         } else {
             None
         };
-        let file_name = entry.file_name();
         // The disk path keeps the spelling read from the resolved parent.
         let repo_name = Cow::Borrowed(file_name.as_ref());
         let repo_name = if opts.precompose_unicode {
@@ -149,7 +200,7 @@ fn visit(
             Ok(name) => name,
             Err(err) => {
                 handle_error(
-                    &entry.path(),
+                    &current.join(&file_name),
                     Operation::EncodeName,
                     err,
                     opts.for_deletion,
@@ -397,6 +448,31 @@ fn handle_error(
     delegate.visit_error(path, operation, error)?;
     out.read_dir_errors += 1;
     Ok(())
+}
+
+enum DirectoryEntry<'a> {
+    Cached(&'a (BString, entry::Kind)),
+    Disk(gix_fs::read_dir::DirEntry),
+}
+
+impl DirectoryEntry<'_> {
+    fn file_name(&self) -> Result<Cow<'_, OsStr>> {
+        match self {
+            Self::Cached((name, _)) => {
+                let path = gix_path::from_byte_slice(name)?;
+                if matches!(name.as_slice(), b"" | b"." | b"..")
+                    || name.find_byteset(b"/\0").is_some()
+                    || ((!cfg!(unix) || cfg!(target_os = "cygwin")) && path.file_name() != Some(path.as_os_str()))
+                {
+                    bail!(validation(format!(
+                        "Cached directory entry '{name}' is not a single file name"
+                    )));
+                }
+                Ok(Cow::Borrowed(path.as_os_str()))
+            }
+            Self::Disk(entry) => Ok(entry.file_name()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -748,6 +824,38 @@ impl Options<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_names_match_native_path_components() -> gix_error::TestResult {
+        for name in [
+            b"".as_slice(),
+            b".",
+            b"..",
+            b"...",
+            b"file",
+            b"file.",
+            b"file ",
+            b"nested/file",
+            b"/absolute",
+            b"trailing/",
+            b"nul\0",
+            b"nested\\file",
+            b"C:file",
+            b"C:\\file",
+            b"\\\\server\\file",
+            b"\xff",
+        ] {
+            let expected = gix_path::from_byte_slice(name)
+                .is_ok_and(|path| !name.contains(&0) && path.file_name() == Some(path.as_os_str()));
+            let cached = (BString::from(name), entry::Kind::File);
+            assert_eq!(
+                DirectoryEntry::Cached(&cached).file_name().is_ok(),
+                expected,
+                "cached name {name:?} must retain native path validation"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn directory_read_failures_follow_deletion_policy() -> gix_testtools::TestResult {
