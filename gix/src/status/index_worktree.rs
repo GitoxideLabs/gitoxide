@@ -174,7 +174,18 @@ impl Repository {
             // if unset, default to enabled on Windows. Good for missing Git installations that would turn it on by installation config
             .unwrap_or(cfg!(windows));
         let accelerate_lookup = fs_caps.ignore_case.then(|| index.prepare_icase_backing());
-        let fsmonitor = super::fsmonitor::refresh(self, index, accelerate_lookup.as_ref(), progress)?;
+        let mut fsmonitor = super::fsmonitor::refresh(self, index, accelerate_lookup.as_ref(), progress)?;
+        let cached_listing = super::fsmonitor::Refresh::cached_listing(
+            fsmonitor.as_mut(),
+            self,
+            index,
+            accelerate_lookup.as_ref(),
+            options.dirwalk_options,
+            pathspec.search.patterns().len() != 0,
+        )?;
+        if let Some(monitor) = &mut fsmonitor {
+            monitor.prepare_untracked_writeback();
+        }
         let mut resource_cache = crate::diff::resource_cache(
             self,
             gix_diff::blob::pipeline::Mode::ToGit,
@@ -205,7 +216,9 @@ impl Repository {
                     git_dir_realpath: git_dir_realpath.as_path(),
                     current_dir: cwd,
                     ignore_case_index_lookup: accelerate_lookup.as_ref(),
-                    cached_listing: None,
+                    cached_listing: cached_listing
+                        .as_ref()
+                        .map(|cache| cache as &(dyn gix_dir::walk::DirectoryCache + Sync)),
                 },
             },
             should_interrupt,
@@ -222,6 +235,13 @@ impl Repository {
                 rewrites: options.rewrites,
             },
         )?;
+        if let Some(_walk) = &out.dirwalk {
+            gix_trace::debug!(
+                read_dir_calls = _walk.read_dir_calls,
+                cached_dir_listings = _walk.cached_dir_listings,
+                "status directory walk finished"
+            );
+        }
         Ok((out, fsmonitor))
     }
 
