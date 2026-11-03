@@ -180,6 +180,7 @@ pub(super) mod function {
                                     pathspec: ctx.pathspec,
                                     stack,
                                     filter,
+                                    fsmonitor: ctx.fsmonitor,
                                 },
                                 interrupted,
                                 tracked_file_modifications,

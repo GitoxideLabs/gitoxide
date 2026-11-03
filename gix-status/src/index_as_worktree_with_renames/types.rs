@@ -317,6 +317,9 @@ pub struct Context<'a> {
     ///       It is needed to potentially refresh the index with data read from the worktree, which needs to be converted back
     ///       to the form stored in Git.
     pub resource_cache: gix_diff::blob::Platform,
+    /// Filesystem-monitor validity for tracked entries, forwarded to
+    /// [`index_as_worktree::Context::fsmonitor`](crate::index_as_worktree::Context::fsmonitor).
+    pub fsmonitor: Option<crate::index_as_worktree::FsMonitor<'a>>,
     /// The context for the directory walk.
     pub dirwalk: DirwalkContext<'a>,
 }
