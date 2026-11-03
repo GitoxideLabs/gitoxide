@@ -129,6 +129,11 @@ mod subsections {
         pub const USE_STDEV: keys::Boolean = keys::Boolean::new_boolean("useStdev", &Gitoxide::CORE)
             .with_note("A runtime version of the USE_STDEV build flag.");
 
+        /// Bypass the untracked cache for this run.
+        pub const DISABLE_UNTRACKED_CACHE: keys::Boolean =
+            keys::Boolean::new_boolean("disableUntrackedCache", &Gitoxide::CORE)
+                .with_environment_override("GIT_DISABLE_UNTRACKED_CACHE");
+
         /// The `gitoxide.core.protectWindows` key.
         pub const PROTECT_WINDOWS: keys::Boolean = keys::Boolean::new_boolean("protectWindows", &Gitoxide::CORE)
             .with_note("enable protections that are enabled by default on Windows");
@@ -196,6 +201,7 @@ mod subsections {
                 &Self::DEFAULT_PACK_CACHE_MEMORY_LIMIT,
                 &Self::USE_NSEC,
                 &Self::USE_STDEV,
+                &Self::DISABLE_UNTRACKED_CACHE,
                 &Self::SHALLOW_FILE,
                 &Self::INDEX_FILE,
                 &Self::PROTECT_WINDOWS,

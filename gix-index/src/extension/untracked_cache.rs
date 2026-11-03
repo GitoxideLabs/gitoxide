@@ -92,6 +92,19 @@ impl UntrackedCache {
         changed
     }
 
+    /// Invalidate listings whose directory mtime is in the same second as the index timestamp or later.
+    /// Without a monitor checkpoint, do this before advancing the timestamp without rescanning those directories.
+    pub fn invalidate_racy(&mut self, timestamp: filetime::FileTime) {
+        for directory in &mut self.directories {
+            if directory
+                .stat()
+                .is_some_and(|stat| stat.is_racy(timestamp, Default::default()))
+            {
+                directory.invalidate();
+            }
+        }
+    }
+
     /// Invalidate the listing containing the repository-relative `path`, its ancestors, and any cached subtree at `path`.
     ///
     /// A trailing slash is optional. If `ignore_case`, match directory names ignoring ASCII case.

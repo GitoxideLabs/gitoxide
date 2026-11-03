@@ -104,6 +104,8 @@ impl Outcome {
             IndexPersistedOrInMemory::InMemory(index) => index.clone(),
         };
 
+        let tree = index.remove_tree();
+        let untracked = index.set_untracked(None);
         let entries = index.entries_mut();
         for (entry_index, change) in changes {
             let entry = &mut entries[entry_index];
@@ -119,11 +121,21 @@ impl Outcome {
 
         if let Some(fsmonitor) = self.fsmonitor.take() {
             fsmonitor.apply(&mut index);
+        } else {
+            index.set_untracked(untracked);
+        }
+        if index.fs_monitor().is_none()
+            && let Some(mut cache) = index.set_untracked(None)
+        {
+            cache.invalidate_racy(index.timestamp());
+            index.set_untracked(Some(cache));
         }
 
+        // Status only updates stat data and monitor flags, leaving cached tree contents unchanged.
+        index.set_tree(tree);
         Some(index.write(
             crate::index::write::Options {
-                extensions: Default::default(),
+                extensions: crate::index::write::Extensions::AllUnconditionally,
                 skip_hash: self.skip_hash,
             },
             self.shared_repository_permissions,
