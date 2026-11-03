@@ -23,6 +23,7 @@ fn relative_worktrees_support_prefixes_only_in_ordinary_walks() -> gix_testtools
         walk::Outcome {
             read_dir_calls: 2,
             read_dir_errors: 0,
+            cached_dir_listings: 0,
             returned_entries: entries.len(),
             seen_entries: 3,
         }
