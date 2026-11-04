@@ -65,6 +65,7 @@ impl super::Refresh {
                 untracked: Some(cache),
                 use_untracked,
                 valid,
+                changed,
                 ..
             }) => {
                 if *use_untracked {
@@ -75,7 +76,7 @@ impl super::Refresh {
                                 gix_index::entry::Flags::SKIP_WORKTREE | gix_index::entry::Flags::ASSUME_VALID,
                             )
                         {
-                            cache.invalidate_path(entry.path(index), lookup.is_some());
+                            *changed.get_mut() |= cache.invalidate_path(entry.path(index), lookup.is_some());
                         }
                     }
                 }
@@ -111,11 +112,13 @@ impl super::Refresh {
             }
             Err(_err) => {
                 gix_trace::debug!(reason = %_err, "untracked cache validation failed; scanning directories");
-                if let Some(cache) = refresh
-                    .filter(|_| trust_monitor)
-                    .and_then(|refresh| refresh.untracked.as_mut())
+                if let Some(Self {
+                    untracked: Some(cache),
+                    changed,
+                    ..
+                }) = refresh.filter(|_| trust_monitor)
                 {
-                    cache.invalidate_all();
+                    *changed.get_mut() |= cache.invalidate_all();
                 }
                 Ok(None)
             }
