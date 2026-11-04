@@ -11,6 +11,7 @@ use std::{
 
 use gix_testtools::{git, tempfile::TempDir};
 use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
     fs::{Mode, OFlags},
     process::{Pid, Signal},
     pty::OpenptFlags,
@@ -24,6 +25,26 @@ const NO_CONTROLLING_TERMINAL: &str = "TIX_TEST_NO_CONTROLLING_TERMINAL";
 #[test]
 fn normal_quit_restores_the_terminal() -> gix_error::TestResult {
     check_shutdown(None, View::Graph)
+}
+
+#[test]
+fn disabled_graphics_keeps_the_text_gutter() -> gix_error::TestResult {
+    let repository = fixture()?;
+    let (mut terminal, _) = Pty::spawn(repository.path(), true)?;
+    // Ghostty with image-storage-limit=0 still advertises itself, but ignores graphics queries.
+    terminal.graphics = false;
+    terminal.wait_for(|output| contains(output, b"second") && contains(output, "●".as_bytes()))?;
+    assert!(
+        contains(&terminal.output, b"\x1b_Ga=q,"),
+        "startup probes the advertised graphics protocol"
+    );
+    assert!(
+        !contains(&terminal.output, b"\x1b_Ga=t,") && !contains(&terminal.output, b"\x1b_Ga=p,"),
+        "a terminal that never acknowledges graphics retains the text graph without image uploads or placements"
+    );
+    terminal.master.write_all(b"qq")?;
+    assert!(terminal.wait_for_exit()?.success(), "the text view exits normally");
+    Ok(())
 }
 
 #[test]
@@ -61,13 +82,13 @@ fn terminal_hangup_exits_without_a_signal() -> gix_error::TestResult {
     let repository = fixture()?;
     // Without a controlling terminal, closing the master generates no SIGHUP.
     let (mut terminal, _) = Pty::spawn(repository.path(), false)?;
-    terminal.wait_for(|output| contains(output, b"\x1b_Ga=p,") && contains(output, b"\x1b[?2026l"))?;
+    terminal.wait_for(|output| contains(output, b"second") && contains(output, b"\x1b[?25l"))?;
     let idle_until = Instant::now() + Duration::from_millis(300);
     while Instant::now() < idle_until {
         terminal.pump()?;
         std::thread::sleep(Duration::from_millis(10));
     }
-    drop(std::mem::replace(&mut terminal.master, File::open("/dev/null")?));
+    terminal.disconnect()?;
     let status = terminal.wait_for_exit()?;
     assert_eq!(
         status.code(),
@@ -232,6 +253,7 @@ struct Pty {
     master: File,
     output: Vec<u8>,
     parsed: usize,
+    graphics: bool,
 }
 
 impl Pty {
@@ -267,8 +289,8 @@ impl Pty {
                 "--nocapture",
                 "--test-threads=1",
             ])
-            .env("TERM", "xterm-kitty")
-            .env("TERM_PROGRAM", "kitty")
+            .env("TERM", "xterm-ghostty")
+            .env("TERM_PROGRAM", "ghostty")
             .env(PTY_CHILD, "1")
             .env_remove("TMUX")
             .env_remove("STY")
@@ -285,6 +307,7 @@ impl Pty {
                 master: File::from(master),
                 output: Vec::new(),
                 parsed: 0,
+                graphics: true,
             },
             original,
         ))
@@ -292,6 +315,10 @@ impl Pty {
 
     fn wait_for(&mut self, ready: impl Fn(&[u8]) -> bool) -> io::Result<()> {
         let deadline = Instant::now() + WAIT;
+        let poll_interval = Timespec {
+            tv_sec: 0,
+            tv_nsec: 10_000_000,
+        };
         loop {
             self.pump()?;
             if ready(&self.output) {
@@ -300,7 +327,12 @@ impl Pty {
             if self.child.try_wait()?.is_some() || Instant::now() >= deadline {
                 return Err(self.failure("tix did not draw the expected screen"));
             }
-            std::thread::sleep(Duration::from_millis(10));
+            // Wake as soon as the child sends a startup query with a short deadline.
+            let mut readable = [PollFd::new(&self.master, PollFlags::IN)];
+            match poll(&mut readable, Some(&poll_interval)) {
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(error) => return Err(error.into()),
+            }
         }
     }
 
@@ -328,7 +360,8 @@ impl Pty {
 
     fn pump(&mut self) -> io::Result<()> {
         let mut buffer = [0; 16 * 1024];
-        loop {
+        // Return to the deadline check even if the child keeps producing output.
+        for _ in 0..16 {
             match self.master.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(count) => self.output.extend_from_slice(&buffer[..count]),
@@ -370,6 +403,19 @@ impl Pty {
             };
             let sequence = &pending[..end];
             match sequence {
+                _ if sequence.starts_with(b"\x1b_Ga=q,") && self.graphics => {
+                    let controls = sequence
+                        .strip_prefix(b"\x1b_G")
+                        .expect("a graphics query has its APC opener");
+                    let id = controls
+                        .split(|byte| *byte == b',')
+                        .find_map(|field| field.strip_prefix(b"i="))
+                        .and_then(|field| field.split(|byte| *byte == b';').next())
+                        .expect("the graphics probe identifies its reply");
+                    self.master.write_all(b"\x1b_Gi=")?;
+                    self.master.write_all(id)?;
+                    self.master.write_all(b";OK\x1b\\")?;
+                }
                 b"\x1b[c" | b"\x1b[0c" => self.master.write_all(b"\x1b[?62;4;22c")?,
                 b"\x1b[?u" => self.master.write_all(b"\x1b[?0u")?,
                 b"\x1b[6n" => self.master.write_all(b"\x1b[1;1R")?,
@@ -393,11 +439,18 @@ impl Pty {
         }
         Ok(())
     }
+
+    fn disconnect(&mut self) -> io::Result<()> {
+        self.master = File::open("/dev/null")?;
+        Ok(())
+    }
 }
 
 impl Drop for Pty {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        // Closing the master lets the slave finish teardown even with unread output.
+        let _ = self.disconnect();
         let _ = self.child.wait();
     }
 }
