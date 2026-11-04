@@ -69,6 +69,10 @@ mod keys {
             (&gix::config::tree::gitoxide::Core::SHALLOW_FILE, BStr::new(b"shallow")),
             (&gix::config::tree::gitoxide::Objects::REFRESH_AFTER, BStr::new(b"1000")),
             (
+                &gix::config::tree::gitoxide::FsMonitor::FORCE_UPDATE_THRESHOLD,
+                BStr::new(b"100"),
+            ),
+            (
                 &gix::config::tree::gitoxide::Objects::REPLACE_REF_BASE,
                 BStr::new(b"refs/replace/"),
             ),
