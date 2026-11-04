@@ -65,8 +65,10 @@ pub(crate) fn find_scheme(input: &BStr) -> InputScheme {
     // Git's `url_is_local_not_ssh()` makes this decision before looking for the SCP separator.
     // A slash after the first colon is not enough by itself: `a:b/c@[::1]:repo` is still SSH.
     // A leading `::` is an empty helper name and must not be mistaken for a virtual drive named `:`.
-    if input[..first_colon].contains(&b'/')
-        || (cfg!(windows) && first_colon != 0 && gix_path::is_valid_windows_drive_path(input))
+    let before_colon = &input[..first_colon];
+    if before_colon.contains(&b'/')
+        || cfg!(windows)
+            && (before_colon.contains(&b'\\') || first_colon != 0 && gix_path::is_valid_windows_drive_path(input))
     {
         return InputScheme::Local;
     }
