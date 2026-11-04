@@ -74,7 +74,8 @@ pub(crate) fn find_scheme(input: &BStr) -> InputScheme {
     };
 
     // A slash before the colon lets users select a local path that contains a `:`.
-    let explicitly_local = input[..colon.unwrap_or(first_colon)].contains(&b'/');
+    let before_colon = &input[..colon.unwrap_or(first_colon)];
+    let explicitly_local = before_colon.contains(&b'/') || cfg!(windows) && before_colon.contains(&b'\\');
     let has_drive = cfg!(windows)
         && gix_path::windows_drive_prefix(input).is_some_and(|prefix| Some(prefix.len()) == colon.map(|pos| pos + 1));
 
