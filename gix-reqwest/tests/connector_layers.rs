@@ -20,7 +20,7 @@ async fn non_op_layer() {
 
     let url = format!("http://{}", server.addr());
 
-    let client = reqwest::Client::builder()
+    let client = gix_reqwest::Client::builder()
         .connector_layer(Identity::new())
         .no_proxy()
         .build()
@@ -36,7 +36,7 @@ async fn non_op_layer() {
 async fn non_op_layer_with_timeout() {
     let _ = env_logger::try_init();
 
-    let client = reqwest::Client::builder()
+    let client = gix_reqwest::Client::builder()
         .connector_layer(Identity::new())
         .connect_timeout(Duration::from_millis(200))
         .no_proxy()
@@ -58,7 +58,7 @@ async fn non_op_layer_with_timeout() {
 async fn with_connect_timeout_layer_never_returning() {
     let _ = env_logger::try_init();
 
-    let client = reqwest::Client::builder()
+    let client = gix_reqwest::Client::builder()
         .connector_layer(TimeoutLayer::new(Duration::from_millis(100)))
         .no_proxy()
         .build()
@@ -83,7 +83,7 @@ async fn with_connect_timeout_layer_slow() {
 
     let url = format!("http://{}", server.addr());
 
-    let client = reqwest::Client::builder()
+    let client = gix_reqwest::Client::builder()
         .connector_layer(DelayLayer::new(Duration::from_millis(200)))
         .connector_layer(TimeoutLayer::new(Duration::from_millis(100)))
         .no_proxy()
@@ -106,7 +106,7 @@ async fn multiple_timeout_layers_under_threshold() {
 
     let url = format!("http://{}", server.addr());
 
-    let client = reqwest::Client::builder()
+    let client = gix_reqwest::Client::builder()
         .connector_layer(DelayLayer::new(Duration::from_millis(100)))
         .connector_layer(TimeoutLayer::new(Duration::from_millis(200)))
         .connector_layer(TimeoutLayer::new(Duration::from_millis(300)))
@@ -130,7 +130,7 @@ async fn multiple_timeout_layers_over_threshold() {
 
     let url = format!("http://{}", server.addr());
 
-    let client = reqwest::Client::builder()
+    let client = gix_reqwest::Client::builder()
         .connector_layer(DelayLayer::new(Duration::from_millis(100)))
         .connector_layer(TimeoutLayer::new(Duration::from_millis(50)))
         .connector_layer(TimeoutLayer::new(Duration::from_millis(50)))
@@ -156,7 +156,7 @@ async fn with_concurrency_limit_layer_timeout() {
 
     let url = format!("http://{}", server.addr());
 
-    let client = reqwest::Client::builder()
+    let client = gix_reqwest::Client::builder()
         .connector_layer(DelayLayer::new(Duration::from_millis(100)))
         .connector_layer(ConcurrencyLimitLayer::new(1))
         .timeout(Duration::from_millis(200))
@@ -193,7 +193,7 @@ async fn with_concurrency_limit_layer_success() {
 
     let url = format!("http://{}", server.addr());
 
-    let client = reqwest::Client::builder()
+    let client = gix_reqwest::Client::builder()
         .connector_layer(DelayLayer::new(Duration::from_millis(100)))
         .connector_layer(TimeoutLayer::new(Duration::from_millis(200)))
         .connector_layer(ConcurrencyLimitLayer::new(1))
@@ -233,7 +233,7 @@ fn non_op_layer_blocking_client() {
 
     let url = format!("http://{}", server.addr());
 
-    let client = reqwest::blocking::Client::builder()
+    let client = gix_reqwest::blocking::Client::builder()
         .connector_layer(Identity::new())
         .build()
         .unwrap();
@@ -252,7 +252,7 @@ fn timeout_layer_blocking_client() {
 
     let url = format!("http://{}", server.addr());
 
-    let client = reqwest::blocking::Client::builder()
+    let client = gix_reqwest::blocking::Client::builder()
         .connector_layer(DelayLayer::new(Duration::from_millis(100)))
         .connector_layer(TimeoutLayer::new(Duration::from_millis(50)))
         .no_proxy()
@@ -268,38 +268,42 @@ fn timeout_layer_blocking_client() {
 #[cfg(feature = "blocking")]
 #[test]
 fn concurrency_layer_blocking_client_timeout() {
+    use std::sync::Arc;
+
+    use tokio::sync::Semaphore;
+    use tower::limit::GlobalConcurrencyLimitLayer;
+
     let _ = env_logger::try_init();
-
     let server = server::http(move |_req| async { http::Response::default() });
-
     let url = format!("http://{}", server.addr());
 
-    let client = reqwest::blocking::Client::builder()
-        .connector_layer(DelayLayer::new(Duration::from_millis(100)))
-        .connector_layer(ConcurrencyLimitLayer::new(1))
+    let semaphore = Arc::new(Semaphore::new(1));
+    // Occupy the only connector permit for the entire first request.
+    let permit = semaphore.try_acquire().expect("one permit is available");
+    let client = gix_reqwest::blocking::Client::builder()
+        .connector_layer(GlobalConcurrencyLimitLayer::with_semaphore(
+            semaphore.clone(),
+        ))
         .timeout(Duration::from_millis(200))
-        .pool_max_idle_per_host(0) // disable connection reuse to force resource contention on the concurrency limit semaphore
+        .no_proxy()
         .build()
-        .unwrap();
+        .expect("a connector layer can be installed");
 
-    let res = client.get(url.clone()).send();
+    let err = client
+        .get(&url)
+        .send()
+        .expect_err("the connector has no available permits");
+    assert!(
+        err.is_timeout(),
+        "waiting for a connector permit should time out: {err:?}"
+    );
 
-    assert!(res.is_ok());
-
-    // 3 calls where the second two wait on the first and time out
-    let mut join_handles = Vec::new();
-    for _ in 0..3 {
-        let client = client.clone();
-        let url = url.clone();
-        let join_handle = std::thread::spawn(move || client.get(url.clone()).send());
-        join_handles.push(join_handle);
-    }
-
-    let timed_out = join_handles
-        .into_iter()
-        .any(|handle| handle.join().unwrap().is_err_and(|err| err.is_timeout()));
-
-    assert!(timed_out, "at least one request should have timed out");
+    drop(permit);
+    client
+        .get(url)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .expect("a request can connect after the permit becomes available");
 }
 
 #[cfg(feature = "blocking")]
@@ -311,7 +315,7 @@ fn concurrency_layer_blocking_client_success() {
 
     let url = format!("http://{}", server.addr());
 
-    let client = reqwest::blocking::Client::builder()
+    let client = gix_reqwest::blocking::Client::builder()
         .connector_layer(DelayLayer::new(Duration::from_millis(100)))
         .connector_layer(TimeoutLayer::new(Duration::from_millis(200)))
         .connector_layer(ConcurrencyLimitLayer::new(1))
@@ -352,7 +356,7 @@ async fn no_generic_bounds_required_for_client_new() {
 
     let url = format!("http://{}", server.addr());
 
-    let client = reqwest::Client::new();
+    let client = gix_reqwest::Client::new();
     let res = client.get(url).send().await;
 
     assert!(res.is_ok());
@@ -367,7 +371,7 @@ fn no_generic_bounds_required_for_client_new_blocking() {
 
     let url = format!("http://{}", server.addr());
 
-    let client = reqwest::blocking::Client::new();
+    let client = gix_reqwest::blocking::Client::new();
     let res = client.get(url).send();
 
     assert!(res.is_ok());
