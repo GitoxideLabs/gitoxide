@@ -303,12 +303,28 @@ impl std::error::Error for SynchronizeError {
     }
 }
 
+enum WatcherBackend {
+    Directory(Option<backend::Backend>),
+    #[cfg(target_os = "macos")]
+    Files(Option<backend::files::Backend>),
+}
+
+impl WatcherBackend {
+    fn clear(&mut self) {
+        match self {
+            Self::Directory(backend) => *backend = None,
+            #[cfg(target_os = "macos")]
+            Self::Files(backend) => *backend = None,
+        }
+    }
+}
+
 /// A bounded stream of filesystem invalidations, with replaceable desired coverage.
 pub struct Watcher {
     state: OwnShared<Mutable<queue::State>>,
     options: Options,
     desired: Vec<Watch>,
-    backend: Option<backend::Backend>,
+    backend: WatcherBackend,
 }
 
 impl Watcher {
@@ -327,12 +343,34 @@ impl Watcher {
     /// Zero queue limits or a zero root-check interval return a [validation error](Error::is_validation).
     pub fn new(options: Options) -> Result<Self> {
         options.validate()?;
-        Ok(Self {
-            state: OwnShared::new(Mutable::new(queue::State::new(options))),
+        Ok(Self::with_state(
+            options,
+            OwnShared::new(Mutable::new(queue::State::new(options))),
+        ))
+    }
+
+    fn with_state(options: Options, state: OwnShared<Mutable<queue::State>>) -> Self {
+        Self {
+            state,
             options,
             desired: Vec::new(),
-            backend: None,
-        })
+            backend: WatcherBackend::Directory(None),
+        }
+    }
+
+    /// Observe individual file paths on macOS using vnode notifications. A non-recursive [`Watch`]
+    /// can name a regular file, a symlink, or an absent path. Events identify the requested path,
+    /// including when a symlink is retargeted or the file at that name is replaced.
+    ///
+    /// A missing path is checked when its nearest existing parent changes. Periodic identity checks
+    /// also catch changes through moved ancestors or intermediate links. The watcher holds file
+    /// descriptors for its subscriptions and is intended for a small number of file dependencies.
+    /// [`Self::synchronize_at()`] returns [`SynchronizeError::Unsupported`] for this watcher.
+    #[cfg(target_os = "macos")]
+    pub fn new_for_files(options: Options) -> Result<Self> {
+        let mut watcher = Self::new(options)?;
+        watcher.backend = WatcherBackend::Files(None);
+        Ok(watcher)
     }
 
     /// Set a lightweight callback to wake an application's event loop when notifications arrive.
@@ -359,6 +397,10 @@ impl Watcher {
             if !watch.path.is_absolute() {
                 return Err(message!("watched path must be absolute: {}", watch.path.display()).validation_error());
             }
+            #[cfg(target_os = "macos")]
+            if matches!(self.backend, WatcherBackend::Files(_)) && watch.recursive {
+                return Err(validation("file path watches must be non-recursive").raise());
+            }
             paths
                 .entry(watch.path)
                 .and_modify(|recursive| *recursive |= watch.recursive)
@@ -381,7 +423,9 @@ impl Watcher {
             if desired == self.desired && !state.needs_restart {
                 return Ok(());
             }
-            let reuse_backend = self.backend.is_some() && !state.needs_restart && !desired.is_empty();
+            let reuse_backend = matches!(self.backend, WatcherBackend::Directory(Some(_)))
+                && !state.needs_restart
+                && !desired.is_empty();
             if !reuse_backend {
                 state.registration = state.registration.wrapping_add(1);
                 state.needs_restart = false;
@@ -391,29 +435,34 @@ impl Watcher {
         };
         self.desired = desired;
         if !reuse_backend {
-            self.backend = None;
+            self.backend.clear();
         }
         queue::wake(&self.state);
         if !self.desired.is_empty() {
-            let result = match self.backend.as_mut() {
-                Some(backend) => backend.replace(&self.desired),
-                None => backend::Backend::new(
-                    &self.desired,
-                    queue::Sender::new(self.state.clone(), registration),
-                    self.options,
-                )
-                .map(|backend| {
-                    self.backend = Some(backend);
-                }),
-            };
+            let result = self.install(registration);
             if let Err(error) = result {
                 {
                     let mut state = lock(&self.state);
                     state.needs_restart = true;
                     state.registration = state.registration.wrapping_add(1);
                 }
-                self.backend = None;
+                self.backend.clear();
                 return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn install(&mut self, registration: u64) -> Result {
+        let sender = || queue::Sender::new(self.state.clone(), registration);
+        match &mut self.backend {
+            WatcherBackend::Directory(Some(backend)) => return backend.replace(&self.desired),
+            WatcherBackend::Directory(backend) => {
+                *backend = Some(backend::Backend::new(&self.desired, sender(), self.options)?);
+            }
+            #[cfg(target_os = "macos")]
+            WatcherBackend::Files(backend) => {
+                *backend = Some(backend::files::Backend::new(&self.desired, sender(), self.options)?);
             }
         }
         Ok(())
@@ -447,7 +496,8 @@ impl Watcher {
     #[cfg(target_os = "linux")]
     pub fn verify_coverage(&mut self, deadline: Instant) -> std::result::Result<(), SynchronizeError> {
         let generation = lock(&self.state).fence()?.generation;
-        self.backend
+        let WatcherBackend::Directory(backend) = &self.backend;
+        backend
             .as_ref()
             .ok_or(SynchronizeError::Unsupported)?
             .verify_coverage(deadline, generation)
@@ -491,9 +541,9 @@ impl Watcher {
         deadline: Instant,
         generation: u64,
     ) -> std::result::Result<Fence, SynchronizeError> {
-        match self.backend.as_mut() {
-            Some(backend) => backend.synchronize_at(directory, deadline, generation),
-            None => Err(SynchronizeError::Unsupported),
+        match &mut self.backend {
+            WatcherBackend::Directory(Some(backend)) => backend.synchronize_at(directory, deadline, generation),
+            _ => Err(SynchronizeError::Unsupported),
         }
     }
 }
@@ -505,6 +555,6 @@ impl Drop for Watcher {
             let mut state = lock(&self.state);
             state.registration = state.registration.wrapping_add(1);
         }
-        self.backend = None;
+        self.backend.clear();
     }
 }
