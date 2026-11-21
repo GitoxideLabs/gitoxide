@@ -18,7 +18,7 @@
             "gix/sha256",
             "gix/tracing-detail",
             "gix/zlib-sirocco",
-            "gix/notify",
+            "gix/status-monitor",
           ],
         },
       },

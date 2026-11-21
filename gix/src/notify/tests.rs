@@ -248,6 +248,8 @@ fn layout() -> Layout {
 
 fn monitor() -> RepositoryMonitor {
     RepositoryMonitor {
+        #[cfg(feature = "status-monitor")]
+        status: Default::default(),
         #[cfg(feature = "async-notify")]
         wake: gix_parallel::OwnShared::new(tokio::sync::Notify::new()),
         layout: layout(),
@@ -258,6 +260,8 @@ fn monitor() -> RepositoryMonitor {
             registered: BTreeMap::from([(PathBuf::from("/repo"), false), (PathBuf::from("/repo/src"), false)]),
             ..Domain::default()
         },
+        #[cfg(target_os = "macos")]
+        external_ignores: external_ignores::Watcher::default(),
         directories: inventory::directory_lookup([PathBuf::from("/repo"), PathBuf::from("/repo/src")]),
         nested_repositories: HashSet::new(),
         index_fingerprint: None,
@@ -265,6 +269,8 @@ fn monitor() -> RepositoryMonitor {
         changed_directories: HashSet::new(),
         pending_metadata: Pending::default(),
         pending_worktree: Changes::default(),
+        loss_debounce: None,
+        deferred_loss: None,
         pending_statistics: Statistics::default(),
         metadata_dirty: false,
         inventory_dirty: false,
@@ -280,6 +286,7 @@ fn monitor() -> RepositoryMonitor {
         retired_worktrees: Vec::new(),
         worktree_transition: None,
         maintenance_failed: false,
+        primary_missing: false,
         undiscovered_worktrees: BTreeMap::new(),
     }
 }
@@ -290,6 +297,140 @@ fn event(path: impl Into<PathBuf>, kind: EventKind, path_kind: PathKind) -> Even
         kind,
         path_kind,
     }
+}
+
+#[test]
+fn recoverable_loss_waits_for_quiet_and_coalesces_worktree_invalidations() -> TestResult {
+    let mut monitor = monitor();
+    let quiet = Duration::from_millis(100);
+    monitor.set_loss_debounce(Some(quiet))?;
+    monitor.options.metadata_debounce = Duration::ZERO;
+    let start = Instant::now();
+    let file = modified("/repo/src/file");
+    monitor.observe(&file, true, start);
+    monitor.defer_loss(true, start);
+    let mut out = Outcome::default();
+    monitor.poll(start, &mut out);
+    assert_eq!(
+        monitor.coverage_status(),
+        CoverageStatus::Recovering {
+            retry_at: Some(start + quiet)
+        },
+        "the snapshot is unreliable as soon as loss is observed"
+    );
+    assert_eq!(monitor.next_timeout(start), Some(quiet));
+    assert!(
+        monitor.take_changes(start).is_empty(),
+        "no partial worktree refresh escapes the delay"
+    );
+
+    let again = start + Duration::from_millis(70);
+    monitor.defer_loss(true, again);
+    assert_eq!(
+        monitor.coverage_status(),
+        CoverageStatus::Recovering {
+            retry_at: Some(again + quiet)
+        },
+        "coverage reports the latest loss recovery deadline"
+    );
+    monitor.observe(&file, true, again);
+    monitor.observe(&modified("/repo/.git/refs/heads/main"), false, again);
+    assert_eq!(
+        monitor.take_changes(again),
+        Changes {
+            references: true,
+            ..Changes::default()
+        },
+        "worktree loss leaves independent reference notifications live"
+    );
+
+    monitor.poll(start + quiet, &mut out);
+    assert!(
+        monitor.take_changes(start + quiet).is_empty(),
+        "each loss restarts the quiet period"
+    );
+    assert_eq!(monitor.next_timeout(start + quiet), Some(again - start));
+    monitor.poll(again + quiet, &mut out);
+    assert_eq!(monitor.take_changes(again + quiet), Changes::worktree_all());
+    assert!(
+        monitor.take_changes(again + quiet).is_empty(),
+        "one full invalidation covers the burst"
+    );
+    Ok(())
+}
+
+#[test]
+fn deferred_loss_combines_domains_but_immediate_recovery_can_supersede_it() -> TestResult {
+    let mut monitor = monitor();
+    let quiet = Duration::from_millis(100);
+    monitor.set_loss_debounce(Some(quiet))?;
+    let now = Instant::now();
+    monitor.defer_loss(false, now);
+    monitor.defer_loss(true, now + Duration::from_millis(1));
+    let mut out = Outcome::default();
+    let after_quiet = now + quiet + Duration::from_millis(1);
+    monitor.poll(after_quiet, &mut out);
+    let changes = monitor.take_changes(after_quiet);
+    assert!(
+        changes.references && changes.worktree == Some(Scope::All),
+        "later worktree loss keeps the earlier, broader metadata invalidation"
+    );
+
+    monitor.defer_loss(true, after_quiet);
+    monitor.rescan();
+    monitor.defer_loss(false, Instant::now());
+    let changes = monitor.take_changes(Instant::now());
+    assert!(
+        changes.references && changes.worktree == Some(Scope::All),
+        "a manual rescan publishes immediately even if the retiring watch reports another loss"
+    );
+    assert!(
+        monitor.deferred_loss.is_none(),
+        "the explicit rescan consumes the deferred loss"
+    );
+    Ok(())
+}
+
+#[test]
+fn loss_debounce_preserves_subscription_invalidations_and_retires_deselected_loss() -> TestResult {
+    let root = gix_testtools::scripted_fixture_read_only("make_notify_repo.sh")?.join("unignored");
+    let repo = open(&root)?;
+    let changes = Changes {
+        worktree: Some(Scope::All),
+        ..Changes::default()
+    };
+    let mut monitor = repo.monitor(Options {
+        additional_paths: vec![InvalidationPath {
+            path: root.join("dependency"),
+            changes: changes.clone(),
+        }],
+        ..Options::default()
+    })?;
+    monitor.set_loss_debounce(Some(Duration::from_secs(1)))?;
+    monitor.update_subscriptions(None, Vec::new())?;
+    let now = Instant::now();
+    monitor.defer_loss(false, now);
+    assert_eq!(
+        monitor.take_changes(now),
+        changes,
+        "the removed dependency still publishes its invalidation during debounce"
+    );
+
+    monitor.coverage_lost(false, now);
+    monitor.take_changes(now);
+    monitor.defer_loss(true, now);
+    monitor.update_checkout_filter(Some(Vec::new()))?;
+    assert_eq!(
+        monitor.coverage_status(),
+        CoverageStatus::Updating,
+        "deselected worktree coverage no longer needs loss recovery"
+    );
+    assert_eq!(
+        monitor.take_changes(Instant::now()),
+        Changes::worktree_all(),
+        "disabling coverage still publishes the checkout baseline"
+    );
+    Ok(())
 }
 
 #[test]
@@ -473,6 +614,68 @@ fn file_scopes_are_literal_and_do_not_reopen_a_repository() {
             "non-UTF-8 filenames are preserved"
         );
     }
+}
+
+#[test]
+fn ignored_file_events_are_filtered_before_scope_limits_and_status_publication() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args("make_notify_repo.sh", ["event-filter"])?;
+    let repo = crate::open_opts(
+        &fixture,
+        crate::open::Options::isolated().config_overrides(["core.ignoreCase=true"]),
+    )?;
+    let mut project = monitor();
+    project.options.worktree_coverage = Some(WorktreeCoverage::ExcludeIgnoredFiles);
+    project.layout = Layout::for_options(&repo, &project.options)?;
+    let root = project.layout.worktree.clone().expect("the fixture has a checkout");
+    {
+        let index = repo.index()?;
+        let mut dirs = inventory::worktree_directories(&repo, &index)?;
+        dirs.files = Some(Box::new(excludes::FileFilter::new(&repo, &root, &index, true)?));
+        project.directory_inventory = Some(dirs);
+    }
+    #[cfg(feature = "status-monitor")]
+    let status = {
+        let mut status = project.worktree_status(&repo, Default::default())?;
+        status.refresh(&repo, &std::sync::atomic::AtomicBool::new(false))?;
+        status
+    };
+    drop(repo);
+    let now = Instant::now();
+    for n in 0..=MAX_SCOPES {
+        let err = project.observe(&modified(root.join(format!("{n}.ignored"))), true, now);
+        assert!(err.is_none(), "ignore lookup succeeds for a file-only hint");
+    }
+    project.observe(
+        &event(root.join("drop.ignored"), EventKind::Modify, PathKind::Any),
+        true,
+        now,
+    );
+    let outcome = project.service(now, || panic!("ordinary file filtering must not reopen the repository"));
+    assert!(
+        outcome.changes.is_empty(),
+        "ignored files consume no publication budget"
+    );
+    #[cfg(feature = "status-monitor")]
+    assert!(!status.needs_refresh(), "ignored files leave the cached status current");
+
+    project.observe(
+        &event(root.join("unknown.ignored"), EventKind::Remove, PathKind::Any),
+        true,
+        now,
+    );
+    project.observe(&modified(root.join("MISSING.IGNORED")), true, now);
+    let outcome = project.service(now, || panic!("removal hints also use the cached rules"));
+    assert_eq!(
+        outcome.changes.worktree,
+        Some(Scope::Paths(vec![
+            path_change("MISSING.IGNORED", EventKind::Modify, PathKind::File),
+            path_change("unknown.ignored", EventKind::Remove, PathKind::Any),
+        ])),
+        "tracked names and unknown deletions that might be directories remain visible"
+    );
+    #[cfg(feature = "status-monitor")]
+    assert!(status.needs_refresh(), "a tracked path still invalidates status");
+    Ok(())
 }
 
 #[test]
@@ -1577,6 +1780,11 @@ fn metadata_watches_exclude_ancestors_and_external_configuration() -> TestResult
             watches.contains_key(&layout.common_dir.join("info")),
             "repository-local ignore and attribute files remain covered"
         );
+        assert_eq!(
+            watches.contains_key(&external_root),
+            !cfg!(target_os = "macos"),
+            "macOS external ignores leave their parent out of native repository roots"
+        );
     }
     std::fs::write(&config, "[monitor]\nvalue = after\n")?;
     assert_eq!(
@@ -1595,6 +1803,100 @@ fn metadata_watches_exclude_ancestors_and_external_configuration() -> TestResult
     assert!(
         inventory::metadata_watches(&layout, None, false)?.is_empty(),
         "a missing repository root does not broaden coverage to its parent"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn retargeting_an_external_ignore_watch_invalidates_ignores_only() -> TestResult {
+    let fixture = fixture()?;
+    let external = gix_testtools::tempfile::tempdir()?;
+    let root = external.path().canonicalize()?;
+    let ignore = root.join("ignore");
+    let old = root.join("old");
+    let new = root.join("new");
+    let replacement = root.join("replacement");
+    std::fs::write(&old, "ignored/\n")?;
+    std::fs::write(&new, "other/\n")?;
+    std::os::unix::fs::symlink(&old, &ignore)?;
+    std::os::unix::fs::symlink(&new, &replacement)?;
+    let open = || {
+        crate::open_opts(
+            fixture.path(),
+            crate::open::Options::isolated().config_overrides([format!("core.excludesFile={}", ignore.display())]),
+        )
+    };
+    let mut monitor = open()?.monitor(Options {
+        watch_pool: Some(plumbing::WatchPool::default()),
+        metadata_debounce: Duration::ZERO,
+        max_latency: Duration::ZERO,
+        ..Default::default()
+    })?;
+    for _ in 0..3 {
+        let outcome = monitor.service(Instant::now(), open);
+        assert!(outcome.errors.is_empty(), "registration succeeds: {:?}", outcome.errors);
+    }
+    assert!(
+        !monitor.metadata.registered.keys().any(|path| root.starts_with(path)),
+        "the pool has no directory watch covering the external ignore file's parent"
+    );
+    assert_eq!(
+        monitor.external_ignores.registered_len(),
+        1,
+        "the symlink is watched by name"
+    );
+    // Observe the file watch without unrelated startup FSEvents from the new repository.
+    monitor.metadata.watcher = None;
+    monitor.worktree.watcher = None;
+    monitor.take_changes(Instant::now());
+    std::fs::rename(&replacement, &ignore)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let now = Instant::now();
+        let mut outcome = Outcome::default();
+        monitor.poll(now, &mut outcome);
+        assert!(
+            outcome.errors.is_empty(),
+            "atomic retargeting keeps coverage: {:?}",
+            outcome.errors
+        );
+        let changes = monitor.take_changes(now);
+        if changes.ignores {
+            assert_eq!(
+                changes,
+                Changes {
+                    ignores: true,
+                    worktree: Some(Scope::All),
+                    ..Changes::default()
+                },
+                "external file changes refresh ignore rules and worktree coverage"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the watcher observes the name being retargeted"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        monitor
+            .layout
+            .dependencies
+            .iter()
+            .any(|dependency| dependency.path == ignore)
+            && !monitor
+                .layout
+                .dependencies
+                .iter()
+                .any(|dependency| dependency.path == new),
+        "the external file watch owns the configured name across retargeting"
+    );
+    monitor.update_checkout_filter(Some(Vec::new()))?;
+    assert!(
+        monitor.external_ignores.native.is_none() && monitor.external_ignores.retry.is_none(),
+        "disabling checkout coverage releases the external ignore watch"
     );
     Ok(())
 }

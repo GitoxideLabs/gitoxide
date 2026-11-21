@@ -41,7 +41,9 @@ impl RepositoryMonitor {
     /// merges the invalidations from both the old and new lists, so removing a dependency cannot
     /// silently drop a pending invalidation. Registration failures are reported in the outcome and
     /// retried with the new subscriptions retained.
-    /// Equal resolved subscriptions are a no-op. Scheduling and coverage policies require a new monitor.
+    /// Equal resolved subscriptions are a no-op. To change the loss quiet period, use
+    /// [`set_loss_debounce()`](Self::set_loss_debounce). Other scheduling and coverage policies
+    /// require a new monitor.
     /// Native checkout selection can change separately with [`update_checkout_filter()`](Self::update_checkout_filter).
     pub fn update_subscriptions(
         &mut self,
@@ -73,7 +75,7 @@ impl RepositoryMonitor {
             self.metadata_dirty = true;
             self.maintenance = Some(now);
             #[cfg(feature = "async-notify")]
-            self.wake.notify_one();
+            self.wake.notify_waiters();
         }
         Ok(())
     }
@@ -106,7 +108,7 @@ impl RepositoryMonitor {
             }
         }
         #[cfg(feature = "async-notify")]
-        self.wake.notify_one();
+        self.wake.notify_waiters();
         Ok(())
     }
 
@@ -119,8 +121,16 @@ impl RepositoryMonitor {
         }
         self.pending_worktree.merge(Changes::worktree_all());
         if !enabled {
+            if self.deferred_loss.as_ref().is_some_and(|loss| loss.worktree_only) {
+                self.deferred_loss = None;
+            }
             self.pending_statistics.removed += self.worktree.registered.len();
             self.worktree = Domain::default();
+            #[cfg(target_os = "macos")]
+            {
+                self.pending_statistics.removed += self.external_ignores.registered_len();
+                self.external_ignores = Default::default();
+            }
             self.directories.clear();
             self.nested_repositories.clear();
             self.directory_inventory = None;

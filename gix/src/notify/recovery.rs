@@ -12,7 +12,7 @@ pub enum CoverageStatus {
     Updating,
     /// Every enabled subscription is installed and verified.
     Healthy,
-    /// Coverage needs repair after a failure or an explicit rescan.
+    /// Coverage needs repair after a failure, loss, or an explicit rescan.
     Recovering {
         /// The earliest pending repair deadline, excluding unrelated inventory verification.
         ///
@@ -23,6 +23,22 @@ pub enum CoverageStatus {
     },
 }
 
+#[cfg(feature = "status-monitor")]
+impl CoverageStatus {
+    pub(crate) fn combine(self, other: Self) -> Self {
+        use CoverageStatus::*;
+        match (self, other) {
+            (Recovering { retry_at: a }, Recovering { retry_at: b }) => Recovering {
+                retry_at: a.into_iter().chain(b).min(),
+            },
+            (recovering @ Recovering { .. }, _) | (_, recovering @ Recovering { .. }) => recovering,
+            (Updating, _) | (_, Updating) => Updating,
+            (Healthy, _) | (_, Healthy) => Healthy,
+            (Inactive, Inactive) => Inactive,
+        }
+    }
+}
+
 /// Inspect coverage health, including pending repairs across monitored worktrees.
 impl RepositoryMonitor {
     /// Current coverage state, including quiet recovery backoff and linked checkouts.
@@ -30,6 +46,13 @@ impl RepositoryMonitor {
     /// Unlike an empty [`super::Outcome::errors`] list, [`CoverageStatus::Healthy`] certifies
     /// that every enabled subscription has been installed and verified.
     pub fn coverage_status(&self) -> CoverageStatus {
+        let root = self.root_coverage_status();
+        #[cfg(feature = "status-monitor")]
+        let root = self.retained_coverage(root);
+        root
+    }
+
+    pub(super) fn root_coverage_status(&self) -> CoverageStatus {
         if !self.active() {
             CoverageStatus::Inactive
         } else if self.needs_repair() {
@@ -51,24 +74,34 @@ impl RepositoryMonitor {
     }
 
     fn needs_repair(&self) -> bool {
-        self.local_needs_repair()
+        #[cfg(target_os = "macos")]
+        if self.external_ignores.retry.is_some() {
+            return true;
+        }
+        self.deferred_loss.is_some()
+            || self.registration_needs_repair()
             || !self.undiscovered_worktrees.is_empty()
             || self.other_worktrees.values().any(Self::needs_repair)
     }
 
-    fn local_needs_repair(&self) -> bool {
+    fn registration_needs_repair(&self) -> bool {
         self.maintenance_failed
             || self.metadata.rebuild && self.metadata_enabled()
             || self.worktree.rebuild && self.worktree_enabled()
     }
 
     fn recovery_retry_at(&self) -> Option<Instant> {
-        self.maintenance
-            .filter(|_| self.local_needs_repair())
-            .into_iter()
-            .chain(self.undiscovered_worktrees.values().copied())
-            .chain(self.other_worktrees.values().filter_map(Self::recovery_retry_at))
-            .min()
+        [
+            self.maintenance.filter(|_| self.registration_needs_repair()),
+            self.deferred_loss.as_ref().map(|loss| loss.deadline),
+            #[cfg(target_os = "macos")]
+            self.external_ignores.retry,
+        ]
+        .into_iter()
+        .flatten()
+        .chain(self.undiscovered_worktrees.values().copied())
+        .chain(self.other_worktrees.values().filter_map(Self::recovery_retry_at))
+        .min()
     }
 }
 
@@ -100,6 +133,18 @@ mod tests {
             },
             "ordinary parent verification does not advertise an earlier child repair"
         );
+        #[cfg(target_os = "macos")]
+        {
+            let ignore_retry = now + Duration::from_secs(3);
+            monitor.external_ignores.retry = Some(ignore_retry);
+            assert_eq!(
+                monitor.coverage_status(),
+                CoverageStatus::Recovering {
+                    retry_at: Some(ignore_retry)
+                },
+                "an external ignore retry contributes its own deadline"
+            );
+        }
         let discovery_retry = now + Duration::from_secs(2);
         monitor
             .undiscovered_worktrees
