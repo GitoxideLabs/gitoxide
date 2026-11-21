@@ -746,6 +746,7 @@ fn with_sorted_fixture<T>(
             git_dir_realpath: &git_dir_real,
             current_dir: &cwd,
             ignore_case_index_lookup: None,
+            cached_listing: None,
         },
     };
     let options = Options {
