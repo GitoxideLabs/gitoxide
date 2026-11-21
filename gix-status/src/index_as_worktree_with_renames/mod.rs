@@ -143,7 +143,7 @@ pub(super) mod function {
                                             excludes: excludes.as_mut(),
                                             objects: &objects,
                                             explicit_traversal_root: Some(worktree),
-                                            cached_listing: None,
+                                            cached_listing: dirwalk_ctx.cached_listing,
                                         },
                                         options,
                                         &mut collect,
@@ -561,6 +561,10 @@ pub(super) mod function {
         impl<T, U, Interrupt: Fn() -> bool> gix_dir::walk::Delegate for Delegate<'_, T, U, Interrupt> {
             fn should_interrupt(&self) -> bool {
                 (self.interrupted)()
+            }
+
+            fn can_omit_ignored_directories(&self) -> bool {
+                true
             }
 
             fn emit(&mut self, entry: EntryRef<'_>, collapsed_directory_status: Option<Status>) -> Action {
