@@ -14,6 +14,7 @@ impl Options {
             for_deletion: None,
             emit_tracked: false,
             emit_untracked: Default::default(),
+            allow_untyped_untracked: false,
             emit_empty_directories: false,
             skip_ignored_directory_checks: false,
             classify_untracked_bare_repositories: false,
@@ -35,7 +36,7 @@ impl From<Options> for gix_dir::walk::Options<'static> {
             for_deletion: v.for_deletion,
             emit_tracked: v.emit_tracked,
             emit_untracked: v.emit_untracked,
-            allow_untyped_untracked: false,
+            allow_untyped_untracked: v.allow_untyped_untracked,
             emit_empty_directories: v.emit_empty_directories,
             skip_ignored_directory_checks: v.skip_ignored_directory_checks,
             classify_untracked_bare_repositories: v.classify_untracked_bare_repositories,
@@ -130,6 +131,14 @@ impl Options {
         self.emit_untracked = mode;
         self
     }
+    /// Allow monitored status to report a cached untracked file or symlink with
+    /// [`disk_kind`](gix_dir::Entry::disk_kind) set to `None`. Directories keep their types.
+    /// Defaults to `false`. Index-to-worktree rename detection always requests exact types.
+    pub fn allow_untyped_untracked(mut self, toggle: bool) -> Self {
+        self.allow_untyped_untracked = toggle;
+        self
+    }
+
     /// If `toggle` is `true`, also emit directories marked [`EmptyDirectory`](gix_dir::entry::Property::EmptyDirectory).
     /// In non-deletion walks, this includes collapsed untracked directories whose only untracked
     /// contents are empty directories. Those trees can also contain ignored files or directories.
