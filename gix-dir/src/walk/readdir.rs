@@ -135,6 +135,14 @@ fn visit(
         .map(|entry| Ok(DirectoryEntry::Cached(entry)))
         .chain(disk.into_iter().flatten().map(|entry| entry.map(DirectoryEntry::Disk)));
 
+    let index_entries = if opts.ignore_case || current_bstr.is_empty() {
+        ctx.index.entries()
+    } else {
+        current_bstr.push(b'/');
+        let entries = ctx.index.prefixed_entries(current_bstr.as_bstr()).unwrap_or_default();
+        current_bstr.pop();
+        entries
+    };
     let mut num_entries = 0;
     let mut prevent_collapse = false;
     let checking_content = matches!(mode, Mode::CheckForContent);
@@ -168,6 +176,8 @@ fn visit(
         }
         let file_name = entry.file_name()?;
         current_bstr.extend_from_slice(gix_path::try_os_str_into_bstr(Cow::Borrowed(file_name.as_ref()))?.as_ref());
+        #[cfg(all(unix, not(target_os = "cygwin")))]
+        let parent_path_len = current.as_os_str().len();
         current.push(file_name);
 
         let mut info = classify::path(
@@ -177,6 +187,7 @@ fn visit(
             disk_kind,
             || entry.kind(),
             opts,
+            index_entries,
             ctx,
         )?;
 
@@ -213,8 +224,12 @@ fn visit(
                     ctx.git_dir_realpath,
                 );
             }
+            let hidden_tracked = info.status == Status::Tracked && !opts.emit_tracked;
+            prevent_collapse |= hidden_tracked;
             match inspect_skipped_ignored_directory(current, current_bstr, info, opts, ctx, out, delegate)? {
-                Some(info) if !state.held_for_directory_collapse(current_bstr.as_bstr(), info, &opts) => {
+                Some(info)
+                    if hidden_tracked || !state.held_for_directory_collapse(current_bstr.as_bstr(), info, &opts) =>
+                {
                     emit_entry(Cow::Borrowed(current_bstr.as_bstr()), info, None, opts, out, delegate)?
                 }
                 Some(_) => std::ops::ControlFlow::Continue(()),
@@ -229,6 +244,14 @@ fn visit(
             std::ops::ControlFlow::Continue(())
         };
         current_bstr.truncate(prev_len);
+        #[cfg(all(unix, not(target_os = "cygwin")))]
+        {
+            // Restore the known parent bytes without parsing the appended component again.
+            let mut path = gix_path::into_bstr(std::mem::take(current))?.into_owned();
+            path.truncate(parent_path_len);
+            *current = gix_path::from_bstring(path)?;
+        }
+        #[cfg(not(all(unix, not(target_os = "cygwin"))))]
         current.pop();
         if action.is_break() || (checking_content && prevent_collapse) {
             return Ok((action, prevent_collapse));
