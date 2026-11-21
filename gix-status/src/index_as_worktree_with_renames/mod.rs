@@ -146,7 +146,9 @@ pub(super) mod function {
                                             excludes: excludes.as_mut(),
                                             objects: &objects,
                                             explicit_traversal_root: Some(worktree),
-                                            cached_listing: None,
+                                            cached_listing: dirwalk_ctx
+                                                .cached_listing
+                                                .map(|cache| cache as &dyn gix_dir::walk::DirectoryCache),
                                         },
                                         options,
                                         &mut collect,
@@ -756,6 +758,10 @@ pub(super) mod function {
 
             fn can_recurse(&mut self, _entry: EntryRef<'_>, default: bool) -> bool {
                 default
+            }
+
+            fn can_omit_ignored_directories(&self) -> bool {
+                true
             }
 
             fn emit(&mut self, entry: EntryRef<'_>, collapsed_directory_status: Option<Status>) -> Action {
