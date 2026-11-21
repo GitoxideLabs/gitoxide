@@ -124,7 +124,7 @@ fn query_with_delayed_io(
                 }
                 if let Err(error) = stream.write_all(&[*byte]) {
                     return match error.kind() {
-                        // A late write can see a disconnected peer after the client deadline on macOS.
+                        // macOS can report ENOTCONN after the client closes at its deadline.
                         io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::NotConnected => {
                             Ok(())
                         }
