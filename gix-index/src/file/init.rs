@@ -94,11 +94,8 @@ impl File {
         skip_hash: bool,
         options: decode::Options,
     ) -> Result<Self> {
-        let (data, mtime) = {
-            // SAFETY: we have to take the risk of somebody changing the file underneath. Git never writes into the same file.
-            #[expect(unsafe_code)]
-            let data = unsafe { memmap2::MmapOptions::new().map_copy_read_only(&file) }
-                .or_raise(|| message("An IO error occurred while opening the index"))?;
+        let (data, mtime, file) = {
+            let data = super::map_index(&file).or_raise(|| message("An IO error occurred while opening the index"))?;
             // Validate the minimum header and trailer size before locating the checksum.
             decode::header::decode(&data, object_hash)?;
 
@@ -134,11 +131,16 @@ impl File {
                         .metadata()
                         .or_raise(|| message("An IO error occurred while opening the index"))?,
                 ),
+                file,
             )
         };
 
         let (state, checksum) = State::from_bytes(&data, mtime, object_hash, options)?;
-        let mut file = File { state, path, checksum };
+        let mut file = File {
+            state,
+            path,
+            snapshot: super::Snapshot::new(checksum.unwrap_or_else(|| object_hash.null()), Some(file)),
+        };
         if let Some(mut link) = file.link.take() {
             link.dissolve_into(&mut file, object_hash, skip_hash, options)?;
         }
@@ -153,7 +155,7 @@ impl File {
         File {
             state,
             path: path.into(),
-            checksum: None,
+            snapshot: None,
         }
     }
 }
