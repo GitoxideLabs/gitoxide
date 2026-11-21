@@ -54,7 +54,7 @@ impl super::Refresh {
             || options.emit_tracked
             || options.emit_pruned
             || options.emit_empty_directories
-            || options.emit_collapsed.is_some()
+            || options.emit_collapsed
             || options.for_deletion.is_some()
             || options.symlinks_to_directories_are_ignored_like_directories
         {
@@ -308,7 +308,7 @@ fn listing<'index>(
                         )))
             {
                 if directory {
-                    dir.entries.push((name.to_owned(), Kind::Directory));
+                    dir.entries.push((name.to_owned(), Kind::Directory.into()));
                 }
                 dir.omitted_tracked |= trust_monitor || end == path.len();
             }

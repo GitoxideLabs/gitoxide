@@ -108,10 +108,11 @@ pub(super) mod function {
             let (tx, rx) = std::sync::mpsc::channel();
             let walk_outcome = options
                 .dirwalk
-                .map(|mut options| {
-                    if options.for_deletion.is_none() {
-                        options.junctions = gix_fs::symlink::Junctions::Allow;
+                .map(|mut dirwalk_options| {
+                    if dirwalk_options.for_deletion.is_none() {
+                        dirwalk_options.junctions = gix_fs::symlink::Junctions::Allow;
                     }
+                    dirwalk_options.allow_untyped_untracked &= options.rewrites.is_none();
                     gix_parallel::build_thread()
                         .name("gix_status::dirwalk".into())
                         .spawn_scoped(
@@ -148,7 +149,7 @@ pub(super) mod function {
                                             explicit_traversal_root: Some(worktree),
                                             cached_listing: dirwalk_ctx.cached_listing,
                                         },
-                                        options,
+                                        dirwalk_options,
                                         &mut collect,
                                     )
                                 }
