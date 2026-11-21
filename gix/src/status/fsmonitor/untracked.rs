@@ -270,7 +270,7 @@ fn listing<'index>(
             }
             entries.push((name.to_owned(), Kind::Directory));
         }
-        out.directories.insert(path, entries);
+        out.directories.insert(path, entries.into());
     }
     // UNTR omits tracked names, which still prevent a mixed directory from collapsing.
     let mut previous = b"".as_slice();
@@ -301,7 +301,7 @@ fn listing<'index>(
                             },
                         ))
                 {
-                    entries.push((name.to_owned(), kind));
+                    entries.entries.push((name.to_owned(), kind));
                 }
             }
             // Adjacent paths share parents that have already been added and checked.
@@ -323,7 +323,8 @@ fn listing<'index>(
         }
         previous = path.as_ref();
     }
-    for entries in out.directories.values_mut() {
+    for dir in out.directories.values_mut() {
+        let entries = &mut dir.entries;
         entries.sort_unstable();
         entries.dedup_by(|a, b| a.0 == b.0);
     }
