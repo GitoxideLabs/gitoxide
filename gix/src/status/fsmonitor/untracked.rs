@@ -308,7 +308,7 @@ fn listing<'index>(
                         )))
             {
                 if directory {
-                    dir.entries.push((name.to_owned(), Kind::Directory));
+                    dir.entries.push((name.to_owned(), Kind::Directory.into()));
                 }
                 dir.omitted_tracked |= trust_monitor || end == path.len();
             }

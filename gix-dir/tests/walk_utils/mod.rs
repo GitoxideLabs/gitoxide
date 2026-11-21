@@ -31,6 +31,7 @@ pub fn options_emit_all() -> walk::Options<'static> {
         emit_ignored: Some(walk::EmissionMode::Matching),
         emit_tracked: true,
         emit_untracked: walk::EmissionMode::Matching,
+        allow_untyped_untracked: false,
         emit_empty_directories: true,
         skip_ignored_directory_checks: false,
         emit_collapsed: None,
