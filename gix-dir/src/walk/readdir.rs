@@ -13,7 +13,7 @@ use crate::{
     entry::{PathspecMatch, Status},
     walk,
     walk::{
-        Action, CollapsedEntriesEmissionMode, Context, Delegate,
+        Action, CachedEntryKind, CollapsedEntriesEmissionMode, Context, Delegate,
         EmissionMode::CollapseDirectory,
         ForDeletionMode, Options, Outcome, classify,
         function::{can_recurse, emit_entry},
@@ -94,6 +94,16 @@ fn visit(
         })
         .and_then(|listing| {
             listing.directories.get(current_bstr.as_bstr()).filter(|dir| {
+                if (!opts.allow_untyped_untracked
+                    || opts.symlinks_to_directories_are_ignored_like_directories
+                    || opts.for_deletion.is_some())
+                    && dir
+                        .entries
+                        .iter()
+                        .any(|(_, kind)| *kind == CachedEntryKind::FileOrSymlink)
+                {
+                    return false;
+                }
                 if dir.omitted_tracked {
                     return !listing.includes_ignored
                         && !opts.emit_tracked
@@ -174,7 +184,10 @@ fn visit(
             let Some(kind) = read_dir_result(entry.file_type(), current, opts.for_deletion, out)? else {
                 return Ok((std::ops::ControlFlow::Continue(()), true));
             };
-            Some(kind)
+            match kind {
+                CachedEntryKind::Known(kind) => Some(kind),
+                CachedEntryKind::FileOrSymlink => None,
+            }
         } else {
             None
         };
@@ -332,7 +345,7 @@ fn read_dir_result<T>(
 }
 
 enum DirectoryEntry<'a> {
-    Cached(&'a (BString, entry::Kind)),
+    Cached(&'a (BString, CachedEntryKind)),
     Disk(gix_fs::read_dir::DirEntry),
 }
 
@@ -355,14 +368,14 @@ impl DirectoryEntry<'_> {
         }
     }
 
-    fn kind(&self) -> Option<entry::Kind> {
+    fn kind(&self) -> Option<CachedEntryKind> {
         self.file_type().ok()
     }
 
-    fn file_type(&self) -> io::Result<entry::Kind> {
+    fn file_type(&self) -> io::Result<CachedEntryKind> {
         match self {
             Self::Cached((_, kind)) => Ok(*kind),
-            Self::Disk(entry) => entry.file_type().map(Into::into),
+            Self::Disk(entry) => entry.file_type().map(|ty| entry::Kind::from(ty).into()),
         }
     }
 }
@@ -736,7 +749,7 @@ mod tests {
         ] {
             let expected = gix_path::from_byte_slice(name)
                 .is_ok_and(|path| !name.contains(&0) && path.file_name() == Some(path.as_os_str()));
-            let cached = (BString::from(name), entry::Kind::File);
+            let cached = (BString::from(name), entry::Kind::File.into());
             assert_eq!(
                 DirectoryEntry::Cached(&cached).file_name().is_ok(),
                 expected,
