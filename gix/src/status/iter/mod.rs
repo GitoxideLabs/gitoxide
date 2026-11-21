@@ -99,6 +99,7 @@ where
                         let stop_workers = Arc::clone(&stop_workers);
                         let tx = tx.clone();
                         let tree_index_renames = self.tree_index_renames;
+                        let skip_if_unchanged = self.skip_tree_index_if_unchanged;
                         let index = index.clone();
                         let crate::Pathspec { repo: _, stack, search } = self.repo.index_worktree_status_pathspec(
                             &patterns,
@@ -119,11 +120,12 @@ where
                                 stack,
                                 search,
                             };
-                            let result = repo.tree_index_status(
+                            let result = repo.tree_index_status_inner(
                                 &tree_id,
                                 &index,
                                 Some(&mut pathspec),
                                 tree_index_renames,
+                                skip_if_unchanged,
                                 |change, _, _| {
                                     let action =
                                         if interrupted() || tx.send(Event::Item(change.into_owned().into())).is_err() {
@@ -215,11 +217,12 @@ where
                 };
                 let mut pathspec =
                     repo.index_worktree_status_pathspec(&patterns, &index, options.dirwalk_options.as_ref())?;
-                repo.tree_index_status(
+                repo.tree_index_status_inner(
                     &tree_id,
                     &index,
                     Some(&mut pathspec),
                     self.tree_index_renames,
+                    self.skip_tree_index_if_unchanged,
                     |change, _, _| {
                         items.push(change.into_owned().into());
                         let action = if interrupted() {
@@ -230,7 +233,6 @@ where
                         Ok(action)
                     },
                 )
-                .map(Some)
             });
             let tree_index = check_serial_cancellation(tree_status, interrupted)?;
             let out = repo.index_worktree_status_inner(
@@ -297,7 +299,7 @@ const INTERRUPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 #[cfg(feature = "parallel")]
 enum Event {
     Item(Item),
-    TreeFinished(Result<super::tree_index::Outcome>),
+    TreeFinished(Result<Option<super::tree_index::Outcome>>),
     WorktreeFinished(Result<Box<Outcome>>),
 }
 
@@ -330,7 +332,7 @@ impl Iterator for Iter {
                     }
                     continue;
                 }
-                Ok(Event::TreeFinished(result)) => pending.tree = Some(result.map(Some)),
+                Ok(Event::TreeFinished(result)) => pending.tree = Some(result),
                 Ok(Event::WorktreeFinished(result)) => pending.worktree = Some(result),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
