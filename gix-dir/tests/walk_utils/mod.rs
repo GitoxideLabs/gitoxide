@@ -35,6 +35,7 @@ pub fn options_emit_all() -> walk::Options<'static> {
         ignored_directories: walk::IgnoredDirectories::Inspect { check_empty: false },
         emit_tracked: true,
         emit_untracked: walk::EmissionMode::Matching,
+        allow_untyped_untracked: false,
         emit_empty_directories: true,
         emit_collapsed: false,
         symlinks_to_directories_are_ignored_like_directories: false,
