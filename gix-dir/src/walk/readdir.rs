@@ -98,6 +98,12 @@ fn visit(
         })
         .and_then(|listing| {
             listing.directory(current_bstr.as_bstr(), current).filter(|dir| {
+                if dir.omitted_tracked {
+                    return !listing.includes_ignored()
+                        && !opts.emit_tracked
+                        && !opts.recurse_repositories
+                        && delegate.can_omit_tracked_directories();
+                }
                 let entries = &dir.entries;
                 listing.includes_ignored()
                     || (!entries.is_empty()
@@ -119,6 +125,7 @@ fn visit(
                                 }))))
             })
         });
+    let omitted_tracked = cached.as_ref().is_some_and(|dir| dir.omitted_tracked);
     let disk = if cached.is_some() {
         out.cached_dir_listings += 1;
         None
@@ -155,8 +162,8 @@ fn visit(
         current_bstr.pop();
         entries
     };
-    let mut num_entries = 0;
-    let mut prevent_collapse = false;
+    let mut num_entries = usize::from(omitted_tracked);
+    let mut prevent_collapse = omitted_tracked;
     let checking_content = matches!(mode, Mode::CheckForContent);
     let covers_immediate_files = matches!(&mode, Mode::Entries { info, .. } if info.covers_immediate_files);
     for entry in entries {
