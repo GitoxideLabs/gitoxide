@@ -213,6 +213,11 @@ mod subsections {
             keys::Boolean::new_boolean("disableUntrackedCache", &Gitoxide::CORE)
                 .with_environment_override("GIT_DISABLE_UNTRACKED_CACHE");
 
+        /// The `gitoxide.core.optionalLocks` key controls optional writes such as refreshing the index during status.
+        pub const OPTIONAL_LOCKS: keys::Boolean = keys::Boolean::new_boolean("optionalLocks", &Gitoxide::CORE)
+            .with_default(b"true")
+            .with_environment_override("GIT_OPTIONAL_LOCKS");
+
         /// The `gitoxide.core.protectWindows` key.
         pub const PROTECT_WINDOWS: keys::Boolean = keys::Boolean::new_boolean("protectWindows", &Gitoxide::CORE)
             .with_note("enable protections that are enabled by default on Windows");
@@ -281,6 +286,7 @@ mod subsections {
                 &Self::USE_NSEC,
                 &Self::USE_STDEV,
                 &Self::DISABLE_UNTRACKED_CACHE,
+                &Self::OPTIONAL_LOCKS,
                 &Self::SHALLOW_FILE,
                 &Self::INDEX_FILE,
                 &Self::PROTECT_WINDOWS,

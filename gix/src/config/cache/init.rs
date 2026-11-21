@@ -708,6 +708,10 @@ fn apply_environment_overrides(
                     let key = &gitoxide::Core::DISABLE_UNTRACKED_CACHE;
                     (env(key), key.name)
                 },
+                {
+                    let key = &gitoxide::Core::OPTIONAL_LOCKS;
+                    (env(key), key.name)
+                },
             ],
         ),
         (
