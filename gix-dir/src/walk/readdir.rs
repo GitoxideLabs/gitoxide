@@ -142,6 +142,18 @@ fn visit(
         .map(|entry| Ok(DirectoryEntry::Cached(entry)))
         .chain(disk.into_iter().flatten().map(|entry| entry.map(DirectoryEntry::Disk)));
 
+    let index_entries = if opts.ignore_case || current_bstr.is_empty() {
+        ctx.walk.index.entries()
+    } else {
+        current_bstr.push(b'/');
+        let entries = ctx
+            .walk
+            .index
+            .prefixed_entries(current_bstr.as_bstr())
+            .unwrap_or_default();
+        current_bstr.pop();
+        entries
+    };
     let mut num_entries = 0;
     let mut prevent_collapse = false;
     let checking_content = matches!(mode, Mode::CheckForContent);
@@ -216,6 +228,8 @@ fn visit(
             current_bstr.push(b'/');
         }
         current_bstr.extend_from_slice(repo_name.as_ref());
+        #[cfg(all(unix, not(target_os = "cygwin")))]
+        let parent_path_len = current.as_os_str().len();
         current.push(file_name);
 
         if let Mode::CheckDeletion { pathspec, ignored } = mode {
@@ -257,6 +271,7 @@ fn visit(
             || file_kind().map(Some),
             covers_immediate_files,
             opts,
+            index_entries,
             ctx,
         ) {
             Ok(info) => info,
@@ -305,7 +320,11 @@ fn visit(
                     && info.property != Some(entry::Property::TrackedExcluded);
                 prevent_collapse |= (opts.preserve_pathspec_exclusions || opts.for_deletion.is_some())
                     && info.pathspec_match == Some(PathspecMatch::Excluded);
-                if state.held_for_directory_collapse(current_bstr.as_bstr(), info, covers_immediate_files, &opts) {
+                let hidden_tracked = info.status == Status::Tracked && !opts.emit_tracked;
+                prevent_collapse |= hidden_tracked;
+                if !hidden_tracked
+                    && state.held_for_directory_collapse(current_bstr.as_bstr(), info, covers_immediate_files, &opts)
+                {
                     std::ops::ControlFlow::Continue(())
                 } else {
                     emit_entry(Cow::Borrowed(current_bstr.as_bstr()), info, None, opts, out, delegate)?
@@ -320,6 +339,14 @@ fn visit(
             std::ops::ControlFlow::Continue(())
         };
         current_bstr.truncate(prev_len);
+        #[cfg(all(unix, not(target_os = "cygwin")))]
+        {
+            // Restore the known parent bytes without parsing the appended component again.
+            let mut path = gix_path::into_bstr(std::mem::take(current))?.into_owned();
+            path.truncate(parent_path_len);
+            *current = gix_path::from_bstring(path)?;
+        }
+        #[cfg(not(all(unix, not(target_os = "cygwin"))))]
         current.pop();
         if action.is_break() || (checking_content && prevent_collapse) {
             return Ok((action, prevent_collapse));
