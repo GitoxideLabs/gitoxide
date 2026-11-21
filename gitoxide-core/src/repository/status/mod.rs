@@ -122,6 +122,7 @@ pub fn show(
     let mut status = repo
         .status(index_progress)?
         .skip_tree_index_if_unchanged(true)
+        .dirwalk_options(|opts| opts.allow_untyped_untracked(true))
         .should_interrupt(gix::interrupt::is_triggered);
     if let Some(untracked) = untracked {
         status = status.untracked_files(untracked);
