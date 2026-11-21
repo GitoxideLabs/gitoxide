@@ -171,6 +171,7 @@ impl Repository {
                     git_dir_realpath: git_dir_realpath.as_path(),
                     current_dir: cwd,
                     ignore_case_index_lookup: accelerate_lookup.as_ref().map(|lookup| (lookup, walk_mode)),
+                    cached_listing: None,
                 },
             },
             should_interrupt,

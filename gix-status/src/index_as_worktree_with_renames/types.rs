@@ -336,6 +336,8 @@ pub struct DirwalkContext<'a> {
     /// the supplied lookup there, so it can overlap with tracked-file checks. `Lazy` uses it as is.
     /// See also [`gix_dir::walk::Context::ignore_case_index_lookup`].
     pub ignore_case_index_lookup: Option<(&'a gix_index::AccelerateLookup<'a>, gix_index::accelerate::Mode)>,
+    /// Directory listings known to be unchanged, subject to [`gix_dir::walk::CachedListing`]'s contract.
+    pub cached_listing: Option<&'a (dyn gix_dir::walk::DirectoryCache + Sync)>,
 }
 
 /// Observe the status of an entry by comparing an index entry to the worktree, along
