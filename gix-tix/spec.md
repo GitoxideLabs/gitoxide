@@ -2327,8 +2327,9 @@ views.
   selection falls back to the first selectable row.
 - Worktree subscriptions are enabled only while the combined worktree block is enabled.
   The monitor observes the index when it is within those roots and watches the
-  directories that Git status would walk. It filters out ignored, untracked file
-  events in those directories.
+  directories that Git status would walk. In watched directories it filters out
+  ignored, untracked file events before they can invalidate the status snapshot.
+  Tracked paths, directory changes, and ambiguous events still reach status.
   Unrepresentable directory or index paths fail the refresh before updating
   registrations or the saved index projection; partial directory sets are not used.
 - Changing worktree coverage replaces the project monitor using a freshly opened,
