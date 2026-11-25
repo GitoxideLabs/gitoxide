@@ -238,9 +238,16 @@ mod v1 {
         let mut out = Vec::new();
         let mut t = transport(&mut out, false);
         let mut arguments = arguments_v1(
-            ["feature-a", "shallow", "deepen-since", "deepen-not", "filter"]
-                .iter()
-                .copied(),
+            [
+                "feature-a",
+                "shallow",
+                "deepen-since",
+                "deepen-not",
+                "deepen-relative",
+                "filter",
+            ]
+            .iter()
+            .copied(),
         );
 
         arguments.filter("blob:none");
@@ -276,7 +283,7 @@ mod v1 {
 0009done
 "
             .as_bstr(),
-            "each stateless round sends wants, `shallow`, `deepen*` and `filter` lines in the order of the V1 grammar"
+            "each stateless round sends wants, `shallow`, `deepen*` and `filter` lines in the order of the V1 grammar, without requesting an unsolicited `deepen-relative`"
         );
     }
 
@@ -286,9 +293,10 @@ mod v1 {
     async fn haves_and_wants_for_fetch_stateful() {
         let mut out = Vec::new();
         let mut t = transport(&mut out, true);
-        let mut arguments = arguments_v1(["feature-a", "shallow"].iter().copied());
+        let mut arguments = arguments_v1(["feature-a", "shallow", "deepen-relative"].iter().copied());
 
         arguments.deepen(1);
+        arguments.deepen_relative();
         arguments.want(id("7b333369de1221f9bfbbe03a3a13e9a09bc1c907"));
         arguments.have(id("0000000000000000000000000000000000000000"));
         arguments.send(&mut t, false).await.expect("sending to buffer to work");
@@ -297,13 +305,14 @@ mod v1 {
         arguments.send(&mut t, true).await.expect("sending to buffer to work");
         assert_eq!(
             out.as_bstr(),
-            b"0044want 7b333369de1221f9bfbbe03a3a13e9a09bc1c907 feature-a shallow
+            b"0054want 7b333369de1221f9bfbbe03a3a13e9a09bc1c907 feature-a shallow deepen-relative
 000ddeepen 1
 00000032have 0000000000000000000000000000000000000000
 00000032have 1111111111111111111111111111111111111111
 0009done
 "
-            .as_bstr()
+            .as_bstr(),
+            "in V1, `deepen-relative` is a capability of the first `want`, not a line of its own"
         );
     }
 }
