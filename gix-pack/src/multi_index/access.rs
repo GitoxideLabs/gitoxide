@@ -58,6 +58,7 @@ where
     T: crate::FileData,
 {
     /// Return the object id at the given `index`, which ranges from 0 to [File::num_objects()].
+    #[inline]
     pub fn oid_at_index(&self, index: EntryIndex) -> &gix_hash::oid {
         debug_assert!(index < self.num_objects, "index out of bounds");
         let index: usize = index as usize;
@@ -72,9 +73,6 @@ where
     ///
     /// Pass `candidates` to obtain the set of entry-indices matching `prefix`, with the same return value as
     /// one would have received if it remained `None`. It will be empty if no object matched the `prefix`.
-    ///
-    // NOTE: pretty much the same things as in `index::File::lookup`, change things there
-    //       as well.
     pub fn lookup_prefix(
         &self,
         prefix: gix_hash::Prefix,
@@ -84,7 +82,7 @@ where
             prefix,
             candidates,
             &self.fan,
-            &|idx| self.oid_at_index(idx),
+            |idx| self.oid_at_index(idx),
             self.num_objects,
         )
     }
@@ -93,7 +91,7 @@ where
     ///
     /// Use this index for finding additional information via [`File::pack_id_and_pack_offset_at_index()`].
     pub fn lookup(&self, id: impl AsRef<gix_hash::oid>) -> Option<EntryIndex> {
-        crate::index::access::lookup(id.as_ref(), &self.fan, &|idx| self.oid_at_index(idx))
+        crate::index::access::lookup(id.as_ref(), &self.fan, |idx| self.oid_at_index(idx))
     }
 
     /// Given the `index` ranging from 0 to [File::num_objects()], return the pack index and its absolute offset into the pack.
