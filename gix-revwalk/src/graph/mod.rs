@@ -76,12 +76,14 @@ impl<T> Graph<'_, '_, T> {
 
     /// Returns `Some(data)` with a mutable reference to the data associated with `id`, or `None` if `id` isn't stored in the graph.
     pub fn get_mut(&mut self, id: &gix_hash::oid) -> Option<&mut T> {
+        self.mark_dirty(id);
         self.map.get_mut(id)
     }
 
     /// Insert `id` into the graph and associate it with `value`, returning `Some(previous_value)` if `id` was already stored,
     /// or `None` if it was newly inserted.
     pub fn insert(&mut self, id: gix_hash::ObjectId, value: T) -> Option<T> {
+        self.mark_dirty(&id);
         self.map.insert(id, value)
     }
 
@@ -98,12 +100,14 @@ impl<T> Graph<'_, '_, T> {
         E: From<Error>,
     {
         let value = make_data(self.lookup(&id).map_err(E::from)?)?;
+        self.mark_dirty(&id);
         Ok(self.map.insert(id, value))
     }
 
     /// Remove all data from the graph to start over.
     pub fn clear(&mut self) {
         self.map.clear();
+        self.dirty_ids.clear();
     }
 
     /// Insert the parents of commit named `id` to the graph and associate new parents with data
@@ -122,9 +126,10 @@ impl<T> Graph<'_, '_, T> {
     ) -> Result {
         let commit = self.lookup(id)?;
         let parents: SmallVec<[_; 2]> = commit.iter_parents().collect();
-        let commit_graph = self.commit_graph.as_ref().map(CommitGraph::as_ref);
         for parent_id in parents {
             let parent_id = parent_id?;
+            self.mark_dirty(&parent_id);
+            let commit_graph = self.commit_graph.as_ref().map(CommitGraph::as_ref);
             match self.map.entry(parent_id) {
                 gix_hashtable::hash_map::Entry::Vacant(entry) => {
                     let parent = match try_lookup(&parent_id, &*self.find, commit_graph, &mut self.parent_buf)? {
@@ -170,9 +175,10 @@ impl<T> Graph<'_, '_, T> {
     {
         let commit = self.lookup(id).map_err(E::from)?;
         let parents: SmallVec<[_; 2]> = commit.iter_parents().collect();
-        let commit_graph = self.commit_graph.as_ref().map(CommitGraph::as_ref);
         for parent_id in parents {
             let parent_id = parent_id.map_err(E::from)?;
+            self.mark_dirty(&parent_id);
+            let commit_graph = self.commit_graph.as_ref().map(CommitGraph::as_ref);
             let parent =
                 match try_lookup(&parent_id, &*self.find, commit_graph, &mut self.parent_buf).map_err(E::from)? {
                     Some(p) => p,
@@ -195,6 +201,19 @@ impl<T> Graph<'_, '_, T> {
     pub fn detach(self) -> IdMap<T> {
         self.map
     }
+
+    /// Remember that the data of `id` may change, to be called before inserting it or handing out mutable access to it.
+    fn mark_dirty(&mut self, id: &gix_hash::oid) {
+        if self.all_dirty || self.dirty_ids.last().is_some_and(|last| *last == id) {
+            return;
+        }
+        // Visiting all entries in order is as fast as looking up more than an eighth of them individually.
+        if self.dirty_ids.len() < self.map.len() / 8 {
+            self.dirty_ids.push(id.to_owned());
+        } else {
+            self.all_dirty = true;
+        }
+    }
 }
 
 /// Initialization
@@ -215,6 +234,8 @@ impl<'find, 'commit_graph, T> Graph<'find, 'commit_graph, T> {
             find: Box::new(objects),
             commit_graph: commit_graph.map(CommitGraph::Borrowed),
             map: gix_hashtable::HashMap::default(),
+            dirty_ids: Vec::new(),
+            all_dirty: false,
             buf: Vec::new(),
             parent_buf: Vec::new(),
         }
@@ -235,6 +256,8 @@ impl<'find, 'commit_graph, T> Graph<'find, 'commit_graph, T> {
             find,
             commit_graph: commit_graph.map(CommitGraph::Owned),
             map,
+            dirty_ids: Vec::new(),
+            all_dirty: false,
             buf,
             parent_buf,
         }
@@ -257,6 +280,7 @@ impl<T> Graph<'_, '_, Commit<T>> {
         new_data: impl FnOnce() -> T,
         update_data: impl FnOnce(&mut T),
     ) -> Result<Option<&mut Commit<T>>> {
+        self.mark_dirty(&id);
         match self.map.entry(id) {
             gix_hashtable::hash_map::Entry::Vacant(entry) => {
                 let res = try_lookup(
@@ -281,13 +305,40 @@ impl<T> Graph<'_, '_, Commit<T>> {
     }
 
     /// For each stored commit, call `clear` on its data.
+    ///
+    /// Prefer [`reset_commit_data(drop)`](Self::reset_commit_data()) if `clear` merely assigns the default value
+    /// and changes are made through mutable access to the graph.
     pub fn clear_commit_data(&mut self, mut clear: impl FnMut(&mut T)) {
+        self.all_dirty = true;
         self.map.values_mut().for_each(|c| clear(&mut c.data));
     }
 }
 
 /// Commit based methods
 impl<T: Default> Graph<'_, '_, Commit<T>> {
+    /// Replace the data of commits inserted or mutably accessed since the last reset with `T::default()`,
+    /// passing the old values to `consume`. Pass `drop` to discard them. This keeps resets cheap when a traversal
+    /// uses only a few of the cached commits.
+    ///
+    /// `consume` may also receive default values, even repeatedly for the same commit. Changes made through shared
+    /// references by means of interior mutability go unnoticed; use [`clear_commit_data()`](Self::clear_commit_data())
+    /// to visit every commit exactly once.
+    pub fn reset_commit_data(&mut self, mut consume: impl FnMut(T)) {
+        // If defaulting or consuming data panics, the next reset must revisit every commit.
+        let mut reset = |commit: &mut Commit<T>| consume(std::mem::take(&mut commit.data));
+        if std::mem::replace(&mut self.all_dirty, true) {
+            self.dirty_ids.clear();
+            self.map.values_mut().for_each(reset);
+        } else {
+            for id in self.dirty_ids.drain(..) {
+                if let Some(commit) = self.map.get_mut(&id) {
+                    reset(commit);
+                }
+            }
+        }
+        self.all_dirty = false;
+    }
+
     /// Lookup `id` in the graph, but insert it if it's not yet present by looking it up without failing if the commit doesn't exist.
     /// Newly inserted commits are populated with default data.
     /// `update_data(data)` gets run either on existing or on new data.
@@ -319,6 +370,7 @@ impl<T: Default> Graph<'_, '_, Commit<T>> {
         id: gix_hash::ObjectId,
         update_commit: impl FnOnce(&mut Commit<T>),
     ) -> Result<Option<&mut Commit<T>>> {
+        self.mark_dirty(&id);
         match self.map.entry(id) {
             gix_hashtable::hash_map::Entry::Vacant(entry) => {
                 let res = try_lookup(
@@ -362,6 +414,7 @@ impl<T> Graph<'_, '_, T> {
         default: impl FnOnce() -> T,
         update_data: impl FnOnce(&mut T),
     ) -> Result<Option<LazyCommit<'_, '_>>> {
+        self.mark_dirty(&id);
         let res = try_lookup(
             &id,
             &*self.find,

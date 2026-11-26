@@ -81,7 +81,7 @@ fn validate() -> TestResult {
                     input = expected.plain_input
                 );
             }
-            let mut graph = gix_revision::Graph::new(&odb, commit_graph.as_ref());
+            let mut graph = graph_with_unrelated_commits(&odb, commit_graph.as_ref());
             for expected in baseline::parse_expectations(&baseline_path)? {
                 let actual = merge_base(expected.first, &expected.others, &mut graph)?;
                 assert_eq!(
@@ -168,6 +168,31 @@ fn unreliable_generations_do_not_allow_side_exhaustion() -> TestResult {
         }
     }
     Ok(())
+}
+
+/// Return a graph to reuse across traversals which already holds many unrelated commits. That way, traversing the small
+/// histories of the fixture changes only a fraction of its commits as is typical for reused graphs, which then reset
+/// only these instead of all commits.
+fn graph_with_unrelated_commits<'find, 'cache>(
+    odb: &'find gix_odb::Handle,
+    cache: Option<&'cache gix_commitgraph::Graph>,
+) -> gix_revision::Graph<'find, 'cache, gix_revision::graph::Commit<merge_base::Flags>> {
+    let mut graph = gix_revision::Graph::new(odb, cache);
+    let mut commit_id = gix_testtools::object_hash().null();
+    for unrelated in 1..=1000_u16 {
+        commit_id.as_mut_slice()[..2].copy_from_slice(&unrelated.to_be_bytes());
+        graph.insert(
+            commit_id,
+            gix_revision::graph::Commit {
+                parents: Default::default(),
+                commit_time: 0,
+                generation: None,
+                corrected_commit_date: None,
+                data: merge_base::Flags::empty(),
+            },
+        );
+    }
+    graph
 }
 
 fn tag_commit_id(root: &std::path::Path, name: &str) -> TestResult<gix_hash::ObjectId> {

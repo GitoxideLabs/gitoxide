@@ -36,7 +36,7 @@ pub fn merge_base(
         return Ok(Some(nonempty::NonEmpty::new(first)));
     }
 
-    graph.clear_commit_data(|f| *f = Flags::empty());
+    graph.reset_commit_data(drop);
     let bases = paint_down_to_common(first, others, None, false, graph)?;
 
     let mut bases = match bases.as_slice() {
@@ -88,7 +88,7 @@ pub fn is_ancestor(
         return Ok(false);
     }
 
-    graph.clear_commit_data(|f| *f = Flags::empty());
+    graph.reset_commit_data(drop);
     let min_generation = ancestor.has_reliable_generation().then_some(ancestor.generation);
     paint_down_to_common(ancestor_commit_id, &[descendant_commit_id], min_generation, true, graph)?;
     Ok(graph
@@ -120,7 +120,7 @@ fn remove_redundant(
     commits: &[(ObjectId, GenThenTime)],
     graph: &mut Graph<'_, '_, graph::Commit<Flags>>,
 ) -> Result<Vec<ObjectId>> {
-    graph.clear_commit_data(|f| *f = Flags::empty());
+    graph.reset_commit_data(drop);
     let _span = gix_trace::detail!("gix_revision::remove_redundant()", num_commits = %commits.len());
     let sorted_commits = {
         let mut v = commits.to_vec();
