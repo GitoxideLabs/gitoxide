@@ -37,7 +37,7 @@ pub fn merge_base(
         return Ok(Some(nonempty::NonEmpty::new(first)));
     }
 
-    graph.clear_commit_data(|f| *f = Flags::empty());
+    graph.reset_commit_data(drop);
     let bases = paint_down_to_common(first, others, None, false, graph)?;
 
     let mut bases = match bases.as_slice() {
@@ -89,7 +89,7 @@ pub fn is_ancestor(
         return Ok(false);
     }
 
-    graph.clear_commit_data(|f| *f = Flags::empty());
+    graph.reset_commit_data(drop);
     let min_generation = ancestor.has_reliable_generation().then_some(ancestor.generation);
     paint_down_to_common(ancestor_commit_id, &[descendant_commit_id], min_generation, true, graph)?;
     Ok(graph
@@ -126,7 +126,7 @@ fn remove_redundant(
         return remove_redundant_without_generations(commits, graph);
     }
 
-    graph.clear_commit_data(|f| *f = Flags::empty());
+    graph.reset_commit_data(drop);
     let sorted_commits = {
         let mut v = commits.to_vec();
         v.sort_by_key(|a| a.1);
@@ -235,7 +235,7 @@ fn remove_redundant_without_generations(
         }
         others.clear();
         others.extend(independent.iter().copied().filter(|&other_id| other_id != commit_id));
-        graph.clear_commit_data(|flags| *flags = Flags::empty());
+        graph.reset_commit_data(drop);
         // Commits in the commit-graph cannot reach candidates that are outside it.
         paint_down_to_common(commit_id, &others, Some(graph::Generation::INFINITY), false, graph)?;
         independent.retain(|id| {

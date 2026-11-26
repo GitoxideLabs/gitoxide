@@ -43,7 +43,7 @@ pub(crate) mod function {
             return Ok(Outcome::default());
         }
 
-        graph.clear_commit_data(|flags| *flags = Flags::empty());
+        graph.reset_commit_data(drop);
         let both = Flags::COMMIT1 | Flags::COMMIT2;
         let mut queue = PriorityQueue::new();
         let mut pending_exclusive = 2;
@@ -92,11 +92,10 @@ pub(crate) mod function {
 
         // Date ordering can revisit commits, so count only after their colors have settled.
         let mut counts = Outcome::default();
-        graph.clear_commit_data(|flags| {
-            let colors = *flags & both;
+        graph.reset_commit_data(|flags| {
+            let colors = flags & both;
             counts.ahead += usize::from(colors == Flags::COMMIT1);
             counts.behind += usize::from(colors == Flags::COMMIT2);
-            *flags = Flags::empty();
         });
         Ok(counts)
     }

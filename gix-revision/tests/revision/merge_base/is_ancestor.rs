@@ -1,7 +1,7 @@
 use gix_error::TestResult;
 use gix_revision::{graph::Generation, merge_base::is_ancestor};
 
-use super::{baseline, tag_commit_id};
+use super::{baseline, graph_with_unrelated_commits, tag_commit_id};
 use crate::odb_at;
 
 #[test]
@@ -18,7 +18,7 @@ fn validate() -> TestResult {
                 )
             })
             .transpose()?;
-        let mut reused_graph = gix_revision::Graph::new(&odb, commit_graph.as_ref());
+        let mut reused_graph = graph_with_unrelated_commits(&odb, commit_graph.as_ref());
         for baseline_path in baseline::expectation_paths(&root)? {
             for expected in baseline::parse_expectations(&baseline_path)? {
                 let &[descendant_commit_id] = expected.others.as_slice() else {
