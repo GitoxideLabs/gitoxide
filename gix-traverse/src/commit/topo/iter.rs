@@ -1,6 +1,6 @@
-use gix_commitgraph::{Generation, Parent};
-use gix_error::{Error, ErrorExt, Result, corruption, message};
-use gix_hash::oid;
+use gix_date::SecondsSinceUnixEpoch;
+use gix_error::{Error, ErrorExt, Result, bail, corruption, message};
+use gix_hash::{ObjectId, oid};
 use gix_revwalk::{PriorityQueue, graph::IdMap};
 use smallvec::SmallVec;
 
@@ -9,7 +9,14 @@ use crate::commit::{
     topo::{Sorting, WalkFlags},
 };
 
-pub(in crate::commit) type GenAndCommitTime = (Generation, i64);
+/// A parent commit along with the [generation](generation()) to order the walk by.
+pub(super) struct Parent {
+    pub commit_id: ObjectId,
+    pub generation: u64,
+}
+
+// The allocation limit of `gix_commitgraph::Graph::at()` is estimated with the size of its own parent record.
+const _: () = assert!(size_of::<Parent>() <= size_of::<gix_commitgraph::Parent>());
 
 fn missing_indegree() -> Error {
     message("Indegree information is missing").corrupted_error()
@@ -63,9 +70,15 @@ where
     Find: gix_object::Find,
     Predicate: FnMut(&oid) -> bool,
 {
-    pub(super) fn compute_indegrees_to_depth(&mut self, gen_cutoff: Generation) -> Result {
-        while let Some(((generation, _), _)) = self.indegree_queue.peek() {
-            if *generation >= gen_cutoff {
+    /// If a corrupt parent made us drop the graph, the queues may still hold finite keys while
+    /// newly discovered ancestors get infinity. Settle the whole frontier instead of comparing them.
+    fn cutoff(&self, generation: u64) -> u64 {
+        if self.commit_graph.is_some() { generation } else { 0 }
+    }
+
+    pub(super) fn compute_indegrees_to_depth(&mut self, gen_cutoff: u64) -> Result {
+        while let Some((generation, _)) = self.indegree_queue.peek() {
+            if *generation >= self.cutoff(gen_cutoff) {
                 self.indegree_walk_step()?;
             } else {
                 break;
@@ -76,7 +89,7 @@ where
     }
 
     fn indegree_walk_step(&mut self) -> Result {
-        if let Some(((generation, _), id)) = self.indegree_queue.pop() {
+        if let Some((generation, id)) = self.indegree_queue.pop() {
             self.explore_to_depth(generation)?;
 
             let parents = self.collect_parents(&id)?;
@@ -89,17 +102,16 @@ where
                 let state = self.states.get_mut(&parent.commit_id).ok_or_else(missing_state)?;
                 if !state.contains(WalkFlags::InDegree) {
                     *state |= WalkFlags::InDegree;
-                    self.indegree_queue
-                        .insert((parent.generation, parent.commit_time), parent.commit_id);
+                    self.indegree_queue.insert(parent.generation, parent.commit_id);
                 }
             }
         }
         Ok(())
     }
 
-    pub(super) fn explore_to_depth(&mut self, gen_cutoff: Generation) -> Result {
-        while let Some(((generation, _), _)) = self.explore_queue.peek() {
-            if *generation >= gen_cutoff {
+    pub(super) fn explore_to_depth(&mut self, gen_cutoff: u64) -> Result {
+        while let Some((generation, _)) = self.explore_queue.peek() {
+            if *generation >= self.cutoff(gen_cutoff) {
                 self.explore_walk_step()?;
             } else {
                 break;
@@ -118,8 +130,7 @@ where
 
                 if !state.contains(WalkFlags::Explored) {
                     *state |= WalkFlags::Explored;
-                    self.explore_queue
-                        .insert((parent.generation, parent.commit_time), parent.commit_id);
+                    self.explore_queue.insert(parent.generation, parent.commit_id);
                 }
             }
         }
@@ -133,7 +144,6 @@ where
         for Parent {
             commit_id: pid,
             generation: parent_gen,
-            commit_time: parent_commit_time,
         } in parents
         {
             let parent_state = self.states.get(&pid).ok_or_else(missing_state)?;
@@ -141,8 +151,9 @@ where
                 continue;
             }
 
-            if parent_gen < self.min_gen {
-                self.min_gen = parent_gen;
+            let cutoff = self.cutoff(parent_gen);
+            if cutoff < self.min_gen {
+                self.min_gen = cutoff;
                 self.compute_indegrees_to_depth(self.min_gen)?;
             }
 
@@ -152,14 +163,14 @@ where
                 continue;
             }
 
-            let parent_ids = self.collect_parent_ids(&pid)?;
+            let (parent_ids, generation, commit_time) = self.collect_parent_ids_gen_and_time(&pid)?;
             self.topo_queue.push(
-                parent_commit_time,
+                commit_time,
                 Info {
                     id: pid,
                     parent_ids,
-                    generation: (parent_gen != Generation::INFINITY).then_some(parent_gen),
-                    commit_time: Some(parent_commit_time),
+                    generation,
+                    commit_time: Some(commit_time),
                 },
             );
         }
@@ -201,8 +212,7 @@ where
         if state.contains(WalkFlags::Added) {
             // A late hidden mark must reach every parent, including ones skipped by first-parent traversal.
             state.remove(WalkFlags::Added);
-            self.explore_queue
-                .insert((parent.generation, parent.commit_time), parent.commit_id);
+            self.explore_queue.insert(parent.generation, parent.commit_id);
         }
     }
 
@@ -236,8 +246,12 @@ where
         )
     }
 
-    pub(super) fn collect_parent_ids(&mut self, id: &oid) -> Result<ParentIds> {
-        collect_parent_ids(
+    /// Return the parents of the commit at `id` along with what's needed to yield it as [`Info`].
+    pub(super) fn collect_parent_ids_gen_and_time(
+        &mut self,
+        id: &oid,
+    ) -> Result<(ParentIds, Option<gix_revwalk::graph::Generation>, SecondsSinceUnixEpoch)> {
+        collect_parent_ids_gen_and_time(
             &mut self.commit_graph,
             &self.find,
             id,
@@ -309,9 +323,8 @@ where
                     Ok(T::Parent { id }) => {
                         parents.push(Parent {
                             commit_id: id,
-                            // Dummy numbers to be filled in after parsing the parent IDs.
-                            generation: Generation::UNCOMPUTED,
-                            commit_time: 0,
+                            // Dummy number to be filled in after parsing the parent IDs.
+                            generation: 0,
                         });
                         if first_only {
                             break;
@@ -327,7 +340,7 @@ where
             // Even if this commit is missing from the commit-graph, its parents may be present.
             for parent in parents.iter_mut() {
                 let commit = find(commit_graph.as_ref(), &f, &parent.commit_id, buf)?;
-                (parent.generation, parent.commit_time) = gen_and_commit_time(commit)?;
+                parent.generation = generation(commit, commit_graph.as_ref())?;
             }
         }
         Either::CommitGraph(c) => {
@@ -344,8 +357,7 @@ where
                 if predicate(parent_commit.id()) {
                     parents.push(Parent {
                         commit_id: parent_commit.id().into(),
-                        generation: parent_commit.generation(),
-                        commit_time: parent_commit.committer_timestamp() as i64,
+                        generation: generation(Either::CommitGraph(parent_commit), commit_graph.as_ref())?,
                     });
                 }
                 if first_only {
@@ -357,33 +369,41 @@ where
     Ok(parents)
 }
 
-fn collect_parent_ids(
+fn collect_parent_ids_gen_and_time(
     commit_graph: &mut Option<gix_commitgraph::Graph>,
     find_object: impl gix_object::Find,
     id: &oid,
     first_only: bool,
     buf: &mut Vec<u8>,
-) -> Result<ParentIds> {
+) -> Result<(ParentIds, Option<gix_revwalk::graph::Generation>, SecondsSinceUnixEpoch)> {
     let mut parents = ParentIds::new();
-    match find(commit_graph.as_ref(), &find_object, id, buf)? {
+    let (generation, commit_time) = match find(commit_graph.as_ref(), &find_object, id, buf)? {
         Either::CommitRefIter(commit) => {
+            let mut commit_time = 0;
             for token in commit {
+                use gix_object::commit::ref_iter::Token as T;
                 match token {
-                    Ok(gix_object::commit::ref_iter::Token::Tree { .. }) => continue,
-                    Ok(gix_object::commit::ref_iter::Token::Parent { id }) => parents.push(id),
-                    Ok(_) => break,
+                    Ok(T::Tree { .. } | T::Author { .. }) => continue,
+                    Ok(T::Parent { id }) => {
+                        if !first_only || parents.is_empty() {
+                            parents.push(id);
+                        }
+                    }
+                    Ok(T::Committer { signature }) => {
+                        commit_time = signature.seconds();
+                        break;
+                    }
+                    Ok(_unused_token) => break,
                     Err(err) => return Err(err.and_raise(corruption("A commit could not be decoded during traversal"))),
                 }
-                if first_only {
-                    break;
-                }
             }
+            (None, commit_time)
         }
         Either::CommitGraph(commit) => {
             for pos in commit.iter_parents() {
                 let Ok(pos) = pos else {
                     *commit_graph = None;
-                    return collect_parent_ids(commit_graph, find_object, id, first_only, buf);
+                    return collect_parent_ids_gen_and_time(commit_graph, find_object, id, first_only, buf);
                 };
                 parents.push(
                     commit_graph
@@ -397,33 +417,31 @@ fn collect_parent_ids(
                     break;
                 }
             }
+            (
+                Some(commit.generation()),
+                commit.committer_timestamp() as SecondsSinceUnixEpoch,
+            )
         }
-    }
-    Ok(parents)
+    };
+    Ok((parents, generation, commit_time))
 }
 
-pub(super) fn gen_and_commit_time(c: Either<'_, '_>) -> Result<GenAndCommitTime> {
-    match c {
-        Either::CommitRefIter(c) => {
-            let mut commit_time = 0;
-            for token in c {
-                use gix_object::commit::ref_iter::Token as T;
-                match token {
-                    Ok(T::Tree { .. }) => continue,
-                    Ok(T::Parent { .. }) => continue,
-                    Ok(T::Author { .. }) => continue,
-                    Ok(T::Committer { signature }) => {
-                        commit_time = signature.seconds();
-                        break;
-                    }
-                    Ok(_unused_token) => break,
-                    Err(err) => {
-                        return Err(err.and_raise(corruption("A commit could not be decoded during traversal")));
-                    }
-                }
-            }
-            Ok((Generation::INFINITY, commit_time))
+/// Return the generation to order `commit` by, which is its corrected commit date if all layers of `commit_graph` have them,
+/// or its topological generation otherwise, like in Git. Commits outside of `commit_graph` are ordered before all others.
+///
+/// Computed generations never increase toward parents (capped topological levels can tie). A graph
+/// with uncomputed levels is walked without a depth limit.
+pub(super) fn generation(commit: Either<'_, '_>, commit_graph: Option<&gix_commitgraph::Graph>) -> Result<u64> {
+    let Either::CommitGraph(commit) = commit else {
+        return Ok(u64::MAX);
+    };
+    if commit_graph.is_some_and(gix_commitgraph::Graph::corrected_commit_dates_available)
+        && let Some(date) = commit.corrected_commit_date()?
+    {
+        if date == u64::MAX {
+            bail!(corruption("Commit-graph corrected commit date cannot be infinity"));
         }
-        Either::CommitGraph(c) => Ok((c.generation(), c.committer_timestamp() as i64)),
+        return Ok(date);
     }
+    Ok(commit.generation().get().into())
 }

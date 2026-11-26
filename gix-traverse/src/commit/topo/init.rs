@@ -1,7 +1,6 @@
 use gix_error::Result;
 use std::collections::HashSet;
 
-use gix_commitgraph::Generation;
 use gix_error::OptionExt;
 use gix_hash::{ObjectId, oid};
 use gix_revwalk::{PriorityQueue, graph::IdMap};
@@ -10,7 +9,7 @@ use crate::commit::{
     Info, Parents, Topo, find,
     topo::{
         Sorting, WalkFlags,
-        iter::{gen_and_commit_time, is_selected},
+        iter::{generation, is_selected},
     },
 };
 
@@ -116,6 +115,9 @@ where
     }
 
     /// Set or unset the `commit_graph` to use for the iteration.
+    ///
+    /// Like in Git, its corrected commit dates limit how much history is visited before yielding commits
+    /// if all of its layers have them, with topological generations doing so otherwise.
     pub fn with_commit_graph(mut self, commit_graph: Option<gix_commitgraph::Graph>) -> Self {
         self.commit_graph = commit_graph;
         self
@@ -139,7 +141,7 @@ where
             indegree_queue: PriorityQueue::new(),
             topo_queue: super::iter::Queue::new(self.sorting),
             parents: self.parents,
-            min_gen: Generation::INFINITY,
+            min_gen: u64::MAX,
             buf: vec![],
         };
         let mut tips = self.tips;
@@ -158,15 +160,15 @@ where
         {
             *w.indegrees.entry(*id).or_default() = 1;
             let commit = find(w.commit_graph.as_ref(), &w.find, id, &mut w.buf)?;
-            let (generation, time) = gen_and_commit_time(commit)?;
+            let generation = generation(commit, w.commit_graph.as_ref())?;
 
             if generation < w.min_gen {
                 w.min_gen = generation;
             }
 
             w.states.entry(*id).or_insert(WalkFlags::empty()).insert(flags);
-            w.explore_queue.insert((generation, time), *id);
-            w.indegree_queue.insert((generation, time), *id);
+            w.explore_queue.insert(generation, *id);
+            w.indegree_queue.insert(generation, *id);
         }
 
         if w.commit_graph.is_none() && !self.ends.is_empty() {
@@ -207,7 +209,7 @@ where
         {
             // An unseen zero-generation layer can lead back to higher generations. Settle all
             // hidden marks before counting indegrees, and disable depth limits for the whole walk.
-            w.min_gen = Generation::UNCOMPUTED;
+            w.min_gen = 0;
             w.explore_to_depth(w.min_gen)?;
         }
         w.compute_indegrees_to_depth(w.min_gen)?;
@@ -229,16 +231,14 @@ where
                 continue;
             }
 
-            let commit = find(w.commit_graph.as_ref(), &w.find, id, &mut w.buf)?;
-            let (generation, time) = gen_and_commit_time(commit)?;
-            let parent_ids = w.collect_parent_ids(id)?;
+            let (parent_ids, generation, time) = w.collect_parent_ids_gen_and_time(id)?;
 
             w.topo_queue.push(
                 time,
                 Info {
                     id: *id,
                     parent_ids,
-                    generation: (generation != Generation::INFINITY).then_some(generation),
+                    generation,
                     commit_time: Some(time),
                 },
             );

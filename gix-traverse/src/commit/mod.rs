@@ -31,11 +31,11 @@ pub struct Topo<Find, Predicate> {
     predicate: Predicate,
     indegrees: IdMap<i32>,
     states: IdMap<topo::WalkFlags>,
-    explore_queue: PriorityQueue<topo::iter::GenAndCommitTime, ObjectId>,
-    indegree_queue: PriorityQueue<topo::iter::GenAndCommitTime, ObjectId>,
+    explore_queue: PriorityQueue<u64, ObjectId>,
+    indegree_queue: PriorityQueue<u64, ObjectId>,
     topo_queue: topo::iter::Queue,
     parents: Parents,
-    min_gen: Generation,
+    min_gen: u64,
     buf: Vec<u8>,
 }
 
