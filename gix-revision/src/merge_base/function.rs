@@ -1,5 +1,6 @@
 use std::cmp::{Ordering, Reverse};
 
+use gix_commitgraph::Position;
 use gix_error::{OptionExt, Result, ResultExt, message};
 use gix_hash::ObjectId;
 use gix_revwalk::graph;
@@ -220,8 +221,11 @@ fn remove_redundant(
         .collect())
 }
 
+/// A commit along with its position in the commit-graph, if known.
+type QueuedCommit = (ObjectId, Option<Position>);
+
 struct PaintQueue {
-    queue: PriorityQueue<(PaintPriority, gix_date::SecondsSinceUnixEpoch, Reverse<usize>), ObjectId>,
+    queue: PriorityQueue<(PaintPriority, gix_date::SecondsSinceUnixEpoch, Reverse<usize>), QueuedCommit>,
     order: PaintOrder,
     /// Git visits equal-priority commits in insertion order.
     next_sequence: usize,
@@ -259,7 +263,13 @@ impl PaintQueue {
         }
     }
 
-    fn insert(&mut self, commit_id: ObjectId, commit: &mut graph::Commit<Flags>, flags: Flags) {
+    fn insert(
+        &mut self,
+        commit_id: ObjectId,
+        commit_pos: Option<Position>,
+        commit: &mut graph::Commit<Flags>,
+        flags: Flags,
+    ) {
         if commit.data.contains(Flags::ENQUEUED) {
             self.update_counts(commit.data, false);
         } else {
@@ -271,8 +281,10 @@ impl PaintQueue {
                     PaintPriority::TopologicalGeneration(commit.generation.unwrap_or(graph::Generation::INFINITY))
                 }
             };
-            self.queue
-                .insert((priority, commit.commit_time, Reverse(self.next_sequence)), commit_id);
+            self.queue.insert(
+                (priority, commit.commit_time, Reverse(self.next_sequence)),
+                (commit_id, commit_pos),
+            );
             self.next_sequence += 1;
             commit.data |= Flags::ENQUEUED;
         }
@@ -280,8 +292,16 @@ impl PaintQueue {
         self.update_counts(commit.data, true);
     }
 
-    fn pop(&mut self, graph: &mut Graph<'_, '_, graph::Commit<Flags>>) -> Option<(GenThenTime, ObjectId)> {
-        let (_, commit_id) = self.queue.pop()?;
+    fn pop<'graph>(
+        &mut self,
+        graph: &'graph mut Graph<'_, '_, graph::Commit<Flags>>,
+    ) -> Option<(
+        GenThenTime,
+        ObjectId,
+        Option<Position>,
+        &'graph mut graph::Commit<Flags>,
+    )> {
+        let (_, (commit_id, commit_pos)) = self.queue.pop()?;
         let commit = graph.get_mut(&commit_id).expect("everything queued is in graph");
         let info = GenThenTime::from(&*commit);
         // Keep this commit counted until after the exit check so the last pending candidate is processed.
@@ -295,7 +315,7 @@ impl PaintQueue {
         }
         commit.data.remove(Flags::ENQUEUED);
         self.update_counts(commit.data, false);
-        Some((info, commit_id))
+        Some((info, commit_id, commit_pos, commit))
     }
 }
 
@@ -325,27 +345,28 @@ fn paint_down_to_common(
     };
     graph
         .get_or_insert_full_commit(first, |commit| {
-            queue.insert(first, commit, Flags::COMMIT1);
+            queue.insert(first, None, commit, Flags::COMMIT1);
         })
         .or_raise(|| message("could not insert commit into graph"))?;
 
     for other in others {
         graph
             .get_or_insert_full_commit(*other, |commit| {
-                queue.insert(*other, commit, Flags::COMMIT2);
+                queue.insert(*other, None, commit, Flags::COMMIT2);
             })
             .or_raise(|| message("could not insert commit into graph"))?;
     }
 
     let mut out = Vec::new();
-    while let Some((info, commit_id)) = queue.pop(graph) {
+    let mut parents_buf = ParentsBuf::default();
+    let mut extra_positions = Vec::new();
+    while let Some((info, commit_id, commit_pos, commit)) = queue.pop(graph) {
         if let Some(min_generation) = min_generation
             && info.has_reliable_generation()
             && info.generation < min_generation
         {
             break;
         }
-        let commit = graph.get_mut(&commit_id).expect("everything queued is in graph");
         let mut flags_without_result = commit.data & (Flags::COMMIT1 | Flags::COMMIT2 | Flags::STALE);
         if flags_without_result == (Flags::COMMIT1 | Flags::COMMIT2) {
             if !commit.data.contains(Flags::RESULT) {
@@ -355,11 +376,14 @@ fn paint_down_to_common(
             flags_without_result |= Flags::STALE;
         }
 
-        for parent_id in commit.parents.clone() {
+        extra_positions.clear();
+        for (parent_index, &parent_id) in parents_buf.copy(&commit.parents).iter().enumerate() {
+            let known_pos =
+                |cache: &gix_commitgraph::Graph| parent_position(cache, commit_pos, parent_index, &mut extra_positions);
             let parent = graph
-                .get_or_insert_full_commit(parent_id, |parent| {
+                .get_or_insert_full_commit_at(parent_id, known_pos, |parent, parent_pos| {
                     if (parent.data & flags_without_result) != flags_without_result {
-                        queue.insert(parent_id, parent, flags_without_result);
+                        queue.insert(parent_id, parent_pos, parent, flags_without_result);
                     }
                 })
                 .or_raise(|| message("could not insert parent commit into graph"))?;
@@ -372,6 +396,54 @@ fn paint_down_to_common(
     }
 
     Ok(out)
+}
+
+/// Return the position of the parent at `parent_index` of the commit at `pos` in `cache`, if `pos` is known.
+/// `pos` must be a position in `cache`, and `extra_positions` must be cleared before visiting another commit.
+#[inline]
+pub(crate) fn parent_position(
+    cache: &gix_commitgraph::Graph,
+    pos: Option<Position>,
+    parent_index: usize,
+    extra_positions: &mut Vec<Position>,
+) -> Option<Position> {
+    let pos = pos?;
+    if parent_index < 2 {
+        return cache.commit_at(pos).iter_parents().nth(parent_index)?.ok();
+    }
+    // Read the remaining edges of an octopus merge once, rather than restarting the iterator for each parent.
+    #[cold]
+    fn fill_extra_positions(cache: &gix_commitgraph::Graph, pos: Position, out: &mut Vec<Position>) {
+        out.extend(cache.commit_at(pos).iter_parents().skip(2).map_while(Result::ok));
+    }
+    if extra_positions.is_empty() {
+        fill_extra_positions(cache, pos, extra_positions);
+    }
+    extra_positions.get(parent_index - 2).copied()
+}
+
+/// Storage for a copy of the parents of a commit that doesn't allocate for up to two parents.
+#[derive(Default)]
+pub(crate) struct ParentsBuf {
+    one: Option<ObjectId>,
+    two: Option<[ObjectId; 2]>,
+    many: Vec<ObjectId>,
+}
+
+impl ParentsBuf {
+    /// Copy `parents` to be able to iterate them while changing the graph that owns them.
+    pub(crate) fn copy(&mut self, parents: &[ObjectId]) -> &[ObjectId] {
+        match *parents {
+            [] => &[],
+            [first] => std::slice::from_ref(self.one.insert(first)),
+            [first, second] => self.two.insert([first, second]),
+            _ => {
+                self.many.clear();
+                self.many.extend_from_slice(parents);
+                &self.many
+            }
+        }
+    }
 }
 
 // TODO(ST): Should this type be used for `describe` as well?

@@ -124,18 +124,18 @@ impl<T> Graph<'_, '_, T> {
         update_existing: &mut dyn FnMut(gix_hash::ObjectId, &mut T),
         first_parent: bool,
     ) -> Result {
-        let commit = self.lookup(id)?;
-        let parents: SmallVec<[_; 2]> = commit.iter_parents().collect();
-        for parent_id in parents {
-            let parent_id = parent_id?;
-            self.mark_dirty(&parent_id);
-            let commit_graph = self.commit_graph.as_ref().map(CommitGraph::as_ref);
+        let commit_graph = self.commit_graph.as_ref().map(CommitGraph::as_ref);
+        let mut parents = lookup(id, &*self.find, commit_graph, &mut self.buf)?.iter_parents();
+        while let Some(parent) = parents.next_with_pos() {
+            let (parent_id, parent_pos) = parent?;
+            mark_dirty(&mut self.dirty_ids, &mut self.all_dirty, self.map.len(), &parent_id);
             match self.map.entry(parent_id) {
                 gix_hashtable::hash_map::Entry::Vacant(entry) => {
-                    let parent = match try_lookup(&parent_id, &*self.find, commit_graph, &mut self.parent_buf)? {
-                        Some(p) => p,
-                        None => continue, // skip missing objects, this is due to shallow clones for instance.
-                    };
+                    let parent =
+                        match try_lookup(&parent_id, parent_pos, &*self.find, commit_graph, &mut self.parent_buf)? {
+                            Some(p) => p,
+                            None => continue, // skip missing objects, this is due to shallow clones for instance.
+                        };
 
                     let parent_commit_date = parent.committer_timestamp().unwrap_or_default();
                     entry.insert(new_parent_data(parent_id, parent_commit_date));
@@ -173,17 +173,19 @@ impl<T> Graph<'_, '_, T> {
     where
         E: From<Error>,
     {
-        let commit = self.lookup(id).map_err(E::from)?;
-        let parents: SmallVec<[_; 2]> = commit.iter_parents().collect();
-        for parent_id in parents {
-            let parent_id = parent_id.map_err(E::from)?;
-            self.mark_dirty(&parent_id);
-            let commit_graph = self.commit_graph.as_ref().map(CommitGraph::as_ref);
-            let parent =
-                match try_lookup(&parent_id, &*self.find, commit_graph, &mut self.parent_buf).map_err(E::from)? {
-                    Some(p) => p,
-                    None => continue, // skip missing objects, this is due to shallow clones for instance.
-                };
+        let commit_graph = self.commit_graph.as_ref().map(CommitGraph::as_ref);
+        let mut parents = lookup(id, &*self.find, commit_graph, &mut self.buf)
+            .map_err(E::from)?
+            .iter_parents();
+        while let Some(parent) = parents.next_with_pos() {
+            let (parent_id, parent_pos) = parent.map_err(E::from)?;
+            mark_dirty(&mut self.dirty_ids, &mut self.all_dirty, self.map.len(), &parent_id);
+            let parent = match try_lookup(&parent_id, parent_pos, &*self.find, commit_graph, &mut self.parent_buf)
+                .map_err(E::from)?
+            {
+                Some(p) => p,
+                None => continue, // skip missing objects, this is due to shallow clones for instance.
+            };
 
             match self.map.entry(parent_id) {
                 gix_hashtable::hash_map::Entry::Vacant(entry) => {
@@ -204,15 +206,19 @@ impl<T> Graph<'_, '_, T> {
 
     /// Remember that the data of `id` may change, to be called before inserting it or handing out mutable access to it.
     fn mark_dirty(&mut self, id: &gix_hash::oid) {
-        if self.all_dirty || self.dirty_ids.last().is_some_and(|last| *last == id) {
-            return;
-        }
-        // Visiting all entries in order is as fast as looking up more than an eighth of them individually.
-        if self.dirty_ids.len() < self.map.len() / 8 {
-            self.dirty_ids.push(id.to_owned());
-        } else {
-            self.all_dirty = true;
-        }
+        mark_dirty(&mut self.dirty_ids, &mut self.all_dirty, self.map.len(), id);
+    }
+}
+
+fn mark_dirty(dirty_ids: &mut Vec<gix_hash::ObjectId>, all_dirty: &mut bool, len: usize, id: &gix_hash::oid) {
+    if *all_dirty || dirty_ids.last().is_some_and(|last| *last == id) {
+        return;
+    }
+    // Visiting all entries in order is as fast as looking up more than an eighth of them individually.
+    if dirty_ids.len() < len / 8 {
+        dirty_ids.push(id.to_owned());
+    } else {
+        *all_dirty = true;
     }
 }
 
@@ -281,10 +287,11 @@ impl<T> Graph<'_, '_, Commit<T>> {
         update_data: impl FnOnce(&mut T),
     ) -> Result<Option<&mut Commit<T>>> {
         self.mark_dirty(&id);
-        match self.map.entry(id) {
+        Ok(Some(match self.map.entry(id) {
             gix_hashtable::hash_map::Entry::Vacant(entry) => {
                 let res = try_lookup(
                     &id,
+                    None,
                     &*self.find,
                     self.commit_graph.as_ref().map(CommitGraph::as_ref),
                     &mut self.buf,
@@ -295,13 +302,14 @@ impl<T> Graph<'_, '_, Commit<T>> {
                 };
                 let mut commit = commit.to_owned(new_data)?;
                 update_data(&mut commit.data);
-                entry.insert(commit);
+                entry.insert(commit)
             }
-            gix_hashtable::hash_map::Entry::Occupied(mut entry) => {
-                update_data(&mut entry.get_mut().data);
+            gix_hashtable::hash_map::Entry::Occupied(entry) => {
+                let commit = entry.into_mut();
+                update_data(&mut commit.data);
+                commit
             }
-        }
-        Ok(self.map.get_mut(&id))
+        }))
     }
 
     /// For each stored commit, call `clear` on its data.
@@ -370,28 +378,49 @@ impl<T: Default> Graph<'_, '_, Commit<T>> {
         id: gix_hash::ObjectId,
         update_commit: impl FnOnce(&mut Commit<T>),
     ) -> Result<Option<&mut Commit<T>>> {
+        self.get_or_insert_full_commit_at(id, |_| None, |commit, _pos| update_commit(commit))
+    }
+
+    /// Like [`get_or_insert_full_commit()`](Self::get_or_insert_full_commit()), but if `id` isn't stored yet
+    /// and a [commit-graph](Self::commit_graph()) is available, call `pos(commit_graph)` for a position hint.
+    /// A matching position avoids searching for `id`. A missing, out-of-bounds or mismatched hint uses the usual lookup.
+    ///
+    /// `update_commit(commit, pos)` also receives the position of `commit` in the commit-graph if it was just read
+    /// from there. It's `None` if `commit` was already stored or isn't part of the commit-graph.
+    /// With it, the [positions of its parents](gix_commitgraph::file::Commit::iter_parents()) are known when
+    /// inserting them.
+    pub fn get_or_insert_full_commit_at(
+        &mut self,
+        id: gix_hash::ObjectId,
+        pos: impl FnOnce(&gix_commitgraph::Graph) -> Option<gix_commitgraph::Position>,
+        update_commit: impl FnOnce(&mut Commit<T>, Option<gix_commitgraph::Position>),
+    ) -> Result<Option<&mut Commit<T>>> {
         self.mark_dirty(&id);
-        match self.map.entry(id) {
+        let commit_graph = self.commit_graph.as_ref().map(CommitGraph::as_ref);
+        Ok(Some(match self.map.entry(id) {
             gix_hashtable::hash_map::Entry::Vacant(entry) => {
-                let res = try_lookup(
-                    &id,
-                    &*self.find,
-                    self.commit_graph.as_ref().map(CommitGraph::as_ref),
-                    &mut self.buf,
-                )?;
+                // The position can be anything, but `try_lookup()` relies on it.
+                let pos = commit_graph
+                    .and_then(|cache| pos(cache).filter(|pos| pos.0 < cache.num_commits() && cache.id_at(*pos) == id));
+                let res = try_lookup(&id, pos, &*self.find, commit_graph, &mut self.buf)?;
                 let commit = match res {
                     None => return Ok(None),
                     Some(commit) => commit,
                 };
+                let pos = match commit.backing {
+                    Either::Left(_) => None,
+                    Either::Right((_, pos)) => Some(pos),
+                };
                 let mut commit = commit.to_owned(T::default)?;
-                update_commit(&mut commit);
-                entry.insert(commit);
+                update_commit(&mut commit, pos);
+                entry.insert(commit)
             }
-            gix_hashtable::hash_map::Entry::Occupied(mut entry) => {
-                update_commit(entry.get_mut());
+            gix_hashtable::hash_map::Entry::Occupied(entry) => {
+                let commit = entry.into_mut();
+                update_commit(commit, None);
+                commit
             }
-        }
-        Ok(self.map.get_mut(&id))
+        }))
     }
 }
 
@@ -417,6 +446,7 @@ impl<T> Graph<'_, '_, T> {
         self.mark_dirty(&id);
         let res = try_lookup(
             &id,
+            None,
             &*self.find,
             self.commit_graph.as_ref().map(CommitGraph::as_ref),
             &mut self.buf,
@@ -440,6 +470,7 @@ impl<T> Graph<'_, '_, T> {
     pub fn try_lookup(&mut self, id: &gix_hash::oid) -> Result<Option<LazyCommit<'_, '_>>> {
         try_lookup(
             id,
+            None,
             &*self.find,
             self.commit_graph.as_ref().map(CommitGraph::as_ref),
             &mut self.buf,
@@ -449,19 +480,35 @@ impl<T> Graph<'_, '_, T> {
     /// Lookup `id` and return `Ok(commit)` with a lazy commit handle.
     /// Return an error if the object doesn't exist or isn't a commit, or if object lookup fails.
     pub fn lookup(&mut self, id: &gix_hash::oid) -> Result<LazyCommit<'_, '_>> {
-        self.try_lookup(id)?
-            .ok_or_raise(|| gix_error::message!("An object with id {id} could not be found").not_found())
+        lookup(
+            id,
+            &*self.find,
+            self.commit_graph.as_ref().map(CommitGraph::as_ref),
+            &mut self.buf,
+        )
     }
 }
 
+fn lookup<'graph, 'commit_graph>(
+    id: &gix_hash::oid,
+    objects: &dyn gix_object::Find,
+    commit_graph: Option<&'commit_graph gix_commitgraph::Graph>,
+    buf: &'graph mut Vec<u8>,
+) -> Result<LazyCommit<'graph, 'commit_graph>> {
+    try_lookup(id, None, objects, commit_graph, buf)?
+        .ok_or_raise(|| gix_error::message!("An object with id {id} could not be found").not_found())
+}
+
+/// `pos` must be the position of `id` in `commit_graph` if it is set, which avoids searching for `id` there.
 fn try_lookup<'graph, 'commit_graph>(
     id: &gix_hash::oid,
+    pos: Option<gix_commitgraph::Position>,
     objects: &dyn gix_object::Find,
     commit_graph: Option<&'commit_graph gix_commitgraph::Graph>,
     buf: &'graph mut Vec<u8>,
 ) -> Result<Option<LazyCommit<'graph, 'commit_graph>>> {
     if let Some(commit_graph) = commit_graph
-        && let Some(pos) = commit_graph.lookup(id)
+        && let Some(pos) = pos.or_else(|| commit_graph.lookup(id))
     {
         return Ok(Some(LazyCommit {
             object_hash: id.kind(),

@@ -75,7 +75,7 @@ impl<'graph, 'commit_graph> LazyCommit<'graph, 'commit_graph> {
                 (
                     Some(commit.generation()),
                     // a cast as we cannot represent the error and trying seems overkill
-                    commit_graph.commit_at(*pos).committer_timestamp() as SecondsSinceUnixEpoch,
+                    commit.committer_timestamp() as SecondsSinceUnixEpoch,
                 )
             }
         })
@@ -121,7 +121,7 @@ impl<'graph, 'commit_graph> LazyCommit<'graph, 'commit_graph> {
                 for pos in commit.iter_parents() {
                     let pos =
                         pos.or_raise(|| corruption("Could not find commit position in graph when traversing parents"))?;
-                    parents.push(commit_graph.commit_at(pos).id().to_owned());
+                    parents.push(commit_graph.id_at(pos).to_owned());
                 }
                 let actual = commit.committer_timestamp();
                 Commit {
@@ -130,7 +130,11 @@ impl<'graph, 'commit_graph> LazyCommit<'graph, 'commit_graph> {
                         message!("Commit-graph time could not be presented as signed integer: {actual}").corrupted()
                     })?,
                     generation: Some(commit.generation()),
-                    corrected_commit_date: self.corrected_commit_date()?.and_then(std::num::NonZeroU64::new),
+                    corrected_commit_date: if commit_graph.corrected_commit_dates_available() {
+                        commit.corrected_commit_date()?.and_then(std::num::NonZeroU64::new)
+                    } else {
+                        None
+                    },
                     data,
                 }
             }
@@ -149,16 +153,15 @@ pub struct Parents<'graph, 'commit_graph> {
     >,
 }
 
-impl Iterator for Parents<'_, '_> {
-    type Item = Result<gix_hash::ObjectId>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+impl Parents<'_, '_> {
+    /// Like [`Iterator::next()`], but with the position of the parent if it was read from the commit-graph.
+    pub(crate) fn next_with_pos(&mut self) -> Option<Result<(gix_hash::ObjectId, Option<gix_commitgraph::Position>)>> {
         match &mut self.backing {
             Either::Left(it) => {
                 for token in it {
                     match token {
                         Ok(gix_object::commit::ref_iter::Token::Tree { .. }) => continue,
-                        Ok(gix_object::commit::ref_iter::Token::Parent { id }) => return Some(Ok(id)),
+                        Ok(gix_object::commit::ref_iter::Token::Parent { id }) => return Some(Ok((id, None))),
                         Ok(_unused_token) => break,
                         Err(err) => {
                             return Some(Err(
@@ -170,9 +173,17 @@ impl Iterator for Parents<'_, '_> {
                 None
             }
             Either::Right((commit_graph, it)) => it.next().map(|r| {
-                r.map(|pos| commit_graph.id_at(pos).to_owned())
+                r.map(|pos| (commit_graph.id_at(pos).to_owned(), Some(pos)))
                     .or_raise(|| corruption("An error occurred when parsing parents from the commit graph"))
             }),
         }
+    }
+}
+
+impl Iterator for Parents<'_, '_> {
+    type Item = Result<gix_hash::ObjectId>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_with_pos().map(|parent| parent.map(|(id, _pos)| id))
     }
 }

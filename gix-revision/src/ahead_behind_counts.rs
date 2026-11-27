@@ -18,7 +18,7 @@ pub(crate) mod function {
         Graph, PriorityQueue,
         merge_base::{
             Flags,
-            function::{GenThenTime, insert_input_commits},
+            function::{GenThenTime, ParentsBuf, insert_input_commits, parent_position},
         },
     };
 
@@ -55,12 +55,15 @@ pub(crate) mod function {
             pending_outside_commit_graph += usize::from(info.is_outside_commit_graph());
             unreliable_generations |= !info.has_reliable_generation() && !info.is_outside_commit_graph();
             commit.data = color | Flags::ENQUEUED;
-            queue.insert(info, commit_id);
+            queue.insert(info, (commit_id, None));
         }
 
-        // Commits outside the commit-graph sort first; zero or saturated generations can violate parent ordering.
+        let mut parents_buf = ParentsBuf::default();
+        let mut extra_positions = Vec::new();
+
+        // Uncached commits sort before cached ones; zero or saturated generations can violate parent ordering.
         while pending_exclusive != 0 || pending_outside_commit_graph != 0 || unreliable_generations {
-            let Some((info, commit_id)) = queue.pop() else {
+            let Some((info, (commit_id, commit_pos))) = queue.pop() else {
                 break;
             };
             pending_outside_commit_graph -= usize::from(info.is_outside_commit_graph());
@@ -68,9 +71,13 @@ pub(crate) mod function {
             let colors = commit.data & both;
             pending_exclusive -= usize::from(colors != both);
             commit.data.remove(Flags::ENQUEUED);
-            for parent_commit_id in commit.parents.clone() {
+            extra_positions.clear();
+            for (parent_index, &parent_commit_id) in parents_buf.copy(&commit.parents).iter().enumerate() {
+                let known_pos = |cache: &gix_commitgraph::Graph| {
+                    parent_position(cache, commit_pos, parent_index, &mut extra_positions)
+                };
                 graph
-                    .get_or_insert_full_commit(parent_commit_id, |parent| {
+                    .get_or_insert_full_commit_at(parent_commit_id, known_pos, |parent, parent_pos| {
                         if parent.data.contains(colors) {
                             return;
                         }
@@ -80,7 +87,7 @@ pub(crate) mod function {
                             pending_exclusive -= usize::from((parent.data & both) != both);
                         } else {
                             pending_outside_commit_graph += usize::from(info.is_outside_commit_graph());
-                            queue.insert(info, parent_commit_id);
+                            queue.insert(info, (parent_commit_id, parent_pos));
                             parent.data |= Flags::ENQUEUED;
                         }
                         parent.data |= colors;

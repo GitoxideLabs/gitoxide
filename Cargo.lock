@@ -2544,6 +2544,7 @@ dependencies = [
  "gix-hash",
  "gix-hashtable",
  "gix-object",
+ "gix-odb",
  "gix-testtools",
  "smallvec",
 ]

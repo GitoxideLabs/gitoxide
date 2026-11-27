@@ -195,6 +195,143 @@ fn graph_with_unrelated_commits<'find, 'cache>(
     graph
 }
 
+/// Return the root of a repository with octopus merges whose commit-graph is a chain of two files.
+/// In its copy in `info-without-lookup`, commits in the first file can't be found by their id.
+fn octopus_merges_fixture() -> TestResult<std::path::PathBuf> {
+    let (root, ()) =
+        gix_testtools::scripted_fixture_read_only_with_post("make_repo_with_octopus_merges.sh", 1, |fixture| {
+            if let gix_testtools::FixtureState::Uninitialized(root) = fixture {
+                let graphs_dir = root.join("info-without-lookup/commit-graphs");
+                let chain = std::fs::read_to_string(graphs_dir.join("commit-graph-chain"))?;
+                let first_file = chain.lines().next().expect("the chain has two files");
+                let first_file = graphs_dir.join(format!("graph-{first_file}.graph"));
+                let mut data = std::fs::read(&first_file)?;
+                let table_end = 8 + usize::from(data[6]) * 12;
+                let fan_out = data[8..table_end]
+                    .as_chunks::<12>()
+                    .0
+                    .iter()
+                    .find(|entry| &entry[..4] == b"OIDF")
+                    .expect("Git writes a fan-out chunk");
+                let fan_out_offset = usize::try_from(u64::from_be_bytes(fan_out[4..].try_into()?))?;
+                // Claim that all ids start with a null-byte, which leaves no place to search for other ids.
+                let (entries, num_commits) = data[fan_out_offset..][..256 * 4].split_at_mut(255 * 4);
+                for entry in entries.as_chunks_mut::<4>().0 {
+                    entry.copy_from_slice(num_commits);
+                }
+                // Replace the read-only file rather than changing it.
+                let replacement = first_file.with_extension("replacement");
+                std::fs::write(&replacement, data)?;
+                gix_testtools::rename(replacement, first_file)?;
+            }
+            Ok(())
+        })?;
+    Ok(root)
+}
+
+#[test]
+fn octopus_merges_in_layered_commit_graph() -> TestResult {
+    let root = octopus_merges_fixture()?;
+    let odb = odb_at(root.join(".git/objects"))?;
+    let cache =
+        gix_commitgraph::Graph::from_info_dir(&odb.store_ref().path().join("info"), odb.store_ref().object_hash())?;
+    let samples = baseline::parse_expectations(&root.join("all.baseline"))?;
+    assert!(samples.len() > 100, "there are samples for all pairs of commits");
+    for cache in [None, Some(&cache)] {
+        let mut reused_graph = gix_revision::Graph::new(&odb, cache);
+        for expected in &samples {
+            let mut new_graph = gix_revision::Graph::new(&odb, cache);
+            for (graph, graph_kind) in [(&mut new_graph, "new"), (&mut reused_graph, "reused")] {
+                let sample = format!(
+                    "{input} with a {graph_kind} graph, commit-graph: {use_commitgraph}",
+                    input = expected.plain_input,
+                    use_commitgraph = cache.is_some()
+                );
+                assert_eq!(
+                    merge_base(expected.first, &expected.others, graph)?,
+                    expected.bases,
+                    "merge-bases of {sample}"
+                );
+                let &[other_commit_id] = expected.others.as_slice() else {
+                    continue;
+                };
+                assert_eq!(
+                    Some(gix_revision::ahead_behind_counts(
+                        expected.first,
+                        other_commit_id,
+                        graph
+                    )?),
+                    expected.ahead_behind,
+                    "ahead/behind counts of {sample}"
+                );
+                assert_eq!(
+                    merge_base::is_ancestor(expected.first, other_commit_id, graph)?,
+                    expected.bases == Some(nonempty::NonEmpty::new(expected.first)),
+                    "ancestry of {sample}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn parents_in_commit_graph_are_found_by_position() -> TestResult {
+    let root = octopus_merges_fixture()?;
+    let odb = odb_at(root.join(".git/objects"))?;
+    let cache =
+        gix_commitgraph::Graph::from_info_dir(&root.join("info-without-lookup"), odb.store_ref().object_hash())?;
+    let tip_commit_id = tag_commit_id(&root, "tip")?;
+    let base_commit_id = tag_commit_id(&root, "root")?;
+    let base_pos = (0..cache.num_commits())
+        .map(gix_commitgraph::Position)
+        .find(|pos| cache.id_at(*pos) == base_commit_id)
+        .expect("the root is in the first file");
+    // `three-parents` and `four-parents` share `c`. The second octopus must use its own extra edges
+    // even when its third parent is already stored and only its fourth parent (`d`) needs a hint.
+    let fourth_parent_id = tag_commit_id(&root, "d")?;
+    let parent_commit_ids = [
+        tag_commit_id(&root, "two-parents")?,
+        tag_commit_id(&root, "c")?,
+        fourth_parent_id,
+    ];
+    assert!(
+        cache.lookup(fourth_parent_id).is_none(),
+        "the fourth parent needs a position"
+    );
+
+    for walk in ["merge_base", "is_ancestor", "ahead_behind_counts"] {
+        let mut graph = gix_revision::Graph::new(&odb, Some(&cache));
+        // Start with the root's real generation even though this file's ID lookup was disabled.
+        graph.get_or_insert_full_commit_at(base_commit_id, |_| Some(base_pos), |_, _| {})?;
+        match walk {
+            "merge_base" => assert_eq!(
+                merge_base(tip_commit_id, &[base_commit_id], &mut graph)?,
+                Some(nonempty::NonEmpty::new(base_commit_id)),
+                "the base is an ancestor of the tip"
+            ),
+            "is_ancestor" => assert!(
+                merge_base::is_ancestor(base_commit_id, tip_commit_id, &mut graph)?,
+                "the base is an ancestor of the tip"
+            ),
+            _ => assert_eq!(
+                gix_revision::ahead_behind_counts(tip_commit_id, base_commit_id, &mut graph)?,
+                gix_revision::ahead_behind_counts::Outcome { ahead: 9, behind: 0 },
+                "the tip reaches nine commits besides the root"
+            ),
+        }
+        for parent_commit_id in &parent_commit_ids {
+            assert!(
+                graph
+                    .get(parent_commit_id)
+                    .is_some_and(|commit| commit.generation.is_some()),
+                "{walk}: parent {parent_commit_id} was read from the commit-graph rather than the object database"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn tag_commit_id(root: &std::path::Path, name: &str) -> TestResult<gix_hash::ObjectId> {
     Ok(gix_hash::ObjectId::from_hex(
         std::fs::read_to_string(root.join(".git/refs/tags").join(name))?
