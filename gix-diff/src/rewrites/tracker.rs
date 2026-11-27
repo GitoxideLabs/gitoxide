@@ -17,7 +17,7 @@ use crate::{
     blob::ResourceKind,
     rewrites::{
         CopySource, Outcome, Similarity, Tracker,
-        similarity::{MAX_SCORE, Signature},
+        similarity::{MAX_SCORE, Signature, SpanCounts},
         tracker::visit::SourceKind,
     },
     tree::visit::Action,
@@ -302,31 +302,40 @@ impl<T: Change> Tracker<T> {
                 .is_none_or(|id| id != gix_hash::ObjectId::empty_blob(id.kind()))
     }
 
+    /// Return the best source with the same id as `dst`. When tracking renames only, unlink the chosen
+    /// position from `next_unused` so later destinations skip sources that can't match again.
     fn exact_source(
         &self,
         sources_by_id: &[usize],
         dst: usize,
         used: &[bool],
-        copies: bool,
+        mut next_unused: Option<&mut [usize]>,
         all_sources_used: bool,
     ) -> Option<usize> {
         let item = &self.items[dst];
         let object_id = item.change.id().filter(|id| !id.is_null())?;
         let start = sources_by_id.partition_point(|&idx| self.items[idx].change.id() < Some(object_id));
         let end = sources_by_id.partition_point(|&idx| self.items[idx].change.id() <= Some(object_id));
+        let name = filename(item.location(&self.path_backing));
         let mut best = None;
         let mut checked = 0;
-        for &src in &sources_by_id[start..end] {
+        let mut next = start;
+        loop {
+            let pos = next_unused
+                .as_deref_mut()
+                .map_or(next, |links| first_unused(links, next));
+            if pos >= end {
+                break;
+            }
+            next = pos + 1;
+            let src = sources_by_id[pos];
             let candidate = &self.items[src];
-            if (used[src] && !copies) || !candidate.entry_mode_compatible(item.change.entry_mode()) {
+            if !candidate.entry_mode_compatible(item.change.entry_mode()) {
                 continue;
             }
-            let score = u8::from(!used[src])
-                + u8::from(
-                    filename(candidate.location(&self.path_backing)) == filename(item.location(&self.path_backing)),
-                );
+            let score = u8::from(!used[src]) + u8::from(filename(candidate.location(&self.path_backing)) == name);
             if best.is_none_or(|(_, best_score)| score > best_score) {
-                best = Some((src, score));
+                best = Some((pos, score));
                 if score == if all_sources_used { 1 } else { 2 } {
                     break;
                 }
@@ -336,7 +345,11 @@ impl<T: Change> Tracker<T> {
                 break;
             }
         }
-        best.map(|(src, _)| src)
+        let (pos, _) = best?;
+        if let Some(links) = next_unused {
+            links[pos] = pos + 1;
+        }
+        Some(sources_by_id[pos])
     }
 
     fn find_file_renames(
@@ -361,6 +374,9 @@ impl<T: Change> Tracker<T> {
                 .then_some(idx)
             })
             .collect();
+        if sources.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut destinations: Vec<_> = self
             .items
             .iter()
@@ -391,8 +407,11 @@ impl<T: Change> Tracker<T> {
             .collect();
         let mut matches = vec![None; self.items.len()];
         let mut unused_sources = sources.iter().filter(|&&src| !used[src]).count();
+        // With renames alone, `sources` only contains unused deletions. With copies, used sources stay eligible.
+        let mut next_unused = (!copies).then(|| (0..sources.len()).collect::<Vec<_>>());
         for &dst in &destinations {
-            if let Some(src) = self.exact_source(&sources, dst, &used, copies, unused_sources == 0) {
+            if let Some(src) = self.exact_source(&sources, dst, &used, next_unused.as_deref_mut(), unused_sources == 0)
+            {
                 matches[dst] = Some(Candidate {
                     src,
                     dst,
@@ -412,7 +431,9 @@ impl<T: Change> Tracker<T> {
             .rewrites
             .copies
             .map_or(MAX_SCORE, |copies| minimum_score(copies.percentage));
-        if rename_score < MAX_SCORE || copy_score < MAX_SCORE {
+        if (rename_score < MAX_SCORE || copy_score < MAX_SCORE)
+            && destinations.iter().any(|&dst| matches[dst].is_none())
+        {
             self.path_order(&mut sources);
             let mut signatures: Vec<_> = (0..self.items.len()).map(|_| SimilarityData::default()).collect();
             if !copies {
@@ -433,6 +454,7 @@ impl<T: Change> Tracker<T> {
                             dst,
                             basename_score,
                             &mut signatures,
+                            None,
                             out,
                             diff_cache,
                             objects,
@@ -493,9 +515,18 @@ impl<T: Change> Tracker<T> {
             }
             if !limited {
                 let mut matrix = Vec::with_capacity(destinations.len().saturating_mul(4));
+                let source_names: Vec<_> = sources
+                    .iter()
+                    .map(|&src| filename(self.items[src].location(&self.path_backing)))
+                    .collect();
+                let mut destination_spans = (sources.len().saturating_mul(destinations.len())
+                    >= MIN_COMPARISONS_FOR_SPAN_COUNTS)
+                    .then(DestinationSpans::default);
                 for &dst in &destinations {
+                    let destination_name = filename(self.items[dst].location(&self.path_backing));
                     let mut best = [None; 4];
-                    for &src in &sources {
+                    let mut worst = 0;
+                    for (&src, &source_name) in sources.iter().zip(&source_names) {
                         let threshold = if used[src] {
                             copy_score
                         } else if copies {
@@ -503,8 +534,16 @@ impl<T: Change> Tracker<T> {
                         } else {
                             rename_score
                         };
-                        let score =
-                            self.estimate_similarity(src, dst, threshold, &mut signatures, out, diff_cache, objects)?;
+                        let score = self.estimate_similarity(
+                            src,
+                            dst,
+                            threshold,
+                            &mut signatures,
+                            destination_spans.as_mut(),
+                            out,
+                            diff_cache,
+                            objects,
+                        )?;
                         // Git inserts even rejected (zero-score) and below-threshold comparisons. They affect
                         // which slots later candidates replace, and thus the stable ordering of equal scores.
                         let candidate = Candidate {
@@ -513,17 +552,16 @@ impl<T: Change> Tracker<T> {
                             score: score.unwrap_or_default(),
                             exact: false,
                             eligible: score.is_some_and(|score| score >= threshold),
-                            name_score: filename(self.items[src].location(&self.path_backing))
-                                == filename(self.items[dst].location(&self.path_backing)),
+                            name_score: source_name == destination_name,
                         };
-                        let mut worst = 0;
-                        for idx in 1..best.len() {
-                            if candidate_rank(best[idx]) < candidate_rank(best[worst]) {
-                                worst = idx;
-                            }
-                        }
                         if candidate_rank(Some(candidate)) > candidate_rank(best[worst]) {
                             best[worst] = Some(candidate);
+                            worst = 0;
+                            for idx in 1..best.len() {
+                                if candidate_rank(best[idx]) < candidate_rank(best[worst]) {
+                                    worst = idx;
+                                }
+                            }
                         }
                     }
                     matrix.extend(best.into_iter().flatten().filter(|candidate| candidate.eligible));
@@ -572,6 +610,7 @@ impl<T: Change> Tracker<T> {
         dst: usize,
         minimum_score: u16,
         signatures: &mut [SimilarityData],
+        destination_spans: Option<&mut DestinationSpans>,
         out: &mut Outcome,
         diff_cache: &mut crate::blob::Platform,
         objects: &impl gix_object::FindObjectOrHeader,
@@ -633,6 +672,12 @@ impl<T: Change> Tracker<T> {
         };
         Ok(Some(if source.size() == 0 && destination.size() == 0 {
             MAX_SCORE
+        } else if let Some(spans) = destination_spans {
+            if spans.dst != Some(dst) {
+                spans.counts.assign(destination);
+                spans.dst = Some(dst);
+            }
+            spans.counts.similarity(source)
         } else {
             source.similarity(destination)
         }))
@@ -699,6 +744,21 @@ impl<T: Change> Tracker<T> {
     }
 }
 
+/// Return the first position at or after `pos` that links to itself or is past the end of `next_unused`.
+/// All visited positions will link there, so later calls skip them in a single step.
+fn first_unused(next_unused: &mut [usize], mut pos: usize) -> usize {
+    let mut unused = pos;
+    while let Some(&next) = next_unused.get(unused)
+        && next != unused
+    {
+        unused = next;
+    }
+    while pos < unused {
+        pos = std::mem::replace(&mut next_unused[pos], unused);
+    }
+    unused
+}
+
 fn filename(path: &BStr) -> &BStr {
     path.rfind_byte(b'/').map_or(path, |idx| path[idx + 1..].as_bstr())
 }
@@ -717,6 +777,16 @@ fn minimum_score(percentage: Option<f32>) -> u16 {
 struct SimilarityData {
     size: Option<u64>,
     signature: Option<Option<Signature>>,
+}
+
+/// The number of source and destination pairs from which on allocating [`SpanCounts`] pays off.
+const MIN_COMPARISONS_FOR_SPAN_COUNTS: usize = 1024;
+
+/// The [`SpanCounts`] of the destination at index `dst`, which is `None` until the first one is assigned.
+#[derive(Default)]
+struct DestinationSpans {
+    counts: SpanCounts,
+    dst: Option<usize>,
 }
 
 #[derive(Clone, Copy)]

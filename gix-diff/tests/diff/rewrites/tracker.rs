@@ -1019,6 +1019,52 @@ fn rename_by_similarity_prefers_stronger_match_over_same_filename_match() -> Tes
 }
 
 #[test]
+fn rename_by_similarity_prefers_same_filename_among_equal_matches() -> TestResult {
+    let mut track = util::new_tracker(Rewrites {
+        copies: None,
+        percentage: Some(0.5),
+        limit: 0,
+        track_empty: false,
+    });
+    let content = |lines: [u8; 5]| lines.map(|line| format!("{line}\n")).concat();
+    let (source, destination) = (content([1, 2, 3, 4, 5]), content([1, 2, 3, 6, 7]));
+    let odb = util::add_retained_blobs(
+        &mut track,
+        [
+            (Change::deletion(), "a/bar", source.as_str()),
+            (Change::deletion(), "b/foo", source.as_str()),
+            (Change::addition(), "new/foo", destination.as_str()),
+        ],
+    )?;
+
+    let mut actual = Vec::new();
+    let out = util::assert_emit_with_objects(
+        &mut track,
+        |dst, src| {
+            actual.push((
+                dst.location.to_string(),
+                src.map(|src| (src.location.to_string(), src.similarity.map(Similarity::score))),
+            ));
+            std::ops::ControlFlow::Continue(())
+        },
+        odb,
+    );
+    assert_eq!(
+        actual,
+        [
+            ("new/foo".into(), Some(("b/foo".into(), Some(36_000)))),
+            ("a/bar".into(), None),
+        ],
+        "the same filename decides between equally similar sources, even though the other one comes first"
+    );
+    assert_eq!(
+        out.num_similarity_checks, 3,
+        "the basename candidate is below the stricter threshold, so the matrix compares both sources"
+    );
+    Ok(())
+}
+
+#[test]
 fn directories_are_not_tracked() -> TestResult {
     let mut track = util::new_tracker(Rewrites {
         copies: Some(Copies::default()),
@@ -1223,6 +1269,162 @@ fn copy_source_selection_is_order_independent() -> TestResult {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn many_sources_with_the_same_id_are_used_once_and_in_order() -> TestResult {
+    let mut tracker = util::new_tracker(Rewrites {
+        percentage: None,
+        limit: 0,
+        ..Default::default()
+    });
+    let link = |change| Change {
+        mode: EntryKind::Link.into(),
+        ..change
+    };
+    let mut changes = vec![
+        (link(Change::deletion()), "old/a-link".to_owned()),
+        (link(Change::deletion()), "old/z-link".to_owned()),
+        (Change::addition(), "new/a/file-050".to_owned()),
+        (Change::addition(), "new/a/file-250".to_owned()),
+        (link(Change::addition()), "new/link".to_owned()),
+        (link(Change::addition()), "new/z-link".to_owned()),
+    ];
+    for idx in 0..300 {
+        changes.push((Change::deletion(), format!("old/file-{idx:03}")));
+        changes.push((Change::addition(), format!("new/file-{idx:03}")));
+    }
+    for (change, location) in changes {
+        assert!(
+            tracker.try_push_change(change, location.as_str().into()).is_none(),
+            "all changes are tracked"
+        );
+    }
+
+    let (mut renames, mut additions) = (Vec::new(), Vec::new());
+    let out = util::assert_emit(&mut tracker, |dst, src| {
+        match src {
+            Some(src) => {
+                assert_eq!(src.kind, SourceKind::Rename, "each source is used only once");
+                renames.push((src.location.to_string(), dst.location.to_string()));
+            }
+            None => additions.push(dst.location.to_string()),
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+
+    let mut expected = vec![
+        ("old/file-050".to_owned(), "new/a/file-050".to_owned()),
+        ("old/file-000".to_owned(), "new/a/file-250".to_owned()),
+    ];
+    // The source with the same name is always used already, so the first unused one is next.
+    expected.extend((0..298).map(|idx| {
+        let src = if idx < 49 { idx + 1 } else { idx + 2 };
+        (format!("old/file-{src:03}"), format!("new/file-{idx:03}"))
+    }));
+    expected.extend([
+        ("old/a-link".to_owned(), "new/link".to_owned()),
+        ("old/z-link".to_owned(), "new/z-link".to_owned()),
+    ]);
+    assert_eq!(
+        renames, expected,
+        "a matching name wins among the first 100 unused sources of the same kind, or else the first of them. \
+         Those of another kind are passed over and remain available"
+    );
+    assert_eq!(
+        additions,
+        ["new/file-298", "new/file-299"],
+        "links with the same id are no source for files"
+    );
+    assert_eq!(out.num_similarity_checks, 0, "identical content needs no comparison");
+    Ok(())
+}
+
+#[test]
+fn large_similarity_matrices_score_like_small_ones() -> TestResult {
+    use std::fmt::Write;
+
+    let rewrites = Rewrites {
+        percentage: Some(0.5),
+        limit: 0,
+        ..Default::default()
+    };
+    let content = |file: usize, num_edits: usize| {
+        let mut out = String::new();
+        for line in 0..18 {
+            if line % 3 == 0 {
+                writeln!(out, "line {line} in all files")
+            } else if line / 3 < num_edits {
+                writeln!(out, "line {line} in edited file {file}")
+            } else {
+                writeln!(out, "line {line} in file {file}")
+            }
+            .expect("writing to strings never fails");
+        }
+        out
+    };
+    let renames = |files: std::ops::Range<usize>| -> TestResult<_> {
+        let blobs: Vec<_> = files
+            .flat_map(|file| {
+                [
+                    (Change::deletion(), format!("old/source-{file:02}"), content(file, 0)),
+                    (
+                        Change::addition(),
+                        format!("new/destination-{file:02}"),
+                        content(file, 1 + file % 3),
+                    ),
+                ]
+            })
+            .collect();
+        let mut tracker = util::new_tracker(rewrites);
+        let odb = util::add_retained_blobs(
+            &mut tracker,
+            blobs
+                .iter()
+                .map(|(change, location, data)| (*change, location.as_str(), data.as_str())),
+        )?;
+        let mut renames = Vec::new();
+        let out = util::assert_emit_with_objects(
+            &mut tracker,
+            |dst, src| {
+                let src = src.expect("each destination is an edited source");
+                renames.push((
+                    src.location.to_string(),
+                    dst.location.to_string(),
+                    src.similarity.map(Similarity::score),
+                ));
+                std::ops::ControlFlow::Continue(())
+            },
+            odb,
+        );
+        Ok((renames, out.num_similarity_checks))
+    };
+
+    let num_files = 34;
+    let (actual, num_similarity_checks) = renames(0..num_files)?;
+    assert_eq!(
+        num_similarity_checks,
+        num_files * num_files,
+        "there are enough comparisons to prepare each destination for all of them"
+    );
+    let mut expected = Vec::new();
+    for file in 0..num_files {
+        expected.extend(renames(file..file + 1)?.0);
+    }
+    assert_eq!(
+        actual, expected,
+        "comparing many files finds the same pairs and scores as comparing each pair on its own"
+    );
+    assert_eq!(
+        actual[..3],
+        [
+            ("old/source-00".into(), "new/destination-00".into(), Some(51_676)),
+            ("old/source-01".into(), "new/destination-01".into(), Some(44_000)),
+            ("old/source-02".into(), "new/destination-02".into(), Some(36_898)),
+        ],
+        "files outside of a pair only share every third line, and each edit lowers the score"
+    );
     Ok(())
 }
 

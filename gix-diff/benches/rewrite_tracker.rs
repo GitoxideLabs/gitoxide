@@ -15,7 +15,7 @@ use gix_object::{
 };
 
 const EXACT_RENAME_COUNTS: &[usize] = &[128, 1_024, 4_096];
-const AMBIGUOUS_IDENTICAL_COUNTS: &[usize] = &[16, 128, 512];
+const AMBIGUOUS_IDENTICAL_COUNTS: &[usize] = &[16, 128, 512, 4_096];
 const SIMILARITY_RENAME_COUNTS: &[usize] = &[16, 64, 128, 512];
 const EXHAUSTIVE_COPY_COUNTS: &[usize] = &[16, 128, 512];
 const DIRECTORY_COUNTS: &[usize] = &[128, 1_024, 4_096];

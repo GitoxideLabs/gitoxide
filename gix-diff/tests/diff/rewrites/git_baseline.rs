@@ -562,6 +562,7 @@ fn platform(root: &Path) -> gix_diff::blob::Platform {
 fn matching_reads_each_inexact_blob_once_and_skips_exact_payloads() -> TestResult {
     struct ReadOnce {
         blobs: [(gix_hash::ObjectId, crate::util::ObjectDb, gix_object::Header); 2],
+        num_header_lookups: std::cell::Cell<usize>,
     }
     impl gix_object::Find for ReadOnce {
         fn try_find<'a>(
@@ -586,6 +587,7 @@ fn matching_reads_each_inexact_blob_once_and_skips_exact_payloads() -> TestResul
     }
     impl gix_object::FindHeader for ReadOnce {
         fn try_header(&self, id: &gix_hash::oid) -> gix_error::Result<Option<gix_object::Header>> {
+            self.num_header_lookups.set(self.num_header_lookups.get() + 1);
             Ok(self
                 .blobs
                 .iter()
@@ -618,6 +620,7 @@ four
         };
         let objects = ReadOnce {
             blobs: [blob(before)?, blob(if exact { before } else { after })?],
+            num_header_lookups: Default::default(),
         };
         let mut tracker = Tracker::<Change>::new(renames(0.5));
         for (change, location) in [
@@ -660,6 +663,11 @@ four
                 .sum::<usize>(),
             if exact { 2 } else { 0 },
             "exact matching skips payloads; inexact matching reads each blob once without computing line statistics"
+        );
+        assert_eq!(
+            objects.num_header_lookups.get(),
+            if exact { 0 } else { 2 },
+            "inexact matching needs the size of each blob once, before reading it"
         );
     }
     Ok(())

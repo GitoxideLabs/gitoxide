@@ -1,6 +1,7 @@
-use std::collections::HashMap;
-
 pub(crate) const MAX_SCORE: u16 = super::Similarity::MAX_SCORE;
+
+/// The number of values a span hash can have.
+const NUM_HASHES: usize = 107_927;
 
 /// An order-independent byte-span signature for Git-style rename/copy similarity (`diffcore-delta.c`).
 ///
@@ -26,8 +27,9 @@ pub(crate) const MAX_SCORE: u16 = super::Similarity::MAX_SCORE;
 /// This byte-count histogram is distinct from the Histogram *diff algorithm*, which finds an ordered
 /// sequence of changes.
 ///
-/// For `n` input bytes and `k` distinct hashes, construction takes expected `O(n + k log k)` time and
-/// `O(k)` space. Comparing signatures takes linear time in their combined number of distinct hashes.
+/// For `n` input bytes in `s` spans, construction takes `O(n + s log s)` time. It needs `O(s)` space, yet
+/// never more than for twice the number of possible hashes, and keeps one entry per distinct hash.
+/// Comparing signatures takes linear time in their combined number of distinct hashes.
 #[derive(Debug)]
 pub(crate) struct Signature {
     size: usize,
@@ -36,10 +38,14 @@ pub(crate) struct Signature {
 
 impl Signature {
     pub(crate) fn new(data: &[u8], is_binary: bool) -> Self {
-        let mut counts = HashMap::<u32, usize>::new();
+        let mut spans = Vec::new();
         let mut add_span = |first: u32, second: u32, len| {
-            let hash = first.wrapping_add(second.wrapping_mul(0x61)) % 107_927;
-            *counts.entry(hash).or_default() += len;
+            let hash = first.wrapping_add(second.wrapping_mul(0x61)) % NUM_HASHES as u32;
+            spans.push((hash, len));
+            // Let the number of hashes bound the memory needed for huge inputs, not their number of spans.
+            if spans.len() == 2 * NUM_HASHES {
+                merge_equal_hashes(&mut spans);
+            }
         };
         let (mut first, mut second) = (0u32, 0u32);
         let mut len = 0;
@@ -61,8 +67,8 @@ impl Signature {
         if len != 0 {
             add_span(first, second, len);
         }
-        let mut spans: Vec<_> = counts.into_iter().collect();
-        spans.sort_unstable_by_key(|&(hash, _)| hash);
+        merge_equal_hashes(&mut spans);
+        spans.shrink_to_fit();
         Signature {
             size: data.len(),
             spans,
@@ -106,16 +112,91 @@ impl Signature {
                 destination = destinations.next();
             }
         }
-        match (copied as u64).checked_mul(u64::from(MAX_SCORE)) {
-            Some(scaled) => (scaled / max_size as u64) as u16,
-            None => ((copied as u128 * u128::from(MAX_SCORE)) / max_size as u128) as u16,
+        score(copied, max_size)
+    }
+}
+
+/// The byte counts of a [`Signature`] by span hash, to compare that signature to many others.
+///
+/// Looking up the spans of another signature here is cheaper than walking both sorted span lists with
+/// comparisons that are hard to predict. A bitset small enough for the L1 cache tells which `counts`
+/// are valid. Thus runs of spans without a counterpart, which are common when comparing unrelated files,
+/// don't access `counts` at all, and `counts` never has to be cleared either.
+#[derive(Default)]
+pub(crate) struct SpanCounts {
+    size: usize,
+    present: Vec<u64>,
+    dirty_words: Vec<usize>,
+    counts: Vec<usize>,
+}
+
+impl SpanCounts {
+    /// Replace the previous counts with those of `signature`.
+    pub(crate) fn assign(&mut self, signature: &Signature) {
+        self.size = signature.size;
+        self.present.resize(NUM_HASHES.div_ceil(64), 0);
+        self.counts.resize(NUM_HASHES, 0);
+        // Most small inputs set only a handful of words. Don't clear the entire bitset for each one.
+        for word in self.dirty_words.drain(..) {
+            self.present[word] = 0;
         }
+        for &(hash, count) in &signature.spans {
+            let word = hash as usize / 64;
+            if self.present[word] == 0 {
+                self.dirty_words.push(word);
+            }
+            self.present[word] |= 1 << (hash % 64);
+            self.counts[hash as usize] = count;
+        }
+    }
+
+    /// Return the [similarity](Signature::similarity()) of `other` and the [assigned](Self::assign()) signature.
+    pub(crate) fn similarity(&self, other: &Signature) -> u16 {
+        let max_size = self.size.max(other.size);
+        if max_size == 0 {
+            return 0;
+        }
+        let mut copied = 0;
+        for spans in other.spans.chunks(8) {
+            // Rule out multiple spans at once, with a single branch that is easy to predict.
+            if spans.iter().fold(0, |any, &(hash, _)| any | self.is_present(hash)) == 0 {
+                continue;
+            }
+            for &(hash, count) in spans {
+                // The counts of absent hashes are stale, so they must not contribute.
+                copied += count.min(self.counts[hash as usize]) * self.is_present(hash) as usize;
+            }
+        }
+        score(copied, max_size)
+    }
+
+    fn is_present(&self, hash: u32) -> u64 {
+        self.present[hash as usize / 64] >> (hash % 64) & 1
+    }
+}
+
+/// Sort `spans` by hash and add up the byte counts of those with the same hash.
+fn merge_equal_hashes(spans: &mut Vec<(u32, usize)>) {
+    spans.sort_unstable_by_key(|&(hash, _)| hash);
+    spans.dedup_by(|span, previous| {
+        let has_same_hash = span.0 == previous.0;
+        if has_same_hash {
+            previous.1 += span.1;
+        }
+        has_same_hash
+    });
+}
+
+fn score(copied: usize, max_size: usize) -> u16 {
+    match (copied as u64).checked_mul(u64::from(MAX_SCORE)) {
+        Some(scaled) => (scaled / max_size as u64) as u16,
+        None => ((copied as u128 * u128::from(MAX_SCORE)) / max_size as u128) as u16,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_SCORE, Signature};
+    use super::{MAX_SCORE, NUM_HASHES, Signature, SpanCounts};
 
     #[test]
     fn span_order_does_not_affect_similarity() -> gix_error::TestResult {
@@ -229,6 +310,7 @@ other
                 spans,
             }
         };
+        let mut destination_counts = SpanCounts::default();
         for source_mask in 0..16 {
             let source = signature(&[(1, 3), (3, 7), (7, 11), (9, 19)], source_mask);
             for destination_mask in 0..16 {
@@ -255,8 +337,84 @@ other
                     (expected, expected),
                     "all empty, equal, interleaved and disjoint subsets agree for {source_mask}/{destination_mask}"
                 );
+                destination_counts.assign(&destination);
+                assert_eq!(
+                    destination_counts.similarity(&source),
+                    expected,
+                    "counts of previously assigned subsets don't affect {source_mask}/{destination_mask}"
+                );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn span_counts_score_like_signatures() -> gix_error::TestResult {
+        let signature = |lines: &mut dyn Iterator<Item = usize>, eol: &str, is_binary| {
+            let data = lines
+                .map(|line| format!("line {line}{eol}"))
+                .collect::<Vec<_>>()
+                .concat();
+            Signature::new(data.as_bytes(), is_binary)
+        };
+        let signatures = [
+            signature(&mut (0..0), "\n", false),
+            signature(&mut (0..1), "\n", false),
+            signature(&mut (0..8), "\n", false),
+            signature(&mut (0..9), "\n", false),
+            signature(&mut (0..40), "\n", false),
+            signature(&mut (0..40), "\r\n", false),
+            signature(&mut (0..40), "\r\n", true),
+            signature(&mut (0..40).step_by(2), "\n", false),
+            signature(&mut (1..40).step_by(9), "\n", false),
+            signature(&mut (15..17), "\n", false),
+            signature(&mut (30..60), "\n", false),
+            signature(&mut (0..40).chain(0..40), "\n", false),
+            Signature {
+                size: 2,
+                spans: vec![(0, 1), (NUM_HASHES as u32 - 1, 1)],
+            },
+        ];
+        let mut destination_counts = SpanCounts::default();
+        let mut scores = std::collections::BTreeSet::new();
+        for destination in &signatures {
+            destination_counts.assign(destination);
+            for source in &signatures {
+                let score = source.similarity(destination);
+                assert_eq!(
+                    destination_counts.similarity(source),
+                    score,
+                    "matching spans are found wherever they are among the {} spans of the source",
+                    source.spans.len()
+                );
+                scores.insert(score);
+            }
+        }
+        assert!(
+            scores.len() > 20,
+            "the signatures overlap in many different ways: {scores:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn spans_of_huge_inputs_are_merged_early() -> gix_error::TestResult {
+        let lines = (0..1000).map(|line| format!("{line}\n")).collect::<Vec<_>>().concat();
+        let repeats = 2 * NUM_HASHES / 1000 + 10;
+        let once = Signature::new(lines.as_bytes(), false);
+        let repeated = Signature::new(lines.repeat(repeats).as_bytes(), false);
+        assert!(
+            once.spans.len() > 900,
+            "nearly all lines have their own hash, so merging them is observable"
+        );
+        assert_eq!(
+            repeated.spans,
+            once.spans
+                .iter()
+                .map(|&(hash, count)| (hash, count * repeats))
+                .collect::<Vec<_>>(),
+            "byte counts are complete even if there are more spans than are kept before merging those with equal hashes"
+        );
         Ok(())
     }
 
@@ -264,6 +422,7 @@ other
     #[cfg(target_pointer_width = "64")]
     fn large_counts_keep_integer_precision_and_do_not_overflow() -> gix_error::TestResult {
         let boundary = usize::MAX / usize::from(MAX_SCORE);
+        let mut destination_counts = SpanCounts::default();
         for copied in [1, boundary - 1, boundary, boundary + 1, usize::MAX - 1, usize::MAX] {
             let source = Signature {
                 size: copied,
@@ -282,6 +441,12 @@ other
                     source.similarity(&destination),
                     expected,
                     "scoring {copied} copied bytes out of {size} uses exact integer arithmetic"
+                );
+                destination_counts.assign(&destination);
+                assert_eq!(
+                    destination_counts.similarity(&source),
+                    expected,
+                    "span counts score {copied} copied bytes out of {size} with the same arithmetic"
                 );
             }
         }

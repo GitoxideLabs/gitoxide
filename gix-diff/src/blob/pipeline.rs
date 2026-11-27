@@ -253,7 +253,7 @@ impl Pipeline {
             .as_bstr()
             .and_then(|name| self.drivers.binary_search_by(|d| d.name.as_bstr().cmp(name)).ok());
         let driver = driver_index.map(|idx| &self.drivers[idx]);
-        let mut is_binary = if let Some(driver) = driver {
+        let is_binary = if let Some(driver) = driver {
             driver
                 .is_binary
                 .map(|is_binary| is_binary && (for_renames || driver.binary_to_text_command.is_none()))
@@ -398,19 +398,17 @@ impl Pipeline {
             }
             None => {
                 let data = if let Some(id) = id {
-                    let header = objects
-                        .try_header(id)
-                        .or_raise(|| message!("Could not find object {id}"))?
-                        .ok_or_else(|| message!("An object with id {id} could not be found").not_found())
-                        .or_error()?;
-                    if !for_renames
-                        && is_binary.is_none()
-                        && self.options.large_file_threshold_bytes > 0
-                        && header.size > self.options.large_file_threshold_bytes
+                    // Only look up the header if its size can make reading the object unnecessary.
+                    let need_size_only = is_binary == Some(true);
+                    let data = if !for_renames
+                        && (need_size_only || (is_binary.is_none() && self.options.large_file_threshold_bytes > 0))
+                        && let header = objects
+                            .try_header(id)
+                            .or_raise(|| message!("Could not find object {id}"))?
+                            .ok_or_else(|| message!("An object with id {id} could not be found").not_found())
+                            .or_error()?
+                        && (need_size_only || header.size > self.options.large_file_threshold_bytes)
                     {
-                        is_binary = Some(true);
-                    }
-                    let data = if !for_renames && is_binary == Some(true) {
                         Data::Binary { size: header.size }
                     } else {
                         objects

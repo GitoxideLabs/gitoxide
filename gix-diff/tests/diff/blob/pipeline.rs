@@ -286,6 +286,103 @@ pub(crate) mod convert_to_diffable {
     }
 
     #[test]
+    fn object_headers_are_only_looked_up_if_their_size_matters() -> TestResult {
+        struct CountLookups {
+            db: crate::util::ObjectDb,
+            num_headers: std::cell::Cell<usize>,
+            num_objects: std::cell::Cell<usize>,
+        }
+        impl gix_object::Find for CountLookups {
+            fn try_find<'a>(
+                &self,
+                id: &gix_hash::oid,
+                buffer: &'a mut Vec<u8>,
+            ) -> gix_error::Result<Option<gix_object::Data<'a>>> {
+                self.num_objects.set(self.num_objects.get() + 1);
+                self.db.try_find(id, buffer)
+            }
+        }
+        impl gix_object::FindHeader for CountLookups {
+            fn try_header(&self, id: &gix_hash::oid) -> gix_error::Result<Option<gix_object::Header>> {
+                self.num_headers.set(self.num_headers.get() + 1);
+                self.db.try_header(id)
+            }
+        }
+
+        let root = crate::scripted_fixture_read_only("make_blob_repo.sh")?;
+        let mut attributes = crate::blob::new_attributes_stack(&root);
+        let db = CountLookups {
+            db: object_db(),
+            num_headers: Default::default(),
+            num_objects: Default::default(),
+        };
+        let blob_id = insert(&db.db, "text\n")?;
+        let missing_blob_id =
+            gix_object::compute_hash(gix_testtools::object_hash(), gix_object::Kind::Blob, b"missing")?;
+        let binary = pipeline::Data::Binary { size: 5 };
+        let text = pipeline::Data::Buffer { is_derived: false };
+        let mut buf = Vec::new();
+        for (large_file_threshold_bytes, path, expected_data, expected_lookups) in [
+            // Without a size limit, the object is read right away.
+            (0, "e-no-attr", text, (0, 1)),
+            // The object is read as its header says it is small enough.
+            (5, "e-no-attr", text, (1, 1)),
+            // Objects that are too large are never read.
+            (4, "e-no-attr", binary, (1, 0)),
+            // Binary objects only need their size, however small they are.
+            (0, "unset", binary, (1, 0)),
+            (5, "unset", binary, (1, 0)),
+            // Objects that a driver declares as text are read whatever their size.
+            (4, "b", text, (0, 1)),
+        ] {
+            let mut filter = gix_diff::blob::Pipeline::new(
+                WorktreeRoots::default(),
+                gix_filter::Pipeline::new(Default::default(), gix_testtools::object_hash(), Default::default()),
+                vec![gix_diff::blob::Driver {
+                    name: "b".into(),
+                    is_binary: Some(false),
+                    ..Default::default()
+                }],
+                Options {
+                    large_file_threshold_bytes,
+                    ..default_options()
+                },
+            );
+            let entry = attributes.at_entry(path, None, &gix_object::find::Never)?;
+            for (blob_id, is_missing) in [(blob_id, false), (missing_blob_id, true)] {
+                db.num_headers.set(0);
+                db.num_objects.set(0);
+                let res = filter.convert_to_diffable(
+                    Some(&blob_id),
+                    EntryKind::Blob,
+                    path.into(),
+                    ResourceKind::OldOrSource,
+                    &mut |_, out| {
+                        let _ = entry.matching_attributes(out);
+                    },
+                    &db,
+                    pipeline::Mode::ToGit,
+                    &mut buf,
+                );
+                let actual_lookups = (db.num_headers.get(), db.num_objects.get());
+                let case = format!("'{path}' with a limit of {large_file_threshold_bytes} bytes");
+                if is_missing {
+                    assert!(
+                        res.expect_err("the object is missing").is_not_found(),
+                        "{case}: missing objects are reported as such by either kind of lookup"
+                    );
+                    let first_lookup = if expected_lookups.0 == 1 { (1, 0) } else { (0, 1) };
+                    assert_eq!(actual_lookups, first_lookup, "{case}: the first lookup fails");
+                } else {
+                    assert_eq!(res?.data, Some(expected_data), "{case}");
+                    assert_eq!(actual_lookups, expected_lookups, "{case}: (headers, objects)");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn non_existing() -> TestResult {
         let tmp = gix_testtools::tempfile::TempDir::new()?;
         let mut filter = gix_diff::blob::Pipeline::new(
