@@ -410,6 +410,66 @@ fn pathological_recursive_globstar_matches_at_various_depths() {
     }
 }
 
+#[test]
+fn many_recursive_globs_fail_without_exponential_runtime() {
+    // Like in Git, each `**/a/` used to multiply the time it takes to see that the last component differs by 1.6.
+    let pattern = pat(format!("{}b", "**/a/".repeat(48)).as_str());
+    let dirs = "a/".repeat(50);
+    for case in [Case::Sensitive, Case::Fold] {
+        assert!(
+            !match_file(&pattern, format!("{dirs}c").as_str(), case),
+            "the mismatch is found without trying all ways to distribute the directories"
+        );
+        assert!(
+            match_file(&pattern, format!("{dirs}b").as_str(), case),
+            "more directories than needed are still matched by `**/`"
+        );
+    }
+
+    let pattern = pat(format!("{}b", "**/a/".repeat(128)).as_str());
+    assert!(
+        !match_file(&pattern, format!("{}b", "a/".repeat(128)).as_str(), Case::Sensitive),
+        "the recursion limit prevents the match, and running into it stops all attempts"
+    );
+}
+
+#[test]
+fn shortcuts_agree_with_wildmatch() {
+    use gix_glob::wildmatch::Mode;
+    let patterns = [
+        "*", "**", "*.rs", "*b/c.rs", "*B", "a*", "a**", "a*b", "A*B", "a**b", "a/*", "a/**", "a/*.rs", "a/*b",
+        "a**/b", "a/**/b", "a/**b", "a?*", "a[/b]*", r"a\**", r"a\*",
+    ];
+    let values = [
+        "", "a", "b", "ab", "AB", "axb", "a*", "a/", "a/b", "A/B", "a/xb", "a/x/b", "ax/b", "a/b/c.rs", "ab/c.rs",
+        "a/c.rs", "c.rs",
+    ];
+    for pattern in patterns {
+        let parsed = pat(pattern);
+        assert_eq!(parsed.text, pattern, "the pattern is used as is");
+        for value in values {
+            for mode in [
+                Mode::empty(),
+                Mode::IGNORE_CASE,
+                Mode::NO_MATCH_SLASH_LITERAL,
+                Mode::NO_MATCH_SLASH_LITERAL | Mode::IGNORE_CASE,
+            ] {
+                assert_eq!(
+                    parsed.matches(value.into(), mode),
+                    gix_glob::wildmatch(pattern.into(), value.into(), mode),
+                    "{pattern:?} on {value:?} with {mode:?}: shortcuts must not change the result"
+                );
+            }
+        }
+    }
+    for case in [Case::Sensitive, Case::Fold] {
+        assert!(
+            !match_file(&pat("foo**/bar"), "foo/x/bar", case),
+            "non-leading `**` behaves like `*` and does not match across path separators"
+        );
+    }
+}
+
 fn pat<'a>(pattern: impl Into<&'a BStr>) -> gix_glob::Pattern {
     gix_glob::Pattern::from_bytes(pattern.into()).expect("parsing works")
 }
