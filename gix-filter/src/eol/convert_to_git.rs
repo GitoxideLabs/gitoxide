@@ -38,7 +38,7 @@ pub(crate) mod function {
     use crate::{
         clear_and_set_capacity,
         eol::{
-            AttributesDigest, Stats,
+            AttributesDigest, Mode, Stats,
             convert_to_git::{IndexObjectFn, Options, RoundTripCheck},
         },
     };
@@ -65,6 +65,14 @@ pub(crate) mod function {
         use gix_error::{ResultExt, message};
 
         if digest == AttributesDigest::Binary || src.is_empty() {
+            return Ok(false);
+        }
+        // Without CRLF there is nothing to convert, and only a checkout that adds them could fail to round-trip.
+        if (round_trip_check.is_none() || digest.to_eol(config) != Some(Mode::CrLf)) && src.find_byte(b'\r').is_none() {
+            return Ok(false);
+        }
+        // When detecting text, a null byte early on is the fastest way to tell that it's binary and thus never converted.
+        if digest.is_auto_text() && src[..src.len().min(8000)].find_byte(0).is_some() {
             return Ok(false);
         }
 
@@ -148,8 +156,9 @@ pub(crate) mod function {
         }
 
         clear_and_set_capacity(buf, src.len() - stats.crlf).or_raise(|| message("Could not allocate buffer"))?;
-        if stats.lone_cr == 0 {
-            buf.extend(src.iter().filter(|b| **b != b'\r'));
+        if stats.crlf < src.len() / 16 {
+            // Lines are long enough for searching their endings to be faster than looking at each byte.
+            src.replace_into("\r\n", "\n", buf);
         } else {
             let mut bytes = src.iter().peekable();
             while let Some(b) = bytes.next() {
