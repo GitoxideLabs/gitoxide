@@ -253,11 +253,17 @@ fn changed_and_untracked() {
 #[cfg(unix)]
 #[test]
 fn unreadable_untracked() {
-    let expectations_with_dirwalk = [Expectation::DirwalkEntry {
-        rela_path: "unreadable",
-        status: gix_dir::entry::Status::Untracked,
-        disk_kind: Some(gix_dir::entry::Kind::File),
-    }];
+    let expectations_with_dirwalk = [
+        Expectation::Modification {
+            rela_path: "tracked",
+            status: Change::Removed.into(),
+        },
+        Expectation::DirwalkEntry {
+            rela_path: "unreadable",
+            status: gix_dir::entry::Status::Untracked,
+            disk_kind: Some(gix_dir::entry::Kind::File),
+        },
+    ];
     let out = fixture_filtered_detailed(
         "unreadable_untracked.sh",
         "",
@@ -275,7 +281,7 @@ fn unreadable_untracked() {
             read_dir_calls: 1,
             read_dir_errors: 0,
             returned_entries: 1,
-            seen_entries: 3,
+            seen_entries: 2,
         }
     );
 }
@@ -320,6 +326,60 @@ fn untracked_file_changed_after_open(process: &'static str) -> gix_testtools::Te
     Ok(())
 }
 
+#[test]
+fn untracked_hashing_depends_on_the_requested_rewrite_sources() {
+    use CopySource::{FromSetOfModifiedFiles, FromSetOfModifiedFilesAndAllSources};
+
+    let untracked = Expectation::DirwalkEntry {
+        rela_path: "untracked",
+        status: gix_dir::entry::Status::Untracked,
+        disk_kind: Some(gix_dir::entry::Kind::File),
+    };
+    let modified = Expectation::Modification {
+        rela_path: "tracked",
+        status: EntryStatus::Change(Change::Modification {
+            executable_bit_changed: false,
+            content_change: Some(()),
+            set_entry_stat_size_zero: false,
+        }),
+    };
+    // Only identical files are rewrites, so the untracked file is read for nothing but its hash.
+    let status = |name: &str, pathspecs: &[&str], expected: &[Expectation<'_>], copy_source: Option<CopySource>| {
+        try_fixture_filtered_detailed(
+            "status_untracked_unhashable.sh",
+            name,
+            pathspecs,
+            expected,
+            Some(gix_diff::Rewrites {
+                copies: copy_source.map(|source| gix_diff::rewrites::Copies {
+                    source,
+                    percentage: None,
+                }),
+                percentage: None,
+                ..Default::default()
+            }),
+            Some(Default::default()),
+            Fixture::ReadOnly,
+        )
+    };
+
+    status("modified", &[], &[modified, untracked.clone()], None)
+        .expect("a modified file can't be the source of a rename, so the untracked file isn't hashed");
+    status("removed", &[], &[], None)
+        .expect_err("a deleted file can be the source of a rename, so the untracked file is hashed");
+    status("modified", &[], &[], Some(FromSetOfModifiedFiles))
+        .expect_err("a modified file can be the source of a copy, so the untracked file is hashed");
+    status("modified", &["untracked"], &[untracked], Some(FromSetOfModifiedFiles))
+        .expect("the pathspec excludes the modified file, so the untracked file isn't hashed");
+    status(
+        "modified",
+        &["untracked"],
+        &[],
+        Some(FromSetOfModifiedFilesAndAllSources),
+    )
+    .expect_err("requesting all copy sources keeps hashing eager even though the pathspec excludes the modification");
+}
+
 enum Fixture {
     ReadOnly,
     ReadOnlyNeedsArchive,
@@ -337,6 +397,19 @@ fn fixture_filtered_detailed(
     dirwalk: Option<gix_dir::walk::Options>,
     fixture: Fixture,
 ) -> Outcome {
+    try_fixture_filtered_detailed(script, subdir, pathspecs, expected, rewrites, dirwalk, fixture)
+        .expect("status works")
+}
+
+fn try_fixture_filtered_detailed(
+    script: &str,
+    subdir: &str,
+    pathspecs: &[&str],
+    expected: &[Expectation<'_>],
+    rewrites: Option<gix_diff::Rewrites>,
+    dirwalk: Option<gix_dir::walk::Options>,
+    fixture: Fixture,
+) -> gix_error::Result<Outcome> {
     fn cleanup(mut out: Outcome) -> Outcome {
         out.tracked_file_modification.worktree_bytes = 0;
         out.tracked_file_modification.worktree_files_read = 0;
@@ -455,13 +528,12 @@ fn fixture_filtered_detailed(
         &mut gix_utils::progress::Discard,
         context,
         options,
-    )
-    .unwrap();
+    )?;
 
     let actual = records_to_expectations(&recorder.records);
     assert_eq!(actual, expected);
     assert_summary(&recorder.records, expected);
-    cleanup(outcome)
+    Ok(cleanup(outcome))
 }
 
 fn assert_summary(entries: &[Entry<(), ()>], expected: &[Expectation]) {

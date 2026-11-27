@@ -288,6 +288,10 @@ pub struct Options<'a> {
     /// Also note that when `Some(_)`, it will collect certain changes depending on the exact configuration, which typically increases
     /// the latency until the first entries are received. Note that some entries are never candidates for renames, which means
     /// they are forwarded to the caller right away.
+    /// Files found by the directory walk are not hashed for rewrites until the index comparison reports a deletion,
+    /// or any change if copies are tracked. Requesting
+    /// [all copy sources](gix_diff::rewrites::CopySource::FromSetOfModifiedFilesAndAllSources) keeps hashing eager
+    /// even without index changes.
     ///
     /// If `None`, no tracking will occur, which means that all output becomes visible to the delegate immediately.
     pub rewrites: Option<gix_diff::Rewrites>,

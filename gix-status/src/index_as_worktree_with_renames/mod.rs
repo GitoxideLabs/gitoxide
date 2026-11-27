@@ -10,11 +10,15 @@ pub(super) mod function {
     use std::{borrow::Cow, path::Path};
 
     use bstr::ByteSlice;
+    use gix_dir::entry::Kind;
     use gix_error::{ResultExt, message};
     use gix_worktree::stack::State;
 
     use crate::{
-        index_as_worktree::traits::{CompareBlobs, SubmoduleStatus},
+        index_as_worktree::{
+            Change, EntryStatus,
+            traits::{CompareBlobs, SubmoduleStatus},
+        },
         index_as_worktree_with_renames::{
             Context, Entry, Options, Outcome, RewriteSource, VisitEntry, function::rewrite::ModificationOrDirwalkEntry,
         },
@@ -189,7 +193,7 @@ pub(super) mod function {
                 Some((mut tracker, (mut filter, mut attrs))) => {
                     let mut entries_for_sorting = options.sorting.map(|_| Vec::new());
                     let mut buf = Vec::new();
-                    for event in rx {
+                    let mut track = |event: Event<'index, T, U>, hash: bool| -> Result<()> {
                         let (change, location) = match event {
                             Event::IndexEntry(record) => {
                                 let location = Cow::Borrowed(record.relative_path);
@@ -197,19 +201,24 @@ pub(super) mod function {
                             }
                             Event::DirEntry(entry, collapsed_directory_status) => {
                                 let location = Cow::Owned(entry.rela_path.clone());
+                                let id = if hash {
+                                    rewrite::calculate_worktree_id(
+                                        index.object_hash(),
+                                        worktree,
+                                        entry.disk_kind,
+                                        entry.rela_path.as_bstr(),
+                                        &mut filter,
+                                        &mut attrs,
+                                        &objects,
+                                        &mut buf,
+                                        ctx.should_interrupt,
+                                    )?
+                                } else {
+                                    None
+                                };
                                 (
                                     ModificationOrDirwalkEntry::DirwalkEntry {
-                                        id: rewrite::calculate_worktree_id(
-                                            index.object_hash(),
-                                            worktree,
-                                            entry.disk_kind,
-                                            entry.rela_path.as_bstr(),
-                                            &mut filter,
-                                            &mut attrs,
-                                            &objects,
-                                            &mut buf,
-                                            ctx.should_interrupt,
-                                        )?,
+                                        id,
                                         entry,
                                         collapsed_directory_status,
                                     },
@@ -222,6 +231,41 @@ pub(super) mod function {
                         } else if let Some(change) = tracker.try_push_change(change, location.as_ref()) {
                             collector.visit_entry(rewrite::change_to_entry(change, entries));
                         }
+                        Ok(())
+                    };
+
+                    // The hash of a worktree file only serves to find the tracked file it was renamed or copied from.
+                    // Thus, hold these files back until such a source shows up, and don't hash them if there is none.
+                    let copies = options.rewrites.and_then(|rewrites| rewrites.copies);
+                    // Keep hashing eager when all tracked files are requested as copy sources.
+                    let mut has_source = copies.is_some_and(|copies| {
+                        copies.source == gix_diff::rewrites::CopySource::FromSetOfModifiedFilesAndAllSources
+                    });
+                    let mut unhashed = Vec::new();
+                    for event in rx {
+                        match &event {
+                            Event::IndexEntry(record) => {
+                                // Renames have a deleted file as source, copies can have any changed file as well.
+                                has_source |=
+                                    copies.is_some() || matches!(record.status, EntryStatus::Change(Change::Removed));
+                            }
+                            Event::DirEntry(entry, _)
+                                if !has_source && matches!(entry.disk_kind, Some(Kind::File | Kind::Symlink)) =>
+                            {
+                                unhashed.push(event);
+                                continue;
+                            }
+                            Event::DirEntry(..) => {}
+                        }
+                        track(event, true)?;
+                        if has_source {
+                            for event in unhashed.drain(..) {
+                                track(event, true)?;
+                            }
+                        }
+                    }
+                    for event in unhashed {
+                        track(event, false)?;
                     }
 
                     let mut entries_for_sorting = entries_for_sorting.map(|mut v| {
