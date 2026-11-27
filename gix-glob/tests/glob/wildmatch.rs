@@ -291,6 +291,65 @@ fn corpus() {
 }
 
 #[test]
+fn recursive_globs_and_literal_suffixes() {
+    // Not part of t3070.sh, but in the same format and with the results of Git's `wildmatch()`.
+    let tests = [
+        (1u8, 1u8, 0u8, 0u8, "", "**/"),
+        (1, 1, 1, 1, "a/", "**/"),
+        (0, 0, 0, 0, "a", "**/"),
+        (1, 1, 0, 0, "", "**/*"),
+        (1, 1, 1, 1, "a/", "**/*"),
+        (1, 1, 0, 0, "", "**/**"),
+        (1, 1, 1, 1, "a/b", "**/**"),
+        (1, 1, 0, 0, "a/", "a/**/**"),
+        (1, 1, 0, 0, "b", "**/**/b"),
+        (0, 0, 0, 0, "xb", "**/**/b"),
+        // Failing on the first component must not hide a bracket match in a later directory.
+        (1, 1, 1, 1, "q/[/x", "**/[[::[]/x"),
+        (1, 1, 1, 1, "a/f]/x", r"**/[\a-[:foo:]]/x"),
+        (1, 1, 1, 1, "a//b", "a/**/b"),
+        (0, 0, 0, 0, "a/xb", "a/**/b"),
+        (0, 0, 0, 0, "a/b/c", "a/**/b"),
+        (1, 1, 0, 0, "/b", "**//b"),
+        (0, 0, 0, 0, "a/b", "**//b"),
+        (0, 0, 0, 0, "b", r"**\/b"),
+        (1, 1, 1, 1, "a/b", r"**\/b"),
+        (0, 0, 1, 1, "x/a/b", "**/a**"),
+        (1, 1, 1, 1, "x/ab", "**/a**"),
+        (1, 1, 1, 1, "a/b.c", "**/*.c"),
+        (0, 0, 0, 0, "a.c/b", "**/*.c"),
+        (1, 1, 0, 0, ".c", "**/*.c"),
+        (1, 1, 1, 1, "a/x/a/y.c", "**/a/*.c"),
+        (0, 0, 0, 0, "a/x/y.c", "**/a/*.c"),
+        (1, 1, 1, 1, "xa/b", "*a/b"),
+        (0, 0, 1, 1, "x/a/b", "*a/b"),
+        (0, 1, 0, 1, "a.c", "*.C"),
+        (0, 0, 0, 1, "x/a.c", "*.C"),
+        (0, 0, 0, 1, "A/bc", "a*C"),
+        (0, 1, 0, 1, "x/a/y/z.c", "**/A/**/*.C"),
+        (0, 0, 0, 0, "x/a/z.cc", "**/A/**/*.C"),
+    ];
+
+    for (path_match, path_imatch, glob_match, glob_imatch, text, pattern) in tests {
+        for (expected, mode) in [
+            (path_match, wildmatch::Mode::NO_MATCH_SLASH_LITERAL),
+            (
+                path_imatch,
+                wildmatch::Mode::NO_MATCH_SLASH_LITERAL | wildmatch::Mode::IGNORE_CASE,
+            ),
+            (glob_match, wildmatch::Mode::empty()),
+            (glob_imatch, wildmatch::Mode::IGNORE_CASE),
+        ] {
+            assert_eq!(
+                gix_glob::wildmatch(pattern.into(), text.into(), mode),
+                expected == 1,
+                "{pattern:?} on {text:?} with {mode:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn empty_pattern() {
     // The t3070.sh rows with an empty pattern, which the corpus can't carry as `Pattern::from_bytes()`
     // rejects it.
