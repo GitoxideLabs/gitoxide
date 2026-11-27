@@ -45,11 +45,32 @@ fn wildmatch(c: &mut Criterion) {
         b.iter(|| assert!(black_box(matches(&globstar, b"src/a/b/c/lib.rs".as_bstr()))));
     });
 
+    let suffix = Pattern::from_bytes(b"*.rs").expect("valid pattern");
+    group.bench_function("suffix non-match", |b| {
+        b.iter(|| assert!(black_box(!matches(&suffix, b"src/a/b/c/lib.md".as_bstr()))));
+    });
+
+    let prefix = Pattern::from_bytes(b"target/*").expect("valid pattern");
+    group.bench_function("prefix non-match", |b| {
+        b.iter(|| assert!(black_box(!matches(&prefix, b"target/debug/lib.o".as_bstr()))));
+    });
+
+    let globstar_suffix = Pattern::from_bytes(b"**/*.rs").expect("valid pattern");
+    group.bench_function("globstar suffix non-match", |b| {
+        b.iter(|| assert!(black_box(!matches(&globstar_suffix, b"src/a/b/c/lib.md".as_bstr()))));
+    });
+
     group.sample_size(10).measurement_time(Duration::from_secs(2));
     let pathological = Pattern::from_bytes(b"***/**/****/***/onfig").expect("valid pattern");
     let path = slash_rich_non_match(48);
     group.bench_function("globstar pathological non-match", |b| {
         b.iter(|| assert!(black_box(!matches(&pathological, path.as_bstr()))));
+    });
+
+    let many_globstars = Pattern::from_bytes(b"**/a/**/a/**/a/**/a/**/a/**/a/**/a/**/a/b").expect("valid pattern");
+    let path = b"a/a/a/a/a/a/a/a/a/a/a/a/c".as_bstr();
+    group.bench_function("many globstars non-match", |b| {
+        b.iter(|| assert!(black_box(!matches(&many_globstars, path))));
     });
 
     group.finish();

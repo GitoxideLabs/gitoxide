@@ -73,6 +73,13 @@ foo/** foo
 {**/src/**,foo} foo
 abc[/]def abc/def
 \ anything
+**/*.c a/b/x.cc
+a/**/*.c b/x.c
+a/*.c a/b/x.c
+**/b ab
+foo**/bar foo/x/bar
+[ab[:]] a
+[\a-[:alpha:]] a
 EOF
 
 while read -r pattern value; do
@@ -150,6 +157,15 @@ test/** test/one
 test/** test/one/two
 some/*/needle.txt some/one/needle.txt
 abc/def abc/def
+**/*.c a/b/x.c
+a/**/*.c a/x.c
+a/*.c a/x.c
+foo**/bar foo/bar
+foo**/bar foox/bar
+[ab[:] a
+[ab[:] [
+[[:alpha:][:digit] d
+[\a-[:alpha:]] a]
 EOF
 
 git config core.ignorecase true
@@ -162,6 +178,8 @@ aBcDeFg  aBcDeFg
 aBcDeFg  abcdefg
 aBcDeFg  ABCDEFG
 aBcDeFg  AbCdEfG
+**/*.C a/b/x.c
+A/*.c a/X.C
 EOF
 
 # Preserve whitespace-only paths, including newline, with NUL-delimited input and output.
