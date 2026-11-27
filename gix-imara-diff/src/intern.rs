@@ -49,6 +49,19 @@ pub trait TokenSource {
     /// This is used to pre-allocate memory for better performance. The estimate
     /// does not need to be exact.
     fn estimate_tokens(&self) -> u32;
+    /// Return the number of leading tokens shared with `before`, the remaining part of `self`,
+    /// and the number of trailing tokens shared with `before`. These three parts must reproduce the
+    /// tokens of `self` in order, and the two ranges in `before` must not overlap.
+    ///
+    /// [`InternedInput::new()`] can then reuse the interned tokens of `before` for the shared parts.
+    /// Override this if matching edges can be found more cheaply than interning their tokens;
+    /// they need not be the longest possible matches.
+    fn strip_common_edges(self, _before: &Self) -> (usize, Self, usize)
+    where
+        Self: Sized,
+    {
+        (0, self, 0)
+    }
 }
 
 /// Two lists of interned [tokens](Token) that a [`Diff`](crate::Diff) can be computed from.
@@ -104,7 +117,17 @@ impl<T: Eq + Hash> InternedInput<T> {
             interner: Interner::new(token_estimate_before + token_estimate_after),
         };
         res.update_before(before.tokenize());
-        res.update_after(after.tokenize());
+        // Looking for matching edges is more work than it saves for short token sequences.
+        let (prefix, middle, suffix) = if res.before.len() <= 8 {
+            (0, after, 0)
+        } else {
+            after.strip_common_edges(&before)
+        };
+        let (prefix, rest) = res.before.split_at(prefix);
+        res.after.extend_from_slice(prefix);
+        res.after
+            .extend(middle.tokenize().map(|token| res.interner.intern(token)));
+        res.after.extend_from_slice(&rest[rest.len() - suffix..]);
         res
     }
 

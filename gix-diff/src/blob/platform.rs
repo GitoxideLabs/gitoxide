@@ -164,6 +164,11 @@ pub mod resource {
             let len: usize = self.take(20).map(<[u8]>::len).sum();
             (self.0.len() * 20).checked_div(len).unwrap_or(100) as u32
         }
+
+        fn strip_common_edges(self, before: &Self) -> (usize, Self, usize) {
+            let (prefix, middle, suffix) = self.0.strip_common_edges(&before.0);
+            (prefix, Self(middle), suffix)
+        }
     }
 
     impl<'a> Resource<'a> {

@@ -987,3 +987,54 @@ fn new_platform(
     );
     Platform::new(Default::default(), filter, mode, attributes)
 }
+
+#[test]
+fn lines_without_terminator_share_tokens_of_common_edges() {
+    use gix_diff::blob::{InternedInput, TokenSource, platform::resource::ByteLinesWithoutTerminator};
+
+    for (before, after) in [
+        ("", ""),
+        ("a\n", "a\n"),
+        ("a\nb", "a\nb\n"),
+        ("a\nb", "a\nb\r\n"),
+        ("a\r\nb\nc\n", "a\nb\nc\n"),
+        ("a\nb\r\nc\n", "a\nb\nc\n"),
+        ("a\nb\nc\r\n", "a\nb\nc\n"),
+        ("a\nb\nc\r", "a\nb\nc\r\n"),
+        ("a\r\r\nb\n", "a\r\nb\n"),
+        ("a\nb\nc\n", "a\nx\ny\nc\n"),
+        ("a\r\nb\r\nc\r\n", "a\r\nc\r\n"),
+    ] {
+        for (before, after) in [(before, after), (after, before)] {
+            // Enough lines for the constructor to use its shared-edge path on these small edits.
+            let (before, after) = (
+                format!("{}{before}", "header\n".repeat(32)),
+                format!("{}{after}", "header\n".repeat(32)),
+            );
+            let (before, after) = (
+                ByteLinesWithoutTerminator::new(before.as_bytes()),
+                ByteLinesWithoutTerminator::new(after.as_bytes()),
+            );
+            let mut expected = InternedInput::default();
+            expected.update_before(before.tokenize());
+            expected.update_after(after.tokenize());
+
+            let actual = InternedInput::new(before, after);
+            assert_eq!(actual.before, expected.before, "the tokens of `before` are unchanged");
+            assert_eq!(actual.after, expected.after, "the tokens of `after` are unchanged");
+            assert_eq!(
+                actual.interner.num_tokens(),
+                expected.interner.num_tokens(),
+                "lines that only differ by their terminator are still the same token"
+            );
+        }
+    }
+
+    let (prefix, middle, suffix) = ByteLinesWithoutTerminator::new(b"a\nb\r\nc\n")
+        .strip_common_edges(&ByteLinesWithoutTerminator::new(b"a\nb\nc\n"));
+    assert_eq!(
+        (prefix, middle.collect::<Vec<_>>(), suffix),
+        (1, vec![b"b".as_slice()], 1),
+        "edges are determined by comparing bytes, hence equal lines with different terminators remain in the middle"
+    );
+}

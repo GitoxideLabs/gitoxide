@@ -967,3 +967,171 @@ fn git_hunk_range(range: &str) -> gix_testtools::TestResult<std::ops::Range<u32>
     let start = start - u32::from(len != 0);
     Ok(start..start + len)
 }
+
+mod common_edges {
+    use std::{cell::Cell, fmt::Debug, hash::Hash};
+
+    use gix_imara_diff::{
+        InternedInput, Interner, Token, TokenSource,
+        sources::{bstr_lines, byte_lines, lines},
+    };
+    use gix_object::bstr::ByteSlice;
+
+    #[test]
+    fn of_lines_are_as_long_as_possible_and_never_split_a_line() {
+        for (before, after, expected) in [
+            ("", "", (0, "", 0)),
+            ("a\n", "", (0, "", 0)),
+            ("a\nb\n", "a\nb\n", (2, "", 0)),
+            ("a\nb", "a\nb", (1, "", 1)),
+            ("a\nb", "a\nb\n", (1, "b\n", 0)),
+            ("a\nb\nc\n", "a\nx\nc\n", (1, "x\n", 1)),
+            ("a\nbb\nc", "a\nxb\nc", (1, "xb\n", 1)),
+            ("ab1\ncd\n", "ab2\ncd\n", (0, "ab2\n", 1)),
+            ("a\r\nb\r\n", "a\nb\r\n", (0, "a\n", 1)),
+            ("b\nc\n", "a\nb\nc\n", (0, "a\n", 2)),
+            ("b\nc\n", "ab\nc\n", (0, "ab\n", 1)),
+            ("a\nb\n", "a\nb\na\nb\n", (2, "a\nb\n", 0)),
+            ("a\n\nb\n", "a\n\n\nb\n", (2, "\n", 1)),
+            ("a\nb\n", "c\nd\n", (0, "c\nd\n", 0)),
+        ] {
+            assert_eq!(
+                after.strip_common_edges(&before),
+                expected,
+                "{before:?} and {after:?} share all lines at their start and end, but nothing else"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_lines_spanning_many_chunks_include_an_unterminated_last_line() {
+        let (start, end) = ("s\n".repeat(2500), "e\n".repeat(2000) + "end");
+        let (before, after) = (format!("{start}before\n{end}"), format!("{start}after\n{end}"));
+        assert_eq!(
+            after.as_str().strip_common_edges(&before.as_str()),
+            (2500, "after\n", 2001),
+            "the common edges cover both whole chunks and partial chunks"
+        );
+    }
+
+    #[test]
+    fn of_all_line_sources_yield_the_same_tokens_as_tokenizing_everything() {
+        let text = "fn main() {\n    let crab = \"🦀\";\r\n\r\n    println!(\"{crab}\");\n}\n\n// é\n"
+            .repeat(3)
+            .into_bytes();
+        let mut binary = text.clone();
+        binary.extend_from_slice(b"\0\xff\n\xfe trailing");
+        // Edit every byte, including line terminators and individual bytes of multi-byte characters.
+        for before in [text, binary] {
+            assert_same_tokens(&before, &before);
+            for pos in 0..before.len() {
+                let mut replaced = before.clone();
+                replaced[pos] = if before[pos] == b'\n' { b'x' } else { b'\n' };
+                let mut removed = before.clone();
+                removed.remove(pos);
+                for after in [replaced, removed, before[..pos].to_vec(), before[pos..].to_vec()] {
+                    assert_same_tokens(&before, &after);
+                    assert_same_tokens(&after, &before);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sizing_a_local_edit_uses_whole_file_line_lengths() {
+        let header = ("h".repeat(128) + "\n").repeat(20);
+        let before = format!("{header}old");
+        let after = format!("{header}{}{}", "s\n".repeat(20), "x".repeat(32 * 1024));
+        let input = InternedInput::new(before.as_str(), after.as_str());
+        assert!(
+            input.after.capacity() < 1024,
+            "sampling only the short inserted lines sizes the entire long line as thousands of tokens"
+        );
+    }
+
+    #[test]
+    fn are_only_tokenized_once() {
+        let tokenized = Cell::new(0);
+        let source = |text| CountedLines {
+            text,
+            tokenized: &tokenized,
+        };
+        let prefix = "a\n".repeat(32);
+        let (before, after) = (format!("{prefix}b\nc\nd\nd"), format!("{prefix}x\nd\nd"));
+        let input = InternedInput::new(source(&before), source(&after));
+        assert_eq!(
+            &input.after[32..],
+            [5, 3, 4].map(Token).as_slice(),
+            "the new token follows all the tokens first seen in `before`"
+        );
+        assert_eq!(
+            tokenized.get(),
+            input.before.len() + 1,
+            "of `after`, only what differs from `before` is tokenized"
+        );
+    }
+
+    struct CountedLines<'a> {
+        text: &'a str,
+        tokenized: &'a Cell<usize>,
+    }
+
+    impl<'a> TokenSource for CountedLines<'a> {
+        type Token = &'a str;
+        type Tokenizer = Box<dyn Iterator<Item = &'a str> + 'a>;
+
+        fn tokenize(&self) -> Self::Tokenizer {
+            let count = self.tokenized;
+            Box::new(lines(self.text).inspect(move |_| count.set(count.get() + 1)))
+        }
+
+        fn estimate_tokens(&self) -> u32 {
+            0
+        }
+
+        fn strip_common_edges(self, before: &Self) -> (usize, Self, usize) {
+            let (prefix, text, suffix) = self.text.strip_common_edges(&before.text);
+            (prefix, Self { text, ..self }, suffix)
+        }
+    }
+
+    fn assert_same_tokens(before: &[u8], after: &[u8]) {
+        assert_same_tokens_of(before, after);
+        assert_same_tokens_of(byte_lines(before), byte_lines(after));
+        assert_same_tokens_of(before.as_bstr(), after.as_bstr());
+        assert_same_tokens_of(bstr_lines(before.as_bstr()), bstr_lines(after.as_bstr()));
+        if let (Ok(before), Ok(after)) = (std::str::from_utf8(before), std::str::from_utf8(after)) {
+            assert_same_tokens_of(before, after);
+            assert_same_tokens_of(lines(before), lines(after));
+        }
+    }
+
+    fn assert_same_tokens_of<S>(before: S, after: S)
+    where
+        S: TokenSource,
+        S::Token: Hash + Eq + Debug,
+    {
+        let mut expected = InternedInput {
+            before: Vec::new(),
+            after: Vec::new(),
+            interner: Interner::new(0),
+        };
+        expected.update_before(before.tokenize());
+        expected.update_after(after.tokenize());
+
+        let actual = InternedInput::new(before, after);
+        assert_eq!(actual.before, expected.before, "the tokens of `before` are unchanged");
+        assert_eq!(actual.after, expected.after, "the tokens of `after` are unchanged");
+        assert_eq!(
+            actual.interner.num_tokens(),
+            expected.interner.num_tokens(),
+            "no token is interned more than once"
+        );
+        for token in (0..expected.interner.num_tokens()).map(Token) {
+            assert_eq!(
+                actual.interner[token], expected.interner[token],
+                "tokens are interned in the same order"
+            );
+        }
+    }
+}

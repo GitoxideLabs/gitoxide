@@ -2078,6 +2078,7 @@ dependencies = [
  "gix-object",
  "gix-testtools",
  "hashbrown 0.16.1",
+ "memchr",
 ]
 
 [[package]]
