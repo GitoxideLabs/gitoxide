@@ -45,19 +45,22 @@ fn no_crlf_means_no_work() -> TestResult {
 }
 
 #[test]
-fn detected_as_binary() -> TestResult {
+fn a_null_byte_makes_auto_text_binary_but_does_not_prevent_forced_conversion() -> TestResult {
+    let mut src = b"\r\n".to_vec();
+    src.resize(8001, b'x');
     let mut buf = Vec::new();
-    let changed = eol::convert_to_git(
-        b"hi\0zero makes it binary",
-        AttributesDigest::TextAuto,
-        &mut buf,
-        &mut no_call,
-        Default::default(),
-    )?;
-    assert!(
-        !changed,
-        "in auto-mode, we have a heuristic to see if the buffer is binary"
-    );
+    for pos in [7999, 8000] {
+        src[pos] = 0;
+        for (digest, should_convert) in [(AttributesDigest::TextAuto, false), (AttributesDigest::TextCrlf, true)] {
+            let changed = eol::convert_to_git(&src, digest, &mut buf, &mut no_call, Default::default())?;
+            assert_eq!(
+                changed, should_convert,
+                "only forced text converts with a null at {pos}"
+            );
+        }
+        assert_eq!(buf, src[1..], "only the leading CR is removed");
+        src[pos] = b'x';
+    }
     Ok(())
 }
 
@@ -86,7 +89,7 @@ fn trailing_dos_eof_marker_is_not_detected_as_binary() -> TestResult {
 }
 
 #[test]
-fn fast_conversion_by_stripping_cr() -> TestResult {
+fn converts_crlf_to_lf() -> TestResult {
     let mut buf = Vec::new();
     let changed = eol::convert_to_git(
         b"a\r\nb\r\nc",
@@ -101,21 +104,23 @@ fn fast_conversion_by_stripping_cr() -> TestResult {
 }
 
 #[test]
-fn slower_conversion_due_to_lone_cr() -> TestResult {
+fn converts_short_and_long_lines_preserving_lone_cr() -> TestResult {
     let mut buf = Vec::new();
-    let changed = eol::convert_to_git(
-        b"\r\ra\r\nb\r\nc",
-        AttributesDigest::TextCrlf,
-        &mut buf,
-        &mut no_call,
-        Default::default(),
-    )?;
-    assert!(changed);
-    assert_eq!(
-        buf.as_bstr(),
-        "\r\ra\nb\nc",
-        "here carriage returns cannot be stripped but must be handled in pairs"
-    );
+    for line in ["short", &"long".repeat(50)] {
+        let changed = eol::convert_to_git(
+            format!("\r\r{line}\r\n{line}\r\r\n{line}\r").as_bytes(),
+            AttributesDigest::TextCrlf,
+            &mut buf,
+            &mut no_call,
+            Default::default(),
+        )?;
+        assert!(changed);
+        assert_eq!(
+            buf.as_bstr(),
+            format!("\r\r{line}\n{line}\r\n{line}\r"),
+            "only the carriage returns of CRLF are removed"
+        );
+    }
     Ok(())
 }
 
@@ -196,6 +201,28 @@ fn round_trip_check() -> TestResult {
         CRLF would be replaced by LF in "hello.txt",
     ]
     "#);
+    Ok(())
+}
+
+#[test]
+fn round_trip_check_without_carriage_returns() -> TestResult {
+    let mut buf = Vec::new();
+    let options = eol::convert_to_git::Options {
+        round_trip_check: Some(gix_filter::eol::convert_to_git::RoundTripCheck::Fail {
+            rela_path: Path::new("hello.txt"),
+        }),
+        config: Default::default(),
+    };
+    let err = eol::convert_to_git(b"a\nb\n", AttributesDigest::TextCrlf, &mut buf, &mut no_call, options)
+        .expect_err("a checkout would add CRLF");
+    insta::assert_debug_snapshot!(
+        gix_testtools::redact_debug_snapshot(&err, &[]),
+        "there is nothing to convert, but it still doesn't round-trip",
+        @r#"LF would be replaced by CRLF in "hello.txt""#
+    );
+
+    let changed = eol::convert_to_git(b"a\nb\n", AttributesDigest::TextInput, &mut buf, &mut no_call, options)?;
+    assert!(!changed, "a checkout wouldn't change line endings, so this round-trips");
     Ok(())
 }
 
