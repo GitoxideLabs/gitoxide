@@ -7,8 +7,6 @@ use crate::{Assignment, AssignmentRef, Name};
 
 mod attributes;
 mod outcome;
-mod refmap;
-pub(crate) use refmap::RefMap;
 
 /// A typically sized list of attributes.
 pub type Assignments = SmallVec<[TrackedAssignment; AVERAGE_NUM_ATTRS]>;
@@ -91,32 +89,39 @@ pub enum MatchKind {
 /// The result of a search, containing all matching attributes.
 #[derive(Default, Clone)]
 pub struct Outcome {
-    /// The list of all available attributes, by ascending order. Each slots index corresponds to an attribute with that order, i.e.
-    /// `arr[attr.id] = <attr info>`.
+    /// The list of matches of all available attributes, by ascending order. Each slots index corresponds to an attribute
+    /// with that order, i.e. `arr[attr.id] = <attr match>`.
     ///
     /// This list needs to be up-to-date with the search group so all possible attribute names are known.
-    matches_by_id: Vec<Slot>,
-    /// A stack of attributes to use for processing attributes of matched patterns and for resolving their macros.
-    attrs_stack: SmallVec<[(AttributeId, Assignment, Option<AttributeId>); 8]>,
+    matches_by_id: Vec<Option<outcome::Match>>,
+    /// The names and macro definitions used by this search, indexed by attribute id.
+    metadata: Vec<(Name, Metadata)>,
+    /// The collection and macro definitions these cached entries belong to.
+    metadata_version: OwnShared<()>,
+    /// The bits of all [attribute masks](AttributeId::mask()) whose attributes can't affect any of the `selected` ones,
+    /// so there is no need to match them.
+    irrelevant_attrs: u64,
+    /// A stack of attribute lists to use for processing attributes of matched patterns and for resolving their macros.
+    /// Each list is identified by the id of the macro it belongs to, or `None` for the attributes of the matched pattern,
+    /// along with the amount of its attributes that still need processing, back to front.
+    attrs_stack: SmallVec<[(Option<AttributeId>, usize); 8]>,
     /// A set of attributes we should limit ourselves to, or empty if we should fill in all attributes, made of
     selected: SmallVec<[(OwnShared<str>, Option<AttributeId>); AVERAGE_NUM_ATTRS]>,
-    /// storage for all patterns we have matched so far (in order to avoid referencing them, we copy them, but only once).
-    patterns: RefMap<gix_glob::Pattern>,
-    /// storage for all assignments we have matched so far (in order to avoid referencing them, we copy them, but only once).
-    assignments: RefMap<Assignment>,
-    /// storage for all source paths we have matched so far (in order to avoid referencing them, we copy them, but only once).
-    source_paths: RefMap<std::path::PathBuf>,
+    /// storage for the patterns of all current matches (in order to avoid referencing them, we copy them).
+    /// Only the first `num_patterns` are in use, the others are kept to reuse their memory.
+    patterns: Vec<gix_glob::Pattern>,
+    /// The amount of `patterns` that are in use.
+    num_patterns: usize,
+    /// storage for the values of all current matches, one after another (in order to avoid referencing them, we copy them).
+    values: Vec<u8>,
+    /// storage for the source paths of all current matches (in order to avoid referencing them, we copy them).
+    /// Only the first `num_source_paths` are in use, the others are kept to reuse their memory.
+    source_paths: Vec<std::path::PathBuf>,
+    /// The amount of `source_paths` that are in use.
+    num_source_paths: usize,
     /// The amount of attributes that still need to be set, or `None` if this outcome is consumed which means it
     /// needs to be re-initialized.
     remaining: Option<usize>,
-}
-
-#[derive(Default, Clone)]
-struct Slot {
-    r#match: Option<outcome::Match>,
-    /// A list of all assignments, being an empty list for non-macro attributes, or all assignments (with order) for macros.
-    /// It's used to resolve macros.
-    macro_attributes: Assignments,
 }
 
 /// A type to denote an id of an attribute assignment for uniquely identifying each attribute or assignment.
@@ -130,12 +135,26 @@ impl Default for AttributeId {
 }
 
 /// A utility type to collect metadata for each attribute, unified by its name.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct MetadataCollection {
     /// A mapping of an attribute or macro name to its order, that is the time when it was *first* seen.
     ///
     /// This is the inverse of the order attributes are searched.
-    name_to_meta: HashMap<Name, Metadata>,
+    name_to_id: HashMap<Name, AttributeId>,
+    /// Names and definitions in id order, to allow copying only new entries into an outcome.
+    by_id: Vec<(Name, Metadata)>,
+    /// Identifies the append-only sequence in `by_id`. Forking the collection or defining a macro starts a new one.
+    version: OwnShared<()>,
+}
+
+impl Clone for MetadataCollection {
+    fn clone(&self) -> Self {
+        MetadataCollection {
+            name_to_id: self.name_to_id.clone(),
+            by_id: self.by_id.clone(),
+            version: OwnShared::default(),
+        }
+    }
 }
 
 /// Metadata associated with an attribute or macro name.

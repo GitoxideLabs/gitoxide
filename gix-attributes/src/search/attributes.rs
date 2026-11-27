@@ -68,6 +68,7 @@ impl Search {
                     .retain(|p| !matches!(p.value, Value::MacroAssignments { .. }));
             }
             collection.update_from_list(last);
+            self.attr_masks.push(attr_masks(last));
         }
         Ok(was_added)
     }
@@ -90,19 +91,22 @@ impl Search {
                 .retain(|p| !matches!(p.value, Value::MacroAssignments { .. }));
         }
         collection.update_from_list(last);
+        self.attr_masks.push(attr_masks(last));
         Ok(())
     }
 
     /// Pop the last attribute patterns list from our queue.
     pub fn pop_pattern_list(&mut self) -> Option<gix_glob::search::pattern::List<Attributes>> {
+        self.attr_masks.pop();
         self.patterns.pop()
     }
 }
 
 /// Access and matching
 impl Search {
-    /// Match `relative_path`, a path relative to the repository, while respective `case`-sensitivity and write them to `out`
-    /// Return `true` if at least one pattern matched.
+    /// Match the repository-relative `relative_path` with the given `case` sensitivity, recording matches in `out`.
+    /// Return `true` if at least one previously unresolved attribute from the selection (or any attribute without
+    /// a selection) was filled.
     pub fn pattern_matching_relative_path(
         &self,
         relative_path: &BStr,
@@ -110,10 +114,10 @@ impl Search {
         is_dir: Option<bool>,
         out: &mut Outcome,
     ) -> bool {
-        let basename_pos = relative_path.rfind(b"/").map(|p| p + 1);
+        let basename_pos = relative_path.rfind_byte(b'/').map(|p| p + 1);
         let mut has_match = false;
-        self.patterns.iter().rev().any(|pl| {
-            has_match |= pattern_matching_relative_path(pl, relative_path, basename_pos, case, is_dir, out);
+        self.patterns.iter().zip(&self.attr_masks).rev().any(|(pl, masks)| {
+            has_match |= pattern_matching_relative_path(pl, masks, relative_path, basename_pos, case, is_dir, out);
             out.is_done()
         });
         has_match
@@ -186,10 +190,15 @@ impl Pattern for Attributes {
     }
 }
 
-impl Attributes {
-    fn may_use_glob_pattern(pattern: &gix_glob::Pattern) -> bool {
-        pattern.mode != macro_mode()
-    }
+/// Return the mask of all attributes assigned by each pattern in `list`, see [`AttributeId::mask()`](super::AttributeId::mask()).
+fn attr_masks(list: &pattern::List<Attributes>) -> Vec<u64> {
+    list.patterns
+        .iter()
+        .map(|pm| match &pm.value {
+            Value::MacroAssignments { .. } => 0,
+            Value::Assignments(attrs) => attrs.iter().fold(0, |mask, attr| mask | attr.id.mask()),
+        })
+        .collect()
 }
 
 fn macro_mode() -> gix_glob::pattern::Mode {
@@ -200,9 +209,10 @@ fn macro_mode() -> gix_glob::pattern::Mode {
 /// providing a pre-computed `basename_pos` which is the starting position of the basename of `relative_path`.
 /// `case` specifies whether cases should be folded during matching or not.
 /// `is_dir` is true if `relative_path` is a directory.
-/// Return `true` if at least one pattern matched.
+/// Return `true` if the list filled a previously unresolved attribute of interest.
 fn pattern_matching_relative_path(
     list: &gix_glob::search::pattern::List<Attributes>,
+    attr_masks: &[u64],
     relative_path: &BStr,
     basename_pos: Option<usize>,
     case: gix_glob::pattern::Case,
@@ -215,20 +225,21 @@ fn pattern_matching_relative_path(
             None => return false,
         };
     let cur_len = out.remaining();
-    'outer: for pattern::Mapping {
-        pattern,
-        value,
-        sequence_number,
-    } in list
-        .patterns
-        .iter()
-        .rev()
-        .filter(|pm| Attributes::may_use_glob_pattern(&pm.pattern))
-    {
-        let value: &Value = value;
+    let mut source = None;
+    let relevant_attrs = !out.irrelevant_attrs;
+    for (idx, attr_mask) in attr_masks.iter().enumerate().rev() {
+        // This also skips macros as their mask is empty.
+        if attr_mask & relevant_attrs == 0 {
+            continue;
+        }
+        let pattern::Mapping {
+            pattern,
+            value,
+            sequence_number,
+        } = &list.patterns[idx];
         let attrs = match value {
             Value::MacroAssignments { .. } => {
-                unreachable!("we can't match on macros as they have no pattern")
+                unreachable!("we can't match on macros as they have no pattern and were skipped")
             }
             Value::Assignments(attrs) => attrs,
         };
@@ -241,9 +252,10 @@ fn pattern_matching_relative_path(
                 gix_glob::wildmatch::Mode::NO_MATCH_SLASH_LITERAL,
             )
         {
-            let all_filled = out.fill_attributes(attrs.iter(), pattern, list.source.as_ref(), *sequence_number);
+            let source = *source.get_or_insert_with(|| out.insert_source(list.source.as_ref()));
+            let all_filled = out.fill_attributes(attrs, pattern, source, *sequence_number);
             if all_filled {
-                break 'outer;
+                break;
             }
         }
     }

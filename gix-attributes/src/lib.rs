@@ -133,6 +133,9 @@ pub struct Search {
     ///
     /// When matching, this order is reversed.
     patterns: Vec<gix_glob::search::pattern::List<search::Attributes>>,
+    /// For each list in `patterns`, the combined [masks](search::AttributeId::mask()) of the attributes assigned by each
+    /// of its patterns. It allows to skip patterns that can't affect the outcome of a search without looking at them.
+    attr_masks: Vec<Vec<u64>>,
 }
 
 /// A list of known global sources for git attribute files in order of ascending precedence.

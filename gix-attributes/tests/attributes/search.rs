@@ -1,9 +1,13 @@
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    fmt::Write,
+    path::{Path, PathBuf},
+};
 
 use bstr::{BStr, ByteSlice};
 use gix_attributes::{
-    AssignmentRef, NameRef, StateRef,
-    search::{AttributeId, Outcome},
+    AssignmentRef, NameRef, Search, StateRef,
+    search::{AttributeId, MetadataCollection, Outcome},
 };
 use gix_glob::pattern::Case;
 use gix_testtools::size_ok;
@@ -265,9 +269,227 @@ fn given_attributes_are_made_available_in_given_order() -> gix_testtools::TestRe
     }
     assert_eq!(
         out.iter().count(),
-        6,
-        "the search stops early, leaving many attributes unspecified"
+        4,
+        "the search stops early and skips what can't affect the selection, leaving many attributes unspecified"
     );
+    Ok(())
+}
+
+#[test]
+fn selected_attributes_match_like_they_do_without_selection() -> gix_testtools::TestResult {
+    let mut collection = MetadataCollection::default();
+    let mut search = Search::new_globals(None::<PathBuf>, &mut Vec::new(), &mut collection)?;
+    let mut attributes = String::from(
+        "[attr]chain-1 chain-2 -noise-0
+        [attr]chain-2 target=from-chain
+        [attr]cycle-a cycle-b target=from-cycle
+        [attr]cycle-b cycle-a
+        [attr]unrelated noise-1
+        *.bin binary
+        unset.bin -binary
+        unspecified.bin !binary
+        value.bin binary=custom
+        *.chain chain-1
+        unset.chain -chain-2
+        *.cycle cycle-b
+        *.rs text eol=lf diff=rust unrelated
+        *.rs !eol
+        *.rs target=direct
+        ",
+    );
+    // With more than 64 attributes, some of them share a bit in the masks used to skip patterns.
+    for idx in 0..70 {
+        writeln!(attributes, "*.noise noise-{idx}=value-{idx}")?;
+    }
+    attributes.push_str("*.noise target=last\n");
+    for (attributes, source) in [
+        (attributes.as_str(), ".gitattributes"),
+        ("*.rs eol=crlf -text\n", "dir/.gitattributes"),
+    ] {
+        search.add_patterns_buffer(
+            attributes.as_bytes(),
+            source.into(),
+            Some(Path::new("")),
+            &mut collection,
+            true, /* allow macros */
+        )?;
+    }
+
+    let (mut selected, mut copy) = (Outcome::default(), Outcome::default());
+    // Besides macros, unknown and duplicate names, select attributes with ids beyond 64, like `noise-69`,
+    // with the last bit of a mask, like `noise-52`, or with a bit shared with `target`, like `noise-60`.
+    for selection in [
+        &["text"][..],
+        &["diff", "merge"],
+        &["target"],
+        &["cycle-a", "target", "target"],
+        &["eol", "unknown", "text", "target"],
+        &["noise-69", "binary", "noise-30", "noise-52", "noise-60"],
+    ] {
+        selected.initialize_with_selection(&collection, selection);
+        copy.initialize_with_selection(&collection, selection);
+        for (path, expected_target) in [
+            ("a.bin", &[][..]),
+            ("unset.bin", &[]),
+            ("unspecified.bin", &[]),
+            ("value.bin", &[]),
+            ("a.chain", &["target=from-chain", "chain-2", "chain-1"]),
+            ("unset.chain", &[]),
+            ("a.cycle", &["target=from-cycle", "cycle-a", "cycle-b"]),
+            ("a.rs", &["target=direct"]),
+            ("dir/a.rs", &["target=direct"]),
+            ("a.noise", &["target=last"]),
+            ("unmatched", &[]),
+        ] {
+            // It never reuses memory of previous matches, unlike `selected` and `copy`.
+            let mut all = Outcome::default();
+            all.initialize(&collection);
+            search.pattern_matching_relative_path(path.into(), Case::Sensitive, Some(false), &mut all);
+            let mut target = all.iter().find(|m| m.assignment.name.as_str() == "target");
+            let mut actual_target = Vec::new();
+            while let Some(m) = target {
+                actual_target.push(m.assignment.to_string());
+                target = m.kind.source_id().and_then(|id| all.match_by_id(id));
+            }
+            assert_eq!(
+                actual_target, expected_target,
+                "{path}: the attribute is resolved through macros as expected"
+            );
+
+            selected.reset();
+            let has_match =
+                search.pattern_matching_relative_path(path.into(), Case::Sensitive, Some(false), &mut selected);
+            assert_references(&selected);
+
+            let expected: Vec<_> = selection
+                .iter()
+                .map(|name| all.iter().find(|m| m.assignment.name.as_str() == *name))
+                .collect();
+            let actual: Vec<_> = selected.iter_selected().collect();
+            assert_eq!(
+                actual.len(),
+                expected.len(),
+                "each selected attribute is returned, matched or not"
+            );
+            assert_eq!(
+                has_match,
+                expected.iter().any(Option::is_some),
+                "{path}: {selection:?}: only selected attributes count as match"
+            );
+            for (actual, expected) in actual.iter().zip(&expected) {
+                let Some(expected) = expected else {
+                    assert!(
+                        actual.assignment.state.is_unspecified() && actual.location.source.is_none(),
+                        "{path}: {selection:?}: what isn't matched without selection isn't matched with it either"
+                    );
+                    continue;
+                };
+                assert_eq!(
+                    actual, expected,
+                    "{path}: {selection:?}: pattern, assignment, kind and location are the same"
+                );
+                let mut macro_id = actual.kind.source_id();
+                while let Some(id) = macro_id {
+                    let actual = selected
+                        .match_by_id(id)
+                        .expect("macros are available if they were resolved");
+                    assert_eq!(
+                        Some(&actual),
+                        all.match_by_id(id).as_ref(),
+                        "{path}: {selection:?}: the macros leading to selected attributes are the same"
+                    );
+                    macro_id = actual.kind.source_id();
+                }
+            }
+
+            selected.copy_into(&collection, &mut copy);
+            assert_eq!(
+                copy.iter_selected().collect::<Vec<_>>(),
+                actual,
+                "{path}: {selection:?}: copies are exact"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn selection_is_updated_as_pattern_lists_are_added_and_removed() -> gix_testtools::TestResult {
+    let mut collection = MetadataCollection::default();
+    let mut search = Search::default();
+    let mut out = Outcome::default();
+    out.initialize_with_selection(&collection, ["target"]);
+
+    search.add_patterns_buffer(
+        b"[attr]macro other
+          * macro
+          unused target
+          ",
+        "first".into(),
+        None,
+        &mut collection,
+        true, /* allow macros */
+    )?;
+    out.initialize(&collection);
+    assert!(!search.pattern_matching_relative_path("path".into(), Case::Sensitive, None, &mut out));
+    assert_eq!(
+        out.iter().count(),
+        0,
+        "the macro cannot yet set the selected attribute and the direct assignment does not match"
+    );
+
+    search.add_patterns_buffer(
+        b"[attr]macro target=from-macro\n",
+        "second".into(),
+        None,
+        &mut collection,
+        true, /* allow macros */
+    )?;
+    out.initialize(&collection);
+    assert!(search.pattern_matching_relative_path("path".into(), Case::Sensitive, None, &mut out));
+    let actual: Vec<_> = out.iter_selected().map(|m| m.assignment.to_string()).collect();
+    assert_eq!(actual, ["target=from-macro"]);
+    assert_eq!(
+        out.iter().count(),
+        2,
+        "redefining a macro can make it relevant even when no new attribute names were added"
+    );
+
+    assert!(search.pop_pattern_list().is_some());
+    search.add_patterns_buffer(b"* target=replaced\n", "third".into(), None, &mut collection, true)?;
+    out.initialize(&collection);
+    assert!(search.pattern_matching_relative_path("path".into(), Case::Sensitive, None, &mut out));
+    let actual: Vec<_> = out.iter_selected().map(|m| m.assignment.to_string()).collect();
+    assert_eq!(
+        actual,
+        ["target=replaced"],
+        "new lists are still searched after removing one"
+    );
+    Ok(())
+}
+
+#[test]
+fn reinitialize_with_another_collection() -> gix_testtools::TestResult {
+    let mut out = Outcome::default();
+    let original = MetadataCollection::default();
+    for name in ["text", "diff"] {
+        let mut search = Search::default();
+        let mut collection = original.clone();
+        search.add_patterns_buffer(
+            format!("* {name}").as_bytes(),
+            "attrs".into(),
+            None,
+            &mut collection,
+            true,
+        )?;
+        out.initialize(&collection);
+        assert!(search.pattern_matching_relative_path("file".into(), Case::Sensitive, None, &mut out));
+        assert_eq!(
+            out.iter().map(|m| m.assignment.to_string()).collect::<Vec<_>>(),
+            [name],
+            "the name comes from the current search, even when two collections have equally many names"
+        );
+    }
     Ok(())
 }
 
@@ -318,7 +540,7 @@ fn assert_baseline(name: &str) -> gix_testtools::Result {
 #[test]
 fn size_of_outcome() {
     let actual = std::mem::size_of::<Outcome>();
-    let expected = 752;
+    let expected = 488;
     assert!(
         size_ok(actual, expected),
         "it's quite big, shouldn't change without us noticing: {actual} <~ {expected}"

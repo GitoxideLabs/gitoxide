@@ -1,4 +1,8 @@
-use std::{fmt::Write, hint::black_box, path::Path};
+use std::{
+    fmt::Write,
+    hint::black_box,
+    path::{Path, PathBuf},
+};
 
 use bstr::ByteSlice;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
@@ -109,5 +113,64 @@ fn five_file_hierarchy(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, single_file, five_file_hierarchy);
+fn selected_attributes(c: &mut Criterion) {
+    const PATHS: [&str; 4] = ["src/lib.rs", "assets/logo.png", "docs/guide.md", "Makefile"];
+
+    // Most patterns assign attributes that aren't selected, which is typical when looking up only a few of them.
+    let mut attributes = String::from("* text=auto\n");
+    for index in 0..200 {
+        writeln!(attributes, "*.ext-{index} linguist-language=lang-{index} export-ignore")
+            .expect("writing to a string cannot fail");
+    }
+    attributes.push_str("*.rs diff=rust\n*.md diff=markdown\n*.png binary\n");
+
+    let mut collection = MetadataCollection::default();
+    let mut search = Search::new_globals(None::<PathBuf>, &mut Vec::new(), &mut collection)
+        .expect("built-in attributes can be parsed without reading files");
+    search
+        .add_patterns_buffer(
+            attributes.as_bytes(),
+            ".gitattributes".into(),
+            None,
+            &mut collection,
+            true,
+        )
+        .expect("benchmark pattern sources are valid UTF-8 paths");
+
+    let mut group = c.benchmark_group("attribute lookup/selected attributes");
+    group.throughput(Throughput::Elements(PATHS.len() as u64));
+    for (name, selection, num_specified) in [
+        ("diff", &["diff"][..], 3),
+        (
+            "filter",
+            &["crlf", "ident", "filter", "eol", "text", "working-tree-encoding"],
+            4,
+        ),
+    ] {
+        group.bench_function(name, |b| {
+            let mut outcome = Outcome::default();
+            outcome.initialize_with_selection(&collection, selection);
+            b.iter(|| {
+                let mut actual = 0;
+                for path in PATHS {
+                    outcome.reset();
+                    search.pattern_matching_relative_path(
+                        black_box(path.as_bytes().as_bstr()),
+                        Case::Sensitive,
+                        Some(false),
+                        &mut outcome,
+                    );
+                    actual += outcome
+                        .iter_selected()
+                        .filter(|m| !m.assignment.state.is_unspecified())
+                        .count();
+                }
+                assert_eq!(black_box(actual), num_specified);
+            });
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, single_file, five_file_hierarchy, selected_attributes);
 criterion_main!(benches);
