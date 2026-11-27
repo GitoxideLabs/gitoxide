@@ -2112,6 +2112,8 @@ fn index_plans_reject_duplicate_and_overlapping_paths() -> TestResult {
             "file with descendants",
             vec![
                 entry("a", EntryKind::Blob, blob_id),
+                entry("a-", EntryKind::Blob, blob_id),
+                entry("a-b", EntryKind::Blob, blob_id),
                 entry("a.", EntryKind::Blob, blob_id),
                 entry("a", EntryKind::Tree, child_tree_id),
             ],
@@ -2242,5 +2244,448 @@ fn symlink_ancestor_resolution_does_not_relocate_the_ancestor_directory() -> Tes
             "the index retains the original rename conflict stages in either orientation"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn directories_changed_by_one_side_or_equally_by_both_are_not_read() -> TestResult {
+    use gix_merge::tree::TreatAsUnresolved;
+
+    /// Panic when the merge reads one of the `unread` trees.
+    struct Objects<'a> {
+        repo: &'a Repo,
+        unread: Vec<ObjectId>,
+    }
+
+    impl gix_object::Find for Objects<'_> {
+        fn try_find<'a>(
+            &self,
+            id: &gix_hash::oid,
+            buf: &'a mut Vec<u8>,
+        ) -> gix_error::Result<Option<gix_object::Data<'a>>> {
+            assert!(
+                !self.unread.iter().any(|tree_id| *tree_id == id),
+                "one input resolves the directory {id} without its entries"
+            );
+            self.repo.objects.try_find(id, buf)
+        }
+    }
+
+    impl gix_object::FindHeader for Objects<'_> {
+        fn try_header(&self, id: &gix_hash::oid) -> gix_error::Result<Option<gix_object::Header>> {
+            self.repo.objects.try_header(id)
+        }
+    }
+
+    let repo = Repo::new()?;
+    let base_blob_id = repo.blob("base\n")?;
+    let our_blob_id = repo.blob("ours\n")?;
+    let their_blob_id = repo.blob("theirs\n")?;
+    let blob = EntryKind::Blob;
+    let empty_tree_id = repo.objects.write(&gix_object::Tree::empty())?;
+    // An empty tree has no index leaves but must survive in a directory taken verbatim.
+    let empty_dir = ("ours-addition/empty", EntryKind::Tree, empty_tree_id);
+    // Only `shared` is changed by both sides. All other directories are modified, added, removed,
+    // or replaced by one side, or changed to the same content by both.
+    for (case, base, ours, theirs, expected) in [
+        (
+            "one side",
+            vec![
+                ("dir-to-file/a", blob, base_blob_id),
+                ("file-to-dir", blob, base_blob_id),
+                ("ours-edit/a", blob, base_blob_id),
+                ("ours-removal/a", blob, base_blob_id),
+                ("shared/ours", blob, base_blob_id),
+                ("shared/theirs", blob, base_blob_id),
+                ("theirs-edit/a", blob, base_blob_id),
+                ("theirs-removal/a", blob, base_blob_id),
+            ],
+            vec![
+                ("dir-to-file", blob, our_blob_id),
+                ("file-to-dir/a", blob, our_blob_id),
+                ("ours-addition/a", blob, our_blob_id),
+                empty_dir,
+                ("ours-edit/a", blob, our_blob_id),
+                ("shared/ours", blob, our_blob_id),
+                ("shared/theirs", blob, base_blob_id),
+                ("theirs-edit/a", blob, base_blob_id),
+                ("theirs-removal/a", blob, base_blob_id),
+            ],
+            vec![
+                ("dir-to-file/a", blob, base_blob_id),
+                ("file-to-dir", blob, base_blob_id),
+                ("ours-edit/a", blob, base_blob_id),
+                ("ours-removal/a", blob, base_blob_id),
+                ("shared/ours", blob, base_blob_id),
+                ("shared/theirs", blob, their_blob_id),
+                ("theirs-addition/a", blob, their_blob_id),
+                ("theirs-edit/a", blob, their_blob_id),
+            ],
+            vec![
+                ("dir-to-file", blob, our_blob_id),
+                ("file-to-dir/a", blob, our_blob_id),
+                ("ours-addition/a", blob, our_blob_id),
+                empty_dir,
+                ("ours-edit/a", blob, our_blob_id),
+                ("shared/ours", blob, our_blob_id),
+                ("shared/theirs", blob, their_blob_id),
+                ("theirs-addition/a", blob, their_blob_id),
+                ("theirs-edit/a", blob, their_blob_id),
+            ],
+        ),
+        (
+            "both sides equally",
+            vec![
+                ("both/a", blob, base_blob_id),
+                ("shared/ours", blob, base_blob_id),
+                ("shared/theirs", blob, base_blob_id),
+            ],
+            vec![
+                ("both/a", blob, their_blob_id),
+                ("shared/ours", blob, our_blob_id),
+                ("shared/theirs", blob, base_blob_id),
+            ],
+            vec![
+                ("both/a", blob, their_blob_id),
+                ("shared/ours", blob, base_blob_id),
+                ("shared/theirs", blob, their_blob_id),
+            ],
+            vec![
+                ("both/a", blob, their_blob_id),
+                ("shared/ours", blob, our_blob_id),
+                ("shared/theirs", blob, their_blob_id),
+            ],
+        ),
+    ] {
+        let [base_tree_id, our_tree_id, their_tree_id, expected_tree_id] = [base, ours, theirs, expected]
+            .map(|paths| repo.tree_from_paths(&paths).expect("the paths form a valid tree"));
+        let mut unread = Vec::new();
+        let mut buf = Vec::new();
+        for tree_id in [base_tree_id, our_tree_id, their_tree_id] {
+            for entry in repo.objects.find_tree(&tree_id, &mut buf)?.entries {
+                if entry.mode.is_tree() && entry.filename != "shared" {
+                    unread.push(entry.oid.to_owned());
+                }
+            }
+        }
+        let objects = Objects { repo: &repo, unread };
+        let expected_index = gix_index::State::from_tree(&expected_tree_id, &repo.objects, Default::default())?;
+        for rewrites in [None, basic_merge_options().tree_merge.rewrites] {
+            for (current, other) in [(our_tree_id, their_tree_id), (their_tree_id, our_tree_id)] {
+                let mut options = basic_merge_options().tree_merge;
+                options.rewrites = rewrites;
+                let mut outcome = repo.merge_with_objects((base_tree_id, current, other), &objects, options)?;
+                assert!(outcome.conflicts.is_empty(), "{case}: the changes do not overlap");
+                assert_eq!(
+                    outcome.tree.write(|tree| repo.objects.write(tree))?,
+                    expected_tree_id,
+                    "{case}: each directory is taken from the side that changed it (rewrites: {})",
+                    rewrites.is_some()
+                );
+                let index =
+                    outcome
+                        .index
+                        .to_index(TreatAsUnresolved::git(), None, &repo.objects, Default::default())?;
+                assert_eq!(
+                    super::baseline::debug_entries(&index),
+                    super::baseline::debug_entries(&expected_index),
+                    "{case}: the index contains the leaves of unread directories (rewrites: {})",
+                    rewrites.is_some()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn renames_and_conflicts_reach_into_directories_changed_by_one_side() -> TestResult {
+    use gix_merge::tree::{ResolutionFailure, ResolveWith as TreeResolveWith, TreatAsUnresolved};
+
+    let repo = Repo::new()?;
+    let blob = EntryKind::Blob;
+    // The edited version remains similar enough to be found as a rename.
+    let a_blob_id = repo.blob(
+        "a 1
+        a 2
+        a 3
+        a 4
+        ",
+    )?;
+    let edited_a_blob_id = repo.blob(
+        "a 1
+        a 2
+        a 3
+        a 4 edited
+        ",
+    )?;
+    let b_blob_id = repo.blob("b\n")?;
+    let c_blob_id = repo.blob("c\n")?;
+
+    // The rename source is the only entry of a directory that only we changed. Choosing the ancestor
+    // for the type conflict at its destination has to restore it.
+    let base_tree_id = repo.tree_from_paths(&[("dir/source", blob, a_blob_id)])?;
+    let our_tree_id = repo.tree_from_paths(&[("destination", blob, a_blob_id)])?;
+    let their_tree_id = repo.tree_from_paths(&[
+        ("destination", EntryKind::Link, b_blob_id),
+        ("dir/source", blob, a_blob_id),
+    ])?;
+    let mut options = basic_merge_options().tree_merge;
+    options.tree_conflicts = Some(TreeResolveWith::Ancestor);
+    let mut outcome = repo.merge((base_tree_id, our_tree_id, their_tree_id), options)?;
+    assert_eq!(
+        outcome.tree.write(|tree| repo.objects.write(tree))?,
+        base_tree_id,
+        "a destination which the other side added as well makes the removed directory a rename source"
+    );
+
+    // The rename destination is the only entry of a directory that only we added.
+    let base_tree_id = repo.tree_from_paths(&[("source", blob, a_blob_id)])?;
+    let our_tree_id = repo.tree_from_paths(&[("dir/destination", blob, a_blob_id)])?;
+    let their_tree_id = repo.tree_from_paths(&[("source", blob, edited_a_blob_id)])?;
+    let mut outcome = repo.merge(
+        (base_tree_id, our_tree_id, their_tree_id),
+        basic_merge_options().tree_merge,
+    )?;
+    assert!(
+        outcome.conflicts.is_empty(),
+        "the edit follows the rename instead of conflicting with a deletion"
+    );
+    assert_eq!(
+        outcome.tree.write(|tree| repo.objects.write(tree))?,
+        repo.tree_from_paths(&[("dir/destination", blob, edited_a_blob_id)])?,
+        "a source which the other side edited makes the added directory a rename destination"
+    );
+
+    // We rename a directory whose sources and destinations are in directories only we changed,
+    // which relocates their additions, one of them in a directory only they added.
+    let base_tree_id = repo.tree_from_paths(&[("old/dir/a", blob, a_blob_id)])?;
+    let our_tree_id = repo.tree_from_paths(&[("new/dir/a", blob, a_blob_id)])?;
+    let their_tree_id = repo.tree_from_paths(&[
+        ("old/b", blob, b_blob_id),
+        ("old/dir/a", blob, a_blob_id),
+        ("old/other/c", blob, c_blob_id),
+    ])?;
+    let mut outcome = repo.merge(
+        (base_tree_id, our_tree_id, their_tree_id),
+        basic_merge_options().tree_merge,
+    )?;
+    assert_eq!(
+        outcome.tree.write(|tree| repo.objects.write(tree))?,
+        repo.tree_from_paths(&[
+            ("new/b", blob, b_blob_id),
+            ("new/dir/a", blob, a_blob_id),
+            ("new/other/c", blob, c_blob_id),
+        ])?,
+        "a directory removed by one side and kept by the other can be renamed"
+    );
+
+    // Both sides remove a directory, but we rename its only entry into a directory only we added.
+    let base_tree_id = repo.tree_from_paths(&[("removed/a", blob, a_blob_id)])?;
+    let our_tree_id = repo.tree_from_paths(&[("dir/a", blob, a_blob_id)])?;
+    let their_tree_id = repo.tree_from_paths(&[])?;
+    for (current, other) in [(our_tree_id, their_tree_id), (their_tree_id, our_tree_id)] {
+        let outcome = repo.merge((base_tree_id, current, other), basic_merge_options().tree_merge)?;
+        assert!(
+            matches!(
+                outcome.conflicts.as_slice(),
+                [conflict] if matches!(conflict.resolution, Err(ResolutionFailure::OursDeletedTheirsRenamed))
+            ),
+            "a directory changed equally by both sides can hide what the other side deleted: {:#?}",
+            outcome.conflicts
+        );
+    }
+
+    // The file `dir` of one side conflicts with the directory of the other.
+    // The name it would move to is taken by a directory that only the first side changed.
+    let base_tree_id = repo.tree_from_paths(&[("dir/a", blob, a_blob_id), ("dir~/b", blob, b_blob_id)])?;
+    let our_tree_id = repo.tree_from_paths(&[
+        ("dir", blob, c_blob_id),
+        ("dir~/b", blob, b_blob_id),
+        ("dir~/c", blob, c_blob_id),
+    ])?;
+    let their_tree_id = repo.tree_from_paths(&[("dir/a", blob, edited_a_blob_id), ("dir~/b", blob, b_blob_id)])?;
+    let mut options = basic_merge_options().tree_merge;
+    options.rewrites = None;
+    let mut outcome = repo.merge((base_tree_id, our_tree_id, their_tree_id), options)?;
+    assert!(
+        outcome.has_unresolved_conflicts(TreatAsUnresolved::git()),
+        "the file cannot remain at the location of the directory"
+    );
+    assert_eq!(
+        outcome.tree.write(|tree| repo.objects.write(tree))?,
+        repo.tree_from_paths(&[
+            ("dir/a", blob, edited_a_blob_id),
+            ("dir~/b", blob, b_blob_id),
+            ("dir~/c", blob, c_blob_id),
+            ("dir~_0", blob, c_blob_id),
+        ])?,
+        "unread directories occupy their names like all other paths"
+    );
+    Ok(())
+}
+
+#[test]
+fn fail_on_conflict_keeps_the_ancestor_of_unprocessed_directories_changed_by_one_side() -> TestResult {
+    use gix_index::entry::Stage;
+    use gix_merge::tree::TreatAsUnresolved;
+
+    let repo = Repo::new()?;
+    let blob = EntryKind::Blob;
+    let base_blob_id = repo.blob("base\n")?;
+    let our_blob_id = repo.blob("ours\n")?;
+    let their_blob_id = repo.blob("theirs\n")?;
+    // Paths are processed in reverse order, so `merged` is resolved before `conflict` stops the merge.
+    let base_tree_id = repo.tree_from_paths(&[
+        ("awaiting/a", blob, base_blob_id),
+        ("conflict", blob, base_blob_id),
+        ("merged/a", blob, base_blob_id),
+    ])?;
+    let our_tree_id = repo.tree_from_paths(&[
+        ("awaiting/a", blob, base_blob_id),
+        ("conflict", blob, our_blob_id),
+        ("merged/a", blob, our_blob_id),
+    ])?;
+    let their_tree_id = repo.tree_from_paths(&[
+        ("awaiting/a", blob, their_blob_id),
+        ("conflict", blob, their_blob_id),
+        ("merged/a", blob, base_blob_id),
+    ])?;
+    for (current, other, conflicting) in [
+        (our_tree_id, their_tree_id, [our_blob_id, their_blob_id]),
+        (their_tree_id, our_tree_id, [their_blob_id, our_blob_id]),
+    ] {
+        for rewrites in [None, basic_merge_options().tree_merge.rewrites] {
+            let mut options = basic_merge_options().tree_merge;
+            options.rewrites = rewrites;
+            options.fail_on_conflict = Some(TreatAsUnresolved::git());
+            let mut outcome = repo.merge((base_tree_id, current, other), options)?;
+            assert!(
+                outcome.failed_on_first_unresolved_conflict,
+                "both sides changed the same line"
+            );
+            let entries = repo.entries(&mut outcome)?;
+            let tree_id = |name: &str| {
+                entries
+                    .iter()
+                    .find_map(|(filename, _, id)| (filename == name).then_some(*id))
+            };
+            assert_eq!(
+                tree_id("merged"),
+                Some(repo.tree("a", blob.into(), our_blob_id)?),
+                "a directory resolved before the conflict is taken from the side that changed it"
+            );
+            assert_eq!(
+                tree_id("awaiting"),
+                Some(repo.tree("a", blob.into(), base_blob_id)?),
+                "an unprocessed directory retains its ancestor"
+            );
+            let index = outcome
+                .index
+                .to_index(TreatAsUnresolved::git(), None, &repo.objects, Default::default())?;
+            let entries: Vec<_> = index
+                .entries()
+                .iter()
+                .map(|entry| (entry.path(&index), entry.stage(), entry.id))
+                .collect();
+            assert_eq!(
+                entries,
+                [
+                    ("awaiting/a".into(), Stage::Unconflicted, base_blob_id),
+                    ("conflict".into(), Stage::Base, base_blob_id),
+                    ("conflict".into(), Stage::Ours, conflicting[0]),
+                    ("conflict".into(), Stage::Theirs, conflicting[1]),
+                    ("merged/a".into(), Stage::Unconflicted, our_blob_id),
+                ],
+                "the index matches the partial tree"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn directory_rename_splits_inside_directories_changed_by_one_side_are_not_conflicts() -> TestResult {
+    use gix_merge::tree::DirectoryRenames;
+
+    let repo = Repo::new()?;
+    let blob = EntryKind::Blob;
+    let a_blob_id = repo.blob("a\n")?;
+    let b_blob_id = repo.blob("b\n")?;
+    let base_tree_id = repo.tree_from_paths(&[("dir/old/a", blob, a_blob_id), ("dir/old/b", blob, b_blob_id)])?;
+    // We move the entries of `dir/old` to two directories, while they add a file next to it.
+    // As they add nothing to `dir/old`, it is irrelevant that it has no unique destination.
+    let our_tree_id = repo.tree_from_paths(&[("dir/x/a", blob, a_blob_id), ("dir/y/b", blob, b_blob_id)])?;
+    let their_tree_id = repo.tree_from_paths(&[
+        ("dir/new", blob, a_blob_id),
+        ("dir/old/a", blob, a_blob_id),
+        ("dir/old/b", blob, b_blob_id),
+    ])?;
+    let expected_tree_id = repo.tree_from_paths(&[
+        ("dir/new", blob, a_blob_id),
+        ("dir/x/a", blob, a_blob_id),
+        ("dir/y/b", blob, b_blob_id),
+    ])?;
+    for directory_renames in [DirectoryRenames::Enabled, DirectoryRenames::Conflict] {
+        for (current, other) in [(our_tree_id, their_tree_id), (their_tree_id, our_tree_id)] {
+            let mut options = basic_merge_options().tree_merge;
+            options.directory_renames = directory_renames;
+            let mut outcome = repo.merge((base_tree_id, current, other), options)?;
+            assert!(
+                outcome.conflicts.is_empty(),
+                "like Git, do not look for renames in a directory that the other side left alone: {:#?}",
+                outcome.conflicts
+            );
+            assert_eq!(
+                outcome.tree.write(|tree| repo.objects.write(tree))?,
+                expected_tree_id,
+                "the directory is taken from the side that changed it"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn index_plans_validate_the_leaves_of_unread_directories() -> TestResult {
+    use gix_merge::tree::TreatAsUnresolved;
+
+    let repo = Repo::new()?;
+    let blob = EntryKind::Blob;
+    let blob_id = repo.blob("data\n")?;
+    let other_blob_id = repo.blob("other data\n")?;
+    let unsafe_dir = ("dir/.gitmodules", EntryKind::Link, blob_id);
+    // Only one side changes `dir`, which contains a symlink that must not be checked out.
+    let base_tree_id = repo.tree_from_paths(&[("file", blob, blob_id)])?;
+    let their_tree_id = repo.tree_from_paths(&[("file", blob, other_blob_id)])?;
+    let mut options = basic_merge_options().tree_merge;
+    options.rewrites = None;
+    let to_index = |trees| -> TestResult<_> {
+        let outcome = repo.merge(trees, options.clone())?;
+        Ok(outcome
+            .index
+            .to_index(TreatAsUnresolved::git(), None, &repo.objects, Default::default()))
+    };
+
+    let our_tree_id = repo.tree_from_paths(&[unsafe_dir, ("file", blob, blob_id)])?;
+    let err = to_index((base_tree_id, our_tree_id, their_tree_id))?
+        .expect_err("an added directory is not read by the merge, but all of its leaves are validated");
+    assert!(
+        matches!(
+            err.downcast_any_ref::<gix_validate::path::component::Error>(),
+            Some(gix_validate::path::component::Error::SymlinkedGitModules)
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    let unsafe_base_tree_id = our_tree_id;
+    let unsafe_their_tree_id = repo.tree_from_paths(&[unsafe_dir, ("file", blob, other_blob_id)])?;
+    let our_tree_id = base_tree_id;
+    let index = to_index((unsafe_base_tree_id, our_tree_id, unsafe_their_tree_id))??;
+    assert_eq!(
+        index.entries().len(),
+        1,
+        "a removed directory is not validated as none of its leaves are checked out"
+    );
     Ok(())
 }

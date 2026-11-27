@@ -40,6 +40,13 @@ use crate::tree::{Conflict, ConflictMapping, IndexPlan, Options, Outcome, Resolu
 /// Explicit renames returned to their source by directory relocation still participate in opposite
 /// rename conflicts. Both destinations are retained; Git can miss this conflict depending on side order.
 ///
+/// Like `merge-ort`, this can take a directory from one input without reading its children if only one
+/// side changed it or both sides changed it identically. This preserves its entries verbatim, including
+/// nested empty trees. Changes inside a skipped directory do not supply rename candidates or votes for
+/// directory renames. Rename discovery and conflict resolution may expand these directories; exhaustive
+/// copy discovery can separately read the entire ancestor tree for copy sources. If [`Options::fail_on_conflict`]
+/// stops the merge, an unexpanded directory is either merged or left at its ancestor as a whole.
+///
 /// Selecting an absent binary resource returns [`crate::tree::Error::MissingBinaryMergeResult`],
 /// classified as [`gix_error::Class::NotFound`]. Virtual-base construction instead represents
 /// an absent binary ancestor with an empty blob, like Git.
@@ -80,6 +87,10 @@ pub fn tree<'objects>(
         });
     }
     let mut collected = Collected::collect([base_tree, our_tree, their_tree], objects, options.rewrites.is_some())?;
+    if options.rewrites.is_some() {
+        collected.expand_deferred_for_rewrites(objects)?;
+    }
+    collected.names.shrink_to_fit();
     collected.compact_unchanged_for_blob_edits(options.rewrites.is_none());
     let mut changes: [change::Changes; 2] = Default::default();
     // Rename candidates come from the same inputs as ordinary entry decisions.
@@ -106,6 +117,7 @@ pub fn tree<'objects>(
     let mut paths = State::new(
         &collected.names,
         collected.entries,
+        collected.deferred,
         collected.unchanged,
         options.fail_on_conflict.is_none() && !collected.nested_names,
     );
@@ -213,8 +225,10 @@ pub fn tree<'objects>(
                     );
                 }
                 let unmerged = node.unmerged.take();
+                // A directory that was never read keeps its ancestor version as a whole.
+                let opaque = node.opaque;
                 let entry = paths.entries[path.as_bstr()].inputs[0]
-                    .filter(|entry| entry.mode.is_no_tree() && !paths.has_live_descendants(path.as_bstr()));
+                    .filter(|entry| opaque || (entry.mode.is_no_tree() && !paths.has_live_descendants(path.as_bstr())));
                 paths.set_result(path.as_bstr(), entry);
                 paths
                     .entries
@@ -225,18 +239,43 @@ pub fn tree<'objects>(
         }
     }
     // The path state owns all decisions; unchanged input entries can remain in the sparse editor.
-    // Installing a retained subtree can restore children that were removed earlier.
-    let editor_side = if collected.malformed_names
-        || paths.malformed_names
-        || paths.entries.values().any(|node| {
-            matches!(node.result, PathResolution::Present(entry) if entry.mode.is_tree()
-                && Some(Entry { mode: entry.mode.kind().into(), ..entry }) != node.inputs[1])
-        }) {
+    // Start from the input that needs the fewest edits, but never install an expanded subtree
+    // as that can restore children that were removed earlier.
+    let editor_side = if collected.malformed_names || paths.malformed_names {
         0
     } else {
-        1
+        let canonical = |entry: Entry| Entry {
+            mode: entry.mode.kind().into(),
+            ..entry
+        };
+        let mut edits = [0usize; 3];
+        let mut allowed = [true; 3];
+        for node in paths.entries.values() {
+            let result = match node.result {
+                PathResolution::Present(entry) => Some(canonical(entry)),
+                PathResolution::Absent => None,
+                PathResolution::Pending => continue,
+            };
+            for side in 0..3 {
+                if result != node.inputs[side] {
+                    edits[side] += 1;
+                    allowed[side] &= node.opaque || result.is_none_or(|entry| entry.mode.is_no_tree());
+                }
+            }
+        }
+        for node in paths.trivial.values() {
+            let result = node.entry().map(canonical);
+            for (edits, input) in edits.iter_mut().zip(node.inputs) {
+                *edits += usize::from(result != input);
+            }
+        }
+        [1, 2, 0]
+            .into_iter()
+            .filter(|&side| allowed[side])
+            .min_by_key(|&side| edits[side])
+            .unwrap_or(0)
     };
-    let editor_tree_id = [base_tree, our_tree][editor_side];
+    let editor_tree_id = [base_tree, our_tree, their_tree][editor_side];
     let mut tree_buf = Vec::new();
     let root_tree = if editor_tree_id == editor_tree_id.kind().empty_tree() {
         gix_object::Tree::default()
@@ -294,6 +333,17 @@ pub fn tree<'objects>(
         }
     }
     for (path, node) in &paths.entries {
+        if node.opaque {
+            // A directory that was never read has no paths to record, so it supplies its leaves as a whole.
+            let tree_id = |entry: Entry| entry.mode.is_tree().then_some(entry.id);
+            let result_tree_id = match node.result {
+                PathResolution::Present(entry) => tree_id(entry),
+                _ => None,
+            };
+            if result_tree_id != node.inputs[0].and_then(tree_id) {
+                index.record_subtree(path.clone().into_owned(), result_tree_id);
+            }
+        }
         let mut unmerged = node.unmerged.clone();
         if let Some(owner) = &mut unmerged
             && owner.entries[0].is_some()
@@ -371,6 +421,7 @@ fn resolve_paths(
             continue;
         }
         let path_conflict = node.path_conflict;
+        let opaque = node.opaque;
         let stages = node.stages.clone();
         let leaves = stages.each_ref().map(|stage| {
             stage
@@ -382,7 +433,12 @@ fn resolve_paths(
         paths.set_result(location.as_bstr(), None);
 
         if let Some(side) = paths.entries[location.as_bstr()].trivial_choice() {
-            let result = leaves[side];
+            // A directory that was never read resolves to the chosen input as a whole.
+            let result = if opaque {
+                stages[side].as_ref().map(|stage| stage.entry)
+            } else {
+                leaves[side]
+            };
             if result.is_none() || !paths.has_live_descendants(location.as_bstr()) {
                 paths.set_result(location.as_bstr(), result);
                 if let Some(content) = stages[side].as_ref().and_then(|stage| stage.merge.as_deref().copied()) {

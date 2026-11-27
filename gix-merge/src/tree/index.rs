@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use bstr::{BStr, BString, ByteSlice};
 use gix_error::{Result, ResultExt, bail, message};
@@ -9,9 +9,10 @@ use super::{Resolution, ResolutionFailure, TreatAsUnresolved, treat_as_unresolve
 
 /// An owned plan for the merge's final index, independent of its diagnostic conflicts.
 ///
-/// The plan retains an input tree and only the paths changed by the merge. Unchanged subtrees
-/// are expanded when [`to_index()`](Self::to_index()) is called, so retaining a plan does not
-/// require reading every unchanged file or keeping a repository open.
+/// The plan retains an input tree and only the paths changed by the merge. Unchanged subtrees,
+/// and those taken from one side as a whole, are expanded when [`to_index()`](Self::to_index())
+/// is called, so retaining a plan does not require reading every unchanged file or keeping
+/// a repository open.
 #[derive(Clone, Debug)]
 pub struct IndexPlan {
     /// Input tree supplying unchanged leaf entries when the index is materialized.
@@ -22,6 +23,10 @@ pub struct IndexPlan {
     /// when considered unmerged at the requested sensitivity.
     /// Each key suppresses the corresponding input leaf; leaves without a key come from `tree_id`.
     paths: BTreeMap<BString, Path>,
+    /// Final directory overrides keyed like `paths`, for subtrees the merge resolved without reading them.
+    /// Each key suppresses the input subtree at that path, and `Some(id)` supplies all leaves of that tree instead.
+    /// No key is an ancestor of another key or of any key in `paths`.
+    subtrees: BTreeMap<BString, Option<gix_hash::ObjectId>>,
     /// Whether recorded resolutions need review under Git's default, forced-content,
     /// and forced-tree sensitivities, respectively.
     needs_review: [bool; 3],
@@ -90,10 +95,15 @@ impl IndexPlan {
         validate: gix_validate::path::component::Options,
     ) -> Result<gix_index::State> {
         let mut index = gix_index::State::new(self.tree_id.kind());
-        let mut pending = vec![(BString::default(), self.tree_id, None::<BString>)];
+        let mut pending = vec![(BString::default(), self.tree_id, None::<BString>, true)];
+        pending.extend(
+            self.subtrees
+                .iter()
+                .filter_map(|(path, tree_id)| Some((path.clone(), (*tree_id)?, None, false))),
+        );
         let mut buffer = Vec::new();
         // Filter discarded inputs before validation: only the final index paths will be checked out.
-        while let Some((mut path, tree_id, invalid_parent)) = pending.pop() {
+        while let Some((mut path, tree_id, invalid_parent, from_base)) = pending.pop() {
             if tree_id == tree_id.kind().empty_tree() {
                 continue;
             }
@@ -106,12 +116,15 @@ impl IndexPlan {
                 }
                 path.extend_from_slice(entry.filename);
                 if entry.mode.is_tree() {
+                    if from_base && self.subtrees.contains_key(path.as_bstr()) {
+                        continue;
+                    }
                     let invalid_component = invalid_parent.clone().or_else(|| {
                         gix_validate::path::component(entry.filename, None, validate)
                             .is_err()
                             .then(|| entry.filename.to_owned())
                     });
-                    pending.push((path.clone(), entry.oid.to_owned(), invalid_component));
+                    pending.push((path.clone(), entry.oid.to_owned(), invalid_component, from_base));
                 } else if !self.paths.contains_key(path.as_bstr()) {
                     // Splitting the full path cannot detect separators or empty names in raw tree components.
                     for component in invalid_parent
@@ -151,19 +164,27 @@ impl IndexPlan {
         }
         index.sort_entries();
         index.verify_entries()?;
-        let mut resolved = HashSet::new();
+        // Sorted paths place `a` before `a-` and `a/b`, so each path is checked against the earlier paths that prefix it.
+        let mut ancestors: Vec<&BStr> = Vec::new();
         for entry in index
             .entries()
             .iter()
             .filter(|entry| entry.stage() == Stage::Unconflicted)
         {
             let path = entry.path(&index);
-            for (end, byte) in path.iter().enumerate() {
-                if *byte == b'/' && resolved.contains(path[..end].as_bstr()) {
-                    bail!(message!("The merge index has a stage-zero file above {path:?}").validation());
-                }
+            while ancestors
+                .last()
+                .is_some_and(|prefix| !path.starts_with(prefix.as_bytes()))
+            {
+                ancestors.pop();
             }
-            resolved.insert(path);
+            if ancestors
+                .last()
+                .is_some_and(|prefix| path.get(prefix.len()) == Some(&b'/'))
+            {
+                bail!(message!("The merge index has a stage-zero file above {path:?}").validation());
+            }
+            ancestors.push(path);
         }
         if let Some(existing) = existing {
             index.copy_metadata_from(existing)?;
@@ -193,8 +214,14 @@ impl IndexPlan {
         Self {
             tree_id: tree_id.to_owned(),
             paths: BTreeMap::new(),
+            subtrees: BTreeMap::new(),
             needs_review: [false; 3],
         }
+    }
+
+    /// Replace the input subtree at `path` with `tree_id`, or remove it.
+    pub(crate) fn record_subtree(&mut self, path: BString, tree_id: Option<gix_hash::ObjectId>) {
+        self.subtrees.insert(path, tree_id);
     }
 
     pub(crate) fn record(&mut self, path: BString, entry: Option<Entry>, unmerged: Option<Box<Unmerged>>) {

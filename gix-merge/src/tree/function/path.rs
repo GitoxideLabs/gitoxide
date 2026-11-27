@@ -101,7 +101,7 @@ pub(super) struct Path<'input> {
     /// Final index stages belong to this path, independently of diagnostic history.
     pub unmerged: Option<Box<Unmerged>>,
     pub path_conflict: bool,
-    opaque: bool,
+    pub(super) opaque: bool,
 }
 
 impl<'input> Path<'input> {
@@ -222,12 +222,36 @@ impl Trivial {
     }
 }
 
+/// A directory that one input resolves entirely, read only once its entries are needed.
+#[derive(Debug)]
+pub(super) struct Deferred {
+    pub name: Range<usize>,
+    pub inputs: [Option<Entry>; 3],
+    /// The number of `Collected::entries` preceding this directory in traversal order.
+    position: usize,
+}
+
+impl Deferred {
+    /// The side that changed this directory, or `0` if both sides changed it identically.
+    fn side(&self) -> usize {
+        if self.inputs[1] == self.inputs[2] {
+            0
+        } else if self.inputs[0] == self.inputs[2] {
+            1
+        } else {
+            2
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Collected {
     pub names: Vec<u8>,
     pub nested_names: bool,
     pub malformed_names: bool,
     pub entries: Vec<(Range<usize>, [Option<Entry>; 3])>,
+    /// Directories missing from `entries` and `unchanged`, along with everything below them.
+    pub deferred: Vec<Deferred>,
     pub unchanged: Vec<(Range<usize>, Entry)>,
 }
 
@@ -235,7 +259,7 @@ impl Collected {
     pub fn collect(trees: [&gix_hash::oid; 3], objects: &impl gix_object::Find, ordered: bool) -> Result<Self> {
         let mut collected = Self::default();
         let mut buffers: [Vec<u8>; 3] = Default::default();
-        let mut pending: Vec<_> = read_children(
+        let children = read_children(
             "".into(),
             trees.map(|tree_id| Some(tree_id.to_owned())),
             objects,
@@ -245,39 +269,123 @@ impl Collected {
             ordered,
             &mut collected.nested_names,
             &mut collected.malformed_names,
-        )?
-        .into_iter()
-        .rev()
-        .collect();
+        )?;
+        collected.traverse(children, objects, &mut buffers, ordered, true)?;
+        // Unusual names can alias paths below directories that were deferred before their discovery.
+        if !collected.deferred.is_empty() && (collected.malformed_names || collected.nested_names) {
+            collected.expand_deferred(objects, ordered, [true; 3])?;
+        }
+        Ok(collected)
+    }
+
+    /// Collect `siblings` and everything below them, optionally deferring directories that one input resolves.
+    fn traverse(
+        &mut self,
+        siblings: Vec<(Range<usize>, [Option<Entry>; 3])>,
+        objects: &impl gix_object::Find,
+        buffers: &mut [Vec<u8>; 3],
+        ordered: bool,
+        defer: bool,
+    ) -> Result<()> {
+        let mut pending: Vec<_> = siblings.into_iter().rev().collect();
         while let Some((name, inputs)) = pending.pop() {
             let common = common_entry(inputs);
             if let Some(entry) = common.filter(|entry| entry.mode == entry.mode.kind().into()) {
-                collected.unchanged.push((name, entry));
+                self.unchanged.push((name, entry));
+                continue;
+            }
+            if defer && is_deferrable_directory(inputs) {
+                self.deferred.push(Deferred {
+                    name,
+                    inputs,
+                    position: self.entries.len(),
+                });
                 continue;
             }
             let tree_ids = directory_ids(inputs);
             if common.is_none() && tree_ids.iter().any(Option::is_some) {
-                let prefix = collected.names[name.clone()].to_owned();
+                let prefix = self.names[name.clone()].to_owned();
                 pending.extend(
                     read_children(
                         prefix.as_bstr(),
                         tree_ids,
                         objects,
-                        &mut collected.names,
-                        &mut collected.unchanged,
-                        &mut buffers,
+                        &mut self.names,
+                        &mut self.unchanged,
+                        buffers,
                         ordered,
-                        &mut collected.nested_names,
-                        &mut collected.malformed_names,
+                        &mut self.nested_names,
+                        &mut self.malformed_names,
                     )?
                     .into_iter()
                     .rev(),
                 );
             }
-            collected.entries.push((name, inputs));
+            self.entries.push((name, inputs));
         }
-        collected.names.shrink_to_fit();
-        Ok(collected)
+        Ok(())
+    }
+
+    /// Read the deferred directories that rename tracking has to see.
+    ///
+    /// Directories changed by one side hide only leaves which the other side left alone, so renames
+    /// among them resolve like the directories themselves. They matter once that side visibly adds or
+    /// removes a leaf that the other side changed as well, removes a directory, or keeps a directory
+    /// which the other side lacks, as renames and directory renames can then cross into them.
+    /// Directories changed identically by both sides hide sources and destinations of either side.
+    pub(super) fn expand_deferred_for_rewrites(&mut self, objects: &impl gix_object::Find) -> Result<()> {
+        if self.deferred.is_empty() {
+            return Ok(());
+        }
+        let mut deferred = [false; 3];
+        for directory in &self.deferred {
+            deferred[directory.side()] = true;
+        }
+        let is_leaf = |entry: Option<Entry>| entry.is_some_and(|entry| entry.mode.is_no_tree());
+        let is_tree = |entry: Option<Entry>| entry.is_some_and(|entry| entry.mode.is_tree());
+        let mut expand = [false; 3];
+        let mut structural = false;
+        for (_, inputs) in &self.entries {
+            for side in 1..=2 {
+                let [base, current, other] = [inputs[0], inputs[side], inputs[3 - side]];
+                let leaf = is_leaf(base) != is_leaf(current);
+                let directory = (is_tree(base) && !is_tree(current)) || (is_tree(current) && !is_tree(other));
+                structural |= leaf || directory;
+                expand[side] |= directory || (leaf && other != base);
+            }
+        }
+        if deferred[0] && (deferred[1] || deferred[2] || structural) {
+            expand = [true; 3];
+        }
+        if (0..3).any(|side| expand[side] && deferred[side]) {
+            self.expand_deferred(objects, true, expand)?;
+        }
+        Ok(())
+    }
+
+    /// Read the deferred directories whose [side](Deferred::side()) is set in `expand`,
+    /// placing their entries where an eager traversal would have collected them.
+    fn expand_deferred(&mut self, objects: &impl gix_object::Find, ordered: bool, expand: [bool; 3]) -> Result<()> {
+        let entries = std::mem::take(&mut self.entries);
+        let mut deferred = std::mem::take(&mut self.deferred).into_iter().peekable();
+        let mut buffers: [Vec<u8>; 3] = Default::default();
+        self.entries.reserve(entries.len());
+        for (position, entry) in entries.into_iter().map(Some).chain([None]).enumerate() {
+            while let Some(mut directory) = deferred.next_if(|directory| directory.position == position) {
+                if expand[directory.side()] {
+                    let root = vec![(directory.name, directory.inputs)];
+                    self.traverse(root, objects, &mut buffers, ordered, false)?;
+                } else {
+                    directory.position = self.entries.len();
+                    self.deferred.push(directory);
+                }
+            }
+            self.entries.extend(entry);
+        }
+        if !self.deferred.is_empty() && (self.malformed_names || self.nested_names) {
+            return self.expand_deferred(objects, ordered, [true; 3]);
+        }
+        Ok(())
     }
 
     pub(super) fn compact_unchanged_for_blob_edits(&mut self, allow_absent: bool) {
@@ -307,6 +415,7 @@ impl<'input> State<'input> {
     pub fn new(
         names: &'input [u8],
         entries: Vec<(Range<usize>, [Option<Entry>; 3])>,
+        deferred: Vec<Deferred>,
         unchanged: Vec<(Range<usize>, Entry)>,
         resolve_trivial: bool,
     ) -> Self {
@@ -325,6 +434,16 @@ impl<'input> State<'input> {
             let node = Path::from_inputs(path.clone(), inputs);
             state.entries.insert(path, Box::new(node));
         }
+        for Deferred { name, inputs, .. } in deferred {
+            let path = Cow::Borrowed(names[name].as_bstr());
+            let mut node = Path::from_inputs(path.clone(), inputs);
+            node.opaque = true;
+            if resolve_trivial {
+                let choice = trivial_choice(inputs).expect("one input resolves a deferred directory");
+                node.set_result(inputs[choice]);
+            }
+            state.entries.insert(path, Box::new(node));
+        }
         // Bulk construction avoids a tree lookup for each clean input path.
         state.trivial = trivial.into_iter().collect();
         state.unchanged = unchanged
@@ -336,11 +455,15 @@ impl<'input> State<'input> {
 
     /// Make a lookup and its ancestors explicit without expanding unrelated siblings.
     pub fn ensure_path(&mut self, path: &BStr, objects: &impl gix_object::Find) -> Result<()> {
+        let mut pending = Vec::new();
         for (idx, &byte) in path.iter().enumerate() {
             if byte == b'/' {
                 let parent = path[..idx].as_bstr();
                 self.materialize(parent);
-                self.expand(parent, objects, false)?;
+                self.expand(parent, objects, false, &mut pending)?;
+                while let Some(path) = pending.pop() {
+                    self.expand(path.as_bstr(), objects, false, &mut pending)?;
+                }
             }
         }
         self.materialize(path);
@@ -402,7 +525,7 @@ impl<'input> State<'input> {
                 .map(|(path, _)| path.clone().into_owned()),
         );
         while let Some(path) = pending.pop() {
-            pending.extend(self.expand(path.as_bstr(), objects, true)?);
+            self.expand(path.as_bstr(), objects, true, &mut pending)?;
         }
         Ok(())
     }
@@ -412,15 +535,18 @@ impl<'input> State<'input> {
         path: &BStr,
         objects: &impl gix_object::Find,
         explicit_children: bool,
-    ) -> Result<Vec<BString>> {
+        pending: &mut Vec<BString>,
+    ) -> Result<()> {
         let Some(node) = self.entries.get(path).filter(|node| node.opaque) else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         let retain_children = match node.result {
             Resolution::Present(entry) => entry.mode.is_tree(),
             Resolution::Pending => true,
             Resolution::Absent => false,
         };
+        // Children of a pending directory are resolved along with all other paths, unless that already began.
+        let resolve_children = node.result != Resolution::Pending || self.live.is_some();
         let mut names = Vec::new();
         let mut unchanged = Vec::new();
         let children = read_children(
@@ -442,7 +568,6 @@ impl<'input> State<'input> {
         if matches!(node.result, Resolution::Present(entry) if entry.mode.is_tree()) {
             self.set_result(path, None);
         }
-        let mut opaque_children = Vec::new();
         for (name, inputs) in children
             .into_iter()
             .chain(unchanged.into_iter().map(|(name, entry)| (name, [Some(entry); 3])))
@@ -465,11 +590,20 @@ impl<'input> State<'input> {
                 continue;
             }
             let mut node = Path::from_inputs(Cow::Owned(path.clone()), inputs);
-            if node.opaque {
-                opaque_children.push(path.clone());
-            }
+            // Changed directories need their entries right away unless one input resolves them.
+            let deferrable = is_deferrable_directory(inputs);
+            let expand_now = !deferrable && !node.opaque && inputs.iter().flatten().any(|entry| entry.mode.is_tree());
+            node.opaque |= deferrable || expand_now;
             if !retain_children {
                 node.result = Resolution::Absent;
+            } else if resolve_children
+                && node.result == Resolution::Pending
+                && let Some(choice) = trivial_choice(inputs)
+            {
+                node.set_result(inputs[choice]);
+            }
+            if expand_now || (explicit_children && node.opaque) {
+                pending.push(path.clone());
             }
             if matches!(node.result, Resolution::Present(_))
                 && let Some(live) = &mut self.live
@@ -478,7 +612,7 @@ impl<'input> State<'input> {
             }
             self.entries.insert(Cow::Owned(path), Box::new(node));
         }
-        Ok(opaque_children)
+        Ok(())
     }
 
     /// Snapshot the normalized paths so every descendant is resolved before its parent.
@@ -698,6 +832,17 @@ fn trivial_choice(entries: [Option<Entry>; 3]) -> Option<usize> {
 
 fn common_entry(inputs: [Option<Entry>; 3]) -> Option<Entry> {
     inputs[0].filter(|entry| inputs[1] == Some(*entry) && inputs[2] == Some(*entry))
+}
+
+fn is_deferrable_directory(inputs: [Option<Entry>; 3]) -> bool {
+    common_entry(inputs).is_none()
+        && trivial_choice(inputs).is_some()
+        && inputs.iter().flatten().any(|entry| entry.mode.is_tree())
+        && inputs.iter().flatten().all(|entry| {
+            entry.mode == entry.mode.kind().into()
+                && !entry.id.is_null()
+                && (!entry.mode.is_tree() || !entry.id.is_empty_tree())
+        })
 }
 
 #[derive(Default)]
@@ -1121,7 +1266,13 @@ mod tests {
         for hash in [gix_hash::Kind::Sha1, gix_hash::Kind::Sha256] {
             let empty_tree_id = gix_hash::ObjectId::empty_tree(hash);
             let collected = Collected::collect([&empty_tree_id; 3], &gix_object::find::Never::panic_on_access(), true)?;
-            let state = State::new(&collected.names, collected.entries, collected.unchanged, false);
+            let state = State::new(
+                &collected.names,
+                collected.entries,
+                collected.deferred,
+                collected.unchanged,
+                false,
+            );
             assert!(
                 state.entries.is_empty(),
                 "the known empty tree requires no object lookup"
@@ -1170,7 +1321,13 @@ mod tests {
             ["dir/a", "other/a", "dir/c"],
             "each consecutive sibling group retains its first nonempty-directory witness"
         );
-        let mut state = State::new(&collected.names, collected.entries, collected.unchanged, false);
+        let mut state = State::new(
+            &collected.names,
+            collected.entries,
+            collected.deferred,
+            collected.unchanged,
+            false,
+        );
         state.prepare_resolution();
         state.set_result("dir/changed".into(), None);
         state.set_result("dir".into(), None);
@@ -1262,7 +1419,13 @@ mod tests {
         })?;
         let collected = Collected::collect([&root_tree_id; 3], &objects, true)?;
         assert!(!collected.malformed_names, "an opaque subtree has not been read yet");
-        let mut state = State::new(&collected.names, collected.entries, collected.unchanged, false);
+        let mut state = State::new(
+            &collected.names,
+            collected.entries,
+            collected.deferred,
+            collected.unchanged,
+            false,
+        );
         assert!(!state.malformed_names, "state tracks only reads made after collection");
         state.ensure_path("dir/a".into(), &objects)?;
         assert!(
@@ -1307,7 +1470,13 @@ mod tests {
         })?;
         let their_tree_id = objects.write(&gix_object::Tree::default())?;
         let collected = Collected::collect([&base_tree_id, &our_tree_id, &their_tree_id], &objects, true)?;
-        let mut state = State::new(&collected.names, collected.entries, collected.unchanged, false);
+        let mut state = State::new(
+            &collected.names,
+            collected.entries,
+            collected.deferred,
+            collected.unchanged,
+            false,
+        );
         let directory = state
             .entries
             .get_mut(BStr::new("d"))
@@ -1391,11 +1560,30 @@ mod tests {
             (our_tree_id, ["a", "a/child", "a.", "a0"]),
             (common_front_tree_id, ["a-", "a", "a/child", "a0"]),
         ] {
-            let collected = Collected::collect([&base_tree_id, &our_tree_id, &base_tree_id], &objects, true)?;
+            let mut collected = Collected::collect([&base_tree_id, &our_tree_id, &base_tree_id], &objects, true)?;
+            assert_eq!(
+                collected.deferred.len(),
+                1,
+                "a one-sided directory change is deferred until expansion is needed"
+            );
+            collected.expand_deferred(&objects, true, [true; 3])?;
             let traversal: Vec<_> = collected.entries.iter().map(|(name, _)| name.clone()).collect();
-            let state = State::new(&collected.names, collected.entries, collected.unchanged, false);
-            let unordered = Collected::collect([&base_tree_id, &our_tree_id, &base_tree_id], &objects, false)?;
-            let unordered = State::new(&unordered.names, unordered.entries, unordered.unchanged, false);
+            let state = State::new(
+                &collected.names,
+                collected.entries,
+                collected.deferred,
+                collected.unchanged,
+                false,
+            );
+            let mut unordered = Collected::collect([&base_tree_id, &our_tree_id, &base_tree_id], &objects, false)?;
+            unordered.expand_deferred(&objects, false, [true; 3])?;
+            let unordered = State::new(
+                &unordered.names,
+                unordered.entries,
+                unordered.deferred,
+                unordered.unchanged,
+                false,
+            );
             assert_eq!(
                 unordered.unchanged, state.unchanged,
                 "ordering cannot change compact input identities"
@@ -1833,7 +2021,7 @@ mod tests {
             names.extend_from_slice(path.as_bytes());
             (start..names.len(), inputs)
         });
-        let mut state = State::new(&names, entries.into(), Vec::new(), true);
+        let mut state = State::new(&names, entries.into(), Vec::new(), Vec::new(), true);
         assert_eq!(
             state.trivial[BStr::new("duplicate")].entry(),
             Some(changed),
@@ -2025,7 +2213,13 @@ mod tests {
     fn identical_subtrees_remain_opaque_and_emit_the_original_tree() -> TestResult {
         let fixture = opaque_fixture()?;
         let collected = Collected::collect([&fixture.root_tree_id; 3], &fixture.objects, true)?;
-        let mut state = State::new(&collected.names, collected.entries, collected.unchanged, false);
+        let mut state = State::new(
+            &collected.names,
+            collected.entries,
+            collected.deferred,
+            collected.unchanged,
+            false,
+        );
         assert!(state.entries.is_empty(), "identical inputs need no mutable stages");
         assert_eq!(
             state.unchanged.len(),
@@ -2074,7 +2268,13 @@ mod tests {
             collected.unchanged.is_empty(),
             "a shared noncanonical directory does not collect its descendants"
         );
-        let state = State::new(&collected.names, collected.entries, collected.unchanged, false);
+        let state = State::new(
+            &collected.names,
+            collected.entries,
+            collected.deferred,
+            collected.unchanged,
+            false,
+        );
         assert_eq!(state.entries.len(), 1, "only the noncanonical subtree root is indexed");
         assert!(
             state.entries[BStr::new("dir")].opaque,
@@ -2088,7 +2288,13 @@ mod tests {
         let fixture = opaque_fixture()?;
         for retained in [true, false] {
             let collected = Collected::collect([&fixture.root_tree_id; 3], &fixture.objects, true)?;
-            let mut state = State::new(&collected.names, collected.entries, collected.unchanged, false);
+            let mut state = State::new(
+                &collected.names,
+                collected.entries,
+                collected.deferred,
+                collected.unchanged,
+                false,
+            );
             state.ensure_path("dir".into(), &fixture.objects)?;
             if !retained {
                 state
@@ -2134,7 +2340,13 @@ mod tests {
     fn expanding_for_normalization_preserves_inputs_and_invalidates_changed_stages() -> TestResult {
         let fixture = opaque_fixture()?;
         let collected = Collected::collect([&fixture.root_tree_id; 3], &fixture.objects, true)?;
-        let mut state = State::new(&collected.names, collected.entries, collected.unchanged, false);
+        let mut state = State::new(
+            &collected.names,
+            collected.entries,
+            collected.deferred,
+            collected.unchanged,
+            false,
+        );
         state.ensure_path("dir/taken~A".into(), &fixture.objects)?;
         state.ensure_subtree("dir".into(), &fixture.objects)?;
         assert!(
@@ -2219,6 +2431,369 @@ mod tests {
             node.trivial_choice(),
             None,
             "equal contents cannot erase a structural path conflict"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn directories_are_deferred_if_one_input_resolves_them_without_normalization() {
+        let hash = gix_testtools::object_hash();
+        let entry = |mode: &[u8], id: &str| {
+            Some(Entry {
+                mode: gix_object::tree::EntryMode::from_bytes(mode).expect("valid octal mode"),
+                id: gix_object::compute_hash(hash, gix_object::Kind::Blob, id.as_bytes()).expect("hashing succeeds"),
+            })
+        };
+        let tree = |id| entry(b"40000", id);
+        let blob = |id| entry(b"100644", id);
+        let empty_tree = Some(Entry {
+            id: gix_hash::ObjectId::empty_tree(hash),
+            ..tree("").expect("present")
+        });
+        let null = Some(Entry {
+            id: hash.null(),
+            ..tree("").expect("present")
+        });
+        for (inputs, expected, message) in [
+            ([tree("a"), tree("b"), tree("a")], true, "we changed it"),
+            ([tree("a"), tree("a"), tree("b")], true, "they changed it"),
+            ([tree("a"), tree("b"), tree("b")], true, "both changed it equally"),
+            ([None, tree("a"), None], true, "we added it"),
+            ([tree("a"), tree("a"), None], true, "they removed it"),
+            ([blob("a"), tree("b"), blob("a")], true, "we replaced a file with it"),
+            ([tree("a"), tree("a"), blob("b")], true, "they replaced it with a file"),
+            (
+                [tree("a"), tree("a"), tree("a")],
+                false,
+                "unchanged directories are not even collected",
+            ),
+            (
+                [tree("a"), tree("b"), tree("c")],
+                false,
+                "both sides changed it differently",
+            ),
+            ([tree("a"), tree("b"), None], false, "we changed what they removed"),
+            (
+                [blob("a"), blob("b"), blob("a")],
+                false,
+                "files are resolved as they are collected",
+            ),
+            ([None, empty_tree, None], false, "empty directories are not retained"),
+            (
+                [tree("a"), tree("b"), empty_tree],
+                false,
+                "they emptied what we changed",
+            ),
+            (
+                [tree("a"), null, tree("a")],
+                false,
+                "null object IDs are rejected entry by entry",
+            ),
+            (
+                [entry(b"100664", "a"), tree("b"), entry(b"100664", "a")],
+                false,
+                "unusual modes are normalized entry by entry",
+            ),
+        ] {
+            assert_eq!(super::is_deferrable_directory(inputs), expected, "{message}");
+        }
+    }
+
+    #[test]
+    fn unusual_names_found_after_deferring_directories_read_them_as_well() -> TestResult {
+        let objects = gix_odb::memory::Proxy::new(gix_object::find::Never, gix_testtools::object_hash());
+        let blob_id = objects.write_buf(gix_object::Kind::Blob, b"original")?;
+        let changed_blob_id = objects.write_buf(gix_object::Kind::Blob, b"changed")?;
+        let entry = |name: &str, mode: EntryKind, oid| gix_object::tree::Entry {
+            filename: name.into(),
+            mode: mode.into(),
+            oid,
+        };
+        let directory = |names: &[&str], blob_id| {
+            write_tree_entries(&objects, names.iter().map(|name| entry(name, EntryKind::Blob, blob_id)))
+        };
+        let root = |deferred_tree_id, traversed_tree_id| {
+            objects.write(&gix_object::Tree {
+                entries: vec![
+                    entry("deferred", EntryKind::Tree, deferred_tree_id),
+                    entry("traversed", EntryKind::Tree, traversed_tree_id),
+                ],
+            })
+        };
+        let base_tree_id = root(directory(&["a"], blob_id)?, directory(&["a"], blob_id)?)?;
+        let their_tree_id = root(directory(&["a"], blob_id)?, directory(&["a"], changed_blob_id)?)?;
+        for (names, nested) in [(["b", "a"], false), (["a", "nested/name"], true)] {
+            let our_tree_id = root(directory(&["a"], changed_blob_id)?, directory(&names, blob_id)?)?;
+            let collected = Collected::collect([&base_tree_id, &our_tree_id, &their_tree_id], &objects, true)?;
+            assert!(
+                collected.malformed_names,
+                "the directory traversed last has unusual names"
+            );
+            assert_eq!(collected.nested_names, nested, "separators are tracked independently");
+            assert!(
+                collected.deferred.is_empty(),
+                "the directory that only we changed is read once unusual names are found"
+            );
+            assert_eq!(
+                collected.entries[..3]
+                    .iter()
+                    .map(|(name, _)| collected.names[name.clone()].as_bstr())
+                    .collect::<Vec<_>>(),
+                ["deferred", "deferred/a", "traversed"],
+                "its entries are collected where they would have been without deferring it"
+            );
+        }
+        Ok(())
+    }
+
+    /// Write a tree with the blobs at `paths`, whose contents are their second element.
+    fn write_blobs(
+        objects: &(impl gix_object::Find + Write),
+        paths: &[(&str, &str)],
+    ) -> TestResult<gix_hash::ObjectId> {
+        let mut editor = gix_object::tree::Editor::new(Default::default(), objects, gix_testtools::object_hash());
+        for (path, content) in paths {
+            let blob_id = objects.write_buf(gix_object::Kind::Blob, content.as_bytes())?;
+            editor.upsert(path.split('/'), EntryKind::Blob, blob_id)?;
+        }
+        Ok(editor.write(|tree| objects.write(tree))?)
+    }
+
+    #[test]
+    fn rename_tracking_reads_deferred_directories_only_if_it_can_observe_them() -> TestResult {
+        let objects = gix_odb::memory::Proxy::new(gix_object::find::Never, gix_testtools::object_hash());
+        let base = [
+            "both/a",
+            "mixed/a",
+            "mixed/b",
+            "mixed/sub/a",
+            "ours/deep/a",
+            "theirs/deep/a",
+        ];
+        // Each edit replaces or adds the content of a path, or removes it.
+        let write_tree = |edits: &[(&str, Option<&str>)]| {
+            let paths: Vec<_> = base
+                .into_iter()
+                .filter(|path| !edits.iter().any(|(edited, _)| edited == path))
+                .map(|path| (path, "base"))
+                .chain(edits.iter().filter_map(|(path, content)| Some((*path, (*content)?))))
+                .collect();
+            write_blobs(&objects, &paths)
+        };
+        let base_tree_id = write_tree(&[])?;
+        let ours = ("ours/deep/a", Some("ours"));
+        let theirs = ("theirs/deep/a", Some("theirs"));
+        let same = ("both/a", Some("same"));
+        for (our_edits, their_edits, expected, message) in [
+            (
+                [ours, ("mixed/a", Some("ours"))],
+                [theirs, ("mixed/b", Some("theirs"))],
+                &["ours", "theirs"][..],
+                "edits in place are neither sources nor destinations",
+            ),
+            (
+                [ours, ("mixed/a", None)],
+                [theirs, ("mixed/b", Some("theirs"))],
+                &["ours", "theirs"],
+                "renaming a leaf which the other side left alone resolves like removing and adding it",
+            ),
+            (
+                [ours, ("mixed/a", None)],
+                [theirs, ("mixed/a", Some("theirs"))],
+                &["theirs"],
+                "a removed leaf which the other side changed may have a deferred destination",
+            ),
+            (
+                [ours, ("mixed/new", Some("ours"))],
+                [theirs, ("mixed/new", Some("theirs"))],
+                &[],
+                "a leaf added by both sides may have a deferred source on either side",
+            ),
+            (
+                [ours, ("mixed/sub/a", None)],
+                [theirs, ("mixed/sub/new", Some("theirs"))],
+                &[],
+                "a removed directory may have a deferred destination for what the other side added to it",
+            ),
+            (
+                [ours, same],
+                [theirs, same],
+                &[],
+                "equal changes hide sources and destinations of either side",
+            ),
+            (
+                [same, ("mixed/a", Some("ours"))],
+                [same, ("mixed/b", Some("theirs"))],
+                &["both"],
+                "equal changes cannot interact with edits in place",
+            ),
+        ] {
+            let mut collected = Collected::collect(
+                [&base_tree_id, &write_tree(&our_edits)?, &write_tree(&their_edits)?],
+                &objects,
+                true,
+            )?;
+            collected.expand_deferred_for_rewrites(&objects)?;
+            let deferred: Vec<_> = collected
+                .deferred
+                .iter()
+                .map(|directory| collected.names[directory.name.clone()].as_bstr())
+                .collect();
+            assert_eq!(deferred, expected, "{message}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_directories_read_later_resolve_to_the_chosen_input() -> TestResult {
+        let objects = gix_odb::memory::Proxy::new(gix_object::find::Never, gix_testtools::object_hash());
+        let base_tree_id = write_blobs(
+            &objects,
+            &[
+                ("changed/keep", "base"),
+                ("changed/nested/a", "base"),
+                ("removed/a", "base"),
+                ("to-dir", "base"),
+                ("to-file/a", "base"),
+            ],
+        )?;
+        let our_paths = [
+            ("added/nested/a", "ours"),
+            ("changed/added", "ours"),
+            ("changed/keep", "base"),
+            ("changed/nested/a", "ours"),
+            ("to-dir/a", "ours"),
+            ("to-file", "ours"),
+        ];
+        let our_tree_id = write_blobs(&objects, &our_paths)?;
+        let expected: Vec<_> = our_paths
+            .iter()
+            .map(|(path, content)| {
+                gix_object::compute_hash(gix_testtools::object_hash(), gix_object::Kind::Blob, content.as_bytes())
+                    .map(|blob_id| (BStr::new(path), blob_id))
+            })
+            .collect::<Result<_, _>>()?;
+        let directories = ["added", "changed", "removed", "to-dir", "to-file"];
+        for (current, other) in [(1, 2), (2, 1)] {
+            let mut trees: [&gix_hash::oid; 3] = [&base_tree_id; 3];
+            trees[current] = &our_tree_id;
+            // Pending directories resolve their children only once all other paths are being resolved as well.
+            for (resolve_trivial, resolving) in [(true, false), (true, true), (false, true)] {
+                let collected = Collected::collect(trees, &objects, true)?;
+                assert_eq!(
+                    collected.deferred.len(),
+                    directories.len(),
+                    "the side that changed a directory resolves it as modification, removal, addition or type change"
+                );
+                assert!(
+                    collected.deferred.iter().all(|directory| directory.side() == current),
+                    "the input that differs from the other two changed the directory"
+                );
+                let mut state = State::new(
+                    &collected.names,
+                    collected.entries,
+                    collected.deferred,
+                    collected.unchanged,
+                    resolve_trivial,
+                );
+                if resolving {
+                    state.prepare_resolution();
+                }
+                for directory in directories {
+                    assert!(
+                        state.entries[BStr::new(directory)].opaque,
+                        "deferred directories remain unread"
+                    );
+                    state.ensure_subtree(directory.into(), &objects)?;
+                }
+                let actual: Vec<_> = state
+                    .entries
+                    .iter()
+                    .filter_map(|(path, node)| match node.result {
+                        Resolution::Present(entry) if entry.mode.is_no_tree() => Some((path.as_ref(), entry.id)),
+                        _ => None,
+                    })
+                    .collect();
+                // A pending directory that became a file is resolved in its turn, like all pending paths.
+                let expected: Vec<_> = expected
+                    .iter()
+                    .filter(|(path, _)| resolve_trivial || *path != "to-file")
+                    .copied()
+                    .collect();
+                assert_eq!(
+                    actual, expected,
+                    "reading a deferred directory resolves each entry to the side that changed it"
+                );
+                for node in state.entries.values() {
+                    assert!(!node.opaque, "nested directories were read as well");
+                    assert_eq!(node.inputs[0], node.inputs[other], "one side left each path alone");
+                }
+                if resolving {
+                    for (directory, expected) in directories.into_iter().zip([true, true, false, true, false]) {
+                        assert_eq!(
+                            state.has_live_descendants(directory.into()),
+                            expected,
+                            "{directory}: live entries are counted while reading during resolution"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn directories_below_deferred_ones_are_read_unless_one_input_resolves_them() -> TestResult {
+        let objects = gix_odb::memory::Proxy::new(gix_object::find::Never, gix_testtools::object_hash());
+        let blob_id = objects.write_buf(gix_object::Kind::Blob, b"content")?;
+        let entry = |filename: &str, mode: EntryKind, oid| gix_object::tree::Entry {
+            filename: filename.into(),
+            mode: mode.into(),
+            oid,
+        };
+        let root = |nested_tree_id| -> TestResult<gix_hash::ObjectId> {
+            let directory_tree_id = objects.write(&gix_object::Tree {
+                entries: vec![entry("nested", EntryKind::Tree, nested_tree_id)],
+            })?;
+            Ok(objects.write(&gix_object::Tree {
+                entries: vec![entry("dir", EntryKind::Tree, directory_tree_id)],
+            })?)
+        };
+        // Once the parent is expanded, an empty tree has no children to retain it.
+        let empty_tree_id = gix_hash::ObjectId::empty_tree(gix_testtools::object_hash());
+        let base_tree_id = root(empty_tree_id)?;
+        let our_tree_id = root(objects.write(&gix_object::Tree {
+            entries: vec![
+                entry("a", EntryKind::Blob, blob_id),
+                entry("empty", EntryKind::Tree, empty_tree_id),
+            ],
+        })?)?;
+        let collected = Collected::collect([&base_tree_id, &our_tree_id, &base_tree_id], &objects, true)?;
+        assert_eq!(collected.deferred.len(), 1, "only we changed the top-level directory");
+        let mut state = State::new(
+            &collected.names,
+            collected.entries,
+            collected.deferred,
+            collected.unchanged,
+            true,
+        );
+        state.ensure_path("dir/a".into(), &objects)?;
+        assert!(
+            !state.entries[BStr::new("dir/nested")].opaque,
+            "the nested directory cannot be deferred again"
+        );
+        assert_eq!(
+            state.entries[BStr::new("dir/nested/empty")].result,
+            Resolution::Absent,
+            "required expansions are processed at every depth"
+        );
+        assert_eq!(
+            state.entries[BStr::new("dir/nested/a")].result,
+            Resolution::Present(Entry {
+                mode: EntryKind::Blob.into(),
+                id: blob_id
+            }),
+            "its entries are resolved like those of its parent"
         );
         Ok(())
     }

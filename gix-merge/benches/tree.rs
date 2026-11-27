@@ -596,7 +596,7 @@ mod linux {
     use criterion::{BatchSize, Criterion, Throughput};
     use gix_diff::Rewrites;
     use gix_hash::ObjectId;
-    use gix_merge::tree::{Options, Outcome, TreatAsUnresolved};
+    use gix_merge::tree::{IndexPlan, Options, Outcome, TreatAsUnresolved};
     use gix_object::{
         FindExt, Kind, Tree, Write,
         tree::{Editor, EntryKind},
@@ -677,11 +677,14 @@ mod linux {
         ours: ObjectId,
         theirs: ObjectId,
         changes: u64,
+        conflicts: usize,
     }
 
     struct Fixture {
         objects: ObjectDb,
         small: Scenario,
+        disjoint: Scenario,
+        overlapping: Scenario,
         large: Scenario,
     }
 
@@ -692,16 +695,21 @@ mod linux {
             ours: fixture.small.base,
             theirs: fixture.small.base,
             changes: 0,
+            conflicts: 0,
         };
         let equal_tips = Scenario {
             theirs: fixture.small.ours,
+            conflicts: 0,
             ..fixture.small
         };
         // Equal roots exercise shortcuts; the single deep conflict exposes unchanged-subtree collection cost.
+        // Subtrees changed by one side are taken as a whole, unless an overlap lets rename tracking read them.
         for (name, scenario) in [
             ("unchanged", unchanged),
             ("equal-tips", equal_tips),
             ("small-conflict", fixture.small),
+            ("disjoint-subtrees", fixture.disjoint),
+            ("overlapping-subtrees", fixture.overlapping),
             ("large-change", fixture.large),
         ] {
             let mut group = c.benchmark_group(format!("tree-merge/linux-sized/{name}"));
@@ -730,11 +738,23 @@ mod linux {
                     );
                 });
             }
+            // The index contains all files, most of which the merge itself never reads.
+            let index = validate(&fixture.objects, scenario, None);
+            group.throughput(Throughput::Elements(FILES as u64));
+            group.bench_function("to-index", |b| {
+                b.iter(|| {
+                    black_box(
+                        index
+                            .to_index(TreatAsUnresolved::git(), None, &fixture.objects, Default::default())
+                            .expect("the generated paths are valid"),
+                    )
+                });
+            });
             group.finish();
         }
     }
 
-    fn validate(objects: &ObjectDb, scenario: Scenario, rewrites: Option<Rewrites>) {
+    fn validate(objects: &ObjectDb, scenario: Scenario, rewrites: Option<Rewrites>) -> IndexPlan {
         let mut diff_state = gix_diff::tree::State::default();
         let mut diff_resource_cache = new_diff_resource_cache();
         let mut blob_merge = new_blob_merge_platform();
@@ -760,12 +780,20 @@ mod linux {
                 "equal input trees retain all unchanged entries"
             );
         } else {
-            assert_eq!(outcome.conflicts.len(), 1, "the workload has exactly one conflict");
+            assert_eq!(
+                outcome.conflicts.len(),
+                scenario.conflicts,
+                "the workload has the expected conflicts"
+            );
             assert!(
-                outcome.conflicts[0].is_unresolved(TreatAsUnresolved::git()),
+                outcome
+                    .conflicts
+                    .iter()
+                    .all(|conflict| conflict.is_unresolved(TreatAsUnresolved::git())),
                 "the conflicting text edit remains unresolved"
             );
         }
+        outcome.index
     }
 
     fn merge<'objects>(
@@ -822,8 +850,16 @@ mod linux {
             .map(|(idx, _)| idx)
             .expect("the fixture contains files");
         let small = small_scenario(&objects, base, &files[conflict_idx]);
+        let disjoint = one_sided_scenario(&objects, base, &files, false);
+        let overlapping = one_sided_scenario(&objects, base, &files, true);
         let large = large_scenario(&objects, base, &files, conflict_idx);
-        Fixture { objects, small, large }
+        Fixture {
+            objects,
+            small,
+            disjoint,
+            overlapping,
+            large,
+        }
     }
 
     fn base_tree(objects: &ObjectDb) -> (ObjectId, Vec<File>) {
@@ -896,6 +932,47 @@ mod linux {
             ours: write_tree(objects, &mut ours),
             theirs: write_tree(objects, &mut theirs),
             changes: 2,
+            conflicts: 1,
+        }
+    }
+
+    /// We edit a few files below `rust`, while they edit and rename many files elsewhere.
+    /// With `overlap`, they also remove a file that we edited, so rename tracking has to read their directories.
+    fn one_sided_scenario(objects: &ObjectDb, base: ObjectId, files: &[File], overlap: bool) -> Scenario {
+        const OUR_MODIFICATIONS: usize = 10;
+        let mut ours = editor(objects, base);
+        let mut theirs = editor(objects, base);
+        let (our_files, their_files): (Vec<_>, Vec<_>) = files.iter().partition(|file| file.path.starts_with("rust/"));
+        for file in &our_files[..OUR_MODIFICATIONS] {
+            modify(objects, &mut ours, file, "ours");
+        }
+        if overlap {
+            theirs
+                .remove(our_files[0].path.split('/'))
+                .expect("generated paths are valid");
+        }
+        let mut indices = (0..their_files.len()).map(|idx| idx * SPREAD_STEP % their_files.len());
+        for _ in 0..MODIFICATIONS_PER_SIDE {
+            modify(
+                objects,
+                &mut theirs,
+                their_files[indices.next().expect("enough files for their modifications")],
+                "theirs",
+            );
+        }
+        for idx in 0..RENAMES_PER_SIDE {
+            rename(
+                &mut theirs,
+                their_files[indices.next().expect("enough files for their renames")],
+                &format!("moved/theirs/batch-{:02}/file-{idx:04}.c", idx / 50),
+            );
+        }
+        Scenario {
+            base,
+            ours: write_tree(objects, &mut ours),
+            theirs: write_tree(objects, &mut theirs),
+            changes: (OUR_MODIFICATIONS + MODIFICATIONS_PER_SIDE + RENAMES_PER_SIDE) as u64 + u64::from(overlap),
+            conflicts: usize::from(overlap),
         }
     }
 
@@ -944,6 +1021,7 @@ mod linux {
             ours: write_tree(objects, &mut ours),
             theirs: write_tree(objects, &mut theirs),
             changes: LARGE_SIDE_CHANGES,
+            conflicts: 1,
         }
     }
 
