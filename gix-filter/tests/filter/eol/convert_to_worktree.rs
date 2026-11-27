@@ -85,6 +85,15 @@ fn each_nl_is_replaced_with_crnl() -> TestResult {
         "the buffer has to be changed as it is explicitly demanded and has newlines to convert"
     );
     assert_eq!(buf.as_bstr(), "hi\r\n\r\nho\r\nend");
+
+    let changed = eol::convert_to_worktree(
+        b"binary\0linefeed\nho",
+        AttributesDigest::TextCrlf,
+        &mut buf,
+        Default::default(),
+    )?;
+    assert!(changed, "what's binary in auto-mode is converted if declared as text");
+    assert_eq!(buf.as_bstr(), "binary\0linefeed\r\nho");
     Ok(())
 }
 

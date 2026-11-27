@@ -19,6 +19,10 @@ pub fn convert_to_worktree(
     if src.is_empty() || digest.to_eol(config) != Some(Mode::CrLf) {
         return Ok(false);
     }
+    // When detecting text, a null byte early on is the fastest way to tell that it's binary and thus never converted.
+    if digest.is_auto_text() && src[..src.len().min(8000)].find_byte(0).is_some() {
+        return Ok(false);
+    }
     let stats = Stats::from_bytes(src);
     if !stats.will_convert_lf_to_crlf(digest, config) {
         return Ok(false);
