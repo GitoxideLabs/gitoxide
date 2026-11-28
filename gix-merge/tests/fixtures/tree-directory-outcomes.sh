@@ -21,10 +21,14 @@ tree () {
 
 first_blob_id=$(printf 'first\n' | git hash-object -w --stdin)
 second_blob_id=$(printf 'second\n' | git hash-object -w --stdin)
+third_blob_id=$(printf 'third\n' | git hash-object -w --stdin)
 added_blob_id=$(printf 'added\n' | git hash-object -w --stdin)
 blocked_blob_id=$(printf 'occupied\n' | git hash-object -w --stdin)
 
-for layout in root nested-root tie blocked-file blocked-parent collision; do
+for layout in root nested-root tie blocked-file blocked-parent collision \
+  surviving-ancestor-split surviving-ancestor-new-subdir \
+  removed-ancestor-split removed-ancestor-indirect-split removed-ancestor-indirect-relocation \
+  both-removed-child-split; do
   base=(old/a "$first_blob_id")
   ours=(a "$first_blob_id")
   theirs=(old/a "$first_blob_id" old/new "$added_blob_id")
@@ -50,6 +54,37 @@ for layout in root nested-root tie blocked-file blocked-parent collision; do
       base=(one/a "$first_blob_id" two/b "$second_blob_id")
       ours=(target/a "$first_blob_id" target/b "$second_blob_id")
       theirs=("${base[@]}" one/new "$added_blob_id" two/new "$blocked_blob_id") ;;
+    surviving-ancestor-split)
+      # Adding a file inside surviving ancestor a/ must not make removed a/b/ relevant.
+      base=(a/stay "$third_blob_id" a/b/f1 "$first_blob_id" a/b/f2 "$second_blob_id")
+      ours=(a/stay "$third_blob_id" left/f1 "$first_blob_id" right/f2 "$second_blob_id")
+      theirs=("${base[@]}" a/new "$added_blob_id") ;;
+    surviving-ancestor-new-subdir)
+      # Neither surviving ancestor a/ nor new subdir a/b/newdir/ makes removed a/b/ relevant.
+      base=(a/stay "$third_blob_id" a/b/f1 "$first_blob_id" a/b/f2 "$second_blob_id")
+      ours=(a/stay "$third_blob_id" target/f1 "$first_blob_id" target/f2 "$second_blob_id")
+      theirs=("${base[@]}" a/new "$added_blob_id" a/b/newdir/nested "$blocked_blob_id") ;;
+    removed-ancestor-split)
+      # Adding a file directly inside removed ancestor a/ makes removed child a/b/ relevant for direct renames.
+      base=(a/f0 "$third_blob_id" a/b/f1 "$first_blob_id" a/b/f2 "$second_blob_id")
+      ours=(target/f0 "$third_blob_id" left/f1 "$first_blob_id" right/f2 "$second_blob_id")
+      theirs=("${base[@]}" a/new "$added_blob_id") ;;
+    both-removed-child-split)
+      # Adding a/new makes a/ relevant. Its child a/b/ was removed on both sides,
+      # so both sets of direct renames count, including the adding side's split.
+      base=(a/f0 "$third_blob_id" a/b/f1 "$first_blob_id" a/b/f2 "$second_blob_id")
+      ours=(target/f0 "$third_blob_id" target/b/f1 "$first_blob_id" target/b/f2 "$second_blob_id")
+      theirs=(a/f0 "$third_blob_id" a/new "$added_blob_id" left/f1 "$first_blob_id" right/f2 "$second_blob_id") ;;
+    removed-ancestor-indirect-split)
+      # Ancestor-only relevance does not collect indirect suffix votes for intermediate directory a/b/.
+      base=(a/f0 "$third_blob_id" a/b/c/f1 "$first_blob_id" a/b/d/f2 "$second_blob_id")
+      ours=(target/f0 "$third_blob_id" left/c/f1 "$first_blob_id" right/d/f2 "$second_blob_id")
+      theirs=("${base[@]}" a/new "$added_blob_id") ;;
+    removed-ancestor-indirect-relocation)
+      # Without indirect votes on a/b/, a/b/newdir/nested relocates via removed ancestor a/ -> target/.
+      base=(a/f0 "$third_blob_id" a/b/c/f1 "$first_blob_id" a/b/d/f2 "$second_blob_id")
+      ours=(target/f0 "$third_blob_id" other/c/f1 "$first_blob_id" other/d/f2 "$second_blob_id")
+      theirs=("${base[@]}" a/new "$added_blob_id" a/b/newdir/nested "$blocked_blob_id") ;;
   esac
   base_commit_id=$(git commit-tree "$(tree "${base[@]}")" -m "$layout base")
   git update-ref "refs/heads/A-$layout" "$(git commit-tree "$(tree "${ours[@]}")" -p "$base_commit_id" -m ours)"

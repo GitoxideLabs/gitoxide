@@ -155,38 +155,6 @@ fn deferred_directory_order(paths: &[&BStr]) -> Vec<usize> {
     order
 }
 
-/// Like Git, only use a directory rename when the other side adds a leaf directly inside it or an ancestor.
-pub(super) fn retain_relevant_directory_renames(changes: &mut Changes, other: &[Change]) {
-    if changes.directories.is_empty() {
-        return;
-    }
-    let relevant_directories: std::collections::HashSet<_> = other
-        .iter()
-        .filter(|change| {
-            !change.entry_mode().is_tree() && matches!(change, Change::Addition { .. } | Change::Rewrite { .. })
-        })
-        .filter_map(|change| {
-            let path = change.location();
-            path.rfind_byte(b'/').map(|slash| path[..slash].as_bstr())
-        })
-        .collect();
-    let is_relevant = |source_location: &bstr::BStr| {
-        let mut path = source_location;
-        loop {
-            if relevant_directories.contains(path) {
-                return true;
-            }
-            let Some(slash) = path.rfind_byte(b'/') else {
-                return false;
-            };
-            path = path[..slash].as_bstr();
-        }
-    };
-    changes
-        .directories
-        .retain(|directory| is_relevant(directory.source.as_bstr()));
-}
-
 #[expect(clippy::too_many_arguments)]
 pub(super) fn collect(
     collected: &Collected,

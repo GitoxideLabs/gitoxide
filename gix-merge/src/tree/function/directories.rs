@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bstr::{BStr, BString, ByteSlice};
 use gix_diff::tree_with_rewrites::Change;
@@ -11,40 +11,82 @@ pub(super) struct DirectoryRename {
     pub destinations: nonempty::NonEmpty<BString>,
 }
 
-/// Infer removed directories' destinations from finalized file renames, retaining ties and root destinations.
+struct RelevantDirectory {
+    removed_on_side: bool,
+    for_self: bool,
+}
+
+/// Infer relevant removed directories' destinations from finalized file renames,
+/// retaining ties and root destinations.
+///
+/// Mirrors Git's `merge-ort.c` and `diffcore-rename.c`: a removed directory is
+/// self-relevant when the opposite side adds a non-tree entry directly inside it,
+/// and ancestor-relevant when a removed ancestor is self-relevant. Self-relevant
+/// directories accumulate votes from both direct and suffix-matching descendant
+/// renames, while ancestor-relevant directories only receive votes from direct
+/// child renames.
 pub(super) fn infer(collected: &Collected, changes: &[Change], side: usize) -> Vec<DirectoryRename> {
-    let removed: HashSet<_> = collected
+    let mut renames = changes
+        .iter()
+        .filter_map(|change| match change {
+            Change::Rewrite {
+                source_location,
+                location,
+                entry_mode,
+                copy: false,
+                ..
+            } if entry_mode.is_no_tree() => Some((source_location.as_bstr(), location.as_bstr())),
+            _ => None,
+        })
+        .peekable();
+    if renames.peek().is_none() {
+        return Vec::new();
+    }
+    let added_in: HashSet<_> = collected
         .entries
         .iter()
         .filter(|(_, inputs)| {
-            inputs[0].is_some_and(|entry| entry.mode.is_tree())
-                && inputs[side].is_none_or(|entry| entry.mode.is_no_tree())
+            let [base, ours, theirs] = inputs.map(|entry| entry.is_some_and(|entry| entry.mode.is_no_tree()));
+            !base && ours != theirs
         })
-        .map(|(name, _)| collected.names[name.clone()].as_bstr())
+        .filter_map(|(name, _)| split_parent(collected.names[name.clone()].as_bstr()).map(|(parent, _)| parent))
         .collect();
+    if added_in.is_empty() {
+        return Vec::new();
+    }
+    let mut relevant = HashMap::new();
+    // Collected visits parents first. Relevance is inherited on *both* sides:
+    // a child can disappear on both even if its parent disappeared on only one.
+    for (name, inputs) in &collected.entries {
+        let trees = inputs.map(|entry| entry.is_some_and(|entry| entry.mode.is_tree()));
+        if !trees[0] || (trees[1] && trees[2]) {
+            continue;
+        }
+        let path = collected.names[name.clone()].as_bstr();
+        let for_self = added_in.contains(path);
+        if for_self || split_parent(path).is_some_and(|(parent, _)| relevant.contains_key(parent)) {
+            relevant.insert(
+                path,
+                RelevantDirectory {
+                    removed_on_side: !trees[side],
+                    for_self,
+                },
+            );
+        }
+    }
     let mut votes = BTreeMap::<&BStr, BTreeMap<&BStr, usize>>::new();
-    for change in changes {
-        let Change::Rewrite {
-            source_location,
-            location,
-            entry_mode,
-            copy: false,
-            ..
-        } = change
+    for (source_location, location) in renames {
+        let (Some((mut source, _)), Some((mut destination, _))) =
+            (split_parent(source_location), split_parent(location))
         else {
             continue;
         };
-        if entry_mode.is_tree() {
-            continue;
-        }
-        let (Some((mut source, _)), Some((mut destination, _))) = (
-            split_parent(source_location.as_bstr()),
-            split_parent(location.as_bstr()),
-        ) else {
-            continue;
-        };
-        while removed.contains(source) {
-            *votes.entry(source).or_default().entry(destination).or_default() += 1;
+        let mut direct = true;
+        while let Some(directory) = relevant.get(source).filter(|dir| dir.removed_on_side) {
+            if directory.for_self || direct {
+                *votes.entry(source).or_default().entry(destination).or_default() += 1;
+            }
+            direct = false;
             let (Some((source_parent, source_name)), Some((destination_parent, destination_name))) =
                 (split_parent(source), split_parent(destination))
             else {
@@ -109,20 +151,33 @@ mod tests {
             ..tree
         };
         let mut collected = Collected::default();
+        let mut push_entry = |path: &str, inputs: [Option<Entry>; 3]| {
+            let start = collected.names.len();
+            collected.names.extend_from_slice(path.as_bytes());
+            collected.entries.push((start..collected.names.len(), inputs));
+        };
         for (path, side) in [
             ("old", None),
             ("old/sub", None),
             ("old/left", None),
+            ("old/mid", None),
+            ("old/mid/deep", None),
             ("top", None),
             ("stay", Some(tree)),
             ("stay/sub", None),
+            ("stay/ignored", None),
             ("replaced", Some(leaf)),
         ] {
-            let start = collected.names.len();
-            collected.names.extend_from_slice(path.as_bytes());
-            collected
-                .entries
-                .push((start..collected.names.len(), [Some(tree), side, Some(tree)]));
+            push_entry(path, [Some(tree), side, Some(tree)]);
+        }
+        for path in [
+            "old/added",
+            "top/added",
+            "stay/added",
+            "stay/sub/added",
+            "replaced/added",
+        ] {
+            push_entry(path, [None, None, Some(leaf)]);
         }
         let rename = |source: &str, destination: &str, copy| super::Change::Rewrite {
             source_location: source.into(),
@@ -141,10 +196,13 @@ mod tests {
             rename("old/sub/c", "new/sub/d", false),
             rename("old/sub/e", "left/sub/e", false),
             rename("old/left/a", "new/right/a", false),
+            rename("old/mid/deep/a", "other/deep/a", false),
             rename("top/a", "a", false),
             rename("top/b", "right/b", false),
             rename("top/c", "extra/c", true),
             rename("stay/sub/a", "new/sub/a", false),
+            rename("stay/ignored/a", "left/a", false),
+            rename("stay/ignored/b", "right/b", false),
             rename("replaced/a", "existing/a", false),
         ];
         let inferred = infer(&collected, &changes, 1);
@@ -166,12 +224,13 @@ mod tests {
             vec![
                 (BStr::new("old"), vec![BStr::new("new")]),
                 (BStr::new("old/left"), vec![BStr::new("new/right")]),
+                (BStr::new("old/mid/deep"), vec![BStr::new("other/deep")]),
                 (BStr::new("old/sub"), vec![BStr::new("new/sub")]),
                 (BStr::new("replaced"), vec![BStr::new("existing")]),
                 (BStr::new("stay/sub"), vec![BStr::new("new/sub")]),
                 (BStr::new("top"), vec![BStr::new(""), BStr::new("right")]),
             ],
-            "file renames vote for removed ancestors with matching suffixes; copies do not vote and destinations need no directory metadata"
+            "file renames vote for self-relevant removed ancestors with matching suffixes and direct ancestor-relevant children; surviving ancestors and indirect ancestor-relevant directories do not collect votes"
         );
         assert!(
             infer(&collected, &changes, 2).is_empty(),
