@@ -83,7 +83,7 @@ fn resolve_includes_recursive(
         let header_name = header.name.as_bstr_in(backing);
         let mut paths = None;
         if header_name.eq_ignore_ascii_case(b"include") && header.subsection_name.is_none() {
-            paths = Some(gather_paths(section, id, backing));
+            paths = Some(gather_paths(section, backing));
         } else if header_name.eq_ignore_ascii_case(b"includeIf")
             && let Some(condition) = &header.subsection_name
         {
@@ -94,26 +94,28 @@ fn resolve_includes_recursive(
                 search_config.unwrap_or(target_config),
                 options.includes,
             )? {
-                paths = Some(gather_paths(section, id, backing));
+                paths = Some(gather_paths(section, backing));
             }
         }
         if let Some(paths) = paths {
-            insert_includes_recursively(paths, target_config, depth, options, buf, observe)?;
+            insert_includes_recursively(id, paths, target_config, depth, options, buf, observe)?;
         }
     }
     Ok(())
 }
 
 fn insert_includes_recursively(
-    section_ids_and_include_paths: Vec<(SectionId, crate::Path)>,
+    section_id: SectionId,
+    include_paths: Vec<crate::Path>,
     target_config: &mut File,
     depth: u8,
     options: init::Options<'_>,
     buf: &mut Vec<u8>,
     observe: &mut dyn FnMut(&Path),
 ) -> Result {
-    for (section_id, config_path) in section_ids_and_include_paths {
-        let meta = OwnShared::clone(&target_config.sections[&section_id].meta);
+    let meta = OwnShared::clone(&target_config.sections[&section_id].meta);
+    let mut insert_after = Some(section_id);
+    for config_path in include_paths {
         let target_config_path = meta.path.as_deref();
         let config_path = match resolve_path(config_path, target_config_path, options.includes)? {
             Some(p) => p,
@@ -157,19 +159,19 @@ fn insert_includes_recursively(
             observe,
         )?;
 
-        target_config
-            .append_or_insert(include_config, Some(section_id))
+        insert_after = target_config
+            .append_or_insert(include_config, insert_after)
             .or_raise(|| message("Could not append included configuration"))?;
     }
     Ok(())
 }
 
-fn gather_paths(section: &file::SectionData, id: SectionId, backing: &[u8]) -> Vec<(SectionId, crate::Path)> {
+fn gather_paths(section: &file::SectionData, backing: &[u8]) -> Vec<crate::Path> {
     section
         .body
         .values_in(backing, "path")
         .into_iter()
-        .map(|path| (id, crate::Path::from(path)))
+        .map(crate::Path::from)
         .collect()
 }
 
