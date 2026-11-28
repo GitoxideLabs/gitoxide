@@ -35,14 +35,16 @@ impl Graph {
 
     /// Return whether all graph layers have computed topological generation numbers.
     ///
-    /// This checks the first commit in each nonempty file, relying on Git's invariant that a file
+    /// On first use, this checks the first commit in each nonempty file, relying on Git's invariant that a file
     /// contains either all zero (uncomputed) or all nonzero generations. It does not validate that
     /// invariant or rule out capped generations at [`Generation::MAX`].
     pub fn generation_numbers_available(&self) -> bool {
-        self.files.iter().all(|file| {
-            file.iter_commits()
-                .next()
-                .is_none_or(|commit| commit.generation() != Generation::UNCOMPUTED)
+        *self.generation_numbers_available.get_or_init(|| {
+            self.files.iter().all(|file| {
+                file.iter_commits()
+                    .next()
+                    .is_none_or(|commit| commit.generation() != Generation::UNCOMPUTED)
+            })
         })
     }
 

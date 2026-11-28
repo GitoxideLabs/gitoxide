@@ -60,8 +60,9 @@ pub fn merge_base(
 /// For repeated calls, be sure to re-use `graph` as its content will be kept and reused for a great speed-up. The contained flags
 /// will automatically be cleared.
 /// With a commit-graph, there is no traversal if `descendant_commit_id` is in it but `ancestor_commit_id` isn't, or if
-/// both have nonzero, unsaturated generations and the one of `ancestor_commit_id` isn't lower. Otherwise, such a
-/// generation of `ancestor_commit_id` stops the walk once only commits with a lower generation remain.
+/// every commit-graph layer provides topological generations, both commits have nonzero, unsaturated generations, and
+/// the one of `ancestor_commit_id` isn't lower. Otherwise, such a generation of `ancestor_commit_id` stops the walk
+/// once only commits with a lower generation remain.
 pub fn is_ancestor(
     ancestor_commit_id: ObjectId,
     descendant_commit_id: ObjectId,
@@ -77,11 +78,14 @@ pub fn is_ancestor(
     }
     insert_input_commits(ancestor_commit_id, &[descendant_commit_id], graph)?;
 
+    let generations_available = generation_numbers_available(graph);
     let ancestor = GenThenTime::from(graph.get(&ancestor_commit_id).expect("input commits were inserted"));
     let descendant = GenThenTime::from(graph.get(&descendant_commit_id).expect("input commits were inserted"));
-    // A commit-graph contains all ancestors of its commits, and parents have lower generations than their children.
+    // A commit-graph contains all ancestors of its commits, and parents have lower generations than their children
+    // when every commit-graph layer has computed topological generations.
     if (ancestor.is_outside_commit_graph() && !descendant.is_outside_commit_graph())
-        || (ancestor.has_reliable_generation()
+        || (generations_available
+            && ancestor.has_reliable_generation()
             && descendant.has_reliable_generation()
             && ancestor.generation >= descendant.generation)
     {
@@ -89,7 +93,7 @@ pub fn is_ancestor(
     }
 
     graph.clear_commit_data(|f| *f = Flags::empty());
-    let min_generation = ancestor.has_reliable_generation().then_some(ancestor.generation);
+    let min_generation = (generations_available && ancestor.has_reliable_generation()).then_some(ancestor.generation);
     paint_down_to_common(ancestor_commit_id, &[descendant_commit_id], min_generation, true, graph)?;
     Ok(graph
         .get(&ancestor_commit_id)
@@ -127,6 +131,7 @@ fn remove_redundant(
         v.sort_by_key(|a| a.1);
         v
     };
+    let generations_available = generation_numbers_available(graph);
     let mut min_gen_pos = 0;
     let mut min_gen = sorted_commits[min_gen_pos].1.generation;
 
@@ -182,7 +187,7 @@ fn remove_redundant(
                 }
             }
 
-            if commit_info.generation < min_gen {
+            if generations_available && commit_info.has_reliable_generation() && commit_info.generation < min_gen {
                 stack.pop();
                 continue;
             }
@@ -234,8 +239,10 @@ enum PaintPriority {
 
 enum PaintOrder {
     CorrectedCommitDate,
-    /// Ancestor queries can stop below a topological generation, so must visit that generation first.
-    TopologicalGeneration,
+    /// Keep the usual generation-then-time priority even when missing generations make it unsuitable for cutoffs.
+    TopologicalGeneration {
+        available: bool,
+    },
 }
 
 impl PaintQueue {
@@ -262,7 +269,7 @@ impl PaintQueue {
                 PaintOrder::CorrectedCommitDate => PaintPriority::CorrectedCommitDate(
                     commit.corrected_commit_date.map_or(u64::MAX, std::num::NonZeroU64::get),
                 ),
-                PaintOrder::TopologicalGeneration => {
+                PaintOrder::TopologicalGeneration { .. } => {
                     PaintPriority::TopologicalGeneration(commit.generation.unwrap_or(graph::Generation::INFINITY))
                 }
             };
@@ -283,7 +290,7 @@ impl PaintQueue {
         // Side exhaustion is only final when children are visited before parents.
         let topologically_ordered = match self.order {
             PaintOrder::CorrectedCommitDate => commit.corrected_commit_date.is_some_and(|date| date.get() < u64::MAX),
-            PaintOrder::TopologicalGeneration => info.has_reliable_generation(),
+            PaintOrder::TopologicalGeneration { available } => available && info.has_reliable_generation(),
         };
         if self.non_stale == [0, 0] || (topologically_ordered && self.non_stale.contains(&0)) {
             return None;
@@ -313,7 +320,9 @@ fn paint_down_to_common(
         {
             PaintOrder::CorrectedCommitDate
         } else {
-            PaintOrder::TopologicalGeneration
+            PaintOrder::TopologicalGeneration {
+                available: generation_numbers_available(graph),
+            }
         },
         next_sequence: 0,
         non_stale: [0; 2],
@@ -367,6 +376,13 @@ fn paint_down_to_common(
     }
 
     Ok(out)
+}
+
+/// Return `true` if `graph` has a backing commit-graph whose layers all provide topological generations.
+fn generation_numbers_available(graph: &Graph<'_, '_, graph::Commit<Flags>>) -> bool {
+    graph
+        .commit_graph()
+        .is_some_and(gix_commitgraph::Graph::generation_numbers_available)
 }
 
 // TODO(ST): Should this type be used for `describe` as well?

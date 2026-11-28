@@ -61,6 +61,7 @@ pub struct File {
 /// generated via `git commit-graph write ...` commands.
 pub struct Graph {
     files: nonempty::NonEmpty<File>,
+    generation_numbers_available: std::sync::OnceLock<bool>,
     corrected_commit_dates_available: bool,
 }
 

@@ -8,6 +8,7 @@ mod baseline;
 mod contains;
 mod is_ancestor;
 mod octopus;
+mod uncomputed_generations;
 
 #[test]
 fn lookup_failures_retain_their_causes() {

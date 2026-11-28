@@ -29,7 +29,8 @@ pub(crate) mod function {
     /// # Performance
     ///
     /// Reuse `graph` to retain cached commits between calls. Its flags are automatically cleared.
-    /// With nonzero, unsaturated commit-graph generations, traversal stops once only shared history remains.
+    /// With a commit-graph whose layers all provide nonzero, unsaturated generations, traversal stops once only shared
+    /// history remains.
     /// Otherwise, the walk may visit all available ancestors to account for colors arriving at already visited commits.
     /// Exact counts can require substantially more traversal than [`is_ancestor()`](crate::merge_base::is_ancestor()).
     pub fn ahead_behind_counts(
@@ -48,7 +49,9 @@ pub(crate) mod function {
         let mut queue = PriorityQueue::new();
         let mut pending_exclusive = 2;
         let mut pending_outside_commit_graph = 0;
-        let mut unreliable_generations = false;
+        let mut unreliable_generations = !graph
+            .commit_graph()
+            .is_some_and(gix_commitgraph::Graph::generation_numbers_available);
         for (commit_id, color) in [(tip_commit_id, Flags::COMMIT1), (base_commit_id, Flags::COMMIT2)] {
             let commit = graph.get_mut(&commit_id).expect("input commits were inserted");
             let info = GenThenTime::from(&*commit);

@@ -121,6 +121,7 @@ impl Graph {
         let corrected_commit_dates_available = files.iter().all(|file| file.generation_data_offset.is_some());
         Ok(Self {
             files,
+            generation_numbers_available: Default::default(),
             corrected_commit_dates_available,
         })
     }
