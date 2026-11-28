@@ -455,6 +455,31 @@ static MODES: &[index::verify::Mode] = &[
 ];
 
 #[test]
+fn empty_pack_statistics() -> gix_error::TestResult {
+    for version in ["1", "2"] {
+        let fixture = gix_testtools::scripted_fixture_read_only_with_args("make_empty_pack.sh", [version])?;
+        let path = fixture.join("empty.pack");
+        let bundle = pack::Bundle::at(&path, crate::object_hash())?;
+        let expected = index::traverse::Statistics {
+            pack_size: path.metadata()?.len(),
+            ..Default::default()
+        };
+        for &traversal in ALGORITHMS {
+            let outcome = bundle.verify_integrity(
+                &mut progress::Discard,
+                &|| false,
+                index::verify::integrity::Options {
+                    traversal,
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(outcome.pack_traverse_outcome, expected, "only the pack size is nonzero");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn pack_lookup() -> gix_testtools::TestResult {
     for (index_path, pack_path, stats) in &[
         (
