@@ -11,15 +11,14 @@ type IgnoreMatchGroup = gix_ignore::Search;
 #[derive(Default, Clone)]
 #[cfg(feature = "attributes")]
 pub struct Attributes {
-    /// Attribute patterns which aren't tied to the repository root, hence are global, they contribute first.
+    /// Attribute patterns which aren't tied to the repository root, hence are global; they have the lowest precedence.
     globals: AttributeMatchGroup,
-    /// Attribute patterns that match the currently set directory (in the stack).
-    ///
-    /// Note that the root-level file is always loaded, if present, followed by, the `$GIT_DIR/info/attributes`, if present, based
-    /// on the location of the `info_attributes` file.
+    /// Attribute patterns that match the currently set directory (in the stack), ordered from repository root to deepest directory.
     stack: AttributeMatchGroup,
-    /// The first time we push the root, we have to load additional information from this file if it exists along with the root attributes
-    /// file if possible, and keep them there throughout.
+    /// Attribute patterns loaded from `$GIT_DIR/info/attributes` (or `$GIT_COMMON_DIR/info/attributes`), which have the highest
+    /// precedence and override `.gitattributes` files at any depth.
+    info: AttributeMatchGroup,
+    /// The first time we push the root, we load this file if it exists into `info` and keep it there throughout.
     info_attributes: Option<std::path::PathBuf>,
     /// A lookup table to accelerate searches.
     collection: gix_attributes::search::MetadataCollection,
