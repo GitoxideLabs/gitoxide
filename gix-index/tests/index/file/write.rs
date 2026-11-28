@@ -544,8 +544,14 @@ fn remove_flag_is_respected() -> TestResult {
     for entry in &mut index.entries_mut()[..entries_to_remove] {
         entry.flags.toggle(entry::Flags::REMOVE);
     }
+    index.entries_mut()[0].flags.insert(entry::Flags::EXTENDED);
     let mut buf = Vec::<u8>::new();
-    index.write_to(&mut buf, Default::default())?;
+    let (version, _) = index.write_to(&mut buf, Default::default())?;
+    assert_eq!(
+        version,
+        Version::V3,
+        "even removed entries participate in version detection"
+    );
 
     let (state, _checksum) =
         State::from_bytes(&buf, FileTime::now(), gix_testtools::object_hash(), Default::default())?;
@@ -562,6 +568,123 @@ fn remove_flag_is_respected() -> TestResult {
             .collect::<Vec<_>>(),
         "the correct entries are removed"
     );
+    Ok(())
+}
+
+#[test]
+fn indices_larger_than_the_write_buffer_roundtrip() -> TestResult {
+    let dir = gix_testtools::tempfile::TempDir::new()?;
+    for object_hash in [gix_hash::Kind::Sha1, gix_hash::Kind::Sha256] {
+        let mut state = State::new(object_hash);
+        for idx in 0..2000 {
+            let flags = if idx % 2 == 0 {
+                entry::Flags::empty()
+            } else {
+                entry::Flags::EXTENDED | entry::Flags::SKIP_WORKTREE
+            };
+            let stat = entry::Stat {
+                size: idx as u32,
+                ..Default::default()
+            };
+            let path = format!("{idx:04}{}", "p".repeat(idx % 64));
+            state.dangerously_push_entry(stat, object_hash.null(), flags, entry::Mode::FILE, path.as_str().into());
+        }
+
+        let mut expected = gix_index::File::from_state(state, dir.path().join(object_hash.to_string()));
+        for skip_hash in [false, true] {
+            expected.write(
+                Options {
+                    skip_hash,
+                    ..Default::default()
+                },
+                Default::default(),
+            )?;
+            assert!(
+                std::fs::metadata(expected.path())?.len() > 2 * 64 * 1024,
+                "the index is written and hashed in multiple chunks"
+            );
+
+            let actual = gix_index::File::at(expected.path(), object_hash, false, Default::default())?;
+            assert_eq!(
+                actual.checksum().is_none(),
+                skip_hash,
+                "the checksum was validated when reading, unless it was skipped"
+            );
+            assert_eq!(
+                actual.checksum(),
+                expected.checksum(),
+                "the returned checksum is the one that was written"
+            );
+            assert_eq!(actual.entries(), expected.entries(), "all entries are written in order");
+            assert_eq!(
+                actual.path_backing(),
+                expected.path_backing(),
+                "all paths are written in full"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn partial_writes_are_completed_and_write_errors_are_not_lost() -> TestResult {
+    /// Writes a single byte at a time, and fails once when `fail_at_len` bytes were written.
+    struct Writer {
+        out: Vec<u8>,
+        fail_at_len: Option<usize>,
+    }
+
+    impl std::io::Write for Writer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.fail_at_len.take_if(|len| *len == self.out.len()).is_some() {
+                return Err(std::io::Error::other("failed once"));
+            }
+            self.out.extend(buf.first());
+            Ok(buf.len().min(1))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut index = Generated("v2_more_files").open();
+    // A path larger than a chunk exercises writes both during serialization and when draining the final bytes.
+    index.dangerously_push_entry(
+        Default::default(),
+        gix_testtools::object_hash().null(),
+        entry::Flags::empty(),
+        entry::Mode::FILE,
+        "p".repeat(70_000).as_str().into(),
+    );
+    for skip_hash in [false, true] {
+        let options = Options {
+            skip_hash,
+            ..Default::default()
+        };
+        let mut expected = Vec::new();
+        index.write_to(&mut expected, options)?;
+
+        let mut writer = Writer {
+            out: Vec::new(),
+            fail_at_len: None,
+        };
+        index.write_to(&mut writer, options)?;
+        assert_eq!(writer.out, expected, "partial writes are retried until all is written");
+
+        let checksum_offset = expected.len() - index.object_hash().len_in_bytes();
+        for fail_at_len in [0, checksum_offset / 2, checksum_offset - 1, checksum_offset] {
+            let mut writer = Writer {
+                out: Vec::new(),
+                fail_at_len: Some(fail_at_len),
+            };
+            assert!(
+                index.write_to(&mut writer, options).is_err(),
+                "errors are reported even if they happen when writing buffered data or the checksum"
+            );
+            assert_eq!(writer.out, expected[..fail_at_len], "writing stops at the first error");
+        }
+    }
     Ok(())
 }
 

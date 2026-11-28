@@ -86,22 +86,14 @@ impl State {
         }: Options,
     ) -> Result<Version> {
         let _span = gix_trace::detail!("gix_index::State::write()");
-        let version = self.detect_required_version();
-
-        let mut write = CountBytes::new(out);
         let num_entries: u32 = self
             .entries()
             .len()
             .try_into()
             .expect("definitely not 4billion entries");
-        let removed_entries: u32 = self
-            .entries()
-            .iter()
-            .filter(|e| e.flags.contains(entry::Flags::REMOVE))
-            .count()
-            .try_into()
-            .expect("definitely not too many entries");
+        let (version, removed_entries) = self.required_version_and_removed_entries();
 
+        let mut write = CountBytes::new(out);
         let offset_to_entries =
             header(&mut write, version, num_entries - removed_entries).map_err(gix_hash::io::from_std_io)?;
         let offset_to_extensions = entries(&mut write, self, offset_to_entries).map_err(gix_hash::io::from_std_io)?;
@@ -170,11 +162,18 @@ impl State {
 }
 
 impl State {
-    fn detect_required_version(&self) -> Version {
-        self.entries
-            .iter()
-            .find_map(|e| e.flags.contains(entry::Flags::EXTENDED).then_some(Version::V3))
-            .unwrap_or(Version::V2)
+    /// Return the version needed to store all entries, along with the number of entries that are removed when writing.
+    fn required_version_and_removed_entries(&self) -> (Version, u32) {
+        let (mut version, mut removed_entries) = (Version::V2, 0);
+        for entry in &self.entries {
+            if entry.flags.contains(entry::Flags::EXTENDED) {
+                version = Version::V3;
+            }
+            if entry.flags.contains(entry::Flags::REMOVE) {
+                removed_entries += 1;
+            }
+        }
+        (version, removed_entries)
     }
 }
 
@@ -246,8 +245,34 @@ mod util {
             Ok(written)
         }
 
+        fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+            let count = u32::try_from(buf.len())
+                .ok()
+                .and_then(|len| self.count.checked_add(len))
+                .ok_or_else(|| std::io::Error::other("Cannot write indices larger than 4 gigabytes"))?;
+            self.inner.write_all(buf)?;
+            self.count = count;
+            Ok(())
+        }
+
         fn flush(&mut self) -> std::io::Result<()> {
             self.inner.flush()
         }
+    }
+
+    #[test]
+    fn write_all_rejects_unrepresentable_offsets_before_writing() -> gix_error::TestResult {
+        use std::io::Write;
+        let mut out = CountBytes {
+            count: u32::MAX - 1,
+            inner: Vec::new(),
+        };
+        out.write_all(b"a")?;
+        assert!(
+            out.write_all(b"b").is_err(),
+            "the offset may reach but not exceed the limit"
+        );
+        assert_eq!(out.inner, b"a", "nothing from the overflowing write reaches the sink");
+        Ok(())
     }
 }
