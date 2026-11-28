@@ -297,6 +297,7 @@ impl File {
     /// Note that section ids are unambiguous even in the face of removals and additions of sections.
     pub fn remove_section_by_id(&mut self, id: SectionId) -> Option<file::Section> {
         let section = self.sections.remove(&id)?;
+        self.frontmatter_post_section.remove(&id);
         let position = self.section_order_position(id);
         self.section_order.remove(position);
         let lookup_name = section::Name(section.header.name.to_bstring_in(&self.backing));
@@ -411,8 +412,7 @@ impl File {
         mut insert_after: Option<SectionId>,
     ) -> Result<&mut Self> {
         let nl = self.detect_newline_style_smallvec();
-        let our_last_section_before_append =
-            insert_after.or_else(|| (self.next_section_id != 0).then(|| SectionId(self.next_section_id - 1)));
+        let our_last_section_before_append = insert_after.or_else(|| self.section_order.last().copied());
         let needs_separator = if other.frontmatter_events.is_empty() {
             false
         } else {
