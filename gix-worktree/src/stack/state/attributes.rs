@@ -60,7 +60,6 @@ impl Attributes {
     ///
     /// * `globals` contribute first and consist of all globally available, static files.
     /// * `info_attributes` is a path that should refer to `.git/info/attributes`, and it's not an error if the file doesn't exist.
-    /// * `case` is used to control case-sensitivity during matching.
     /// * `source` specifies from where the directory-based attribute files should be loaded from.
     pub fn new(
         globals: AttributeMatchGroup,
@@ -71,6 +70,7 @@ impl Attributes {
         Attributes {
             globals,
             stack: Default::default(),
+            info: Default::default(),
             info_attributes,
             source,
             collection,
@@ -94,11 +94,15 @@ impl Attributes {
         objects: &dyn gix_object::Find,
         stats: &mut Statistics,
     ) -> std::io::Result<()> {
+        let read_macros_as_dir_is_root = root == dir;
+        // An empty path or a failed first component can cause another push of the root, which is never popped.
+        if read_macros_as_dir_is_root && self.stack.num_pattern_lists() != 0 {
+            return self.load_info_attributes(buf, stats);
+        }
         let attr_path_relative = gix_path::join_bstr_unix_pathsep(rela_dir, ".gitattributes");
         let attr_file_in_index = id_mappings.binary_search_by(|t| t.0.as_bstr().cmp(attr_path_relative.as_ref()));
         // Git does not follow symbolic links as per documentation.
         let no_follow_symlinks = false;
-        let read_macros_as_dir_is_root = root == dir;
 
         let mut added = false;
         match self.source {
@@ -162,23 +166,29 @@ impl Attributes {
             }
         }
 
-        // Need one stack level per component so push and pop matches, but only if this isn't the root level which is never popped.
-        if !added && self.info_attributes.is_none() {
+        // Keep one list per directory, even for a root without a .gitattributes file.
+        if !added {
             self.stack
                 .add_patterns_buffer(&[], "<empty dummy>".into(), None, &mut self.collection, true)?;
         }
 
-        // When reading the root, always the first call, we can try to also read the `.git/info/attributes` file which is
-        // by nature never popped, and follows the root, as global.
-        if let Some(info_attr) = self.info_attributes.take() {
-            let added = self.stack.add_patterns_file(
-                info_attr,
+        if read_macros_as_dir_is_root {
+            self.load_info_attributes(buf, stats)?;
+        }
+        Ok(())
+    }
+
+    fn load_info_attributes(&mut self, buf: &mut Vec<u8>, stats: &mut Statistics) -> std::io::Result<()> {
+        if let Some(info_attr) = &self.info_attributes {
+            let added = self.info.add_patterns_file(
+                info_attr.clone(),
                 true,
                 None,
                 buf,
                 &mut self.collection,
                 true, /* read macros */
             )?;
+            self.info_attributes = None;
             stats.pattern_files += usize::from(added);
             stats.tried_pattern_files += 1;
         }
@@ -193,10 +203,9 @@ impl Attributes {
         is_dir: Option<bool>,
         out: &mut gix_attributes::search::Outcome,
     ) -> bool {
-        // assure `out` is ready to deal with possibly changed collections (append-only)
         out.initialize(&self.collection);
 
-        let groups = [&self.globals, &self.stack];
+        let groups = [&self.globals, &self.stack, &self.info];
         let mut has_match = false;
         groups.iter().rev().any(|group| {
             has_match |= group.pattern_matching_relative_path(relative_path, case, is_dir, out);

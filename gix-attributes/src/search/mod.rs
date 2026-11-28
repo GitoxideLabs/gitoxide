@@ -109,6 +109,8 @@ pub struct Outcome {
     /// The amount of attributes that still need to be set, or `None` if this outcome is consumed which means it
     /// needs to be re-initialized.
     remaining: Option<usize>,
+    /// Identifies the collection contents last synchronized into `matches_by_id`.
+    metadata_version: Option<OwnShared<()>>,
 }
 
 #[derive(Default, Clone)]
@@ -136,6 +138,9 @@ pub struct MetadataCollection {
     ///
     /// This is the inverse of the order attributes are searched.
     name_to_meta: HashMap<Name, Metadata>,
+    /// Shared by collections and outcomes with the same names, IDs and macro definitions.
+    /// Detach with `make_mut` before changing any of these.
+    version: OwnShared<()>,
 }
 
 /// Metadata associated with an attribute or macro name.

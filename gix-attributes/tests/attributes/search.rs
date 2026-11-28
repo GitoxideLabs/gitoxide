@@ -316,9 +316,66 @@ fn assert_baseline(name: &str) -> gix_testtools::Result {
 }
 
 #[test]
+fn macro_redefinition_updates_existing_outcome_without_new_attribute_names() -> gix_testtools::TestResult {
+    let mut collection = gix_attributes::search::MetadataCollection::default();
+    let mut group = gix_attributes::Search::default();
+    let mut out = Outcome::default();
+    out.initialize_with_selection(&collection, ["text"]);
+    for (rules, expected) in [
+        (
+            "[attr]m text=global
+          * m",
+            "text=global",
+        ),
+        ("[attr]m -text", "-text"),
+        ("[attr]m", "!text"),
+    ] {
+        group.add_patterns_buffer(rules.as_bytes(), "attrs".into(), None, &mut collection, true)?;
+        out.initialize(&collection);
+        group.pattern_matching_relative_path("file".into(), Case::Sensitive, None, &mut out);
+        let text = out.iter_selected().next().expect("one selected attribute");
+        assert_eq!(text.assignment.to_string(), expected, "use the latest macro definition");
+    }
+    Ok(())
+}
+
+#[test]
+fn reusing_an_outcome_across_collections_refreshes_macros_and_selected_ids() -> gix_testtools::TestResult {
+    let mut out = Outcome::default();
+    let empty = gix_attributes::search::MetadataCollection::default();
+    out.initialize_with_selection(&empty, ["value"]);
+    for (rules, expected) in [
+        (
+            "[attr]m value=first
+             * m other",
+            "value=first",
+        ),
+        (
+            "* other
+             [attr]m value=second
+             * m",
+            "value=second",
+        ),
+    ] {
+        let mut collection = empty.clone();
+        let mut group = gix_attributes::Search::default();
+        group.add_patterns_buffer(rules.as_bytes(), "attrs".into(), None, &mut collection, true)?;
+        out.initialize(&collection);
+        group.pattern_matching_relative_path("file".into(), Case::Sensitive, None, &mut out);
+        let value = out.iter_selected().next().expect("one selected attribute");
+        assert_eq!(
+            value.assignment.to_string(),
+            expected,
+            "use this collection's macro and IDs"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn size_of_outcome() {
     let actual = std::mem::size_of::<Outcome>();
-    let expected = 752;
+    let expected = 760;
     assert!(
         size_ok(actual, expected),
         "it's quite big, shouldn't change without us noticing: {actual} <~ {expected}"
