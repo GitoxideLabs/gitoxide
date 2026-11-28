@@ -83,7 +83,7 @@ pub fn show(
     let index_progress = progress.add_child("traverse index");
     let mut status = repo
         .status(index_progress)?
-        .should_interrupt_shared(&gix::interrupt::IS_INTERRUPTED);
+        .should_interrupt(gix::interrupt::is_triggered);
     if let Some(untracked) = untracked {
         status = status.untracked_files(untracked);
     }

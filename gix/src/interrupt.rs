@@ -173,9 +173,6 @@ use std::{
 #[cfg(feature = "interrupt")]
 pub use init::{AutoDeregister, Deregister, init_handler, init_handler_default};
 
-#[cfg(any(feature = "dirwalk", feature = "status"))]
-pub use crate::util::OwnedOrStaticAtomicBool;
-
 /// A wrapper for an inner iterator which will check for interruptions on each iteration.
 pub struct Iter<I, EFN> {
     /// The actual iterator to yield elements from.

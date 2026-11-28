@@ -1,5 +1,4 @@
 use crate::error::message;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{
     Error, Repository, Result,
@@ -72,7 +71,7 @@ impl Repository {
     /// * `progress`
     ///     - A progress indication for index modification checks.
     /// * `should_interrupt`
-    ///     - A flag to stop the whole operation.
+    ///     - A predicate that requests cancellation when it returns `true`.
     /// * `options`
     ///     - Additional configuration for all parts of the operation.
     ///
@@ -92,7 +91,7 @@ impl Repository {
         compare: impl CompareBlobs<Output = T> + Send + Clone,
         submodule: impl SubmoduleStatus<Output = U> + Send + Clone,
         progress: &mut dyn gix_utils::progress::Progress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: impl Fn() -> bool + Sync,
         options: Options,
     ) -> Result<gix_status::index_as_worktree_with_renames::Outcome>
     where
@@ -147,7 +146,7 @@ impl Repository {
                     ignore_case_index_lookup: accelerate_lookup.as_ref(),
                 },
             },
-            || should_interrupt.load(Ordering::Relaxed),
+            should_interrupt,
             gix_status::index_as_worktree_with_renames::Options {
                 sorting: options.sorting,
                 tracked_file_modifications: gix_status::index_as_worktree::Options {
@@ -371,17 +370,7 @@ mod submodule_status {
 /// Changes to the index are collected and it's possible to write the index back using [Outcome::write_changes()](crate::status::Outcome).
 /// Note that these changes are not observable, they will always be kept.
 ///
-/// ### Parallel Operation
-///
-/// Note that without the `parallel` feature, the iterator becomes 'serial', which means all status will be computed in advance
-/// and it's non-interruptible, yielding worse performance for is-dirty checks for instance as interruptions won't happen.
-/// It's a crutch that is just there to make single-threaded applications possible at all, as it's not really an iterator
-/// anymore. If this matters, better run [Repository::index_worktree_status()] by hand as it provides all control one would need,
-/// just not as an iterator.
-///
-/// Also, even with `parallel` set, the first call to `next()` will block until there is an item available, without a chance
-/// to interrupt unless [`status::Platform::should_interrupt_*()`](crate::status::Platform::should_interrupt_shared()) was
-/// configured.
+/// See [`crate::status::Iter`] for how cancellation is reported.
 pub struct Iter {
     inner: crate::status::Iter,
 }
@@ -659,13 +648,12 @@ pub mod iter {
 
     /// Access
     impl super::Iter {
-        /// Return the outcome of the iteration, or `None` if the iterator isn't fully consumed.
+        /// Return the scan outcome if available. See [`crate::status::Iter::outcome_mut()`] for details.
         pub fn outcome_mut(&mut self) -> Option<&mut crate::status::Outcome> {
             self.inner.out.as_mut()
         }
 
-        /// Turn the iterator into the iteration outcome, which is `None` on error or if the iteration
-        /// isn't complete.
+        /// Consume the iterator and return the scan outcome, if available as described in [`Self::outcome_mut()`].
         pub fn into_outcome(mut self) -> Option<crate::status::Outcome> {
             self.inner.out.take()
         }
