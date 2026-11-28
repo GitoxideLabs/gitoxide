@@ -159,6 +159,26 @@ mod cmp_oid {
         assert_eq!(prefix.cmp_oid(&sha256), Ordering::Equal);
         assert_eq!(prefix.to_string(), "a920bb");
     }
+
+    #[test]
+    #[cfg(all(feature = "sha1", feature = "sha256"))]
+    fn sha256_prefix_longer_than_sha1_candidate() -> gix_testtools::TestResult {
+        let id = hex_to_id("a920bbb055e1efb9080592a409d3975738b6efb3000000000000000000000000");
+        let candidates = [
+            hex_to_id("a920bbb055e1efb9080592a409d3975738b6efb2"),
+            hex_to_id("a920bbb055e1efb9080592a409d3975738b6efb3"),
+            hex_to_id("a920bbb055e1efb9080592a409d3975738b6efb4"),
+        ];
+        for hex_len in 41..=64 {
+            let prefix = gix_hash::Prefix::new(&id, hex_len)?;
+            assert_eq!(
+                candidates.map(|id| prefix.cmp_oid(&id)),
+                [Ordering::Greater, Ordering::Greater, Ordering::Less],
+                "prefix length {hex_len}"
+            );
+        }
+        Ok(())
+    }
 }
 
 mod new {

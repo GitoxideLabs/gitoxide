@@ -163,6 +163,16 @@ mod version {
             }
             Ok(())
         }
+
+        #[test]
+        fn lookup_prefix_longer_than_index_hash() -> gix_testtools::TestResult {
+            let file = index::File::at(fixture_path(INDEX_V2), gix_hash::Kind::Sha1)?;
+            let prefix = gix_hash::Prefix::from_hex(&format!("{}0", file.oid_at_index(0)))?;
+            let mut candidates = 1..2;
+            assert_eq!(file.lookup_prefix(prefix, Some(&mut candidates)), None);
+            assert_eq!(candidates, 0..0);
+            Ok(())
+        }
     }
 
     #[cfg(feature = "parallel")]
