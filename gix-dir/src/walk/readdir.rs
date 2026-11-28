@@ -178,6 +178,12 @@ impl State {
     /// Hold the entry with the given `status` if it's a candidate for collapsing the containing directory.
     fn held_for_directory_collapse(&mut self, rela_path: &BStr, info: classify::Outcome, opts: &Options<'_>) -> bool {
         if opts.should_hold(info.status) {
+            // Collapse decisions need the metadata, but `emit_entry()` never exposes paths of hidden statuses.
+            let rela_path = if opts.hides_status(info.status) {
+                BStr::new(b"")
+            } else {
+                rela_path
+            };
             self.on_hold
                 .push(EntryRef::from_outcome(Cow::Borrowed(rela_path), info).into_owned());
             true

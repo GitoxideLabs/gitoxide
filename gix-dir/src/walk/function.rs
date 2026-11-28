@@ -180,27 +180,30 @@ pub(super) fn can_recurse(
     )
 }
 
+impl Options<'_> {
+    pub(super) fn hides_status(&self, status: entry::Status) -> bool {
+        match status {
+            entry::Status::Tracked => !self.emit_tracked,
+            entry::Status::Ignored(_) => self.emit_ignored.is_none(),
+            _ => false,
+        }
+    }
+}
+
 /// Possibly emit an entry to `for_each` in case the provided information makes that possible.
 pub(super) fn emit_entry(
     rela_path: Cow<'_, BStr>,
     info: classify::Outcome,
     dir_status: Option<entry::Status>,
-    Options {
-        emit_pruned,
-        emit_tracked,
-        emit_ignored,
-        emit_empty_directories,
-        ..
-    }: Options<'_>,
+    opts: Options<'_>,
     out: &mut Outcome,
     delegate: &mut dyn Delegate,
 ) -> Action {
     out.seen_entries += 1;
 
-    if (!emit_empty_directories && info.property == Some(entry::Property::EmptyDirectory)
-        || !emit_tracked && info.status == entry::Status::Tracked)
-        || emit_ignored.is_none() && matches!(info.status, entry::Status::Ignored(_))
-        || !emit_pruned
+    if opts.hides_status(info.status)
+        || !opts.emit_empty_directories && info.property == Some(entry::Property::EmptyDirectory)
+        || !opts.emit_pruned
             && (info.status.is_pruned() || info.pathspec_match.is_none_or(|m| m == entry::PathspecMatch::Excluded))
     {
         return std::ops::ControlFlow::Continue(());
