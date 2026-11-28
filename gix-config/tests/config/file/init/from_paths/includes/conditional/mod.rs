@@ -130,6 +130,27 @@ fn include_and_includeif_correct_inclusion_order_and_delayed_resolve_include() -
     Ok(())
 }
 
+#[test]
+fn include_section_and_key_names_ignore_case_but_conditions_do_not() -> TestResult {
+    let dir = tempdir()?;
+    let root = dir.path().join("config");
+    let git_dir = dir.path().join(".git");
+    fs::create_dir(&git_dir)?;
+    fs::write(dir.path().join("included"), "[test]\nmarker = found\n")?;
+
+    for (header, included) in [
+        ("[INCLUDE]", true),
+        (r#"[INCLUDEIF "gitdir:.git"]"#, true),
+        (r#"[INCLUDEIF "GITDIR:.git"]"#, false),
+    ] {
+        fs::write(&root, format!("{header}\nPATH = included\n"))?;
+        let mut config = File::from_path_no_includes(root.clone(), gix_config::Source::Local)?;
+        config.resolve_includes(options_with_git_dir(&git_dir))?;
+        assert_eq!(config.string("test.marker").is_some(), included, "{header}");
+    }
+    Ok(())
+}
+
 fn options_with_git_dir(git_dir: &Path) -> init::Options<'_> {
     init::Options {
         includes: includes::Options::follow(
