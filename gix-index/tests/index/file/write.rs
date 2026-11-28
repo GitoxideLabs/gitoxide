@@ -75,6 +75,35 @@ fn roundtrips() -> TestResult {
 }
 
 #[test]
+fn long_paths_match_git() -> TestResult {
+    let dir = crate::scripted_fixture_read_only("make_index/long_paths.sh")?;
+    let hash = gix_testtools::object_hash();
+    for (input, version, expected) in [
+        ("v2-no-tree", Version::V2, "v2-no-tree"),
+        ("v2", Version::V2, "v2"),
+        ("v3", Version::V3, "v3"),
+        ("v4-plain", Version::V4, "v2"),
+        ("v4-extended", Version::V4, "v3"),
+    ] {
+        let file = gix_index::File::at(dir.join(input), hash, false, Default::default())?;
+        assert_eq!(file.version(), version, "Git wrote the requested {input} format");
+        assert_eq!(file.entries().len(), 28, "two entries per path length");
+        for entry in file.entries() {
+            assert!(
+                !entry.flags.intersects(entry::Flags::PATH_LEN),
+                "length bits are disk-only"
+            );
+            let extended = expected == "v3" && entry.path(&file).starts_with(b"b");
+            assert_eq!(entry.flags.contains(entry::Flags::SKIP_WORKTREE), extended);
+        }
+        let mut out = Vec::new();
+        file.write_to(&mut out, only_tree_ext())?;
+        compare_raw_bytes(&out, &std::fs::read(dir.join(expected))?, input);
+    }
+    Ok(())
+}
+
+#[test]
 fn untracked_caches_roundtrip_when_enabled() -> TestResult {
     for fixture in [
         Generated("untracked_cache_empty"),

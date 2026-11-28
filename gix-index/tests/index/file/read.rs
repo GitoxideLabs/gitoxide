@@ -304,6 +304,23 @@ fn v3_extended_flags() {
 }
 
 #[test]
+fn truncated_long_path_entry() -> gix_testtools::TestResult {
+    let dir = crate::scripted_fixture_read_only("make_index/long_paths.sh")?;
+    let bytes = std::fs::read(dir.join("v2-no-tree"))?;
+    let hash = gix_testtools::object_hash();
+    let entries_end = bytes.len() - hash.len_in_bytes();
+    // Remove part of the padding, or cut into the final path itself. Keep a full trailer.
+    for cut in [1, 9] {
+        let mut truncated = bytes[..entries_end - cut].to_vec();
+        truncated.extend_from_slice(hash.null().as_slice());
+        let err = gix_index::State::from_bytes(&truncated, filetime::FileTime::now(), hash, Default::default())
+            .expect_err("the final entry needs its full path and padding");
+        assert!(err.is_corrupted(), "an incomplete entry is invalid index data");
+    }
+    Ok(())
+}
+
+#[test]
 fn v2_very_long_path() {
     let file = loose_file("very-long-path");
     assert_eq!(file.version(), Version::V2);
