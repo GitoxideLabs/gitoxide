@@ -402,15 +402,17 @@ impl File {
 
     /// Append another File to the end of ourselves, without losing any information.
     pub fn append(&mut self, other: Self) -> Result<&mut Self> {
-        self.append_or_insert(other, None)
+        self.append_or_insert(other, None)?;
+        Ok(self)
     }
 
-    /// Append another File to the end of ourselves, without losing any information.
+    /// Append `other`, or insert it after the given section. Return the insertion cursor,
+    /// advanced past the inserted sections (unchanged if `other` contains only frontmatter).
     pub(crate) fn append_or_insert(
         &mut self,
         mut other: Self,
         mut insert_after: Option<SectionId>,
-    ) -> Result<&mut Self> {
+    ) -> Result<Option<SectionId>> {
         let nl = self.detect_newline_style_smallvec();
         let our_last_section_before_append = insert_after.or_else(|| self.section_order.last().copied());
         let needs_separator = if other.frontmatter_events.is_empty() {
@@ -459,7 +461,7 @@ impl File {
         }
 
         if other.frontmatter_events.is_empty() {
-            return Ok(self);
+            return Ok(insert_after);
         }
 
         match our_last_section_before_append {
@@ -470,7 +472,7 @@ impl File {
             ),
             None => extend_with_separator(&mut self.frontmatter_events, separator, other.frontmatter_events),
         }
-        Ok(self)
+        Ok(insert_after)
     }
 
     fn rebase_events(&mut self, offset: usize) -> Result {

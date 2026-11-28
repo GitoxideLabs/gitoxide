@@ -95,6 +95,24 @@ fn multiple() -> TestResult {
 }
 
 #[test]
+fn multiple_paths_in_one_section() -> TestResult {
+    let root = crate::scripted_fixture_read_only("multi-path-includes.sh")?.join("config");
+    let config = File::from_paths_metadata(into_meta([root]), follow_options())?.expect("non-empty");
+    assert_eq!(
+        config.raw_values("core.value")?,
+        ["one", "two", "last"],
+        "a sibling follows the entire nested include"
+    );
+    assert!(
+        config
+            .to_string()
+            .ends_with("value=two\n# note\n# last\n[core]\nvalue=last\n[remote \"origin\"]\nurl=here\n"),
+        "comments and included sections precede the next section of the root file"
+    );
+    Ok(())
+}
+
+#[test]
 fn respect_max_depth() -> TestResult {
     let dir = tempdir()?;
 
