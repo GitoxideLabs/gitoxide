@@ -1,7 +1,10 @@
 #[cfg(feature = "parallel")]
 use gix_error::ResultExt;
 
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use super::Iter;
 use crate::{
@@ -63,8 +66,11 @@ impl Iter {
                     let should_interrupt = should_interrupt.clone();
                     move || -> Result<Outcome> {
                         let repo: Repository = repo.into();
-                        let mut collect = Collect { tx };
-                        let out = repo.dirwalk(&index, patterns, &should_interrupt, options, &mut collect)?;
+                        let mut collect = Collect {
+                            tx,
+                            should_interrupt: &should_interrupt,
+                        };
+                        let out = repo.dirwalk(&index, patterns, options, &mut collect)?;
                         Ok(Outcome {
                             index,
                             excludes: out.excludes.detach(),
@@ -84,8 +90,11 @@ impl Iter {
         }
         #[cfg(not(feature = "parallel"))]
         {
-            let mut collect = Collect { items: Vec::new() };
-            let out = repo.dirwalk(&index, patterns, &should_interrupt, options, &mut collect)?;
+            let mut collect = Collect {
+                items: Vec::new(),
+                should_interrupt: &should_interrupt,
+            };
+            let out = repo.dirwalk(&index, patterns, options, &mut collect)?;
             let out = Outcome {
                 index,
                 excludes: out.excludes.detach(),
@@ -154,14 +163,19 @@ impl Drop for Iter {
     }
 }
 
-struct Collect {
+struct Collect<'a> {
+    should_interrupt: &'a AtomicBool,
     #[cfg(feature = "parallel")]
     tx: std::sync::mpsc::Sender<Item>,
     #[cfg(not(feature = "parallel"))]
     items: Vec<Item>,
 }
 
-impl gix_dir::walk::Delegate for Collect {
+impl gix_dir::walk::Delegate for Collect<'_> {
+    fn should_interrupt(&self) -> bool {
+        self.should_interrupt.load(Ordering::Relaxed)
+    }
+
     fn emit(
         &mut self,
         entry: gix_dir::EntryRef<'_>,

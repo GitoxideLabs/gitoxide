@@ -111,7 +111,6 @@ pub(super) mod function {
                                     gix_dir::walk(
                                         worktree,
                                         gix_dir::walk::Context {
-                                            should_interrupt: Some(ctx.should_interrupt),
                                             git_dir_realpath: dirwalk_ctx.git_dir_realpath,
                                             current_dir: dirwalk_ctx.current_dir,
                                             index,
@@ -419,6 +418,10 @@ pub(super) mod function {
         }
 
         impl<T, U> gix_dir::walk::Delegate for Delegate<'_, '_, T, U> {
+            fn should_interrupt(&self) -> bool {
+                self.should_interrupt.load(Ordering::Relaxed)
+            }
+
             fn emit(&mut self, entry: EntryRef<'_>, collapsed_directory_status: Option<Status>) -> Action {
                 // Status never shows untracked entries of untrackable type
                 if entry.disk_kind != Some(gix_dir::entry::Kind::Untrackable) {
@@ -426,11 +429,7 @@ pub(super) mod function {
                     self.tx.send(Event::DirEntry(entry, collapsed_directory_status)).ok();
                 }
 
-                if self.should_interrupt.load(Ordering::Relaxed) {
-                    std::ops::ControlFlow::Break(())
-                } else {
-                    std::ops::ControlFlow::Continue(())
-                }
+                std::ops::ControlFlow::Continue(())
             }
         }
     }

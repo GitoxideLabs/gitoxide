@@ -44,13 +44,7 @@ pub fn walk(
 
     let start = std::time::Instant::now();
     let mut delegate = Count::default();
-    let outcome = repo.dirwalk(
-        &index,
-        patterns,
-        &gix::interrupt::IS_INTERRUPTED,
-        options,
-        &mut delegate,
-    )?;
+    let outcome = repo.dirwalk(&index, patterns, options, &mut delegate)?;
 
     if statistics {
         writeln!(
@@ -73,6 +67,10 @@ struct Count {
 }
 
 impl walk::Delegate for Count {
+    fn should_interrupt(&self) -> bool {
+        gix::interrupt::is_triggered()
+    }
+
     fn emit(
         &mut self,
         _entry: EntryRef<'_>,

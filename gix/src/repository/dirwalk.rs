@@ -1,5 +1,3 @@
-use std::sync::atomic::AtomicBool;
-
 use crate::error::{ResultExt, message};
 use crate::{
     Error, Repository, Result,
@@ -18,8 +16,8 @@ impl Repository {
     }
 
     /// Perform a directory walk configured with `options` under control of the `delegate`. Use `patterns` to
-    /// further filter entries. `should_interrupt` is polled to see if an interrupt is requested, causing an
-    /// error to be returned instead.
+    /// further filter entries. If the delegate's [`should_interrupt()`](gix_dir::walk::Delegate::should_interrupt)
+    /// returns `true`, the walk stops with a cancellation error.
     ///
     /// The `index` is used to determine if entries are tracked, and for excludes and attributes
     /// lookup. Note that items will only count as tracked if they have the [`gix_index::entry::Flags::UPTODATE`]
@@ -36,7 +34,6 @@ impl Repository {
         &self,
         index: &gix_index::State,
         patterns: impl IntoIterator<Item = impl AsRef<BStr>>,
-        should_interrupt: &AtomicBool,
         options: dirwalk::Options,
         delegate: &mut dyn gix_dir::walk::Delegate,
     ) -> Result<dirwalk::Outcome<'_>> {
@@ -87,7 +84,6 @@ impl Repository {
         let (outcome, traversal_root) = gix_dir::walk(
             workdir,
             gix_dir::walk::Context {
-                should_interrupt: Some(should_interrupt),
                 git_dir_realpath: git_dir_realpath.as_ref(),
                 current_dir: self.current_dir(),
                 index,
@@ -119,8 +115,8 @@ impl Repository {
         })
     }
 
-    /// Create an iterator over a running traversal, which stops if the iterator is dropped. All arguments
-    /// are the same as in [`dirwalk()`](Self::dirwalk).
+    /// Create an iterator over a running traversal, which stops if the iterator is dropped.
+    /// Unlike [`dirwalk()`](Self::dirwalk), this takes an interrupt flag instead of a delegate.
     ///
     /// `should_interrupt` should be set to `Default::default()` if it is supposed to be unused.
     /// Otherwise, it can be created by passing a `&'static AtomicBool`, `&Arc<AtomicBool>` or `Arc<AtomicBool>`.

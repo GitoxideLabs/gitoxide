@@ -241,7 +241,7 @@ mod index {
 #[cfg(feature = "dirwalk")]
 mod dirwalk {
     use gix_testtools::TestResult;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, atomic::AtomicBool};
 
     use gix_dir::{entry::Kind::*, walk::EmissionMode};
 
@@ -251,13 +251,7 @@ mod dirwalk {
         let untracked_only = repo.dirwalk_options()?.emit_untracked(EmissionMode::CollapseDirectory);
         let mut collect = gix::dir::walk::delegate::Collect::default();
         let index = repo.index()?;
-        repo.dirwalk(
-            &index,
-            None::<&str>,
-            &AtomicBool::default(),
-            untracked_only,
-            &mut collect,
-        )?;
+        repo.dirwalk(&index, None::<&str>, untracked_only, &mut collect)?;
         // `some/` (a tree of only empty directories) is skipped now that empty trees collapse
         // to an empty directory and aren't emitted by default, matching Git which treats it as clean (#2490).
         let expected = [
@@ -304,6 +298,23 @@ mod dirwalk {
             expected.len(),
             "just a minor sanity check, assuming everything else works as well"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn dirwalk_iter_reports_caller_cancellation() -> TestResult {
+        let repo = crate::named_repo("make_basic_repo.sh")?;
+        let interrupt = Arc::new(AtomicBool::new(true));
+        let err = repo
+            .dirwalk_iter(repo.index()?, None::<&str>, interrupt.into(), repo.dirwalk_options()?)
+            .and_then(|mut iter| {
+                iter.try_for_each(|entry| {
+                    entry?;
+                    panic!("a pre-cancelled walk must not emit entries");
+                })
+            })
+            .expect_err("the iterator reports the caller's cancellation");
+        assert!(err.is_cancelled(), "the iterator returns a cancellation error");
         Ok(())
     }
 }

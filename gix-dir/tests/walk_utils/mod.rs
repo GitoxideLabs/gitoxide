@@ -1,8 +1,5 @@
 use gix_error::Result;
-use std::{
-    path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
-};
+use std::path::{Path, PathBuf};
 
 use bstr::BStr;
 use gix_dir::{Entry, entry, walk};
@@ -280,11 +277,7 @@ pub fn try_collect_filtered_opts(
     cb: impl FnOnce(&mut dyn walk::Delegate, walk::Context) -> Result<(walk::Outcome, PathBuf)>,
     patterns: impl IntoIterator<Item = impl AsRef<BStr>>,
     delegate: &mut dyn gix_dir::walk::Delegate,
-    Options {
-        fresh_index,
-        git_dir,
-        should_interrupt,
-    }: Options<'_>,
+    Options { fresh_index, git_dir }: Options<'_>,
 ) -> Result<(walk::Outcome, PathBuf)> {
     let git_dir = worktree_root.join(git_dir.unwrap_or(".git"));
     let mut index = std::fs::read(git_dir.join("index")).ok().map_or_else(
@@ -359,7 +352,6 @@ pub fn try_collect_filtered_opts(
             excludes: Some(&mut stack),
             objects: &gix_object::find::Never,
             explicit_traversal_root,
-            should_interrupt,
         },
     )
 }
@@ -367,7 +359,6 @@ pub fn try_collect_filtered_opts(
 pub struct Options<'a> {
     pub fresh_index: bool,
     pub git_dir: Option<&'a str>,
-    pub should_interrupt: Option<&'a AtomicBool>,
 }
 
 impl<'a> Options<'a> {
@@ -384,7 +375,6 @@ impl Default for Options<'_> {
         Options {
             fresh_index: true,
             git_dir: None,
-            should_interrupt: None,
         }
     }
 }
