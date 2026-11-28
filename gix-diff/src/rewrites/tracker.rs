@@ -605,7 +605,7 @@ impl<T: Change> Tracker<T> {
         let (Some(source_size), Some(destination_size)) = (signatures[src].size, signatures[dst].size) else {
             return Ok(None);
         };
-        if destination_size == 0 && !self.rewrites.track_empty {
+        if (source_size == 0 || destination_size == 0) && !self.rewrites.track_empty {
             return Ok(None);
         }
         let max_size = source_size.max(destination_size) as u128;
