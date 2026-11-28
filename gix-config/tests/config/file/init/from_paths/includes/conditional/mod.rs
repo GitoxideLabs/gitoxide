@@ -82,7 +82,7 @@ fn include_and_includeif_correct_inclusion_order_and_delayed_resolve_include() -
     for delayed_resolve in [false, true] {
         let meta = gix_config::file::Metadata::try_from_path(&config_path, gix_config::Source::Api)?;
         let options = options_with_git_dir(&dir);
-        let config = if delayed_resolve {
+        let mut config = if delayed_resolve {
             let mut config = File::from_bytes_owned(&mut root_config.as_bytes().into(), meta, Default::default())?;
             config.resolve_includes(options)?;
             config
@@ -119,6 +119,12 @@ fn include_and_includeif_correct_inclusion_order_and_delayed_resolve_include() -
             deserialized.to_string(),
             config_string,
             "serialization works exactly as before"
+        );
+        config.append("# appended\n".parse()?)?;
+        assert_eq!(
+            config.to_string(),
+            config_string + "# appended\n",
+            "comments follow the last section, not the last include"
         );
     }
     Ok(())

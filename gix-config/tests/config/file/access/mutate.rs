@@ -1,3 +1,48 @@
+mod append {
+    use gix_config::File;
+
+    use crate::TestResult;
+
+    #[test]
+    fn appends_after_existing_comments_when_trailing_sections_were_removed() -> TestResult {
+        let mut config: File = "[keep]\n".parse()?;
+        config.append("# after keep".parse()?)?;
+        config.append("[middle]\n".parse()?)?;
+        config.append("# after middle".parse()?)?;
+        config.append("[last]\n".parse()?)?;
+        config.remove_section("middle", None).expect("present");
+        config.remove_section("last", None).expect("present");
+
+        config.append("# one".parse()?)?;
+        config.append(
+            "# two
+[new]
+"
+            .parse()?,
+        )?;
+        assert_eq!(
+            config.to_bstring(),
+            "[keep]\n# after keep\n# one\n# two\n[new]\n",
+            "appended comments attach after the last surviving section in file order"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn extends_file_frontmatter_after_removing_all_sections() -> TestResult {
+        let mut config: File = "# original\n".parse()?;
+        config.append("[only]\n".parse()?)?;
+        config.remove_section("only", None).expect("present");
+        config.append("# appended\n".parse()?)?;
+        assert_eq!(
+            config.to_bstring(),
+            "# original\n# appended\n",
+            "appended comments extend the file frontmatter when all sections were removed"
+        );
+        Ok(())
+    }
+}
+
 mod new_section {
     use crate::TestResult;
 
