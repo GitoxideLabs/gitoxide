@@ -1,16 +1,15 @@
 #[cfg(feature = "parallel")]
 use gix_error::ResultExt;
 
-use std::{
-    path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering},
+use std::path::PathBuf;
+#[cfg(feature = "parallel")]
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
 use super::Iter;
-use crate::{
-    PathspecDetached, Repository, Result, bstr::BString, dirwalk, util::OwnedOrStaticAtomicBool,
-    worktree::IndexPersistedOrInMemory,
-};
+use crate::{PathspecDetached, Repository, Result, bstr::BString, dirwalk, worktree::IndexPersistedOrInMemory};
 
 /// An entry of the directory walk as returned by the [iterator](Iter).
 pub struct Item {
@@ -53,22 +52,24 @@ impl Iter {
         repo: &Repository,
         index: IndexPersistedOrInMemory,
         patterns: Vec<BString>,
-        should_interrupt: OwnedOrStaticAtomicBool,
+        #[cfg(feature = "parallel")] should_interrupt: impl Fn() -> bool + Send + 'static,
+        #[cfg(not(feature = "parallel"))] should_interrupt: impl Fn() -> bool,
         options: dirwalk::Options,
     ) -> Result<Iter> {
         #[cfg(feature = "parallel")]
         {
             let repo = repo.clone().into_sync();
             let (tx, rx) = std::sync::mpsc::channel();
+            let stop_worker = Arc::new(AtomicBool::new(false));
             let handle = std::thread::Builder::new()
                 .name("gix::dirwalk::iter::producer".into())
                 .spawn(crate::trace::in_thread({
-                    let should_interrupt = should_interrupt.clone();
+                    let stop_worker = Arc::clone(&stop_worker);
                     move || -> Result<Outcome> {
                         let repo: Repository = repo.into();
                         let mut collect = Collect {
                             tx,
-                            should_interrupt: &should_interrupt,
+                            interrupted: || stop_worker.load(Ordering::Relaxed) || should_interrupt(),
                         };
                         let out = repo.dirwalk(&index, patterns, options, &mut collect)?;
                         Ok(Outcome {
@@ -84,7 +85,7 @@ impl Iter {
 
             Ok(Iter {
                 rx_and_join: Some((rx, handle)),
-                should_interrupt,
+                stop_worker,
                 out: None,
             })
         }
@@ -92,7 +93,7 @@ impl Iter {
         {
             let mut collect = Collect {
                 items: Vec::new(),
-                should_interrupt: &should_interrupt,
+                interrupted: should_interrupt,
             };
             let out = repo.dirwalk(&index, patterns, options, &mut collect)?;
             let out = Outcome {
@@ -154,26 +155,23 @@ impl Iterator for Iter {
 #[cfg(feature = "parallel")]
 impl Drop for Iter {
     fn drop(&mut self) {
-        crate::util::parallel_iter_drop(
-            self.rx_and_join
-                .take()
-                .map(|(rx, handle)| (rx, handle, None::<std::thread::JoinHandle<()>>)),
-            &self.should_interrupt,
-        );
+        if self.rx_and_join.is_some() {
+            self.stop_worker.store(true, Ordering::Relaxed);
+        }
     }
 }
 
-struct Collect<'a> {
-    should_interrupt: &'a AtomicBool,
+struct Collect<Interrupt> {
+    interrupted: Interrupt,
     #[cfg(feature = "parallel")]
     tx: std::sync::mpsc::Sender<Item>,
     #[cfg(not(feature = "parallel"))]
     items: Vec<Item>,
 }
 
-impl gix_dir::walk::Delegate for Collect<'_> {
+impl<Interrupt: Fn() -> bool> gix_dir::walk::Delegate for Collect<Interrupt> {
     fn should_interrupt(&self) -> bool {
-        self.should_interrupt.load(Ordering::Relaxed)
+        (self.interrupted)()
     }
 
     fn emit(
@@ -181,10 +179,11 @@ impl gix_dir::walk::Delegate for Collect<'_> {
         entry: gix_dir::EntryRef<'_>,
         collapsed_directory_status: Option<gix_dir::entry::Status>,
     ) -> gix_dir::walk::Action {
-        // NOTE: we assume that the receiver triggers interruption so the operation will stop if the receiver is down.
         let item = Item::new(entry, collapsed_directory_status);
         #[cfg(feature = "parallel")]
-        self.tx.send(item).ok();
+        if self.tx.send(item).is_err() {
+            return std::ops::ControlFlow::Break(());
+        }
         #[cfg(not(feature = "parallel"))]
         self.items.push(item);
         std::ops::ControlFlow::Continue(())

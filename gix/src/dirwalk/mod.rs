@@ -15,23 +15,29 @@ pub mod iter;
 ///
 /// ### Parallel Operation
 ///
-/// Note that without the `parallel` feature, the iterator becomes 'serial', which means that all entries will be traversed
-/// in advance and it cannot be interrupted unless the interrupt flag is set from another thread.
+/// Without the `parallel` feature, all entries are traversed and the interruption predicate is checked before
+/// the iterator is returned.
 ///
 /// It's a crutch that is just there to make single-threaded applications possible at all, as it's not really an iterator
 /// anymore. If this matters, better run [Repository::dirwalk()](crate::Repository::dirwalk) by hand as it provides all
 /// control one would need, just not as an iterator.
 ///
-/// Also, even with `parallel` set, the first call to `next()` will block until there is an item available, without a chance
-/// to interrupt unless the interrupt flag is set from another thread.
+/// With `parallel`, the worker checks the interruption predicate while `next()` waits for an item.
+/// Dropping the iterator before exhaustion requests cancellation of the worker and returns immediately.
 pub struct Iter {
+    /// The entry receiver and worker handle, kept until `next()` observes the channel close and takes
+    /// the pair to join the worker and retrieve its outcome.
+    ///
+    /// If the pair is still present on drop, `Drop` sets `stop_worker` so the worker can stop even
+    /// when it is not emitting entries. Dropping the fields then disconnects the receiver and detaches
+    /// the worker instead of joining it.
     #[cfg(feature = "parallel")]
     rx_and_join: Option<(
         std::sync::mpsc::Receiver<iter::Item>,
         std::thread::JoinHandle<Result<iter::Outcome>>,
     )>,
     #[cfg(feature = "parallel")]
-    should_interrupt: crate::util::OwnedOrStaticAtomicBool,
+    stop_worker: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Without parallelization, the iterator has to buffer all changes in advance.
     #[cfg(not(feature = "parallel"))]
     items: std::vec::IntoIter<iter::Item>,

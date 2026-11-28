@@ -3,7 +3,6 @@ use crate::{
     Error, Repository, Result,
     bstr::{BStr, BString},
     dirwalk, is_dir_to_mode,
-    util::OwnedOrStaticAtomicBool,
     worktree::IndexPersistedOrInMemory,
 };
 
@@ -116,15 +115,15 @@ impl Repository {
     }
 
     /// Create an iterator over a running traversal, which stops if the iterator is dropped.
-    /// Unlike [`dirwalk()`](Self::dirwalk), this takes an interrupt flag instead of a delegate.
-    ///
-    /// `should_interrupt` should be set to `Default::default()` if it is supposed to be unused.
-    /// Otherwise, it can be created by passing a `&'static AtomicBool`, `&Arc<AtomicBool>` or `Arc<AtomicBool>`.
+    /// The walk stops with a cancellation error when `should_interrupt` returns `true`.
+    /// Pass `|| false` to run without caller cancellation.
+    /// With `parallel`, the predicate runs in the background worker.
     pub fn dirwalk_iter(
         &self,
         index: impl Into<IndexPersistedOrInMemory>,
         patterns: impl IntoIterator<Item = impl Into<BString>>,
-        should_interrupt: OwnedOrStaticAtomicBool,
+        #[cfg(feature = "parallel")] should_interrupt: impl Fn() -> bool + Send + 'static,
+        #[cfg(not(feature = "parallel"))] should_interrupt: impl Fn() -> bool,
         options: dirwalk::Options,
     ) -> Result<dirwalk::Iter> {
         dirwalk::Iter::new(
