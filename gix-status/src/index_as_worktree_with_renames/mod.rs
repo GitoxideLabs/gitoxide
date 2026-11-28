@@ -7,10 +7,15 @@ pub use recorder::Recorder;
 
 pub(super) mod function {
     use gix_error::Result;
-    use std::{borrow::Cow, path::Path};
+    use std::{
+        borrow::Cow,
+        ops::ControlFlow,
+        path::Path,
+        sync::atomic::{AtomicBool, Ordering},
+    };
 
     use bstr::ByteSlice;
-    use gix_error::{ResultExt, message};
+    use gix_error::{ErrorExt, ResultExt, ThreadResultExt, bail, cancelled, message};
     use gix_worktree::stack::State;
 
     use crate::{
@@ -31,7 +36,7 @@ pub(super) mod function {
     /// * `worktree`
     ///     - The root of the worktree, in a format that respects `core.precomposeUnicode`.
     /// * `collector`
-    ///     - A [`VisitEntry`] implementation that sees the results of this operation.
+    ///     - Receives results and can cancel the scan and further delivery by returning [`ControlFlow::Break`].
     /// * `compare`
     ///     - An implementation to compare two blobs for equality, used during index modification checks.
     /// * `submodule`
@@ -43,6 +48,8 @@ pub(super) mod function {
     ///     - A way to send progress information for the index modification checks.
     /// * `ctx`
     ///    -  Additional information that will be accessed during index modification checks and traversal.
+    /// * `should_interrupt`
+    ///    - Requests scan cancellation when it returns `true`. Results already collected may still be delivered.
     /// * `options`
     ///    - a way to configure both paths of the operation.
     #[expect(clippy::too_many_arguments)]
@@ -55,6 +62,7 @@ pub(super) mod function {
         objects: Find,
         progress: &mut dyn gix_utils::progress::Progress,
         mut ctx: Context<'_>,
+        should_interrupt: impl Fn() -> bool + Sync,
         options: Options<'_>,
     ) -> Result<Outcome>
     where
@@ -62,6 +70,15 @@ pub(super) mod function {
         U: Send + Clone,
         Find: gix_object::Find + gix_object::FindHeader + Send + Clone,
     {
+        let collector_stopped = AtomicBool::new(false);
+        let interrupted = || collector_stopped.load(Ordering::Relaxed) || should_interrupt();
+        let mut visit_entry = |entry| {
+            let action = collector.visit_entry(entry);
+            if action.is_break() {
+                collector_stopped.store(true, Ordering::Relaxed);
+            }
+            action
+        };
         let mut tracked_file_modifications = options.tracked_file_modifications;
         tracked_file_modifications.fscache = options.fscache;
         let mut excludes = options
@@ -94,10 +111,7 @@ pub(super) mod function {
                             scope,
                             gix_trace::in_thread({
                                 let tx = tx.clone();
-                                let mut collect = dirwalk::Delegate {
-                                    tx,
-                                    should_interrupt: ctx.should_interrupt,
-                                };
+                                let mut collect = dirwalk::Delegate { tx, interrupted };
                                 let dirwalk_ctx = ctx.dirwalk;
                                 let objects = objects.clone();
                                 let mut excludes = excludes;
@@ -171,24 +185,38 @@ pub(super) mod function {
                                     pathspec: ctx.pathspec,
                                     stack,
                                     filter,
-                                    should_interrupt: ctx.should_interrupt,
                                 },
+                                interrupted,
                                 tracked_file_modifications,
                             )
                         }
                     }),
                 )
-                .or_raise(|| message("Failed to spawn index-worktree status thread"))?;
+                .or_raise(|| message("Failed to spawn index-worktree status thread"));
+            let tracked_modifications_outcome = match tracked_modifications_outcome {
+                Ok(handle) => handle,
+                Err(err) => {
+                    drop(rx);
+                    // Preserve the spawn error without leaving the directory worker for the scope to join.
+                    if let Some(handle) = walk_outcome {
+                        let _ = handle.join().or_panic_error("Directory walk worker");
+                    }
+                    return Err(err);
+                }
+            };
 
             let tracker = options
                 .rewrites
                 .map(gix_diff::rewrites::Tracker::<ModificationOrDirwalkEntry<'index, T, U>>::new)
                 .zip(filter);
-            let rewrite_outcome = match tracker {
+            let rewrite_outcome: Result<_> = (|| match tracker {
                 Some((mut tracker, (mut filter, mut attrs))) => {
                     let mut entries_for_sorting = options.sorting.map(|_| Vec::new());
                     let mut buf = Vec::new();
                     for event in rx {
+                        if interrupted() {
+                            return Ok(ControlFlow::Break(()));
+                        }
                         let (change, location) = match event {
                             Event::IndexEntry(record) => {
                                 let location = Cow::Borrowed(record.relative_path);
@@ -207,7 +235,7 @@ pub(super) mod function {
                                             &mut attrs,
                                             &objects,
                                             &mut buf,
-                                            ctx.should_interrupt,
+                                            interrupted,
                                         )?,
                                         entry,
                                         collapsed_directory_status,
@@ -218,9 +246,15 @@ pub(super) mod function {
                         };
                         if let Some(v) = entries_for_sorting.as_mut() {
                             v.push((change, location));
-                        } else if let Some(change) = tracker.try_push_change(change, location.as_ref()) {
-                            collector.visit_entry(rewrite::change_to_entry(change, entries));
+                        } else if let Some(change) = tracker.try_push_change(change, location.as_ref())
+                            && visit_entry(rewrite::change_to_entry(change, entries)).is_break()
+                        {
+                            break;
                         }
+                    }
+
+                    if interrupted() {
+                        return Ok(ControlFlow::Break(()));
                     }
 
                     let mut entries_for_sorting = entries_for_sorting.map(|mut v| {
@@ -237,15 +271,8 @@ pub(super) mod function {
                     let outcome = tracker
                         .emit(
                             |dest, src| {
-                                match src {
-                                    None => {
-                                        let entry = rewrite::change_to_entry(dest.change, entries);
-                                        if let Some(v) = entries_for_sorting.as_mut() {
-                                            v.push(entry);
-                                        } else {
-                                            collector.visit_entry(entry);
-                                        }
-                                    }
+                                let entry = match src {
+                                    None => rewrite::change_to_entry(dest.change, entries),
                                     Some(src) => {
                                         let ModificationOrDirwalkEntry::DirwalkEntry {
                                             id,
@@ -279,22 +306,22 @@ pub(super) mod function {
                                             },
                                         };
 
-                                        let entry = Entry::Rewrite {
+                                        Entry::Rewrite {
                                             source,
                                             dirwalk_entry: entry,
                                             dirwalk_entry_collapsed_directory_status: collapsed_directory_status,
                                             dirwalk_entry_id: id,
                                             similarity: src.similarity,
                                             copy: src.kind == gix_diff::rewrites::tracker::visit::SourceKind::Copy,
-                                        };
-                                        if let Some(v) = entries_for_sorting.as_mut() {
-                                            v.push(entry);
-                                        } else {
-                                            collector.visit_entry(entry);
                                         }
                                     }
+                                };
+                                if let Some(v) = entries_for_sorting.as_mut() {
+                                    v.push(entry);
+                                    ControlFlow::Continue(())
+                                } else {
+                                    visit_entry(entry)
                                 }
-                                std::ops::ControlFlow::Continue(())
                             },
                             &mut ctx.resource_cache,
                             &objects,
@@ -309,13 +336,7 @@ pub(super) mod function {
                         )
                         .or_raise(|| message("Could not track worktree rewrites"))?;
 
-                    if let Some(mut v) = entries_for_sorting {
-                        v.sort_by(|a, b| a.destination_rela_path().cmp(b.destination_rela_path()));
-                        for entry in v {
-                            collector.visit_entry(entry);
-                        }
-                    }
-                    Some(outcome)
+                    Ok(ControlFlow::Continue((Some(outcome), entries_for_sorting)))
                 }
                 None => {
                     let mut entries_for_sorting = options.sorting.map(|_| Vec::new());
@@ -336,29 +357,48 @@ pub(super) mod function {
 
                         if let Some(v) = entries_for_sorting.as_mut() {
                             v.push(entry);
-                        } else {
-                            collector.visit_entry(entry);
+                        } else if visit_entry(entry).is_break() {
+                            break;
                         }
                     }
 
-                    if let Some(mut v) = entries_for_sorting {
-                        v.sort_by(|a, b| a.destination_rela_path().cmp(b.destination_rela_path()));
-                        for entry in v {
-                            collector.visit_entry(entry);
-                        }
-                    }
-                    None
+                    Ok(ControlFlow::Continue((None, entries_for_sorting)))
                 }
+            })();
+
+            // Join both before returning an error so the scope cannot rethrow an unjoined worker panic.
+            let walk_outcome = walk_outcome
+                .map(|handle| handle.join().or_panic_error("Directory walk worker"))
+                .transpose();
+            let tracked_modifications_outcome = tracked_modifications_outcome
+                .join()
+                .or_panic_error("Tracked-file status worker");
+            let ControlFlow::Continue((rewrites, entries_for_sorting)) = rewrite_outcome? else {
+                let reason = cancelled("Interrupted");
+                return Err(match (walk_outcome.err(), tracked_modifications_outcome.err()) {
+                    (None, None) => reason.raise(),
+                    (Some(err), None) | (None, Some(err)) if err.is_cancelled() => err,
+                    (Some(err), None) | (None, Some(err)) => err.and_raise(reason),
+                    (Some(walk), Some(tracked)) => reason.raise_all([walk.into_exn(), tracked.into_exn()]).into_error(),
+                });
             };
 
-            let walk_outcome = walk_outcome
-                .map(|handle| handle.join().expect("no panic"))
-                .transpose()?;
-            let tracked_modifications_outcome = tracked_modifications_outcome.join().expect("no panic")?;
+            if collector_stopped.load(Ordering::Relaxed) {
+                bail!(cancelled("Interrupted"));
+            }
+            if let Some(mut entries) = entries_for_sorting {
+                entries.sort_by(|a, b| a.destination_rela_path().cmp(b.destination_rela_path()));
+                for entry in entries {
+                    if visit_entry(entry).is_break() {
+                        bail!(cancelled("Interrupted"));
+                    }
+                }
+            }
+
             Ok(Outcome {
-                dirwalk: walk_outcome.map(|t| t.0),
-                tracked_file_modification: tracked_modifications_outcome,
-                rewrites: rewrite_outcome,
+                dirwalk: walk_outcome?.map(|t| t.0),
+                tracked_file_modification: tracked_modifications_outcome?,
+                rewrites,
             })
         })
     }
@@ -406,27 +446,31 @@ pub(super) mod function {
     }
 
     mod dirwalk {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
         use gix_dir::{EntryRef, entry::Status, walk::Action};
 
         use super::Event;
 
-        pub(super) struct Delegate<'index, 'a, T, U> {
+        pub(super) struct Delegate<'index, T, U, Interrupt> {
             pub(super) tx: std::sync::mpsc::Sender<Event<'index, T, U>>,
-            pub(super) should_interrupt: &'a AtomicBool,
+            pub(super) interrupted: Interrupt,
         }
 
-        impl<T, U> gix_dir::walk::Delegate for Delegate<'_, '_, T, U> {
+        impl<T, U, Interrupt: Fn() -> bool> gix_dir::walk::Delegate for Delegate<'_, T, U, Interrupt> {
             fn should_interrupt(&self) -> bool {
-                self.should_interrupt.load(Ordering::Relaxed)
+                (self.interrupted)()
             }
 
             fn emit(&mut self, entry: EntryRef<'_>, collapsed_directory_status: Option<Status>) -> Action {
                 // Status never shows untracked entries of untrackable type
                 if entry.disk_kind != Some(gix_dir::entry::Kind::Untrackable) {
                     let entry = entry.to_owned();
-                    self.tx.send(Event::DirEntry(entry, collapsed_directory_status)).ok();
+                    if self
+                        .tx
+                        .send(Event::DirEntry(entry, collapsed_directory_status))
+                        .is_err()
+                    {
+                        return std::ops::ControlFlow::Break(());
+                    }
                 }
 
                 std::ops::ControlFlow::Continue(())
@@ -527,7 +571,7 @@ pub(super) mod function {
             attrs: &mut gix_worktree::Stack,
             objects: &dyn gix_object::Find,
             buf: &mut Vec<u8>,
-            should_interrupt: &std::sync::atomic::AtomicBool,
+            interrupted: impl Fn() -> bool,
         ) -> Result<Option<gix_hash::ObjectId>> {
             let Some(kind) = disk_kind else {
                 return Ok(None);
@@ -591,7 +635,7 @@ pub(super) mod function {
                                 &mut file,
                                 file_size,
                                 &mut gix_utils::progress::Discard,
-                                || should_interrupt.load(std::sync::atomic::Ordering::SeqCst),
+                                interrupted,
                             )
                             .or_raise(|| message!("Could not hash worktree file \"{}\"", file_path.display()))?
                         }

@@ -1,7 +1,7 @@
 use gix_error::Result;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicUsize, Ordering},
 };
 
 use bstr::BStr;
@@ -201,7 +201,6 @@ fn fixture_filtered_detailed(
                 ..Default::default()
             },
         ),
-        should_interrupt: &AtomicBool::default(),
     };
     let options = Options {
         fs: fs_capabilities.map_or_else(|| gix_fs::Capabilities::probe(&git_dir), |new| new(&git_dir)),
@@ -219,6 +218,7 @@ fn fixture_filtered_detailed(
             odb,
             &mut gix_utils::progress::Discard,
             ctx,
+            || false,
             options,
         )
     } else {
@@ -232,6 +232,7 @@ fn fixture_filtered_detailed(
             &odb,
             &mut gix_utils::progress::Discard,
             ctx,
+            || false,
             options,
         )
     }
@@ -1136,7 +1137,6 @@ fn clean_filter_receives_worktree_relative_path_from_worktree_root() -> gix_test
                 ..Default::default()
             },
         ),
-        should_interrupt: &AtomicBool::default(),
     };
     ctx.filter.driver_state_mut().context.worktree_dir = Some(worktree.clone());
     let cleaned = RecordCleaned::default();
@@ -1149,6 +1149,7 @@ fn clean_filter_receives_worktree_relative_path_from_worktree_root() -> gix_test
         odb_at(&git_dir, object_hash),
         &mut gix_utils::progress::Discard,
         ctx,
+        || false,
         Options {
             fs: gix_fs::Capabilities::probe(&git_dir),
             stat: TEST_OPTIONS,
@@ -1472,7 +1473,6 @@ fn racy_git() -> gix_testtools::TestResult {
         pathspec: default_pathspec(),
         stack: attributes_stack(worktree, &index),
         filter: gix_filter::Pipeline::new(Default::default(), gix_testtools::object_hash(), Default::default()),
-        should_interrupt: &AtomicBool::default(),
     };
     let out = index_as_worktree(
         &index,
@@ -1483,6 +1483,7 @@ fn racy_git() -> gix_testtools::TestResult {
         gix_object::find::Never,
         &mut gix_utils::progress::Discard,
         ctx.clone(),
+        || false,
         Options {
             fs,
             stat: TEST_OPTIONS,
@@ -1519,6 +1520,7 @@ fn racy_git() -> gix_testtools::TestResult {
         gix_object::find::Never,
         &mut gix_utils::progress::Discard,
         ctx,
+        || false,
         Options {
             fs,
             stat: TEST_OPTIONS,
@@ -1623,8 +1625,8 @@ where
             pathspec: default_pathspec(),
             stack: attributes_stack(worktree, &index),
             filter: gix_filter::Pipeline::new(Default::default(), gix_testtools::object_hash(), Default::default()),
-            should_interrupt: &AtomicBool::default(),
         },
+        || false,
         Options {
             fs: gix_fs::Capabilities::probe(&git_dir),
             stat: TEST_OPTIONS,
@@ -1760,7 +1762,6 @@ mod windows {
             pathspec: default_pathspec(),
             stack: attributes_stack(worktree, index),
             filter: gix_filter::Pipeline::new(Default::default(), gix_testtools::object_hash(), Default::default()),
-            should_interrupt: &AtomicBool::default(),
         };
         let mut recorder = Recorder::default();
         let outcome = index_as_worktree(
@@ -1772,6 +1773,7 @@ mod windows {
             gix_object::find::Never,
             &mut gix_utils::progress::Discard,
             ctx,
+            || false,
             Options {
                 thread_limit: Some(1),
                 ..options

@@ -1,5 +1,5 @@
 use crate::error::message;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{
     Error, Repository, Result,
@@ -64,7 +64,7 @@ impl Repository {
     /// * `patterns`
     ///     - Optional patterns to use to limit the paths to look at. If empty, all paths are considered.
     /// * `delegate`
-    ///     - The sink for receiving all status data.
+    ///     - Receives status data and can stop the operation by returning [`std::ops::ControlFlow::Break`].
     /// * `compare`
     ///     - The implementations for fine-grained control over what happens if a hash must be recalculated.
     /// * `submodule`
@@ -141,13 +141,13 @@ impl Repository {
             gix_status::index_as_worktree_with_renames::Context {
                 pathspec: pathspec.search,
                 resource_cache,
-                should_interrupt,
                 dirwalk: gix_status::index_as_worktree_with_renames::DirwalkContext {
                     git_dir_realpath: git_dir_realpath.as_path(),
                     current_dir: cwd,
                     ignore_case_index_lookup: accelerate_lookup.as_ref(),
                 },
             },
+            || should_interrupt.load(Ordering::Relaxed),
             gix_status::index_as_worktree_with_renames::Options {
                 sorting: options.sorting,
                 tracked_file_modifications: gix_status::index_as_worktree::Options {

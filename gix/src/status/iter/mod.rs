@@ -1,4 +1,4 @@
-use std::sync::atomic::Ordering;
+use std::{ops::ControlFlow, sync::atomic::Ordering};
 
 #[cfg(feature = "parallel")]
 use crate::error::ThreadResultExt;
@@ -342,12 +342,14 @@ impl<'index> gix_status::index_as_worktree_with_renames::VisitEntry<'index> for 
     fn visit_entry(
         &mut self,
         entry: gix_status::index_as_worktree_with_renames::Entry<'index, Self::ContentChange, Self::SubmoduleStatus>,
-    ) {
-        // NOTE: we assume that the receiver triggers interruption so the operation will stop if the receiver is down.
+    ) -> ControlFlow<()> {
         let item = Item::IndexWorktree(entry.into());
         #[cfg(feature = "parallel")]
-        self.tx.send(item).ok();
+        if self.tx.send(item).is_err() {
+            return ControlFlow::Break(());
+        }
         #[cfg(not(feature = "parallel"))]
         self.items.push(item);
+        ControlFlow::Continue(())
     }
 }
