@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use bstr::{BStr, BString};
 use gix_error::Result;
@@ -7,7 +7,7 @@ use smallvec::ToSmallVec;
 use crate::{
     AsBStrOpt, AsKey, File,
     file::{self, Index, Metadata, MultiValueMut, Size, ValueMut, mutable::multi_value::EntryData},
-    lookup,
+    lookup::{self, existing::Missing},
     parse::{Event, section},
 };
 
@@ -88,6 +88,8 @@ impl File {
             value_name.as_ref(),
             filter,
         )
+        .map(|(value, section)| (value.into_owned(), section))
+        .map_err(Into::into)
     }
 
     /// Returns an uninterpreted value given a `key`, if it passes the `filter`.
@@ -111,44 +113,28 @@ impl File {
         value_name: impl AsRef<str>,
         filter: impl FnMut(&Metadata) -> bool,
     ) -> Result<BString> {
-        self.raw_value_filter_inner(
-            section_name.as_ref(),
-            subsection_name.as_bstr_opt(),
-            value_name.as_ref(),
-            filter,
-        )
-    }
-
-    fn raw_value_filter_inner(
-        &self,
-        section_name: &str,
-        subsection_name: Option<&BStr>,
-        value_name: &str,
-        filter: impl FnMut(&Metadata) -> bool,
-    ) -> Result<BString> {
-        self.raw_value_with_section_filter_inner(section_name, subsection_name, value_name, filter)
+        self.raw_value_with_section_filter_by(section_name, subsection_name, value_name, filter)
             .map(|(value, _section)| value)
     }
 
-    fn raw_value_with_section_filter_inner(
+    pub(crate) fn raw_value_with_section_filter_inner(
         &self,
         section_name: &str,
         subsection_name: Option<&BStr>,
         value_name: &str,
         mut filter: impl FnMut(&Metadata) -> bool,
-    ) -> Result<(BString, file::SectionRef<'_>)> {
+    ) -> std::result::Result<(Cow<'_, BStr>, file::SectionRef<'_>), Missing> {
         let section_ids = self.section_ids_by_name_and_subname(section_name, subsection_name)?;
         for section_id in section_ids.rev() {
             let section = self.sections.get(&section_id).expect("known section id");
             if !filter(section.meta()) {
                 continue;
             }
-            if let Some(v) = section.body.value_implicit_in(&self.backing, value_name).flatten() {
+            if let Some(v) = section.body.value_implicit_cow_in(&self.backing, value_name).flatten() {
                 return Ok((v, file::SectionRef::from_data(section, &self.backing)));
             }
         }
-
-        Err(lookup::existing::key_missing())
+        Err(Missing::Key)
     }
 
     /// Returns a mutable reference to an uninterpreted value given a `key`.
@@ -396,6 +382,7 @@ impl File {
             value_name.as_ref(),
             filter,
         )
+        .map_err(Into::into)
     }
 
     /// Returns all uninterpreted values given a `key`, if the value passes `filter`, in order of occurrence.
@@ -425,15 +412,16 @@ impl File {
             value_name.as_ref(),
             filter,
         )
+        .map_err(Into::into)
     }
 
-    fn raw_values_filter_inner(
+    pub(crate) fn raw_values_filter_inner(
         &self,
         section_name: &str,
         subsection_name: Option<&BStr>,
         value_name: &str,
         filter: impl FnMut(&Metadata) -> bool,
-    ) -> Result<Vec<BString>> {
+    ) -> std::result::Result<Vec<BString>, Missing> {
         self.raw_values_with_sections_filter_inner(section_name, subsection_name, value_name, filter)
             .map(|values| values.into_iter().map(|(value, _section)| value).collect())
     }
@@ -444,7 +432,7 @@ impl File {
         subsection_name: Option<&BStr>,
         value_name: &str,
         mut filter: impl FnMut(&Metadata) -> bool,
-    ) -> Result<Vec<(BString, file::SectionRef<'_>)>> {
+    ) -> std::result::Result<Vec<(BString, file::SectionRef<'_>)>, Missing> {
         let mut values = Vec::new();
         let section_ids = self.section_ids_by_name_and_subname(section_name, subsection_name)?;
         for section_id in section_ids {
@@ -461,9 +449,8 @@ impl File {
                     .map(|value| (value, section_ref)),
             );
         }
-
         if values.is_empty() {
-            Err(lookup::existing::key_missing())
+            Err(Missing::Key)
         } else {
             Ok(values)
         }

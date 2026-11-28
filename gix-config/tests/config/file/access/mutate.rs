@@ -346,6 +346,83 @@ mod rename_section {
         Ok(())
     }
 }
+mod sections_by_name {
+    use crate::TestResult;
+
+    #[test]
+    fn file_order_is_maintained_across_mutations() -> TestResult {
+        let mut file: gix_config::File = r#"
+            [remote "a"]
+                v = 1
+            [other]
+                v = 2
+            [remote]
+                v = 3
+            [remote "b"]
+                v = 4
+            [remote "a"]
+                v = 5
+            "#
+        .parse()?;
+        let values = |file: &gix_config::File, name: &str| -> Vec<_> {
+            file.sections_by_name(name)
+                .into_iter()
+                .flatten()
+                .filter_map(|section| section.value("v"))
+                .collect()
+        };
+        assert_eq!(values(&file, "remote"), ["1", "3", "4", "5"]);
+
+        file.section_mut("remote", "b")?.rename("REMOTE", "a")?;
+        assert_eq!(
+            values(&file, "remote"),
+            ["1", "3", "4", "5"],
+            "a section keeps its position if its subsection is renamed"
+        );
+        assert_eq!(
+            file.strings("remote.a.v").expect("subsection has values"),
+            ["1", "4", "5"],
+            "it's also sorted into the sections of its new subsection"
+        );
+
+        file.rename_section("other", None, "remote", "c")?;
+        assert_eq!(
+            values(&file, "remote"),
+            ["1", "2", "3", "4", "5"],
+            "a section keeps its position if it is renamed entirely"
+        );
+        assert!(file.sections_by_name("other").is_none(), "its previous name is gone");
+
+        file.remove_section("remote", "a").expect("section exists");
+        assert_eq!(
+            values(&file, "remote"),
+            ["1", "2", "3", "4"],
+            "the last matching section is removed"
+        );
+
+        file.new_section("ReMoTe", "new")?.push("v", Some("6".into()))?;
+        file.append("[REMOTE] v = 7\n".parse()?)?;
+        assert_eq!(
+            values(&file, "remote"),
+            ["1", "2", "3", "4", "6", "7"],
+            "new sections are added to the end no matter the case of their name"
+        );
+
+        let ids: Vec<_> = file
+            .sections_and_ids_by_name("remote")
+            .expect("sections exist")
+            .map(|(_, id)| id)
+            .collect();
+        for id in ids {
+            file.remove_section_by_id(id).expect("section exists");
+        }
+        assert!(
+            file.sections_by_name("remote").is_none(),
+            "names without sections can't be looked up anymore"
+        );
+        Ok(())
+    }
+}
 mod set_meta {
     use crate::TestResult;
     use gix_config::file;

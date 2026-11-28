@@ -92,3 +92,84 @@ fn observer_respects_disabled_resolution_and_missing_interpolation() -> crate::R
     );
     Ok(())
 }
+
+#[test]
+fn included_sections_are_looked_up_in_file_order() -> crate::Result {
+    let dir = gix_testtools::tempfile::tempdir()?;
+    let root = dir.path().join("config");
+    std::fs::write(
+        &root,
+        r#"
+        [remote "a"]
+            v = 1
+        [remote]
+            v = 2
+        [include]
+            path = unrelated
+            path = remotes
+        [remote "a"]
+            v = 5
+        [remote]
+            v = 6
+        "#,
+    )?;
+    // These don't contain sections of the same name so their order among each other doesn't matter here.
+    std::fs::write(
+        dir.path().join("unrelated"),
+        r#"
+        [other]
+        [other "a"]
+        [other]
+        "#,
+    )?;
+    std::fs::write(
+        dir.path().join("remotes"),
+        r#"
+        [REMOTE "a"]
+            v = 3
+        [remote]
+            v = 4
+        "#,
+    )?;
+    let mut config = gix_config::File::from_path_no_includes(root, gix_config::Source::Local)?;
+    config.resolve_includes(init::Options {
+        includes: file::includes::Options::follow(Default::default(), Default::default()),
+        ..Default::default()
+    })?;
+
+    let names: Vec<_> = config.sections().map(|section| section.header().name()).collect();
+    assert_eq!(
+        names[..3],
+        ["remote", "remote", "include"],
+        "included sections are placed after the section that included them"
+    );
+    assert_eq!(names.len(), 10, "all sections were included");
+
+    let values: Vec<_> = config.sections().filter_map(|section| section.value("v")).collect();
+    assert_eq!(
+        values,
+        ["1", "2", "3", "4", "5", "6"],
+        "included sections keep their order"
+    );
+
+    let values_by_name: Vec<_> = config
+        .sections_by_name("remote")
+        .expect("sections exist")
+        .filter_map(|section| section.value("v"))
+        .collect();
+    assert_eq!(
+        values_by_name, values,
+        "sections of the same name are seen in file order…"
+    );
+    assert_eq!(
+        config.strings("remote.a.v").expect("subsection has values"),
+        ["1", "3", "5"],
+        "…and so are those with the same subsection…"
+    );
+    assert_eq!(
+        config.strings("remote.v").expect("section has values"),
+        ["2", "4", "6"],
+        "…or without subsection"
+    );
+    Ok(())
+}

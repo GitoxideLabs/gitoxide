@@ -130,8 +130,7 @@ impl File {
         subsection_name: impl AsBStrOpt,
         value_name: impl AsRef<str>,
     ) -> std::result::Result<Option<T>, T::Error> {
-        self.raw_value_by(section_name, subsection_name, value_name)
-            .ok()
+        self.string_by(section_name, subsection_name, value_name)
             .map(T::try_from)
             .transpose()
     }
@@ -355,7 +354,7 @@ impl File {
     /// ```
     #[must_use]
     pub fn sections_by_name(&self, name: impl AsRef<str>) -> Option<impl Iterator<Item = file::SectionRef<'_>> + '_> {
-        self.section_ids_by_name(name.as_ref()).ok().map(move |ids| {
+        self.section_ids_by_name(name.as_ref()).map(move |ids| {
             ids.map(move |id| {
                 file::SectionRef::from_data(
                     self.sections
@@ -374,7 +373,7 @@ impl File {
         &self,
         name: impl AsRef<str>,
     ) -> Option<impl Iterator<Item = (file::SectionRef<'_>, SectionId)> + '_> {
-        self.section_ids_by_name(name.as_ref()).ok().map(move |ids| {
+        self.section_ids_by_name(name.as_ref()).map(move |ids| {
             ids.map(move |id| {
                 (
                     file::SectionRef::from_data(
@@ -396,7 +395,7 @@ impl File {
         name: impl AsRef<str>,
         mut filter: impl FnMut(&Metadata) -> bool + 'a,
     ) -> Option<impl Iterator<Item = file::SectionRef<'a>> + 'a> {
-        self.section_ids_by_name(name.as_ref()).ok().map(move |ids| {
+        self.section_ids_by_name(name.as_ref()).map(move |ids| {
             ids.filter_map(move |id| {
                 let s = self
                     .sections

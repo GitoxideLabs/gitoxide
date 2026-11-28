@@ -5,7 +5,6 @@ use gix_parallel::OwnShared;
 use crate::{
     file,
     file::{Metadata, SectionId, SectionLookup},
-    parse::section,
 };
 
 /// A list of known sources for git configuration in order of ascending precedence.
@@ -110,12 +109,12 @@ pub struct File {
     /// contain key/value events.
     pub(crate) frontmatter_events: crate::parse::FrontMatterEvents,
     /// Frontmatter events to be placed after the given section.
-    pub(crate) frontmatter_post_section: HashMap<SectionId, crate::parse::FrontMatterEvents>,
-    /// Section name to section ids, separated by the presence of a subsection.
-    pub(crate) section_lookup_tree: HashMap<section::Name, SectionLookup>,
+    pub(crate) frontmatter_post_section: file::SectionMap<crate::parse::FrontMatterEvents>,
+    /// Lower-case section name to section ids, separated by the presence of a subsection.
+    pub(crate) section_lookup_tree: HashMap<bstr::BString, SectionLookup>,
     /// This indirection with the SectionId as the key is critical to flexibly
     /// supporting `git-config` sections, as duplicated keys are permitted.
-    pub(crate) sections: HashMap<SectionId, file::SectionData>,
+    pub(crate) sections: file::SectionMap<file::SectionData>,
     /// Internal monotonically increasing counter for section ids.
     pub(crate) next_section_id: usize,
     /// Section order for output ordering.

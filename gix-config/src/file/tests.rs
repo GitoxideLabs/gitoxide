@@ -8,14 +8,13 @@ use crate::{
 mod try_from {
     use std::collections::HashMap;
 
+    use smallvec::smallvec;
+
     use super::{bodies, headers};
     use crate::{
         File,
         file::{SectionId, SectionLookup},
-        parse::{
-            section,
-            tests::util::{OwnedEvent as Event, name_event, newline_event, section_header, value_event},
-        },
+        parse::tests::util::{OwnedEvent as Event, name_event, newline_event, section_header, value_event},
     };
 
     #[test]
@@ -40,9 +39,10 @@ mod try_from {
         let expected_lookup_tree = {
             let mut tree = HashMap::new();
             tree.insert(
-                section::Name("core".into()),
+                "core".into(),
                 SectionLookup {
-                    without_subsection: vec![SectionId(0)],
+                    all: smallvec![SectionId(0)],
+                    without_subsection: smallvec![SectionId(0)],
                     ..Default::default()
                 },
             );
@@ -83,10 +83,11 @@ mod try_from {
         let expected_lookup_tree = {
             let mut tree = HashMap::new();
             let mut inner_tree = HashMap::new();
-            inner_tree.insert("sub".into(), vec![SectionId(0)]);
+            inner_tree.insert("sub".into(), smallvec![SectionId(0)]);
             tree.insert(
-                section::Name("core".into()),
+                "core".into(),
                 SectionLookup {
+                    all: smallvec![SectionId(0)],
                     by_subsection: inner_tree,
                     ..Default::default()
                 },
@@ -129,16 +130,18 @@ mod try_from {
         let expected_lookup_tree = {
             let mut tree = HashMap::new();
             tree.insert(
-                section::Name("core".into()),
+                "core".into(),
                 SectionLookup {
-                    without_subsection: vec![SectionId(0)],
+                    all: smallvec![SectionId(0)],
+                    without_subsection: smallvec![SectionId(0)],
                     ..Default::default()
                 },
             );
             tree.insert(
-                section::Name("other".into()),
+                "other".into(),
                 SectionLookup {
-                    without_subsection: vec![SectionId(1)],
+                    all: smallvec![SectionId(1)],
+                    without_subsection: smallvec![SectionId(1)],
                     ..Default::default()
                 },
             );
@@ -185,9 +188,10 @@ mod try_from {
         let expected_lookup_tree = {
             let mut tree = HashMap::new();
             tree.insert(
-                section::Name("core".into()),
+                "core".into(),
                 SectionLookup {
-                    without_subsection: vec![SectionId(0), SectionId(1)],
+                    all: smallvec![SectionId(0), SectionId(1)],
+                    without_subsection: smallvec![SectionId(0), SectionId(1)],
                     ..Default::default()
                 },
             );
@@ -232,13 +236,14 @@ mod try_from {
         )
         .unwrap();
         let mut by_subsection = HashMap::new();
-        by_subsection.insert("a".into(), vec![SectionId(1), SectionId(5)]);
-        by_subsection.insert("b".into(), vec![SectionId(4)]);
+        by_subsection.insert("a".into(), smallvec![SectionId(1), SectionId(5)]);
+        by_subsection.insert("b".into(), smallvec![SectionId(4)]);
 
         assert_eq!(
-            &config.section_lookup_tree[&section::Name("core".into())],
+            &config.section_lookup_tree[bstr::BStr::new("core")],
             &SectionLookup {
-                without_subsection: vec![SectionId(0), SectionId(3)],
+                all: smallvec![SectionId(0), SectionId(1), SectionId(3), SectionId(4), SectionId(5)],
+                without_subsection: smallvec![SectionId(0), SectionId(3)],
                 by_subsection,
             },
             "all `core` sections share one lookup, with file-ordered IDs separated by subsection"

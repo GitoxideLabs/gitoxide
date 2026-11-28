@@ -39,6 +39,32 @@ fn section_mut_by_id() {
     assert_eq!(section.header().subsection_name(), None);
 }
 
+#[test]
+fn values_on_multiple_lines_are_set_and_removed_without_affecting_the_next_value() -> TestResult {
+    let mut config: gix_config::File = r"
+        [set]
+            a = one \
+                two
+            b = three
+        [remove]
+            a = one \
+                two
+            b = three
+        "
+    .parse()?;
+
+    let mut section = config.section_mut("set", None)?;
+    assert!(section.set("a", "1")?.is_some(), "all lines of the value are replaced");
+    assert_eq!(section.value("a"), Some("1".into()));
+    assert_eq!(section.value("b"), Some("three".into()), "the next value is unaffected");
+
+    let mut section = config.section_mut("remove", None)?;
+    assert!(section.remove("a").is_some(), "all lines of the value are removed");
+    assert_eq!(section.value("b"), Some("three".into()), "the next value is unaffected");
+    assert_eq!(section.num_values(), 1);
+    Ok(())
+}
+
 mod rename {
     use crate::TestResult;
     use bstr::ByteSlice;

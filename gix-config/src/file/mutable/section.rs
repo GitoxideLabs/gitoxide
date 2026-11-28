@@ -30,7 +30,7 @@ pub struct SectionMut<'a> {
 
 #[derive(Debug)]
 pub(crate) struct LookupMut<'a> {
-    pub(crate) tree: &'a mut HashMap<parse::section::Name, SectionLookup>,
+    pub(crate) tree: &'a mut HashMap<BString, SectionLookup>,
     pub(crate) order: &'a [SectionId],
 }
 
@@ -197,8 +197,10 @@ impl SectionMut<'_> {
 
     /// Removes the latest value by key and returns it, if it exists.
     pub fn remove(&mut self, value_name: &str) -> Option<BString> {
-        let key = ValueName::from_str_unchecked(value_name);
-        let (key_range, _value_range) = self.section.body.key_and_value_range_by_in(self.backing, &key)?;
+        let (key_range, _value_range) = self
+            .section
+            .body
+            .key_and_value_range_by_in(self.backing, value_name.into())?;
         Some(self.remove_internal(key_range, true))
     }
 

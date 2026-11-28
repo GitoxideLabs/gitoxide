@@ -23,7 +23,7 @@ pub(crate) struct EntryData {
 /// An intermediate representation of a mutable multivar obtained from a [`File`][crate::File].
 #[derive(Debug)]
 pub struct MultiValueMut<'borrow> {
-    pub(crate) section: &'borrow mut HashMap<SectionId, SectionData>,
+    pub(crate) section: &'borrow mut crate::file::SectionMap<SectionData>,
     pub(crate) backing: &'borrow mut Vec<u8>,
     pub(crate) key: section::ValueName,
     /// Each entry data struct provides sufficient information to index into

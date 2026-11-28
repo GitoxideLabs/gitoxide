@@ -299,10 +299,9 @@ impl File {
         let section = self.sections.remove(&id)?;
         let position = self.section_order_position(id);
         self.section_order.remove(position);
-        let lookup_name = section::Name(section.header.name.to_bstring_in(&self.backing));
         file::util::remove_section_id_from_lookup(
             &mut self.section_lookup_tree,
-            &lookup_name,
+            section.header.name.as_bstr_in(&self.backing),
             section.header.subsection_name(&self.backing),
             id,
         );
@@ -405,11 +404,7 @@ impl File {
     }
 
     /// Append another File to the end of ourselves, without losing any information.
-    pub(crate) fn append_or_insert(
-        &mut self,
-        mut other: Self,
-        mut insert_after: Option<SectionId>,
-    ) -> Result<&mut Self> {
+    pub(crate) fn append_or_insert(&mut self, mut other: Self, insert_after: Option<SectionId>) -> Result<&mut Self> {
         let nl = self.detect_newline_style_smallvec();
         let our_last_section_before_append =
             insert_after.or_else(|| (self.next_section_id != 0).then(|| SectionId(self.next_section_id - 1)));
@@ -441,14 +436,19 @@ impl File {
             }
             lhs.extend(rhs);
         }
-        for id in std::mem::take(&mut other.section_order) {
+        // Sort the ids of sections past the insertion point to quickly tell which sections aren't among them.
+        let insert_at = insert_after.filter(|_| !other.section_order.is_empty()).map(|id| {
+            let order = self.section_order_position(id) + 1;
+            let mut later_ids = self.section_order[order..].to_vec();
+            later_ids.sort_unstable();
+            (order, later_ids)
+        });
+        for (offset, id) in std::mem::take(&mut other.section_order).into_iter().enumerate() {
             let section = other.sections.remove(&id).expect("present");
 
-            let new_id = match insert_after {
-                Some(id) => {
-                    let new_id = self.insert_section_after(section, id);
-                    insert_after = Some(new_id);
-                    new_id
+            let new_id = match &insert_at {
+                Some((order, later_ids)) => {
+                    self.insert_section_at(section, order + offset, |id| later_ids.binary_search(id).is_err())
                 }
                 None => self.push_section_internal(section),
             };

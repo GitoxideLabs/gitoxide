@@ -1,4 +1,6 @@
-use bstr::BString;
+use std::borrow::Cow;
+
+use bstr::{BStr, BString};
 use gix_error::Result;
 
 use crate::{AsBStrOpt, AsKey, File, file::Metadata};
@@ -25,8 +27,7 @@ impl File {
     /// Like [`string_filter_by()`](File::string_filter_by()), but suitable for statically known `key`s like `remote.origin.url`.
     pub fn string_filter(&self, key: impl AsKey, filter: impl FnMut(&Metadata) -> bool) -> Option<BString> {
         let key = key.try_as_key()?;
-        self.raw_value_filter_by(key.section_name, key.subsection_name, key.value_name, filter)
-            .ok()
+        self.string_filter_by(key.section_name, key.subsection_name, key.value_name, filter)
     }
 
     /// Like [`string()`](File::string()), but the section containing the returned value must pass `filter` as well.
@@ -37,8 +38,14 @@ impl File {
         value_name: impl AsRef<str>,
         filter: impl FnMut(&Metadata) -> bool,
     ) -> Option<BString> {
-        self.raw_value_filter_by(section_name, subsection_name, value_name, filter)
-            .ok()
+        self.raw_value_with_section_filter_inner(
+            section_name.as_ref(),
+            subsection_name.as_bstr_opt(),
+            value_name.as_ref(),
+            filter,
+        )
+        .ok()
+        .map(|(value, _section)| value.into_owned())
     }
 
     /// Like [`string()`](Self::string()), but includes implicit values without an `=` separator.
@@ -78,17 +85,34 @@ impl File {
         section_name: impl AsRef<str>,
         subsection_name: impl AsBStrOpt,
         value_name: impl AsRef<str>,
-        mut filter: impl FnMut(&Metadata) -> bool,
+        filter: impl FnMut(&Metadata) -> bool,
     ) -> Option<Option<BString>> {
+        self.string_implicit_filter_inner(
+            section_name.as_ref(),
+            subsection_name.as_bstr_opt(),
+            value_name.as_ref(),
+            filter,
+        )
+        .map(|value| value.map(Cow::into_owned))
+    }
+
+    /// Like [`Self::string_implicit_filter_by()`], but borrows the value if possible.
+    fn string_implicit_filter_inner(
+        &self,
+        section_name: &str,
+        subsection_name: Option<&BStr>,
+        value_name: &str,
+        mut filter: impl FnMut(&Metadata) -> bool,
+    ) -> Option<Option<Cow<'_, BStr>>> {
         let section_ids = self
-            .section_ids_by_name_and_subname(section_name.as_ref(), subsection_name.as_bstr_opt())
+            .section_ids_by_name_and_subname(section_name, subsection_name)
             .ok()?;
         for section_id in section_ids.rev() {
             let section = self.sections.get(&section_id).expect("known section id");
             if !filter(section.meta()) {
                 continue;
             }
-            if let Some(value) = section.body.value_implicit_in(&self.backing, value_name.as_ref()) {
+            if let Some(value) = section.body.value_implicit_cow_in(&self.backing, value_name) {
                 return Some(value);
             }
         }
@@ -134,8 +158,7 @@ impl File {
         value_name: impl AsRef<str>,
         filter: impl FnMut(&Metadata) -> bool,
     ) -> Option<crate::Path> {
-        self.raw_value_filter_by(section_name, subsection_name, value_name, filter)
-            .ok()
+        self.string_filter_by(section_name, subsection_name, value_name, filter)
             .map(crate::Path::from)
     }
 
@@ -170,7 +193,12 @@ impl File {
         value_name: impl AsRef<str>,
         filter: impl FnMut(&Metadata) -> bool,
     ) -> Result<Option<bool>> {
-        match self.string_implicit_filter_by(section_name, subsection_name, value_name, filter) {
+        match self.string_implicit_filter_inner(
+            section_name.as_ref(),
+            subsection_name.as_bstr_opt(),
+            value_name.as_ref(),
+            filter,
+        ) {
             Some(Some(value)) => crate::Boolean::try_from(value).map(|value| Some(value.into())),
             Some(None) => Ok(Some(true)),
             None => Ok(None),
@@ -209,10 +237,12 @@ impl File {
         value_name: impl AsRef<str>,
         filter: impl FnMut(&Metadata) -> bool,
     ) -> Result<Option<i64>> {
-        let Some(int) = self
-            .raw_value_filter_by(section_name, subsection_name, value_name, filter)
-            .ok()
-        else {
+        let Ok((int, _section)) = self.raw_value_with_section_filter_inner(
+            section_name.as_ref(),
+            subsection_name.as_bstr_opt(),
+            value_name.as_ref(),
+            filter,
+        ) else {
             return Ok(None);
         };
         crate::Integer::from_bytes(int).map(Some)
@@ -231,7 +261,7 @@ impl File {
         subsection_name: impl AsBStrOpt,
         value_name: impl AsRef<str>,
     ) -> Option<Vec<BString>> {
-        self.raw_values_by(section_name, subsection_name, value_name).ok()
+        self.strings_filter_by(section_name, subsection_name, value_name, |_| true)
     }
 
     /// Like [`strings_filter_by()`](File::strings_filter_by()), but suitable for statically known `key`s like `remote.origin.url`.
@@ -248,8 +278,13 @@ impl File {
         value_name: impl AsRef<str>,
         filter: impl FnMut(&Metadata) -> bool,
     ) -> Option<Vec<BString>> {
-        self.raw_values_filter_by(section_name, subsection_name, value_name, filter)
-            .ok()
+        self.raw_values_filter_inner(
+            section_name.as_ref(),
+            subsection_name.as_bstr_opt(),
+            value_name.as_ref(),
+            filter,
+        )
+        .ok()
     }
 
     /// Like [`integers()`](File::integers()), but suitable for statically known `key`s like `remote.origin.url`.
@@ -286,10 +321,7 @@ impl File {
         value_name: impl AsRef<str>,
         filter: impl FnMut(&Metadata) -> bool,
     ) -> Result<Option<Vec<i64>>> {
-        let Some(values) = self
-            .raw_values_filter_by(section_name, subsection_name, value_name, filter)
-            .ok()
-        else {
+        let Some(values) = self.strings_filter_by(section_name, subsection_name, value_name, filter) else {
             return Ok(None);
         };
         values

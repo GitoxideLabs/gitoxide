@@ -33,9 +33,6 @@ mod types {
             pub struct $name(pub(crate) bstr::BString);
 
             impl $name {
-                pub(crate) fn from_str_unchecked(s: &str) -> Self {
-                    $name(s.into())
-                }
                 /// Clone this instance.
                 #[must_use]
                 pub fn to_owned(&self) -> $name {

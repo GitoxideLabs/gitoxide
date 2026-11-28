@@ -1754,6 +1754,7 @@ dependencies = [
  "gix-testtools",
  "gix-trace",
  "gix-utils",
+ "hashbrown 0.17.1",
  "insta",
  "serde",
  "serial_test",

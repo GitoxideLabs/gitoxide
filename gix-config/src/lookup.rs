@@ -48,6 +48,22 @@ impl<E> From<gix_error::Exn> for Error<E> {
 
 ///
 pub mod existing {
+    /// The lookup stage that failed. Only accessors which report errors need to allocate a diagnostic.
+    pub(crate) enum Missing {
+        Section,
+        Subsection,
+        Key,
+    }
+
+    impl From<Missing> for gix_error::Error {
+        fn from(missing: Missing) -> Self {
+            match missing {
+                Missing::Section => section_missing(),
+                Missing::Subsection => subsection_missing(),
+                Missing::Key => key_missing(),
+            }
+        }
+    }
 
     pub(crate) fn section_missing() -> gix_error::Error {
         not_found("The requested section does not exist")

@@ -1,7 +1,7 @@
 use std::hint::black_box;
 
 use bstr::{BString, ByteSlice};
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use gix_config::File;
 
 const SIZES: [usize; 3] = [10, 100, 1_000];
@@ -225,5 +225,98 @@ fn value_lookup(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, lookup, value_lookup);
+fn deleted_section_lookup(c: &mut Criterion) {
+    let (mut file, _) = file_with_distinct_subsections(10_000);
+    let removed: Vec<_> = file.section_ids().step_by(100).collect();
+    for &id in &removed {
+        file.remove_section_by_id(id).expect("the section was just inserted");
+    }
+    c.bench_function("look up 100 deleted section ids among 9900 live ones", |b| {
+        b.iter(|| {
+            for &id in &removed {
+                black_box(file.section_mut_by_id(black_box(id)));
+            }
+        });
+    });
+}
+
+fn typed_value_lookup(c: &mut Criterion) {
+    let file: File = r#"
+        [core]
+            repositoryformatversion = 0
+            filemode = true
+            bare = false
+            logallrefupdates = true
+        "#
+    .parse()
+    .expect("valid configuration");
+
+    // Most configuration values are optional and unset, so these are as important as those that are present.
+    let mut group = c.benchmark_group("typed value lookup");
+    for (name, key) in [
+        ("boolean", "core.bare"),
+        ("boolean with missing key", "core.symlinks"),
+        ("boolean with missing section", "index.sparse"),
+    ] {
+        group.bench_function(name, |b| {
+            b.iter(|| black_box(file.boolean(black_box(key)).expect("valid boolean")));
+        });
+    }
+    for (name, key) in [
+        ("integer", "core.repositoryformatversion"),
+        ("integer with missing key", "core.abbrev"),
+    ] {
+        group.bench_function(name, |b| {
+            b.iter(|| black_box(file.integer(black_box(key)).expect("valid integer")));
+        });
+    }
+    group.bench_function("string with missing key", |b| {
+        b.iter(|| black_box(file.string(black_box("core.editor"))));
+    });
+    group.finish();
+}
+
+fn include_resolution(c: &mut Criterion) {
+    let dir = gix_testtools::tempfile::tempdir().expect("can create temporary directory");
+    let (mut root, _) = file_with_distinct_subsections(250);
+    root.new_section("include", None)
+        .expect("static section name is valid")
+        .push("path", Some("included".into()))
+        .expect("benchmark data fits into the backing buffer");
+    root.append(file_with_distinct_subsections(250).0)
+        .expect("benchmark data fits into the backing buffer");
+    let root_path = dir.path().join("config");
+    std::fs::write(&root_path, root.to_bstring()).expect("can write root configuration");
+    std::fs::write(
+        dir.path().join("included"),
+        file_with_distinct_subsections(100).0.to_bstring(),
+    )
+    .expect("can write included configuration");
+
+    let file = File::from_path_no_includes(root_path, gix_config::Source::Local).expect("valid configuration");
+    let options = gix_config::file::init::Options {
+        includes: gix_config::file::includes::Options::follow(Default::default(), Default::default()),
+        ..Default::default()
+    };
+    // The included sections are inserted in the middle of many that share their name.
+    c.bench_function("include 100 sections in the middle of 500", |b| {
+        b.iter_batched(
+            || file.clone(),
+            |mut file| {
+                file.resolve_includes(options).expect("include can be resolved");
+                file
+            },
+            BatchSize::SmallInput,
+        );
+    });
+}
+
+criterion_group!(
+    benches,
+    lookup,
+    value_lookup,
+    typed_value_lookup,
+    deleted_section_lookup,
+    include_resolution
+);
 criterion_main!(benches);

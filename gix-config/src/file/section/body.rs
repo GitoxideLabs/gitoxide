@@ -3,11 +3,7 @@ use std::{borrow::Cow, iter::FusedIterator, ops::Range, slice};
 
 use bstr::{BStr, BString, ByteSlice, ByteVec};
 
-use crate::{
-    file::write::extract_newline,
-    parse::{Event, section::ValueName},
-    value::normalize,
-};
+use crate::{file::write::extract_newline, parse::Event, value::normalize};
 
 /// The span-backed body stored inside a [`File`][crate::File].
 #[derive(Clone, Debug, Default)]
@@ -82,8 +78,17 @@ impl BodyRef<'_> {
 /// Access
 impl BodyData {
     pub(crate) fn value_implicit_in(&self, backing: &[u8], value_name: &str) -> Option<Option<BString>> {
-        let key = ValueName::from_str_unchecked(value_name);
-        let (_key_range, range) = self.key_and_value_range_by_in(backing, &key)?;
+        self.value_implicit_cow_in(backing, value_name)
+            .map(|value| value.map(Cow::into_owned))
+    }
+
+    /// Like [`Self::value_implicit_in()`], but borrows the value from `backing` if it doesn't need normalization.
+    pub(crate) fn value_implicit_cow_in<'a>(
+        &'a self,
+        backing: &'a [u8],
+        value_name: &str,
+    ) -> Option<Option<Cow<'a, BStr>>> {
+        let (_key_range, range) = self.key_and_value_range_by_in(backing, value_name.into())?;
         let range = match range {
             None => return Some(None),
             Some(range) => range,
@@ -93,14 +98,14 @@ impl BodyData {
         for event in &self.0[range] {
             match event {
                 Event::Value(v) => {
-                    return Some(Some(normalize(v.as_slice_in(backing)).into_owned()));
+                    return Some(Some(normalize(v.as_slice_in(backing))));
                 }
                 Event::ValueNotDone(v) => {
                     concatenated.push_str(v.as_slice_in(backing));
                 }
                 Event::ValueDone(v) => {
                     concatenated.push_str(v.as_slice_in(backing));
-                    return Some(Some(normalize(&concatenated).into_owned()));
+                    return Some(Some(normalize(&concatenated).into_owned().into()));
                 }
                 _ => (),
             }
@@ -109,16 +114,14 @@ impl BodyData {
     }
 
     pub(crate) fn values_in(&self, backing: &[u8], value_name: &str) -> Vec<BString> {
-        let key = &ValueName::from_str_unchecked(value_name);
+        let key = value_name.as_bytes();
         let mut values = Vec::new();
         let mut expect_value = false;
         let mut concatenated_value = BString::default();
 
         for event in &self.0 {
             match event {
-                Event::SectionValueName(event_key)
-                    if event_key.as_bstr_in(backing).eq_ignore_ascii_case(key.0.as_slice()) =>
-                {
+                Event::SectionValueName(event_key) if event_key.as_bstr_in(backing).eq_ignore_ascii_case(key) => {
                     expect_value = true;
                 }
                 Event::Value(v) if expect_value => {
@@ -142,10 +145,10 @@ impl BodyData {
     }
 
     pub(crate) fn contains_value_name_in(&self, backing: &[u8], value_name: &str) -> bool {
-        let key = &ValueName::from_str_unchecked(value_name);
+        let key = value_name.as_bytes();
         self.0.iter().any(|e| {
             matches!(e,
-                Event::SectionValueName(k) if k.as_bstr_in(backing).eq_ignore_ascii_case(key.0.as_slice())
+                Event::SectionValueName(k) if k.as_bstr_in(backing).eq_ignore_ascii_case(key)
             )
         })
     }
@@ -183,19 +186,24 @@ impl BodyData {
     pub(crate) fn key_and_value_range_by_in(
         &self,
         backing: &[u8],
-        value_name: &ValueName,
+        value_name: &BStr,
     ) -> Option<(Range<usize>, Option<Range<usize>>)> {
+        // Search for the key by itself as most of those that are looked up don't exist,
+        // and this is the fastest way to tell.
+        let key_start = self.0.iter().rposition(|e| {
+            matches!(e,
+                Event::SectionValueName(k) if k.as_bstr_in(backing).eq_ignore_ascii_case(value_name)
+            )
+        })?;
+        // The value is found among the events up to the next key.
+        let start = key_start + 1;
+        let end = self.0[start..]
+            .iter()
+            .position(|e| matches!(e, Event::SectionValueName(_)))
+            .map_or(self.0.len(), |offset| start + offset);
         let mut value_range = Range::default();
-        let mut key_start = None;
-        for (i, e) in self.0.iter().enumerate().rev() {
+        for (i, e) in (start..end).zip(&self.0[start..end]).rev() {
             match e {
-                Event::SectionValueName(k) => {
-                    if k.as_bstr_in(backing).eq_ignore_ascii_case(value_name.0.as_slice()) {
-                        key_start = Some(i);
-                        break;
-                    }
-                    value_range = Range::default();
-                }
                 Event::Value(_) => {
                     (value_range.start, value_range.end) = (i, i);
                 }
@@ -209,17 +217,15 @@ impl BodyData {
                 _ => (),
             }
         }
-        key_start.map(|key_start| {
-            // value end needs to be offset by one so that the last value's index
-            // is included in the range
-            let value_range = value_range.start..value_range.end + 1;
-            let key_range = key_start..value_range.end;
-            let has_separator = self.0[key_start + 1..]
-                .iter()
-                .take_while(|e| matches!(e, Event::Whitespace(_) | Event::KeyValueSeparator))
-                .any(|e| matches!(e, Event::KeyValueSeparator));
-            (key_range, has_separator.then_some(value_range))
-        })
+        // value end needs to be offset by one so that the last value's index
+        // is included in the range
+        let value_range = value_range.start..value_range.end + 1;
+        let key_range = key_start..value_range.end;
+        let has_separator = self.0[start..]
+            .iter()
+            .take_while(|e| matches!(e, Event::Whitespace(_) | Event::KeyValueSeparator))
+            .any(|e| matches!(e, Event::KeyValueSeparator));
+        Some((key_range, has_separator.then_some(value_range)))
     }
 
     pub(crate) fn copy_to_backing_in(&self, source: &[u8], target: &mut Vec<u8>) -> Result<Self> {

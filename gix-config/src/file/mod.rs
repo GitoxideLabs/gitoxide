@@ -113,11 +113,18 @@ impl Default for SectionId {
     }
 }
 
+/// Maps file-assigned section IDs, which need fast hashing but are not necessarily dense after deletions.
+pub(crate) type SectionMap<V> = hashbrown::HashMap<SectionId, V>;
+
+pub(crate) type SectionIds = smallvec::SmallVec<[SectionId; 2]>;
+
 /// All section ids referred to by a section name, in file order within each list.
 #[derive(Default, PartialEq, Eq, Clone, Debug)]
 pub(crate) struct SectionLookup {
-    without_subsection: Vec<SectionId>,
-    by_subsection: HashMap<BString, Vec<SectionId>>,
+    /// All sections of this name, no matter the subsection.
+    all: SectionIds,
+    without_subsection: SectionIds,
+    by_subsection: HashMap<BString, SectionIds>,
 }
 #[cfg(test)]
 mod tests;
