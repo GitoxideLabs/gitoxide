@@ -5,6 +5,7 @@ mod create_directory;
 
 mod attributes;
 mod ignore;
+mod push_error;
 
 fn probe_case() -> Result<Case> {
     Ok(

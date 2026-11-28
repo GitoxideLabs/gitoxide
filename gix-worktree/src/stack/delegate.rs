@@ -36,7 +36,7 @@ impl gix_fs::stack::Delegate for StackDelegate<'_, '_> {
         match &mut self.state {
             #[cfg(feature = "attributes")]
             State::CreateDirectoryAndAttributesStack { attributes, .. } | State::AttributesStack(attributes) => {
-                attributes.push_directory(
+                let directory = attributes.read_directory(
                     stack.root(),
                     stack.current(),
                     &rela_dir,
@@ -45,10 +45,11 @@ impl gix_fs::stack::Delegate for StackDelegate<'_, '_> {
                     self.objects,
                     &mut self.statistics.attributes,
                 )?;
+                attributes.push_directory(directory);
             }
             #[cfg(feature = "attributes")]
             State::AttributesAndIgnoreStack { ignore, attributes } => {
-                attributes.push_directory(
+                let directory = attributes.read_directory(
                     stack.root(),
                     stack.current(),
                     &rela_dir,
@@ -67,6 +68,7 @@ impl gix_fs::stack::Delegate for StackDelegate<'_, '_> {
                     self.case,
                     &mut self.statistics.ignore,
                 )?;
+                attributes.push_directory(directory);
             }
             State::IgnoreStack(ignore) => ignore.push_directory(
                 stack.root(),

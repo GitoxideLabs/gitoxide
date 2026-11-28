@@ -117,10 +117,9 @@ impl Stack {
 
 /// A delegate for use in a [`Stack`].
 pub trait Delegate {
-    /// Called whenever we push a directory on top of the stack, and after the respective call to [`push()`](Self::push).
+    /// Called for the root before any components, then after [`push()`](Self::push) for leading directories.
     ///
-    /// It is only called if the currently acted on path is a directory in itself, which is determined by knowing
-    /// that it's not the last component of the path.
+    /// The root is never popped. An error must leave no directory state to pop.
     /// Use [`Stack::current()`] to see the directory.
     fn push_directory(&mut self, stack: &Stack) -> std::io::Result<()>;
 
@@ -146,7 +145,7 @@ impl Stack {
             current_relative: PathBuf::with_capacity(128),
             valid_components: 0,
             root,
-            current_is_directory: true,
+            current_is_directory: false,
         }
     }
 
@@ -169,8 +168,9 @@ impl Stack {
         if self.valid_components != 0 && components.peek().is_none() {
             return Err(std::io::Error::other("empty inputs are not allowed"));
         }
-        if self.valid_components == 0 {
+        if self.valid_components == 0 && !self.current_is_directory {
             delegate.push_directory(self)?;
+            self.current_is_directory = true;
         }
 
         let mut existing_components = self.current_relative.components();

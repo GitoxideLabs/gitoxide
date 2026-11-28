@@ -57,20 +57,29 @@ impl Search {
         collection: &mut MetadataCollection,
         allow_macros: bool,
     ) -> std::io::Result<bool> {
-        // TODO: should `Pattern` trait use an instance as first argument to carry this information
-        //       (so no `retain` later, it's slower than skipping)
-        let was_added =
-            gix_glob::search::add_patterns_file(&mut self.patterns, source, follow_symlinks, root, buf, Attributes)?;
-        if was_added {
-            let last = self.patterns.last_mut().expect("just added");
-            if !allow_macros {
-                last.patterns
-                    .retain(|p| !matches!(p.value, Value::MacroAssignments { .. }));
-            }
-            collection.update_from_list(last);
-        }
-        Ok(was_added)
+        let Some(list) = pattern::List::from_file(source, root, follow_symlinks, buf, Attributes)? else {
+            return Ok(false);
+        };
+        self.add_pattern_list(list, collection, allow_macros);
+        Ok(true)
     }
+
+    /// Add a list parsed with [`Attributes`] and register its assignments in `collection`.
+    /// If `allow_macros` is false, discard macro definitions as for a non-root attribute file.
+    pub fn add_pattern_list(
+        &mut self,
+        mut list: pattern::List<Attributes>,
+        collection: &mut MetadataCollection,
+        allow_macros: bool,
+    ) {
+        if !allow_macros {
+            list.patterns
+                .retain(|p| !matches!(p.value, Value::MacroAssignments { .. }));
+        }
+        collection.update_from_list(&mut list);
+        self.patterns.push(list);
+    }
+
     /// Add patterns as parsed from `bytes`, providing their `source` path and possibly their `root` path, the path they
     /// are relative to. This also means that `source` is contained within `root` if `root` is provided.
     /// If `allow_macros` is `true`, macros will be processed like normal, otherwise they will be skipped entirely.
@@ -82,14 +91,11 @@ impl Search {
         collection: &mut MetadataCollection,
         allow_macros: bool,
     ) -> std::io::Result<()> {
-        self.patterns
-            .push(pattern::List::from_bytes(bytes, source, root, Attributes)?);
-        let last = self.patterns.last_mut().expect("just added");
-        if !allow_macros {
-            last.patterns
-                .retain(|p| !matches!(p.value, Value::MacroAssignments { .. }));
-        }
-        collection.update_from_list(last);
+        self.add_pattern_list(
+            pattern::List::from_bytes(bytes, source, root, Attributes)?,
+            collection,
+            allow_macros,
+        );
         Ok(())
     }
 
