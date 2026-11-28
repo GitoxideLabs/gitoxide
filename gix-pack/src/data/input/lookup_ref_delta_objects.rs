@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use gix_error::Result;
 use gix_hash::ObjectId;
 
@@ -20,6 +22,8 @@ pub struct LookupRefDeltaObjectsIter<I, Find> {
     compression: gix_zlib::Compression,
     /// The cached delta to provide next time we are called, it's the delta to go with the base we just resolved in its place.
     next_delta: Option<input::Entry>,
+    /// Maps the id of each base object we inserted to its shifted pack offset, to find it when it is referred to again.
+    inserted_bases: HashMap<ObjectId, u64>,
     /// Changes to entry sizes in order of their original pack offsets.
     inserted_entry_length_at_offset: Vec<Change>,
     /// The cumulative shift after all changes so far.
@@ -39,6 +43,7 @@ where
             inner: iter,
             lookup,
             compression,
+            inserted_bases: HashMap::new(),
             inserted_entry_length_at_offset: Vec::new(),
             inserted_entries_length_in_bytes: 0,
             next_delta: None,
@@ -53,7 +58,7 @@ where
 
     /// positive `size_change` values mean an object grew or was more commonly, was inserted. Negative values
     /// mean the object shrunk, usually because there header changed from ref-deltas to ofs deltas.
-    fn track_change(&mut self, shifted_pack_offset: u64, pack_offset: u64, size_change: i64, oid: Option<ObjectId>) {
+    fn track_change(&mut self, shifted_pack_offset: u64, pack_offset: u64, size_change: i64) {
         if size_change == 0 {
             return;
         }
@@ -62,9 +67,6 @@ where
             shifted_pack_offset,
             pack_offset,
             shift_after: self.inserted_entries_length_in_bytes,
-            oid: oid.unwrap_or_else(||
-                // NOTE: this value acts as sentinel and the actual hash kind doesn't matter.
-                gix_hash::Kind::shortest().null()),
         });
     }
 
@@ -86,7 +88,7 @@ where
         entry.header = header;
         entry.header_size = header_size;
         entry.crc32 = Some(entry.compute_crc32());
-        self.track_change(entry.pack_offset, pack_offset, change, None);
+        self.track_change(entry.pack_offset, pack_offset, change);
     }
 }
 
@@ -104,7 +106,8 @@ where
         match self.inner.next() {
             Some(Ok(mut entry)) => match entry.header {
                 Header::RefDelta { base_id } => {
-                    match self.inserted_entry_length_at_offset.iter().rfind(|e| e.oid == base_id) {
+                    // Each base is inserted only once, and all deltas referring to it will point to it by offset.
+                    match self.inserted_bases.get(&base_id).copied() {
                         None => {
                             let base_entry = match self.lookup.try_find(&base_id, &mut self.buf) {
                                 Err(err) => return Some(Err(err)),
@@ -115,11 +118,11 @@ where
                                         Err(err) => return Some(Err(err)),
                                     };
                                     entry.pack_offset = self.shifted_pack_offset(current_pack_offset);
+                                    self.inserted_bases.insert(base_id, entry.pack_offset);
                                     self.track_change(
                                         entry.pack_offset,
                                         current_pack_offset,
                                         entry.bytes_in_pack() as i64,
-                                        Some(base_id),
                                     );
                                     entry
                                 }
@@ -135,9 +138,8 @@ where
                             }
                             Some(Ok(base_entry))
                         }
-                        Some(base_entry) => {
-                            let base_distance =
-                                self.shifted_pack_offset(entry.pack_offset) - base_entry.shifted_pack_offset;
+                        Some(shifted_base_pack_offset) => {
+                            let base_distance = self.shifted_pack_offset(entry.pack_offset) - shifted_base_pack_offset;
                             self.shift_entry_and_point_to_base_by_offset(&mut entry, base_distance);
                             Some(Ok(entry))
                         }
@@ -219,6 +221,4 @@ struct Change {
     shifted_pack_offset: u64,
     /// The cumulative shift after this change.
     shift_after: i64,
-    /// The object id of the entry responsible for the change, or null if it's an entry just for tracking an insertion.
-    oid: ObjectId,
 }

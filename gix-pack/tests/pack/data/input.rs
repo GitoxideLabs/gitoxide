@@ -121,6 +121,53 @@ mod lookup_ref_delta_objects {
         entries.into_iter().map(Ok)
     }
 
+    /// The kind of entry to create with [`entries_from()`].
+    enum Spec {
+        Base,
+        RefDelta(ObjectId),
+        /// An offset delta pointing to the entry at the given index.
+        OfsDelta(usize),
+    }
+
+    /// Create entries from `specs` and place them right behind the pack header, as offset deltas can't point into it.
+    fn entries_from(specs: &[Spec]) -> Vec<input::Entry> {
+        let mut entries = Vec::<input::Entry>::new();
+        let mut offset = gix_pack::data::header::SIZE as u64;
+        for spec in specs {
+            let header = match *spec {
+                Spec::Base => base(),
+                Spec::RefDelta(base_id) => delta_ref(base_id),
+                Spec::OfsDelta(base_index) => delta_ofs(offset - entries[base_index].pack_offset),
+            };
+            let mut entry = entry(header, D_A);
+            entry.pack_offset = offset;
+            offset += entry.bytes_in_pack();
+            entries.push(entry);
+        }
+        entries
+    }
+
+    /// Return the index of the entry that each offset delta in `entries` points to, after validating their pack offsets.
+    fn base_indices(entries: &[input::Entry]) -> Vec<Option<usize>> {
+        for pair in entries.windows(2) {
+            assert_eq!(
+                pair[1].pack_offset,
+                pair[0].pack_offset + pair[0].bytes_in_pack(),
+                "each entry starts where the previous one ends"
+            );
+        }
+        entries
+            .iter()
+            .map(|entry| match entry.header {
+                Header::OfsDelta { base_distance } => entry
+                    .pack_offset
+                    .checked_sub(base_distance)
+                    .and_then(|base_offset| entries.iter().position(|e| e.pack_offset == base_offset)),
+                _ => None,
+            })
+            .collect()
+    }
+
     struct FindData<'a> {
         calls: &'a AtomicUsize,
         data: Option<&'a [u8]>,
@@ -236,6 +283,69 @@ mod lookup_ref_delta_objects {
         );
 
         validate_pack_offsets(&actual);
+    }
+
+    #[test]
+    fn deltas_point_to_their_bases_after_many_size_changes() -> gix_testtools::TestResult {
+        use Spec::*;
+        for hash in [gix_hash::Kind::Sha1, gix_hash::Kind::Sha256] {
+            let id = |byte: u8| ObjectId::from_bytes_or_panic(&[byte; 32][..hash.len_in_bytes()]);
+            let (first_id, second_id) = (id(1), id(2));
+            let input = entries_from(&[
+                RefDelta(first_id), // preceded by its inserted base
+                OfsDelta(0),        // the base is a rewritten ref-delta
+                Base,
+                RefDelta(second_id), // preceded by its inserted base
+                OfsDelta(2),         // the base is located between both insertions
+                RefDelta(first_id),  // reuses the first inserted base
+                OfsDelta(1),         // the base is an offset delta between both insertions
+                OfsDelta(5),         // the base is a ref-delta that only shrunk
+                OfsDelta(7),         // the base is located behind all changes
+                RefDelta(second_id), // reuses the second inserted base
+            ]);
+            let calls = AtomicUsize::default();
+            let db = FindData::new(D_D, &calls);
+            let actual =
+                LookupRefDeltaObjectsIter::new(into_results_iter(input), &db, gix_zlib::Compression::BEST_SPEED)
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+
+            assert_eq!(
+                calls.load(Ordering::Relaxed),
+                2,
+                "{hash}: each base is looked up and inserted only once"
+            );
+            #[rustfmt::skip]
+            let expected = [
+                None, Some(0), Some(1), None, None, Some(4), Some(3), Some(0), Some(2), Some(7), Some(9), Some(4),
+            ];
+            assert_eq!(
+                base_indices(&actual),
+                expected,
+                "{hash}: ref-deltas point to their inserted base, offset deltas to the entry they pointed to initially"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn null_ids_are_looked_up_like_any_other_base() -> gix_testtools::TestResult {
+        use Spec::*;
+        let input = entries_from(&[
+            RefDelta(hex_to_id("0000000000000000000000000000000000000001")),
+            RefDelta(gix_hash::Kind::Sha1.null()),
+        ]);
+        let calls = AtomicUsize::default();
+        let db = FindData::new(D_D, &calls);
+        let actual = LookupRefDeltaObjectsIter::new(into_results_iter(input), &db, gix_zlib::Compression::BEST_SPEED)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        assert_eq!(calls.load(Ordering::Relaxed), 2, "both bases are looked up");
+        assert_eq!(
+            base_indices(&actual),
+            [None, Some(0), None, Some(2)],
+            "each ref-delta points to its own inserted base"
+        );
+        Ok(())
     }
 
     #[test]
