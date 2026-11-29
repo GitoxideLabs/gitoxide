@@ -1,5 +1,56 @@
+use std::fs;
+
 use bstr::ByteSlice;
-use gix_object::commit::{MessageRef, message::body::TrailerRef};
+use gix_object::{
+    CommitRef,
+    commit::{MessageRef, message::body::TrailerRef},
+};
+
+#[test]
+fn subjects_and_trailers_match_git() -> gix_testtools::TestResult {
+    let root = gix_testtools::scripted_fixture_read_only("make_commit_message_baselines.sh")?;
+    let hash_kind = crate::fixture_hash_kind();
+    for case in fs::read_dir(root.join("subjects"))? {
+        let case = case?;
+        let data = fs::read(case.path().join("commit"))?;
+        let expected = fs::read(case.path().join("baseline"))?;
+        let commit = CommitRef::from_bytes(&data, hash_kind)?;
+        assert_eq!(
+            commit.message_summary().as_ref(),
+            expected.as_bstr(),
+            "{:?}: CommitRef::message_summary() agrees with Git's %s",
+            case.file_name()
+        );
+        assert_eq!(
+            commit.message().summary().as_ref(),
+            expected.as_bstr(),
+            "{:?}: MessageRef::summary() agrees with Git's %s",
+            case.file_name()
+        );
+    }
+    for case in fs::read_dir(root.join("trailers"))? {
+        let case = case?;
+        let input = fs::read(case.path().join("message"))?;
+        let expected = fs::read(case.path().join("baseline"))?;
+        let body = MessageRef::from_bytes(&input)
+            .body()
+            .expect("every trailer fixture has a body after its subject");
+        let mut actual = Vec::new();
+        for trailer in body.trailers() {
+            actual.extend_from_slice(trailer.token);
+            actual.extend_from_slice(b": ");
+            actual.extend_from_slice(&trailer.value);
+            actual.push(b'\n');
+        }
+        assert_eq!(
+            actual.as_bstr(),
+            expected.as_bstr(),
+            "{:?}: parsed trailers agree with git interpret-trailers --parse",
+            case.file_name()
+        );
+    }
+    Ok(())
+}
 
 #[test]
 fn only_title_no_trailing_newline() {
@@ -123,7 +174,11 @@ fn title_with_more_whitespace_and_body() {
 #[test]
 fn title_with_whitespace_and_body_windows_lineending() {
     let msg = MessageRef::from_bytes(b"hello \r\n \r\n there\nanother line\r\n\r\nthe body\n\r\n");
-    assert_eq!(msg.summary().as_ref(), "hello   there another line");
+    assert_eq!(
+        msg.summary().as_ref(),
+        "hello",
+        "a whitespace-only CRLF line ends the subject"
+    );
     assert_eq!(
         msg,
         MessageRef {
@@ -600,6 +655,14 @@ mod summary {
     fn prefixed_newlines_and_whitespace_are_trimmed() {
         let input = b" \t\r\n \nhello world";
         assert_eq!(summary(input), Cow::Borrowed(b"hello world".as_bstr()));
+        let input = b"
+
+  hello world\t";
+        assert_eq!(
+            summary(input),
+            b"  hello world".as_bstr(),
+            "leading blank lines are skipped, but the first content line keeps its indentation"
+        );
     }
 
     #[test]
@@ -618,5 +681,14 @@ mod summary {
     fn lines_separated_by_double_newlines_are_subjects() {
         let input = b" \t\r\n \nhello\t \r\nworld \t\r \nfoo\n\nsomething else we ignore";
         assert_eq!(summary(input), Cow::Borrowed(b"hello world foo".as_bstr()));
+        let input = "hello\u{a0}\t
+ world\x0c
+\t
+not part of the subject";
+        assert_eq!(
+            summary(input.as_bytes()),
+            "hello\u{a0}  world\x0c".as_bytes().as_bstr(),
+            "the first Git-blank line ends the subject; NBSP and form feed are content"
+        );
     }
 }
