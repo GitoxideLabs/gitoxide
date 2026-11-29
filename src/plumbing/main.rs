@@ -1,10 +1,6 @@
 use std::{
     io::{BufReader, IsTerminal, stdin},
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
 };
 
 use clap::{CommandFactory, Parser};
@@ -128,15 +124,8 @@ pub fn main() -> Result<()> {
 
     let auto_verbose = !args.no_verbose;
 
-    let should_interrupt = Arc::new(AtomicBool::new(false));
-    #[expect(unsafe_code)]
-    unsafe {
-        // SAFETY: The closure doesn't use mutexes or memory allocation, so it should be safe to call from a signal handler.
-        gix::interrupt::init_handler(1, {
-            let should_interrupt = Arc::clone(&should_interrupt);
-            move || should_interrupt.store(true, Ordering::SeqCst)
-        })?;
-    }
+    gix::interrupt::init_handler_default(1)?;
+    let should_interrupt = gix::interrupt::is_triggered;
 
     match cmd {
         Subcommands::Notify(command) => core::notify::function(
@@ -154,7 +143,7 @@ pub fn main() -> Result<()> {
             },
             std::io::stdout().lock(),
             std::io::stderr().lock(),
-            &should_interrupt,
+            should_interrupt,
         ),
         Subcommands::Watch(command) => {
             let (options, poll_interval) = command.into_options()?;
@@ -165,7 +154,7 @@ pub fn main() -> Result<()> {
                 || repository(Mode::Lenient),
                 std::io::stdout().lock(),
                 std::io::stderr().lock(),
-                &should_interrupt,
+                should_interrupt,
             )
         }
         Subcommands::Fsmonitor(command) => core::repository::fsmonitor::execute(
@@ -173,7 +162,7 @@ pub fn main() -> Result<()> {
             command.into_command(),
             config,
             std::io::stdout().lock(),
-            &should_interrupt,
+            should_interrupt,
         ),
         #[cfg(feature = "tix")]
         Subcommands::Tix(command) => command.run_as(
@@ -322,7 +311,7 @@ pub fn main() -> Result<()> {
                     &path,
                     out,
                     progress,
-                    &gix::interrupt::is_triggered,
+                    &should_interrupt,
                     core::repository::worktree::AddOptions {
                         new_branch: branch,
                         commit_ish,
@@ -798,7 +787,7 @@ pub fn main() -> Result<()> {
                         repository,
                         err,
                         progress,
-                        &gix::interrupt::is_triggered,
+                        &should_interrupt,
                         core::index::checkout_exclusive::Options {
                             index: core::index::Options { object_hash, format },
                             empty_files,
@@ -924,7 +913,7 @@ pub fn main() -> Result<()> {
                             core::pack::receive::Context {
                                 thread_limit,
                                 format,
-                                should_interrupt: &gix::interrupt::is_triggered,
+                                should_interrupt: &should_interrupt,
                                 out,
                                 object_hash,
                             },
@@ -952,7 +941,7 @@ pub fn main() -> Result<()> {
                             delete_pack,
                             sink_compress,
                             verify,
-                            should_interrupt: Some(&|| should_interrupt.load(Ordering::Relaxed)),
+                            should_interrupt: Some(&should_interrupt),
                             object_hash,
                         },
                     )
@@ -983,7 +972,7 @@ pub fn main() -> Result<()> {
                                 thread_limit,
                                 mode,
                                 algorithm,
-                                should_interrupt: &|| should_interrupt.load(Ordering::Relaxed),
+                                should_interrupt: &should_interrupt,
                                 object_hash,
                             },
                         )
@@ -1011,9 +1000,7 @@ pub fn main() -> Result<()> {
                             auto_verbose,
                             core::pack::multi_index::PROGRESS_RANGE,
                             move |progress, _out, _err| {
-                                core::pack::multi_index::verify(multi_index_path, progress, &|| {
-                                    should_interrupt.load(Ordering::Relaxed)
-                                })
+                                core::pack::multi_index::verify(multi_index_path, progress, &should_interrupt)
                             },
                         ),
                         free::pack::multi_index::Subcommands::Create { index_paths } => prepare_and_run(
@@ -1043,7 +1030,7 @@ pub fn main() -> Result<()> {
                                     index_paths,
                                     multi_index_path,
                                     progress,
-                                    &|| should_interrupt.load(Ordering::Relaxed),
+                                    &should_interrupt,
                                     object_hash,
                                     shared_repository_permissions,
                                 )
@@ -1082,7 +1069,7 @@ pub fn main() -> Result<()> {
                                     format,
                                     out,
                                     object_hash,
-                                    should_interrupt: gix::interrupt::is_triggered,
+                                    should_interrupt,
                                 },
                             )
                         },
@@ -1107,7 +1094,7 @@ pub fn main() -> Result<()> {
                     repository(Mode::Strict)?,
                     out,
                     progress,
-                    &|| should_interrupt.load(Ordering::Relaxed),
+                    &should_interrupt,
                     core::repository::verify::Context {
                         output_statistics: statistics.then_some(format),
                         algorithm,

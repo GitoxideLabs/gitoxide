@@ -1,10 +1,7 @@
 use std::{
     io::Write,
     path::PathBuf,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -23,7 +20,7 @@ pub fn function(
     budget: Budget,
     mut out: impl Write,
     mut err: impl Write,
-    should_interrupt: &AtomicBool,
+    mut should_interrupt: impl FnMut() -> bool,
 ) -> Result<()> {
     if budget.max_events == 0 {
         bail!(validation("the notification batch event limit must be positive"));
@@ -54,7 +51,7 @@ pub fn function(
         .replace(watches)
         .or_raise(|| message("registering filesystem notification paths"))?;
 
-    while !should_interrupt.load(Ordering::Relaxed) {
+    while !should_interrupt() {
         let batch = watcher.drain(budget);
         if !batch.events.is_empty() || batch.loss.is_some() || batch.error.is_some() {
             writeln!(
@@ -75,7 +72,7 @@ pub fn function(
         }
         out.flush().or_error()?;
         err.flush().or_error()?;
-        if !batch.more && !should_interrupt.load(Ordering::Relaxed) {
+        if !batch.more && !should_interrupt() {
             // Native callbacks wake this wait. The ceiling only bounds signal response time.
             match receive.recv_timeout(Duration::from_millis(250)) {
                 Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}

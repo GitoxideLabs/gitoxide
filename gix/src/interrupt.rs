@@ -4,6 +4,7 @@
 //! abort once it is observed.
 //! Such checks for interrupts are provided in custom implementations of various traits to transparently add interrupt
 //! support to methods who wouldn't otherwise by injecting it. see [`Read`].
+//! Pass [`is_triggered`] to APIs that should observe the process-wide interrupt request.
 
 #[cfg(feature = "interrupt")]
 mod init {
@@ -270,7 +271,12 @@ where
     }
 }
 
-/// The flag behind all utility functions in this module.
+/// The process-wide interrupt flag.
+///
+/// Prefer [`is_triggered()`] to check for an interrupt, [`trigger()`] to request one, and [`reset()`]
+/// to clear the request. Pass [`is_triggered`] to APIs that accept a cancellation predicate.
+/// Access the flag directly only when you need an atomic operation these helpers don't provide,
+/// such as [`AtomicBool::compare_exchange`].
 pub static IS_INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 /// Returns true if an interrupt is requested.
