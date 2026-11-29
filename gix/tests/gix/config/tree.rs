@@ -1016,7 +1016,13 @@ mod core {
     fn abbrev() -> TestResult {
         let object_hash = gix_hash::Kind::Sha1;
         assert_eq!(Core::ABBREV.try_into_abbreviation("4", object_hash)?, Some(4));
-        for (input, expected) in [("0x4", 4), ("010", 8), ("0b100", 4), ("40", 40)] {
+        for (input, expected) in [
+            ("0x4", 4),
+            ("010", 8),
+            ("0b100", 4),
+            ("40", 40),
+            (" \t\n\r\x0b\x0c7", 7),
+        ] {
             assert_eq!(
                 Core::ABBREV.try_into_abbreviation(input, object_hash)?,
                 Some(expected),
@@ -1024,11 +1030,7 @@ mod core {
             );
         }
         assert_eq!(Core::ABBREV.try_into_abbreviation("auto", object_hash)?, None);
-        assert_eq!(
-            Core::ABBREV.try_into_abbreviation(" auto ", object_hash)?,
-            None,
-            "automatic abbreviation still ignores surrounding whitespace"
-        );
+
         assert_eq!(
             Core::ABBREV.try_into_abbreviation("AUto", object_hash)?,
             None,
@@ -1042,16 +1044,38 @@ mod core {
 
         insta::assert_debug_snapshot!(Core::ABBREV
                 .try_into_abbreviation("   ", object_hash)
-                .expect_err("abbrev"), "abbrev", @"Invalid value for 'core.abbrev' = '   '. It must be between 4 and 40");
-        for input in ["0", "0k", "off"] {
+                .expect_err("whitespace alone is not an abbreviation length"), "whitespace-only values retain the integer parse error", @r#"
+        Invalid value for 'core.abbrev' = '   '. It must be between 4 and 40
+
+        Caused by:
+            0: Integers needs to be positive or negative numbers which may have a suffix like 1k, 42, or 50G, input="   "
+        "#);
+        for input in ["", "NO", "off"] {
             assert_eq!(
                 Core::ABBREV.try_into_abbreviation(input, object_hash)?,
                 Some(object_hash.len_in_hex()),
                 "false values still disable abbreviation"
             );
         }
-        for invalid in ["foo", "-1", "3", "41", "1k", "9223372036854775807k"] {
-            assert!(Core::ABBREV.try_into_abbreviation(invalid, object_hash).is_err());
+        for invalid in [
+            "foo",
+            "-1",
+            "0",
+            "0k",
+            "3",
+            "41",
+            "1k",
+            "9223372036854775807k",
+            " auto ",
+            "auto\u{a0}",
+            " false",
+            "7 ",
+            "\u{a0}7",
+        ] {
+            assert!(
+                Core::ABBREV.try_into_abbreviation(invalid, object_hash).is_err(),
+                "invalid abbreviation {invalid:?} must not be accepted"
+            );
         }
         Ok(())
     }
