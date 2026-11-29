@@ -1,29 +1,17 @@
-use gix_date::SecondsSinceUnixEpoch;
-use gix_error::{Error, ErrorExt, Result, bail, corruption, message};
-use gix_hash::{ObjectId, oid};
-use gix_revwalk::{PriorityQueue, graph::IdMap};
+use gix_error::{Error, ErrorExt, OptionExt, Result, ResultExt, corruption, message};
+use gix_hash::oid;
+use gix_hashtable::hash_table::{Entry, HashTable};
+use gix_object::FindExt;
+use gix_revwalk::PriorityQueue;
 use smallvec::SmallVec;
 
 use crate::commit::{
-    Either, Info, ParentIds, Parents, Topo, find,
-    topo::{Sorting, WalkFlags},
+    Info, ParentIds, Parents, Topo,
+    topo::{Commit, CommitIdx, Sorting, WalkFlags},
 };
-
-/// A parent commit along with the [generation](generation()) to order the walk by.
-pub(super) struct Parent {
-    pub commit_id: ObjectId,
-    pub generation: u64,
-}
-
-// The allocation limit of `gix_commitgraph::Graph::at()` is estimated with the size of its own parent record.
-const _: () = assert!(size_of::<Parent>() <= size_of::<gix_commitgraph::Parent>());
 
 fn missing_indegree() -> Error {
     message("Indegree information is missing").corrupted_error()
-}
-
-fn missing_state() -> Error {
-    message("Internal state (bitflags) not found").corrupted_error()
 }
 
 // Git's priority queue works as a LIFO stack if no compare function is set,
@@ -32,8 +20,8 @@ fn missing_state() -> Error {
 // the walk.
 #[derive(Debug)]
 pub(in crate::commit) enum Queue {
-    Date(PriorityQueue<i64, Info>),
-    Topo(Vec<(i64, Info)>),
+    Date(PriorityQueue<i64, CommitIdx>),
+    Topo(Vec<(i64, CommitIdx)>),
 }
 
 impl Queue {
@@ -44,17 +32,17 @@ impl Queue {
         }
     }
 
-    pub(super) fn push(&mut self, commit_time: i64, info: Info) {
+    pub(super) fn push(&mut self, commit_time: i64, idx: CommitIdx) {
         match self {
-            Self::Date(q) => q.insert(commit_time, info),
-            Self::Topo(q) => q.push((commit_time, info)),
+            Self::Date(q) => q.insert(commit_time, idx),
+            Self::Topo(q) => q.push((commit_time, idx)),
         }
     }
 
-    fn pop(&mut self) -> Option<Info> {
+    fn pop(&mut self) -> Option<CommitIdx> {
         match self {
-            Self::Date(q) => q.pop().map(|(_, info)| info),
-            Self::Topo(q) => q.pop().map(|(_, info)| info),
+            Self::Date(q) => q.pop().map(|(_, idx)| idx),
+            Self::Topo(q) => q.pop().map(|(_, idx)| idx),
         }
     }
 
@@ -70,8 +58,7 @@ where
     Find: gix_object::Find,
     Predicate: FnMut(&oid) -> bool,
 {
-    /// If a corrupt parent made us drop the graph, the queues may still hold finite keys while
-    /// newly discovered ancestors get infinity. Settle the whole frontier instead of comparing them.
+    /// Once a corrupt graph is dropped, unknown generations may lead back to any queued commit.
     fn cutoff(&self, generation: u64) -> u64 {
         if self.commit_graph.is_some() { generation } else { 0 }
     }
@@ -89,20 +76,24 @@ where
     }
 
     fn indegree_walk_step(&mut self) -> Result {
-        if let Some((generation, id)) = self.indegree_queue.pop() {
+        if let Some((generation, idx)) = self.indegree_queue.pop() {
             self.explore_to_depth(generation)?;
 
-            let parents = self.collect_parents(&id)?;
-            for parent in parents {
-                self.indegrees
-                    .entry(parent.commit_id)
-                    .and_modify(|e| *e += 1)
-                    .or_insert(2);
+            for parent_idx in self.collect_parents(idx)? {
+                let parent = &mut self.commits[parent_idx.index()];
+                if parent.flags.contains(WalkFlags::HasIndegree) {
+                    parent.indegree = parent
+                        .indegree
+                        .checked_add(1)
+                        .ok_or_raise(|| message("too many edges to one commit"))?;
+                } else {
+                    parent.flags |= WalkFlags::HasIndegree;
+                    parent.indegree = 2;
+                }
 
-                let state = self.states.get_mut(&parent.commit_id).ok_or_else(missing_state)?;
-                if !state.contains(WalkFlags::InDegree) {
-                    *state |= WalkFlags::InDegree;
-                    self.indegree_queue.insert(parent.generation, parent.commit_id);
+                if !parent.flags.contains(WalkFlags::InDegree) {
+                    parent.flags |= WalkFlags::InDegree;
+                    self.indegree_queue.insert(parent.priority, parent_idx);
                 }
             }
         }
@@ -121,160 +112,247 @@ where
     }
 
     fn explore_walk_step(&mut self) -> Result {
-        if let Some((_, id)) = self.explore_queue.pop() {
-            let parents = self.collect_parents(&id)?;
-            self.process_parents(&id, &parents)?;
+        if let Some((_, idx)) = self.explore_queue.pop() {
+            let parents = self.collect_parents(idx)?;
+            self.process_parents(idx, &parents)?;
 
-            for parent in parents {
-                let state = self.states.get_mut(&parent.commit_id).ok_or_else(missing_state)?;
-
-                if !state.contains(WalkFlags::Explored) {
-                    *state |= WalkFlags::Explored;
-                    self.explore_queue.insert(parent.generation, parent.commit_id);
+            for parent_idx in parents {
+                let parent = &mut self.commits[parent_idx.index()];
+                if !parent.flags.contains(WalkFlags::Explored) {
+                    parent.flags |= WalkFlags::Explored;
+                    self.explore_queue.insert(parent.priority, parent_idx);
                 }
             }
         }
         Ok(())
     }
 
-    fn expand_topo_walk(&mut self, id: &oid) -> Result {
-        let parents = self.collect_parents(id)?;
-        self.process_parents(id, &parents)?;
+    fn expand_topo_walk(&mut self, idx: CommitIdx) -> Result {
+        let parents = self.collect_parents(idx)?;
+        self.process_parents(idx, &parents)?;
 
-        for Parent {
-            commit_id: pid,
-            generation: parent_gen,
-        } in parents
-        {
-            let parent_state = self.states.get(&pid).ok_or_else(missing_state)?;
-            if parent_state.contains(WalkFlags::Uninteresting) {
+        for parent_idx in parents {
+            let parent = &self.commits[parent_idx.index()];
+            if parent.flags.contains(WalkFlags::Uninteresting) {
                 continue;
             }
 
-            let cutoff = self.cutoff(parent_gen);
+            let cutoff = self.cutoff(parent.priority);
             if cutoff < self.min_gen {
                 self.min_gen = cutoff;
                 self.compute_indegrees_to_depth(self.min_gen)?;
             }
 
-            let i = self.indegrees.get_mut(&pid).ok_or_else(missing_indegree)?;
-            *i -= 1;
-            if *i != 1 {
-                continue;
+            let parent = &mut self.commits[parent_idx.index()];
+            if !parent.flags.contains(WalkFlags::HasIndegree) {
+                return Err(missing_indegree());
             }
-
-            let (parent_ids, generation, commit_time) = self.collect_parent_ids_gen_and_time(&pid)?;
-            self.topo_queue.push(
-                commit_time,
-                Info {
-                    id: pid,
-                    parent_ids,
-                    generation,
-                    commit_time: Some(commit_time),
-                },
-            );
+            parent.indegree -= 1;
+            if parent.indegree == 1 {
+                self.topo_queue.push(parent.commit_time, parent_idx);
+            }
         }
 
         Ok(())
     }
 
-    fn process_parents(&mut self, id: &oid, parents: &[Parent]) -> Result {
-        let state = self.states.get_mut(id).ok_or_else(missing_state)?;
-        if state.contains(WalkFlags::Added) {
+    fn process_parents(&mut self, idx: CommitIdx, parents: &[CommitIdx]) -> Result {
+        let commit = &mut self.commits[idx.index()];
+        if commit.flags.contains(WalkFlags::Added) {
             return Ok(());
         }
 
-        *state |= WalkFlags::Added;
+        commit.flags |= WalkFlags::Added;
 
-        // If the current commit is uninteresting we pass that on to ALL
-        // parents, otherwise we set the Seen flag.
-        if state.contains(WalkFlags::Uninteresting) {
-            for parent in parents {
-                for grand_parent in self.collect_all_parents(&parent.commit_id)? {
-                    self.mark_uninteresting(&grand_parent);
+        // Hidden ancestry follows all parents, even in first-parent mode.
+        if commit.flags.contains(WalkFlags::Uninteresting) {
+            for &parent_idx in parents {
+                self.load_parents(parent_idx, false)?;
+                for pool_idx in self.commits[parent_idx.index()].parents_range(false) {
+                    let grand_parent_idx = self.parents_pool[pool_idx];
+                    self.load(grand_parent_idx)?;
+                    self.mark_uninteresting(grand_parent_idx);
                 }
-                self.mark_uninteresting(parent);
-            }
-        } else {
-            for parent in parents {
-                self.states.entry(parent.commit_id).or_insert(WalkFlags::Seen);
+                self.mark_uninteresting(parent_idx);
             }
         }
         Ok(())
     }
 
-    fn mark_uninteresting(&mut self, parent: &Parent) {
-        let state = self.states.entry(parent.commit_id).or_insert(WalkFlags::Seen);
-        if state.contains(WalkFlags::Uninteresting) {
+    fn mark_uninteresting(&mut self, idx: CommitIdx) {
+        let commit = &mut self.commits[idx.index()];
+        if commit.flags.contains(WalkFlags::Uninteresting) {
             return;
         }
-        *state |= WalkFlags::Uninteresting;
-        if state.contains(WalkFlags::Added) {
+        commit.flags |= WalkFlags::Uninteresting;
+        if commit.flags.contains(WalkFlags::Added) {
             // A late hidden mark must reach every parent, including ones skipped by first-parent traversal.
-            state.remove(WalkFlags::Added);
-            self.explore_queue.insert(parent.generation, parent.commit_id);
+            commit.flags.remove(WalkFlags::Added);
+            self.explore_queue.insert(commit.priority, idx);
         }
     }
 
-    fn collect_parents(&mut self, id: &oid) -> Result<SmallVec<[Parent; 1]>> {
-        let state = self.states.get(id);
-        if state.is_some_and(|state| state.contains(WalkFlags::Pruned)) {
+    /// Return the parents to traverse from the loaded commit at `idx`, all of which are loaded as well.
+    fn collect_parents(&mut self, idx: CommitIdx) -> Result<SmallVec<[CommitIdx; 2]>> {
+        let commit = &self.commits[idx.index()];
+        if commit.flags.contains(WalkFlags::Pruned) {
             return Ok(SmallVec::new());
         }
-        let uninteresting = state.is_some_and(|state| state.contains(WalkFlags::Uninteresting));
-        let states = &mut self.states;
-        let predicate = &mut self.predicate;
-        collect_parents(
-            &mut self.commit_graph,
-            &self.find,
-            id,
-            matches!(self.parents, Parents::First) && !uninteresting,
-            &mut self.buf,
-            &mut |parent_id| uninteresting || is_selected(states, predicate, parent_id),
-        )
+        let uninteresting = commit.flags.contains(WalkFlags::Uninteresting);
+        let first_only = matches!(self.parents, Parents::First) && !uninteresting;
+        self.load_parents(idx, first_only)?;
+
+        let mut parents = SmallVec::new();
+        for pool_idx in self.commits[idx.index()].parents_range(first_only) {
+            let parent_idx = self.parents_pool[pool_idx];
+            if uninteresting || is_selected(&mut self.commits, &mut self.predicate, parent_idx) {
+                parents.push(parent_idx);
+            }
+        }
+        for parent_idx in &parents {
+            self.load(*parent_idx)?;
+        }
+        Ok(parents)
     }
 
-    // Same as collect_parents but disregards the first_parent flag
-    pub(super) fn collect_all_parents(&mut self, id: &oid) -> Result<SmallVec<[Parent; 1]>> {
-        collect_parents(
-            &mut self.commit_graph,
-            &self.find,
-            id,
-            false,
-            &mut self.buf,
-            &mut |_| true,
-        )
+    /// Read generation and commit time of the commit at `idx`, unless this was done before.
+    pub(super) fn load(&mut self, idx: CommitIdx) -> Result {
+        let commit = &mut self.commits[idx.index()];
+        if commit.flags.contains(WalkFlags::Loaded) {
+            return Ok(());
+        }
+        if let Some(graph) = &self.commit_graph {
+            if !commit.flags.contains(WalkFlags::InGraph)
+                && let Some(pos) = graph.lookup(commit.id)
+            {
+                commit.flags |= WalkFlags::InGraph;
+                commit.graph_pos = pos;
+            }
+            if commit.flags.contains(WalkFlags::InGraph) {
+                let graph_commit = graph.commit_at(commit.graph_pos);
+                commit.generation = graph_commit.generation();
+                commit.priority = if graph.corrected_commit_dates_available()
+                    && let Some(date) = graph_commit.corrected_commit_date()?
+                {
+                    if date == u64::MAX {
+                        return Err(corruption("Commit-graph corrected commit date cannot be infinity").raise());
+                    }
+                    date
+                } else {
+                    u64::from(commit.generation.get())
+                };
+                commit.flags |= WalkFlags::Loaded;
+                commit.commit_time = graph_commit.committer_timestamp() as i64;
+                return Ok(());
+            }
+        }
+        self.load_from_odb(idx)
     }
 
-    /// Return the parents of the commit at `id` along with what's needed to yield it as [`Info`].
-    pub(super) fn collect_parent_ids_gen_and_time(
-        &mut self,
-        id: &oid,
-    ) -> Result<(ParentIds, Option<gix_revwalk::graph::Generation>, SecondsSinceUnixEpoch)> {
-        collect_parent_ids_gen_and_time(
-            &mut self.commit_graph,
-            &self.find,
-            id,
-            matches!(self.parents, Parents::First),
-            &mut self.buf,
-        )
+    /// Read the parents of the loaded commit at `idx`, unless this was done before.
+    pub(super) fn load_parents(&mut self, idx: CommitIdx, first_only: bool) -> Result {
+        let commit = &self.commits[idx.index()];
+        if commit.flags.contains(WalkFlags::ParentsLoaded) || (first_only && commit.parents_len != 0) {
+            return Ok(());
+        }
+        let Some(graph) = &self.commit_graph else {
+            return self.load_from_odb(idx);
+        };
+        debug_assert!(
+            commit.flags.contains(WalkFlags::Loaded | WalkFlags::InGraph),
+            "only commits in the graph are loaded without their parents"
+        );
+        let parents_start = self.parents_pool.len();
+        for parent_pos in graph.commit_at(commit.graph_pos).iter_parents() {
+            let Ok(parent_pos) = parent_pos else {
+                // Discard the incomplete range and use the object database from now on.
+                self.parents_pool.truncate(parents_start);
+                self.commit_graph = None;
+                return self.load_from_odb(idx);
+            };
+            let parent_idx = intern(&mut self.commits, &mut self.commit_idx_by_id, graph.id_at(parent_pos))?;
+            let parent = &mut self.commits[parent_idx.index()];
+            parent.flags |= WalkFlags::InGraph;
+            parent.graph_pos = parent_pos;
+            self.parents_pool.push(parent_idx);
+            if first_only {
+                // A late hidden mark can still request all parents. Don't inspect side edges before then.
+                return self.set_parents(idx, parents_start, false);
+            }
+        }
+        self.set_parents(idx, parents_start, true)
+    }
+
+    /// Read the parents of the commit at `idx` from the object database, along with its commit time
+    /// unless it's loaded already.
+    fn load_from_odb(&mut self, idx: CommitIdx) -> Result {
+        let parents_start = self.parents_pool.len();
+        let commit_iter = self
+            .find
+            .find_commit_iter(&self.commits[idx.index()].id, &mut self.buf)?;
+        let mut commit_time = 0;
+        for token in commit_iter {
+            use gix_object::commit::ref_iter::Token as T;
+            match token {
+                Ok(T::Tree { .. }) => continue,
+                Ok(T::Parent { id }) => {
+                    if !self.odb_first_parent_only || self.parents_pool.len() == parents_start {
+                        let parent_idx = intern(&mut self.commits, &mut self.commit_idx_by_id, &id)?;
+                        self.parents_pool.push(parent_idx);
+                    }
+                }
+                Ok(T::Author { .. }) => continue,
+                Ok(T::Committer { signature }) => {
+                    commit_time = signature.seconds();
+                    break;
+                }
+                Ok(_unused_token) => break,
+                Err(err) => {
+                    return Err(err.and_raise(corruption("A commit could not be decoded during traversal")));
+                }
+            }
+        }
+        let commit = &mut self.commits[idx.index()];
+        if !commit.flags.contains(WalkFlags::Loaded) {
+            commit.flags |= WalkFlags::Loaded;
+            commit.generation = gix_commitgraph::Generation::INFINITY;
+            commit.priority = u64::MAX;
+            commit.commit_time = commit_time;
+        }
+        self.set_parents(idx, parents_start, true)
+    }
+
+    /// Let the commit at `idx` own all parents in the pool from `parents_start` onward.
+    fn set_parents(&mut self, idx: CommitIdx, parents_start: usize, complete: bool) -> Result {
+        let start =
+            u32::try_from(parents_start).or_raise(|| message("too many parent edges in the topological walk"))?;
+        let len = u32::try_from(self.parents_pool.len() - parents_start)
+            .or_raise(|| message("too many parents of one commit"))?;
+        let commit = &mut self.commits[idx.index()];
+        commit.flags.set(WalkFlags::ParentsLoaded, complete);
+        commit.parents_start = start;
+        commit.parents_len = len;
+        Ok(())
     }
 
     fn pop_commit(&mut self) -> Option<Result<Info>> {
-        let commit = self.topo_queue.pop()?;
-        let i = match self.indegrees.get_mut(&commit.id) {
-            Some(i) => i,
-            None => {
-                return Some(Err(missing_indegree()));
-            }
-        };
-
-        *i = 0;
-        if let Err(e) = self.expand_topo_walk(&commit.id) {
+        let idx = self.topo_queue.pop()?;
+        self.commits[idx.index()].indegree = 0;
+        if let Err(e) = self.expand_topo_walk(idx) {
             return Some(Err(e));
         }
 
-        Some(Ok(commit))
+        let commit = &self.commits[idx.index()];
+        let mut parent_ids = ParentIds::new();
+        for parent_idx in &self.parents_pool[commit.parents_range(matches!(self.parents, Parents::First))] {
+            parent_ids.push(self.commits[parent_idx.index()].id);
+        }
+        Some(Ok(Info {
+            id: commit.id,
+            parent_ids,
+            generation: (commit.generation != gix_commitgraph::Generation::INFINITY).then_some(commit.generation),
+            commit_time: Some(commit.commit_time),
+        }))
     }
 }
 
@@ -290,158 +368,49 @@ where
     }
 }
 
-pub(super) fn is_selected(states: &mut IdMap<WalkFlags>, predicate: &mut impl FnMut(&oid) -> bool, id: &oid) -> bool {
-    let state = states.entry(id.to_owned()).or_insert(WalkFlags::empty());
-    if !state.intersects(WalkFlags::Selected | WalkFlags::Rejected) {
-        state.insert(if predicate(id) {
+/// Return the index of the commit with `id`, which is added to `commits` if it wasn't seen before.
+pub(super) fn intern(
+    commits: &mut Vec<Commit>,
+    commit_idx_by_id: &mut HashTable<CommitIdx>,
+    commit_id: &oid,
+) -> Result<CommitIdx> {
+    use std::hash::BuildHasher;
+    let hasher = gix_hashtable::hash::Builder;
+    match commit_idx_by_id.entry(
+        hasher.hash_one(commit_id),
+        |idx| commits[idx.index()].id == commit_id,
+        |idx| hasher.hash_one(commits[idx.index()].id),
+    ) {
+        Entry::Occupied(entry) => Ok(*entry.get()),
+        Entry::Vacant(entry) => {
+            let idx = CommitIdx(
+                u32::try_from(commits.len()).or_raise(|| message("too many commits in the topological walk"))?,
+            );
+            commits.push(Commit {
+                id: commit_id.to_owned(),
+                commit_time: 0,
+                indegree: 0,
+                generation: gix_commitgraph::Generation::UNCOMPUTED,
+                priority: 0,
+                graph_pos: gix_commitgraph::Position(0),
+                parents_start: 0,
+                parents_len: 0,
+                flags: WalkFlags::empty(),
+            });
+            entry.insert(idx);
+            Ok(idx)
+        }
+    }
+}
+
+pub(super) fn is_selected(commits: &mut [Commit], predicate: &mut impl FnMut(&oid) -> bool, idx: CommitIdx) -> bool {
+    let commit = &mut commits[idx.index()];
+    if !commit.flags.intersects(WalkFlags::Selected | WalkFlags::Rejected) {
+        commit.flags.insert(if predicate(&commit.id) {
             WalkFlags::Selected
         } else {
             WalkFlags::Rejected
         });
     }
-    state.contains(WalkFlags::Selected)
-}
-
-fn collect_parents<Find>(
-    commit_graph: &mut Option<gix_commitgraph::Graph>,
-    f: Find,
-    id: &oid,
-    first_only: bool,
-    buf: &mut Vec<u8>,
-    predicate: &mut impl FnMut(&oid) -> bool,
-) -> Result<SmallVec<[Parent; 1]>>
-where
-    Find: gix_object::Find,
-{
-    let mut parents = SmallVec::<[Parent; 1]>::new();
-    match find(commit_graph.as_ref(), &f, id, buf)? {
-        Either::CommitRefIter(c) => {
-            for token in c {
-                use gix_object::commit::ref_iter::Token as T;
-                match token {
-                    Ok(T::Tree { .. }) => continue,
-                    Ok(T::Parent { id }) => {
-                        parents.push(Parent {
-                            commit_id: id,
-                            // Dummy number to be filled in after parsing the parent IDs.
-                            generation: 0,
-                        });
-                        if first_only {
-                            break;
-                        }
-                    }
-                    Ok(_past_parents) => break,
-                    Err(err) => {
-                        return Err(err.and_raise(corruption("A commit could not be decoded during traversal")));
-                    }
-                }
-            }
-            parents.retain(|parent| predicate(&parent.commit_id));
-            // Even if this commit is missing from the commit-graph, its parents may be present.
-            for parent in parents.iter_mut() {
-                let commit = find(commit_graph.as_ref(), &f, &parent.commit_id, buf)?;
-                parent.generation = generation(commit, commit_graph.as_ref())?;
-            }
-        }
-        Either::CommitGraph(c) => {
-            for pos in c.iter_parents() {
-                let Ok(pos) = pos else {
-                    // discard the corrupt commit-graph and use the object database from now on.
-                    *commit_graph = None;
-                    return collect_parents(commit_graph, f, id, first_only, buf, predicate);
-                };
-                let parent_commit = commit_graph
-                    .as_ref()
-                    .expect("the parent iterator came from the commit-graph")
-                    .commit_at(pos);
-                if predicate(parent_commit.id()) {
-                    parents.push(Parent {
-                        commit_id: parent_commit.id().into(),
-                        generation: generation(Either::CommitGraph(parent_commit), commit_graph.as_ref())?,
-                    });
-                }
-                if first_only {
-                    break;
-                }
-            }
-        }
-    }
-    Ok(parents)
-}
-
-fn collect_parent_ids_gen_and_time(
-    commit_graph: &mut Option<gix_commitgraph::Graph>,
-    find_object: impl gix_object::Find,
-    id: &oid,
-    first_only: bool,
-    buf: &mut Vec<u8>,
-) -> Result<(ParentIds, Option<gix_revwalk::graph::Generation>, SecondsSinceUnixEpoch)> {
-    let mut parents = ParentIds::new();
-    let (generation, commit_time) = match find(commit_graph.as_ref(), &find_object, id, buf)? {
-        Either::CommitRefIter(commit) => {
-            let mut commit_time = 0;
-            for token in commit {
-                use gix_object::commit::ref_iter::Token as T;
-                match token {
-                    Ok(T::Tree { .. } | T::Author { .. }) => continue,
-                    Ok(T::Parent { id }) => {
-                        if !first_only || parents.is_empty() {
-                            parents.push(id);
-                        }
-                    }
-                    Ok(T::Committer { signature }) => {
-                        commit_time = signature.seconds();
-                        break;
-                    }
-                    Ok(_unused_token) => break,
-                    Err(err) => return Err(err.and_raise(corruption("A commit could not be decoded during traversal"))),
-                }
-            }
-            (None, commit_time)
-        }
-        Either::CommitGraph(commit) => {
-            for pos in commit.iter_parents() {
-                let Ok(pos) = pos else {
-                    *commit_graph = None;
-                    return collect_parent_ids_gen_and_time(commit_graph, find_object, id, first_only, buf);
-                };
-                parents.push(
-                    commit_graph
-                        .as_ref()
-                        .expect("the parent iterator came from the commit-graph")
-                        .commit_at(pos)
-                        .id()
-                        .into(),
-                );
-                if first_only {
-                    break;
-                }
-            }
-            (
-                Some(commit.generation()),
-                commit.committer_timestamp() as SecondsSinceUnixEpoch,
-            )
-        }
-    };
-    Ok((parents, generation, commit_time))
-}
-
-/// Return the generation to order `commit` by, which is its corrected commit date if all layers of `commit_graph` have them,
-/// or its topological generation otherwise, like in Git. Commits outside of `commit_graph` are ordered before all others.
-///
-/// Computed generations never increase toward parents (capped topological levels can tie). A graph
-/// with uncomputed levels is walked without a depth limit.
-pub(super) fn generation(commit: Either<'_, '_>, commit_graph: Option<&gix_commitgraph::Graph>) -> Result<u64> {
-    let Either::CommitGraph(commit) = commit else {
-        return Ok(u64::MAX);
-    };
-    if commit_graph.is_some_and(gix_commitgraph::Graph::corrected_commit_dates_available)
-        && let Some(date) = commit.corrected_commit_date()?
-    {
-        if date == u64::MAX {
-            bail!(corruption("Commit-graph corrected commit date cannot be infinity"));
-        }
-        return Ok(date);
-    }
-    Ok(commit.generation().get().into())
+    commit.flags.contains(WalkFlags::Selected)
 }
