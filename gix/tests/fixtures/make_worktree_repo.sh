@@ -29,6 +29,8 @@ fi
   git worktree add ../wt-b HEAD~1
   git worktree add ../wt-a/nested-wt-b HEAD~1
   git worktree add --lock ../wt-c-locked
+  # Surround a reason with Git whitespace, but keep a form feed and NBSP at its edges.
+  printf '\t \r\n\014\302\240external storage\302\240 \n\t\r' > "$(git rev-parse --git-path worktrees/wt-b/locked)"
   git worktree add ../wt-deleted && rm -Rf ../wt-deleted
 
   git worktree list --porcelain > ../worktree-list.baseline

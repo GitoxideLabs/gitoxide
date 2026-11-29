@@ -75,12 +75,23 @@ impl Proxy<'_> {
 
     /// Provide a reason for the locking of this worktree, if it is locked at all.
     ///
-    /// Note that we squelch errors in case the file cannot be read in which case the
-    /// reason is an empty string.
-    pub fn lock_reason(&self) -> Option<BString> {
-        std::fs::read(self.git_dir.join("locked"))
-            .ok()
-            .map(|contents| contents.trim().into())
+    /// Git whitespace (space, tab, CR, and LF) is trimmed from both ends of the reason.
+    /// Returns `Ok(None)` if there is no lock file, or an error if the lock cannot be inspected or read.
+    /// An existing lock with an empty reason returns `Ok(Some(BString::default()))`.
+    pub fn lock_reason(&self) -> Result<Option<BString>> {
+        let path = self.git_dir.join("locked");
+        // Inspect the entry itself so a dangling symlink is a read error rather than an absent lock.
+        let contents = match std::fs::symlink_metadata(&path) {
+            Ok(_) => std::fs::read(&path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => Err(err),
+        }
+        .or_raise(|| crate::error::message!("Could not read the worktree lock at \"{}\"", path.display()))?;
+        Ok(Some(
+            contents
+                .trim_with(|c| c.is_ascii() && gix_utils::git_is_space(c as u8))
+                .into(),
+        ))
     }
 
     /// Set or clear this linked worktree's lock, even when its checkout is inaccessible.

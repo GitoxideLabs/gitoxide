@@ -118,10 +118,12 @@ impl Target<'_> {
         let git_dir = proxy.parent.current_dir().join(proxy.git_dir());
         let ignore_case = proxy.parent.config.ignore_case;
 
-        if matches!(force, Force::Never | Force::DiscardChanges) && proxy.is_locked() {
+        if matches!(force, Force::Never | Force::DiscardChanges)
+            && let Some(reason) = proxy.lock_reason()?
+        {
             bail!(Error::Locked {
                 path: work_dir,
-                reason: proxy.lock_reason(),
+                reason: Some(reason),
             });
         }
 
