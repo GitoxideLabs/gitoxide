@@ -27,7 +27,7 @@ pub fn checksum_on_disk_or_mmap(
         data_len_without_trailer as u64,
         object_hash,
         progress,
-        should_interrupt,
+        || should_interrupt.load(std::sync::atomic::Ordering::SeqCst),
     ) {
         Ok(id) => id,
         Err(err) if err.is_cancelled() => return Err(err),

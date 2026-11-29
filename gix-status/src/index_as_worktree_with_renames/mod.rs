@@ -591,7 +591,7 @@ pub(super) mod function {
                                 &mut file,
                                 file_size,
                                 &mut gix_utils::progress::Discard,
-                                should_interrupt,
+                                || should_interrupt.load(std::sync::atomic::Ordering::SeqCst),
                             )
                             .or_raise(|| message!("Could not hash worktree file \"{}\"", file_path.display()))?
                         }

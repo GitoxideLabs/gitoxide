@@ -93,13 +93,12 @@ where
         self.output.flush().map_err(gix_hash::io::from_std_io)?;
 
         self.output.rewind().map_err(gix_hash::io::from_std_io)?;
-        let interrupt_never = std::sync::atomic::AtomicBool::new(false);
         let digest = gix_hash::bytes(
             &mut self.output,
             num_bytes_written,
             self.object_hash,
             &mut gix_utils::progress::Discard,
-            &interrupt_never,
+            || false,
         )?;
         self.output
             .write_all(digest.as_slice())

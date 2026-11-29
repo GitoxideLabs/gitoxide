@@ -312,7 +312,7 @@ fn hash_errors_preserve_io_kinds() {
             &mut &b"x"[..],
             stream_len,
             &mut gix_utils::progress::Discard,
-            &AtomicBool::new(interrupted),
+            || interrupted,
         )
         .expect_err("a short stream or requested interruption prevents hashing");
         diagnostics.push(gix_testtools::redact_debug_snapshot(&err, &[]));

@@ -110,7 +110,7 @@ impl super::Write for Never {
             from,
             size,
             &mut gix_utils::progress::Discard,
-            &std::sync::atomic::AtomicBool::new(false),
+            || false,
         )
     }
 

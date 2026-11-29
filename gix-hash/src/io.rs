@@ -25,13 +25,13 @@ pub(super) mod _impl {
     ///
     /// # Note
     ///
-    /// * Interruption is supported through `should_interrupt`.
+    /// * Returning `true` from `should_interrupt` cancels hashing.
     pub fn bytes_of_file(
         path: &std::path::Path,
         num_bytes_from_start: u64,
         kind: crate::Kind,
         progress: &mut dyn gix_utils::progress::Progress,
-        should_interrupt: &std::sync::atomic::AtomicBool,
+        should_interrupt: impl FnMut() -> bool,
     ) -> Result<crate::ObjectId> {
         bytes(
             &mut std::fs::File::open(path).map_err(from_std_io)?,
@@ -48,7 +48,7 @@ pub(super) mod _impl {
         num_bytes_from_start: u64,
         kind: crate::Kind,
         progress: &mut dyn gix_utils::progress::Progress,
-        should_interrupt: &std::sync::atomic::AtomicBool,
+        should_interrupt: impl FnMut() -> bool,
     ) -> Result<crate::ObjectId> {
         bytes_with_hasher(read, num_bytes_from_start, hasher(kind), progress, should_interrupt)
     }
@@ -59,7 +59,7 @@ pub(super) mod _impl {
         num_bytes_from_start: u64,
         mut hasher: Hasher,
         progress: &mut dyn gix_utils::progress::Progress,
-        should_interrupt: &std::sync::atomic::AtomicBool,
+        mut should_interrupt: impl FnMut() -> bool,
     ) -> Result<crate::ObjectId> {
         let start = std::time::Instant::now();
         // init progress before the possibility for failure, as convenience in case people want to recover
@@ -78,7 +78,7 @@ pub(super) mod _impl {
             bytes_left -= out.len() as u64;
             progress.inc_by(out.len());
             hasher.update(out);
-            if should_interrupt.load(std::sync::atomic::Ordering::SeqCst) {
+            if should_interrupt() {
                 return Err(gix_error::ClassificationMarker::with_source(
                     gix_error::Class::Cancelled,
                     std::io::Error::new(std::io::ErrorKind::Interrupted, "Interrupted"),
