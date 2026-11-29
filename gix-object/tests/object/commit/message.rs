@@ -509,15 +509,26 @@ not a trailer 4";
 
     #[test]
     fn folded_trailer_after_body_paragraph() {
-        let input = "body paragraph\n\nAcked-by: Alice\n continuation line";
+        let input = "body paragraph
+
+Reviewed-by: \u{a0}Alice\u{a0}
+Acked-by: Bob\x20\t
+ \t\u{a0}continuation\x0c";
         let body = body(input);
         assert_eq!(body.without_trailer(), "body paragraph");
         assert_eq!(
             body.trailers().collect::<Vec<_>>(),
-            vec![TrailerRef {
-                token: "Acked-by".into(),
-                value: b"Alice continuation line".as_bstr().into(),
-            }],
+            vec![
+                TrailerRef {
+                    token: "Reviewed-by".into(),
+                    value: "\u{a0}Alice\u{a0}".as_bytes().as_bstr().into(),
+                },
+                TrailerRef {
+                    token: "Acked-by".into(),
+                    value: "Bob \t \u{a0}continuation\x0c".as_bytes().as_bstr().into(),
+                },
+            ],
+            "Git preserves non-Git whitespace and only collapses the newline and the following indentation"
         );
     }
 
@@ -529,8 +540,9 @@ not a trailer 4";
             body.trailers().collect::<Vec<_>>(),
             vec![TrailerRef {
                 token: "Acked-by".into(),
-                value: b"Alice continuation line".as_bstr().into(),
+                value: b"Alice\r continuation line".as_bstr().into(),
             }],
+            "Git preserves the carriage return before an internal newline"
         );
         assert_eq!(body.without_trailer(), "", "body-without-trailer must be empty");
     }
