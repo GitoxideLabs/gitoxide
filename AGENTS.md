@@ -218,6 +218,11 @@ Follow "purposeful conventional commits" style:
 
 ## Architecture Decisions
 
+### API compatibility
+
+Prefer a breaking change when it makes a major-zero crate's API clearer or simpler.
+Honor supported API commitments and follow the release requirements in [STABILITY.md](STABILITY.md).
+
 ### Temporary stability exemptions
 
 Until `gix` reaches 1.0, stable crates may provisionally support selected types from
