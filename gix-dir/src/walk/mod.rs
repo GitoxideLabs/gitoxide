@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, sync::atomic::AtomicBool};
+use std::collections::BTreeSet;
 
 use bstr::{BStr, BString};
 
@@ -34,6 +34,10 @@ pub mod delegate {
     }
 
     impl walk::Delegate for Collect {
+        fn should_interrupt(&self) -> bool {
+            false
+        }
+
         fn emit(&mut self, entry: EntryRef<'_>, dir_status: Option<entry::Status>) -> Action {
             self.unorded_entries.push((entry.to_owned(), dir_status));
             std::ops::ControlFlow::Continue(())
@@ -43,6 +47,10 @@ pub mod delegate {
 
 /// A way for the caller to control the traversal based on provided data.
 pub trait Delegate {
+    /// Return `true` to stop with a cancellation error, even when the walk is not emitting entries.
+    /// Return `false` if the delegate does not need to cancel the walk.
+    fn should_interrupt(&self) -> bool;
+
     /// Called for each observed `entry` *inside* a directory, or the directory itself if the traversal is configured
     /// to simplify the result (i.e. if every file in a directory is ignored, emit the containing directory instead
     /// of each file), or if the root of the traversal passes through a directory that can't be traversed.
@@ -202,10 +210,6 @@ pub struct Options<'a> {
 
 /// All information that is required to perform a dirwalk, and classify paths properly.
 pub struct Context<'a> {
-    /// If not `None`, it will be checked before entering any directory to trigger early interruption.
-    ///
-    /// If this flag is `true` at any point in the iteration, it will abort with an error.
-    pub should_interrupt: Option<&'a AtomicBool>,
     /// The `git_dir` of the parent repository, after a call to [`gix_path::realpath()`].
     ///
     /// It's used to help us differentiate our own `.git` directory from nested unrelated repositories,

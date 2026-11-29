@@ -100,7 +100,7 @@ impl File {
                         num_bytes_to_hash,
                         object_hash,
                         &mut gix_utils::progress::Discard,
-                        &Default::default(),
+                        || false,
                     )?
                     .verify(&expected)
                     .or_raise(|| message("Shared index checksum mismatch"))?;

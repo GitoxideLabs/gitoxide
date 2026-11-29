@@ -360,7 +360,7 @@ pub fn compute_hash(hash_kind: gix_hash::Kind, object_kind: Kind, data: &[u8]) -
 /// A function to compute a hash of kind `object_hash` for an object of `object_kind` and its data read from `stream`
 /// which has to yield exactly `stream_len` bytes.
 /// Use `progress` to learn about progress in bytes processed and `should_interrupt` to be able to abort the operation
-/// if set to `true`.
+/// when it returns `true`.
 #[doc(alias = "hash_file", alias = "git2")]
 pub fn compute_stream_hash(
     hash_kind: gix_hash::Kind,
@@ -368,7 +368,7 @@ pub fn compute_stream_hash(
     stream: &mut dyn std::io::Read,
     stream_len: u64,
     progress: &mut dyn gix_utils::progress::Progress,
-    should_interrupt: &std::sync::atomic::AtomicBool,
+    should_interrupt: impl FnMut() -> bool,
 ) -> Result<gix_hash::ObjectId> {
     let hasher = object_hasher(hash_kind, object_kind, stream_len);
     gix_hash::bytes_with_hasher(stream, stream_len, hasher, progress, should_interrupt)

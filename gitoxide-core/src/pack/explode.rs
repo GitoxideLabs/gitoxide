@@ -1,9 +1,4 @@
-use std::{
-    fs,
-    io::Read,
-    path::Path,
-    sync::{Arc, atomic::AtomicBool},
-};
+use std::{fs, io::Read, path::Path};
 
 use gix::{
     NestedProgress, Result,
@@ -122,12 +117,12 @@ impl OutputWriter {
 }
 
 #[derive(Default)]
-pub struct Context {
+pub struct Context<'a> {
     pub thread_limit: Option<usize>,
     pub delete_pack: bool,
     pub sink_compress: bool,
     pub verify: bool,
-    pub should_interrupt: Arc<AtomicBool>,
+    pub should_interrupt: Option<&'a (dyn Fn() -> bool + Sync)>,
     pub object_hash: gix::hash::Kind,
 }
 
@@ -143,7 +138,7 @@ pub fn pack_or_pack_index(
         verify,
         should_interrupt,
         object_hash,
-    }: Context,
+    }: Context<'_>,
 ) -> Result<()> {
     let path = pack_path.as_ref();
     let bundle = pack::Bundle::at(path, object_hash).or_raise(|| {
@@ -180,7 +175,7 @@ pub fn pack_or_pack_index(
         .traverse(
             &bundle.pack,
             &mut progress,
-            &should_interrupt,
+            &|| should_interrupt.is_some_and(|check| check()),
             {
                 let object_path = object_path.map(|p| p.as_ref().to_owned());
                 let out = OutputWriter::new(object_path.clone(), sink_compress, object_hash);

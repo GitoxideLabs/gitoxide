@@ -234,7 +234,7 @@ pub fn statistics(
                 let objects = repo.objects.clone();
                 move |_| (objects.clone().into_inner(), counter, false)
             },
-            |id, (odb, counter, has_error), _threads_left, _stop_everything| -> Result<()> {
+            |id, (odb, counter, has_error), _threads_left, _should_interrupt, _request_stop| -> Result<()> {
                 counter.fetch_add(1, Ordering::Relaxed);
                 if let Err(_err) = odb.header(id) {
                     *has_error = true;

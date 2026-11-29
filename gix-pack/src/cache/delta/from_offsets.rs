@@ -2,7 +2,6 @@ use gix_error::Result;
 use std::{
     fs, io,
     io::{BufRead, Read, Seek, SeekFrom},
-    sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
 
@@ -37,7 +36,7 @@ impl<T> Tree<T> {
         get_pack_offset: &dyn Fn(&T) -> data::Offset,
         resolve_in_pack_id: &dyn Fn(&gix_hash::oid) -> Result<Option<data::Offset>>,
         progress: &mut dyn Progress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &dyn Fn() -> bool,
         object_hash: gix_hash::Kind,
     ) -> Result<Self> {
         let mut r = io::BufReader::with_capacity(
@@ -106,7 +105,7 @@ impl<T> Tree<T> {
                 }
             }
             progress.inc();
-            if idx % 10_000 == 0 && should_interrupt.load(Ordering::SeqCst) {
+            if idx % 10_000 == 0 && should_interrupt() {
                 bail!(cancelled("Interrupted"));
             }
         }

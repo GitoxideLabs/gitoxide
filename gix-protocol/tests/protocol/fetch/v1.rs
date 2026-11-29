@@ -76,7 +76,7 @@ async fn fetch_receives_pack_after_ready_with_no_done() -> TestResult {
                 Ok(true)
             },
             progress::Discard,
-            &std::sync::atomic::AtomicBool::new(false),
+            &|| false,
             fetch::Context {
                 handshake: &mut handshake,
                 transport: &mut transport,

@@ -33,7 +33,6 @@ fn unresolved_delta_base_is_not_found() {
 }
 
 mod method {
-    use std::sync::atomic::AtomicBool;
 
     use gix_utils::progress;
 
@@ -48,19 +47,17 @@ mod method {
     #[test]
     fn verify_checksum() -> gix_testtools::TestResult {
         let p = pack_at(SMALL_PACK);
-        assert_eq!(
-            p.verify_checksum(&mut progress::Discard, &AtomicBool::new(false))?,
-            p.checksum()
-        );
+        assert_eq!(p.verify_checksum(&mut progress::Discard, &|| false)?, p.checksum());
         Ok(())
     }
 
     #[test]
     fn interrupted_checksum_preserves_cancellation_and_io_source() {
         let p = pack_at(SMALL_PACK);
+        let cancelled = std::cell::Cell::new(true);
         let err = p
-            .verify_checksum(&mut progress::Discard, &AtomicBool::new(true))
-            .expect_err("the interrupt flag cancels hashing the pack");
+            .verify_checksum(&mut progress::Discard, &|| cancelled.get())
+            .expect_err("the caller cancels hashing the pack");
         assert!(err.is_cancelled(), "verification preserves the hashing cancellation");
         assert!(
             !err.is_retryable(),
@@ -76,10 +73,7 @@ mod method {
     #[test]
     fn verify_checksum_from_memory() -> gix_testtools::TestResult {
         let p = pack_from_memory_at(SMALL_PACK);
-        assert_eq!(
-            p.verify_checksum(&mut progress::Discard, &AtomicBool::new(false))?,
-            p.checksum()
-        );
+        assert_eq!(p.verify_checksum(&mut progress::Discard, &|| false)?, p.checksum());
         Ok(())
     }
 

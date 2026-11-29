@@ -242,7 +242,14 @@ pub async fn spawn(context: Context, options: Options) -> Result<Handle> {
                 monitor.close().await?;
                 return Ok(());
             }
-            let result = run(&mut listener, &mut monitor, &shutdown, &worker_wake, options).await;
+            let result = run(
+                &mut listener,
+                &mut monitor,
+                || shutdown.load(Ordering::Relaxed),
+                &worker_wake,
+                options,
+            )
+            .await;
             monitor.close().await?;
             if let Ok(Some((mut stream, deadline))) = result {
                 let _ = tokio::time::timeout_at(deadline, crate::asynchronous::write_message(&mut stream, &[])).await;
@@ -280,12 +287,12 @@ pub async fn spawn(context: Context, options: Options) -> Result<Handle> {
 async fn run(
     listener: &mut Listener,
     monitor: &mut Monitor<Watcher>,
-    stop: &AtomicBool,
+    mut should_stop: impl FnMut() -> bool,
     wake: &Notify,
     options: Options,
 ) -> Result<Option<(Stream, tokio::time::Instant)>> {
     let mut last_activity = Instant::now();
-    while !stop.load(Ordering::Relaxed) {
+    while !should_stop() {
         let more = monitor.maintenance(Instant::now()).await;
         if monitor.root_lost
             || !listener

@@ -205,7 +205,7 @@ where
                 handle.clone(),
                 input,
                 &progress,
-                &interrupt::IS_INTERRUPTED,
+                &interrupt::is_triggered,
                 pack::data::output::count::objects::Options {
                     thread_limit,
                     chunk_size,
@@ -217,7 +217,7 @@ where
                 &handle,
                 &mut input,
                 &progress,
-                &interrupt::IS_INTERRUPTED,
+                &interrupt::is_triggered,
                 input_object_expansion,
             )?
         };

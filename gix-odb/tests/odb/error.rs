@@ -978,7 +978,7 @@ fn multi_index_ref_delta_preserves_corrupt_base_lookup() -> gix_testtools::TestR
         vec![index_path],
         &mut multi_index,
         &mut gix_utils::progress::Discard,
-        &std::sync::atomic::AtomicBool::default(),
+        &|| false,
         gix_pack::multi_index::write::Options { object_hash },
     )?;
     drop(multi_index);
@@ -1024,7 +1024,7 @@ fn disappearing_loose_objects_keep_retryable_diagnostics() -> gix_testtools::Tes
     use gix_error::Error;
 
     let mut diagnostics = Vec::new();
-    use std::{os::unix::fs::symlink, sync::atomic::AtomicBool};
+    use std::os::unix::fs::symlink;
 
     let dir = gix_testtools::tempfile::tempdir()?;
     let object_hash = gix_testtools::object_hash();
@@ -1043,18 +1043,14 @@ fn disappearing_loose_objects_keep_retryable_diagnostics() -> gix_testtools::Tes
     for (err, num_nodes) in [
         (
             loose
-                .verify_integrity(&mut gix_utils::progress::Discard, &AtomicBool::new(false))
+                .verify_integrity(&mut gix_utils::progress::Discard, &|| false)
                 .expect_err("the enumerated object is missing"),
             1,
         ),
         (
             dynamic
                 .store_ref()
-                .verify_integrity(
-                    &mut gix_utils::progress::Discard,
-                    &AtomicBool::new(false),
-                    Default::default(),
-                )
+                .verify_integrity(&mut gix_utils::progress::Discard, &|| false, Default::default())
                 .err()
                 .expect("dynamic verification also observes the missing loose object"),
             2,

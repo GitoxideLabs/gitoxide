@@ -4,15 +4,23 @@ use gix_testtools::size_ok;
 
 #[test]
 fn interruption_preserves_its_io_error_kind() {
+    let mut polls = 0;
     let err = gix_hash::bytes(
         &mut &b"x"[..],
         1,
         gix_hash::Kind::shortest(),
         &mut gix_utils::progress::Discard,
-        &std::sync::atomic::AtomicBool::new(true),
+        || {
+            polls += 1;
+            true
+        },
     )
-    .expect_err("the interrupt flag is observed after reading a chunk");
-    assert!(err.is_cancelled(), "the interrupt flag represents caller cancellation");
+    .expect_err("the interruption request is observed after reading a chunk");
+    assert_eq!(polls, 1, "hashing polls again only if it processes another chunk");
+    assert!(
+        err.is_cancelled(),
+        "the interruption request represents caller cancellation"
+    );
     assert!(!err.is_retryable(), "cancellation does not explicitly request a retry");
     assert!(
         !err.can_retry() && !err.can_retry_lenient(),

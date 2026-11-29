@@ -63,7 +63,7 @@ fn db_with_all_object_sources() -> Result<(gix_odb::Handle, gix_testtools::tempf
         ],
         &mut multi_pack_index,
         &mut gix_utils::progress::Discard,
-        &std::sync::atomic::AtomicBool::default(),
+        &|| false,
         gix_odb::pack::multi_index::write::Options {
             object_hash: gix_hash::Kind::Sha1,
         },
@@ -970,7 +970,7 @@ fn delta_base_lookup_keeps_its_pack(read_header: bool) -> gix_error::TestResult 
                             vec![base_index, duplicate_index],
                             &mut std::fs::File::create(dir.join("pack/multi-pack-index"))?,
                             &mut gix_utils::progress::Discard,
-                            &std::sync::atomic::AtomicBool::default(),
+                            &|| false,
                             gix_pack::multi_index::write::Options { object_hash },
                         )?;
                     }
@@ -1504,7 +1504,6 @@ fn auto_refresh_with_and_without_id_stability() -> gix_testtools::TestResult {
 }
 
 mod verify {
-    use std::sync::atomic::AtomicBool;
 
     use gix_testtools::fixture_path;
     use gix_utils::progress;
@@ -1516,7 +1515,7 @@ mod verify {
         let handle = db();
         let outcome = handle
             .store_ref()
-            .verify_integrity(&mut progress::Discard, &AtomicBool::new(false), Default::default())
+            .verify_integrity(&mut progress::Discard, &|| false, Default::default())
             .unwrap();
         assert_eq!(outcome.index_statistics.len(), 3, "there are only three packs to check");
         assert_eq!(

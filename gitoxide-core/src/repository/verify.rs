@@ -1,5 +1,4 @@
 use gix::{Result, error::ResultExt};
-use std::sync::atomic::AtomicBool;
 
 use crate::{OutputFormat, pack};
 
@@ -21,7 +20,7 @@ pub fn integrity(
     repo: gix::Repository,
     mut out: impl std::io::Write,
     mut progress: impl gix::NestedProgress + 'static,
-    should_interrupt: &AtomicBool,
+    should_interrupt: &(dyn Fn() -> bool + Sync),
     Context {
         output_statistics,
         thread_limit,

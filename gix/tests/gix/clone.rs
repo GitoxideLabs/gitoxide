@@ -59,8 +59,8 @@ mod blocking_io {
             },
             gix::open::Options::isolated().permissions(permissions),
         )?;
-        let (mut checkout, _) = prepare.fetch_then_checkout(gix::progress::Discard, &AtomicBool::default())?;
-        let (repo, _) = checkout.main_worktree(gix::progress::Discard, &AtomicBool::default())?;
+        let (mut checkout, _) = prepare.fetch_then_checkout(gix::progress::Discard, &|| false)?;
+        let (repo, _) = checkout.main_worktree(gix::progress::Discard, &|| false)?;
 
         let link = repo.workdir().expect("worktree repository").join("link");
         assert!(
@@ -93,8 +93,8 @@ mod blocking_io {
                 .permissions(permissions)
                 .config_overrides(["core.symlinks=true"]),
         )?;
-        let (mut checkout, _) = prepare.fetch_then_checkout(gix::progress::Discard, &AtomicBool::default())?;
-        let (repo, _) = checkout.main_worktree(gix::progress::Discard, &AtomicBool::default())?;
+        let (mut checkout, _) = prepare.fetch_then_checkout(gix::progress::Discard, &|| false)?;
+        let (repo, _) = checkout.main_worktree(gix::progress::Discard, &|| false)?;
         assert!(
             !std::fs::symlink_metadata(repo.workdir().expect("worktree repository").join("link"))?
                 .file_type()
@@ -153,7 +153,7 @@ mod blocking_io {
                 }
             })
             .with_shallow(Shallow::DepthAtRemote(2.try_into()?));
-        let (repo, _out) = prepare.fetch_only(gix::progress::Discard, &AtomicBool::default())?;
+        let (repo, _out) = prepare.fetch_only(gix::progress::Discard, &|| false)?;
         drop(prepare);
 
         assert_eq!(
@@ -174,7 +174,7 @@ mod blocking_io {
             .connect(Direction::Fetch)?
             .prepare_fetch(gix::progress::Discard, Default::default())?
             .with_shallow(Shallow::undo())
-            .receive(gix::progress::Discard, &AtomicBool::default())?;
+            .receive(gix::progress::Discard, &|| false)?;
 
         assert!(repo.shallow_commits()?.is_none(), "the repo isn't shallow anymore");
         assert!(
@@ -201,7 +201,7 @@ mod blocking_io {
         let tmp = gix_testtools::tempfile::TempDir::new()?;
         let (repo, _out) = gix::prepare_clone(remote::repo("base").path(), tmp.path())?
             .with_shallow(Shallow::DepthAtRemote(1.try_into()?))
-            .fetch_only(gix::progress::Discard, &AtomicBool::default())?;
+            .fetch_only(gix::progress::Discard, &|| false)?;
 
         assert!(repo.is_shallow()?, "repository should be shallow");
 
@@ -251,8 +251,8 @@ mod blocking_io {
         .with_ref_name(Some(branch_name))?
         .with_shallow(Shallow::DepthAtRemote(1.try_into()?));
 
-        let (mut checkout, _out) = prepare.fetch_then_checkout(gix::progress::Discard, &AtomicBool::default())?;
-        let (repo, _) = checkout.main_worktree(gix::progress::Discard, &AtomicBool::default())?;
+        let (mut checkout, _out) = prepare.fetch_then_checkout(gix::progress::Discard, &|| false)?;
+        let (repo, _) = checkout.main_worktree(gix::progress::Discard, &|| false)?;
 
         let checked_out_ref = repo.head_ref()?.expect("head points to ref");
         assert_eq!(
@@ -305,7 +305,7 @@ mod blocking_io {
             Default::default(),
             gix::open::Options::isolated().config_overrides([Clone::REJECT_SHALLOW.validated_assignment_fmt(&true)?]),
         )?
-        .fetch_only(gix::progress::Discard, &AtomicBool::default())
+        .fetch_only(gix::progress::Discard, &|| false)
         .unwrap_err();
         insta::assert_debug_snapshot!(err, "the configured rejection is a validation failure", @"Receiving objects from shallow remotes is prohibited due to the value of `clone.rejectShallow`");
         assert!(err.is_validation(), "the configured rejection is a validation failure");
@@ -326,7 +326,7 @@ mod blocking_io {
         let tmp = gix_testtools::tempfile::TempDir::new()?;
         let (repo, _change) = gix::prepare_clone(remote::repo("base.shallow").path(), tmp.path())?
             .with_in_memory_config_overrides(Some("my.marker=1"))
-            .fetch_only(gix::progress::Discard, &AtomicBool::default())?;
+            .fetch_only(gix::progress::Discard, &|| false)?;
         assert_eq!(
             shallow_ids(&repo, "present")?,
             sorted([
@@ -362,7 +362,7 @@ mod blocking_io {
                 r.replace_refspecs(Some("refs/heads/main:refs/remotes/origin/main"), Direction::Fetch)?;
                 Ok(r)
             })
-            .fetch_only(gix::progress::Discard, &AtomicBool::default())?;
+            .fetch_only(gix::progress::Discard, &|| false)?;
 
         assert!(repo.is_shallow()?);
         assert_eq!(
@@ -380,7 +380,7 @@ mod blocking_io {
             .connect(Direction::Fetch)?
             .prepare_fetch(gix::progress::Discard, Default::default())?
             .with_shallow(Shallow::Deepen(1))
-            .receive(gix::progress::Discard, &AtomicBool::default())?;
+            .receive(gix::progress::Discard, &|| false)?;
 
         assert_eq!(
             shallow_ids(&repo, "present")?,
@@ -403,7 +403,7 @@ mod blocking_io {
             .with_shallow(Shallow::Since {
                 cutoff: gix::date::Time::new(1112354053, 0),
             })
-            .receive(gix::progress::Discard, &AtomicBool::default())?;
+            .receive(gix::progress::Discard, &|| false)?;
 
         assert!(
             !repo.is_shallow()?,
@@ -438,7 +438,7 @@ mod blocking_io {
                     .collect(),
                 since_cutoff: None,
             })
-            .fetch_only(gix::progress::Discard, &AtomicBool::default())?;
+            .fetch_only(gix::progress::Discard, &|| false)?;
 
         assert!(repo.is_shallow()?);
         assert_eq!(
@@ -454,7 +454,7 @@ mod blocking_io {
             .connect(Direction::Fetch)?
             .prepare_fetch(gix::progress::Discard, Default::default())?
             .with_shallow(Shallow::Deepen(2))
-            .receive(gix::progress::Discard, &AtomicBool::default())?;
+            .receive(gix::progress::Discard, &|| false)?;
 
         assert!(!repo.is_shallow()?, "one is just enough to unshallow it");
         Ok(())
@@ -491,7 +491,7 @@ mod blocking_io {
                 Ok(r)
             }
         });
-        let (repo, out) = prepare.fetch_only(gix::progress::Discard, &AtomicBool::default())?;
+        let (repo, out) = prepare.fetch_only(gix::progress::Discard, &|| false)?;
         drop(prepare);
 
         assert!(
@@ -744,8 +744,8 @@ mod blocking_io {
                 Default::default(),
                 restricted().config_overrides([format!("core.sharedRepository={shared}")]),
             )?;
-            let (mut checkout, _) = prepare.fetch_then_checkout(gix::progress::Discard, &AtomicBool::default())?;
-            let (created, _) = checkout.main_worktree(gix::progress::Discard, &AtomicBool::default())?;
+            let (mut checkout, _) = prepare.fetch_then_checkout(gix::progress::Discard, &|| false)?;
+            let (created, _) = checkout.main_worktree(gix::progress::Discard, &|| false)?;
             for name in [
                 "",
                 "config",
@@ -784,8 +784,8 @@ mod blocking_io {
             Default::default(),
             restricted(),
         )?;
-        let (mut checkout, _out) = prepare.fetch_then_checkout(gix::progress::Discard, &AtomicBool::default())?;
-        let (repo, _) = checkout.main_worktree(gix::progress::Discard, &AtomicBool::default())?;
+        let (mut checkout, _out) = prepare.fetch_then_checkout(gix::progress::Discard, &|| false)?;
+        let (repo, _) = checkout.main_worktree(gix::progress::Discard, &|| false)?;
 
         assert_remote_default_branch(&repo, "origin", "refs/remotes/origin/main", "refs/heads/main")?;
         let index = repo.index()?;
@@ -816,8 +816,8 @@ mod blocking_io {
             restricted(),
         )?
         .with_in_memory_config_overrides(["core.sharedRepository=0640"]);
-        let (mut checkout, _) = prepare.fetch_then_checkout(gix::progress::Discard, &AtomicBool::default())?;
-        let (repo, _) = checkout.main_worktree(gix::progress::Discard, &AtomicBool::default())?;
+        let (mut checkout, _) = prepare.fetch_then_checkout(gix::progress::Discard, &|| false)?;
+        let (repo, _) = checkout.main_worktree(gix::progress::Discard, &|| false)?;
 
         assert_eq!(
             repo.object_hash(),
@@ -857,13 +857,15 @@ mod blocking_io {
                 Default::default(),
                 restricted(),
             )?;
-            let (mut checkout, _) = prepare.fetch_then_checkout(gix::progress::Discard, &AtomicBool::default())?;
+            let (mut checkout, _) = prepare.fetch_then_checkout(gix::progress::Discard, &|| false)?;
             let commit_id = checkout.repo().head_id()?.detach();
             let should_interrupt = Arc::new(AtomicBool::new(initially_interrupted));
             let result = if initially_interrupted {
-                checkout.main_worktree(gix::progress::Discard, &should_interrupt)
+                checkout.main_worktree(gix::progress::Discard, &|| should_interrupt.load(Ordering::Relaxed))
             } else {
-                checkout.main_worktree(InterruptCheckout(should_interrupt.clone()), &should_interrupt)
+                checkout.main_worktree(InterruptCheckout(should_interrupt.clone()), &|| {
+                    should_interrupt.load(Ordering::Relaxed)
+                })
             };
             let (repo, outcome) = result?;
             assert!(
@@ -906,10 +908,10 @@ mod blocking_io {
             Default::default(),
             restricted(),
         )?;
-        let (mut checkout, _) = prepare.fetch_then_checkout(gix::progress::Discard, &AtomicBool::default())?;
+        let (mut checkout, _) = prepare.fetch_then_checkout(gix::progress::Discard, &|| false)?;
         std::fs::create_dir(checkout.repo().index_path())?;
         let err = checkout
-            .main_worktree(gix::progress::Discard, &AtomicBool::default())
+            .main_worktree(gix::progress::Discard, &|| false)
             .expect_err("an index directory prevents writing the checkout index");
         assert!(!err.is_cancelled(), "an index-write error is not cancellation");
         drop(checkout);
@@ -938,8 +940,8 @@ mod blocking_io {
             restricted(),
         )?;
 
-        let (mut checkout, _out) = prepare.fetch_then_checkout(gix::progress::Discard, &AtomicBool::default())?;
-        let (repo, _) = checkout.main_worktree(gix::progress::Discard, &AtomicBool::default())?;
+        let (mut checkout, _out) = prepare.fetch_then_checkout(gix::progress::Discard, &|| false)?;
+        let (repo, _) = checkout.main_worktree(gix::progress::Discard, &|| false)?;
 
         let git_dir = repo.git_dir();
         let hook_path = git_dir.join("hooks").join("post-checkout");
@@ -978,9 +980,8 @@ mod blocking_io {
             },
             restricted(),
         )?;
-        let (mut checkout, _out) =
-            prepare.fetch_then_checkout(gix::progress::Discard, &std::sync::atomic::AtomicBool::default())?;
-        let (repo, _) = checkout.main_worktree(gix::progress::Discard, &std::sync::atomic::AtomicBool::default())?;
+        let (mut checkout, _out) = prepare.fetch_then_checkout(gix::progress::Discard, &|| false)?;
+        let (repo, _) = checkout.main_worktree(gix::progress::Discard, &|| false)?;
 
         let index = repo.index()?;
         assert_eq!(index.entries().len(), 1, "All entries are known as per HEAD tree");
@@ -1014,8 +1015,8 @@ mod blocking_io {
             },
             restricted(),
         )?;
-        let (mut checkout, _out) = prepare.fetch_then_checkout(gix::progress::Discard, &AtomicBool::default())?;
-        let (repo, outcome) = checkout.main_worktree(gix::progress::Discard, &AtomicBool::default())?;
+        let (mut checkout, _out) = prepare.fetch_then_checkout(gix::progress::Discard, &|| false)?;
+        let (repo, outcome) = checkout.main_worktree(gix::progress::Discard, &|| false)?;
 
         assert_eq!(
             std::fs::read(&existing_path)?,
@@ -1089,7 +1090,7 @@ mod blocking_io {
         .with_ref_name(Some("does-not-exist"))?;
 
         prepare
-            .fetch_then_checkout(gix::progress::Discard, &AtomicBool::default())
+            .fetch_then_checkout(gix::progress::Discard, &|| false)
             .expect_err("non-existing ref must fail");
         drop(prepare);
 
@@ -1121,9 +1122,9 @@ mod blocking_io {
             restricted(),
         )?
         .with_ref_name(Some(ref_to_checkout))?;
-        let (mut checkout, _out) = prepare.fetch_then_checkout(gix::progress::Discard, &AtomicBool::default())?;
+        let (mut checkout, _out) = prepare.fetch_then_checkout(gix::progress::Discard, &|| false)?;
 
-        let (repo, _) = checkout.main_worktree(gix::progress::Discard, &AtomicBool::default())?;
+        let (repo, _) = checkout.main_worktree(gix::progress::Discard, &|| false)?;
 
         assert_eq!(
             repo.references()?.all()?.count() - 2,
@@ -1182,8 +1183,8 @@ mod blocking_io {
             )?
             .with_revision(Some(revision))?;
 
-            let (mut checkout, _) = prepare.fetch_then_checkout(gix::progress::Discard, &AtomicBool::default())?;
-            let (repo, _) = checkout.main_worktree(gix::progress::Discard, &AtomicBool::default())?;
+            let (mut checkout, _) = prepare.fetch_then_checkout(gix::progress::Discard, &|| false)?;
+            let (repo, _) = checkout.main_worktree(gix::progress::Discard, &|| false)?;
 
             assert_eq!(repo.head_id()?, expected, "HEAD points at the requested revision");
             assert!(repo.head_ref()?.is_none(), "HEAD is detached");
@@ -1224,7 +1225,7 @@ mod blocking_io {
             restricted(),
         )?
         .with_revision(Some(revision))?;
-        let (repo, _) = bare.fetch_only(gix::progress::Discard, &AtomicBool::default())?;
+        let (repo, _) = bare.fetch_only(gix::progress::Discard, &|| false)?;
         assert_eq!(repo.head_id()?, expected, "bare clones retain a detached HEAD");
         assert_eq!(
             repo.references()?.all()?.count(),
@@ -1241,8 +1242,8 @@ mod blocking_io {
         )?
         .with_revision(Some(revision))?
         .with_shallow(Shallow::DepthAtRemote(1.try_into()?));
-        let (mut checkout, _) = shallow.fetch_then_checkout(gix::progress::Discard, &AtomicBool::default())?;
-        let (repo, _) = checkout.main_worktree(gix::progress::Discard, &AtomicBool::default())?;
+        let (mut checkout, _) = shallow.fetch_then_checkout(gix::progress::Discard, &|| false)?;
+        let (repo, _) = checkout.main_worktree(gix::progress::Discard, &|| false)?;
         assert!(repo.is_shallow()?, "depth applies to a single-revision clone");
         assert_eq!(repo.head_id()?, expected, "the requested revision is checked out");
         assert_eq!(
@@ -1281,7 +1282,7 @@ mod blocking_io {
         )?
         .with_revision(Some("refs/heads/does-not-exist"))?;
         let err = missing
-            .fetch_only(gix::progress::Discard, &AtomicBool::default())
+            .fetch_only(gix::progress::Discard, &|| false)
             .expect_err("missing full references fail");
         insta::assert_debug_snapshot!(err, "the missing revision is reported directly", @r#"
         The remote didn't have the requested revision "refs/heads/does-not-exist"
@@ -1301,7 +1302,7 @@ mod blocking_io {
         )?
         .with_revision(Some(tree_id.to_string()))?;
         let err = tree
-            .fetch_only(gix::progress::Discard, &AtomicBool::default())
+            .fetch_only(gix::progress::Discard, &|| false)
             .expect_err("tree revisions cannot become HEAD");
         insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&err, &[(&tree_id.to_string()[..7], "<tree-id>")]), "non-commit revisions cannot become HEAD", @"
         The requested revision did not peel to a commit
@@ -1331,7 +1332,7 @@ mod blocking_io {
         .with_ref_name(Some(ref_to_checkout))?;
 
         let err = prepare
-            .fetch_then_checkout(gix::progress::Discard, &AtomicBool::default())
+            .fetch_then_checkout(gix::progress::Discard, &|| false)
             .unwrap_err();
         insta::assert_debug_snapshot!(err, "we don't test this, but it's important that it determines this before receiving a pack", @r#"
         The remote didn't have any ref that matched 'does-not-exist'
@@ -1354,8 +1355,8 @@ mod blocking_io {
             restricted(),
         )?;
 
-        let (mut checkout, _out) = prepare.fetch_then_checkout(gix::progress::Discard, &AtomicBool::default())?;
-        let (repo, _) = checkout.main_worktree(gix::progress::Discard, &AtomicBool::default())?;
+        let (mut checkout, _out) = prepare.fetch_then_checkout(gix::progress::Discard, &|| false)?;
+        let (repo, _) = checkout.main_worktree(gix::progress::Discard, &|| false)?;
         assert!(
             repo.head().is_ok(),
             "the clone succeeds when a branch named HEAD is overwritten"
@@ -1385,9 +1386,9 @@ mod blocking_io {
                 prepare = prepare.with_shallow(Shallow::DepthAtRemote(1.try_into()?));
             }
             let mut prepare = prepare.with_ref_name(Some(ref_to_checkout))?;
-            let (mut checkout, _out) = prepare.fetch_then_checkout(gix::progress::Discard, &AtomicBool::default())?;
+            let (mut checkout, _out) = prepare.fetch_then_checkout(gix::progress::Discard, &|| false)?;
 
-            let (repo, _) = checkout.main_worktree(gix::progress::Discard, &AtomicBool::default())?;
+            let (repo, _) = checkout.main_worktree(gix::progress::Discard, &|| false)?;
 
             assert_eq!(repo.is_shallow()?, shallow);
             let remote_ref_name = format!("refs/tags/{ref_to_checkout}");
@@ -1449,8 +1450,8 @@ mod blocking_io {
                 Default::default(),
                 restricted().config_overrides(Some(format!("protocol.version={}", version as u8))),
             )?;
-            let (mut checkout, out) = prepare.fetch_then_checkout(gix::progress::Discard, &AtomicBool::default())?;
-            let (repo, _) = checkout.main_worktree(gix::progress::Discard, &AtomicBool::default())?;
+            let (mut checkout, out) = prepare.fetch_then_checkout(gix::progress::Discard, &|| false)?;
+            let (repo, _) = checkout.main_worktree(gix::progress::Discard, &|| false)?;
 
             assert!(!repo.index_path().is_file(), "newly initialized repos have no index");
             let head = repo.head()?;
@@ -1505,7 +1506,7 @@ mod blocking_io {
             )?;
             Ok(remote)
         })
-        .fetch_only(gix::progress::Discard, &AtomicBool::default())?;
+        .fetch_only(gix::progress::Discard, &|| false)?;
         assert_remote_default_branch(&repo, "team/origin", "refs/tracking/default", "refs/heads/main")?;
         let persisted = gix::open_opts(repo.git_dir(), restricted())?;
         assert_remote_default_branch(&persisted, "team/origin", "refs/tracking/default", "refs/heads/main")?;
@@ -1532,7 +1533,7 @@ mod blocking_io {
         let qualified = |suffix: &[u8]| [namespace, suffix].concat();
         let (repo, _) = gix::prepare_clone(remote::repo("base").path(), tmp.path())?
             .with_remote_name(name.to_owned())?
-            .fetch_only(gix::progress::Discard, &AtomicBool::default())?;
+            .fetch_only(gix::progress::Discard, &|| false)?;
         let repo = gix::open_opts(repo.git_dir(), restricted())?;
         let remote = repo.find_remote(name)?;
         assert_eq!(remote.name().map(Name::as_bstr), Some(name));
@@ -1586,7 +1587,7 @@ mod blocking_io {
                 remote.replace_refspecs(refspecs, gix::remote::Direction::Fetch)?;
                 Ok(remote)
             })
-            .fetch_only(gix::progress::Discard, &AtomicBool::default())?;
+            .fetch_only(gix::progress::Discard, &|| false)?;
             assert_eq!(
                 repo.head_id()?,
                 remote_repo.find_reference("refs/heads/b")?.peel_to_id()?,
@@ -1615,7 +1616,7 @@ mod blocking_io {
             Default::default(),
             restricted(),
         )?
-        .fetch_only(gix::progress::Discard, &AtomicBool::default())?;
+        .fetch_only(gix::progress::Discard, &|| false)?;
         assert!(repo.find_remote("origin").is_ok(), "default remote name is 'origin'");
         assert_remote_default_branch(&repo, "origin", "refs/remotes/origin/main", "refs/heads/main")?;
         match out.status {
@@ -1653,7 +1654,7 @@ mod blocking_io {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(tmp.path().join("config"), std::fs::Permissions::from_mode(0o600))?;
         }
-        let (repo, out) = prepare.fetch_only(gix::progress::Discard, &AtomicBool::default())?;
+        let (repo, out) = prepare.fetch_only(gix::progress::Discard, &|| false)?;
 
         #[cfg(unix)]
         {

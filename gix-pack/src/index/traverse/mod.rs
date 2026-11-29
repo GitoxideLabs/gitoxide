@@ -1,5 +1,4 @@
 use gix_error::{Result, corruption};
-use std::sync::atomic::AtomicBool;
 
 use gix_error::{ErrorExt, ResultExt, bail, message};
 use gix_parallel as parallel;
@@ -81,7 +80,7 @@ where
         &self,
         pack: &crate::data::File<D>,
         progress: &mut dyn DynNestedProgress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
         processor: Processor,
         Options {
             traversal,
@@ -124,7 +123,7 @@ where
         check: SafetyCheck,
         pack_progress: &mut dyn Progress,
         index_progress: &mut dyn Progress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
     ) -> Result<gix_hash::ObjectId>
     where
         D: crate::FileData + Send + Sync,

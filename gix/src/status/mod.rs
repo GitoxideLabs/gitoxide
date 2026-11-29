@@ -1,6 +1,11 @@
 pub use gix_status as plumbing;
 
-use crate::{Repository, Result, config, config::cache::util::ApplyLeniencyDefault, util::OwnedOrStaticAtomicBool};
+use crate::{Repository, Result, config, config::cache::util::ApplyLeniencyDefault};
+
+#[cfg(feature = "parallel")]
+type Interrupt<'repo> = std::sync::Arc<dyn Fn() -> bool + Send + Sync + 'static>;
+#[cfg(not(feature = "parallel"))]
+type Interrupt<'repo> = Box<dyn Fn() -> bool + Sync + 'repo>;
 
 /// A structure to hold options configuring the status request, which can then be turned into an iterator.
 pub struct Platform<'repo, Progress>
@@ -14,7 +19,7 @@ where
     submodules: Submodule,
     index_worktree_options: index_worktree::Options,
     tree_index_renames: tree_index::TrackRenames,
-    should_interrupt: Option<OwnedOrStaticAtomicBool>,
+    should_interrupt: Option<Interrupt<'repo>>,
 }
 
 /// How to obtain a submodule's status.

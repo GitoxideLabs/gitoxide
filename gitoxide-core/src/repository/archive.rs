@@ -63,7 +63,7 @@ pub fn stream(
         stream,
         &mut file,
         &mut entries,
-        &gix::interrupt::IS_INTERRUPTED,
+        &gix::interrupt::is_triggered,
         gix::worktree::archive::Options {
             format,
             tree_prefix: prefix.map(gix::bstr::BString::from),

@@ -47,7 +47,7 @@ fn workers_inherit_the_current_span_and_subscriber() {
             &mut [0, 1],
             Some(2),
             |_| assert_parent(),
-            |_, _, _, _| {
+            |_, _, _, _, _| {
                 assert_parent();
                 #[cfg(feature = "parallel")]
                 while !periodic_ran.load(std::sync::atomic::Ordering::Relaxed) {

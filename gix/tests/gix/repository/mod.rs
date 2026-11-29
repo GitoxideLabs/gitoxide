@@ -241,9 +241,35 @@ mod index {
 #[cfg(feature = "dirwalk")]
 mod dirwalk {
     use gix_testtools::TestResult;
-    use std::sync::atomic::AtomicBool;
+    #[cfg(feature = "parallel")]
+    use std::sync::{Arc, atomic::AtomicBool};
 
     use gix_dir::{entry::Kind::*, walk::EmissionMode};
+
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn dropping_dirwalk_leaves_its_caller_flag_clear() -> TestResult {
+        use std::sync::atomic::Ordering;
+
+        let repo = crate::named_repo("make_basic_repo.sh")?;
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let mut iter = repo.dirwalk_iter(
+            repo.index()?,
+            None::<&str>,
+            {
+                let interrupt = Arc::clone(&interrupt);
+                move || interrupt.load(Ordering::Relaxed)
+            },
+            repo.dirwalk_options()?,
+        )?;
+        assert!(iter.next().transpose()?.is_some(), "the walk yields an untracked entry");
+        drop(iter);
+        assert!(
+            !interrupt.load(Ordering::Relaxed),
+            "dropping the iterator does not request caller cancellation"
+        );
+        Ok(())
+    }
 
     #[test]
     fn basics() -> TestResult {
@@ -251,13 +277,7 @@ mod dirwalk {
         let untracked_only = repo.dirwalk_options()?.emit_untracked(EmissionMode::CollapseDirectory);
         let mut collect = gix::dir::walk::delegate::Collect::default();
         let index = repo.index()?;
-        repo.dirwalk(
-            &index,
-            None::<&str>,
-            &AtomicBool::default(),
-            untracked_only,
-            &mut collect,
-        )?;
+        repo.dirwalk(&index, None::<&str>, untracked_only, &mut collect)?;
         // `some/` (a tree of only empty directories) is skipped now that empty trees collapse
         // to an empty directory and aren't emitted by default, matching Git which treats it as clean (#2490).
         let expected = [
@@ -280,12 +300,7 @@ mod dirwalk {
             expected,
             "note how bare repos are just directories by default"
         );
-        let mut iter = repo.dirwalk_iter(
-            index,
-            None::<&str>,
-            gix::interrupt::OwnedOrStaticAtomicBool::default(),
-            untracked_only,
-        )?;
+        let mut iter = repo.dirwalk_iter(index, None::<&str>, || false, untracked_only)?;
         let mut actual: Vec<_> = iter
             .by_ref()
             .map(std::result::Result::unwrap)
@@ -304,6 +319,50 @@ mod dirwalk {
             expected.len(),
             "just a minor sanity check, assuming everything else works as well"
         );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn dirwalk_iter_reports_a_worker_panic() -> TestResult {
+        let repo = crate::named_repo("make_basic_repo.sh")?;
+        let mut iter = repo.dirwalk_iter(
+            repo.index()?,
+            None::<&str>,
+            || panic!("interrupt predicate failed"),
+            repo.dirwalk_options()?,
+        )?;
+        let Err(err) = iter.next().expect("the iterator yields a terminal error") else {
+            panic!("the walk must not emit entries after a worker panic");
+        };
+        assert_eq!(
+            err.to_string(),
+            "Directory walk worker panicked: interrupt predicate failed",
+            "the error identifies the worker and preserves the panic message"
+        );
+        assert!(iter.next().is_none(), "the error is yielded only once");
+        assert!(iter.into_outcome().is_none(), "a failed walk has no outcome");
+        Ok(())
+    }
+
+    #[test]
+    fn dirwalk_iter_reports_caller_cancellation() -> TestResult {
+        let repo = crate::named_repo("make_basic_repo.sh")?;
+        let cancelled = std::cell::Cell::new(true);
+        #[cfg(feature = "parallel")]
+        let should_interrupt = move || cancelled.get();
+        #[cfg(not(feature = "parallel"))]
+        let should_interrupt = || cancelled.get();
+        let err = repo
+            .dirwalk_iter(repo.index()?, None::<&str>, should_interrupt, repo.dirwalk_options()?)
+            .and_then(|mut iter| {
+                iter.try_for_each(|entry| {
+                    entry?;
+                    panic!("a pre-cancelled walk must not emit entries");
+                })
+            })
+            .expect_err("the iterator reports the caller's cancellation");
+        assert!(err.is_cancelled(), "the iterator returns a cancellation error");
         Ok(())
     }
 }

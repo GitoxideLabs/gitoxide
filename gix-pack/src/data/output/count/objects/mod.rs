@@ -1,5 +1,5 @@
 use gix_error::Result;
-use std::{cell::RefCell, sync::atomic::AtomicBool};
+use std::cell::RefCell;
 
 use gix_hash::ObjectId;
 use gix_parallel as parallel;
@@ -34,7 +34,7 @@ pub fn objects<Find>(
     db: Find,
     objects_ids: Box<dyn Iterator<Item = Result<ObjectId>> + Send>,
     objects: &dyn gix_utils::progress::Count,
-    should_interrupt: &AtomicBool,
+    should_interrupt: &(dyn Fn() -> bool + Sync),
     Options {
         thread_limit,
         input_object_expansion,
@@ -95,7 +95,7 @@ pub fn objects_unthreaded(
     db: &dyn crate::Find,
     object_ids: &mut dyn Iterator<Item = Result<ObjectId>>,
     objects: &dyn gix_utils::progress::Count,
-    should_interrupt: &AtomicBool,
+    should_interrupt: &dyn Fn() -> bool,
     input_object_expansion: ObjectExpansion,
 ) -> Result<(Vec<output::Count>, Outcome)> {
     let seen_objs = RefCell::new(gix_hashtable::HashSet::default());
@@ -116,10 +116,7 @@ pub fn objects_unthreaded(
 
 mod expand {
     use gix_error::Result;
-    use std::{
-        cell::RefCell,
-        sync::atomic::{AtomicBool, Ordering},
-    };
+    use std::{cell::RefCell, sync::atomic::Ordering};
 
     use gix_error::{ResultExt, bail, cancelled, message};
     use gix_hash::{ObjectId, oid};
@@ -144,7 +141,7 @@ mod expand {
         buf1: &mut Vec<u8>,
         buf2: &mut Vec<u8>,
         objects: &gix_utils::progress::AtomicStep,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &dyn Fn() -> bool,
         allow_pack_lookups: bool,
     ) -> Result<(Vec<output::Count>, Outcome)> {
         use ObjectExpansion::*;
@@ -159,7 +156,7 @@ mod expand {
 
         let stats = &mut outcome;
         for id in oids {
-            if should_interrupt.load(Ordering::Relaxed) {
+            if should_interrupt() {
                 bail!(cancelled("Operation interrupted"));
             }
 

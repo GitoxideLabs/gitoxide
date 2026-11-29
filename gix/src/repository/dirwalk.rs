@@ -1,11 +1,8 @@
-use std::sync::atomic::AtomicBool;
-
 use crate::error::{ResultExt, message};
 use crate::{
     Error, Repository, Result,
     bstr::{BStr, BString},
     dirwalk, is_dir_to_mode,
-    util::OwnedOrStaticAtomicBool,
     worktree::IndexPersistedOrInMemory,
 };
 
@@ -18,8 +15,8 @@ impl Repository {
     }
 
     /// Perform a directory walk configured with `options` under control of the `delegate`. Use `patterns` to
-    /// further filter entries. `should_interrupt` is polled to see if an interrupt is requested, causing an
-    /// error to be returned instead.
+    /// further filter entries. If the delegate's [`should_interrupt()`](gix_dir::walk::Delegate::should_interrupt)
+    /// returns `true`, the walk stops with a cancellation error.
     ///
     /// The `index` is used to determine if entries are tracked, and for excludes and attributes
     /// lookup. Note that items will only count as tracked if they have the [`gix_index::entry::Flags::UPTODATE`]
@@ -36,7 +33,6 @@ impl Repository {
         &self,
         index: &gix_index::State,
         patterns: impl IntoIterator<Item = impl AsRef<BStr>>,
-        should_interrupt: &AtomicBool,
         options: dirwalk::Options,
         delegate: &mut dyn gix_dir::walk::Delegate,
     ) -> Result<dirwalk::Outcome<'_>> {
@@ -87,7 +83,6 @@ impl Repository {
         let (outcome, traversal_root) = gix_dir::walk(
             workdir,
             gix_dir::walk::Context {
-                should_interrupt: Some(should_interrupt),
                 git_dir_realpath: git_dir_realpath.as_ref(),
                 current_dir: self.current_dir(),
                 index,
@@ -119,16 +114,16 @@ impl Repository {
         })
     }
 
-    /// Create an iterator over a running traversal, which stops if the iterator is dropped. All arguments
-    /// are the same as in [`dirwalk()`](Self::dirwalk).
-    ///
-    /// `should_interrupt` should be set to `Default::default()` if it is supposed to be unused.
-    /// Otherwise, it can be created by passing a `&'static AtomicBool`, `&Arc<AtomicBool>` or `Arc<AtomicBool>`.
+    /// Create an iterator over a running traversal, which stops if the iterator is dropped.
+    /// The walk stops with a cancellation error when `should_interrupt` returns `true`.
+    /// Pass `|| false` to run without caller cancellation.
+    /// With `parallel`, the predicate runs in the background worker, whose panics are returned as iteration errors.
     pub fn dirwalk_iter(
         &self,
         index: impl Into<IndexPersistedOrInMemory>,
         patterns: impl IntoIterator<Item = impl Into<BString>>,
-        should_interrupt: OwnedOrStaticAtomicBool,
+        #[cfg(feature = "parallel")] should_interrupt: impl Fn() -> bool + Send + 'static,
+        #[cfg(not(feature = "parallel"))] should_interrupt: impl Fn() -> bool,
         options: dirwalk::Options,
     ) -> Result<dirwalk::Iter> {
         dirwalk::Iter::new(

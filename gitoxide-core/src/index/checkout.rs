@@ -1,7 +1,4 @@
-use std::{
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::path::{Path, PathBuf};
 
 use gix::{
     NestedProgress, Progress, Result,
@@ -20,7 +17,7 @@ pub fn checkout_exclusive(
     repo: Option<PathBuf>,
     mut err: impl std::io::Write,
     mut progress: impl NestedProgress,
-    should_interrupt: &AtomicBool,
+    should_interrupt: &(dyn Fn() -> bool + Sync),
     index::checkout_exclusive::Options {
         index: Options { object_hash, .. },
         empty_files,
@@ -121,7 +118,7 @@ pub fn checkout_exclusive(
         "Created {} {} files{} ({})",
         files_updated,
         if no_repo { "empty" } else { Default::default() },
-        if should_interrupt.load(Ordering::Relaxed) {
+        if should_interrupt() {
             {
                 format!(
                     " of {}",

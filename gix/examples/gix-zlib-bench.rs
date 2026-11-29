@@ -45,7 +45,7 @@ use std::{
 };
 
 use gix::{
-    error::{ErrorExt, Result, ResultExt, bail, message},
+    error::{Result, ResultExt, ThreadResultExt, bail, message},
     hash::ObjectId,
     zlib::{Compression, Inflate, Status, stream::deflate},
 };
@@ -353,12 +353,10 @@ fn measure_parallel<T: Sync, S: Send>(
         // Join every worker even after failure, so panics cannot escape through the scope.
         let results: Vec<_> = handles
             .into_iter()
-            .map(|handle| {
-                handle.and_then(|handle| handle.join().map_err(|_| message("benchmark worker panicked").raise()))
-            })
+            .map(|handle| handle?.join().or_panic_error("benchmark worker"))
             .collect();
         for result in results {
-            bytes += result??;
+            bytes += result?;
         }
         Ok(bytes)
     })?;

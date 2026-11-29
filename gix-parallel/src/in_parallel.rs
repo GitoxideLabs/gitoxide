@@ -189,8 +189,9 @@ where
 ///
 /// * `thread_limit` selects the worker count. `None` or `Some(0)` uses all available logical cores.
 /// * `new_thread_state(worker_index)` creates the state passed to that worker's `consume` calls.
-/// * `consume(item, state, threads_left, should_interrupt)` processes one item. Setting `should_interrupt`
-///   stops workers after their current item. The first error does the same and is returned.
+/// * `consume(item, state, threads_left, should_interrupt, request_stop)` processes one item.
+///   The consumer can poll `should_interrupt` during work or call `request_stop` to stop workers.
+///   Returning an error also stops the workers, and the first consumer error is returned.
 /// * `periodic` runs on a watcher thread. `Some(duration)` schedules its next call after that duration;
 ///   `None` requests an interruption. It may never run if the workers finish first.
 /// * `state_to_rval` converts each worker's state after it stops successfully, including after interruption.
@@ -203,7 +204,7 @@ pub fn in_parallel_with_slice<I, S, R, E>(
     input: &mut [I],
     thread_limit: Option<usize>,
     new_thread_state: impl FnOnce(usize) -> S + Send + Clone,
-    consume: impl FnMut(&mut I, &mut S, &AtomicIsize, &AtomicBool) -> Result<(), E> + Send + Clone,
+    consume: impl FnMut(&mut I, &mut S, &AtomicIsize, &(dyn Fn() -> bool + Sync), &dyn Fn()) -> Result<(), E> + Send + Clone,
     mut periodic: impl FnMut() -> Option<std::time::Duration> + Send,
     state_to_rval: impl FnOnce(S) -> R + Send + Clone,
 ) -> Result<Vec<R>, E>
@@ -215,6 +216,8 @@ where
     let num_threads = num_threads(thread_limit);
     let mut results = Vec::with_capacity(num_threads);
     let stop_everything = &AtomicBool::default();
+    let should_interrupt = || stop_everything.load(Ordering::Relaxed);
+    let request_stop = || stop_everything.store(true, Ordering::Relaxed);
     let a_consumer_failed = &AtomicBool::default();
     let index = &AtomicUsize::default();
     let threads_left = &AtomicIsize::new(num_threads as isize);
@@ -226,7 +229,7 @@ where
                 .spawn_scoped(s, {
                     gix_trace::in_thread(move || {
                         loop {
-                            if stop_everything.load(Ordering::Relaxed) {
+                            if should_interrupt() {
                                 break;
                             }
 
@@ -243,7 +246,7 @@ where
                                 Some(duration) => {
                                     let start = std::time::Instant::now();
                                     loop {
-                                        if stop_everything.load(Ordering::Relaxed) {
+                                        if should_interrupt() {
                                             break;
                                         }
                                         let remaining = duration.saturating_sub(start.elapsed());
@@ -254,7 +257,7 @@ where
                                     }
                                 }
                                 None => {
-                                    stop_everything.store(true, Ordering::Relaxed);
+                                    request_stop();
                                     break;
                                 }
                             }
@@ -293,7 +296,7 @@ where
                                             (x < input_len).then_some(x + 1)
                                         })
                                     {
-                                        if stop_everything.load(Ordering::Relaxed) {
+                                        if should_interrupt() {
                                             break;
                                         }
                                         // SAFETY: our atomic counter for `input_index` is only ever incremented, yielding
@@ -304,12 +307,14 @@ where
                                                 &mut *input.0.add(input_index)
                                             }
                                         };
-                                        if let Err(err) = consume(item, &mut state, threads_left, stop_everything) {
+                                        if let Err(err) =
+                                            consume(item, &mut state, threads_left, &should_interrupt, &request_stop)
+                                        {
                                             // The first consumer to fail is the one that caused the stop - every
                                             // error thereafter is a mere reaction to the stop signal, like a
                                             // bail-out on interrupt, and must not mask the causal error.
                                             let is_cause = !a_consumer_failed.swap(true, Ordering::SeqCst);
-                                            stop_everything.store(true, Ordering::Relaxed);
+                                            request_stop();
                                             return Err((err, is_cause));
                                         }
                                     }
@@ -339,14 +344,14 @@ where
                     }
                     Err(err) => {
                         // a panic happened, stop the world gracefully (even though we panic later)
-                        stop_everything.store(true, Ordering::Relaxed);
+                        request_stop();
                         watcher.unpark();
                         std::panic::resume_unwind(err);
                     }
                 }
             }
 
-            stop_everything.store(true, Ordering::Relaxed);
+            request_stop();
             // Nothing left to watch. Without this the scope blocks until the watcher's own
             // timer expires, adding a whole `periodic()` interval to every call.
             watcher.unpark();

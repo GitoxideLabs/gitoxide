@@ -1,10 +1,6 @@
 use std::{
     io::{BufReader, IsTerminal, stdin},
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
 };
 
 use clap::{CommandFactory, Parser};
@@ -128,15 +124,8 @@ pub fn main() -> Result<()> {
 
     let auto_verbose = !args.no_verbose;
 
-    let should_interrupt = Arc::new(AtomicBool::new(false));
-    #[expect(unsafe_code)]
-    unsafe {
-        // SAFETY: The closure doesn't use mutexes or memory allocation, so it should be safe to call from a signal handler.
-        gix::interrupt::init_handler(1, {
-            let should_interrupt = Arc::clone(&should_interrupt);
-            move || should_interrupt.store(true, Ordering::SeqCst)
-        })?;
-    }
+    gix::interrupt::init_handler_default(1)?;
+    let should_interrupt = gix::interrupt::is_triggered;
 
     match cmd {
         Subcommands::Notify(command) => core::notify::function(
@@ -154,7 +143,7 @@ pub fn main() -> Result<()> {
             },
             std::io::stdout().lock(),
             std::io::stderr().lock(),
-            &should_interrupt,
+            should_interrupt,
         ),
         Subcommands::Watch(command) => {
             let (options, poll_interval) = command.into_options()?;
@@ -165,7 +154,7 @@ pub fn main() -> Result<()> {
                 || repository(Mode::Lenient),
                 std::io::stdout().lock(),
                 std::io::stderr().lock(),
-                &should_interrupt,
+                should_interrupt,
             )
         }
         Subcommands::Fsmonitor(command) => core::repository::fsmonitor::execute(
@@ -173,7 +162,7 @@ pub fn main() -> Result<()> {
             command.into_command(),
             config,
             std::io::stdout().lock(),
-            &should_interrupt,
+            should_interrupt,
         ),
         #[cfg(feature = "tix")]
         Subcommands::Tix(command) => command.run_as(
@@ -924,7 +913,7 @@ pub fn main() -> Result<()> {
                             core::pack::receive::Context {
                                 thread_limit,
                                 format,
-                                should_interrupt,
+                                should_interrupt: &should_interrupt,
                                 out,
                                 object_hash,
                             },
@@ -952,7 +941,7 @@ pub fn main() -> Result<()> {
                             delete_pack,
                             sink_compress,
                             verify,
-                            should_interrupt,
+                            should_interrupt: Some(&should_interrupt),
                             object_hash,
                         },
                     )
@@ -1080,7 +1069,7 @@ pub fn main() -> Result<()> {
                                     format,
                                     out,
                                     object_hash,
-                                    should_interrupt: &gix::interrupt::IS_INTERRUPTED,
+                                    should_interrupt,
                                 },
                             )
                         },

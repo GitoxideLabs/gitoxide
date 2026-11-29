@@ -4,7 +4,7 @@ use gix::{
     Count, NestedProgress, Progress, Result,
     actor::{Identity, IdentityRef},
     bstr::{BStr, ByteSlice},
-    error::{ResultExt, bail, message},
+    error::{ResultExt, ThreadResultExt, bail, message},
     prelude::*,
     progress,
 };
@@ -178,7 +178,7 @@ where
                 Ok(out)
             }));
 
-            let (stats_progresses, stats_counters) = if needs_stats {
+            let (mut stats_progresses, stats_counters) = if needs_stats {
                 {
                     let mut sp = progress.add_child("extract stats");
                     sp.init(None, progress::count("commits"));
@@ -222,74 +222,87 @@ where
             let mut chunk = Vec::with_capacity(CHUNK_SIZE);
             let mut commit_iter = commit_id.ancestors(&repo.objects);
             let mut is_shallow = false;
-            while let Some(c) = commit_iter.next() {
-                progress.inc();
-                if gix::interrupt::is_triggered() {
-                    bail!(gix::error::cancelled("Cancelled by user"));
-                }
-                match c {
-                    Ok(c) => {
-                        tx.send((commit_idx, commit_iter.commit_data().to_owned())).ok();
-                        let tree_delta_info = tx_tree_id.as_ref().and_then(|tx| {
-                            let mut parents = c.parent_ids.into_iter();
-                            parents
-                                .next()
-                                .map(|first_parent| (tx, Some(first_parent), c.id.to_owned()))
-                                .filter(|_| {
-                                    if parents.next().is_some() {
-                                        skipped_merge_commits += 1;
-                                        false
-                                    } else {
-                                        true
-                                    }
-                                })
-                        });
-                        if let Some((tx_tree, first_parent, commit)) = tree_delta_info {
-                            if chunk.len() == CHUNK_SIZE {
-                                tx_tree
-                                    .send(std::mem::replace(&mut chunk, Vec::with_capacity(CHUNK_SIZE)))
-                                    .ok();
-                            } else {
-                                chunk.push((commit_idx, first_parent, commit));
+            let traversal_result = (|| -> Result<()> {
+                while let Some(c) = commit_iter.next() {
+                    progress.inc();
+                    if gix::interrupt::is_triggered() {
+                        bail!(gix::error::cancelled("Cancelled by user"));
+                    }
+                    match c {
+                        Ok(c) => {
+                            tx.send((commit_idx, commit_iter.commit_data().to_owned())).ok();
+                            let tree_delta_info = tx_tree_id.as_ref().and_then(|tx| {
+                                let mut parents = c.parent_ids.into_iter();
+                                parents
+                                    .next()
+                                    .map(|first_parent| (tx, Some(first_parent), c.id.to_owned()))
+                                    .filter(|_| {
+                                        if parents.next().is_some() {
+                                            skipped_merge_commits += 1;
+                                            false
+                                        } else {
+                                            true
+                                        }
+                                    })
+                            });
+                            if let Some((tx_tree, first_parent, commit)) = tree_delta_info {
+                                if chunk.len() == CHUNK_SIZE {
+                                    tx_tree
+                                        .send(std::mem::replace(&mut chunk, Vec::with_capacity(CHUNK_SIZE)))
+                                        .ok();
+                                } else {
+                                    chunk.push((commit_idx, first_parent, commit));
+                                }
                             }
+                            commit_idx += 1;
                         }
-                        commit_idx += 1;
+                        Err(err) if err.is_not_found() => {
+                            is_shallow = true;
+                            break;
+                        }
+                        Err(err) => return Err(err),
                     }
-                    Err(err) if err.is_not_found() => {
-                        is_shallow = true;
-                        break;
-                    }
-                    Err(err) => return Err(err),
+                }
+                if let Some(tx) = &tx_tree_id {
+                    tx.send(chunk).ok();
+                }
+                Ok(())
+            })();
+            drop(tx_tree_id);
+            drop(tx);
+            if traversal_result.is_ok() {
+                progress.show_throughput(start);
+                if let Some((stat_progress, ..)) = stats_progresses.as_mut() {
+                    stat_progress.set_max(Some(commit_idx as usize - skipped_merge_commits));
                 }
             }
-            if let Some(tx) = tx_tree_id {
-                tx.send(chunk).ok();
-            }
-            drop(tx);
-            progress.show_throughput(start);
             drop(progress);
 
-            let stats_by_commit_idx = match stats_progresses {
-                Some((mut stat_progress, change_progress, line_progress)) => {
-                    stat_progress.set_max(Some(commit_idx as usize - skipped_merge_commits));
-                    let mut stats = Vec::new();
-                    for handle in stat_threads {
-                        stats.extend(handle.join().expect("no panic")?);
-                        if gix::interrupt::is_triggered() {
-                            bail!(gix::error::cancelled("Cancelled by user"));
-                        }
+            // Drain all joins before returning, even if traversal or an earlier worker failed.
+            let mut stats: Result<_> = Ok(Vec::new());
+            for handle in stat_threads {
+                let result = handle.join().or_panic_error("hours statistics worker");
+                stats = stats.and_then(|mut stats| {
+                    stats.extend(result?);
+                    if gix::interrupt::is_triggered() {
+                        bail!(gix::error::cancelled("Cancelled by user"));
                     }
-                    stats.sort_by_key(|t| t.0);
-                    stat_progress.show_throughput(start);
-                    change_progress.show_throughput(start);
-                    line_progress.show_throughput(start);
-                    stats
-                }
-                None => Vec::new(),
-            };
+                    Ok(stats)
+                });
+            }
+            let signatures = extract_signatures.join().or_panic_error("hours signature worker");
+
+            traversal_result?;
+            let mut stats_by_commit_idx = stats?;
+            if let Some((stat_progress, change_progress, line_progress)) = stats_progresses {
+                stats_by_commit_idx.sort_by_key(|t| t.0);
+                stat_progress.show_throughput(start);
+                change_progress.show_throughput(start);
+                line_progress.show_throughput(start);
+            }
 
             Ok((
-                extract_signatures.join().expect("no panic")?,
+                signatures?,
                 stats_by_commit_idx,
                 is_shallow,
                 skipped_merge_commits,

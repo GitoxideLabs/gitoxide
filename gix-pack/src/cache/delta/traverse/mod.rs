@@ -1,5 +1,5 @@
 use gix_error::Result;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use gix_error::bail;
 use gix_parallel as threading;
@@ -49,7 +49,7 @@ pub struct Options<'a, 's> {
     /// the number of available logical cores.
     pub thread_limit: Option<usize>,
     /// Abort the operation if the value is `true`.
-    pub should_interrupt: &'a AtomicBool,
+    pub should_interrupt: &'a (dyn Fn() -> bool + Sync),
     /// specifies what kind of hashes we expect to be stored in oid-delta entries, which is viable to decoding them
     /// with the correct size.
     pub object_hash: gix_hash::Kind,

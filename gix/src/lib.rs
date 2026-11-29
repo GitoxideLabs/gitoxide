@@ -237,8 +237,6 @@ pub mod repository;
 #[cfg(feature = "attributes")]
 pub mod submodule;
 pub mod tag;
-#[cfg(any(feature = "dirwalk", feature = "status"))]
-pub(crate) mod util;
 
 ///
 pub mod progress;

@@ -130,7 +130,7 @@ including feature selection and matching inventories in both formats.
        control of the name to the caller. However, call `.init(…)` to configure the iteration.
      * and when calling `add_child(…)` don't use the parent progress instance for anything else.
 * **interruption of long-running operations**
-  * Use `gix_utils::interrupt::*` to implement cooperative interruption by polling the operation's interrupt flag.
+  * Use `gix_utils::interrupt::*` to implement cooperative interruption by calling the operation's cancellation predicate.
   * The process-global `gix::interrupt::trigger()` flag affects only operations that explicitly poll it. Reset it with
     `gix::interrupt::reset()` only after the affected work has finished, not after an arbitrary delay.
   * **this is a must if…**

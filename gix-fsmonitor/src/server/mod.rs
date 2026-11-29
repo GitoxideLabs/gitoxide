@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gix_error::{ErrorExt, Result, ResultExt, bail, message};
+use gix_error::{Result, ResultExt, ThreadResultExt, bail, message};
 use gix_notify::{Batch, Budget, Event, Fence, PathKind, SynchronizeError, Watch, Watcher};
 use gix_parallel::OwnShared;
 
@@ -233,9 +233,7 @@ impl Handle {
 
     fn join(&mut self) -> Result<()> {
         match self.worker.take() {
-            Some(worker) => worker
-                .join()
-                .map_err(|_| message("filesystem monitor thread panicked").raise())?,
+            Some(worker) => worker.join().or_panic_error("filesystem monitor thread"),
             None => Ok(()),
         }
     }
@@ -299,7 +297,13 @@ fn spawn_with_source<S: EventSource + 'static>(
             ready
                 .send(monitor.layout.endpoint.clone())
                 .or_raise(|| message("reporting filesystem monitor readiness"))?;
-            run(listener, monitor, &stop, options, &worker_wake)
+            run(
+                listener,
+                monitor,
+                || stop.load(Ordering::Relaxed),
+                options,
+                &worker_wake,
+            )
         }))
         .or_raise(|| message("starting the filesystem monitor thread"))?;
     let mut handle = Handle {
@@ -546,12 +550,12 @@ mod state;
 fn run<S: EventSource>(
     mut listener: transport::Listener,
     mut monitor: Monitor<S>,
-    shutdown: &AtomicBool,
+    mut should_stop: impl FnMut() -> bool,
     options: Options,
     wake: &transport::Wake,
 ) -> Result<()> {
     let mut last_activity = Instant::now();
-    while !shutdown.load(Ordering::Relaxed) {
+    while !should_stop() {
         let more = monitor.maintenance(Instant::now());
         if monitor.root_lost || !listener.owns_endpoint() {
             bail!(message(

@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use gix_error::{Class, Error, ErrorExt, Result, ResultExt, message};
+use gix_error::{Class, Error, ErrorExt, Result, ResultExt, ThreadResultExt, message};
 use gix_utils::io::pipe;
 use parking_lot::Mutex;
 
@@ -289,8 +289,8 @@ impl Remote {
             .take()
             .expect("thread handle present")
             .join()
-            .expect("handler thread should never panic")
-            .expect_err("something should have gone wrong with curl (we join on error only)");
+            .or_panic_error("reqwest HTTP worker")
+            .expect_err("the HTTP worker is joined only after a failure");
         let config = std::mem::take(&mut self.config);
         *self = Remote::default();
         self.config = config;

@@ -1,7 +1,4 @@
-use std::{
-    path::Path,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::path::Path;
 
 use gix_error::{Result, ResultExt, bail, message, validation};
 use gix_fs::SharedPermissions;
@@ -18,12 +15,15 @@ use crate::transport::client::blocking_io::{ExtendedBufRead, HandleProgress, Tra
 
 /// Perform one fetch operation, relying on a `transport`.
 /// `negotiate` is used to run the negotiation of objects that should be contained in the pack, *if* one is to be received.
-/// `progress` and `should_interrupt` is passed to all potentially long-running parts of the operation.
+/// `progress` reports the operation's progress, and `should_interrupt` returns `true` to request cancellation.
 ///
-/// `consume_pack(pack_read, progress, interrupt) -> bool` is always called to consume all bytes that are sent by the server, returning `true` if we should assure the pack is read to the end,
-/// or `false` to do nothing. Dropping the reader without reading to EOF (i.e. returning `false`) is an offense to the server, and
-/// `transport` won't be in the correct state to perform additional operations, or indicate the end of operation.
-/// Note that the passed reader blocking as the pack-writing is blocking as well.
+/// `consume_pack(pack_read, progress, should_interrupt) -> Result<bool>` reads the pack sent by the server.
+/// It receives a blocking reader, even in an async fetch, and can poll the same `should_interrupt` predicate
+/// to stop pack processing early.
+///
+/// The return value controls whether `fetch` drains the stream after the callback: `Ok(true)` lets `fetch`
+/// read any remaining bytes and the final flush packet, while `Ok(false)` skips draining. Leaving unread
+/// data in the stream can prevent `transport` from performing more operations or ending the interaction cleanly.
 ///
 /// The `Context` and `Options` further define parts of this `fetch` operation.
 ///
@@ -41,9 +41,13 @@ use crate::transport::client::blocking_io::{ExtendedBufRead, HandleProgress, Tra
 #[crate::bisync::bisync]
 pub async fn fetch<P, T>(
     negotiate: &mut impl Negotiate,
-    consume_pack: impl FnOnce(&mut dyn std::io::BufRead, &mut dyn DynNestedProgress, &AtomicBool) -> Result<bool>,
+    consume_pack: impl FnOnce(
+        &mut dyn std::io::BufRead,
+        &mut dyn DynNestedProgress,
+        &(dyn Fn() -> bool + Sync),
+    ) -> Result<bool>,
     mut progress: P,
-    should_interrupt: &AtomicBool,
+    should_interrupt: &(dyn Fn() -> bool + Sync),
     Context {
         handshake,
         transport,
@@ -118,7 +122,7 @@ where
                 let _round = gix_trace::detail!("negotiate round", round = rounds.len() + 1);
                 progress.step();
                 progress.set_name(format!("negotiate (round {})", rounds.len() + 1));
-                if should_interrupt.load(Ordering::Relaxed) {
+                if should_interrupt() {
                     bail!(
                         "We were unable to figure out what objects the server should send after {} round(s)"
                             .cancelled(),
@@ -228,9 +232,9 @@ where
 #[crate::bisync::only_async]
 fn consume_received_pack<R>(
     reader: R,
-    consume: impl FnOnce(&mut dyn std::io::BufRead, &mut dyn DynNestedProgress, &AtomicBool) -> Result<bool>,
+    consume: impl FnOnce(&mut dyn std::io::BufRead, &mut dyn DynNestedProgress, &(dyn Fn() -> bool + Sync)) -> Result<bool>,
     progress: &mut dyn DynNestedProgress,
-    should_interrupt: &AtomicBool,
+    should_interrupt: &(dyn Fn() -> bool + Sync),
 ) -> Result<(R, bool)>
 where
     R: crate::futures_io::AsyncBufRead + Unpin,
@@ -244,9 +248,9 @@ where
 #[crate::bisync::only_sync]
 fn consume_received_pack<R>(
     mut reader: R,
-    consume: impl FnOnce(&mut dyn std::io::BufRead, &mut dyn DynNestedProgress, &AtomicBool) -> Result<bool>,
+    consume: impl FnOnce(&mut dyn std::io::BufRead, &mut dyn DynNestedProgress, &(dyn Fn() -> bool + Sync)) -> Result<bool>,
     progress: &mut dyn DynNestedProgress,
-    should_interrupt: &AtomicBool,
+    should_interrupt: &(dyn Fn() -> bool + Sync),
 ) -> Result<(R, bool)>
 where
     R: std::io::BufRead,
@@ -334,13 +338,13 @@ fn add_shallow_args(
 fn setup_remote_progress<'a>(
     progress: &mut dyn gix_utils::progress::DynNestedProgress,
     reader: &mut Box<dyn ExtendedBufRead<'a> + Unpin + 'a>,
-    should_interrupt: &'a AtomicBool,
+    should_interrupt: &'a (dyn Fn() -> bool + Sync),
 ) {
     reader.set_progress_handler(Some(Box::new({
         let mut remote_progress = progress.add_child_with_id("remote".to_string(), ProgressId::RemoteProgress.into());
         move |is_err: bool, data: &[u8]| {
             crate::RemoteProgress::translate_to_progress(is_err, data, &mut remote_progress);
-            if should_interrupt.load(Ordering::Relaxed) {
+            if should_interrupt() {
                 std::ops::ControlFlow::Break(())
             } else {
                 std::ops::ControlFlow::Continue(())

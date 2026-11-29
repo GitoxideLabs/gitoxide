@@ -2,7 +2,6 @@ use std::{
     cmp::Ordering as CmpOrdering,
     collections::{BTreeSet, HashMap, HashSet},
     ffi::OsString,
-    sync::atomic::{AtomicBool, Ordering},
 };
 
 use gix::{
@@ -1220,7 +1219,7 @@ pub(crate) fn load(
     hidden_revisions: &[OsString],
     include_worktrees: bool,
     authors: &SharedAuthors,
-    cancelled: &AtomicBool,
+    mut should_interrupt: impl FnMut() -> bool,
     mut emit: impl FnMut(Event) -> bool,
 ) -> Result<()> {
     let refs = snapshot(repo, revisions, hidden_revisions, include_worktrees)?;
@@ -1248,7 +1247,7 @@ pub(crate) fn load(
         let mut authors = gix::parallel::lock(authors);
         let mut buf = Vec::new();
         for &id in &hidden_tips {
-            if cancelled.load(Ordering::Relaxed) {
+            if should_interrupt() {
                 emit(Event::Cancelled);
                 return Ok(());
             }
@@ -1309,7 +1308,7 @@ pub(crate) fn load(
     let mut connected = Vec::new();
     let mut connected_seen = HashSet::new();
     while let Some((_time, index)) = queue.pop() {
-        if cancelled.load(Ordering::Relaxed) {
+        if should_interrupt() {
             emit(Event::Cancelled);
             return Ok(());
         }
@@ -1468,7 +1467,7 @@ pub(crate) fn load(
         let mut attributions = Vec::new();
         let mut authors = gix::parallel::lock(authors);
         for id in connected {
-            if cancelled.load(Ordering::Relaxed) {
+            if should_interrupt() {
                 emit(Event::Cancelled);
                 return Ok(());
             }
@@ -2448,7 +2447,7 @@ mod tests {
             &hidden_revisions.iter().map(OsString::from).collect::<Vec<_>>(),
             false,
             &authors,
-            &AtomicBool::new(false),
+            || false,
             |event| {
                 events.push(event);
                 true
@@ -3955,10 +3954,18 @@ mod tests {
         let mut cancelled = Vec::new();
         let authors = gix::parallel::OwnShared::new(gix::parallel::Mutable::new(Authors::default()));
         let repo = crate::test_repository::open(&fixture)?;
-        load(&repo, &[], &[], false, &authors, &AtomicBool::new(true), |event| {
-            cancelled.push(event);
-            true
-        })?;
+        load(
+            &repo,
+            &[],
+            &[],
+            false,
+            &authors,
+            || true,
+            |event| {
+                cancelled.push(event);
+                true
+            },
+        )?;
         assert!(
             matches!(cancelled.as_slice(), [Event::Decorations(_), Event::Cancelled]),
             "cancellation preserves decorations and stops before commits"

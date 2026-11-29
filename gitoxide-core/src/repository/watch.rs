@@ -1,6 +1,5 @@
 use std::{
     io::Write,
-    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -20,7 +19,7 @@ pub fn function(
     mut opener: impl FnMut() -> Result<Repository>,
     mut out: impl Write,
     mut err: impl Write,
-    should_interrupt: &AtomicBool,
+    mut should_interrupt: impl FnMut() -> bool,
 ) -> Result<()> {
     if poll_interval.is_zero() {
         bail!(validation("the maximum idle wait must be positive"));
@@ -38,7 +37,7 @@ pub fn function(
 
     let started = Instant::now();
     let mut inventory = Inventory::default();
-    while !should_interrupt.load(Ordering::Relaxed) {
+    while !should_interrupt() {
         let outcome = monitor.service(Instant::now(), &mut opener);
         if inventory.update(monitor.layout(), monitor.other_worktrees()) {
             writeln!(

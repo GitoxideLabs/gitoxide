@@ -1,7 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ffi::OsString,
-    sync::atomic::AtomicBool,
 };
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
@@ -1570,7 +1569,7 @@ pub(crate) fn render_full(
         hidden,
         true,
         &authors,
-        &AtomicBool::new(false),
+        || false,
         |event| {
             if let crate::history::Event::Complete(value) = event {
                 graph = Some(value);
@@ -2565,7 +2564,6 @@ mod tests {
         let main = crate::test_repository::open(fixture.path())?;
         let commit_id = main.rev_parse_single("main~2")?.detach();
         let remembered_commit_id = main.head_id()?.detach();
-        let interrupt = AtomicBool::default();
         let checkouts = fixture.path().join("checkouts");
         std::fs::create_dir(&checkouts)?;
         let git = |path: &std::path::Path, args: &[&str]| -> gix_testtools::Result {
@@ -2582,7 +2580,7 @@ mod tests {
                 checkouts.join(name),
                 gix::worktree::add::Head::Detached(commit_id),
                 gix::progress::Discard,
-                &interrupt,
+                &|| false,
             )?;
         }
         git(fixture.path(), &["switch", "--detach", &commit_id.to_string()])?;

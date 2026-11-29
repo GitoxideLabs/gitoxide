@@ -1,3 +1,5 @@
+use std::{ops::ControlFlow, path::Path};
+
 use bstr::ByteSlice;
 use gix_diff::{blob::pipeline::WorktreeRoots, rewrites::CopySource};
 use gix_status::{
@@ -250,6 +252,136 @@ fn changed_and_untracked() {
     );
 }
 
+#[test]
+fn cancelled_rewrite_scan_retains_tracked_file_failure() -> gix_testtools::TestResult {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use gix_error::{bail, message};
+    use gix_status::index_as_worktree::traits::{CompareBlobs, ReadData};
+
+    #[derive(Clone)]
+    struct CancelAndFail<'a> {
+        interrupt: &'a AtomicBool,
+        panics: bool,
+    }
+
+    impl CompareBlobs for CancelAndFail<'_> {
+        type Output = ();
+
+        fn compare_blobs<'a, 'b>(
+            &mut self,
+            _: &gix_index::Entry,
+            _: u64,
+            _: impl ReadData<'a>,
+            _: &mut Vec<u8>,
+        ) -> gix_error::Result<Option<()>> {
+            self.interrupt.store(true, Ordering::Relaxed);
+            if self.panics {
+                panic!("tracked file comparison panicked");
+            }
+            bail!(message("tracked file comparison failed"));
+        }
+    }
+
+    for (panics, expected) in [
+        (false, "tracked file comparison failed"),
+        (
+            true,
+            "Tracked-file status worker panicked: tracked file comparison panicked",
+        ),
+    ] {
+        let err = with_sorted_fixture(
+            "status_many.sh",
+            "changed-and-untracked",
+            &["executable"],
+            Some(Default::default()),
+            None,
+            Fixture::ReadOnly,
+            |index, worktree, objects, context, mut options| {
+                let interrupt = AtomicBool::new(false);
+                // Panic in the status worker itself rather than in one of its chunk workers.
+                options.tracked_file_modifications.thread_limit = Some(1);
+                index_as_worktree_with_renames(
+                    index,
+                    worktree,
+                    &mut Recorder::default(),
+                    CancelAndFail {
+                        interrupt: &interrupt,
+                        panics,
+                    },
+                    crate::index_as_worktree::SubmoduleStatusMock { dirty: false },
+                    objects,
+                    &mut gix_utils::progress::Discard,
+                    context,
+                    || interrupt.load(Ordering::Relaxed),
+                    options,
+                )
+            },
+        )
+        .expect_err("the tracked file comparison requested cancellation and failed");
+        assert!(err.is_cancelled(), "expected cancellation, got {err:?}");
+        assert!(
+            err.iter_errors().any(|cause| cause.to_string() == expected),
+            "cancellation retains the tracked file worker failure: {err:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn visitor_can_stop_streamed_and_sorted_emission() {
+    struct StopAfterFirst(usize);
+
+    impl<'index> index_as_worktree_with_renames::VisitEntry<'index> for StopAfterFirst {
+        type ContentChange = ();
+        type SubmoduleStatus = ();
+
+        fn visit_entry(&mut self, _: Entry<'index, (), ()>) -> ControlFlow<()> {
+            self.0 += 1;
+            ControlFlow::Break(())
+        }
+    }
+
+    for rewrites in [None, Some(Default::default())] {
+        for sorting in [None, Some(Sorting::ByPathCaseSensitive)] {
+            with_sorted_fixture(
+                "status_many.sh",
+                "changed-and-untracked",
+                &[],
+                rewrites,
+                Some(Default::default()),
+                Fixture::ReadOnly,
+                |index, worktree, objects, context, mut options| {
+                    let mut collector = StopAfterFirst(0);
+                    options.sorting = sorting;
+                    let result = index_as_worktree_with_renames(
+                        index,
+                        worktree,
+                        &mut collector,
+                        FastEq,
+                        crate::index_as_worktree::SubmoduleStatusMock { dirty: false },
+                        objects,
+                        &mut gix_utils::progress::Discard,
+                        context,
+                        || false,
+                        options,
+                    );
+                    assert_eq!(
+                        collector.0,
+                        1,
+                        "the visitor stops emission (sorting={sorting:?}, rewrites={})",
+                        rewrites.is_some()
+                    );
+                    assert!(
+                        result.expect_err("the collector requested shutdown").is_cancelled(),
+                        "stopping emission returns a cancellation error"
+                    );
+                },
+            );
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn unreadable_untracked() {
@@ -337,16 +469,52 @@ fn fixture_filtered_detailed(
     dirwalk: Option<gix_dir::walk::Options>,
     fixture: Fixture,
 ) -> Outcome {
-    fn cleanup(mut out: Outcome) -> Outcome {
-        out.tracked_file_modification.worktree_bytes = 0;
-        out.tracked_file_modification.worktree_files_read = 0;
-        out.tracked_file_modification.entries_to_update = 0;
-        out.tracked_file_modification.racy_clean = 0;
-        out
-    }
+    with_sorted_fixture(
+        script,
+        subdir,
+        pathspecs,
+        rewrites,
+        dirwalk,
+        fixture,
+        |index, worktree, objects, context, options| {
+            let mut recorder = Recorder::default();
+            let mut outcome = index_as_worktree_with_renames(
+                index,
+                worktree,
+                &mut recorder,
+                FastEq,
+                crate::index_as_worktree::SubmoduleStatusMock { dirty: false },
+                objects,
+                &mut gix_utils::progress::Discard,
+                context,
+                || false,
+                options,
+            )
+            .expect("the sorted fixture scan succeeds");
 
+            let actual = records_to_expectations(&recorder.records);
+            assert_eq!(actual, expected);
+            assert_summary(&recorder.records, expected);
+            outcome.tracked_file_modification.worktree_bytes = 0;
+            outcome.tracked_file_modification.worktree_files_read = 0;
+            outcome.tracked_file_modification.entries_to_update = 0;
+            outcome.tracked_file_modification.racy_clean = 0;
+            outcome
+        },
+    )
+}
+
+fn with_sorted_fixture<T>(
+    script: &str,
+    subdir: &str,
+    pathspecs: &[&str],
+    rewrites: Option<gix_diff::Rewrites>,
+    dirwalk: Option<gix_dir::walk::Options>,
+    fixture: Fixture,
+    run: impl FnOnce(&gix_index::State, &Path, gix_odb::HandleArc, Context<'_>, Options<'_>) -> T,
+) -> T {
     let mut filter_process = None;
-    let (worktree, _tmp) = match fixture {
+    let (worktree, tmp) = match fixture {
         Fixture::ReadOnly => {
             let dir = fixture_path(script).join(subdir);
             (dir, None::<gix_testtools::tempfile::TempDir>)
@@ -389,7 +557,11 @@ fn fixture_filtered_detailed(
         &index,
         index.path_backing(),
     );
-    let capabilities = gix_fs::Capabilities::probe(&git_dir);
+    let capabilities = if tmp.is_some() {
+        gix_fs::Capabilities::probe(&git_dir)
+    } else {
+        gix_fs::Capabilities::default()
+    };
     let mut filter = gix_filter::Pipeline::new(Default::default(), object_hash, Default::default());
     if let Some(process) = filter_process {
         filter.driver_state_mut().context.worktree_dir = Some(worktree.clone());
@@ -424,7 +596,6 @@ fn fixture_filtered_detailed(
     let context = Context {
         pathspec: search,
         resource_cache,
-        should_interrupt: &Default::default(),
         dirwalk: DirwalkContext {
             git_dir_realpath: &git_dir_real,
             current_dir: &cwd,
@@ -443,25 +614,13 @@ fn fixture_filtered_detailed(
         rewrites,
     };
 
-    let mut recorder = Recorder::default();
-    let objects = crate::odb_at(&git_dir, object_hash);
-    let outcome = index_as_worktree_with_renames(
+    run(
         &index,
         &worktree,
-        &mut recorder,
-        FastEq,
-        crate::index_as_worktree::SubmoduleStatusMock { dirty: false },
-        objects,
-        &mut gix_utils::progress::Discard,
+        crate::odb_at(&git_dir, object_hash),
         context,
         options,
     )
-    .unwrap();
-
-    let actual = records_to_expectations(&recorder.records);
-    assert_eq!(actual, expected);
-    assert_summary(&recorder.records, expected);
-    cleanup(outcome)
 }
 
 fn assert_summary(entries: &[Entry<(), ()>], expected: &[Expectation]) {

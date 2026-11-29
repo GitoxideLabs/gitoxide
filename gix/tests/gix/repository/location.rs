@@ -276,7 +276,7 @@ fn linked_worktree_paths_are_anchored_independently() -> TestResult {
         source.current_dir().join("linked"),
         gix::worktree::add::Head::Detached(commit_id),
         gix::progress::Discard,
-        &std::sync::atomic::AtomicBool::default(),
+        &|| false,
     )?;
     let mut linked = gix::open_opts(".git/worktrees/linked", crate::restricted())?;
     let original_paths = Paths::of(&linked);

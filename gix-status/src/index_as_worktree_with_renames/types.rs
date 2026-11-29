@@ -1,4 +1,4 @@
-use std::sync::atomic::AtomicBool;
+use std::ops::ControlFlow;
 
 use bstr::{BStr, ByteSlice};
 
@@ -293,7 +293,7 @@ pub struct Options<'a> {
     pub rewrites: Option<gix_diff::Rewrites>,
 }
 
-/// The context for [index_as_worktree_with_renames()`](crate::index_as_worktree_with_renames()).
+/// The context for [`index_as_worktree_with_renames()`](crate::index_as_worktree_with_renames()).
 pub struct Context<'a> {
     /// The pathspec to limit the amount of paths that are checked. Can be empty to allow all paths.
     ///
@@ -317,8 +317,6 @@ pub struct Context<'a> {
     ///       It is needed to potentially refresh the index with data read from the worktree, which needs to be converted back
     ///       to the form stored in Git.
     pub resource_cache: gix_diff::blob::Platform,
-    /// A flag to query to learn if cancellation is requested.
-    pub should_interrupt: &'a AtomicBool,
     /// The context for the directory walk.
     pub dirwalk: DirwalkContext<'a>,
 }
@@ -350,5 +348,8 @@ pub trait VisitEntry<'a> {
     type SubmoduleStatus;
     /// Observe the `status` of `entry` at the repository-relative `rela_path` at `entry_index`
     /// (for accessing `entry` and surrounding in the complete list of `entries`).
-    fn visit_entry(&mut self, entry: Entry<'a, Self::ContentChange, Self::SubmoduleStatus>);
+    ///
+    /// Return [`ControlFlow::Break`] to stop the scan and discard any remaining output. The operation
+    /// returns a cancellation error.
+    fn visit_entry(&mut self, entry: Entry<'a, Self::ContentChange, Self::SubmoduleStatus>) -> ControlFlow<()>;
 }

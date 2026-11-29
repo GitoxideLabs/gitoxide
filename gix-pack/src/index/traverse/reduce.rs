@@ -1,7 +1,4 @@
-use std::{
-    sync::atomic::{AtomicBool, Ordering},
-    time::Instant,
-};
+use std::time::Instant;
 
 use gix_error::{Result, bail, cancelled};
 use gix_parallel as parallel;
@@ -31,7 +28,7 @@ pub struct Reducer<'a, P> {
     then: Instant,
     entries_seen: usize,
     stats: traverse::Statistics,
-    should_interrupt: &'a AtomicBool,
+    should_interrupt: &'a dyn Fn() -> bool,
 }
 
 impl<'a, P> Reducer<'a, P>
@@ -41,7 +38,7 @@ where
     pub fn from_progress(
         progress: OwnShared<Mutable<P>>,
         pack_data_len_in_bytes: usize,
-        should_interrupt: &'a AtomicBool,
+        should_interrupt: &'a dyn Fn() -> bool,
     ) -> Self {
         let stats = traverse::Statistics {
             pack_size: pack_data_len_in_bytes as u64,
@@ -92,7 +89,7 @@ where
         add_decode_result(&mut self.stats.average, chunk_total);
         lock(&self.progress).set(self.entries_seen);
 
-        if self.should_interrupt.load(Ordering::SeqCst) {
+        if (self.should_interrupt)() {
             bail!(cancelled("Interrupted"));
         }
         Ok(())

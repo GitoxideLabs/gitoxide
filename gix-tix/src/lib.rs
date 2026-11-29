@@ -1168,7 +1168,7 @@ fn event_loop(
     }
     let authors = gix::parallel::OwnShared::new(gix::parallel::Mutable::new(Authors::default()));
     let initial_history_is_bare = repository_is_bare;
-    let (cancelled, receiver) = start_history(
+    let (cancel_history, receiver) = start_history(
         repository,
         &revisions,
         if show_hidden { &[] } else { &hide },
@@ -2545,7 +2545,7 @@ fn event_loop(
                     }
                     WorktrunkInput::Cancel { force: false } if disarm_only => {}
                     WorktrunkInput::Cancel { force } if force || background_task.is_none() => {
-                        cancelled.store(true, Ordering::Relaxed);
+                        cancel_history();
                         return Ok(EventLoopExit::Quit(None));
                     }
                     WorktrunkInput::Cancel { .. } => {
@@ -2705,7 +2705,7 @@ fn event_loop(
                             urgent = true;
                             continue;
                         };
-                        cancelled.store(true, Ordering::Relaxed);
+                        cancel_history();
                         return Ok(EventLoopExit::Promote(path));
                     }
                     WorktrunkInput::Promote if switching_blocked => {
@@ -2716,7 +2716,7 @@ fn event_loop(
                             .selected_path()
                             .ok_or_raise(|| message("worktree selection disappeared"))?
                             .to_owned();
-                        cancelled.store(true, Ordering::Relaxed);
+                        cancel_history();
                         return Ok(EventLoopExit::Promote(path));
                     }
                 }
@@ -3589,7 +3589,7 @@ fn event_loop(
                 app.cancel_held_prefix();
             }
             match effect {
-                Effect::Cancel => cancelled.store(true, Ordering::Relaxed),
+                Effect::Cancel => cancel_history(),
                 direction @ (Effect::Undo | Effect::Redo) => {
                     let undoing = matches!(direction, Effect::Undo);
                     fill_repository.retain = false;
@@ -5075,7 +5075,7 @@ fn fetch_remote(
     phase.set(15);
     phase.set_name("remote enumeration");
     fetch
-        .receive(&mut progress, &AtomicBool::default())
+        .receive(&mut progress, &|| false)
         .or_raise(|| message!("could not fetch from {remote_name}"))?;
     phase.set(95);
     phase.set_name("finalizing refs");
@@ -5303,7 +5303,7 @@ fn start_history(
     hidden_revisions: &[OsString],
     include_worktrees: bool,
     authors: SharedAuthors,
-) -> (Arc<AtomicBool>, mpsc::Receiver<Result<Event>>) {
+) -> (impl Fn() + use<>, mpsc::Receiver<Result<Event>>) {
     let cancelled = Arc::new(AtomicBool::new(false));
     let worker_cancelled = Arc::clone(&cancelled);
     let (sender, receiver) = mpsc::channel();
@@ -5318,14 +5318,14 @@ fn start_history(
             &hidden_revisions,
             include_worktrees,
             &authors,
-            &worker_cancelled,
+            || worker_cancelled.load(Ordering::Relaxed),
             |event| sender.send(Ok(event)).is_ok(),
         );
         if let Err(err) = result {
             let _ = sender.send(Err(err));
         }
     }));
-    (cancelled, receiver)
+    (move || cancelled.store(true, Ordering::Relaxed), receiver)
 }
 
 fn start_worktree_metadata(
@@ -10939,7 +10939,7 @@ mod tests {
             &[],
             false,
             &authors,
-            &AtomicBool::new(false),
+            || false,
             |event| {
                 if let Event::Complete(value) = event {
                     graph = Some(value);
@@ -11012,7 +11012,7 @@ mod tests {
             &[],
             false,
             &authors,
-            &AtomicBool::new(false),
+            || false,
             |event| {
                 if let Event::Complete(value) = event {
                     graph = Some(value);

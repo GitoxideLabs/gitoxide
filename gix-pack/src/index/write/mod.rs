@@ -62,7 +62,7 @@ impl From<ProgressId> for gix_utils::progress::Id {
 
 pub(super) mod function {
     use gix_error::{Result, message, validation};
-    use std::{io, sync::atomic::AtomicBool};
+    use std::io;
 
     use gix_error::{OptionExt, ResultExt, bail};
     use gix_utils::progress::{self, Count, Progress, prodash::DynNestedProgress};
@@ -108,7 +108,7 @@ pub(super) mod function {
         thread_limit: Option<usize>,
         root_progress: &mut dyn DynNestedProgress,
         out: &mut dyn io::Write,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
         object_hash: gix_hash::Kind,
         pack_version: crate::data::Version,
     ) -> Result<Outcome>

@@ -1,8 +1,4 @@
-use std::{
-    mem::size_of,
-    ops::Range,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::{mem::size_of, ops::Range};
 
 use gix_error::{OptionExt, Result, bail, cancelled, message, validation};
 
@@ -180,15 +176,15 @@ where
     }
 
     /// Check large-offset references and the correspondence between the two offset tables.
-    pub(crate) fn verify_offsets(&self, should_interrupt: &AtomicBool) -> Result {
-        if should_interrupt.load(Ordering::Relaxed) {
+    pub(crate) fn verify_offsets(&self, should_interrupt: &dyn Fn() -> bool) -> Result {
+        if should_interrupt() {
             bail!(cancelled("Interrupted"));
         }
         if self.version == index::Version::V2 {
             let offsets = &self.data[self.offset_pack_offset_v2()..self.offset_pack_offset64_v2()];
             let mut references = 0;
             for (index, offset) in offsets.as_chunks::<N32_SIZE>().0.iter().enumerate() {
-                if index.is_multiple_of(10_000) && should_interrupt.load(Ordering::Relaxed) {
+                if index.is_multiple_of(10_000) && should_interrupt() {
                     bail!(cancelled("Interrupted"));
                 }
                 if crate::read_u32(offset) & N32_HIGH_BIT != 0 {

@@ -434,7 +434,7 @@ impl Worktrees {
                     }
                     let result = crate::open_repository(&path, false, false)
                         .or_raise(|| message!("could not open worktree {}", path.display()))
-                        .and_then(|repository| is_dirty(&repository, &cancel))
+                        .and_then(|repository| is_dirty(&repository, || cancel.load(Ordering::Relaxed)))
                         .map_err(|err| format!("{err:#}"));
                     if cancel.load(Ordering::Relaxed) || sender.send(Update { index, result }).is_err() {
                         break;
@@ -669,8 +669,8 @@ fn logical_head(repository: &gix::Repository) -> Result<LogicalHead> {
     })
 }
 
-fn is_dirty(repository: &gix::Repository, cancel: &AtomicBool) -> Result<bool> {
-    gix::error::ensure!(!cancel.load(Ordering::Relaxed), "worktree loading was cancelled");
+fn is_dirty(repository: &gix::Repository, mut should_interrupt: impl FnMut() -> bool) -> Result<bool> {
+    gix::error::ensure!(!should_interrupt(), "worktree loading was cancelled");
     let mut status = repository
         .status(gix::progress::Discard)
         .or_raise(|| message("could not initialize worktree status"))?
@@ -683,7 +683,7 @@ fn is_dirty(repository: &gix::Repository, cancel: &AtomicBool) -> Result<bool> {
         .or_raise(|| message("could not obtain worktree status"))
         .map(|item| item.is_some())?;
     drop(status);
-    gix::error::ensure!(!cancel.load(Ordering::Relaxed), "worktree loading was cancelled");
+    gix::error::ensure!(!should_interrupt(), "worktree loading was cancelled");
     Ok(dirty)
 }
 
@@ -763,7 +763,7 @@ pub(crate) fn resolve_or_create<P>(
     path_override: Option<&Path>,
     create_branch_if_missing: bool,
     progress: P,
-    interrupt: &AtomicBool,
+    interrupt: &(dyn Fn() -> bool + Sync),
 ) -> Result<PathBuf>
 where
     P: gix::progress::NestedProgress,
@@ -843,7 +843,7 @@ fn create_detached<P>(
     target: &OsStr,
     path_override: Option<&Path>,
     progress: P,
-    interrupt: &AtomicBool,
+    interrupt: &(dyn Fn() -> bool + Sync),
 ) -> Result<PathBuf>
 where
     P: gix::progress::NestedProgress,
@@ -937,13 +937,7 @@ pub(crate) fn run(
     let repository = repository.to_thread_local();
     let selected = if let Some(target) = target.or_else(|| detach.then(|| "HEAD".into())) {
         if detach {
-            create_detached(
-                &repository,
-                &target,
-                path.as_deref(),
-                gix::progress::Discard,
-                &AtomicBool::default(),
-            )?
+            create_detached(&repository, &target, path.as_deref(), gix::progress::Discard, &|| false)?
         } else {
             resolve_or_create(
                 &repository,
@@ -951,7 +945,7 @@ pub(crate) fn run(
                 path.as_deref(),
                 create_branch_if_missing,
                 gix::progress::Discard,
-                &AtomicBool::default(),
+                &|| false,
             )?
         }
     } else {
@@ -1365,14 +1359,14 @@ mod tests {
         for branch in ["zeta", "topic", "alpha", "gone"] {
             create_branch(&repository, branch)?;
         }
-        let interrupt = AtomicBool::default();
+
         let zeta = resolve_or_create(
             &repository,
             OsStr::new("zeta"),
             None,
             false,
             gix::progress::Discard,
-            &interrupt,
+            &|| false,
         )?;
         let topic = resolve_or_create(
             &repository,
@@ -1380,7 +1374,7 @@ mod tests {
             None,
             false,
             gix::progress::Discard,
-            &interrupt,
+            &|| false,
         )?;
         let alpha = resolve_or_create(
             &repository,
@@ -1388,7 +1382,7 @@ mod tests {
             None,
             false,
             gix::progress::Discard,
-            &interrupt,
+            &|| false,
         )?;
         let gone = resolve_or_create(
             &repository,
@@ -1396,7 +1390,7 @@ mod tests {
             None,
             false,
             gix::progress::Discard,
-            &interrupt,
+            &|| false,
         )?;
         std::fs::remove_dir_all(&gone)?;
         let expected_topic = gix::path::realpath(
@@ -1418,7 +1412,7 @@ mod tests {
                 Some(&unused),
                 false,
                 gix::progress::Discard,
-                &interrupt,
+                &|| false,
             )?,
             topic,
             "a logically claimed branch reuses its worktree"
@@ -1430,7 +1424,7 @@ mod tests {
                 None,
                 false,
                 gix::progress::Discard,
-                &interrupt,
+                &|| false,
             )?,
             topic,
             "an exact worktree path takes precedence over branch resolution"
@@ -1442,7 +1436,7 @@ mod tests {
                 None,
                 true,
                 gix::progress::Discard,
-                &interrupt,
+                &|| false,
             )
             .is_err(),
             "new-branch values are never interpreted as worktree paths"
@@ -1480,7 +1474,7 @@ mod tests {
                 Some(&requested),
                 false,
                 gix::progress::Discard,
-                &interrupt,
+                &|| false,
             )?;
             assert_ne!(selected, requested, "the lexical symlink path is not handed off");
             assert_eq!(
@@ -1500,16 +1494,9 @@ mod tests {
         std::fs::write(source.join("tracked"), "base\nhead\n")?;
         git(source, &["commit", "-am", "head"])?;
         let head_commit_id = repository.head_id()?.detach();
-        let interrupt = AtomicBool::default();
 
         for suffix in [String::new(), "-2".into()] {
-            let path = create_detached(
-                &repository,
-                OsStr::new("HEAD"),
-                None,
-                gix::progress::Discard,
-                &interrupt,
-            )?;
+            let path = create_detached(&repository, OsStr::new("HEAD"), None, gix::progress::Discard, &|| false)?;
             assert_eq!(
                 path,
                 gix::path::realpath(
@@ -1535,7 +1522,7 @@ mod tests {
             OsStr::new(&base_commit_id.to_hex_with_len(7).to_string()),
             Some(&destination),
             gix::progress::Discard,
-            &interrupt,
+            &|| false,
         )?;
         let worktree = crate::test_repository::open(&path)?;
         assert_eq!(
@@ -1590,7 +1577,7 @@ mod tests {
             std::fs::write(main.join("tracked"), "base\nbranch\n")?;
             git(main, &["commit", "-am", "branch"])?;
             let branch_commit_id = repository.head_id()?.detach();
-            let interrupt = AtomicBool::default();
+
             let source_path = if linked_source {
                 let head = if detached_source {
                     gix::worktree::add::Head::Detached(base_commit_id)
@@ -1599,7 +1586,7 @@ mod tests {
                     gix::worktree::add::Head::Attached("refs/heads/source".try_into()?)
                 };
                 let (source, _) =
-                    repository.add_worktree(temp.path().join("source"), head, gix::progress::Discard, &interrupt)?;
+                    repository.add_worktree(temp.path().join("source"), head, gix::progress::Discard, &|| false)?;
                 source.workdir().expect("the source has a worktree").to_owned()
             } else {
                 if detached_source {
@@ -1620,7 +1607,7 @@ mod tests {
                 assert_eq!(logical_head(&source)?.commit_id, Some(branch_commit_id));
             }
 
-            let path = create_detached(&source, OsStr::new("HEAD"), None, gix::progress::Discard, &interrupt)?;
+            let path = create_detached(&source, OsStr::new("HEAD"), None, gix::progress::Discard, &|| false)?;
             let worktree = crate::test_repository::open(&path)?;
             assert!(worktree.head()?.is_detached(), "the offspring starts detached");
             assert_eq!(
@@ -1709,7 +1696,7 @@ mod tests {
                     OsStr::new(target),
                     Some(&destination),
                     gix::progress::Discard,
-                    &AtomicBool::default(),
+                    &|| false,
                 )
                 .is_err(),
                 "{target} does not resolve to a commit"
@@ -1724,7 +1711,7 @@ mod tests {
                 OsStr::new("HEAD"),
                 Some(&destination),
                 gix::progress::Discard,
-                &AtomicBool::default(),
+                &|| false,
             )
             .is_err(),
             "an unborn HEAD cannot supply a starting commit"
@@ -1739,7 +1726,7 @@ mod tests {
                 OsStr::new("HEAD"),
                 Some(&destination),
                 gix::progress::Discard,
-                &AtomicBool::default(),
+                &|| false,
             )
             .is_err(),
             "an explicit destination with files is protected"
@@ -1763,14 +1750,14 @@ mod tests {
         for branch in ["alpha", "topic"] {
             create_branch(&repository, branch)?;
         }
-        let interrupt = AtomicBool::default();
+
         let alpha = resolve_or_create(
             &repository,
             OsStr::new("alpha"),
             None,
             false,
             gix::progress::Discard,
-            &interrupt,
+            &|| false,
         )?;
         let topic = resolve_or_create(
             &repository,
@@ -1778,7 +1765,7 @@ mod tests {
             None,
             false,
             gix::progress::Discard,
-            &interrupt,
+            &|| false,
         )?;
         let mut worktrees = Worktrees::start(&repository)?;
         let topic_index = worktrees
@@ -1818,14 +1805,14 @@ mod tests {
     fn detached_head_uses_the_symbolic_tix_head_pin() -> gix_testtools::Result {
         let (_temp, repository) = fixture()?;
         create_branch(&repository, "topic")?;
-        let interrupt = AtomicBool::default();
+
         let path = resolve_or_create(
             &repository,
             OsStr::new("topic"),
             None,
             false,
             gix::progress::Discard,
-            &interrupt,
+            &|| false,
         )?;
         git(&path, &["remote", "add", "origin", "."])?;
         git(&path, &["update-ref", "refs/remotes/origin/main", "refs/heads/main"])?;
@@ -1870,14 +1857,9 @@ mod tests {
         );
 
         let switch_new = |name| {
-            resolve_or_create(
-                &worktree,
-                OsStr::new(name),
-                None,
-                true,
-                gix::progress::Discard,
-                &interrupt,
-            )
+            resolve_or_create(&worktree, OsStr::new(name), None, true, gix::progress::Discard, &|| {
+                false
+            })
         };
         assert!(switch_new("child")?.is_dir(), "the new branch gets a worktree");
         assert_eq!(
@@ -1991,7 +1973,7 @@ mod tests {
             None,
             false,
             gix::progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
         )?;
         let main = repository
             .workdir()
@@ -2048,7 +2030,7 @@ mod tests {
             None,
             false,
             gix::progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
         )?;
         git(&topic, &["commit", "--allow-empty", "-m", "topic"])?;
 

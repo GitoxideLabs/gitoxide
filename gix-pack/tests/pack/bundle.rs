@@ -93,7 +93,6 @@ mod write_to_directory {
         fs,
         io::{Cursor, Write},
         path::Path,
-        sync::atomic::AtomicBool,
     };
 
     use gix_odb::pack;
@@ -165,7 +164,6 @@ mod write_to_directory {
     fn immutable_bundle_permissions_match_git_after_umask() -> gix_testtools::TestResult {
         use std::os::unix::fs::PermissionsExt;
 
-        static SHOULD_INTERRUPT: AtomicBool = AtomicBool::new(false);
         for mask in [0o022, 0o077] {
             if !gix_testtools::run_with_umask(mask)? {
                 continue;
@@ -196,7 +194,7 @@ mod write_to_directory {
                             None,
                             Some(actual_dir.clone()),
                             &mut progress::Discard,
-                            &SHOULD_INTERRUPT,
+                            || false,
                             None::<gix_object::find::Never>,
                             gix_hash::Kind::Sha1,
                             options,
@@ -206,7 +204,7 @@ mod write_to_directory {
                             &mut Cursor::new(input),
                             Some(&actual_dir),
                             &mut progress::Discard,
-                            &SHOULD_INTERRUPT,
+                            &|| false,
                             None::<gix_object::find::Never>,
                             gix_hash::Kind::Sha1,
                             options,
@@ -458,7 +456,7 @@ mod write_to_directory {
             input,
             directory,
             &mut progress::Discard,
-            &AtomicBool::new(false),
+            &|| false,
             None::<gix_object::find::Never>,
             gix_hash::Kind::Sha1,
             Default::default(),
@@ -486,7 +484,7 @@ mod write_to_directory {
                         &mut input,
                         Some(dir.as_ref()),
                         &mut progress::Discard,
-                        &AtomicBool::new(false),
+                        &|| false,
                         lookup,
                         object_hash,
                         pack::bundle::write::Options {
@@ -540,7 +538,7 @@ mod write_to_directory {
             &mut Cursor::new(pack_data),
             Some(TempDir::new()?.as_ref()),
             &mut progress::Discard,
-            &AtomicBool::new(false),
+            &|| false,
             Some(gix_object::find::Never),
             object_hash,
             pack::bundle::write::Options {
@@ -572,7 +570,7 @@ mod write_to_directory {
             &mut Cursor::new(pack_data),
             None,
             &mut progress::Discard,
-            &AtomicBool::new(false),
+            &|| false,
             None::<gix_object::find::Never>,
             object_hash,
             pack::bundle::write::Options {
@@ -608,7 +606,7 @@ mod write_to_directory {
             &mut Cursor::new(pack_data),
             Some(directory.path()),
             &mut progress::Discard,
-            &AtomicBool::new(false),
+            &|| false,
             None::<gix_object::find::Never>,
             object_hash,
             pack::bundle::write::Options { ..Default::default() },
@@ -622,7 +620,7 @@ mod write_to_directory {
             let outcome = bundle.index.traverse(
                 &bundle.pack,
                 &mut progress::Discard,
-                &AtomicBool::new(false),
+                &|| false,
                 |_, bytes, _, _| {
                     assert_eq!(bytes.len(), 4, "every decoded blob retains its contents");
                     Ok(())
@@ -646,13 +644,12 @@ mod write_to_directory {
 
     fn write_pack(directory: Option<impl AsRef<Path>>, pack_file: &str) -> Result<pack::bundle::write::Outcome> {
         let pack_file = fs::File::open(fixture_path(pack_file))?;
-        static SHOULD_INTERRUPT: AtomicBool = AtomicBool::new(false);
         Ok(pack::Bundle::write_to_directory_eagerly(
             Box::new(pack_file),
             None,
             directory,
             &mut progress::Discard,
-            &SHOULD_INTERRUPT,
+            || false,
             None::<gix_object::find::Never>,
             gix_hash::Kind::Sha1,
             pack::bundle::write::Options {

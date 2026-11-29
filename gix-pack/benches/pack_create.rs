@@ -7,7 +7,7 @@
 //!
 //! Note that the discovery phase is as fast as the object database can traverse objects, so nothing to test here
 //! and we use in-memory speeds for this.
-use std::{io, sync::atomic::AtomicBool};
+use std::io;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group};
 use gix_object::Write as _;
@@ -46,7 +46,7 @@ fn count_objects_unthreaded(odb: &Memory, ids: &[gix_hash::ObjectId]) -> Vec<out
         odb,
         &mut input,
         &progress::Discard,
-        &AtomicBool::new(false),
+        &|| false,
         count::objects::ObjectExpansion::AsIs,
     )
     .expect("counting in-memory objects succeeds");

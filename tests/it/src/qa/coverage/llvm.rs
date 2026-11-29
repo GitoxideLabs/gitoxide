@@ -6,7 +6,7 @@ use std::{
     process::Command,
 };
 
-use gix_error::{OptionExt, Result, ResultExt, bail, message};
+use gix_error::{OptionExt, Result, ResultExt, ThreadResultExt, bail, message};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -234,10 +234,7 @@ fn parallel_profiles<T: Sync, R: Send>(
         // Join every worker before propagating errors, including panics, to keep analysis optional.
         let batches: Vec<_> = handles
             .into_iter()
-            .map(|handle| match handle.or_error()?.join() {
-                Ok(result) => result,
-                Err(_) => bail!("Coverage profile worker panicked"),
-            })
+            .map(|handle| handle.or_error()?.join().or_panic_error("Coverage profile worker"))
             .collect();
         batches.into_iter().try_fold(Vec::new(), |mut results, batch| {
             results.extend(batch?);

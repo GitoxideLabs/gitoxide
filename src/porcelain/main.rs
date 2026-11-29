@@ -1,8 +1,3 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
-
 use clap::{CommandFactory, Parser};
 use gitoxide_core as core;
 use gix::{
@@ -17,15 +12,7 @@ use crate::{
 
 pub fn main() -> Result<()> {
     let args: Args = Args::parse_from(gix::env::args_os());
-    let should_interrupt = Arc::new(AtomicBool::new(false));
-    #[expect(unsafe_code)]
-    unsafe {
-        // SAFETY: The closure doesn't use mutexes or memory allocation, so it should be safe to call from a signal handler.
-        gix::interrupt::init_handler(1, {
-            let should_interrupt = Arc::clone(&should_interrupt);
-            move || should_interrupt.store(true, Ordering::SeqCst)
-        })?;
-    }
+    gix::interrupt::init_handler_default(1)?;
     let verbose = !args.quiet;
     #[cfg(feature = "gitoxide-core-tools")]
     let threads = args.threads;

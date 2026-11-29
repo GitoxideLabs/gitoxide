@@ -4,6 +4,7 @@
 //! abort once it is observed.
 //! Such checks for interrupts are provided in custom implementations of various traits to transparently add interrupt
 //! support to methods who wouldn't otherwise by injecting it. see [`Read`].
+//! Pass [`is_triggered`] to APIs that should observe the process-wide interrupt request.
 
 #[cfg(feature = "interrupt")]
 mod init {
@@ -173,13 +174,10 @@ use std::{
 #[cfg(feature = "interrupt")]
 pub use init::{AutoDeregister, Deregister, init_handler, init_handler_default};
 
-#[cfg(any(feature = "dirwalk", feature = "status"))]
-pub use crate::util::OwnedOrStaticAtomicBool;
-
 /// A wrapper for an inner iterator which will check for interruptions on each iteration.
 pub struct Iter<I, EFN> {
     /// The actual iterator to yield elements from.
-    inner: gix_utils::interrupt::IterWithErr<'static, I, EFN>,
+    inner: gix_utils::interrupt::IterWithErr<I, EFN, fn() -> bool>,
 }
 
 impl<I, EFN, E> Iter<I, EFN>
@@ -195,7 +193,7 @@ where
     /// [`crate::Error::from_error()`].
     pub fn new(inner: I, make_err: EFN) -> Self {
         Iter {
-            inner: gix_utils::interrupt::IterWithErr::new(inner, make_err, &IS_INTERRUPTED),
+            inner: gix_utils::interrupt::IterWithErr::new(inner, make_err, is_triggered),
         }
     }
 
@@ -228,7 +226,7 @@ where
 /// It fails a [read][`std::io::Read::read`] while an interrupt was requested.
 pub struct Read<R> {
     /// The actual implementor of [`std::io::Read`] to which interrupt support will be added.
-    inner: gix_utils::interrupt::Read<'static, R>,
+    inner: gix_utils::interrupt::Read<R, fn() -> bool>,
 }
 
 impl<R> Read<R>
@@ -240,7 +238,7 @@ where
         Read {
             inner: gix_utils::interrupt::Read {
                 inner: read,
-                should_interrupt: &IS_INTERRUPTED,
+                should_interrupt: is_triggered,
             },
         }
     }
@@ -273,7 +271,12 @@ where
     }
 }
 
-/// The flag behind all utility functions in this module.
+/// The process-wide interrupt flag.
+///
+/// Prefer [`is_triggered()`] to check for an interrupt, [`trigger()`] to request one, and [`reset()`]
+/// to clear the request. Pass [`is_triggered`] to APIs that accept a cancellation predicate.
+/// Access the flag directly only when you need an atomic operation these helpers don't provide,
+/// such as [`AtomicBool::compare_exchange`].
 pub static IS_INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 /// Returns true if an interrupt is requested.

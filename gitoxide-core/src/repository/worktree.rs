@@ -1,4 +1,4 @@
-use std::{path::Path, sync::atomic::AtomicBool};
+use std::path::Path;
 
 use gix::{
     NestedProgress, Result,
@@ -22,7 +22,7 @@ pub fn add<P>(
     destination: &Path,
     out: &mut dyn std::io::Write,
     progress: P,
-    should_interrupt: &AtomicBool,
+    should_interrupt: &(dyn Fn() -> bool + Sync),
     options: AddOptions,
 ) -> Result<()>
 where

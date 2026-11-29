@@ -286,7 +286,6 @@ mod tests {
     }
 
     mod from_offsets_in_pack {
-        use std::sync::atomic::AtomicBool;
 
         use gix_error::{ErrorExt, TestResult, message};
 
@@ -327,7 +326,7 @@ mod tests {
                 &|_| first_entry_offset,
                 &|_| Ok(None),
                 &mut gix_utils::progress::Discard,
-                &AtomicBool::new(false),
+                &|| false,
                 gix_hash::Kind::Sha1,
             );
 
@@ -350,7 +349,7 @@ mod tests {
                     &|offset| *offset,
                     &|_| Ok(None),
                     &mut gix_utils::progress::Discard,
-                    &AtomicBool::new(false),
+                    &|| false,
                     gix_hash::Kind::Sha1,
                 )
                 .err()
@@ -396,7 +395,7 @@ mod tests {
                         .expect("the failing resolver is called only once"))
                 },
                 &mut gix_utils::progress::Discard,
-                &AtomicBool::new(false),
+                &|| false,
                 gix_hash::Kind::Sha1,
             )
             .err()
@@ -440,7 +439,7 @@ mod tests {
                     Ok(None)
                 },
                 &mut gix_utils::progress::Discard,
-                &AtomicBool::new(false),
+                &|| false,
                 gix_hash::Kind::Sha1,
             )
             .err()
@@ -480,7 +479,7 @@ mod tests {
                     Ok(Some(offsets[0]))
                 },
                 &mut gix_utils::progress::Discard,
-                &AtomicBool::new(false),
+                &|| false,
                 gix_hash::Kind::Sha1,
             )?;
 
@@ -523,7 +522,7 @@ mod tests {
                 &|ofs| *ofs,
                 &|id| idx.lookup(id).map(|index| idx.pack_offset_at_index(index)).transpose(),
                 &mut gix_utils::progress::Discard,
-                &AtomicBool::new(false),
+                &|| false,
                 gix_hash::Kind::Sha1,
             )?;
             Ok(())

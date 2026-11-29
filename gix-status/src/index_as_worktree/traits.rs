@@ -47,10 +47,7 @@ pub trait ReadData<'a> {
 
 ///
 pub mod read_data {
-    use std::{
-        io::Read,
-        sync::atomic::{AtomicBool, Ordering},
-    };
+    use std::{io::Read, sync::atomic::Ordering};
 
     use gix_error::Result;
     use gix_filter::pipeline::convert::ToGitOutcome;
@@ -107,7 +104,7 @@ pub mod read_data {
                     self,
                     len,
                     &mut gix_utils::progress::Discard,
-                    &AtomicBool::default(),
+                    || false,
                 ) {
                     Err(err) if is_premature_eof(&err) => Ok(None),
                     file_hash => file_hash.map(Some),

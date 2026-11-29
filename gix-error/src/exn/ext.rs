@@ -262,6 +262,38 @@ impl<T> BoxedResultExt for std::result::Result<T, Box<dyn std::error::Error + Se
     }
 }
 
+/// Flatten the join result of a thread that returns a [`Result`], converting panics into errors.
+pub trait ThreadResultExt {
+    /// The thread's success value.
+    type Success;
+
+    /// Return the thread's result unchanged, or report that `thread` panicked at the caller's location.
+    /// String panic payloads are included in the error message; other payloads are discarded.
+    #[track_caller]
+    fn or_panic_error(self, thread: &str) -> Result<Self::Success>;
+}
+
+impl<T> ThreadResultExt for std::thread::Result<Result<T>> {
+    type Success = T;
+
+    #[track_caller]
+    fn or_panic_error(self, thread: &str) -> Result<T> {
+        let payload = match self {
+            Ok(result) => return result,
+            Err(payload) => payload,
+        };
+        let detail = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+        let error = match detail {
+            Some(detail) => crate::message!("{thread} panicked: {detail}"),
+            None => crate::message!("{thread} panicked"),
+        };
+        Err(error.raise())
+    }
+}
+
 impl<T, E> ResultExt for ExnResult<T, E>
 where
     E: std::error::Error + Send + Sync + 'static,

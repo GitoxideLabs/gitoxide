@@ -1,5 +1,5 @@
 use gix_error::{Result, corruption, message};
-use std::{cmp::Ordering, sync::atomic::AtomicBool, time::Instant};
+use std::{cmp::Ordering, time::Instant};
 
 use gix_error::{OptionExt, bail, cancelled};
 use gix_utils::progress::{Count, DynNestedProgress, Progress};
@@ -47,7 +47,7 @@ where
     pub fn verify_checksum(
         &self,
         progress: &mut dyn Progress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
     ) -> Result<gix_hash::ObjectId> {
         crate::verify::checksum_on_disk_or_mmap(
             self.path(),
@@ -65,7 +65,7 @@ where
     pub fn verify_integrity_fast(
         &self,
         progress: &mut dyn DynNestedProgress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
     ) -> Result<gix_hash::ObjectId> {
         self.verify_integrity_inner(
             progress,
@@ -82,7 +82,7 @@ where
     pub fn verify_integrity<C, F>(
         &self,
         progress: &mut dyn DynNestedProgress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
         options: index::verify::integrity::Options<F>,
     ) -> Result<integrity::Outcome>
     where
@@ -95,7 +95,7 @@ where
     fn verify_integrity_inner<C, F>(
         &self,
         progress: &mut dyn DynNestedProgress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
         deep_check: bool,
         options: index::verify::integrity::Options<F>,
     ) -> Result<integrity::Outcome>
@@ -206,7 +206,7 @@ where
                     offsets_progress.inc();
                 }
 
-                if should_interrupt.load(std::sync::atomic::Ordering::Relaxed) {
+                if should_interrupt() {
                     bail!(cancelled("Interrupted"));
                 }
                 offsets_progress.show_throughput(offset_start);

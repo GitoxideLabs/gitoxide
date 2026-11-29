@@ -39,6 +39,8 @@ use crate::{
 /// The `pathspec` is used to determine which index entries to check for status in the first place.
 ///
 /// `objects` is used to access the version of an object in the object database for direct comparison.
+/// `should_interrupt` requests cancellation when it returns `true`. The outcome counts the entries
+/// processed so far.
 ///
 /// **It's important to note that the `index` should have its [timestamp updated](gix_index::State::set_timestamp()) with a timestamp
 /// from just before making this call *if* [entries were updated](Outcome::entries_to_update)**
@@ -65,8 +67,8 @@ pub fn index_as_worktree<'index, T, U, Find>(
         pathspec,
         stack,
         filter,
-        should_interrupt,
-    }: Context<'_>,
+    }: Context,
+    should_interrupt: impl Fn() -> bool + Sync,
     options: Options,
 ) -> Result<Outcome>
 where
@@ -100,7 +102,8 @@ where
                                              thread_limit = ?thread_limit);
 
     let entries_skipped_by_common_prefix = num_entries - entries.len();
-    let (skipped_by_pathspec, skipped_by_entry_flags, symlink_metadata_calls, entries_to_update) = Default::default();
+    let (skipped_by_pathspec, skipped_by_entry_flags, entries_to_update) = Default::default();
+    let symlink_metadata_calls = AtomicUsize::new(0);
     let (worktree_bytes, worktree_reads, odb_bytes, odb_reads, racy_clean) = Default::default();
 
     num_entries = entries.len();
@@ -110,7 +113,7 @@ where
     let new_state = {
         let options = &options;
         let (skipped_by_pathspec, skipped_by_entry_flags) = (&skipped_by_pathspec, &skipped_by_entry_flags);
-        let (symlink_metadata_calls, entries_to_update) = (&symlink_metadata_calls, &entries_to_update);
+        let entries_to_update = &entries_to_update;
         let (racy_clean, worktree_bytes) = (&racy_clean, &worktree_bytes);
         let (worktree_reads, odb_bytes, odb_reads) = (&worktree_reads, &odb_bytes, &odb_reads);
         move |_| {
@@ -129,7 +132,7 @@ where
 
                     skipped_by_pathspec,
                     skipped_by_entry_flags,
-                    symlink_metadata_calls,
+                    symlink_metadata_calls: 0,
                     entries_to_update,
                     racy_clean,
                     worktree_reads,
@@ -144,15 +147,14 @@ where
             )
         }
     };
+    let interrupted = &should_interrupt;
     in_parallel_if(
         || true, // TODO: heuristic: when is parallelization not worth it? Git says 500 items per thread, but to 20 threads, we can be more fine-grained though.
-        gix_utils::interrupt::Iter::new(
-            OffsetIter {
-                inner: entries.chunks(chunk_size),
-                offset: entry_index_offset,
-            },
-            should_interrupt,
-        ),
+        OffsetIter {
+            inner: entries.chunks(chunk_size),
+            offset: entry_index_offset,
+        }
+        .take_while(|_| !interrupted()),
         thread_limit,
         new_state,
         |(entry_offset, chunk_entries), (state, blobdiff, submdule, objects, pathspec)| {
@@ -165,7 +167,7 @@ where
                 // `Repository::is_dirty`), stop promptly instead of finishing the whole chunk.
                 // Without this, an in-flight chunk would run to completion (~several hundred entries)
                 // even after another worker already found the first change.
-                if should_interrupt.load(Ordering::Relaxed) {
+                if interrupted() {
                     break;
                 }
                 let absolute_entry_index = entry_offset + idx;
@@ -201,6 +203,10 @@ where
                 if let Some(res) = res {
                     out.push(res);
                 }
+            }
+            let metadata_calls = std::mem::take(&mut state.symlink_metadata_calls);
+            if metadata_calls != 0 {
+                symlink_metadata_calls.fetch_add(metadata_calls, Ordering::Relaxed);
             }
             out
         },
@@ -247,7 +253,7 @@ struct State<'a, 'b> {
 
     skipped_by_pathspec: &'a AtomicUsize,
     skipped_by_entry_flags: &'a AtomicUsize,
-    symlink_metadata_calls: &'a AtomicUsize,
+    symlink_metadata_calls: usize,
     entries_to_update: &'a AtomicUsize,
     racy_clean: &'a AtomicUsize,
     worktree_bytes: &'a AtomicU64,
@@ -402,7 +408,7 @@ impl<'index> State<'_, 'index> {
         let metadata = if let Some(cached) = cached {
             cached
         } else {
-            self.symlink_metadata_calls.fetch_add(1, Ordering::Relaxed);
+            self.symlink_metadata_calls += 1;
             live = match live_metadata(worktree_path)? {
                 Some(md) => md,
                 None => return Ok(Some(Change::Removed.into())),

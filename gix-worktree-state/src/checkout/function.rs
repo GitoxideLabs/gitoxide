@@ -1,5 +1,4 @@
 use gix_error::Result;
-use std::sync::atomic::AtomicBool;
 
 use gix_error::{ResultExt, message};
 use gix_parallel::in_parallel_with_finalize;
@@ -10,7 +9,7 @@ use crate::checkout::{chunk, entry};
 
 /// Checkout the entire `index` into `dir`, and resolve objects found in index entries with `objects` to write their content to their
 /// respective path in `dir`.
-/// Use `files` to count each fully checked out file, and count the amount written `bytes`. If `should_interrupt` is `true`, the
+/// Use `files` to count each fully checked out file, and count the amount written `bytes`. If `should_interrupt` returns `true`, the
 /// operation will abort.
 /// `options` provide a lot of context on how to perform the operation.
 ///
@@ -28,7 +27,7 @@ pub fn checkout<Find>(
     objects: Find,
     files: &dyn gix_utils::progress::Count,
     bytes: &dyn gix_utils::progress::Count,
-    should_interrupt: &AtomicBool,
+    should_interrupt: &(dyn Fn() -> bool + Sync),
     options: crate::checkout::Options,
 ) -> Result<crate::checkout::Outcome>
 where
@@ -48,7 +47,7 @@ fn checkout_inner<Find>(
     objects: Find,
     files: &dyn gix_utils::progress::Count,
     bytes: &dyn gix_utils::progress::Count,
-    should_interrupt: &AtomicBool,
+    should_interrupt: &(dyn Fn() -> bool + Sync),
     mut options: crate::checkout::Options,
 ) -> Result<crate::checkout::Outcome>
 where

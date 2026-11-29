@@ -1,5 +1,3 @@
-use std::sync::atomic::AtomicBool;
-
 use gix_utils::progress;
 use maplit::btreemap;
 
@@ -9,7 +7,7 @@ use crate::{multi_index::multi_index, object_hash};
 fn checksum() -> gix_testtools::TestResult {
     let (file, _) = multi_index(object_hash());
     assert_eq!(
-        file.verify_checksum(&mut progress::Discard, &AtomicBool::new(false))?,
+        file.verify_checksum(&mut progress::Discard, &|| false)?,
         file.checksum()
     );
     Ok(())
@@ -20,7 +18,7 @@ fn integrity() {
     let object_hash = object_hash();
     let (file, _) = multi_index(object_hash);
     let outcome = file
-        .verify_integrity(&mut progress::Discard, &AtomicBool::new(false), Default::default())
+        .verify_integrity(&mut progress::Discard, &|| false, Default::default())
         .unwrap();
     assert_eq!(outcome.actual_index_checksum, file.checksum());
     assert_eq!(

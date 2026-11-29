@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::atomic::AtomicBool};
+use std::path::PathBuf;
 
 use gix_hash::ObjectId;
 use gix_object::{Exists, Find, FindHeader, Write, WriteTo};
@@ -36,7 +36,7 @@ fn compute_stream_hash() -> gix_testtools::TestResult {
                 &mut &[][..],
                 0,
                 &mut gix_utils::progress::Discard,
-                &AtomicBool::default()
+                || false
             )?,
             gix_hash::ObjectId::empty_blob(*hk)
         );
@@ -47,7 +47,7 @@ fn compute_stream_hash() -> gix_testtools::TestResult {
                 &mut &[][..],
                 0,
                 &mut gix_utils::progress::Discard,
-                &AtomicBool::default()
+                || false
             )?,
             gix_hash::ObjectId::empty_tree(*hk)
         );

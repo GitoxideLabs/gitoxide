@@ -83,7 +83,6 @@ pub mod object;
 /// ```no_run
 /// use gix_error::Result;
 /// use gix_pack::cache::delta::Tree;
-/// use std::sync::atomic::AtomicBool;
 ///
 /// # fn build_index_less(
 /// #     pack_path: &std::path::Path,
@@ -96,7 +95,7 @@ pub mod object;
 ///     &|offset| *offset,
 ///     &|_id| Ok(None),                 // self-contained pack: no ref-delta lookups
 ///     &mut gix_utils::progress::Discard,
-///     &AtomicBool::default(),
+///     &|| false,
 ///     gix_hash::Kind::default(),
 /// )?;
 /// // `tree.traverse(resolve, &pack, pack_end, inspect, Options { .. })` then

@@ -93,7 +93,6 @@ pub(crate) mod function {
             } else {
                 Vec::new()
             },
-            &gix::interrupt::IS_INTERRUPTED,
             options,
             &mut collect,
         )?;
@@ -391,12 +390,12 @@ pub(crate) mod function {
     }
 
     impl gix::dir::walk::Delegate for InterruptibleCollect {
+        fn should_interrupt(&self) -> bool {
+            gix::interrupt::is_triggered()
+        }
+
         fn emit(&mut self, entry: EntryRef<'_>, collapsed_directory_status: Option<Status>) -> walk::Action {
-            let res = self.inner.emit(entry, collapsed_directory_status);
-            if gix::interrupt::is_triggered() {
-                return std::ops::ControlFlow::Break(());
-            }
-            res
+            self.inner.emit(entry, collapsed_directory_status)
         }
     }
 }
