@@ -32,8 +32,8 @@ pub mod interpolate {
         }
     }
 
-    /// Obtain the home directory for the given user `name` or return `None` if the user wasn't found
-    /// or any other error occurred.
+    /// Obtain the home directory for the given user `name` or return `None` if the user wasn't found,
+    /// the lookup exceeded the buffer limit, or any other error occurred.
     /// It can be used as `home_for_user` parameter in [`Path::interpolate()`][crate::Path::interpolate()].
     /// Returns `None` on Windows, Android, and WebAssembly targets other than Emscripten.
     #[cfg_attr(windows, allow(unused_variables))]
@@ -45,10 +45,14 @@ pub mod interpolate {
             all(target_family = "wasm", not(target_os = "emscripten"))
         )))]
         {
+            const MAX_BUF_LEN: usize = 1024 * 1024;
             let cname = std::ffi::CString::new(name).ok()?;
             // `getpwnam_r` writes into buffers of ours: `getpwnam` returns a pointer into a buffer every
             // caller shares, which another thread's lookup can overwrite, or on musl free, while we read it.
-            let mut buf = vec![0 as libc::c_char; 1024];
+            // Redox's relibc returns -1 instead of ERANGE for short buffers. Start at the cap
+            // there so we don't need to inspect errno to decide whether to retry.
+            let initial_buf_len = if cfg!(target_os = "redox") { MAX_BUF_LEN } else { 1024 };
+            let mut buf = vec![0 as libc::c_char; initial_buf_len];
             loop {
                 // SAFETY: `passwd` is plain old data, for which all zeroes is a valid value.
                 #[expect(unsafe_code)]
@@ -60,9 +64,12 @@ pub mod interpolate {
                 let rc =
                     unsafe { libc::getpwnam_r(cname.as_ptr(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result) };
                 if rc == libc::ERANGE {
-                    // Grow until the record fits, as `getpwnam` would: only a size that overflows or can't be
-                    // allocated ends the lookup.
+                    // Some backends, such as OpenBSD NIS, return `ERANGE` for invalid account data
+                    // regardless of buffer size.
                     let len = buf.len().checked_mul(2)?;
+                    if len > MAX_BUF_LEN {
+                        return None;
+                    }
                     buf.try_reserve_exact(len - buf.len()).ok()?;
                     buf.resize(len, 0);
                     continue;
@@ -154,7 +161,6 @@ impl Path {
     ///    If it is required but not set, an error is produced.
     ///  - `~user` or `~user/` to the specified user’s home directory, e.g `~alice` might get expanded to `/home/alice` on linux, but requires
     ///    the `home_for_user` function to be provided.
-    ///    The default lookup uses `getpwnam_r` where available.
     ///  - `%(prefix)/` is expanded to the location where `gitoxide` is installed.
     ///    This location is not known at compile time and therefore need to be
     ///    optionally provided by the caller through `git_install_dir`.
