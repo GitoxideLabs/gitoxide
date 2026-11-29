@@ -47,8 +47,38 @@ mod from_git_dir_file {
 
 mod from_plain_file_relative_to_file {
     use crate::path::plain_file_with_content;
+    use bstr::ByteSlice;
     use gix_testtools::{Result, TestResult};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn trailing_whitespace_in_worktree_backlinks_matches_git() -> TestResult {
+        let Some(fixture) =
+            gix_testtools::scripted_fixture_read_only_with_git_version("make_worktree_gitdir_files.sh", |version| {
+                version >= (2, 35, 0)
+            })?
+        else {
+            return Ok(());
+        };
+        for case in ["git-whitespace", "form-feed", "non-breaking-space"] {
+            let case_dir = fixture.join(case);
+            let baseline = std::fs::read(case_dir.join("worktree-list"))?;
+            let expected = baseline
+                .split(|&byte| byte == b'\0')
+                .rev()
+                .find_map(|record| record.strip_prefix(b"worktree "))
+                .expect("Git lists the linked worktree after the main worktree");
+            let expected = gix_path::from_bstr(expected.as_bstr())?;
+            let gitfile = gix_discover::path::from_plain_file_relative_to_file(&case_dir.join("gitdir"))
+                .expect("the fixture has a gitdir file")?;
+            assert_eq!(
+                gix_discover::path::without_dot_git_dir(gitfile).as_path(),
+                expected.as_ref(),
+                "{case}: trim the same bytes as git worktree list"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn relative_path_is_made_absolute_relative_to_containing_dir() -> TestResult {
@@ -102,20 +132,36 @@ mod from_plain_file_relative_to_file {
 }
 
 mod from_plain_file {
-    use crate::path::plain_file_with_content;
     use gix_testtools::TestResult;
+    use std::path::Path;
 
     #[test]
-    fn empty_or_whitespace_only_path_is_invalid() -> TestResult {
+    fn commondir_strips_only_trailing_cr_and_lf() -> TestResult {
+        let fixture = gix_testtools::scripted_fixture_read_only("make_commondir_files.sh")?;
+        for (case, expected) in [
+            ("trailing-space", "relative/space "),
+            ("trailing-nbsp", "relative/nbsp\u{a0}"),
+            ("space-only", " "),
+        ] {
+            let path = gix_discover::path::from_plain_file(&fixture.join(case).join("commondir"))
+                .expect("the commondir file exists")?;
+            assert_eq!(path, Path::new(expected), "{case}: whitespace is part of the path");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn empty_path_is_invalid() -> TestResult {
+        let fixture = gix_testtools::scripted_fixture_read_only("make_commondir_files.sh")?;
         let mut error_snapshots = Vec::new();
-        for content in [b"".as_slice(), b"   \n".as_slice()] {
-            let file = plain_file_with_content(content)?;
-            let err = gix_discover::path::from_plain_file(file.path())
-                .expect("file exists")
+        for case in ["empty", "crlf-only"] {
+            let file = fixture.join(case).join("commondir");
+            let err = gix_discover::path::from_plain_file(&file)
+                .expect("the commondir file exists")
                 .expect_err("empty paths must be rejected");
             error_snapshots.push(gix_testtools::redact_debug_snapshot(
-                &(err),
-                &[(&(file.path()).to_string_lossy(), "<path-file>")],
+                &err,
+                &[(&file.to_string_lossy(), "<path-file>")],
             ));
             assert_eq!(
                 err.kind(),
@@ -123,7 +169,7 @@ mod from_plain_file {
                 "empty plain path files are malformed, just like in Git"
             );
         }
-        insta::assert_debug_snapshot!(error_snapshots, "empty or whitespace only path is invalid", @r#"
+        insta::assert_debug_snapshot!(error_snapshots, "empty commondir path is invalid", @r#"
         [
             Custom {
                 kind: InvalidData,

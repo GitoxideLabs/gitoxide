@@ -13,6 +13,14 @@ fn valid() -> TestResult {
         parse::gitdir(b"gitdir: C:/hello/there\r\n")?,
         Path::new("C:/hello/there")
     );
+    for name in ["relative/space ", "relative/nbsp\u{a0}", "relative/tab\t", " "] {
+        let contents = format!("gitdir: {name}\r\n\r");
+        assert_eq!(
+            parse::gitdir(contents.as_bytes())?,
+            Path::new(name),
+            "a gitfile removes only trailing CR and LF"
+        );
+    }
 
     Ok(())
 }
@@ -24,6 +32,7 @@ fn invalid() {
         (b"gitdir:".as_slice(), "missing prefix"),
         (b"bogus: foo".as_slice(), "invalid prefix"),
         (b"gitdir: ".as_slice(), "empty path"),
+        (b"gitdir: \r\n".as_slice(), "empty path after removing CR and LF"),
     ] {
         let err = parse::gitdir(input).expect_err(reason);
         assert_eq!(
@@ -38,6 +47,7 @@ fn invalid() {
         Format should be 'gitdir: <path>', but got, input="gitdir:",
         Format should be 'gitdir: <path>', but got, input="bogus: foo",
         Format should be 'gitdir: <path>', but got, input="gitdir: ",
+        Format should be 'gitdir: <path>', but got, input="gitdir: \r\n",
     ]
     "#);
 }
