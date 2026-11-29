@@ -7,24 +7,32 @@ use gix_object::{
 };
 
 #[test]
-fn subjects_and_trailers_match_git() -> gix_testtools::TestResult {
+fn subjects_bodies_and_trailers_match_git() -> gix_testtools::TestResult {
     let root = gix_testtools::scripted_fixture_read_only("make_commit_message_baselines.sh")?;
     let hash_kind = crate::fixture_hash_kind();
     for case in fs::read_dir(root.join("subjects"))? {
         let case = case?;
         let data = fs::read(case.path().join("commit"))?;
-        let expected = fs::read(case.path().join("baseline"))?;
+        let expected_subject = fs::read(case.path().join("subject"))?;
+        let expected_body = fs::read(case.path().join("body"))?;
         let commit = CommitRef::from_bytes(&data, hash_kind)?;
+        let message = commit.message();
         assert_eq!(
             commit.message_summary().as_ref(),
-            expected.as_bstr(),
+            expected_subject.as_bstr(),
             "{:?}: CommitRef::message_summary() agrees with Git's %s",
             case.file_name()
         );
         assert_eq!(
-            commit.message().summary().as_ref(),
-            expected.as_bstr(),
+            message.summary().as_ref(),
+            expected_subject.as_bstr(),
             "{:?}: MessageRef::summary() agrees with Git's %s",
+            case.file_name()
+        );
+        assert_eq!(
+            message.body,
+            (!expected_body.is_empty()).then(|| expected_body.as_bstr()),
+            "{:?}: MessageRef::body agrees with Git's %b",
             case.file_name()
         );
     }
@@ -182,9 +190,22 @@ fn title_with_whitespace_and_body_windows_lineending() {
     assert_eq!(
         msg,
         MessageRef {
-            title: b"hello \r\n \r\n there\nanother line".as_bstr(),
-            body: Some(b"the body\n\r\n".as_bstr())
-        }
+            title: b"hello ".as_bstr(),
+            body: Some(b" there\nanother line\r\n\r\nthe body\n\r\n".as_bstr())
+        },
+        "the title keeps its trailing space, and the body starts after the whitespace-only separator"
+    );
+}
+
+#[test]
+fn leading_blank_lines_are_not_part_of_the_title_or_body() {
+    assert_eq!(
+        MessageRef::from_bytes(b"\n \t\r\n  hello \n\t\n\n there\r\n"),
+        MessageRef {
+            title: b"  hello ".as_bstr(),
+            body: Some(b" there\r\n".as_bstr()),
+        },
+        "blank lines are skipped without trimming the nonblank lines"
     );
 }
 

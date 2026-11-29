@@ -64,9 +64,9 @@ impl<'a> CommitRef<'a> {
 }
 
 impl<'a> MessageRef<'a> {
-    /// Parse the given `input` as a message.
+    /// Parse `input` into its first nonblank paragraph and the remaining body.
     ///
-    /// Note that this cannot fail as everything will be interpreted as title if there is no body separator.
+    /// Leading blank lines and blank lines between the title and body are skipped.
     pub fn from_bytes(input: &'a [u8]) -> Self {
         let (title, body) = decode::message_title_and_body(input);
         MessageRef { title, body }

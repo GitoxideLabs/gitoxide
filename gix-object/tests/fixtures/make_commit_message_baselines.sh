@@ -13,8 +13,9 @@ subject() {
         printf '%b' "$2"
     } >"$case_dir/commit"
     commit_id=$(git hash-object -w -t commit --stdin <"$case_dir/commit")
-    # format: adds no output terminator, so the baseline is just the subject bytes.
-    git show -s --format=format:%s "$commit_id" >"$case_dir/baseline"
+    # format: adds no output terminator, so both baselines preserve trailing bytes exactly.
+    git show -s --format=format:%s "$commit_id" >"$case_dir/subject"
+    git show -s --format=format:%b "$commit_id" >"$case_dir/body"
 }
 
 trailers() {
@@ -44,6 +45,11 @@ subject whitespace_only_crlf_ends_subject 'hello \r\n \r\n there
 another line\r\n\r\nthe body\n\r\n'
 subject empty_body_lf 'hello\n\n'
 subject empty_body_crlf 'hello\r\n\r\n'
+subject empty_body_without_final_lf 'hello\n \t'
+subject empty_message ''
+subject blank_message '\r\n \t\n'
+# Skip the entire run of separator lines but retain the indentation and final blank line of the body.
+subject blank_separators_and_body_whitespace 'hello\r\n\r\n \t\r\n\tfirst body line\x20\r\n\r\n'
 subject single_line 'hello world'
 subject trailing_blank_lines 'hello world \t\r\n \n'
 subject leading_blank_lines ' \t\r\n \nhello world'
