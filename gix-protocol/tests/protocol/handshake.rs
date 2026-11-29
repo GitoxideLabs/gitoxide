@@ -155,7 +155,8 @@ async fn extract_references_from_v1_refs_with_shallow() -> gix_testtools::TestRe
 dce0ea858eef7ff61ad345cc5cdac62203fb3c10 refs/tags/gix-commitgraph-v0.0.0
 21c9b7500cb144b3169a6537961ec2b9e865be81 refs/tags/gix-commitgraph-v0.0.0^{}
 shallow 21c9b7500cb144b3169a6537961ec2b9e865be81\t
-shallow dce0ea858eef7ff61ad345cc5cdac62203fb3c10"
+shallow dce0ea858eef7ff61ad345cc5cdac62203fb3c10extra
+shallow 21c9b7500cb144b3169a6537961ec2b9e865be81abcdefabcdefabcdefabcdef"
             .as_bytes(),
     );
     let (out, shallow) = refs::from_v1_refs_received_as_part_of_handshake_and_capabilities(
@@ -170,8 +171,10 @@ shallow dce0ea858eef7ff61ad345cc5cdac62203fb3c10"
         shallow,
         vec![
             ShallowUpdate::Shallow(oid("21c9b7500cb144b3169a6537961ec2b9e865be81")),
-            ShallowUpdate::Shallow(oid("dce0ea858eef7ff61ad345cc5cdac62203fb3c10"))
-        ]
+            ShallowUpdate::Shallow(oid("dce0ea858eef7ff61ad345cc5cdac62203fb3c10")),
+            ShallowUpdate::Shallow(oid("21c9b7500cb144b3169a6537961ec2b9e865be81")),
+        ],
+        "without object-format, Git reads 40 hex digits regardless of what follows"
     );
     assert_eq!(
         out,
@@ -201,6 +204,44 @@ shallow dce0ea858eef7ff61ad345cc5cdac62203fb3c10"
             },
         ]
     );
+    Ok(())
+}
+
+#[cfg(feature = "sha256")]
+#[crate::bisync::bisync]
+#[cfg_attr(feature = "blocking-client", test)]
+#[cfg_attr(all(feature = "async-client", not(feature = "blocking-client")), async_std::test)]
+async fn v1_shallow_ids_use_the_advertised_object_format() -> gix_testtools::TestResult {
+    use gix_protocol::fetch::response::ShallowUpdate;
+
+    let (capabilities, _) = Capabilities::from_bytes(b"\0object-format=sha256")?;
+    let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let line = format!("shallow {hex}extra\n");
+    let (out, shallow) = refs::from_v1_refs_received_as_part_of_handshake_and_capabilities(
+        &mut Fixture(line.as_bytes()),
+        capabilities.iter(),
+    )
+    .await?;
+    assert!(out.is_empty(), "a shallow line is not a ref");
+    assert_eq!(
+        shallow,
+        [ShallowUpdate::Shallow(oid(hex))],
+        "the advertised SHA-256 format requires all 64 hex digits"
+    );
+    for invalid in [
+        "shallow 0123456789abcdef0123456789abcdef01234567\n",
+        "shallow 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg\n",
+    ] {
+        assert!(
+            refs::from_v1_refs_received_as_part_of_handshake_and_capabilities(
+                &mut Fixture(invalid.as_bytes()),
+                capabilities.iter(),
+            )
+            .await
+            .is_err(),
+            "a SHA-256 shallow ID must have 64 valid hex digits: {invalid:?}"
+        );
+    }
     Ok(())
 }
 
