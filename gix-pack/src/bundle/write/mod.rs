@@ -151,7 +151,7 @@ impl crate::Bundle {
                 Some(thin_pack_lookup) => {
                     let pack = interrupt::Read {
                         inner: pack,
-                        should_interrupt,
+                        should_interrupt: move || should_interrupt.load(std::sync::atomic::Ordering::Relaxed),
                     };
                     let buffered_pack = io::BufReader::new(pack);
                     let pack_entries_iter = data::input::LookupRefDeltaObjectsIter::new(
@@ -179,7 +179,7 @@ impl crate::Bundle {
                     let pack = PassThrough {
                         reader: interrupt::Read {
                             inner: pack,
-                            should_interrupt,
+                            should_interrupt: move || should_interrupt.load(std::sync::atomic::Ordering::Relaxed),
                         },
                         writer: Some(data_file.clone()),
                     };
@@ -251,7 +251,7 @@ impl crate::Bundle {
             Some(thin_pack_lookup) => {
                 let pack = interrupt::Read {
                     inner: pack,
-                    should_interrupt,
+                    should_interrupt: move || should_interrupt.load(std::sync::atomic::Ordering::Relaxed),
                 };
                 let buffered_pack = io::BufReader::with_capacity(eight_pages, pack);
                 let pack_entries_iter = data::input::LookupRefDeltaObjectsIter::new(
@@ -271,7 +271,7 @@ impl crate::Bundle {
                 let pack = PassThrough {
                     reader: interrupt::Read {
                         inner: pack,
-                        should_interrupt,
+                        should_interrupt: move || should_interrupt.load(std::sync::atomic::Ordering::Relaxed),
                     },
                     writer: Some(data_file.clone()),
                 };

@@ -91,7 +91,7 @@ impl Execute for WorktreeStream {
                     inner: std::io::sink(),
                     progress,
                 },
-                should_interrupt,
+                should_interrupt: || should_interrupt.load(std::sync::atomic::Ordering::Relaxed),
             },
         )
         .or_error()?;

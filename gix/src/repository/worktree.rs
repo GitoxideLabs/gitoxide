@@ -213,7 +213,7 @@ impl crate::Repository {
     ) -> Result<()> {
         let mut out = gix_utils::interrupt::Write {
             inner: out,
-            should_interrupt,
+            should_interrupt: || should_interrupt.load(std::sync::atomic::Ordering::Relaxed),
         };
         if options.format == gix_archive::Format::InternalTransientNonPersistable {
             std::io::copy(&mut stream.into_read(), &mut out).or_raise(|| message("Could not copy stream"))?;

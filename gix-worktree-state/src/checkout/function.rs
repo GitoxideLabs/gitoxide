@@ -1,5 +1,5 @@
 use gix_error::Result;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gix_error::{ResultExt, message};
 use gix_parallel::in_parallel_with_finalize;
@@ -95,7 +95,9 @@ where
         delayed_paths_unknown,
         delayed_paths_unprocessed,
     } = if num_threads == 1 {
-        let entries_with_paths = interrupt::Iter::new(index.entries_mut_with_paths_in(paths), should_interrupt);
+        let entries_with_paths = interrupt::Iter::new(index.entries_mut_with_paths_in(paths), || {
+            should_interrupt.load(Ordering::Relaxed)
+        });
         let mut delayed_filter_results = Vec::new();
         let mut out = chunk::process(
             entries_with_paths,
@@ -107,7 +109,9 @@ where
         chunk::process_delayed_filter_results(delayed_filter_results, &num_files, &num_bytes, &mut out, &mut ctx)?;
         out
     } else {
-        let entries_with_paths = interrupt::Iter::new(index.entries_mut_with_paths_in(paths), should_interrupt);
+        let entries_with_paths = interrupt::Iter::new(index.entries_mut_with_paths_in(paths), || {
+            should_interrupt.load(Ordering::Relaxed)
+        });
         in_parallel_with_finalize(
             gix_utils::iter::Chunks {
                 inner: entries_with_paths,
@@ -145,7 +149,9 @@ where
     while !delayed_symlinks.is_empty() {
         let previous_len = delayed_symlinks.len();
         let mut retry = Vec::new();
-        for (entry, entry_path) in interrupt::Iter::new(delayed_symlinks.into_iter(), should_interrupt) {
+        for (entry, entry_path) in interrupt::Iter::new(delayed_symlinks.into_iter(), || {
+            should_interrupt.load(Ordering::Relaxed)
+        }) {
             match chunk::checkout_entry_handle_result(
                 entry,
                 entry_path,
