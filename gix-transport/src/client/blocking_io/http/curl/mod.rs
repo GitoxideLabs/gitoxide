@@ -6,7 +6,7 @@ use std::{
     thread,
 };
 
-use gix_error::{ClassificationMarker, Error, Result, ResultExt, message};
+use gix_error::{ClassificationMarker, Error, Result, ResultExt, ThreadResultExt, message};
 use gix_utils::io;
 use parking_lot::Mutex;
 
@@ -52,7 +52,7 @@ impl Curl {
             .take()
             .expect("thread handle present")
             .join()
-            .expect("handler thread should never panic")
+            .or_panic_error("curl HTTP worker")
             .expect_err("something should have gone wrong with curl (we join on error only)");
         let (handle, req, res, redirected_base_url) = remote::new();
         self.handle = Some(handle);

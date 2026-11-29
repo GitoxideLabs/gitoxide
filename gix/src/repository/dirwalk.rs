@@ -117,7 +117,7 @@ impl Repository {
     /// Create an iterator over a running traversal, which stops if the iterator is dropped.
     /// The walk stops with a cancellation error when `should_interrupt` returns `true`.
     /// Pass `|| false` to run without caller cancellation.
-    /// With `parallel`, the predicate runs in the background worker.
+    /// With `parallel`, the predicate runs in the background worker, whose panics are returned as iteration errors.
     pub fn dirwalk_iter(
         &self,
         index: impl Into<IndexPersistedOrInMemory>,

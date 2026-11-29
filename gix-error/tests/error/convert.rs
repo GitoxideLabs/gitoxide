@@ -1,5 +1,50 @@
 use gix_error::OptionExt;
-use gix_error::{Error, ErrorExt, Exn, Result, ResultExt, bail, message, not_found, validation};
+use gix_error::{Error, ErrorExt, Exn, Result, ResultExt, ThreadResultExt, bail, message, not_found, validation};
+
+#[test]
+fn thread_results_convert_panics_at_the_call_site() -> gix_error::TestResult {
+    let success: std::thread::Result<Result<_>> = Ok(Ok(42));
+    assert_eq!(
+        success.or_panic_error("worker")?,
+        42,
+        "a successful result passes through"
+    );
+
+    let worker_error: std::thread::Result<Result> = Ok(Err(validation("invalid input").raise()));
+    let error = worker_error
+        .or_panic_error("worker")
+        .expect_err("a thread that returns an error still fails");
+    assert!(error.is_validation(), "the worker error keeps its classification");
+    assert_eq!(
+        error.iter_errors().map(ToString::to_string).collect::<Vec<_>>(),
+        ["invalid input"],
+        "the worker error is not wrapped"
+    );
+
+    let panic_cases: [(std::thread::Result<Result>, &str); 3] = [
+        (Err(Box::new("borrowed")), "worker panicked: borrowed"),
+        (Err(Box::new(String::from("owned"))), "worker panicked: owned"),
+        (Err(Box::new(42)), "worker panicked"),
+    ];
+    for (result, expected) in panic_cases {
+        let line = line!() + 1;
+        let error = result.or_panic_error("worker").expect_err("a panic becomes an error");
+        let source = error
+            .iter_errors_with_locations()
+            .next()
+            .expect("the panic conversion reports a message");
+        assert_eq!(source.error().to_string(), expected, "only string payloads add detail");
+        let location = source
+            .location()
+            .expect("the panic conversion records where it was called");
+        assert_eq!(
+            (location.file(), location.line()),
+            (file!(), line),
+            "the location is the call site"
+        );
+    }
+    Ok(())
+}
 
 #[test]
 fn public_error_round_trip_preserves_frames_and_native_sources() {

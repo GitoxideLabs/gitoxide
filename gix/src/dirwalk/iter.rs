@@ -1,5 +1,5 @@
 #[cfg(feature = "parallel")]
-use gix_error::ResultExt;
+use gix_error::{ResultExt, ThreadResultExt};
 
 use std::path::PathBuf;
 #[cfg(feature = "parallel")]
@@ -137,7 +137,7 @@ impl Iterator for Iter {
                 Some(item) => Some(Ok(item)),
                 None => {
                     let (_rx, handle) = self.rx_and_join.take()?;
-                    match handle.join().expect("no panic") {
+                    match handle.join().or_panic_error("Directory walk worker") {
                         Ok(out) => {
                             self.out = Some(out);
                             None

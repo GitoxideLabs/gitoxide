@@ -591,7 +591,7 @@ pub mod types;
 #[cfg(feature = "bstr")]
 pub use bstr;
 pub use exn::{
-    ext::{BoxedResultExt, ErrorExt, OptionExt, ResultExt},
+    ext::{BoxedResultExt, ErrorExt, OptionExt, ResultExt, ThreadResultExt},
     impls::Exn,
 };
 

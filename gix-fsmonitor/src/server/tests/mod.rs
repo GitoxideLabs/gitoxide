@@ -2,6 +2,7 @@ mod cookies;
 mod source;
 
 use super::*;
+use gix_error::ErrorExt;
 use gix_notify::EventKind;
 
 #[test]

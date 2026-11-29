@@ -1,6 +1,5 @@
 use std::{
     cell::RefCell,
-    convert::Infallible,
     sync::atomic::{AtomicUsize, Ordering},
     time::Instant,
 };
@@ -9,7 +8,7 @@ use gix::{
     Count, Progress, Result,
     bstr::{BStr, BString, ByteSlice},
     diff::rewrites::CopySource,
-    error::{ResultExt, bail},
+    error::{ErrorExt, ResultExt, ThreadResultExt},
     parallel::{InOrderIter, SequenceId},
     prelude::ObjectIdExt,
     progress,
@@ -71,7 +70,7 @@ pub fn update(
         }
         let start = Instant::now();
         let (tx_stats, rx_stats) =
-            std::sync::mpsc::channel::<std::result::Result<(SequenceId, Vec<CommitDiffStats>), Infallible>>();
+            std::sync::mpsc::channel::<std::result::Result<(SequenceId, Vec<CommitDiffStats>), ()>>();
 
         let mut all_commits = Vec::with_capacity(
             con.query_row("SELECT  COUNT(hash) from commits", [], |r| r.get::<_, usize>(0))
@@ -91,6 +90,24 @@ pub fn update(
         let mut known_commits = all_commits.clone();
         known_commits.sort();
 
+        let rewrites = {
+            // These are either configured, or we set them to the default. There is no turning them off.
+            let (r, was_configured) = gix::diff::new_rewrites(&repo.config_snapshot(), true)?;
+            if was_configured && r.is_none() {
+                gix::trace::warn!("Rename tracking is disabled by configuration, but we enable it using the default");
+            }
+            let mut r = r.unwrap_or_default();
+            r.copies = Some(gix::diff::rewrites::Copies {
+                source: if find_copies_harder {
+                    CopySource::FromSetOfModifiedFilesAndAllSources
+                } else {
+                    CopySource::FromSetOfModifiedFiles
+                },
+                percentage: None,
+            });
+            r
+        };
+
         let db_thread = scope.spawn(gix::trace::in_thread({
             move || -> Result<()> {
                 let trans = con.transaction().or_error()?;
@@ -102,7 +119,11 @@ pub fn update(
                         mut insert_file_path,
                     } = Updates::new(&trans).or_error()?;
                     for stats in InOrderIter::from(rx_stats.into_iter()) {
-                        for CommitDiffStats { id, changes } in stats.expect("infallible") {
+                        let Ok(stats) = stats else {
+                            // The producer failed; roll back instead of caching incomplete results.
+                            return Ok(());
+                        };
+                        for CommitDiffStats { id, changes } in stats {
                             new_commit.execute(params![id.as_bytes()]).or_error()?;
                             for change in changes {
                                 insert_file_path
@@ -149,24 +170,6 @@ pub fn update(
                 Ok(())
             }
         }));
-
-        let rewrites = {
-            // These are either configured, or we set them to the default. There is no turning them off.
-            let (r, was_configured) = gix::diff::new_rewrites(&repo.config_snapshot(), true)?;
-            if was_configured && r.is_none() {
-                gix::trace::warn!("Rename tracking is disabled by configuration, but we enable it using the default");
-            }
-            let mut r = r.unwrap_or_default();
-            r.copies = Some(gix::diff::rewrites::Copies {
-                source: if find_copies_harder {
-                    CopySource::FromSetOfModifiedFilesAndAllSources
-                } else {
-                    CopySource::FromSetOfModifiedFiles
-                },
-                percentage: None,
-            });
-            r
-        };
 
         #[derive(Clone)]
         struct Task {
@@ -332,7 +335,8 @@ pub fn update(
                                     }
                                 }
                                 if tx_stats.send(Ok((chunk_id, out_chunk))).is_err() {
-                                    bail!("Thread failed to send result");
+                                    // The writer has exited; its join result carries the error.
+                                    return Ok(());
                                 }
                             }
                             Ok(())
@@ -342,7 +346,6 @@ pub fn update(
                 .collect::<Vec<_>>();
             (tx, stat_workers)
         };
-        drop(tx_stats);
 
         #[derive(Clone)]
         struct Db<'a, Find: Clone> {
@@ -430,50 +433,65 @@ pub fn update(
             }
         }
 
-        let db = Db::new(&repo.objects, &traverse_progress, 50, tx_tree_ids, &known_commits);
-        let commit_iter = gix::interrupt::Iter::new(commit_id.ancestors(&db), || {
-            gix::error::message("Cancelled by user").cancelled_error()
-        });
-        let mut commits = Vec::new();
-        for c in commit_iter {
-            match c?.map(|c| c.id) {
-                Ok(c) => {
-                    if known_commits.binary_search(&c).is_err() {
-                        commits.push(c);
-                    } else {
+        let commits = (|| -> Result<_> {
+            let db = Db::new(&repo.objects, &traverse_progress, 50, tx_tree_ids, &known_commits);
+            let commit_iter = gix::interrupt::Iter::new(commit_id.ancestors(&db), || {
+                gix::error::message("Cancelled by user").cancelled_error()
+            });
+            let mut commits = Vec::new();
+            for c in commit_iter {
+                match c?.map(|c| c.id) {
+                    Ok(c) => {
+                        if known_commits.binary_search(&c).is_err() {
+                            commits.push(c);
+                        } else {
+                            break;
+                        }
+                    }
+                    Err(traverse_err) if traverse_err.is_not_found() => {
+                        writeln!(err, "shallow repository - commit history is truncated").ok();
                         break;
                     }
+                    Err(err) => return Err(err),
                 }
-                Err(traverse_err) if traverse_err.is_not_found() => {
-                    writeln!(err, "shallow repository - commit history is truncated").ok();
-                    break;
-                }
-                Err(err) => return Err(err),
             }
-        }
-        db.send_last_chunk();
-        let saw_new_commits = !commits.is_empty();
-        if saw_new_commits {
-            traverse_progress.show_throughput(start);
-        }
+            db.send_last_chunk();
+            if !commits.is_empty() {
+                traverse_progress.show_throughput(start);
+            }
+            Ok(commits)
+        })();
         drop(traverse_progress);
 
-        let stat_max = Some(commits.len());
-        stat_progress.set_max(stat_max);
-        db_progress.set_max(stat_max);
+        if let Ok(commits) = &commits {
+            let stat_max = Some(commits.len());
+            stat_progress.set_max(stat_max);
+            db_progress.set_max(stat_max);
+        }
+        // Join every worker before propagating any error, so the scope won't rethrow an unjoined panic.
+        let mut stats_result = Ok(());
         for handle in stat_threads {
-            handle.join().expect("no panic")?;
-            if gix::interrupt::is_triggered() {
-                bail!(gix::error::cancelled("Cancelled by user"));
+            stats_result = stats_result.and(handle.join().or_panic_error("query statistics worker"));
+            if stats_result.is_ok() && gix::interrupt::is_triggered() {
+                stats_result = Err(gix::error::cancelled("Cancelled by user").raise());
             }
         }
-        if saw_new_commits {
+        if commits.is_err() || stats_result.is_err() {
+            // An explicit end marker lets the writer stop even if a failed worker left a gap in the chunk sequence.
+            tx_stats.send(Err(())).ok();
+        }
+        drop(tx_stats);
+        let saw_new_commits = commits.as_ref().is_ok_and(|commits| !commits.is_empty());
+        if saw_new_commits && stats_result.is_ok() {
             stat_progress.show_throughput(start);
             change_progress.show_throughput(start);
             lines_progress.show_throughput(start);
         }
+        let db_result = db_thread.join().or_panic_error("query database writer");
 
-        db_thread.join().expect("no panic")?;
+        let mut commits = commits?;
+        stats_result?;
+        db_result?;
         if saw_new_commits {
             db_progress.show_throughput(start);
         } else {

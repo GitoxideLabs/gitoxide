@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gix_error::{ErrorExt, Result, ResultExt, bail, message};
+use gix_error::{Result, ResultExt, ThreadResultExt, bail, message};
 use gix_notify::{Batch, Budget, Event, Fence, PathKind, SynchronizeError, Watch, Watcher};
 use gix_parallel::OwnShared;
 
@@ -233,9 +233,7 @@ impl Handle {
 
     fn join(&mut self) -> Result<()> {
         match self.worker.take() {
-            Some(worker) => worker
-                .join()
-                .map_err(|_| message("filesystem monitor thread panicked").raise())?,
+            Some(worker) => worker.join().or_panic_error("filesystem monitor thread"),
             None => Ok(()),
         }
     }

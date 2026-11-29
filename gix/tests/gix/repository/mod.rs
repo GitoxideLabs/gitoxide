@@ -323,6 +323,29 @@ mod dirwalk {
     }
 
     #[test]
+    #[cfg(feature = "parallel")]
+    fn dirwalk_iter_reports_a_worker_panic() -> TestResult {
+        let repo = crate::named_repo("make_basic_repo.sh")?;
+        let mut iter = repo.dirwalk_iter(
+            repo.index()?,
+            None::<&str>,
+            || panic!("interrupt predicate failed"),
+            repo.dirwalk_options()?,
+        )?;
+        let Err(err) = iter.next().expect("the iterator yields a terminal error") else {
+            panic!("the walk must not emit entries after a worker panic");
+        };
+        assert_eq!(
+            err.to_string(),
+            "Directory walk worker panicked: interrupt predicate failed",
+            "the error identifies the worker and preserves the panic message"
+        );
+        assert!(iter.next().is_none(), "the error is yielded only once");
+        assert!(iter.into_outcome().is_none(), "a failed walk has no outcome");
+        Ok(())
+    }
+
+    #[test]
     fn dirwalk_iter_reports_caller_cancellation() -> TestResult {
         let repo = crate::named_repo("make_basic_repo.sh")?;
         let cancelled = std::cell::Cell::new(true);

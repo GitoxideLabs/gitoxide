@@ -1,5 +1,7 @@
 use std::sync::atomic::Ordering;
 
+#[cfg(feature = "parallel")]
+use crate::error::ThreadResultExt;
 use crate::error::{ResultExt, message};
 use gix_status::index_as_worktree::{Change, EntryStatus};
 
@@ -34,7 +36,8 @@ where
     /// * a tree-index comparison
     ///
     /// All of these generate distinct events which may now happen in any order, so consumers
-    /// that are ordering dependent have to restore their desired order.
+    /// that are ordering dependent have to restore their desired order. A panic in a background worker
+    /// is returned as an iteration error.
     ///
     /// This isn't feasible to do here as it would mean that returned items would have to be delayed,
     /// degrading performance for everyone who isn't order-dependent.
@@ -251,14 +254,14 @@ impl Iterator for Iter {
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     let (_rx, worktree_handle, tree_handle) = self.rx_and_join.take()?;
                     let tree_index = if let Some(handle) = tree_handle {
-                        match handle.join().expect("no panic") {
+                        match handle.join().or_panic_error("Tree-index status worker") {
                             Ok(out) => Some(out),
                             Err(err) => break Some(Err(err)),
                         }
                     } else {
                         None
                     };
-                    break match worktree_handle.join().expect("no panic") {
+                    break match worktree_handle.join().or_panic_error("Index-worktree status worker") {
                         Ok(mut out) => {
                             out.changes = Some(std::mem::take(&mut self.index_changes));
                             out.tree_index = tree_index;

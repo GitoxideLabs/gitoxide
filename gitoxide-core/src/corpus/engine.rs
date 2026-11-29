@@ -7,7 +7,7 @@ use std::{
 use bytesize::ByteSize;
 use gix::{
     Count, NestedProgress, Progress, Result,
-    error::{ErrorExt, OptionExt, ResultExt, bail, message, validation},
+    error::{ErrorExt, OptionExt, ResultExt, ThreadResultExt, bail, message, validation},
 };
 use rusqlite::params;
 
@@ -261,26 +261,28 @@ impl Engine {
                     .map(std::num::NonZeroUsize::get)
                     .ok()
                     .unwrap_or(1);
-                let (path_tx, repo_rx) = {
+                let (path_tx, repo_rx, read_repos) = {
                     let (path_tx, path_rx) = crossbeam_channel::bounded(threads * 2);
                     let (repo_tx, repo_rx) = std::sync::mpsc::channel::<(PathBuf, Result<db::Repo>)>();
-                    (0..threads).for_each(|_| {
-                        scope.spawn(gix::trace::in_thread({
-                            let path_rx = path_rx.clone();
-                            let repo_tx = repo_tx.clone();
-                            move || -> Result<_> {
-                                for repo_path in path_rx {
-                                    let res = (|| {
-                                        let repo = gix::open_opts(&repo_path, gix::open::Options::isolated())?;
-                                        db::Repo::try_from(&repo)
-                                    })();
-                                    repo_tx.send((repo_path, res)).or_error()?;
+                    let read_repos = (0..threads)
+                        .map(|_| {
+                            scope.spawn(gix::trace::in_thread({
+                                let path_rx = path_rx.clone();
+                                let repo_tx = repo_tx.clone();
+                                move || -> Result<_> {
+                                    for repo_path in path_rx {
+                                        let res = (|| {
+                                            let repo = gix::open_opts(&repo_path, gix::open::Options::isolated())?;
+                                            db::Repo::try_from(&repo)
+                                        })();
+                                        repo_tx.send((repo_path, res)).or_error()?;
+                                    }
+                                    Ok(())
                                 }
-                                Ok(())
-                            }
-                        }));
-                    });
-                    (path_tx, repo_rx)
+                            }))
+                        })
+                        .collect::<Vec<_>>();
+                    (path_tx, repo_rx, read_repos)
                 };
 
                 let find_progress = progress.add_child("find");
@@ -310,16 +312,28 @@ impl Engine {
                     Ok(out)
                 }));
 
-                let repos = gix::interrupt::Iter::new(
-                    find_git_repository_workdirs(corpus_path, find_progress, false, Some(threads)),
-                    || gix::error::cancelled("interrupted by user").raise(),
-                );
-                for res in repos {
-                    let (repo_path, _kind) = res?;
-                    path_tx.send(repo_path).or_error()?;
-                }
+                let discovery_result = (|| -> Result<()> {
+                    let repos = gix::interrupt::Iter::new(
+                        find_git_repository_workdirs(corpus_path, find_progress, false, Some(threads)),
+                        || gix::error::cancelled("interrupted by user").raise(),
+                    );
+                    for res in repos {
+                        let (repo_path, _kind) = res?;
+                        path_tx.send(repo_path).or_error()?;
+                    }
+                    Ok(())
+                })();
+                // Closing the path channel releases the readers, who in turn close the writer's input.
                 drop(path_tx);
-                write_db.join().expect("no panic")
+                let mut read_result = Ok(());
+                for handle in read_repos {
+                    read_result = read_result.and(handle.join().or_panic_error("corpus repository reader"));
+                }
+                // A writer failure can disconnect both channels; report it before any send error.
+                let repos = write_db.join().or_panic_error("corpus database writer")?;
+                read_result?;
+                discovery_result?;
+                Ok(repos)
             }
         })?;
 
@@ -335,11 +349,11 @@ impl Engine {
         let start = Instant::now();
         let repos = self.find_repos(corpus_path, corpus_id, sql_suffix.as_deref())?;
         if repos.is_empty() {
-            let res = self.refresh_repos(corpus_path, corpus_id);
+            let repos = self.refresh_repos(corpus_path, corpus_id)?;
             if sql_suffix.is_some() {
                 self.find_repos(corpus_path, corpus_id, sql_suffix.as_deref())
             } else {
-                res
+                Ok(repos)
             }
         } else {
             self.state.progress.show_throughput(start);
