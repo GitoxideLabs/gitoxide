@@ -125,7 +125,7 @@ pub(in crate::handshake::refs) fn parse_v1(
     out_shallow: &mut Vec<ShallowUpdate>,
     line: &BStr,
 ) -> Result {
-    let trimmed = line.trim_end();
+    let trimmed = line.strip_suffix(b"\n").unwrap_or(line).as_bstr();
     let (hex_hash, path) = trimmed.split_at(trimmed.find(b" ").ok_or_raise(|| {
         message!("{trimmed:?} could not be parsed. A V1 ref line should be '<hex-hash> <path>'.").corrupted()
     })?);
@@ -159,7 +159,8 @@ pub(in crate::handshake::refs) fn parse_v1(
             let object = match gix_hash::ObjectId::from_hex(hex_hash.as_bytes()) {
                 Ok(id) => id,
                 Err(_) if hex_hash.as_bstr() == "shallow" => {
-                    let id = gix_hash::ObjectId::from_hex(path)
+                    // Keep accepting trailing whitespace here: Git reads a fixed-width shallow ID.
+                    let id = gix_hash::ObjectId::from_hex(path.trim_end())
                         .or_raise(|| corruption("Could not decode shallow object ID"))?;
                     out_shallow.push(ShallowUpdate::Shallow(id));
                     return Ok(());
@@ -193,7 +194,7 @@ pub(in crate::handshake::refs) fn parse_v1(
 }
 
 pub(in crate::handshake::refs) fn parse_v2(line: &BStr) -> Result<Ref> {
-    let trimmed = line.trim_end();
+    let trimmed = line.strip_suffix(b"\n").unwrap_or(line).as_bstr();
     let mut tokens = trimmed.splitn(4, |b| *b == b' ');
     match (tokens.next(), tokens.next()) {
         (Some(hex_hash), Some(path)) => {
