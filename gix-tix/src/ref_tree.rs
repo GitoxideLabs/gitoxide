@@ -1569,7 +1569,7 @@ pub(crate) fn render_full(
         hidden,
         true,
         &authors,
-        &std::sync::atomic::AtomicBool::new(false),
+        || false,
         |event| {
             if let crate::history::Event::Complete(value) = event {
                 graph = Some(value);

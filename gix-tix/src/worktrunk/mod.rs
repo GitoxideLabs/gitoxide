@@ -434,7 +434,7 @@ impl Worktrees {
                     }
                     let result = crate::open_repository(&path, false, false)
                         .or_raise(|| message!("could not open worktree {}", path.display()))
-                        .and_then(|repository| is_dirty(&repository, &cancel))
+                        .and_then(|repository| is_dirty(&repository, || cancel.load(Ordering::Relaxed)))
                         .map_err(|err| format!("{err:#}"));
                     if cancel.load(Ordering::Relaxed) || sender.send(Update { index, result }).is_err() {
                         break;
@@ -669,8 +669,8 @@ fn logical_head(repository: &gix::Repository) -> Result<LogicalHead> {
     })
 }
 
-fn is_dirty(repository: &gix::Repository, cancel: &AtomicBool) -> Result<bool> {
-    gix::error::ensure!(!cancel.load(Ordering::Relaxed), "worktree loading was cancelled");
+fn is_dirty(repository: &gix::Repository, mut should_interrupt: impl FnMut() -> bool) -> Result<bool> {
+    gix::error::ensure!(!should_interrupt(), "worktree loading was cancelled");
     let mut status = repository
         .status(gix::progress::Discard)
         .or_raise(|| message("could not initialize worktree status"))?
@@ -683,7 +683,7 @@ fn is_dirty(repository: &gix::Repository, cancel: &AtomicBool) -> Result<bool> {
         .or_raise(|| message("could not obtain worktree status"))
         .map(|item| item.is_some())?;
     drop(status);
-    gix::error::ensure!(!cancel.load(Ordering::Relaxed), "worktree loading was cancelled");
+    gix::error::ensure!(!should_interrupt(), "worktree loading was cancelled");
     Ok(dirty)
 }
 

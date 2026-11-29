@@ -1582,7 +1582,7 @@ pub(crate) fn pin_label(pin: &history::Pin) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{path::PathBuf, sync::atomic::AtomicBool};
+    use std::path::PathBuf;
 
     use gix::error::TestResult;
 
@@ -1638,7 +1638,7 @@ mod tests {
             &[],
             false,
             &authors,
-            &AtomicBool::new(false),
+            || false,
             |event| {
                 if let history::Event::Complete(value) = event {
                     graph = Some(value);
