@@ -172,12 +172,6 @@ pub(crate) fn url(input: &BStr, protocol_end: usize) -> Result<crate::Url> {
         url.path.into()
     };
 
-    let user = if url.username.is_empty() && url.password.is_none() {
-        None
-    } else {
-        Some(url.username)
-    };
-    let password = url.password;
     let port = url.port;
 
     // SSH ignores an empty port, but retains brackets around the host.
@@ -200,8 +194,8 @@ pub(crate) fn url(input: &BStr, protocol_end: usize) -> Result<crate::Url> {
         serialize_alternative_form: false,
         path_with_percent_escapes,
         scheme,
-        user,
-        password,
+        user: url.username,
+        password: url.password,
         host,
         port,
         path,

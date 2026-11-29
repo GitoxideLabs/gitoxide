@@ -7,7 +7,7 @@ use gix_error::{ErrorExt, Message, OptionExt, Result, ResultExt, bail, ensure, v
 #[derive(Debug)]
 pub(crate) struct ParsedUrl {
     pub scheme: String,
-    pub username: String,         // Owned to allow percent-decoding
+    pub username: Option<String>, // An empty username still denotes explicit userinfo.
     pub password: Option<String>, // Owned to allow percent-decoding
     pub host: Option<String>,     // Owned to allow normalization to lowercase
     pub port: Option<u16>,
@@ -168,11 +168,11 @@ impl ParsedUrl {
             let (h, p) = Self::parse_host_port(host_port, allow_unbracketed_ipv6, strict_authority)?;
             // If we have user info, we must have a host
             ensure!(h.is_some(), invalid_domain_character());
-            (user, pass, h, p)
+            (Some(user), pass, h, p)
         } else {
             // No user info
             let (h, p) = Self::parse_host_port(authority, allow_unbracketed_ipv6, strict_authority)?;
-            (String::new(), None, h, p)
+            (None, None, h, p)
         };
 
         // Standard schemes (http, https, git, ssh) require a host
@@ -341,7 +341,7 @@ mod tests {
         assert_eq!(url.scheme, "http");
         assert_eq!(url.host.as_deref(), Some("example.com"));
         assert_eq!(url.path, "/path");
-        assert_eq!(url.username, "");
+        assert_eq!(url.username, None);
         assert_eq!(url.password, None);
         assert_eq!(url.port, None);
     }
@@ -374,7 +374,7 @@ mod tests {
     fn url_with_user() {
         let url = ParsedUrl::parse("http://user@example.com/path").unwrap();
         assert_eq!(url.scheme, "http");
-        assert_eq!(url.username, "user");
+        assert_eq!(url.username.as_deref(), Some("user"));
         assert_eq!(url.host.as_deref(), Some("example.com"));
         assert_eq!(url.path, "/path");
     }
@@ -383,7 +383,7 @@ mod tests {
     fn url_with_user_and_password() {
         let url = ParsedUrl::parse("http://user:pass@example.com/path").unwrap();
         assert_eq!(url.scheme, "http");
-        assert_eq!(url.username, "user");
+        assert_eq!(url.username.as_deref(), Some("user"));
         assert_eq!(url.password.as_deref(), Some("pass"));
         assert_eq!(url.host.as_deref(), Some("example.com"));
         assert_eq!(url.path, "/path");
@@ -441,7 +441,7 @@ mod tests {
     #[test]
     fn utf8_user_information_is_accepted() {
         let url = ParsedUrl::parse("ssh://jörg:passwörd@example.com/repo").expect("valid UTF-8 user information");
-        assert_eq!(url.username, "jörg", "the username is preserved");
+        assert_eq!(url.username.as_deref(), Some("jörg"), "the username is preserved");
         assert_eq!(url.password.as_deref(), Some("passwörd"), "the password is preserved");
     }
 
@@ -484,7 +484,7 @@ mod tests {
     fn url_with_percent_encoded_username() {
         let url = ParsedUrl::parse("http://user%20name@example.com/path").unwrap();
         assert_eq!(url.scheme, "http");
-        assert_eq!(url.username, "user name");
+        assert_eq!(url.username.as_deref(), Some("user name"));
         assert_eq!(url.password, None);
         assert_eq!(url.host.as_deref(), Some("example.com"));
         assert_eq!(url.path, "/path");
@@ -494,7 +494,7 @@ mod tests {
     fn url_with_percent_encoded_password() {
         let url = ParsedUrl::parse("http://user:pass%20word@example.com/path").unwrap();
         assert_eq!(url.scheme, "http");
-        assert_eq!(url.username, "user");
+        assert_eq!(url.username.as_deref(), Some("user"));
         assert_eq!(url.password.as_deref(), Some("pass word"));
         assert_eq!(url.host.as_deref(), Some("example.com"));
         assert_eq!(url.path, "/path");
@@ -504,7 +504,7 @@ mod tests {
     fn url_with_percent_encoded_username_and_password() {
         let url = ParsedUrl::parse("http://user%20name:pass%20word@example.com/path").unwrap();
         assert_eq!(url.scheme, "http");
-        assert_eq!(url.username, "user name");
+        assert_eq!(url.username.as_deref(), Some("user name"));
         assert_eq!(url.password.as_deref(), Some("pass word"));
         assert_eq!(url.host.as_deref(), Some("example.com"));
         assert_eq!(url.path, "/path");
@@ -514,7 +514,7 @@ mod tests {
     fn url_with_special_chars_in_username() {
         let url = ParsedUrl::parse("http://user%40name@example.com/path").unwrap();
         assert_eq!(url.scheme, "http");
-        assert_eq!(url.username, "user@name");
+        assert_eq!(url.username.as_deref(), Some("user@name"));
         assert_eq!(url.password, None);
         assert_eq!(url.host.as_deref(), Some("example.com"));
         assert_eq!(url.path, "/path");
@@ -524,7 +524,7 @@ mod tests {
     fn url_with_special_chars_in_password() {
         let url = ParsedUrl::parse("http://user:p%40ss%3Aword@example.com/path").unwrap();
         assert_eq!(url.scheme, "http");
-        assert_eq!(url.username, "user");
+        assert_eq!(url.username.as_deref(), Some("user"));
         assert_eq!(url.password.as_deref(), Some("p@ss:word"));
         assert_eq!(url.host.as_deref(), Some("example.com"));
         assert_eq!(url.path, "/path");
