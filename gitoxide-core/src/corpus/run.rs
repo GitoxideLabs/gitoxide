@@ -1,4 +1,4 @@
-use std::{path::Path, sync::atomic::AtomicBool};
+use std::path::Path;
 
 use gix::{Result, error::ResultExt, progress::DynNestedProgress};
 
@@ -15,7 +15,7 @@ impl Task {
         repo: &Path,
         progress: &mut corpus::engine::ProgressItem,
         threads: Option<usize>,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
     ) {
         let start = std::time::Instant::now();
         if let Err(err) = self.execute.execute(repo, progress, threads, should_interrupt) {
@@ -33,7 +33,7 @@ pub(crate) trait Execute {
         repo: &Path,
         progress: &mut corpus::engine::ProgressItem,
         threads: Option<usize>,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
     ) -> Result<()>;
 }
 
@@ -75,7 +75,7 @@ impl Execute for WorktreeStream {
         repo: &Path,
         progress: &mut corpus::engine::ProgressItem,
         _threads: Option<usize>,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
     ) -> Result<()> {
         use gix::Progress;
         let repo = gix::open_opts(repo, gix::open::Options::isolated())?;
@@ -91,7 +91,7 @@ impl Execute for WorktreeStream {
                     inner: std::io::sink(),
                     progress,
                 },
-                should_interrupt: || should_interrupt.load(std::sync::atomic::Ordering::Relaxed),
+                should_interrupt,
             },
         )
         .or_error()?;
@@ -107,7 +107,7 @@ impl Execute for OpenRepo {
         repo: &Path,
         _progress: &mut corpus::engine::ProgressItem,
         _threads: Option<usize>,
-        _should_interrupt: &AtomicBool,
+        _should_interrupt: &(dyn Fn() -> bool + Sync),
     ) -> Result<()> {
         gix::open_opts(repo, gix::open::Options::isolated())?;
         Ok(())
@@ -122,7 +122,7 @@ impl Execute for CountPackedObjects {
         repo: &Path,
         _progress: &mut corpus::engine::ProgressItem,
         _threads: Option<usize>,
-        _should_interrupt: &AtomicBool,
+        _should_interrupt: &(dyn Fn() -> bool + Sync),
     ) -> Result<()> {
         let repo = gix::open_opts(repo, gix::open::Options::isolated())?;
         repo.objects.packed_object_count()?;
@@ -138,14 +138,14 @@ impl Execute for VerifyOdb {
         repo: &Path,
         progress: &mut corpus::engine::ProgressItem,
         threads: Option<usize>,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
     ) -> Result<()> {
         let repo = gix::open_opts(repo, gix::open::Options::isolated())?;
         crate::repository::verify::integrity(
             repo,
             std::io::sink(),
             progress.add_child("integrity".into()),
-            &|| should_interrupt.load(std::sync::atomic::Ordering::SeqCst),
+            should_interrupt,
             crate::repository::verify::Context {
                 output_statistics: None,
                 thread_limit: threads,

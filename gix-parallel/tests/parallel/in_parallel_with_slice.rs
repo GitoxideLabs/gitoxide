@@ -8,7 +8,7 @@ fn in_parallel_with_mut_slice_in_chunks() {
         &mut input,
         None,
         |_| 0usize,
-        |item, acc, _threads_left, _should_interrupt| {
+        |item, acc, _threads_left, _should_interrupt, _request_stop| {
             *acc += *item;
             *item += 1;
             Ok::<_, ()>(())
@@ -20,6 +20,26 @@ fn in_parallel_with_mut_slice_in_chunks() {
     let expected = std::iter::repeat_n(1, num_items).sum::<usize>();
     assert_eq!(counts.iter().sum::<usize>(), expected);
     assert_eq!(input.iter().sum::<usize>(), expected * 2, "we increment each entry");
+}
+
+#[test]
+fn slice_consumer_can_request_shutdown() {
+    let mut input = [false; 2];
+    parallel::in_parallel_with_slice(
+        &mut input,
+        Some(1),
+        |_| (),
+        |item, _, _, should_interrupt, request_stop| {
+            *item = true;
+            request_stop();
+            assert!(should_interrupt(), "the worker observes its shutdown request");
+            Ok::<_, ()>(())
+        },
+        || Some(std::time::Duration::MAX),
+        std::convert::identity,
+    )
+    .expect("shutdown allows the completed item to be returned");
+    assert_eq!(input, [true, false], "shutdown skips the remaining item");
 }
 
 #[cfg(feature = "parallel")]
@@ -38,7 +58,7 @@ mod threaded {
             &mut [()],
             Some(1),
             |_| (),
-            |_item, _state, _threads_left, _should_interrupt| {
+            |_item, _state, _threads_left, _should_interrupt, _request_stop| {
                 watcher_and_worker.wait();
                 Ok::<_, ()>(())
             },
@@ -62,10 +82,10 @@ mod threaded {
             &mut input,
             Some(2),
             |thread_id| thread_id,
-            |_item, thread_id, _threads_left, should_interrupt| {
+            |_item, thread_id, _threads_left, should_interrupt, _request_stop| {
                 both_have_items.wait();
                 if *thread_id == 0 {
-                    while !should_interrupt.load(Ordering::Relaxed) {
+                    while !should_interrupt() {
                         std::thread::yield_now();
                     }
                     Err("reaction to the stop signal")
@@ -82,8 +102,8 @@ mod threaded {
     }
 
     #[test]
-    fn the_error_of_a_consumer_that_set_the_stop_flag_itself_is_still_the_cause() {
-        // Consumers receive the stop flag and may set it themselves right before failing,
+    fn the_error_of_a_consumer_that_requested_shutdown_is_still_the_cause() {
+        // Consumers may request shutdown themselves right before failing,
         // e.g. to stop nested or peer work immediately. Their error is still the cause of
         // the stop and must win over reactive errors of threads that are joined earlier.
         let thread0_has_item = &AtomicBool::new(false);
@@ -92,10 +112,10 @@ mod threaded {
             &mut input,
             Some(2),
             |thread_id| thread_id,
-            |_item, thread_id, threads_left, should_interrupt| {
+            |_item, thread_id, threads_left, should_interrupt, request_stop| {
                 if *thread_id == 0 {
                     thread0_has_item.store(true, Ordering::Relaxed);
-                    while !should_interrupt.load(Ordering::Relaxed) {
+                    while !should_interrupt() {
                         std::thread::yield_now();
                     }
                     // Wait for the causing thread to have failed for good, observable by it
@@ -109,7 +129,7 @@ mod threaded {
                     while !thread0_has_item.load(Ordering::Relaxed) {
                         std::thread::yield_now();
                     }
-                    should_interrupt.store(true, Ordering::Relaxed);
+                    request_stop();
                     Err("the cause of the stop")
                 }
             },
@@ -117,6 +137,6 @@ mod threaded {
             |thread_id| thread_id,
         )
         .expect_err("failing consumers lead to an error");
-        insta::assert_debug_snapshot!(err, "causality is not determined by the stop flag, which may be set by consumers themselves", @r#""the cause of the stop""#);
+        insta::assert_debug_snapshot!(err, "a consumer can request shutdown and still be the cause", @r#""the cause of the stop""#);
     }
 }

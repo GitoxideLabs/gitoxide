@@ -134,7 +134,7 @@ impl Engine {
                             &repo.path,
                             &mut run_progress,
                             Some(threads),
-                            &gix::interrupt::IS_INTERRUPTED,
+                            &gix::interrupt::is_triggered,
                         );
                     });
                     if let Some(err) = run.error.as_deref() {
@@ -169,7 +169,7 @@ impl Engine {
                             (guard, lane_progress, rusqlite::Connection::open(&db_path))
                         }
                     },
-                    |repo, (_guard, progress, con), _threads_left, should_interrupt| -> Result<()> {
+                    |repo, (_guard, progress, con), _threads_left, should_interrupt, request_stop| -> Result<()> {
                         progress.set_name(format!(
                             "{}",
                             repo.path
@@ -181,7 +181,7 @@ impl Engine {
                             Ok(con) => con,
                             Err(err) => {
                                 progress.fail(format!("{err:#?}"));
-                                should_interrupt.store(true, Ordering::SeqCst);
+                                request_stop();
                                 return Ok(());
                             }
                         };

@@ -2,7 +2,7 @@ use crate::Reduce;
 
 #[cfg(not(feature = "parallel"))]
 mod not_parallel {
-    use std::sync::atomic::{AtomicBool, AtomicIsize};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
     /// Runs `left` and then `right`, one after another, returning their output when both are done.
     pub fn join<O1, O2>(left: impl FnOnce() -> O1, right: impl FnOnce() -> O2) -> (O1, O2) {
@@ -96,22 +96,25 @@ mod not_parallel {
     ///
     /// This is the single-threaded counterpart of the parallel implementation: `thread_limit` is ignored,
     /// `new_thread_state` receives worker index `0`, and `consume` receives a zero `threads_left` counter.
-    /// After each item, `periodic` is called; `None` stops processing successfully, while its duration is ignored.
+    /// After each item, unless the consumer requested a stop, `periodic` is called; `None` stops processing successfully, while its duration is ignored.
     /// An error from `consume` stops processing and is returned without calling `state_to_rval`.
     pub fn in_parallel_with_slice<I, S, R, E>(
         input: &mut [I],
         _thread_limit: Option<usize>,
         new_thread_state: impl FnOnce(usize) -> S + Clone,
-        mut consume: impl FnMut(&mut I, &mut S, &AtomicIsize, &AtomicBool) -> Result<(), E> + Clone,
+        mut consume: impl FnMut(&mut I, &mut S, &AtomicIsize, &(dyn Fn() -> bool + Sync), &dyn Fn()) -> Result<(), E>
+        + Clone,
         mut periodic: impl FnMut() -> Option<std::time::Duration>,
         state_to_rval: impl FnOnce(S) -> R + Clone,
     ) -> Result<Vec<R>, E> {
         let mut state = new_thread_state(0);
-        let should_interrupt = &AtomicBool::default();
+        let stop = AtomicBool::default();
+        let should_interrupt = || stop.load(Ordering::Relaxed);
+        let request_stop = || stop.store(true, Ordering::Relaxed);
         let threads_left = &AtomicIsize::default();
         for item in input {
-            consume(item, &mut state, threads_left, should_interrupt)?;
-            if periodic().is_none() {
+            consume(item, &mut state, threads_left, &should_interrupt, &request_stop)?;
+            if should_interrupt() || periodic().is_none() {
                 break;
             }
         }
