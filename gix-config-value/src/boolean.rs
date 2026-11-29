@@ -34,10 +34,8 @@ impl TryFrom<&BStr> for Boolean {
     type Error = gix_error::Error;
 
     fn try_from(value: &BStr) -> Result<Self> {
-        if parse_true(value) {
-            Ok(Boolean(true))
-        } else if parse_false(value) {
-            Ok(Boolean(false))
+        if let Some(value) = Self::from_text(value) {
+            Ok(value)
         } else if let Ok(integer) = Integer::from_bytes::<i64>(value) {
             Ok(Boolean(integer != 0))
         } else {
@@ -59,6 +57,21 @@ impl TryFrom<&str> for Boolean {
 }
 
 impl Boolean {
+    /// Parse a boolean word without interpreting numbers, like Git's `git_parse_maybe_bool_text()`.
+    ///
+    /// Matches `yes`, `on`, `true`, `no`, `off`, and `false` case-insensitively, without trimming
+    /// whitespace. An explicitly empty value is false. All other values return `None`.
+    pub fn from_text(value: impl gix_utils::AsBStr) -> Option<Self> {
+        let value = value.as_bstr();
+        if parse_true(value) {
+            Some(Self(true))
+        } else if parse_false(value) {
+            Some(Self(false))
+        } else {
+            None
+        }
+    }
+
     /// Return true if the boolean is a true value.
     ///
     /// Note that the inner value is accessible directly as well.

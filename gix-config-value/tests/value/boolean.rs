@@ -44,6 +44,28 @@ fn ignores_case() -> gix_testtools::TestResult {
 }
 
 #[test]
+fn from_text_only_accepts_boolean_words_and_empty_input() {
+    for (input, expected) in [
+        ("YES", true),
+        ("oN", true),
+        ("true", true),
+        ("nO", false),
+        ("off", false),
+        ("FALSE", false),
+        ("", false),
+    ] {
+        assert_eq!(
+            Boolean::from_text(input),
+            Some(Boolean(expected)),
+            "{input:?} is a textual boolean"
+        );
+    }
+    for input in ["0", "1", "0k", "auto", " ", " true", "false\x0b"] {
+        assert_eq!(Boolean::from_text(input), None, "{input:?} is not a textual boolean");
+    }
+}
+
+#[test]
 fn numbers_are_parsed_as_integers() -> TestResult {
     // Use the same bases, suffixes, and full `i64` range as `Integer`.
     for (input, expected) in [
@@ -56,6 +78,8 @@ fn numbers_are_parsed_as_integers() -> TestResult {
         ("1k", true),
         ("2m", true),
         ("0k", false),
+        ("\x0b0k", false),
+        ("\x0c1", true),
         ("-0", false),
         ("2147483647", true),  // i32::MAX
         ("-2147483648", true), // i32::MIN
