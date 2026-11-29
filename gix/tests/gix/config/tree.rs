@@ -1572,13 +1572,18 @@ mod gpg {
             assert_eq!(key.default_value(), Some(expected), "default for {key:?}");
         }
         #[cfg(feature = "command")]
-        for valid in ["undefined", "NEVER", "Marginal", "fully", " ultimate "] {
+        for valid in ["undefined", "NEVER", "Marginal", "fully", "ultimate"] {
             assert!(
                 Gpg::MIN_TRUST_LEVEL.validate(valid.into()).is_ok(),
                 "Git accepts {valid} as a minimum trust level"
             );
         }
-        assert!(Gpg::MIN_TRUST_LEVEL.validate("unknown".into()).is_err());
+        for invalid in ["unknown", " ultimate ", "fully\u{a0}"] {
+            assert!(
+                Gpg::MIN_TRUST_LEVEL.validate(invalid.into()).is_err(),
+                "Git rejects {invalid:?} as a minimum trust level"
+            );
+        }
     }
 }
 
