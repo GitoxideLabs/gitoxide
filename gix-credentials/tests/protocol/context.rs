@@ -190,6 +190,18 @@ mod to_prompt {
     }
 
     #[test]
+    fn empty_username_is_not_included_in_the_prompt() {
+        let ctx = Context {
+            protocol: Some("https".into()),
+            host: Some("host".into()),
+            username: Some(String::new()),
+            ..Default::default()
+        };
+        assert_eq!(ctx.to_prompt("Password"), "Password for https://host: ");
+        assert_eq!(ctx.to_url().expect("the context has a protocol"), "https://@host");
+    }
+
+    #[test]
     fn any_scheme_means_url_is_included() {
         assert_eq!(
             Context {

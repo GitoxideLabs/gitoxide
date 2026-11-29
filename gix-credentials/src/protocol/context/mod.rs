@@ -87,11 +87,15 @@ mod access {
         /// Convert all relevant fields into a URL for consumption, escaping component delimiters.
         /// Passwords are omitted, and a missing protocol yields `None`.
         pub fn to_url(&self) -> Option<BString> {
+            self.to_url_with_username(self.username.as_deref())
+        }
+
+        fn to_url_with_username(&self, username: Option<&str>) -> Option<BString> {
             use bstr::{ByteSlice, ByteVec};
             let protocol = self.protocol.as_deref()?;
             let mut buf: BString = utf8_percent_encode(protocol, PROTOCOL).to_string().into();
             buf.push_str(b"://");
-            if let Some(user) = &self.username {
+            if let Some(user) = username {
                 buf.push_str(utf8_percent_encode(user, COMPONENT).to_string());
                 buf.push(b'@');
             }
@@ -112,9 +116,9 @@ mod access {
             }
             buf.into()
         }
-        /// Compute a prompt to obtain the given value.
+        /// Compute a prompt to obtain the given value, omitting an empty username from the displayed URL.
         pub fn to_prompt(&self, field: &str) -> String {
-            match self.to_url() {
+            match self.to_url_with_username(self.username.as_deref().filter(|user| !user.is_empty())) {
                 Some(url) => format!("{field} for {url}: "),
                 None => format!("{field}: "),
             }

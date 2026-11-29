@@ -196,8 +196,90 @@ fn https_urls_match_the_host_without_path_as_well() {
 }
 
 #[test]
-fn empty_helper_clears_helper_list() {
+fn empty_helper_clears_helper_list() -> TestResult {
     baseline::agrees_with("https://example.com:8080/clear");
+
+    let mut repo = remote::repo("credential-helpers");
+    let config = "[credential \"https://example.invalid\"]
+        helper =
+        helper = first
+        helper = \u{a0}
+        helper = \" \"
+        ";
+    repo.config_snapshot_mut()
+        .append(gix_config::File::from_bytes_no_includes(
+            config.as_bytes(),
+            gix_config::file::Metadata::from(gix_config::Source::Api),
+            Default::default(),
+        )?)?;
+    let (cascade, _, _) = repo
+        .config_snapshot()
+        .credential_helpers("https://example.invalid".try_into()?)?;
+    assert_eq!(cascade.programs.len(), 3, "nonempty whitespace does not reset helpers");
+    for (program, expected) in cascade.programs.iter().zip(["first", "\u{a0}", " "]) {
+        let gix_credentials::program::Kind::ExternalName { name_and_args } = &program.kind else {
+            panic!("expected a named helper for {expected:?}");
+        };
+        assert_eq!(name_and_args, expected, "the helper is preserved verbatim");
+    }
+    Ok(())
+}
+
+#[test]
+fn configured_username_preserves_whitespace_and_empty() -> TestResult {
+    let mut repo = remote::repo("credential-helpers");
+    for (url, expected) in [("https://empty.invalid", None), ("https://@empty.invalid", Some(""))] {
+        let (cascade, mut action, _) = repo.config_snapshot().credential_helpers(url.try_into()?)?;
+        let context = action.context_mut().expect("a credential lookup has a context");
+        context.destructure_url_in_place(cascade.use_http_path)?;
+        assert_eq!(
+            context.username.as_deref(),
+            expected,
+            "userinfo from {url} is preserved"
+        );
+    }
+    let config = "[credential]
+        username = fallback
+        [credential \"https://space.invalid\"]
+        username = \" \"
+        [credential \"https://nbsp.invalid\"]
+        username = \u{a0}
+        [credential \"https://empty.invalid\"]
+        username =
+        ";
+    repo.config_snapshot_mut()
+        .append(gix_config::File::from_bytes_no_includes(
+            config.as_bytes(),
+            gix_config::file::Metadata::from(gix_config::Source::Api),
+            Default::default(),
+        )?)?;
+    for (url, expected) in [
+        ("https://space.invalid", " "),
+        ("https://nbsp.invalid", "\u{a0}"),
+        ("https://empty.invalid", ""),
+        ("https://@fallback.invalid", "fallback"),
+        ("https://@empty.invalid", ""),
+        ("https://url-user@empty.invalid", "url-user"),
+    ] {
+        let (cascade, mut action, _) = repo.config_snapshot().credential_helpers(url.try_into()?)?;
+        let context = action.context_mut().expect("a credential lookup has a context");
+        context.destructure_url_in_place(cascade.use_http_path)?;
+        assert_eq!(
+            context.username.as_deref(),
+            Some(expected),
+            "username decoded for {url}"
+        );
+        let mut helper_input = Vec::new();
+        context.write_to(&mut helper_input)?;
+        let expected = format!("username={expected}");
+        assert!(
+            helper_input
+                .split(|&byte| byte == b'\n')
+                .any(|line| line == expected.as_bytes()),
+            "the helper protocol carries {expected:?} as a field for {url}"
+        );
+    }
+    Ok(())
 }
 
 #[test]
