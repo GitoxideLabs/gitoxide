@@ -67,7 +67,7 @@ pub(crate) mod function {
             .prepare_fetch(&mut progress, Default::default())?
             .with_dry_run(dry_run)
             .with_shallow(shallow)
-            .receive(&mut progress, &gix::interrupt::IS_INTERRUPTED)?;
+            .receive(&mut progress, &gix::interrupt::is_triggered)?;
 
         if handshake_info {
             writeln!(out, "Handshake Information").or_error()?;

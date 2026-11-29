@@ -85,12 +85,12 @@ pub(crate) mod function {
             .with_shallow(shallow)
             .with_ref_name(ref_name.as_ref())?
             .with_revision(revision)?
-            .fetch_then_checkout(&mut progress, &gix::interrupt::IS_INTERRUPTED)?;
+            .fetch_then_checkout(&mut progress, &gix::interrupt::is_triggered)?;
 
         let (repo, outcome) = if bare {
             (checkout.persist(), None)
         } else {
-            let (repo, outcome) = checkout.main_worktree(progress, &gix::interrupt::IS_INTERRUPTED)?;
+            let (repo, outcome) = checkout.main_worktree(progress, &gix::interrupt::is_triggered)?;
             (repo, Some(outcome))
         };
 

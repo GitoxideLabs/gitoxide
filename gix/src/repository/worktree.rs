@@ -208,12 +208,12 @@ impl crate::Repository {
         mut stream: gix_worktree_stream::Stream,
         out: impl std::io::Write + std::io::Seek,
         blobs: impl gix_utils::progress::Count,
-        should_interrupt: &std::sync::atomic::AtomicBool,
+        should_interrupt: &dyn Fn() -> bool,
         options: gix_archive::Options,
     ) -> Result<()> {
         let mut out = gix_utils::interrupt::Write {
             inner: out,
-            should_interrupt: || should_interrupt.load(std::sync::atomic::Ordering::Relaxed),
+            should_interrupt,
         };
         if options.format == gix_archive::Format::InternalTransientNonPersistable {
             std::io::copy(&mut stream.into_read(), &mut out).or_raise(|| message("Could not copy stream"))?;
@@ -222,7 +222,7 @@ impl crate::Repository {
         gix_archive::write_stream_seek(
             &mut stream,
             |stream| {
-                if should_interrupt.load(std::sync::atomic::Ordering::Relaxed) {
+                if should_interrupt() {
                     bail!(gix_error::cancelled("Cancelled by user"));
                 }
                 let res = stream.next_entry();

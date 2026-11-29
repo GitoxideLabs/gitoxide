@@ -6,7 +6,7 @@ use std::{
     fs,
     io::{ErrorKind, ErrorKind::AlreadyExists},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use gix_object::{Data, bstr::ByteSlice};
@@ -171,7 +171,7 @@ fn checkout_does_not_follow_terminal_symlinks() -> TestResult {
                     objects,
                     &progress::Discard,
                     &progress::Discard,
-                    &AtomicBool::default(),
+                    &|| false,
                     gix_worktree_state::checkout::Options {
                         // Exercise regular files and the symlink-as-file fallback with the same collisions.
                         fs: gix_fs::Capabilities {
@@ -309,7 +309,7 @@ fn delayed_symlinks_do_not_reuse_replaced_directory_prefixes() -> gix_testtools:
                 objects,
                 &progress::Discard,
                 &progress::Discard,
-                &AtomicBool::default(),
+                &|| false,
                 gix_worktree_state::checkout::Options {
                     fs: capabilities,
                     destination_is_initially_empty,
@@ -866,7 +866,7 @@ fn deferred_symlink_overwrites_preserve_existing_links_until_ready() -> TestResu
             objects,
             &progress::Discard,
             &progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
             opts.clone(),
         )
         .expect_err("the second link's missing blob aborts checkout before the first can be retried");
@@ -1247,7 +1247,7 @@ fn checkout_index_in_tmp_dir_opts(
         db,
         &progress::Discard,
         &progress::Discard,
-        &AtomicBool::default(),
+        &|| false,
         opts,
     )?;
     Ok((source_tree, destination, index, outcome))

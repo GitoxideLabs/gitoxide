@@ -1,7 +1,4 @@
-use std::{
-    path::Path,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::path::Path;
 
 use gix_error::{ClassificationMarker, ErrorExt, OptionExt, ResultExt, bail, ensure, message, validation};
 use gix_utils::progress::{NestedProgress, Progress};
@@ -83,7 +80,7 @@ impl crate::Repository {
     /// method are removed if adding the worktree fails or is interrupted.
     ///
     /// `progress` reports the number of files checked out and bytes written through the named `checkout` and
-    /// `writing` child progress items, respectively. Set `should_interrupt` to `true` to request cancellation.
+    /// `writing` child progress items, respectively. Have `should_interrupt` return `true` to request cancellation.
     /// It is checked before worktree preparation, during checkout, and again before writing the index and
     /// finalizing the worktree. An observed interruption returns an error and triggers the cleanup described above.
     ///
@@ -115,7 +112,7 @@ impl crate::Repository {
         destination: impl AsRef<Path>,
         head: Head,
         progress: P,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
     ) -> Result<(crate::Repository, gix_worktree_state::checkout::Outcome)>
     where
         P: NestedProgress,
@@ -130,12 +127,12 @@ impl crate::Repository {
     /// The same validation, configuration and HEAD initialization as [`Self::add_worktree()`] apply.
     /// Dropping the returned preparation rolls back the registration. Call [`PrepareCheckout::persist()`]
     /// to keep it without checkout, or [`PrepareCheckout::checkout()`] to check out and finish registration.
-    /// Set `should_interrupt` to `true` to request cancellation, checked before preparation and before returning the handle.
+    /// Have `should_interrupt` return `true` to request cancellation, checked before preparation and before returning the handle.
     pub fn prepare_add_worktree(
         &self,
         destination: impl AsRef<Path>,
         head: Head,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &dyn Fn() -> bool,
     ) -> Result<PrepareCheckout> {
         let repo = self.with_absolute_paths()?;
         let destination = destination.as_ref();
@@ -173,7 +170,7 @@ impl crate::Repository {
                 (gix_ref::Target::Object(commit_id), commit_id, root_tree_id)
             }
         };
-        ensure!(!should_interrupt.load(Ordering::Relaxed), Error::Interrupted);
+        ensure!(!should_interrupt(), Error::Interrupted);
 
         let main_repo = repo
             .main_repo()
@@ -364,7 +361,7 @@ impl PrepareCheckout {
     /// symlink support; see [`crate::Repository::filesystem_options()`] for when this happens.
     ///
     /// `progress` reports files checked out and bytes written through the `checkout` and `writing`
-    /// child progress items, respectively. Set `should_interrupt` to `true` to request cancellation;
+    /// child progress items, respectively. Have `should_interrupt` return `true` to request cancellation;
     /// it is checked before and during checkout.
     ///
     /// Failure or cancellation rolls back its checkout and private administration. A destination
@@ -372,7 +369,7 @@ impl PrepareCheckout {
     pub fn checkout<P>(
         self,
         progress: P,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
     ) -> Result<(crate::Repository, gix_worktree_state::checkout::Outcome)>
     where
         P: NestedProgress,
@@ -394,13 +391,13 @@ pub(crate) fn checkout_tree<P>(
     repo: &crate::Repository,
     root_tree_id: &gix_hash::oid,
     mut progress: P,
-    should_interrupt: &AtomicBool,
+    should_interrupt: &(dyn Fn() -> bool + Sync),
 ) -> Result<gix_worktree_state::checkout::Outcome>
 where
     P: NestedProgress,
     P::SubProgress: NestedProgress + 'static,
 {
-    ensure!(!should_interrupt.load(Ordering::Relaxed), Error::Interrupted);
+    ensure!(!should_interrupt(), Error::Interrupted);
     let repo = repo.with_absolute_paths()?;
     let work_dir = repo
         .workdir()
@@ -454,7 +451,7 @@ where
     )?;
     files.show_throughput(started);
     bytes.show_throughput(started);
-    ensure!(!should_interrupt.load(Ordering::Relaxed), Error::Interrupted);
+    ensure!(!should_interrupt(), Error::Interrupted);
     index
         .write(Default::default(), repo.config.shared_repository_permissions)
         .or_raise(|| message("Could not write the linked worktree index"))?;

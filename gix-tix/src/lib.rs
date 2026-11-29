@@ -5075,7 +5075,7 @@ fn fetch_remote(
     phase.set(15);
     phase.set_name("remote enumeration");
     fetch
-        .receive(&mut progress, &AtomicBool::default())
+        .receive(&mut progress, &|| false)
         .or_raise(|| message!("could not fetch from {remote_name}"))?;
     phase.set(95);
     phase.set_name("finalizing refs");

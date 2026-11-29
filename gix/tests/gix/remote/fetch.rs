@@ -13,7 +13,6 @@ mod shallow {
 #[cfg(any(feature = "blocking-network-client", feature = "async-network-client-async-std"))]
 mod blocking_and_async_io {
     use gix_testtools::{Result, TestResult};
-    use std::sync::atomic::AtomicBool;
 
     use gix::{
         config::tree::Protocol,
@@ -160,7 +159,7 @@ mod blocking_and_async_io {
         if gix_testtools::run_in_isolated_process()? {
             return Ok(());
         }
-        use gix::{config::tree::User, error::MetadataValue, interrupt::IS_INTERRUPTED};
+        use gix::{config::tree::User, error::MetadataValue, interrupt::is_triggered};
         use gix_odb::store::init::Slots;
         use gix_testtools::tempfile;
         fn create_empty_commit(repo: &gix::Repository) -> TestResult {
@@ -225,7 +224,7 @@ mod blocking_and_async_io {
                 Default::default(),
                 gix::open::Options::isolated().object_store_slots(Slots::Given(max_packs)),
             )?
-            .fetch_only(gix::progress::Discard, &IS_INTERRUPTED)?;
+            .fetch_only(gix::progress::Discard, &is_triggered)?;
 
             let remote_head_name = "refs/remotes/origin/HEAD";
             let default_branch = remote_repo.head_name()?.expect("the remote has a branch");
@@ -260,7 +259,7 @@ mod blocking_and_async_io {
                 match remote
                     .connect(Fetch)?
                     .prepare_fetch(gix::progress::Discard, Default::default())?
-                    .receive(gix::progress::Discard, &IS_INTERRUPTED)
+                    .receive(gix::progress::Discard, &is_triggered)
                 {
                     Ok(out) => {
                         check_fetch_output(&local_repo, out, expected_object_count)?;
@@ -308,7 +307,7 @@ mod blocking_and_async_io {
         remote
             .connect(Fetch)?
             .prepare_fetch(gix::progress::Discard, Default::default())?
-            .receive(gix::progress::Discard, &AtomicBool::default())?;
+            .receive(gix::progress::Discard, &|| false)?;
 
         assert!(
             repo.path().join("HEAD").metadata().or_error()?.is_file(),
@@ -350,7 +349,7 @@ mod blocking_and_async_io {
                 Ok(r)
             }
         })
-        .fetch_only(gix::progress::Discard, &AtomicBool::default())?;
+        .fetch_only(gix::progress::Discard, &|| false)?;
 
         match out.status {
             Status::Change {
@@ -410,7 +409,7 @@ mod blocking_and_async_io {
             .await?
             .prepare_fetch(gix::progress::Discard, Default::default())
             .await?
-            .receive(gix::progress::Discard, &AtomicBool::default())
+            .receive(gix::progress::Discard, &|| false)
             .await?;
 
         assert!(
@@ -468,7 +467,7 @@ mod blocking_and_async_io {
             .await?
             .prepare_fetch(gix::progress::Discard, Default::default())
             .await?
-            .receive(gix::progress::Discard, &AtomicBool::default())
+            .receive(gix::progress::Discard, &|| false)
             .await?;
 
         assert_eq!(
@@ -508,7 +507,7 @@ mod blocking_and_async_io {
                         ),
                         tmp.path(),
                     )?
-                    .fetch_only(gix::progress::Discard, &std::sync::atomic::AtomicBool::default())
+                    .fetch_only(gix::progress::Discard, &|| false)
                     .await?
                     .0;
                     assert_eq!(
@@ -554,7 +553,7 @@ mod blocking_and_async_io {
                     .await?
                     .prepare_fetch(gix::progress::Discard, Default::default())
                     .await?
-                    .receive(gix::progress::Discard, &AtomicBool::default())
+                    .receive(gix::progress::Discard, &|| false)
                     .await?;
 
                 match changes.status {
@@ -611,7 +610,7 @@ mod blocking_and_async_io {
                     if request_depth {
                         prepare = prepare.with_shallow(fetch::Shallow::DepthAtRemote(2.try_into()?));
                     }
-                    let (repo, _) = prepare.fetch_only(progress::Discard, &AtomicBool::default())?;
+                    let (repo, _) = prepare.fetch_only(progress::Discard, &|| false)?;
                     let initial = if request_depth { "shallow.initial" } else { "shallow" };
                     assert_eq!(
                         mode(&repo.shallow_file()?)?,
@@ -626,7 +625,7 @@ mod blocking_and_async_io {
                             .connect(Fetch)?
                             .prepare_fetch(progress::Discard, Default::default())?
                             .with_shallow(fetch::Shallow::Deepen(1))
-                            .receive(progress::Discard, &AtomicBool::default())?;
+                            .receive(progress::Discard, &|| false)?;
                         assert_eq!(
                             mode(&repo.shallow_file()?)?,
                             mode(&git_path.join("shallow"))?,
@@ -679,7 +678,7 @@ mod blocking_and_async_io {
                 .await?
                 .prepare_fetch(progress::Discard, Default::default())
                 .await?
-                .receive(progress::Discard, &AtomicBool::default())
+                .receive(progress::Discard, &|| false)
                 .await;
             let err = result.expect_err("an ordinary fetch cannot establish a shallow boundary");
             assert!(err.is_validation(), "protocol v{version}: {err:#}");
@@ -703,7 +702,7 @@ mod blocking_and_async_io {
                     .await?
                     .prepare_fetch(progress::Discard, Default::default())
                     .await?
-                    .receive(progress::Discard, &AtomicBool::default())
+                    .receive(progress::Discard, &|| false)
                     .await?;
             }
             assert_eq!(
@@ -745,7 +744,7 @@ mod blocking_and_async_io {
             .prepare_fetch(gix::progress::Discard, Default::default())
             .await?
             .with_shallow(fetch::Shallow::Deepen(0))
-            .receive(gix::progress::Discard, &AtomicBool::default())
+            .receive(gix::progress::Discard, &|| false)
             .await?;
 
         assert!(
@@ -796,7 +795,7 @@ mod blocking_and_async_io {
             .prepare_fetch(gix::progress::Discard, Default::default())
             .await?
             .with_shallow(fetch::Shallow::Deepen(1))
-            .receive(gix::progress::Discard, &AtomicBool::default())
+            .receive(gix::progress::Discard, &|| false)
             .await?;
 
         assert!(
@@ -881,7 +880,7 @@ mod blocking_and_async_io {
                         .await?
                         .prepare_fetch(gix::progress::Discard, Default::default())
                         .await?
-                        .receive(gix::progress::Discard, &AtomicBool::default())
+                        .receive(gix::progress::Discard, &|| false)
                         .await?;
 
                     match res.status {
@@ -937,7 +936,7 @@ mod blocking_and_async_io {
                 .await?
                 .prepare_fetch(gix::progress::Discard, Default::default())
                 .await?
-                .receive(gix::progress::Discard, &AtomicBool::default())
+                .receive(gix::progress::Discard, &|| false)
                 .await?;
 
             match res.status {
@@ -1010,7 +1009,7 @@ mod blocking_and_async_io {
             .await?
             .prepare_fetch(gix::progress::Discard, Default::default())
             .await?
-            .receive(gix::progress::Discard, &AtomicBool::default())
+            .receive(gix::progress::Discard, &|| false)
             .await
             .unwrap_err();
 
@@ -1060,7 +1059,7 @@ mod blocking_and_async_io {
                     .await?
                     .prepare_fetch(progress::Discard, Default::default())
                     .await?
-                    .receive(progress::Discard, &AtomicBool::default())
+                    .receive(progress::Discard, &|| false)
                     .await?;
                 assert!(matches!(
                     outcome.status,
@@ -1082,7 +1081,7 @@ mod blocking_and_async_io {
                     .prepare_fetch(progress::Discard, Default::default())
                     .await?
                     .with_dry_run(dry_run)
-                    .receive(progress::Discard, &AtomicBool::default())
+                    .receive(progress::Discard, &|| false)
                     .await?;
                 let refs = match outcome.status {
                     fetch::Status::Change {

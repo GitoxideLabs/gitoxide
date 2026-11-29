@@ -24,7 +24,7 @@ impl PrepareFetch {
     pub async fn fetch_only<P>(
         &mut self,
         mut progress: P,
-        should_interrupt: &std::sync::atomic::AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
     ) -> Result<(crate::Repository, crate::remote::fetch::Outcome)>
     where
         P: crate::NestedProgress,
@@ -338,7 +338,7 @@ impl PrepareFetch {
     pub fn fetch_then_checkout<P>(
         &mut self,
         progress: P,
-        should_interrupt: &std::sync::atomic::AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
     ) -> Result<(crate::clone::PrepareCheckout, crate::remote::fetch::Outcome)>
     where
         P: crate::NestedProgress,

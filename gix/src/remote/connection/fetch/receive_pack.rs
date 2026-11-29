@@ -1,8 +1,4 @@
-use std::{
-    ops::DerefMut,
-    path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::{ops::DerefMut, path::PathBuf};
 
 use gix_error::{ResultExt, bail, message};
 use gix_odb::store::RefreshMode;
@@ -76,7 +72,7 @@ where
     /// - `gitoxide.userAgent` is read to obtain the application user agent for git servers and for HTTP servers as well.
     ///
     #[gix_protocol::bisync::bisync]
-    pub async fn receive<P>(self, progress: P, should_interrupt: &AtomicBool) -> Result<Outcome>
+    pub async fn receive<P>(self, progress: P, should_interrupt: &(dyn Fn() -> bool + Sync)) -> Result<Outcome>
     where
         P: gix_utils::progress::NestedProgress,
         P::SubProgress: 'static,
@@ -97,7 +93,7 @@ where
         mut self,
         repo: &crate::Repository,
         progress: P,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
         is_initial_clone: bool,
     ) -> Result<Outcome>
     where
@@ -211,7 +207,7 @@ where
                         reader,
                         Some(&repo.objects.store_ref().path().join("pack")),
                         progress,
-                        &|| should_interrupt.load(Ordering::Relaxed),
+                        should_interrupt,
                         Some(Box::new({
                             let repo = repo.clone();
                             repo.objects
@@ -337,7 +333,7 @@ impl gix_protocol::fetch::Negotiate for Negotiate<'_, '_, '_> {
     fn has_local_commit_history(
         &mut self,
         commit_ids: &[gix_hash::ObjectId],
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
     ) -> Result<bool> {
         let result = self
             .repo
@@ -345,7 +341,7 @@ impl gix_protocol::fetch::Negotiate for Negotiate<'_, '_, '_> {
             .use_commit_graph(false)
             .all()?
             .try_for_each(|item| {
-                if should_interrupt.load(Ordering::Relaxed) {
+                if should_interrupt() {
                     bail!(std::io::Error::new(
                         std::io::ErrorKind::Interrupted,
                         "Checking the history of remote shallow boundaries was interrupted",

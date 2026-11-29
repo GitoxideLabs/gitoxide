@@ -17,23 +17,20 @@ impl Worktree<'_> {
     /// symlink support; see [`crate::Repository::filesystem_options()`] for when this happens.
     ///
     /// `progress` reports files checked out and bytes written through the `checkout` and `writing`
-    /// child progress items, respectively. Set `should_interrupt` to `true` to request cancellation;
+    /// child progress items, respectively. Have `should_interrupt` return `true` to request cancellation;
     /// it is checked before destination validation, or before and during checkout.
     pub fn checkout<P>(
         &self,
         progress: P,
-        should_interrupt: &std::sync::atomic::AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
     ) -> Result<gix_worktree_state::checkout::Outcome>
     where
         P: gix_utils::progress::NestedProgress,
         P::SubProgress: gix_utils::progress::NestedProgress + 'static,
     {
         use gix_error::{ErrorExt, ResultExt, bail, ensure, message};
-        use std::{fs, sync::atomic::Ordering};
-        ensure!(
-            !should_interrupt.load(Ordering::Relaxed),
-            crate::worktree::add::Error::Interrupted
-        );
+        use std::fs;
+        ensure!(!should_interrupt(), crate::worktree::add::Error::Interrupted);
         let repo = self.parent;
         ensure!(
             !self.is_main(),

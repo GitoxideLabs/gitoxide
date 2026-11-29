@@ -1,5 +1,4 @@
 use gix_error::Result;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use gix_error::{ResultExt, message};
 use gix_parallel::in_parallel_with_finalize;
@@ -10,7 +9,7 @@ use crate::checkout::{chunk, entry};
 
 /// Checkout the entire `index` into `dir`, and resolve objects found in index entries with `objects` to write their content to their
 /// respective path in `dir`.
-/// Use `files` to count each fully checked out file, and count the amount written `bytes`. If `should_interrupt` is `true`, the
+/// Use `files` to count each fully checked out file, and count the amount written `bytes`. If `should_interrupt` returns `true`, the
 /// operation will abort.
 /// `options` provide a lot of context on how to perform the operation.
 ///
@@ -28,7 +27,7 @@ pub fn checkout<Find>(
     objects: Find,
     files: &dyn gix_utils::progress::Count,
     bytes: &dyn gix_utils::progress::Count,
-    should_interrupt: &AtomicBool,
+    should_interrupt: &(dyn Fn() -> bool + Sync),
     options: crate::checkout::Options,
 ) -> Result<crate::checkout::Outcome>
 where
@@ -48,7 +47,7 @@ fn checkout_inner<Find>(
     objects: Find,
     files: &dyn gix_utils::progress::Count,
     bytes: &dyn gix_utils::progress::Count,
-    should_interrupt: &AtomicBool,
+    should_interrupt: &(dyn Fn() -> bool + Sync),
     mut options: crate::checkout::Options,
 ) -> Result<crate::checkout::Outcome>
 where
@@ -95,9 +94,7 @@ where
         delayed_paths_unknown,
         delayed_paths_unprocessed,
     } = if num_threads == 1 {
-        let entries_with_paths = interrupt::Iter::new(index.entries_mut_with_paths_in(paths), || {
-            should_interrupt.load(Ordering::Relaxed)
-        });
+        let entries_with_paths = interrupt::Iter::new(index.entries_mut_with_paths_in(paths), should_interrupt);
         let mut delayed_filter_results = Vec::new();
         let mut out = chunk::process(
             entries_with_paths,
@@ -109,9 +106,7 @@ where
         chunk::process_delayed_filter_results(delayed_filter_results, &num_files, &num_bytes, &mut out, &mut ctx)?;
         out
     } else {
-        let entries_with_paths = interrupt::Iter::new(index.entries_mut_with_paths_in(paths), || {
-            should_interrupt.load(Ordering::Relaxed)
-        });
+        let entries_with_paths = interrupt::Iter::new(index.entries_mut_with_paths_in(paths), should_interrupt);
         in_parallel_with_finalize(
             gix_utils::iter::Chunks {
                 inner: entries_with_paths,
@@ -149,9 +144,7 @@ where
     while !delayed_symlinks.is_empty() {
         let previous_len = delayed_symlinks.len();
         let mut retry = Vec::new();
-        for (entry, entry_path) in interrupt::Iter::new(delayed_symlinks.into_iter(), || {
-            should_interrupt.load(Ordering::Relaxed)
-        }) {
+        for (entry, entry_path) in interrupt::Iter::new(delayed_symlinks.into_iter(), should_interrupt) {
             match chunk::checkout_entry_handle_result(
                 entry,
                 entry_path,

@@ -2,7 +2,6 @@ use crate::{Repository, clone::PrepareCheckout};
 
 ///
 pub mod main_worktree {
-    use std::sync::atomic::AtomicBool;
 
     use crate::error::{ResultExt, message};
 
@@ -43,7 +42,7 @@ pub mod main_worktree {
         ///
         /// Like [`gix_worktree_state::checkout()`], interruption alone does not return an error: this method writes the
         /// index and returns `Ok((repository, outcome))` even if only part of the worktree was checked out.
-        /// Callers must inspect `should_interrupt` after this method returns to distinguish interruption from completion;
+        /// Callers must poll `should_interrupt` after this method returns to distinguish interruption from completion;
         /// `Ok` and an outcome without errors do not guarantee a complete checkout.
         ///
         /// The returned repository and any partially checked-out files are retained when this preparation is dropped,
@@ -56,7 +55,7 @@ pub mod main_worktree {
         pub fn main_worktree<P>(
             &mut self,
             mut progress: P,
-            should_interrupt: &AtomicBool,
+            should_interrupt: &(dyn Fn() -> bool + Sync),
         ) -> Result<(Repository, gix_worktree_state::checkout::Outcome)>
         where
             P: gix_utils::progress::NestedProgress,
@@ -68,7 +67,7 @@ pub mod main_worktree {
         fn main_worktree_inner(
             &mut self,
             progress: &mut dyn gix_utils::progress::DynNestedProgress,
-            should_interrupt: &AtomicBool,
+            should_interrupt: &(dyn Fn() -> bool + Sync),
         ) -> Result<(Repository, gix_worktree_state::checkout::Outcome)> {
             let _span = gix_trace::coarse!("gix::clone::PrepareCheckout::main_worktree()");
             let repo = self

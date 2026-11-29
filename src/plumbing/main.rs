@@ -322,7 +322,7 @@ pub fn main() -> Result<()> {
                     &path,
                     out,
                     progress,
-                    &should_interrupt,
+                    &gix::interrupt::is_triggered,
                     core::repository::worktree::AddOptions {
                         new_branch: branch,
                         commit_ish,
@@ -798,7 +798,7 @@ pub fn main() -> Result<()> {
                         repository,
                         err,
                         progress,
-                        &should_interrupt,
+                        &gix::interrupt::is_triggered,
                         core::index::checkout_exclusive::Options {
                             index: core::index::Options { object_hash, format },
                             empty_files,
@@ -924,7 +924,7 @@ pub fn main() -> Result<()> {
                             core::pack::receive::Context {
                                 thread_limit,
                                 format,
-                                should_interrupt,
+                                should_interrupt: &gix::interrupt::is_triggered,
                                 out,
                                 object_hash,
                             },

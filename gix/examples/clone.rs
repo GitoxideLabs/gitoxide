@@ -29,14 +29,14 @@ fn main() -> Result<()> {
 
     println!("Cloning {} into {}...", repo_url, dst.display());
     let (mut prepare_checkout, _) =
-        prepare_clone.fetch_then_checkout(gix::progress::Discard, &gix::interrupt::IS_INTERRUPTED)?;
+        prepare_clone.fetch_then_checkout(gix::progress::Discard, &gix::interrupt::is_triggered)?;
 
     println!(
         "Checking out into {} ...",
         prepare_checkout.repo().workdir().expect("should be there").display()
     );
 
-    let (repo, _) = prepare_checkout.main_worktree(gix::progress::Discard, &gix::interrupt::IS_INTERRUPTED)?;
+    let (repo, _) = prepare_checkout.main_worktree(gix::progress::Discard, &gix::interrupt::is_triggered)?;
     println!(
         "Repo cloned into {}",
         repo.workdir().expect("directory pre-created").display()

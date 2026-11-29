@@ -53,7 +53,6 @@ pub struct Context<'a, T> {
 
 #[cfg(feature = "fetch")]
 mod with_fetch {
-    use std::sync::atomic::AtomicBool;
 
     use bstr::ByteSlice;
     use gix_error::Result;
@@ -96,7 +95,7 @@ mod with_fetch {
         fn has_local_commit_history(
             &mut self,
             _commit_ids: &[gix_hash::ObjectId],
-            _should_interrupt: &AtomicBool,
+            _should_interrupt: &(dyn Fn() -> bool + Sync),
         ) -> Result<bool> {
             Ok(false)
         }
