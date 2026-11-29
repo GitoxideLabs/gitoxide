@@ -1,5 +1,7 @@
 use gix_error::Result;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "parallel")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use gix_error::{OptionExt, ResourceExhaustionKind, ResultExt, bail, message};
 use gix_parallel::{self as threading, OwnShared};
@@ -142,7 +144,7 @@ pub(super) unsafe fn all<T, F, MBFN, R>(
     modify_base: MBFN,
     ref_delta_children: Option<super::SharedRefDeltaChildren>,
     object_hash: gix_hash::Kind,
-    should_interrupt: &AtomicBool,
+    should_interrupt: &(dyn Fn() -> bool + Sync),
 ) -> Result
 where
     T: Send,
@@ -217,7 +219,7 @@ fn resolve_serial<T, F, MBFN, R>(
     mut modify_base: MBFN,
     ref_delta_children: Option<super::SharedRefDeltaChildren>,
     object_hash: gix_hash::Kind,
-    should_interrupt: &AtomicBool,
+    should_interrupt: &(dyn Fn() -> bool + Sync),
 ) -> Result
 where
     T: Send,
@@ -229,7 +231,7 @@ where
     let mut fully_resolved_delta_bytes = Vec::new();
     let mut inflate = gix_zlib::Inflate::default();
     while let Some(task) = work.pop() {
-        if should_interrupt.load(Ordering::Relaxed) {
+        if should_interrupt() {
             return Err(interrupted());
         }
         resolve_task(
@@ -272,7 +274,7 @@ fn resolve_parallel<T, F, MBFN, R>(
     modify_base: MBFN,
     ref_delta_children: Option<super::SharedRefDeltaChildren>,
     object_hash: gix_hash::Kind,
-    should_interrupt: &AtomicBool,
+    should_interrupt: &(dyn Fn() -> bool + Sync),
 ) -> Result
 where
     T: Send,
@@ -322,7 +324,7 @@ where
                                     if abort.load(Ordering::Relaxed) {
                                         return Ok(());
                                     }
-                                    if should_interrupt.load(Ordering::Relaxed) {
+                                    if should_interrupt() {
                                         abort.store(true, Ordering::Relaxed);
                                         return Err(interrupted());
                                     }
@@ -640,7 +642,7 @@ fn decoded_size(size: u64) -> Result<usize> {
 mod tests {
     use std::{
         io::Write,
-        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        sync::atomic::{AtomicUsize, Ordering},
         time::Duration,
     };
 
@@ -752,7 +754,7 @@ mod tests {
                 object_progress: Box::new(object_progress),
                 size_progress: &mut progress::Discard,
                 thread_limit: Some(1),
-                should_interrupt: &AtomicBool::new(false),
+                should_interrupt: &|| false,
                 object_hash: gix_hash::Kind::Sha1,
             },
         )?;
@@ -857,7 +859,6 @@ mod tests {
         F: for<'r> Fn(data::EntryRange, &'r Vec<u8>) -> Option<&'r [u8]> + Send + Clone,
         MBFN: FnMut(&mut (), &dyn progress::Progress, traverse::Context<'_>) -> Result + Send + Clone,
     {
-        let should_interrupt = AtomicBool::new(false);
         let mut size_progress = progress::Discard;
         tree.traverse(
             resolve,
@@ -868,7 +869,7 @@ mod tests {
                 object_progress: Box::new(progress::Discard),
                 size_progress: &mut size_progress,
                 thread_limit,
-                should_interrupt: &should_interrupt,
+                should_interrupt: &|| false,
                 object_hash: gix_hash::Kind::Sha1,
             },
         )

@@ -1,9 +1,5 @@
 use gix_error::Result;
-use std::{
-    ops::Deref,
-    sync::atomic::{AtomicBool, Ordering},
-    time::Instant,
-};
+use std::{ops::Deref, sync::atomic::Ordering, time::Instant};
 
 use gix_error::{Message, ResultExt};
 
@@ -95,7 +91,7 @@ impl super::Store {
     pub fn verify_integrity<C, F>(
         &self,
         progress: &mut dyn DynNestedProgress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
         options: integrity::Options<F>,
     ) -> Result<integrity::Outcome>
     where

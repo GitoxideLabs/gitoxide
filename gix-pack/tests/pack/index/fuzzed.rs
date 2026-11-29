@@ -66,7 +66,7 @@ fn invalid_large_offset_index_is_reported_when_read() -> gix_testtools::TestResu
         .verify_integrity(
             None::<gix_pack::index::verify::PackContext<'_, fn() -> gix_pack::cache::Never>>,
             &mut gix_utils::progress::Discard,
-            &std::sync::atomic::AtomicBool::new(false),
+            &|| false,
         )
         .err()
         .expect("index-only verification rejects the invalid offset reference");
@@ -77,7 +77,7 @@ fn invalid_large_offset_index_is_reported_when_read() -> gix_testtools::TestResu
         .verify_integrity(
             None::<gix_pack::index::verify::PackContext<'_, fn() -> gix_pack::cache::Never>>,
             &mut gix_utils::progress::Discard,
-            &std::sync::atomic::AtomicBool::new(true),
+            &|| true,
         )
         .err()
         .expect("verification was cancelled");

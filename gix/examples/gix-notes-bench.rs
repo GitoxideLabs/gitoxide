@@ -28,7 +28,6 @@ use std::{
     fs::File,
     io::Cursor,
     path::PathBuf,
-    sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
 
@@ -171,7 +170,7 @@ fn main() -> Result<()> {
         &mut Cursor::new(pack),
         Some(&pack_dir),
         &mut gix::progress::Discard,
-        &AtomicBool::new(false),
+        &|| false,
         None::<gix::objs::find::Never>,
         hash,
         gix_pack::bundle::write::Options {

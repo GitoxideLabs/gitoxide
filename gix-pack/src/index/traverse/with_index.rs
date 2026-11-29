@@ -65,7 +65,7 @@ where
         pack: &crate::data::File<D>,
         mut processor: Processor,
         progress: &mut dyn DynNestedProgress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
         Options { check, thread_limit }: Options,
     ) -> Result<Outcome>
     where
@@ -73,6 +73,7 @@ where
             FnMut(gix_object::Kind, &[u8], &index::Entry, &dyn gix_utils::progress::Progress) -> Result + Send + Clone,
         D: crate::FileData + Send + Sync,
     {
+        let stop_traversal = &AtomicBool::new(false);
         let (verify_result, traversal_result) = parallel::join(
             {
                 let mut pack_progress = progress.add_child_with_id(
@@ -87,12 +88,13 @@ where
                     let res =
                         self.possibly_verify(pack, check, &mut pack_progress, &mut index_progress, should_interrupt);
                     if res.is_err() {
-                        should_interrupt.store(true, Ordering::SeqCst);
+                        stop_traversal.store(true, Ordering::Relaxed);
                     }
                     res
                 }
             },
             || -> Result<_> {
+                let should_interrupt = &|| stop_traversal.load(Ordering::Relaxed) || should_interrupt();
                 let sorted_entries = index_entries_sorted_by_offset_ascending(
                     self,
                     &mut progress.add_child_with_id(

@@ -309,7 +309,7 @@ fn receive_pack_blocking(
         &mut input,
         directory.take().as_deref(),
         progress,
-        should_interrupt,
+        &|| should_interrupt.load(std::sync::atomic::Ordering::Relaxed),
         None::<gix::objs::find::Never>,
         object_hash,
         options,

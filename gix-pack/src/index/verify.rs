@@ -1,5 +1,4 @@
 use gix_error::{Result, corruption, message};
-use std::sync::atomic::AtomicBool;
 
 use gix_error::{ResultExt, bail};
 use gix_object::WriteTo;
@@ -112,7 +111,7 @@ where
     pub fn verify_checksum(
         &self,
         progress: &mut dyn Progress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
     ) -> Result<gix_hash::ObjectId> {
         crate::verify::checksum_on_disk_or_mmap(
             self.path(),
@@ -146,7 +145,7 @@ where
         &self,
         pack: Option<PackContext<'_, F, D>>,
         progress: &mut dyn DynNestedProgress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
     ) -> Result<integrity::Outcome>
     where
         C: crate::cache::DecodeEntry,

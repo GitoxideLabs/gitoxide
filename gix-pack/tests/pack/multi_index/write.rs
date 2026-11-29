@@ -1,7 +1,7 @@
 use crate::Result;
 use std::{
+    cell::Cell,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
 };
 
 use gix_testtools::fixture_path;
@@ -66,7 +66,7 @@ fn interrupted_before_writing() {
             index_paths,
             &mut out,
             &mut progress::Discard,
-            &AtomicBool::new(true),
+            &|| true,
             gix_pack::multi_index::write::Options {
                 object_hash: gix_hash::Kind::Sha1,
             },
@@ -107,7 +107,7 @@ fn rejects_unused_large_offsets_before_writing() -> gix_testtools::TestResult {
         vec![index_path],
         &mut out,
         &mut progress::Discard,
-        &AtomicBool::new(false),
+        &|| false,
         gix_pack::multi_index::write::Options { object_hash },
     )
     .err()
@@ -119,11 +119,11 @@ fn rejects_unused_large_offsets_before_writing() -> gix_testtools::TestResult {
 
 #[test]
 fn interrupted_while_writing_chunks() {
-    struct InterruptOnWrite<'a>(&'a AtomicBool);
+    struct InterruptOnWrite<'a>(&'a Cell<bool>);
 
     impl std::io::Write for InterruptOnWrite<'_> {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.store(true, Ordering::Relaxed);
+            self.0.set(true);
             Ok(buf.len())
         }
 
@@ -132,12 +132,12 @@ fn interrupted_while_writing_chunks() {
         }
     }
 
-    let should_interrupt = AtomicBool::new(false);
+    let should_interrupt = Cell::new(false);
     let err = gix_pack::multi_index::write_from_index_paths(
         vec![fixture_path(crate::SMALL_PACK_INDEX)],
         &mut InterruptOnWrite(&should_interrupt),
         &mut progress::Discard,
-        &should_interrupt,
+        &|| should_interrupt.get(),
         gix_pack::multi_index::write::Options {
             object_hash: gix_hash::Kind::Sha1,
         },
@@ -205,14 +205,13 @@ impl WrittenMultiIndex {
 
         assert_eq!(
             self.file
-                .verify_integrity(&mut progress::Discard, &AtomicBool::new(false), Default::default())?
+                .verify_integrity(&mut progress::Discard, &|| false, Default::default())?
                 .actual_index_checksum,
             self.outcome.multi_index_checksum,
             "full integrity verification returns the written multi-index checksum"
         );
         assert_eq!(
-            self.file
-                .verify_integrity_fast(&mut progress::Discard, &AtomicBool::new(false))?,
+            self.file.verify_integrity_fast(&mut progress::Discard, &|| false)?,
             self.file.checksum(),
             "fast integrity verification returns the checksum read from the file"
         );
@@ -238,7 +237,7 @@ fn write_multi_index_from_pack_dir(pack_dir: &Path, object_hash: gix_hash::Kind)
         input_indices.clone(),
         &mut out,
         &mut progress::Discard,
-        &AtomicBool::new(false),
+        &|| false,
         gix_pack::multi_index::write::Options { object_hash },
     )?;
     let file = gix_pack::multi_index::File::at(output_path)?;

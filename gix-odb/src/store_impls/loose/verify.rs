@@ -1,8 +1,5 @@
 use gix_error::Result;
-use std::{
-    sync::atomic::{AtomicBool, Ordering},
-    time::Instant,
-};
+use std::time::Instant;
 
 use gix_error::{Class, ClassificationMarker, Message, OptionExt, ResultExt, bail, message, retryable};
 
@@ -45,7 +42,7 @@ impl Store {
     pub fn verify_integrity(
         &self,
         progress: &mut dyn DynNestedProgress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &dyn Fn() -> bool,
     ) -> Result<integrity::Statistics> {
         let mut buf = Vec::new();
 
@@ -73,7 +70,7 @@ impl Store {
 
             progress.inc();
             num_objects += 1;
-            if should_interrupt.load(Ordering::SeqCst) {
+            if should_interrupt() {
                 bail!(ClassificationMarker::with_source(
                     Class::Cancelled,
                     std::io::Error::from(std::io::ErrorKind::Interrupted),

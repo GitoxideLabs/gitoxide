@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::atomic::AtomicBool};
+use std::path::PathBuf;
 
 use gix_odb::loose::{Options, Store};
 use gix_testtools::fixture_path;
@@ -44,10 +44,10 @@ pub fn locate_oid(id: gix_hash::ObjectId, buf: &mut Vec<u8>) -> gix_object::Data
 #[test]
 fn verify_integrity() -> gix_testtools::TestResult {
     let db = ldb();
-    let outcome = db.verify_integrity(&mut progress::Discard, &AtomicBool::new(false))?;
+    let outcome = db.verify_integrity(&mut progress::Discard, &|| false)?;
     assert_eq!(outcome.num_objects, 7, "all loose fixture objects were verified");
     let err = db
-        .verify_integrity(&mut progress::Discard, &AtomicBool::new(true))
+        .verify_integrity(&mut progress::Discard, &|| true)
         .expect_err("verification was interrupted");
     assert!(
         err.is_cancelled() && !err.is_retryable(),
@@ -411,10 +411,7 @@ mod find {
         assert!(db.try_find(&id, &mut buf).is_err(), "it must not panic");
         assert!(db.try_header(&id).is_err(), "it must not panic");
         let err = db
-            .verify_integrity(
-                &mut gix_utils::progress::Discard,
-                &std::sync::atomic::AtomicBool::new(false),
-            )
+            .verify_integrity(&mut gix_utils::progress::Discard, &|| false)
             .expect_err("verification must report the invalid object");
         insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&(err), &[(&db.object_path(&id).to_string_lossy(), "<object-path>")]), "corrupt objects do not become valid when retried", @r#"
         Could not read loose object during verification, object_id="Oid(1)"

@@ -9,7 +9,6 @@ pub mod write;
 ///
 pub mod verify {
     use gix_error::Result;
-    use std::sync::atomic::AtomicBool;
 
     use gix_utils::progress::DynNestedProgress;
 
@@ -32,7 +31,7 @@ pub mod verify {
         pub fn verify_integrity<C, F>(
             &self,
             progress: &mut dyn DynNestedProgress,
-            should_interrupt: &AtomicBool,
+            should_interrupt: &(dyn Fn() -> bool + Sync),
             options: crate::index::verify::integrity::Options<F>,
         ) -> Result<integrity::Outcome>
         where

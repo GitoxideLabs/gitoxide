@@ -145,7 +145,7 @@ impl Execute for VerifyOdb {
             repo,
             std::io::sink(),
             progress.add_child("integrity".into()),
-            should_interrupt,
+            &|| should_interrupt.load(std::sync::atomic::Ordering::SeqCst),
             crate::repository::verify::Context {
                 output_statistics: None,
                 thread_limit: threads,

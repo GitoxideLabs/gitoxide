@@ -1,5 +1,4 @@
 use gix_error::Result;
-use std::sync::atomic::AtomicBool;
 
 use gix_utils::progress::Progress;
 
@@ -26,7 +25,7 @@ where
     pub fn verify_checksum(
         &self,
         progress: &mut dyn Progress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &dyn Fn() -> bool,
     ) -> Result<gix_hash::ObjectId> {
         crate::verify::checksum_on_disk_or_mmap(
             self.path(),

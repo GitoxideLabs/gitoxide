@@ -952,7 +952,7 @@ pub fn main() -> Result<()> {
                             delete_pack,
                             sink_compress,
                             verify,
-                            should_interrupt,
+                            should_interrupt: Some(&|| should_interrupt.load(Ordering::Relaxed)),
                             object_hash,
                         },
                     )
@@ -983,7 +983,7 @@ pub fn main() -> Result<()> {
                                 thread_limit,
                                 mode,
                                 algorithm,
-                                should_interrupt: &should_interrupt,
+                                should_interrupt: &|| should_interrupt.load(Ordering::Relaxed),
                                 object_hash,
                             },
                         )
@@ -1011,7 +1011,9 @@ pub fn main() -> Result<()> {
                             auto_verbose,
                             core::pack::multi_index::PROGRESS_RANGE,
                             move |progress, _out, _err| {
-                                core::pack::multi_index::verify(multi_index_path, progress, &should_interrupt)
+                                core::pack::multi_index::verify(multi_index_path, progress, &|| {
+                                    should_interrupt.load(Ordering::Relaxed)
+                                })
                             },
                         ),
                         free::pack::multi_index::Subcommands::Create { index_paths } => prepare_and_run(
@@ -1041,7 +1043,7 @@ pub fn main() -> Result<()> {
                                     index_paths,
                                     multi_index_path,
                                     progress,
-                                    &should_interrupt,
+                                    &|| should_interrupt.load(Ordering::Relaxed),
                                     object_hash,
                                     shared_repository_permissions,
                                 )
@@ -1080,7 +1082,7 @@ pub fn main() -> Result<()> {
                                     format,
                                     out,
                                     object_hash,
-                                    should_interrupt: &gix::interrupt::IS_INTERRUPTED,
+                                    should_interrupt: gix::interrupt::is_triggered,
                                 },
                             )
                         },
@@ -1105,7 +1107,7 @@ pub fn main() -> Result<()> {
                     repository(Mode::Strict)?,
                     out,
                     progress,
-                    &should_interrupt,
+                    &|| should_interrupt.load(Ordering::Relaxed),
                     core::repository::verify::Context {
                         output_statistics: statistics.then_some(format),
                         algorithm,

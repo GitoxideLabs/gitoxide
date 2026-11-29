@@ -1,5 +1,5 @@
 use gix_error::Result;
-use std::{path::Path, sync::atomic::AtomicBool};
+use std::path::Path;
 
 use gix_error::{Class, ClassificationMarker, ResultExt, bail};
 use gix_utils::progress::Progress;
@@ -19,7 +19,7 @@ pub fn checksum_on_disk_or_mmap(
     expected: gix_hash::ObjectId,
     object_hash: gix_hash::Kind,
     progress: &mut dyn Progress,
-    should_interrupt: &AtomicBool,
+    should_interrupt: &dyn Fn() -> bool,
 ) -> Result<gix_hash::ObjectId> {
     let data_len_without_trailer = data.len() - object_hash.len_in_bytes();
     let actual = match gix_hash::bytes_of_file(
@@ -27,7 +27,7 @@ pub fn checksum_on_disk_or_mmap(
         data_len_without_trailer as u64,
         object_hash,
         progress,
-        || should_interrupt.load(std::sync::atomic::Ordering::SeqCst),
+        should_interrupt,
     ) {
         Ok(id) => id,
         Err(err) if err.is_cancelled() => return Err(err),

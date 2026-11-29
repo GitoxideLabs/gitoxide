@@ -211,7 +211,7 @@ where
                         reader,
                         Some(&repo.objects.store_ref().path().join("pack")),
                         progress,
-                        should_interrupt,
+                        &|| should_interrupt.load(Ordering::Relaxed),
                         Some(Box::new({
                             let repo = repo.clone();
                             repo.objects

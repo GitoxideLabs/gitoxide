@@ -1,6 +1,6 @@
 const SHA1_SIZE: usize = gix_hash::Kind::Sha1.len_in_bytes();
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gix_object::{self as object};
 use gix_odb::pack;
@@ -168,7 +168,7 @@ mod version {
     #[cfg(feature = "parallel")]
     mod any {
         use crate::Result;
-        use std::{fs, io, sync::atomic::AtomicBool};
+        use std::{fs, io};
 
         use gix_odb::pack;
         use gix_pack::{data::input, index};
@@ -210,7 +210,7 @@ mod version {
                     None,
                     &mut progress::Discard,
                     &mut actual,
-                    &AtomicBool::new(false),
+                    &|| false,
                     gix_hash::Kind::Sha1,
                     pack_version,
                 )?;
@@ -314,7 +314,7 @@ fn traverse_with_index_and_forward_ref_deltas() {
                 Ok(())
             },
             &mut progress::Discard,
-            &AtomicBool::new(false),
+            &|| false,
             index::traverse::with_index::Options::default(),
         )
         .unwrap();
@@ -348,7 +348,7 @@ fn tree_from_filtered_offsets_caps_speculative_allocation() -> gix_testtools::Te
             &|offset| *offset,
             &|_| Ok(None),
             &mut progress::Discard,
-            &AtomicBool::new(false),
+            &|| false,
             gix_hash::Kind::Sha1,
         )?;
         assert_eq!(
@@ -366,14 +366,11 @@ fn from_memory_backing_supports_verification_and_traversal() {
     let index = memory_backed_index(SMALL_PACK_INDEX);
     let data = pack_from_memory_at(SMALL_PACK);
     assert_eq!(
-        index
-            .verify_checksum(&mut progress::Discard, &AtomicBool::new(false))
-            .unwrap(),
+        index.verify_checksum(&mut progress::Discard, &|| false).unwrap(),
         index.index_checksum()
     );
     assert_eq!(
-        data.verify_checksum(&mut progress::Discard, &AtomicBool::new(false))
-            .unwrap(),
+        data.verify_checksum(&mut progress::Discard, &|| false).unwrap(),
         data.checksum()
     );
 
@@ -386,7 +383,7 @@ fn from_memory_backing_supports_verification_and_traversal() {
                 Ok(())
             },
             &mut progress::Discard,
-            &AtomicBool::new(false),
+            &|| false,
             gix_pack::index::traverse::with_index::Options::default(),
         )
         .unwrap();
@@ -514,7 +511,7 @@ fn pack_lookup() -> gix_testtools::TestResult {
                             }
                         }),
                         &mut progress::Discard,
-                        &AtomicBool::new(false)
+                        &|| false
                     )
                     .map(|o| (o.actual_index_checksum, o.pack_traverse_statistics))?,
                     (idx.index_checksum(), Some(stats.to_owned())),
@@ -611,7 +608,7 @@ fn iter() -> gix_testtools::TestResult {
             idx.verify_integrity(
                 None::<gix_pack::index::verify::PackContext<'_, fn() -> cache::Never>>,
                 &mut progress::Discard,
-                &AtomicBool::new(false)
+                &|| false
             )
             .map(|o| (o.actual_index_checksum, o.pack_traverse_statistics))?,
             (idx.index_checksum(), None)

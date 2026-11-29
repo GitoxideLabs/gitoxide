@@ -156,10 +156,7 @@ fn integrity_verification_rejects_corrupt_offset_references() -> gix_testtools::
         data[checksum_start..].copy_from_slice(hasher.try_finalize()?.as_slice());
         let index = gix_pack::multi_index::File::from_data(data, "invalid-reference.midx".into())?;
         let err = index
-            .verify_integrity_fast(
-                &mut gix_utils::progress::Discard,
-                &std::sync::atomic::AtomicBool::new(false),
-            )
+            .verify_integrity_fast(&mut gix_utils::progress::Discard, &|| false)
             .expect_err("verification must inspect references even though loading does not");
         assert!(err.is_corrupted(), "verification retains corruption classification");
         assert!(

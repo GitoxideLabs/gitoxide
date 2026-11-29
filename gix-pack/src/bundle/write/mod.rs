@@ -3,7 +3,7 @@ use std::{
     io::{self, Write},
     marker::PhantomData,
     path::Path,
-    sync::{Arc, atomic::AtomicBool},
+    sync::Arc,
 };
 
 use gix_error::{ResultExt, bail, message};
@@ -69,7 +69,7 @@ impl crate::Bundle {
         pack: &mut dyn io::BufRead,
         directory: Option<&Path>,
         progress: &mut dyn DynNestedProgress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
         thin_pack_base_object_lookup: Option<impl gix_object::Find>,
         object_hash: gix_hash::Kind,
         options: Options,
@@ -99,7 +99,7 @@ impl crate::Bundle {
         pack: &mut dyn io::BufRead,
         directory: &Path,
         progress: &mut dyn DynNestedProgress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
         thin_pack_base_object_lookup: Option<impl gix_object::Find>,
         object_hash: gix_hash::Kind,
         options: Options,
@@ -125,7 +125,7 @@ impl crate::Bundle {
         pack: &mut dyn io::BufRead,
         directory: Option<&Path>,
         progress: &mut dyn DynNestedProgress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
         thin_pack_base_object_lookup: Option<impl gix_object::Find>,
         object_hash: gix_hash::Kind,
         options: Options,
@@ -151,7 +151,7 @@ impl crate::Bundle {
                 Some(thin_pack_lookup) => {
                     let pack = interrupt::Read {
                         inner: pack,
-                        should_interrupt: move || should_interrupt.load(std::sync::atomic::Ordering::Relaxed),
+                        should_interrupt,
                     };
                     let buffered_pack = io::BufReader::new(pack);
                     let pack_entries_iter = data::input::LookupRefDeltaObjectsIter::new(
@@ -179,7 +179,7 @@ impl crate::Bundle {
                     let pack = PassThrough {
                         reader: interrupt::Read {
                             inner: pack,
-                            should_interrupt: move || should_interrupt.load(std::sync::atomic::Ordering::Relaxed),
+                            should_interrupt,
                         },
                         writer: Some(data_file.clone()),
                     };
@@ -210,20 +210,14 @@ impl crate::Bundle {
         )
     }
 
-    /// Equivalent to [`write_to_directory()`][crate::Bundle::write_to_directory()] but offloads reading of the pack into its own thread, hence the `Send + 'static'` bounds.
-    ///
-    /// # Note
-    ///
-    /// As it sends portions of the input to a thread it requires the 'static lifetime for the interrupt flags. This can only
-    /// be satisfied by a static `AtomicBool` which is only suitable for programs that only run one of these operations at a time
-    /// or don't mind that all of them abort when the flag is set.
+    /// Equivalent to [`write_to_directory()`][crate::Bundle::write_to_directory()] but offloads reading of the pack into its own thread, so `should_interrupt` must be shareable with that thread.
     #[expect(clippy::too_many_arguments)]
     pub fn write_to_directory_eagerly(
         pack: Box<dyn io::Read + Send + 'static>,
         pack_size: Option<u64>,
         directory: Option<impl AsRef<Path>>,
         progress: &mut dyn DynNestedProgress,
-        should_interrupt: &'static AtomicBool,
+        should_interrupt: impl Fn() -> bool + Send + Sync + 'static,
         thin_pack_base_object_lookup: Option<impl gix_object::Find + Send + 'static>,
         object_hash: gix_hash::Kind,
         options: Options,
@@ -243,6 +237,11 @@ impl crate::Bundle {
             None => gix_tempfile::new(std::env::temp_dir(), ContainingDirectory::Exists, AutoRemove::Tempfile)
                 .or_raise(|| message("Could not create temporary pack file"))?,
         })));
+        let should_interrupt = Arc::new(should_interrupt);
+        let interrupt_reading = {
+            let should_interrupt = Arc::clone(&should_interrupt);
+            move || should_interrupt()
+        };
         let eight_pages = 4096 * 8;
         let (pack_entries_iter, pack_version): (
             Box<dyn Iterator<Item = Result<data::input::Entry>> + Send + 'static>,
@@ -251,7 +250,7 @@ impl crate::Bundle {
             Some(thin_pack_lookup) => {
                 let pack = interrupt::Read {
                     inner: pack,
-                    should_interrupt: move || should_interrupt.load(std::sync::atomic::Ordering::Relaxed),
+                    should_interrupt: interrupt_reading,
                 };
                 let buffered_pack = io::BufReader::with_capacity(eight_pages, pack);
                 let pack_entries_iter = data::input::LookupRefDeltaObjectsIter::new(
@@ -271,7 +270,7 @@ impl crate::Bundle {
                 let pack = PassThrough {
                     reader: interrupt::Read {
                         inner: pack,
-                        should_interrupt: move || should_interrupt.load(std::sync::atomic::Ordering::Relaxed),
+                        should_interrupt: interrupt_reading,
                     },
                     writer: Some(data_file.clone()),
                 };
@@ -297,7 +296,7 @@ impl crate::Bundle {
             options,
             data_file,
             Box::new(pack_entries_iter),
-            should_interrupt,
+            should_interrupt.as_ref(),
             pack_version,
         )?
         .publish_immediately()
@@ -317,7 +316,7 @@ impl crate::Bundle {
         }: Options,
         data_file: SharedTempFile,
         mut pack_entries_iter: Box<dyn Iterator<Item = Result<data::input::Entry>> + 'a>,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
         pack_version: data::Version,
     ) -> Result<WriteOutcome> {
         let mut indexing_progress = progress.add_child_with_id(

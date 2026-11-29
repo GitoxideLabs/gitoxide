@@ -1,4 +1,4 @@
-use std::{ffi::OsStr, io, path::Path, str::FromStr, sync::atomic::AtomicBool};
+use std::{ffi::OsStr, io, path::Path, str::FromStr};
 
 use bytesize::ByteSize;
 use gix::{
@@ -63,7 +63,7 @@ pub struct Context<'a, W1: io::Write, W2: io::Write> {
     pub thread_limit: Option<usize>,
     pub mode: index::verify::Mode,
     pub algorithm: Algorithm,
-    pub should_interrupt: &'a AtomicBool,
+    pub should_interrupt: &'a (dyn Fn() -> bool + Sync),
     pub object_hash: gix::hash::Kind,
 }
 
