@@ -514,7 +514,9 @@ without trading responsiveness for metadata that is not visible.
 ### Metadata and attribution
 
 - Mailmap resolution is enabled by default and is obtained from a non-isolated
-  repository.
+  repository. For commit authors and structured attribution trailers, lookup
+  preserves significant whitespace before the name separator and inside email
+  addresses.
 - Recognized attribution trailers are `Co-authored-by`, `Assisted-by`,
   `Reviewed-by`, `Acked-by`, `Tested-by`, and `Signed-off-by`.
 - Every displayed `Assisted-by` value is classified as an agent. Agent names are

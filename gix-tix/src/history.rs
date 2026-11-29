@@ -1973,7 +1973,6 @@ fn decode_metadata<'a>(
         match token? {
             Token::Author { signature } => {
                 author_time = Some(signature.time()?);
-                let signature = signature.trim();
                 author = Some(authors.intern_author(signature.name, signature.email));
             }
             Token::Committer { signature } => {
@@ -1990,7 +1989,7 @@ fn decode_metadata<'a>(
                         };
                         let mut value: &[u8] = trailer.value.as_ref();
                         let identity = match gix::actor::IdentityRef::from_bytes_consuming(&mut value) {
-                            Ok(identity) if value.trim().is_empty() => identity.trim(),
+                            Ok(identity) if value.trim().is_empty() => identity,
                             _ if kind == AttributionKind::Assisted && !trailer.value.trim().is_empty() => {
                                 gix::actor::IdentityRef {
                                     name: trailer.value.trim().as_bstr(),
@@ -2179,6 +2178,7 @@ pub(crate) fn resolve_revision(
 
 impl Authors {
     fn intern_author(&mut self, name: &[u8], email: &[u8]) -> &'static Author {
+        let name = name.trim_end_with(|c| c.is_ascii() && gix::utils::git_is_space(c as u8));
         let name = self.intern_string(name);
         let email = self.intern_string(email);
         self.authors.entry((name, email)).or_insert_with(|| {

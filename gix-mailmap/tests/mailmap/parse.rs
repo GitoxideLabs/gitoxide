@@ -45,6 +45,12 @@ fn empty_lines_and_comments_are_ignored() {
         Entry::change_name_by_email("# this is a name", "email"),
         "whitespace before hashes counts as name though"
     );
+    for input in [" \t\u{a0}\r", "\u{b}", "\u{c}"] {
+        assert!(
+            try_line(input).is_err(),
+            "{input:?} is malformed, not a blank line, because it contains more than Git whitespace"
+        );
+    }
 }
 
 #[test]

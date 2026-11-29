@@ -25,15 +25,14 @@ impl<'a> Iterator for Lines<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         for line in self.lines.by_ref() {
             self.line_no += 1;
-            match line.first() {
-                None => continue,
-                Some(b) if *b == b'#' => continue,
-                Some(_) => {}
-            }
-            if line.trim().is_empty() {
+            if line.first() == Some(&b'#') {
                 continue;
             }
-            return Some(parse_line(trim_git_whitespace(line), self.line_no));
+            let line = trim_git_whitespace(line);
+            if line.is_empty() {
+                continue;
+            }
+            return Some(parse_line(line, self.line_no));
         }
         None
     }
@@ -92,9 +91,9 @@ fn parse_name_and_email(
     }
 }
 
-/// Remove the whitespace that Git removes at the edges of a name: space, tab, newline and carriage
-/// return, the characters its `isspace()` accepts. Any other whitespace, such as a no-break space,
-/// a vertical tab or a form feed, is part of the name or the email.
+/// Trim only Git whitespace, preserving other whitespace as part of the name or email.
 fn trim_git_whitespace(value: &[u8]) -> &BStr {
-    value.trim_with(|c| matches!(c, ' ' | '\t' | '\n' | '\r')).as_bstr()
+    value
+        .trim_with(|c| c.is_ascii() && gix_utils::git_is_space(c as u8))
+        .as_bstr()
 }
