@@ -4,12 +4,14 @@ use std::io;
 use crate::transport::client::async_io::ExtendedBufRead;
 #[crate::bisync::only_sync]
 use crate::transport::client::blocking_io::ExtendedBufRead;
-use gix_error::{Error, ErrorExt, Result, bail, message};
+#[crate::bisync::only_async]
+use futures_lite::io::AsyncBufReadExt;
+use gix_error::{Error, ErrorExt, OptionExt, Result, ResultExt, bail, corruption, message};
 use gix_transport::{Protocol, client, client::MessageKind};
 
 use crate::fetch::{
     Response,
-    response::{Acknowledgement, ShallowUpdate, WantedRef, shallow_update_from_line},
+    response::{Acknowledgement, ShallowUpdate, WantedRef, shallow_update_from_line, try_shallow_update_from_line},
 };
 
 #[crate::bisync::bisync]
@@ -24,19 +26,41 @@ async fn parse_v2_section<'a, T>(
         res.push(parse(line)?);
         line.clear();
     }
-    // End of message, or end of section?
-    Ok(if reader.stopped_at() == Some(MessageKind::Delimiter) {
-        // try reading more sections
+    Ok(end_of_v2_message(reader))
+}
+
+#[crate::bisync::bisync]
+async fn parse_v2_shallow_section<'a>(
+    reader: &mut (impl ExtendedBufRead<'a> + Unpin),
+    shallows: &mut Vec<ShallowUpdate>,
+    object_hash: gix_hash::Kind,
+) -> Result<bool> {
+    loop {
+        // `fill_buf()` yields one packet payload after sideband handling, without requiring UTF-8.
+        let line = reader.fill_buf().await.map_err(read_error)?;
+        if line.is_empty() {
+            return Ok(end_of_v2_message(reader));
+        }
+        let update = shallow_update_from_line(line, object_hash);
+        let len = line.len();
+        reader.consume(len);
+        shallows.push(update?);
+    }
+}
+
+fn end_of_v2_message<'a>(reader: &mut impl ExtendedBufRead<'a>) -> bool {
+    if reader.stopped_at() == Some(MessageKind::Delimiter) {
         reader.reset(Protocol::V2);
         false
     } else {
-        // we are done, there is no pack
         true
-    })
+    }
 }
 
 impl Response {
     /// Parse a response of the given `version` of the protocol from `reader`.
+    ///
+    /// `object_hash` is the negotiated object format and determines the hex width of `shallow` and `unshallow` IDs.
     ///
     /// `client_expects_pack` is only relevant for V1 connections. Set it when the client sent `done` or negotiated `no-done`,
     /// so that `ready` followed by `NAK` allows us to keep parsing until the pack. Otherwise `NAK` ends the round.
@@ -50,7 +74,8 @@ impl Response {
     #[crate::bisync::bisync]
     pub async fn from_line_reader<'a>(
         version: Protocol,
-        reader: &mut impl ExtendedBufRead<'a>,
+        object_hash: gix_hash::Kind,
+        reader: &mut (impl ExtendedBufRead<'a> + Unpin),
         client_expects_pack: bool,
         wants_to_negotiate: bool,
     ) -> Result<Response> {
@@ -63,7 +88,7 @@ impl Response {
                 let has_pack = 'lines: loop {
                     line.clear();
                     let peeked_line = match reader.peek_data_line().await {
-                        Some(Ok(Ok(line))) => String::from_utf8_lossy(line),
+                        Some(Ok(Ok(line))) => line,
                         // This special case (hang/block forever) deals with a single NAK being a legitimate EOF sometimes
                         // Note that this might block forever in stateful connections as there it's not really clear
                         // if something will be following or not by just looking at the response. Instead you have to know
@@ -83,7 +108,7 @@ impl Response {
                             reader.readline_str(&mut line).await.map_err(read_error)?;
                             reader.reset(Protocol::V1);
                             match reader.peek_data_line().await {
-                                Some(Ok(Ok(line))) => String::from_utf8_lossy(line),
+                                Some(Ok(Ok(line))) => line,
                                 Some(Err(err)) => return Err(read_error(err)),
                                 Some(Ok(Err(err))) => return Err(transport_error(err)),
                                 None => break 'lines false, // EOF
@@ -91,14 +116,25 @@ impl Response {
                         }
                     };
 
-                    if Response::parse_v1_ack_or_shallow_or_assume_pack(&mut acks, &mut shallows, &peeked_line) {
-                        break 'lines true;
+                    if let Some(update) = try_shallow_update_from_line(peeked_line, object_hash) {
+                        shallows.push(update?);
+                        // V1 shallow lines are not sidebanded. Consume the packet without validating the ignored suffix.
+                        reader
+                            .readline()
+                            .await
+                            .ok_or_raise(|| corruption("Could not read the peeked shallow packet"))?
+                            .map_err(read_error)?
+                            .or_raise(|| message("Failed to read the shallow packet"))?;
+                    } else {
+                        if Response::parse_v1_ack_or_assume_pack(&mut acks, peeked_line) {
+                            break 'lines true;
+                        }
+                        assert_ne!(
+                            reader.readline_str(&mut line).await.map_err(read_error)?,
+                            0,
+                            "consuming a peeked line works"
+                        );
                     }
-                    assert_ne!(
-                        reader.readline_str(&mut line).await.map_err(read_error)?,
-                        0,
-                        "consuming a peeked line works"
-                    );
                     // With no-done negotiated, ready promises a pack even before the client sends done.
                     saw_ready |= matches!(acks.last(), Some(Acknowledgement::Ready));
                     if let Some(Acknowledgement::Nak) = acks.last().filter(|_| !client_expects_pack || !saw_ready) {
@@ -138,7 +174,7 @@ impl Response {
                             }
                         }
                         "shallow-info" => {
-                            if parse_v2_section(&mut line, reader, &mut shallows, shallow_update_from_line).await? {
+                            if parse_v2_shallow_section(reader, &mut shallows, object_hash).await? {
                                 break 'section false;
                             }
                         }

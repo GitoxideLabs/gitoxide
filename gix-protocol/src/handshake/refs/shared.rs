@@ -1,7 +1,10 @@
 use bstr::{BStr, BString, ByteSlice};
 use gix_error::{OptionExt, Result, ResultExt, bail, corruption, message};
 
-use crate::{fetch::response::ShallowUpdate, handshake::Ref};
+use crate::{
+    fetch::response::{ShallowUpdate, shallow_id_from_hex},
+    handshake::Ref,
+};
 
 impl From<InternalRef> for Ref {
     fn from(v: InternalRef) -> Self {
@@ -130,12 +133,7 @@ pub(in crate::handshake::refs) fn parse_v1(
 ) -> Result {
     let trimmed = line.strip_suffix(b"\n").unwrap_or(line).as_bstr();
     if let Some(shallow) = trimmed.strip_prefix(b"shallow ") {
-        // Git decodes a fixed-width ID and does not inspect the remaining bytes.
-        let hex = shallow
-            .get(..object_hash.len_in_hex())
-            .ok_or_raise(|| corruption("Shallow object ID is shorter than the advertised hash length"))?;
-        let id = gix_hash::ObjectId::from_hex(hex).or_raise(|| corruption("Could not decode shallow object ID"))?;
-        out_shallow.push(ShallowUpdate::Shallow(id));
+        out_shallow.push(ShallowUpdate::Shallow(shallow_id_from_hex(shallow, object_hash)?));
         return Ok(());
     }
     let (hex_hash, path) = trimmed.split_at(trimmed.find(b" ").ok_or_raise(|| {

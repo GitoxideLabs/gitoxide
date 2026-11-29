@@ -1,10 +1,10 @@
-use bstr::BString;
-use gix_error::{Error, Result, ResultExt, bail, message, unsupported};
+use bstr::{BString, ByteSlice};
+use gix_error::{Error, OptionExt, Result, ResultExt, bail, corruption, message, unsupported};
 use gix_transport::Protocol;
 
 use crate::{command::Feature, fetch::Response};
 
-fn unknown_line(line: &str) -> Error {
+fn unknown_line(line: impl std::fmt::Debug) -> Error {
     message!("Encountered an unknown line prefix in {line:?}").corrupted_error()
 }
 
@@ -32,20 +32,29 @@ pub struct WantedRef {
     pub path: BString,
 }
 
-/// Parse a `ShallowUpdate` from a `line` as received to the server.
-pub fn shallow_update_from_line(line: &str) -> Result<ShallowUpdate> {
-    match line.trim_end().split_once(' ') {
-        Some((prefix, id)) => {
-            let id = gix_hash::ObjectId::from_hex(id.as_bytes())
-                .or_raise(|| message!("Encountered an unknown line prefix in {line:?}").corrupted())?;
-            Ok(match prefix {
-                "shallow" => ShallowUpdate::Shallow(id),
-                "unshallow" => ShallowUpdate::Unshallow(id),
-                _ => return Err(unknown_line(line)),
-            })
-        }
-        None => Err(unknown_line(line)),
-    }
+/// Parse a `ShallowUpdate` from a packet payload received from the server.
+///
+/// Read exactly the hex width of the negotiated `object_hash` after the command and ignore any remaining bytes,
+/// just as Git does. Return an error if the command is unknown or its ID is short or invalid.
+pub fn shallow_update_from_line(line: &[u8], object_hash: gix_hash::Kind) -> Result<ShallowUpdate> {
+    try_shallow_update_from_line(line, object_hash).unwrap_or_else(|| Err(unknown_line(line.as_bstr())))
+}
+
+fn try_shallow_update_from_line(line: &[u8], object_hash: gix_hash::Kind) -> Option<Result<ShallowUpdate>> {
+    let (hex, update): (_, fn(_) -> _) = if let Some(hex) = line.strip_prefix(b"shallow ") {
+        (hex, ShallowUpdate::Shallow)
+    } else {
+        (line.strip_prefix(b"unshallow ")?, ShallowUpdate::Unshallow)
+    };
+    Some(shallow_id_from_hex(hex, object_hash).map(update))
+}
+
+pub(crate) fn shallow_id_from_hex(hex: &[u8], object_hash: gix_hash::Kind) -> Result<gix_hash::ObjectId> {
+    // Git decodes a fixed-width ID and does not inspect the remaining bytes.
+    let hex = hex
+        .get(..object_hash.len_in_hex())
+        .ok_or_raise(|| corruption("Shallow object ID is shorter than the advertised hash length"))?;
+    gix_hash::ObjectId::from_hex(hex).or_raise(|| corruption("Could not decode shallow object ID"))
 }
 
 impl Acknowledgement {
@@ -163,12 +172,8 @@ impl Response {
 impl Response {
     /// with a friendly server, we just assume that a non-ack line is a pack line
     /// which is our hint to stop here.
-    fn parse_v1_ack_or_shallow_or_assume_pack(
-        acks: &mut Vec<Acknowledgement>,
-        shallows: &mut Vec<ShallowUpdate>,
-        peeked_line: &str,
-    ) -> bool {
-        match Acknowledgement::from_line(peeked_line) {
+    fn parse_v1_ack_or_assume_pack(acks: &mut Vec<Acknowledgement>, peeked_line: &[u8]) -> bool {
+        match Acknowledgement::from_line(&String::from_utf8_lossy(peeked_line)) {
             Ok(ack) => match ack.id() {
                 Some(id) => {
                     if !acks.iter().any(|a| a.id() == Some(id)) {
@@ -177,12 +182,7 @@ impl Response {
                 }
                 None => acks.push(ack),
             },
-            Err(_) => match shallow_update_from_line(peeked_line) {
-                Ok(shallow) => {
-                    shallows.push(shallow);
-                }
-                Err(_) => return true,
-            },
+            Err(_) => return true,
         }
         false
     }

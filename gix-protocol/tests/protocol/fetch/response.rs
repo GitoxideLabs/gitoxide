@@ -27,9 +27,148 @@ fn missing_required_features_are_unsupported() {
     }
 }
 
+mod shallow_lines {
+    use std::io::Write;
+
+    #[cfg(feature = "blocking-client")]
+    use std::io::Read;
+
+    #[cfg(all(feature = "async-client", not(feature = "blocking-client")))]
+    use futures_lite::io::AsyncReadExt;
+    use gix_hash::Kind;
+    use gix_protocol::fetch::{Response, response::ShallowUpdate};
+    use gix_transport::Protocol;
+    #[cfg(all(feature = "async-client", not(feature = "blocking-client")))]
+    use gix_transport::client::async_io::ExtendedBufRead;
+    #[cfg(feature = "blocking-client")]
+    use gix_transport::client::blocking_io::ExtendedBufRead;
+
+    use super::{Cursor, StreamingPeekableIter};
+    use crate::TestResult;
+
+    const PACK: &[u8] = b"PACK\0\xff";
+
+    fn response(version: Protocol, sideband_all: bool, updates: &[&[u8]]) -> StreamingPeekableIter<Cursor> {
+        fn packet(out: &mut Vec<u8>, band: Option<u8>, data: &[u8]) {
+            write!(out, "{:04x}", 4 + usize::from(band.is_some()) + data.len()).expect("Vec writes are infallible");
+            out.extend(band);
+            out.extend_from_slice(data);
+        }
+
+        let mut out = Vec::new();
+        let data_band = sideband_all.then_some(1);
+        if version == Protocol::V2 {
+            packet(&mut out, data_band, b"shallow-info\n");
+        }
+        for line in updates {
+            if sideband_all {
+                packet(&mut out, Some(2), b"progress\n");
+            }
+            packet(&mut out, data_band, line);
+        }
+        if version == Protocol::V2 {
+            out.extend_from_slice(b"0001");
+            packet(&mut out, data_band, b"packfile\n");
+        } else {
+            out.extend_from_slice(b"0000");
+            packet(&mut out, None, b"NAK\n");
+        }
+        packet(&mut out, Some(1), PACK);
+        out.extend_from_slice(b"0000");
+        StreamingPeekableIter::new(Cursor::new(out), &[gix_packetline::PacketLineRef::Flush], false)
+    }
+
+    #[crate::bisync::bisync]
+    #[cfg_attr(feature = "blocking-client", test)]
+    #[cfg_attr(all(feature = "async-client", not(feature = "blocking-client")), async_std::test)]
+    async fn uses_negotiated_width_and_ignores_the_rest_of_the_packet() -> TestResult {
+        for &kind in Kind::all() {
+            let shallow_id = kind.null();
+            let unshallow_id = kind.empty_blob();
+            let hex_suffix = "f".repeat(24); // SHA-1 plus this suffix also looks like a SHA-256 ID.
+            let shallow = format!("shallow {shallow_id}{hex_suffix}");
+            let mut unshallow = format!("unshallow {unshallow_id}").into_bytes();
+            unshallow.extend_from_slice(b"\xff not hex\0\n");
+            for (version, sideband_all) in [
+                (Protocol::V0, false),
+                (Protocol::V1, false),
+                (Protocol::V2, false),
+                (Protocol::V2, true),
+            ] {
+                let mut packets = response(version, sideband_all, &[shallow.as_bytes(), &unshallow]);
+                let mut progress = 0;
+                let mut reader = packets.as_read_without_sidebands();
+                if sideband_all {
+                    ExtendedBufRead::set_progress_handler(
+                        &mut reader,
+                        Some(Box::new(|is_err, text| {
+                            assert!(!is_err, "this is a progress packet");
+                            assert_eq!(text, b"progress", "the sideband reader forwards progress text");
+                            progress += 1;
+                            std::ops::ControlFlow::Continue(())
+                        })),
+                    );
+                }
+                let result = Response::from_line_reader(version, kind, &mut reader, true, false).await?;
+                assert_eq!(
+                    result.shallow_updates(),
+                    &[
+                        ShallowUpdate::Shallow(shallow_id),
+                        ShallowUpdate::Unshallow(unshallow_id)
+                    ],
+                    "{version:?}, {kind:?}: only the negotiated number of hex digits counts"
+                );
+                assert!(result.has_pack(), "the parser stops before reading the pack");
+                ExtendedBufRead::set_progress_handler(
+                    &mut reader,
+                    Some(Box::new(|_, _| std::ops::ControlFlow::Continue(()))),
+                );
+                let mut pack = Vec::new();
+                reader.read_to_end(&mut pack).await?;
+                assert_eq!(pack, PACK, "the complete pack remains available");
+                drop(reader);
+                assert_eq!(progress, if sideband_all { 2 } else { 0 }, "progress is not lost");
+            }
+        }
+        Ok(())
+    }
+
+    #[crate::bisync::bisync]
+    #[cfg_attr(feature = "blocking-client", test)]
+    #[cfg_attr(all(feature = "async-client", not(feature = "blocking-client")), async_std::test)]
+    async fn rejects_short_and_non_hex_ids() {
+        for &kind in Kind::all() {
+            let short = "a".repeat((kind.len_in_hex() - 1).min(40));
+            let non_hex = format!("{}z", "a".repeat(kind.len_in_hex() - 1));
+            for version in [Protocol::V0, Protocol::V1, Protocol::V2] {
+                for command in ["shallow", "unshallow"] {
+                    for invalid in [&short, &non_hex] {
+                        let line = format!("{command} {invalid}");
+                        let mut packets = response(version, false, &[line.as_bytes()]);
+                        let err = Response::from_line_reader(
+                            version,
+                            kind,
+                            &mut packets.as_read_without_sidebands(),
+                            true,
+                            false,
+                        )
+                        .await
+                        .expect_err("a malformed shallow update is not pack data");
+                        assert!(
+                            err.is_corrupted(),
+                            "{version:?}, {kind:?}: {line:?} is corrupt: {err:#?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 mod v1 {
     mod from_line_reader {
         use crate::TestResult;
+        use gix_hash::Kind::Sha1;
         #[cfg(feature = "blocking-client")]
         use std::io::Read;
 
@@ -49,7 +188,7 @@ mod v1 {
         async fn clone() -> TestResult {
             let mut provider = mock_reader("v1/clone-only.response");
             let mut reader = provider.as_read_without_sidebands();
-            let r = fetch::Response::from_line_reader(Protocol::V1, &mut reader, true, false).await?;
+            let r = fetch::Response::from_line_reader(Protocol::V1, Sha1, &mut reader, true, false).await?;
             assert_eq!(r.acknowledgements(), &[Acknowledgement::Nak]);
             assert!(r.has_pack());
             let mut buf = Vec::new();
@@ -64,7 +203,7 @@ mod v1 {
         async fn shallow_clone() -> TestResult {
             let mut provider = mock_reader("v1/clone-deepen-1.response");
             let mut reader = provider.as_read_without_sidebands();
-            let r = fetch::Response::from_line_reader(Protocol::V1, &mut reader, true, false).await?;
+            let r = fetch::Response::from_line_reader(Protocol::V1, Sha1, &mut reader, true, false).await?;
             assert_eq!(
                 r.shallow_updates(),
                 &[ShallowUpdate::Shallow(id("808e50d724f604f69ab93c6da2919c014667bedb"))]
@@ -83,7 +222,7 @@ mod v1 {
         async fn empty_shallow_clone_due_to_depth_being_too_high() -> TestResult {
             let mut provider = mock_reader("v1/clone-deepen-5.response");
             let mut reader = provider.as_read_without_sidebands();
-            let r = fetch::Response::from_line_reader(Protocol::V1, &mut reader, true, false).await?;
+            let r = fetch::Response::from_line_reader(Protocol::V1, Sha1, &mut reader, true, false).await?;
             assert!(r.shallow_updates().is_empty());
             assert_eq!(r.acknowledgements(), &[Acknowledgement::Nak]);
             assert!(r.has_pack());
@@ -99,7 +238,7 @@ mod v1 {
         async fn unshallow_fetch() -> TestResult {
             let mut provider = mock_reader("v1/fetch-unshallow.response");
             let mut reader = provider.as_read_without_sidebands();
-            let r = fetch::Response::from_line_reader(Protocol::V1, &mut reader, true, true).await?;
+            let r = fetch::Response::from_line_reader(Protocol::V1, Sha1, &mut reader, true, true).await?;
             assert_eq!(
                 r.acknowledgements(),
                 &[
@@ -131,9 +270,14 @@ mod v1 {
         #[cfg_attr(all(feature = "async-client", not(feature = "blocking-client")), async_std::test)]
         async fn fetch_acks_without_pack() -> TestResult {
             let mut provider = mock_reader("v1/fetch-no-pack.response");
-            let r =
-                fetch::Response::from_line_reader(Protocol::V1, &mut provider.as_read_without_sidebands(), true, true)
-                    .await?;
+            let r = fetch::Response::from_line_reader(
+                Protocol::V1,
+                Sha1,
+                &mut provider.as_read_without_sidebands(),
+                true,
+                true,
+            )
+            .await?;
             assert_eq!(
                 r.acknowledgements(),
                 &[
@@ -151,7 +295,7 @@ mod v1 {
         async fn fetch_acks_and_pack() -> TestResult {
             let mut provider = mock_reader("v1/fetch.response");
             let mut reader = provider.as_read_without_sidebands();
-            let r = fetch::Response::from_line_reader(Protocol::V1, &mut reader, true, true).await?;
+            let r = fetch::Response::from_line_reader(Protocol::V1, Sha1, &mut reader, true, true).await?;
             assert_eq!(
                 r.acknowledgements(),
                 &[
@@ -239,6 +383,7 @@ mod v1 {
 mod v2 {
     mod from_line_reader {
         use crate::TestResult;
+        use gix_hash::Kind::Sha1;
         #[cfg(feature = "blocking-client")]
         use std::io::Read;
 
@@ -271,7 +416,7 @@ mod v2 {
                 );
                 let mut provider = mock_reader(&fixture);
                 let mut reader = provider.as_read_without_sidebands();
-                let r = fetch::Response::from_line_reader(Protocol::V2, &mut reader, true, true).await?;
+                let r = fetch::Response::from_line_reader(Protocol::V2, Sha1, &mut reader, true, true).await?;
                 assert!(r.acknowledgements().is_empty(), "it should go straight to the packfile");
                 assert!(r.has_pack());
                 reader.set_progress_handler(Some(Box::new(|_is_err, _text| std::ops::ControlFlow::Continue(()))));
@@ -288,7 +433,7 @@ mod v2 {
         async fn shallow_clone() -> TestResult {
             let mut provider = mock_reader("v2/clone-deepen-1.response");
             let mut reader = provider.as_read_without_sidebands();
-            let r = fetch::Response::from_line_reader(Protocol::V2, &mut reader, true, true).await?;
+            let r = fetch::Response::from_line_reader(Protocol::V2, Sha1, &mut reader, true, true).await?;
             assert!(r.acknowledgements().is_empty(), "it should go straight to the packfile");
             assert_eq!(
                 r.shallow_updates(),
@@ -307,7 +452,7 @@ mod v2 {
         async fn unshallow_fetch() -> TestResult {
             let mut provider = mock_reader("v2/fetch-unshallow.response");
             let mut reader = provider.as_read_without_sidebands();
-            let r = fetch::Response::from_line_reader(Protocol::V2, &mut reader, true, true).await?;
+            let r = fetch::Response::from_line_reader(Protocol::V2, Sha1, &mut reader, true, true).await?;
             assert_eq!(
                 r.acknowledgements(),
                 &[
@@ -341,7 +486,7 @@ mod v2 {
         async fn empty_shallow_clone() -> TestResult {
             let mut provider = mock_reader("v2/clone-deepen-5.response");
             let mut reader = provider.as_read_without_sidebands();
-            let r = fetch::Response::from_line_reader(Protocol::V2, &mut reader, true, true).await?;
+            let r = fetch::Response::from_line_reader(Protocol::V2, Sha1, &mut reader, true, true).await?;
             assert!(r.acknowledgements().is_empty(), "it should go straight to the packfile");
             assert!(r.shallow_updates().is_empty(), "it should go straight to the packfile");
             assert!(r.has_pack());
@@ -357,7 +502,7 @@ mod v2 {
         async fn clone_with_sidebands() -> TestResult {
             let mut provider = mock_reader("v2/clone-only-2.response");
             let mut reader = provider.as_read_without_sidebands();
-            let r = fetch::Response::from_line_reader(Protocol::V2, &mut reader, true, true).await?;
+            let r = fetch::Response::from_line_reader(Protocol::V2, Sha1, &mut reader, true, true).await?;
             assert!(r.acknowledgements().is_empty(), "it should go straight to the packfile");
             assert!(r.has_pack());
 
@@ -381,9 +526,14 @@ mod v2 {
         #[cfg_attr(all(feature = "async-client", not(feature = "blocking-client")), async_std::test)]
         async fn fetch_acks_without_pack() -> TestResult {
             let mut provider = mock_reader("v2/fetch-no-pack.response");
-            let r =
-                fetch::Response::from_line_reader(Protocol::V2, &mut provider.as_read_without_sidebands(), true, true)
-                    .await?;
+            let r = fetch::Response::from_line_reader(
+                Protocol::V2,
+                Sha1,
+                &mut provider.as_read_without_sidebands(),
+                true,
+                true,
+            )
+            .await?;
             assert_eq!(r.acknowledgements(), &[Acknowledgement::Nak]);
             Ok(())
         }
@@ -396,7 +546,7 @@ mod v2 {
             let mut provider = mock_reader("v2/fetch-err-line.response");
             provider.fail_on_err_lines(true);
             let mut sidebands = provider.as_read_without_sidebands();
-            match fetch::Response::from_line_reader(Protocol::V2, &mut sidebands, true, true).await {
+            match fetch::Response::from_line_reader(Protocol::V2, Sha1, &mut sidebands, true, true).await {
                 Ok(_) => panic!("need error response"),
                 Err(err) => {
                     let packetline_err = err
@@ -420,7 +570,7 @@ mod v2 {
         async fn fetch_acks_and_pack() -> TestResult {
             let mut provider = mock_reader("v2/fetch.response");
             let mut reader = provider.as_read_without_sidebands();
-            let r = fetch::Response::from_line_reader(Protocol::V2, &mut reader, true, true).await?;
+            let r = fetch::Response::from_line_reader(Protocol::V2, Sha1, &mut reader, true, true).await?;
             assert_eq!(
                 r.acknowledgements(),
                 &[

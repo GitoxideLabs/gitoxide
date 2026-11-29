@@ -143,6 +143,7 @@ where
                 }
                 let response = crate::fetch::Response::from_line_reader(
                     protocol_version,
+                    object_hash,
                     &mut reader,
                     is_done || no_done,
                     !is_done,
