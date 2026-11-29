@@ -308,8 +308,8 @@ pub(super) fn compute_hidden_frontier(
     objects: &impl gix_object::Find,
     commit_graph: Option<&gix_commitgraph::Graph>,
     parents: Parents,
-    predicate: impl FnMut(&oid) -> bool,
-) -> Result<gix_revwalk::graph::IdMap<()>> {
+    predicate: impl FnMut(&oid) -> Result<bool>,
+) -> Result<Frontier> {
     paint_frontier(
         visible_tips,
         hidden_tips,
@@ -326,7 +326,7 @@ fn paint_frontier(
     mut graph: impl Paint,
     mut saw_uncomputed_generation: bool,
     parents: Parents,
-    mut predicate: impl FnMut(&oid) -> bool,
+    mut predicate: impl FnMut(&oid) -> Result<bool>,
 ) -> Result<Frontier> {
     let mut queue = gix_revwalk::PriorityQueue::<GenThenTime, ObjectId>::new();
     let mut unhidden_tips = visible_tips.len();
@@ -392,7 +392,7 @@ fn paint_frontier(
                 if index > 0 && matches!(parents, Parents::First) {
                     break;
                 }
-                if !predicate(&parent_id) {
+                if !predicate(&parent_id)? {
                     continue;
                 }
             }
@@ -631,7 +631,9 @@ mod init {
                         };
                         let uncomputed =
                             paint_graph.is_some_and(|commit_graph| !commit_graph.generation_numbers_available());
-                        match paint_frontier(&visible_tips, &hidden_tips, graph, uncomputed, Parents::All, |_| true) {
+                        match paint_frontier(&visible_tips, &hidden_tips, graph, uncomputed, Parents::All, |_| {
+                            Ok(true)
+                        }) {
                             Ok(hidden) => {
                                 self.state.hidden = hidden;
                                 self.exclude_hidden_tips();
@@ -662,7 +664,7 @@ mod init {
                 &self.objects,
                 self.commit_graph.as_ref().map(Borrow::borrow),
                 Parents::All,
-                |_| true,
+                |_| Ok(true),
             )?;
             self.exclude_hidden_tips();
             Ok(())
@@ -1088,7 +1090,7 @@ mod tests {
                 &odb,
                 Some(&graph),
                 Parents::All,
-                |_| true,
+                |_| Ok(true),
             )
         };
 
