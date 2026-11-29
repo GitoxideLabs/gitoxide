@@ -291,7 +291,7 @@ pub mod set_resource {
 pub mod prepare_diff {
     use bstr::BStr;
 
-    use crate::blob::platform::{Resource, resource::ByteLinesWithoutTerminator};
+    use crate::blob::platform::Resource;
 
     /// A present resource with available diffable text, which may be empty or derived by a text conversion.
     /// Obtain this from [`TextChange`]; missing and binary resources cannot be represented by this type.
@@ -369,12 +369,14 @@ pub mod prepare_diff {
         }
 
         /// Tokenize validated text for patch generation, interpreting an absent side as empty.
-        /// _Line terminators are removed_ to improve diffs when lines follow a previously unterminated final line.
+        ///
+        /// Like in Git, each line keeps its terminator, so lines are only equal if their terminators are equal, too.
+        /// Thus, changing `\r\n` to `\n`, or adding a newline to the final line, is a change.
         pub fn patch_input(&self) -> crate::blob::InternedInput<&'a [u8]> {
             let (old, new) = self.patch_data();
             crate::blob::InternedInput::new(
-                ByteLinesWithoutTerminator::new(old),
-                ByteLinesWithoutTerminator::new(new),
+                imara_diff::sources::byte_lines(old),
+                imara_diff::sources::byte_lines(new),
             )
         }
     }

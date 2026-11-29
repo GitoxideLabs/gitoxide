@@ -40,6 +40,17 @@ pub mod diff {
         }
     }
 
+    /// Remove the line terminator that interned lines keep to be diffed like Git does, as [`lines::Change`] documents.
+    fn without_terminator(mut line: &crate::bstr::BStr) -> &crate::bstr::BStr {
+        if let Some(stripped) = line.strip_suffix(b"\n") {
+            line = stripped.as_bstr();
+            if let Some(stripped) = line.strip_suffix(b"\r") {
+                line = stripped.as_bstr();
+            }
+        }
+        line
+    }
+
     impl Platform<'_> {
         /// Perform a diff on lines between the old and the new version of a blob, passing each hunk of lines to `process_hunk`.
         /// The diffing algorithm is determined by the `diff.algorithm` configuration, or individual diff drivers.
@@ -72,13 +83,13 @@ pub mod diff {
                         lines.extend(
                             input.before[before.start as usize..before.end as usize]
                                 .iter()
-                                .map(|&line| input.interner[line].as_bstr()),
+                                .map(|&line| without_terminator(input.interner[line].as_bstr())),
                         );
                         let end_of_before = lines.len();
                         lines.extend(
                             input.after[after.start as usize..after.end as usize]
                                 .iter()
-                                .map(|&line| input.interner[line].as_bstr()),
+                                .map(|&line| without_terminator(input.interner[line].as_bstr())),
                         );
                         let hunk_before = &lines[..end_of_before];
                         let hunk_after = &lines[end_of_before..];
