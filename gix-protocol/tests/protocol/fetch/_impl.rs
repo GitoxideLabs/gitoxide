@@ -12,6 +12,7 @@ pub(crate) enum RefsAction {
 
 mod fetch_fn {
     use crate::bisync::bisync;
+    use bstr::ByteSlice;
     use gix_error::{ErrorExt, Result, ResultExt, message};
     use gix_protocol::{
         Command, LsRefsCommand, credentials,
@@ -156,6 +157,15 @@ mod fetch_fn {
         }
 
         Response::check_required_features(protocol_version, &fetch_features)?;
+        let object_hash = capabilities
+            .capability("object-format")
+            .and_then(|cap| cap.value())
+            .map(|format| format.to_str())
+            .transpose()
+            .or_raise(|| message("Expected a UTF-8 object format"))?
+            .unwrap_or("sha1")
+            .parse()
+            .map_err(|err| message!("Expected a supported object format: {err}").unsupported_error())?;
         let sideband_all = fetch_features.iter().any(|(n, _)| *n == "sideband-all");
         fetch_features.push(("agent", Some(agent)));
         let mut arguments = Arguments::new(protocol_version, fetch_features, trace);
@@ -177,6 +187,7 @@ mod fetch_fn {
             }
             let response = Response::from_line_reader(
                 protocol_version,
+                object_hash,
                 &mut reader,
                 true,  /* hack, telling us we don't want this delegate approach anymore */
                 false, /* just as much of a hack which causes us to expect a pack immediately */

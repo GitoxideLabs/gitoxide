@@ -23,19 +23,19 @@ mod decode;
 ///
 pub mod message;
 
-/// A parsed commit message that assumes a title separated from the body by two consecutive newlines.
+/// A commit message split at the same blank lines Git uses for `%s` and `%b`.
 ///
-/// Titles can have any amount of whitespace
+/// Lines containing only Git whitespace are blank. For the original bytes,
+/// including leading and separating blank lines, use the `message` field on [`CommitRef`].
 #[derive(PartialEq, Eq, Debug, Hash, Ord, PartialOrd, Clone, Copy)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MessageRef<'a> {
-    /// The title of the commit, as separated from the body with two consecutive newlines. The newlines are not included.
-    /// Without a body separator, a final LF or CRLF is also excluded. All other whitespace is preserved.
+    /// The first nonblank paragraph, with its final LF or CRLF excluded but all other bytes preserved.
+    /// Empty if the message contains only blank lines.
     #[cfg_attr(feature = "serde", serde(borrow))]
     pub title: &'a BStr,
-    /// All bytes not consumed by the title, excluding the separating newlines.
-    ///
-    /// The body is `None` if there was now title separation or the body was empty after the separator.
+    /// The bytes after the blank lines separating the title and body, including any trailing whitespace.
+    /// `None` if there is no body.
     pub body: Option<&'a BStr>,
 }
 

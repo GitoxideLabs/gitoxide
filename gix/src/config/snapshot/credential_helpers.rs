@@ -80,7 +80,8 @@ pub(super) mod function {
     )> {
         let mut programs = Vec::new();
         let mut context_options = gix_credentials::protocol::ContextOptions::default();
-        let url_had_user_initially = url.user().is_some();
+        // Git lets configuration override an explicit but empty URL username.
+        let url_username_takes_precedence = url.user().is_some_and(|user| !user.is_empty());
         normalize(&mut url);
 
         if let Some(credential_sections) = config.sections_by_name_and_filter("credential", &mut filter) {
@@ -122,20 +123,17 @@ pub(super) mod function {
                 };
                 if let Some((section, helper_key, username_key, use_http_path_key, protect_protocol_key)) = section {
                     for value in section.values(helper_key.name) {
-                        if value.trim().is_empty() {
+                        if value.is_empty() {
                             programs.clear();
                         } else {
                             programs.push(gix_credentials::Program::from_custom_definition(value)?);
                         }
                     }
-                    if let Some(Some(user)) = (!url_had_user_initially).then(|| {
-                        section
-                            .value(username_key.name)
-                            .filter(|n| !n.trim().is_empty())
-                            .and_then(|n| {
-                                let n: Vec<_> = n.into();
-                                n.into_string().ok()
-                            })
+                    if let Some(Some(user)) = (!url_username_takes_precedence).then(|| {
+                        section.value(username_key.name).and_then(|n| {
+                            let n: Vec<_> = n.into();
+                            n.into_string().ok()
+                        })
                     }) {
                         url.set_user(Some(user));
                     }
@@ -188,10 +186,8 @@ pub(super) mod function {
                 .unwrap_or_default(),
         }
         .apply_environment(allow_git_env, allow_ssh_env, false /* terminal prompt */);
-        let action = gix_credentials::helper::Action::Get(gix_credentials::protocol::Context::from_url(
-            url.to_bstring(),
-            context_options,
-        ));
+        let context = gix_credentials::protocol::Context::from_url(url.to_bstring(), context_options);
+        let action = gix_credentials::helper::Action::Get(context);
         Ok((
             gix_credentials::helper::Cascade {
                 programs,

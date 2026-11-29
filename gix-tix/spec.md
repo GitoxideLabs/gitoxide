@@ -514,7 +514,9 @@ without trading responsiveness for metadata that is not visible.
 ### Metadata and attribution
 
 - Mailmap resolution is enabled by default and is obtained from a non-isolated
-  repository.
+  repository. For commit authors and structured attribution trailers, lookup
+  preserves significant whitespace before the name separator and inside email
+  addresses.
 - Recognized attribution trailers are `Co-authored-by`, `Assisted-by`,
   `Reviewed-by`, `Acked-by`, `Tested-by`, and `Signed-off-by`.
 - Every displayed `Assisted-by` value is classified as an agent. Agent names are
@@ -1889,6 +1891,8 @@ views.
 - `fixup` discards its source message and adds no author trailer. `fixup -C`
   replaces the accumulated message with its source's complete message, or with
   the body after the subject paragraph when the source has an `amend! ` marker.
+  Leading indentation is ignored when recognizing the marker, and the
+  replacement body keeps its original bytes.
   An empty replacement is allowed. The last replacement wins, including over
   earlier squash messages and generated trailers; subsequent `squash` messages
   append normally. Neither fixup mode changes the first member's author or
@@ -1901,7 +1905,8 @@ views.
   `--squash=<target>`, or `--fixup=amend:<target>`. Git's
   `--fixup=reword:<target>` creates an `amend!` commit containing only a message
   change and ignores staged changes during creation.
-- Autosquash matches original normalized subjects and IDs within each source's
+- Autosquash ignores leading indentation when recognizing markers and matches
+  original normalized subjects and IDs within each source's
   editable first-parent ancestry. It tries an exact subject, then a commit name
   or hash, then a subject prefix, choosing the earliest matching ancestor.
   Nested markers are stripped for lookup; the outermost marker selects the

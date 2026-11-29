@@ -147,8 +147,8 @@ impl Server {
             Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
             Err(err) => bail!(err.and_raise(message("Failed to read from the client"))),
         }
-        let command = match buf.strip_prefix("command=").map(str::trim_end).map(ToOwned::to_owned) {
-            Some(cmd) => cmd,
+        let command = match buf.strip_prefix("command=") {
+            Some(cmd) => cmd.strip_suffix('\n').unwrap_or(cmd).to_owned(),
             None => {
                 bail!("Wanted 'command=<name>', got  '{buf}'".corrupted());
             }
@@ -160,9 +160,9 @@ impl Server {
                 .or_raise(|| message("Failed to read from the client"))?
                 .or_raise(|| message("Failed to decode packet line"))?;
             let line = line
-                .as_bstr()
+                .as_text()
                 .ok_or_raise(|| message!("expected data line, got  '{line:?}'").corrupted())?
-                .trim();
+                .as_bstr();
             let mut tokens = line.splitn(2, |b| *b == b'=');
             let (key, value) = tokens
                 .next()

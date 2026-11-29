@@ -245,6 +245,13 @@ use it only to explain something beyond the signature or the fact that the API i
 - Platforms: cheap to create, keep reference to Repository
 - Caches: more expensive, clone `Repository` or free of lifetimes
 
+### Ownership of Behavior
+
+Before fixing behavior at a call site, identify which component owns the rule. When
+matching upstream behavior, check where upstream implements the rule and how its
+callers use it. Implement and test shared rules in the component that owns them,
+even if only one caller needs the change today. Keep caller-specific policy with the caller.
+
 ### Options vs Context
 
 - Use `Options` for branching behavior configuration (can be defaulted). Fields that cannot be defaulted should be method parameters instead.
@@ -274,6 +281,7 @@ use it only to explain something beyond the signature or the fact that the API i
 - Ubuntu-latest git version is the compatibility target, while maintaining backwards compatibility
 - Every commit must be self-contained and pass CI independently
    - Feel free to run `etc/scripts/ci-check-local.sh --thorough` until it passes as proxy, as running every commit against CI isn't feasible.
+- Put independently useful, testable prerequisite changes in their own commits before the changes that depend on them.
 - Keep breaking changes and all adaptations required to build and test the workspace in the same commit. Do not split them merely to route changelog entries.
 - Every Conventional Commit title must have a _scope_ naming the crate whose changelog should receive the entry, including when the commit touches multiple crates
 

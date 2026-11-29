@@ -1,5 +1,64 @@
+use std::fs;
+
 use bstr::ByteSlice;
-use gix_object::commit::{MessageRef, message::body::TrailerRef};
+use gix_object::{
+    CommitRef,
+    commit::{MessageRef, message::body::TrailerRef},
+};
+
+#[test]
+fn subjects_bodies_and_trailers_match_git() -> gix_testtools::TestResult {
+    let root = gix_testtools::scripted_fixture_read_only("make_commit_message_baselines.sh")?;
+    let hash_kind = crate::fixture_hash_kind();
+    for case in fs::read_dir(root.join("subjects"))? {
+        let case = case?;
+        let data = fs::read(case.path().join("commit"))?;
+        let expected_subject = fs::read(case.path().join("subject"))?;
+        let expected_body = fs::read(case.path().join("body"))?;
+        let commit = CommitRef::from_bytes(&data, hash_kind)?;
+        let message = commit.message();
+        assert_eq!(
+            commit.message_summary().as_ref(),
+            expected_subject.as_bstr(),
+            "{:?}: CommitRef::message_summary() agrees with Git's %s",
+            case.file_name()
+        );
+        assert_eq!(
+            message.summary().as_ref(),
+            expected_subject.as_bstr(),
+            "{:?}: MessageRef::summary() agrees with Git's %s",
+            case.file_name()
+        );
+        assert_eq!(
+            message.body,
+            (!expected_body.is_empty()).then(|| expected_body.as_bstr()),
+            "{:?}: MessageRef::body agrees with Git's %b",
+            case.file_name()
+        );
+    }
+    for case in fs::read_dir(root.join("trailers"))? {
+        let case = case?;
+        let input = fs::read(case.path().join("message"))?;
+        let expected = fs::read(case.path().join("baseline"))?;
+        let body = MessageRef::from_bytes(&input)
+            .body()
+            .expect("every trailer fixture has a body after its subject");
+        let mut actual = Vec::new();
+        for trailer in body.trailers() {
+            actual.extend_from_slice(trailer.token);
+            actual.extend_from_slice(b": ");
+            actual.extend_from_slice(&trailer.value);
+            actual.push(b'\n');
+        }
+        assert_eq!(
+            actual.as_bstr(),
+            expected.as_bstr(),
+            "{:?}: parsed trailers agree with git interpret-trailers --parse",
+            case.file_name()
+        );
+    }
+    Ok(())
+}
 
 #[test]
 fn only_title_no_trailing_newline() {
@@ -123,13 +182,30 @@ fn title_with_more_whitespace_and_body() {
 #[test]
 fn title_with_whitespace_and_body_windows_lineending() {
     let msg = MessageRef::from_bytes(b"hello \r\n \r\n there\nanother line\r\n\r\nthe body\n\r\n");
-    assert_eq!(msg.summary().as_ref(), "hello   there another line");
+    assert_eq!(
+        msg.summary().as_ref(),
+        "hello",
+        "a whitespace-only CRLF line ends the subject"
+    );
     assert_eq!(
         msg,
         MessageRef {
-            title: b"hello \r\n \r\n there\nanother line".as_bstr(),
-            body: Some(b"the body\n\r\n".as_bstr())
-        }
+            title: b"hello ".as_bstr(),
+            body: Some(b" there\nanother line\r\n\r\nthe body\n\r\n".as_bstr())
+        },
+        "the title keeps its trailing space, and the body starts after the whitespace-only separator"
+    );
+}
+
+#[test]
+fn leading_blank_lines_are_not_part_of_the_title_or_body() {
+    assert_eq!(
+        MessageRef::from_bytes(b"\n \t\r\n  hello \n\t\n\n there\r\n"),
+        MessageRef {
+            title: b"  hello ".as_bstr(),
+            body: Some(b" there\r\n".as_bstr()),
+        },
+        "blank lines are skipped without trimming the nonblank lines"
     );
 }
 
@@ -509,15 +585,26 @@ not a trailer 4";
 
     #[test]
     fn folded_trailer_after_body_paragraph() {
-        let input = "body paragraph\n\nAcked-by: Alice\n continuation line";
+        let input = "body paragraph
+
+Reviewed-by: \u{a0}Alice\u{a0}
+Acked-by: Bob\x20\t
+ \t\u{a0}continuation\x0c";
         let body = body(input);
         assert_eq!(body.without_trailer(), "body paragraph");
         assert_eq!(
             body.trailers().collect::<Vec<_>>(),
-            vec![TrailerRef {
-                token: "Acked-by".into(),
-                value: b"Alice continuation line".as_bstr().into(),
-            }],
+            vec![
+                TrailerRef {
+                    token: "Reviewed-by".into(),
+                    value: "\u{a0}Alice\u{a0}".as_bytes().as_bstr().into(),
+                },
+                TrailerRef {
+                    token: "Acked-by".into(),
+                    value: "Bob \t \u{a0}continuation\x0c".as_bytes().as_bstr().into(),
+                },
+            ],
+            "Git preserves non-Git whitespace and only collapses the newline and the following indentation"
         );
     }
 
@@ -529,8 +616,9 @@ not a trailer 4";
             body.trailers().collect::<Vec<_>>(),
             vec![TrailerRef {
                 token: "Acked-by".into(),
-                value: b"Alice continuation line".as_bstr().into(),
+                value: b"Alice\r continuation line".as_bstr().into(),
             }],
+            "Git preserves the carriage return before an internal newline"
         );
         assert_eq!(body.without_trailer(), "", "body-without-trailer must be empty");
     }
@@ -588,6 +676,14 @@ mod summary {
     fn prefixed_newlines_and_whitespace_are_trimmed() {
         let input = b" \t\r\n \nhello world";
         assert_eq!(summary(input), Cow::Borrowed(b"hello world".as_bstr()));
+        let input = b"
+
+  hello world\t";
+        assert_eq!(
+            summary(input),
+            b"  hello world".as_bstr(),
+            "leading blank lines are skipped, but the first content line keeps its indentation"
+        );
     }
 
     #[test]
@@ -606,5 +702,14 @@ mod summary {
     fn lines_separated_by_double_newlines_are_subjects() {
         let input = b" \t\r\n \nhello\t \r\nworld \t\r \nfoo\n\nsomething else we ignore";
         assert_eq!(summary(input), Cow::Borrowed(b"hello world foo".as_bstr()));
+        let input = "hello\u{a0}\t
+ world\x0c
+\t
+not part of the subject";
+        assert_eq!(
+            summary(input.as_bytes()),
+            "hello\u{a0}  world\x0c".as_bytes().as_bstr(),
+            "the first Git-blank line ends the subject; NBSP and form feed are content"
+        );
     }
 }

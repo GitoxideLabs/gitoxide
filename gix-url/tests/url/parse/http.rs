@@ -20,14 +20,19 @@ fn username_expansion_is_unsupported() -> gix_testtools::TestResult {
 }
 
 #[test]
-fn empty_user_cannot_roundtrip() -> gix_testtools::TestResult {
-    let actual = gix_url::parse("http://@example.com/~byron/hello")?;
-    let expected = url(Scheme::Http, None, "example.com", None, b"/~byron/hello");
-    assert_eq!(actual, expected);
+fn empty_user_roundtrips_and_differs_from_no_user() -> gix_testtools::TestResult {
+    let with_empty_user = "http://@example.com/~byron/hello";
+    let without_user = "http://example.com/~byron/hello";
+    let actual = gix_url::parse(with_empty_user)?;
+    assert_eq!(actual.user(), Some(""), "the authority explicitly includes userinfo");
+    assert_eq!(actual.to_bstring(), with_empty_user, "the userinfo delimiter survives");
+    let mut actual = gix_url::parse(without_user)?;
+    assert_eq!(actual.user(), None, "no userinfo was supplied");
+    actual.set_user(Some(String::new()));
     assert_eq!(
-        actual.to_bstring(),
-        "http://example.com/~byron/hello",
-        "we cannot differentiate between empty user and no user"
+        gix_url::parse(actual.to_bstring())?.user(),
+        Some(""),
+        "an assigned empty username survives serialization"
     );
     Ok(())
 }

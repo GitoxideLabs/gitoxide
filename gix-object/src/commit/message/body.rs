@@ -1,5 +1,7 @@
 use std::{borrow::Cow, ops::Deref};
 
+use gix_utils::git_is_space;
+
 use crate::{
     bstr::{BStr, BString, ByteSlice, ByteVec},
     commit::message::BodyRef,
@@ -32,7 +34,7 @@ pub struct TrailerRef<'a> {
     /// The name of the trailer, like "Signed-off-by", up to the separator `: `.
     #[cfg_attr(feature = "serde", serde(borrow))]
     pub token: &'a BStr,
-    /// The value right after the separator `: `, with leading and trailing whitespace trimmed.
+    /// The value right after the separator `: `, with leading and trailing Git whitespace trimmed.
     /// Multi-line values are unfolded to match `git interpret-trailers --parse`, which is when
     /// this field is [`Cow::Owned`].
     #[cfg_attr(feature = "serde", serde(borrow))]
@@ -90,7 +92,7 @@ fn lines_rev(input: &[u8]) -> impl Iterator<Item = Line<'_>> {
 /// Find the byte position of a Git trailer separator in `line`.
 ///
 /// This recognizes the `:` that terminates a trailer token like `Acked-by: Alice`
-/// as well as the looser Git form with optional whitespace before the separator,
+/// as well as the looser Git form with optional Git whitespace before the separator,
 /// like `Acked-by : Alice`.
 fn find_separator(line: &[u8]) -> Option<usize> {
     let mut whitespace_found = false;
@@ -101,7 +103,7 @@ fn find_separator(line: &[u8]) -> Option<usize> {
         if !whitespace_found && (byte.is_ascii_alphanumeric() || byte == b'-') {
             continue;
         }
-        if idx != 0 && matches!(byte, b' ' | b'\t') {
+        if idx != 0 && git_is_space(byte) {
             whitespace_found = true;
             continue;
         }
@@ -120,15 +122,19 @@ fn find_separator(line: &[u8]) -> Option<usize> {
 /// offset to slice out the raw value bytes, potentially including following
 /// continuation lines.
 fn parse_trailer_line(line: &[u8]) -> Option<(&BStr, usize)> {
-    if line.first().is_some_and(u8::is_ascii_whitespace) {
+    if line.first().copied().is_some_and(git_is_space) {
         return None;
     }
     let separator = find_separator(line)?;
-    (separator > 0).then_some((line[..separator].trim().as_bstr(), separator))
+    (separator > 0).then_some((line[..separator].trim_end_with(is_git_whitespace).as_bstr(), separator))
 }
 
 fn is_blank_line(line: &[u8]) -> bool {
-    line.iter().all(u8::is_ascii_whitespace)
+    line.iter().copied().all(git_is_space)
+}
+
+fn is_git_whitespace(c: char) -> bool {
+    c.is_ascii() && git_is_space(c as u8)
 }
 
 fn is_recognized_prefix(line: &[u8]) -> bool {
@@ -142,26 +148,18 @@ fn is_recognized_prefix(line: &[u8]) -> bool {
 /// embedded newlines and leading continuation whitespace are collapsed into
 /// single spaces and the unfolded value is returned owned.
 fn unfold_value(value: &[u8]) -> Cow<'_, BStr> {
-    let mut physical_lines = value.lines().peekable();
-    let Some(first_line) = physical_lines.next() else {
-        return Cow::Borrowed(b"".as_bstr());
-    };
-
-    if physical_lines.peek().is_none() {
-        return Cow::Borrowed(first_line.trim().as_bstr());
+    let mut remaining = value.trim_with(is_git_whitespace);
+    if remaining.find_byte(b'\n').is_none() {
+        return Cow::Borrowed(remaining.as_bstr());
     }
 
-    let mut out = BString::from(first_line.trim());
-    for line in physical_lines {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if !out.is_empty() {
-            out.push_byte(b' ');
-        }
-        out.extend_from_slice(line);
+    let mut out = BString::default();
+    while let Some(newline) = remaining.find_byte(b'\n') {
+        out.extend_from_slice(&remaining[..newline]);
+        out.push_byte(b' ');
+        remaining = remaining[newline + 1..].trim_start_with(is_git_whitespace);
     }
+    out.extend_from_slice(remaining);
     Cow::Owned(out)
 }
 
@@ -178,7 +176,7 @@ fn trailer_at_start(cursor: &[u8]) -> Option<TrailerLine<'_>> {
     let mut rest = &cursor[len..];
     while let Some(next_line) = rest.lines_with_terminator().next() {
         let next_text = trim_line_ending(next_line);
-        if is_blank_line(next_text) || !next_text.first().is_some_and(u8::is_ascii_whitespace) {
+        if is_blank_line(next_text) || !next_text.first().copied().is_some_and(git_is_space) {
             break;
         }
         len += next_line.len();
@@ -237,7 +235,7 @@ fn trailer_block_start(body: &[u8]) -> Option<usize> {
             continue;
         }
 
-        if line.text.first().is_some_and(u8::is_ascii_whitespace) {
+        if line.text.first().copied().is_some_and(git_is_space) {
             possible_continuation_lines += 1;
             continue;
         }
@@ -500,8 +498,9 @@ mod test_parse_trailer {
             parse("foo: bar\n continued\r\n  here"),
             TrailerRef {
                 token: "foo".into(),
-                value: b"bar continued here".as_bstr().into()
-            }
+                value: b"bar continued\r here".as_bstr().into()
+            },
+            "unfolding removes the LF and following whitespace but preserves whitespace before it"
         );
     }
 }

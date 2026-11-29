@@ -3127,7 +3127,7 @@ pub(super) fn message_subject_and_body(message: &[u8]) -> (&[u8], &[u8]) {
         .sum();
     let (subject, body) = message.split_at(subject_len);
     let separator: usize = body.lines_with_terminator().take_while(is_blank).map(<[u8]>::len).sum();
-    (subject, &body[separator..])
+    (subject.trim_start(), &body[separator..])
 }
 
 fn squash_message(

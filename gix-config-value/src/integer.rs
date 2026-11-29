@@ -11,6 +11,7 @@ impl Integer {
     /// Parse `input`, apply its optional suffix multiplier, and convert it to the signed or unsigned integer `T`.
     ///
     /// Accepts byte strings, UTF-8 strings, and byte containers through [`gix_utils::AsBStr`].
+    /// Leading C whitespace is ignored, but trailing whitespace is not.
     /// The suffixes `k`, `m`, and `g` (case-insensitive) multiply the parsed value by 1024, 1048576,
     /// and 1073741824 respectively. Both the parsed and multiplied values must fit in `i64`,
     /// even when `T` is an unsigned or wider integer type.
@@ -93,9 +94,10 @@ fn int_err(input: impl Into<BString>) -> Message {
 }
 
 /// Parse `input` the way `git_parse_signed()` does, which hands the value to
-/// `strtoimax()` with a base of `0`: an optional sign, then hexadecimal behind a `0x`
-/// prefix, binary behind a `0b` prefix, octal behind a `0` prefix, and decimal otherwise.
+/// `strtoimax()` with a base of `0`: leading C whitespace, an optional sign, then hexadecimal
+/// behind a `0x` prefix, binary behind a `0b` prefix, octal behind a `0` prefix, and decimal otherwise.
 fn parse_like_git(input: &str) -> Option<i64> {
+    let input = input.trim_start_matches(|c| matches!(c, ' ' | '\t'..='\r'));
     let (negative, rest) = match input.as_bytes().first() {
         Some(b'+') => (false, &input[1..]),
         Some(b'-') => (true, &input[1..]),

@@ -92,13 +92,11 @@ impl<'repo> crate::Worktree<'repo> {
 
     /// Provide a reason for the locking of this worktree, if it is locked at all.
     ///
-    /// Always `None` for the main worktree.
-    ///
-    /// Note that we squelch errors in case the file cannot be read in which case the
-    /// reason is an empty string.
-    pub fn lock_reason(&self) -> Option<BString> {
+    /// Always `Ok(None)` for the main worktree. For linked worktrees, see [`Proxy::lock_reason()`]
+    /// for how the reason is read and when errors are returned.
+    pub fn lock_reason(&self) -> Result<Option<BString>> {
         if self.is_main() {
-            return None;
+            return Ok(None);
         }
         Proxy::new(self.parent, self.parent.git_dir()).lock_reason()
     }

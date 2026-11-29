@@ -35,7 +35,7 @@ mod _ref {
 
     /// Access
     impl<'a> SignatureRef<'a> {
-        /// Trim the whitespace surrounding the `name`, `email` and `time` and return a new signature.
+        /// Trim the (unicode-aware) whitespace surrounding the `name`, `email` and `time` and return a new signature.
         pub fn trim(&self) -> SignatureRef<'a> {
             SignatureRef {
                 name: self.name.trim().as_bstr(),

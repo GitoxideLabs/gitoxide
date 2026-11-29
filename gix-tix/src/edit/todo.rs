@@ -2154,11 +2154,11 @@ mod tests {
     fn autosquash_normalizes_subject_paragraphs_without_lossy_matching() -> gix::error::TestResult {
         let (_fixture, repo) = repo()?;
         let base = repo.head_id()?.detach();
-        let target = append(&repo, base, b"\n\nsubject\nwith bytes \xff\n \t\nbody".to_vec())?;
+        let target = append(&repo, base, b"\n\n   subject\nwith bytes \xff\n \t\nbody".to_vec())?;
         let fixup = append(
             &repo,
             target.id,
-            b"\n\namend! subject with bytes \xff\n\t\nreplacement".to_vec(),
+            b"\n\n \tamend! subject with bytes \xff\n\t\nreplacement".to_vec(),
         )?;
         let expected = rebase::PlanFold {
             commit_id: fixup.id,
@@ -2169,7 +2169,7 @@ mod tests {
         assert_eq!(
             plan.steps.len(),
             1,
-            "leading blank lines and wrapped subjects are normalized"
+            "leading blank lines, indentation, and wrapped subjects are normalized"
         );
         assert_eq!(
             plan.steps[0].squash,

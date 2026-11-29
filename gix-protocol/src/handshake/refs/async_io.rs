@@ -30,12 +30,13 @@ pub async fn from_v2_refs(in_refs: &mut dyn ReadlineBufRead) -> Result<Vec<Ref>>
 ///
 /// Symbolic refs are shoe-horned into server capabilities whereas refs (without symbolic ones) are sent automatically as
 /// part of the handshake. Both symbolic and peeled refs need to be combined to fit into the [`Ref`] type provided here.
+/// Shallow IDs use the advertised `object-format`, defaulting to SHA-1 if absent.
 #[cfg(not(feature = "blocking-client"))]
 pub async fn from_v1_refs_received_as_part_of_handshake_and_capabilities<'a>(
     in_refs: &mut dyn ReadlineBufRead,
     capabilities: impl Iterator<Item = gix_transport::client::capabilities::Capability<'a>>,
 ) -> Result<(Vec<Ref>, Vec<ShallowUpdate>)> {
-    let mut out_refs = refs::shared::from_capabilities(capabilities)?;
+    let (mut out_refs, object_hash) = refs::shared::from_capabilities(capabilities)?;
     let mut out_shallow = Vec::new();
     let number_of_possible_symbolic_refs_for_lookup = out_refs.len();
 
@@ -49,6 +50,7 @@ pub async fn from_v1_refs_received_as_part_of_handshake_and_capabilities<'a>(
         .and_then(|l| l.as_bstr())
     {
         refs::shared::parse_v1(
+            object_hash,
             number_of_possible_symbolic_refs_for_lookup,
             &mut out_refs,
             &mut out_shallow,

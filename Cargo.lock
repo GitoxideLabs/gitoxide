@@ -1882,6 +1882,7 @@ dependencies = [
  "gix-ref",
  "gix-sec",
  "gix-testtools",
+ "gix-utils",
  "insta",
  "is_ci",
  "serial_test",
@@ -2153,6 +2154,7 @@ dependencies = [
  "gix-date",
  "gix-error",
  "gix-testtools",
+ "gix-utils",
  "insta",
  "serde",
 ]

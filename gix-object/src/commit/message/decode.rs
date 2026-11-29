@@ -1,30 +1,33 @@
+use gix_utils::git_is_space;
+
 use crate::bstr::{BStr, ByteSlice};
 
-/// Returns title and body, without separator
+/// Returns title and body, without leading or separating blank lines.
 pub fn message_title_and_body(input: &[u8]) -> (&BStr, Option<&BStr>) {
-    let mut pos = 0;
-    while pos < input.len() {
-        if let Some(first_len) = newline_len(&input[pos..])
-            && let Some(second_len) = newline_len(&input[pos + first_len..])
-        {
-            let body = &input[pos + first_len + second_len..];
-            return (input[..pos].as_bstr(), (!body.is_empty()).then(|| body.as_bstr()));
-        }
-        pos += 1;
-    }
-    let title = input
+    let input = skip_blank_lines(input);
+    let title_len = input
+        .lines_with_terminator()
+        .take_while(|line| !is_blank_line(line))
+        .map(<[u8]>::len)
+        .sum();
+    let (title, rest) = input.split_at(title_len);
+    let title = title
         .strip_suffix(b"\r\n")
-        .or_else(|| input.strip_suffix(b"\n"))
-        .unwrap_or(input);
-    (title.as_bstr(), None)
+        .or_else(|| title.strip_suffix(b"\n"))
+        .unwrap_or(title);
+    let body = skip_blank_lines(rest);
+    (title.as_bstr(), (!body.is_empty()).then(|| body.as_bstr()))
 }
 
-fn newline_len(input: &[u8]) -> Option<usize> {
-    if input.starts_with(b"\r\n") {
-        Some(2)
-    } else if input.starts_with(b"\n") {
-        Some(1)
-    } else {
-        None
-    }
+fn skip_blank_lines(input: &[u8]) -> &[u8] {
+    let len = input
+        .lines_with_terminator()
+        .take_while(|line| is_blank_line(line))
+        .map(<[u8]>::len)
+        .sum::<usize>();
+    &input[len..]
+}
+
+fn is_blank_line(line: &[u8]) -> bool {
+    line.iter().copied().all(git_is_space)
 }

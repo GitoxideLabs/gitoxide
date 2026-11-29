@@ -191,6 +191,44 @@ mod process {
         Ok(())
     }
 
+    #[test]
+    fn server_request_strips_only_one_final_lf() -> TestResult {
+        let temp = gix_testtools::tempfile::TempDir::new()?;
+        for (command_packet, pathname_packet, command, pathname) in [
+            ("command=smudge\n", "pathname=  file \n", "smudge", "  file "),
+            ("command=smudge \n", "pathname=file\u{a0}\n", "smudge ", "file\u{a0}"),
+            ("command=smudge\n\n", "pathname=file\n\n", "smudge\n", "file\n"),
+            ("command=smudge\r\n", "pathname=file\r\n", "smudge\r", "file\r"),
+            ("command=smudge", "pathname=file ", "smudge", "file "),
+        ] {
+            let input = packet_lines(&[
+                Some("git-filter-client\n"),
+                Some("version=2\n"),
+                None,
+                Some("capability=smudge\n"),
+                None,
+                Some(command_packet),
+                Some(pathname_packet),
+                None,
+            ])?;
+            let mut child = helper_command(temp.path())
+                .args(["assert-server-request", command, pathname])
+                .spawn()?;
+            child
+                .stdin
+                .take()
+                .expect("stdin is piped")
+                .write_all(input.as_bytes())?;
+            let output = child.wait_with_output()?;
+            assert!(
+                output.status.success(),
+                "request packets {command_packet:?} and {pathname_packet:?} must preserve the payload: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(())
+    }
+
     fn helper_command(dir: &Path) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_gix-filter-test-arrow"));
         gix_testtools::configure_git_environment(&mut cmd, dir)

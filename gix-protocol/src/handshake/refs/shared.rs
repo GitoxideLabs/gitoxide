@@ -1,7 +1,10 @@
 use bstr::{BStr, BString, ByteSlice};
-use gix_error::{ErrorExt, OptionExt, Result, ResultExt, bail, corruption, message};
+use gix_error::{OptionExt, Result, ResultExt, bail, corruption, message};
 
-use crate::{fetch::response::ShallowUpdate, handshake::Ref};
+use crate::{
+    fetch::response::{ShallowUpdate, shallow_id_from_hex},
+    handshake::Ref,
+};
 
 impl From<InternalRef> for Ref {
     fn from(v: InternalRef) -> Self {
@@ -92,16 +95,17 @@ impl InternalRef {
 
 pub(crate) fn from_capabilities<'a>(
     capabilities: impl Iterator<Item = gix_transport::client::capabilities::Capability<'a>>,
-) -> Result<Vec<InternalRef>> {
+) -> Result<(Vec<InternalRef>, gix_hash::Kind)> {
     let mut out_refs = Vec::new();
-    let symref_values = capabilities.filter_map(|c| {
-        if c.name() == b"symref".as_bstr() {
-            c.value().map(ToOwned::to_owned)
-        } else {
-            None
+    let mut object_format = None;
+    for capability in capabilities {
+        if capability.name() == "object-format" {
+            object_format.get_or_insert(capability);
+            continue;
         }
-    });
-    for symref in symref_values {
+        let Some(symref) = capability.value().filter(|_| capability.name() == "symref") else {
+            continue;
+        };
         let (left, right) = symref.split_at(symref.find_byte(b':').ok_or_raise(|| {
             message!("{symref:?} could not be parsed. A symref is expected to look like <NAME>:<target>.").corrupted()
         })?);
@@ -116,16 +120,22 @@ pub(crate) fn from_capabilities<'a>(
             },
         });
     }
-    Ok(out_refs)
+    let object_hash = crate::handshake::parse_object_format(object_format.and_then(|capability| capability.value()))?;
+    Ok((out_refs, object_hash))
 }
 
 pub(in crate::handshake::refs) fn parse_v1(
+    object_hash: gix_hash::Kind,
     num_initial_out_refs: usize,
     out_refs: &mut Vec<InternalRef>,
     out_shallow: &mut Vec<ShallowUpdate>,
     line: &BStr,
 ) -> Result {
-    let trimmed = line.trim_end();
+    let trimmed = line.strip_suffix(b"\n").unwrap_or(line).as_bstr();
+    if let Some(shallow) = trimmed.strip_prefix(b"shallow ") {
+        out_shallow.push(ShallowUpdate::Shallow(shallow_id_from_hex(shallow, object_hash)?));
+        return Ok(());
+    }
     let (hex_hash, path) = trimmed.split_at(trimmed.find(b" ").ok_or_raise(|| {
         message!("{trimmed:?} could not be parsed. A V1 ref line should be '<hex-hash> <path>'.").corrupted()
     })?);
@@ -156,18 +166,8 @@ pub(in crate::handshake::refs) fn parse_v1(
             });
         }
         None => {
-            let object = match gix_hash::ObjectId::from_hex(hex_hash.as_bytes()) {
-                Ok(id) => id,
-                Err(_) if hex_hash.as_bstr() == "shallow" => {
-                    let id = gix_hash::ObjectId::from_hex(path)
-                        .or_raise(|| corruption("Could not decode shallow object ID"))?;
-                    out_shallow.push(ShallowUpdate::Shallow(id));
-                    return Ok(());
-                }
-                Err(err) => {
-                    return Err(err.and_raise(corruption("Could not decode object ID")));
-                }
-            };
+            let object = gix_hash::ObjectId::from_hex(hex_hash.as_bytes())
+                .or_raise(|| corruption("Could not decode object ID"))?;
             match out_refs
                 .iter()
                 .take(num_initial_out_refs)
@@ -193,7 +193,7 @@ pub(in crate::handshake::refs) fn parse_v1(
 }
 
 pub(in crate::handshake::refs) fn parse_v2(line: &BStr) -> Result<Ref> {
-    let trimmed = line.trim_end();
+    let trimmed = line.strip_suffix(b"\n").unwrap_or(line).as_bstr();
     let mut tokens = trimmed.splitn(4, |b| *b == b' ');
     match (tokens.next(), tokens.next()) {
         (Some(hex_hash), Some(path)) => {
@@ -311,7 +311,7 @@ mod tests {
             b"\0unrelated symref=HEAD:refs/heads/main symref=ANOTHER:refs/heads/foo symref=MISSING_NAMESPACE_TARGET:(null) agent=git/2.28.0",
         )?
             .0;
-        let out = refs::shared::from_capabilities(caps.iter()).expect("a working example");
+        let (out, _) = refs::shared::from_capabilities(caps.iter()).expect("a working example");
 
         assert_eq!(
             out,

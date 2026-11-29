@@ -6481,7 +6481,7 @@ fn open_repository(repository_path: &Path, bare: bool, isolated: bool) -> Result
 
 fn configured_author_identity(repository: &gix::Repository) -> Option<gix::actor::Identity> {
     match repository.author() {
-        Some(Ok(author)) => Some(author.actor().trim().to_owned()),
+        Some(Ok(author)) => Some(author.actor().to_owned()),
         Some(Err(err)) => {
             tracing::warn!(error = %err, "could not resolve configured Git author");
             None

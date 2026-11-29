@@ -74,10 +74,10 @@ fn parse_trailer_identity(trailer: gix::objs::commit::message::body::TrailerRef<
     match trailer.value {
         std::borrow::Cow::Borrowed(value) => IdentityRef::from_bytes(value.as_ref())
             .ok()
-            .map(|identity| ParsedIdentity::Borrowed(identity.trim())),
+            .map(ParsedIdentity::Borrowed),
         std::borrow::Cow::Owned(value) => IdentityRef::from_bytes(value.as_ref())
             .ok()
-            .map(|identity| ParsedIdentity::Owned(identity.trim().to_owned())),
+            .map(|identity| ParsedIdentity::Owned(identity.to_owned())),
     }
 }
 
@@ -88,7 +88,7 @@ fn commit_author_identities(
 ) -> Result<(gix::actor::SignatureRef<'_>, SmallVec<[ParsedIdentity<'_>; 2]>)> {
     let commit = gix::objs::CommitRef::from_bytes(commit_data, object_hash)
         .or_raise(|| message("Could not parse commit authors"))?;
-    let author = commit.author().or_raise(|| message("Invalid commit author"))?.trim();
+    let author = gix::actor::SignatureRef::from_bytes(commit.author).or_raise(|| message("Invalid commit author"))?;
     let mut authors = smallvec![ParsedIdentity::Borrowed(gix::actor::IdentityRef::from(author))];
     authors.extend(commit.co_authored_by_trailers().filter_map(parse_trailer_identity));
     Ok((author, authors))
@@ -147,7 +147,10 @@ where
                         let mut authors_for_commit = SmallVec::<[SignatureRef<'static>; 2]>::new();
                         for identity in authors {
                             let author = mailmap.resolve_cow(gix::actor::SignatureRef {
-                                name: identity.name(),
+                                name: identity
+                                    .name()
+                                    .trim_end_with(|c| c.is_ascii() && gix::utils::git_is_space(c as u8))
+                                    .as_bstr(),
                                 email: identity.email(),
                                 time: commit_author.time,
                             });
@@ -456,18 +459,20 @@ mod tests {
     use super::commit_author_identities;
 
     #[test]
-    fn commit_author_identities_include_coauthors() {
-        let commit = b"tree 1111111111111111111111111111111111111111\n\
-author Main Author <main@example.com> 1710000000 +0000\n\
-committer Main Author <main@example.com> 1710000000 +0000\n\
-\n\
-subject\n\
-\n\
-body\n\
-\n\
-Co-authored-by: Second Author <second@example.com>\n\
-Co-authored-by: Third Author <third@example.com>\n";
-        let (author, authors) = commit_author_identities(commit, gix::hash::Kind::Sha1).expect("valid commit");
+    fn commit_author_identities_include_coauthors() -> gix_testtools::TestResult {
+        let commit = "tree 1111111111111111111111111111111111111111
+author Main Author\u{a0} <main@example.com> 1710000000 +0000
+committer Main Author <main@example.com> 1710000000 +0000
+
+subject
+
+body
+
+Co-authored-by: Second Author\u{b} <second@example.com>
+Co-authored-by: Third
+ Author <third@example.com\u{a0}>
+";
+        let (author, authors) = commit_author_identities(commit.as_bytes(), gix::hash::Kind::Sha1)?;
         assert_eq!(author.time, "1710000000 +0000");
         assert_eq!(
             authors
@@ -476,19 +481,21 @@ Co-authored-by: Third Author <third@example.com>\n";
                 .collect::<Vec<_>>(),
             vec![
                 (
-                    "Main Author".as_bytes().as_bstr(),
+                    "Main Author\u{a0}".as_bytes().as_bstr(),
                     "main@example.com".as_bytes().as_bstr()
                 ),
                 (
-                    "Second Author".as_bytes().as_bstr(),
+                    "Second Author\u{b}".as_bytes().as_bstr(),
                     "second@example.com".as_bytes().as_bstr()
                 ),
                 (
                     "Third Author".as_bytes().as_bstr(),
-                    "third@example.com".as_bytes().as_bstr()
+                    "third@example.com\u{a0}".as_bytes().as_bstr()
                 ),
-            ]
+            ],
+            "mailmap lookup receives significant whitespace from authors and co-authors, including unfolded trailers"
         );
+        Ok(())
     }
 
     #[test]

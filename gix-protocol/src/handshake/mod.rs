@@ -6,6 +6,25 @@ pub use hero::ObtainRefMap;
 ///
 pub mod refs;
 
+#[cfg(any(feature = "blocking-client", feature = "async-client"))]
+pub(crate) fn parse_object_format(advertised_format: Option<&bstr::BStr>) -> gix_error::Result<gix_hash::Kind> {
+    use bstr::ByteSlice;
+    use gix_error::{ResultExt, corruption, message};
+
+    let object_format = match advertised_format {
+        Some(object_format) => object_format.to_str().or_raise(|| {
+            corruption("The object format used by the remote isn't valid UTF-8").with_input(object_format.as_bytes())
+        })?,
+        // Older servers (and some empty repositories) don't advertise the format.
+        None => "sha1",
+    };
+    object_format.parse().map_err(|err| {
+        message!("The object format used by the remote is unsupported: {err}")
+            .with_input(object_format.as_bytes())
+            .unsupported_error()
+    })
+}
+
 /// A git reference, commonly referred to as 'ref', as returned by a git server before sending a pack.
 #[derive(PartialEq, Eq, Debug, Hash, Ord, PartialOrd, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

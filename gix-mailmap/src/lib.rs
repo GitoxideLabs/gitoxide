@@ -40,6 +40,8 @@ pub mod parse;
 
 /// Parse the given `buf` of bytes line by line into mapping [Entries][Entry].
 ///
+/// Lines starting with `#` and lines containing nothing but Git whitespace (space, tab, carriage return, and newline) are skipped.
+///
 /// Errors may occur per line, but it's up to the caller to stop iteration when
 /// one is encountered.
 /// Errors include the invalid line or remaining portion as `input` bytes in [metadata](gix_error::Error::metadata()).

@@ -85,7 +85,7 @@ mod lock {
         worktree.set_lock(Some("external storage".into()))?;
         assert!(proxy.is_locked(), "the proxy sees the worktree's lock");
         assert_eq!(
-            proxy.lock_reason(),
+            proxy.lock_reason()?,
             Some("external storage".into()),
             "proxy reads the reason"
         );
@@ -99,7 +99,7 @@ mod lock {
         gix_testtools::git(main, "worktree lock --reason git-reason linked")?;
         let git_contents = std::fs::read(proxy.git_dir().join("locked"))?;
         assert_eq!(
-            worktree.lock_reason(),
+            worktree.lock_reason()?,
             Some("git-reason".into()),
             "worktree reads Git's reason"
         );
@@ -111,10 +111,11 @@ mod lock {
         );
         proxy.set_lock(Some(b"".as_bstr()))?;
         assert!(worktree.is_locked(), "an empty reason still locks the worktree");
-        assert_eq!(worktree.lock_reason(), Some("".into()), "the empty reason is retained");
+        assert_eq!(worktree.lock_reason()?, Some("".into()), "the empty reason is retained");
         proxy.set_lock(None)?;
         worktree.set_lock(None)?;
         assert!(!proxy.is_locked(), "unlocking is idempotent across handles");
+        assert!(proxy.lock_reason()?.is_none(), "an absent lock has no reason");
 
         std::fs::remove_dir_all(proxy.base()?)?;
         proxy.set_lock(Some("offline".into()))?;
@@ -145,7 +146,7 @@ mod lock {
             "an unrelated locked file does not lock the main worktree"
         );
         assert_eq!(
-            worktree.lock_reason(),
+            worktree.lock_reason()?,
             None,
             "the main worktree has no lock reason, regardless of unrelated files"
         );
@@ -2380,7 +2381,8 @@ mod remove {
             &|| false,
         )?;
         let private_git_dir = locked.git_dir().to_owned();
-        std::fs::write(private_git_dir.join("locked"), b"on external storage\n")?;
+        let lock_path = private_git_dir.join("locked");
+        std::fs::write(&lock_path, b"on external storage\n")?;
         drop(locked);
         let err = repo
             .remove_worktree(&locked_path, Force::DiscardChanges, gix::progress::Discard)
@@ -2391,6 +2393,45 @@ mod remove {
                 if path == &locked_path && reason == "on external storage"),
             "the lock and its reason are reported"
         );
+        std::fs::remove_file(&lock_path)?;
+        std::fs::create_dir(&lock_path)?;
+        let expected = std::fs::read(&lock_path).expect_err("the lock is a directory, not a readable file");
+        let err = repo
+            .remove_worktree(&locked_path, Force::DiscardChanges, gix::progress::Discard)
+            .expect_err("a lock that cannot be read must still prevent removal");
+        let proxy = repo
+            .worktree_proxy_by_id("locked")?
+            .expect("the worktree is still registered");
+        let linked = proxy.clone().into_repo()?;
+        for (err, git_dir) in [
+            (err, proxy.git_dir()),
+            (
+                proxy.lock_reason().expect_err("the proxy forwards the lock read error"),
+                proxy.git_dir(),
+            ),
+            (
+                linked
+                    .worktree()
+                    .expect("the linked repository has a worktree")
+                    .lock_reason()
+                    .expect_err("the worktree forwards the lock read error"),
+                linked.git_dir(),
+            ),
+        ] {
+            let io_err = err
+                .downcast_any_ref::<std::io::Error>()
+                .expect("the lock read error has an I/O source");
+            assert_eq!(io_err.kind(), expected.kind(), "the original I/O error is retained");
+            let expected_lock_path = git_dir.join("locked");
+            assert!(
+                err.to_string().contains(expected_lock_path.to_string_lossy().as_ref()),
+                "the error identifies the unreadable lock at {}. Got {err}",
+                expected_lock_path.display()
+            );
+        }
+        drop(linked);
+        assert!(locked_path.exists(), "the worktree is left intact on a lock read error");
+
         std::fs::write(locked_path.join("untracked"), b"changes")?;
         repo.remove_worktree(&locked_path, Force::OverrideLock, gix::progress::Discard)?;
         assert!(
@@ -2897,7 +2938,10 @@ mod baseline {
                 match field {
                     f if f == "HEAD" => peeled = gix_hash::ObjectId::from_hex(value).expect("valid hash"),
                     f if f == "branch" => branch = Some(value.to_owned()),
-                    f if f == "locked" => locked = Some(value.to_owned()),
+                    f if f == "locked" => {
+                        let (reason, _) = gix::quote::ansi_c::undo(value).expect("Git C-quotes lock reasons as needed");
+                        locked = Some(reason.into_owned());
+                    }
                     f if f == "prunable" => prunable = Some(value.to_owned()),
                     _ => unreachable!("unknown field: {}", field),
                 }
@@ -3164,7 +3208,7 @@ fn run_assertions(main_repo: gix::Repository, should_be_bare: bool) -> Result {
         );
         let worktree = main_repo.worktree().expect("not bare");
         assert!(
-            worktree.lock_reason().is_none(),
+            worktree.lock_reason()?.is_none(),
             "main worktrees, bare or not, are never locked"
         );
         assert!(!worktree.is_locked());
@@ -3206,8 +3250,11 @@ fn run_assertions(main_repo: gix::Repository, should_be_bare: bool) -> Result {
             !expected.bare,
             "only the main worktree can be bare, and we don't see it in this loop"
         );
-        let proxy_lock_reason = actual.lock_reason();
-        assert_eq!(proxy_lock_reason, expected.locked);
+        let proxy_lock_reason = actual.lock_reason()?;
+        assert_eq!(
+            proxy_lock_reason, expected.locked,
+            "lock reasons trim only the bytes that Git considers whitespace"
+        );
         let proxy_is_locked = actual.is_locked();
         assert_eq!(proxy_is_locked, proxy_lock_reason.is_some());
         assert_eq!(
@@ -3246,7 +3293,7 @@ fn run_assertions(main_repo: gix::Repository, should_be_bare: bool) -> Result {
         };
         let worktree = repo.worktree().expect("linked worktrees have at least a base path");
         assert!(!worktree.is_main());
-        assert_eq!(worktree.lock_reason(), proxy_lock_reason);
+        assert_eq!(worktree.lock_reason()?, proxy_lock_reason);
         assert_eq!(worktree.is_locked(), proxy_is_locked);
         assert_eq!(worktree.id()?, Some(proxy_id.as_ref()));
         assert_eq!(

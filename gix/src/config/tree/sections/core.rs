@@ -494,7 +494,7 @@ mod check_stat {
 mod abbrev {
     use gix_error::ResultExt;
 
-    use crate::{Result, bstr::ByteSlice, config::tree::core::Abbrev};
+    use crate::{Result, config::tree::core::Abbrev};
 
     impl Abbrev {
         /// Convert the given `hex_len_str` into the amount of characters that a short hash should have.
@@ -505,28 +505,23 @@ mod abbrev {
             object_hash: gix_hash::Kind,
         ) -> Result<Option<usize>> {
             let hex_len_str = hex_len_str.as_bstr();
-            let max = object_hash.len_in_hex() as u8;
+            let max = object_hash.len_in_hex();
             let invalid = || {
                 gix_error::message!("Invalid value for 'core.abbrev' = '{hex_len_str}'. It must be between 4 and {max}")
                     .validation_error()
             };
-            if hex_len_str.trim().is_empty() {
+            if hex_len_str.eq_ignore_ascii_case(b"auto") {
+                return Ok(None);
+            }
+            if let Some(gix_config::Boolean(false)) = gix_config::Boolean::from_text(hex_len_str) {
+                return Ok(Some(max));
+            }
+
+            let value = gix_config::Integer::from_bytes::<usize>(hex_len_str).or_raise(invalid)?;
+            if !(4..=max).contains(&value) {
                 return Err(invalid());
             }
-            if hex_len_str.trim().eq_ignore_ascii_case(b"auto") {
-                Ok(None)
-            } else {
-                let value_bytes = hex_len_str.as_bstr();
-                if let Ok(false) = gix_config::Boolean::try_from(value_bytes).map(Into::into) {
-                    Ok(object_hash.len_in_hex().into())
-                } else {
-                    let value = gix_config::Integer::from_bytes::<usize>(value_bytes).or_raise(invalid)?;
-                    if value < 4 || value > object_hash.len_in_hex() {
-                        return Err(invalid());
-                    }
-                    Ok(Some(value))
-                }
-            }
+            Ok(Some(value))
         }
     }
 }

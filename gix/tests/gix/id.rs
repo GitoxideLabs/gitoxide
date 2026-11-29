@@ -36,6 +36,18 @@ fn prefix() -> TestResult {
         "By default gitoxide acts like `libgit2` here and we prefer to be lenient when possible"
     );
 
+    let no_abbreviation = gix::open_opts(
+        work_dir,
+        gix::open::Options::isolated()
+            .strict_config(true)
+            .config_overrides(["core.abbrev="]),
+    )?;
+    assert_eq!(
+        id.detach().attach(&no_abbreviation).shorten()?.hex_len(),
+        no_abbreviation.object_hash().len_in_hex(),
+        "an explicitly empty core.abbrev disables abbreviation"
+    );
+
     let err = gix::open_opts(
         work_dir,
         gix::open::Options::isolated()
@@ -45,7 +57,7 @@ fn prefix() -> TestResult {
     .expect_err("invalid core.abbrev must fail");
     assert!(
         err.is_validation(),
-        "an empty core.abbrev fails the open operation in strict config mode, emulating git behaviour"
+        "an invalid core.abbrev fails the open operation in strict config mode, emulating Git behavior"
     );
     let diagnostic = err
         .classify()

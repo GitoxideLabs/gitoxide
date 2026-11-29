@@ -1,8 +1,10 @@
 use std::borrow::Cow;
 
+use gix_utils::git_is_space;
+
 use crate::{
     CommitRef,
-    bstr::{BStr, BString, ByteSlice, ByteVec},
+    bstr::{BStr, ByteSlice, ByteVec},
     commit::MessageRef,
 };
 
@@ -62,25 +64,25 @@ impl<'a> CommitRef<'a> {
 }
 
 impl<'a> MessageRef<'a> {
-    /// Parse the given `input` as a message.
+    /// Parse `input` into its first nonblank paragraph and the remaining body.
     ///
-    /// Note that this cannot fail as everything will be interpreted as title if there is no body separator.
+    /// Leading blank lines and blank lines between the title and body are skipped.
     pub fn from_bytes(input: &'a [u8]) -> Self {
         let (title, body) = decode::message_title_and_body(input);
         MessageRef { title, body }
     }
 
-    /// Produce a short commit summary for the message title.
+    /// Produce a short commit summary like `git log --format=%s`.
     ///
-    /// This means the following
-    ///
-    /// * Take the subject line which is delimited by two newlines (\n\n)
-    /// * transform intermediate consecutive whitespace including \r into one space
-    ///
-    /// The resulting summary will have folded whitespace before a newline into spaces and stopped that process
-    /// once two consecutive newlines are encountered.
+    /// Skip leading blank lines, then join the lines up to the next blank line with a single space.
+    /// Remove only trailing Git whitespace from each line, preserving indentation and non-ASCII whitespace.
     pub fn summary(&self) -> Cow<'a, BStr> {
-        summary(self.title)
+        let title = summary(self.title);
+        if title.is_empty() {
+            self.body.map_or(title, summary)
+        } else {
+            title
+        }
     }
 
     /// Further parse the body into non-trailer and trailers, which can be iterated from the returned [`BodyRef`].
@@ -90,39 +92,19 @@ impl<'a> MessageRef<'a> {
 }
 
 pub(crate) fn summary(message: &BStr) -> Cow<'_, BStr> {
-    let message = message.trim();
-    match message.find_byte(b'\n') {
-        Some(mut pos) => {
-            let mut out = BString::default();
-            let mut previous_pos = None;
-            loop {
-                if let Some(previous_pos) = previous_pos
-                    && previous_pos + 1 == pos
-                {
-                    let len_after_trim = out.trim_end().len();
-                    out.resize(len_after_trim, 0);
-                    break out.into();
-                }
-                let message_to_newline = &message[previous_pos.map_or(0, |p| p + 1)..pos];
+    let mut lines = message
+        .lines()
+        .map(|line| line.trim_end_with(|c| c.is_ascii() && git_is_space(c as u8)))
+        .skip_while(|line| line.is_empty())
+        .take_while(|line| !line.is_empty());
 
-                if let Some(pos_before_whitespace) = message_to_newline.rfind_not_byteset(b"\t\n\x0C\r ") {
-                    out.extend_from_slice(&message_to_newline[..=pos_before_whitespace]);
-                }
-                out.push_byte(b' ');
-                previous_pos = Some(pos);
-                match message.get(pos + 1..).and_then(|i| i.find_byte(b'\n')) {
-                    Some(next_nl_pos) => pos += next_nl_pos + 1,
-                    None => {
-                        if let Some(slice) = message.get((pos + 1)..) {
-                            out.extend_from_slice(slice);
-                        }
-                        break out.into();
-                    }
-                }
-            }
-        }
-        None => message.as_bstr().into(),
+    let mut subject = Cow::Borrowed(lines.next().unwrap_or_default().as_bstr());
+    for line in lines {
+        let subject = subject.to_mut();
+        subject.push_byte(b' ');
+        subject.extend_from_slice(line);
     }
+    subject
 }
 
 /// A reference to a message body, further parsed to only contain the non-trailer parts.

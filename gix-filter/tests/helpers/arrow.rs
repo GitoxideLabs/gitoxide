@@ -46,6 +46,24 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             );
             eprintln!("{err}");
         }
+        "assert-server-request" => {
+            let command = next_arg.ok_or("Need the expected command")?;
+            let pathname = args.next().ok_or("Need the expected pathname")?;
+            let mut server = process::Server::handshake(
+                stdin(),
+                stdout(),
+                "git-filter",
+                &mut |versions| versions.contains(&2).then_some(2),
+                &["smudge"],
+            )?;
+            let request = server.next_request()?.expect("the peer sent a request");
+            assert_eq!(request.command, command, "only the final LF is framing");
+            assert_eq!(
+                request.meta,
+                [("pathname".to_owned(), bstr::BString::from(pathname))],
+                "the pathname retains every byte other than the framing LF"
+            );
+        }
         "process" => {
             let disallow_delay = next_arg.as_deref() == Some("disallow-delay");
             let fail_on_shutdown = next_arg.as_deref() == Some("fail-on-shutdown");
