@@ -127,9 +127,9 @@ impl Options {
         self.emit_untracked = mode;
         self
     }
-    /// If `toggle` is `true`, emit empty directories as well. Note that a directory also counts as empty if it has any
-    /// amount or depth of nested subdirectories, as long as none of them includes a file.
-    /// Thus, this makes leaf-level empty directories visible, as those don't have any content.
+    /// If `toggle` is `true`, also emit directories marked [`EmptyDirectory`](gix_dir::entry::Property::EmptyDirectory).
+    /// In non-deletion walks, this includes collapsed untracked directories whose only untracked
+    /// contents are empty directories. Those trees can also contain ignored files or directories.
     pub fn emit_empty_directories(mut self, toggle: bool) -> Self {
         self.emit_empty_directories = toggle;
         self
@@ -158,6 +158,10 @@ impl Options {
 
     /// Control whether entries that are in an about-to-be collapsed directory will be emitted. The default is `None`,
     /// so entries in a collapsed directory are not observable.
+    ///
+    /// When [`Self::emit_empty_directories()`] is set to `false` and suppresses an empty untracked
+    /// directory summary, ignored entries requested via [`Self::emit_ignored()`] are emitted as
+    /// standalone entries with `collapsed_directory_status` set to `None`.
     pub fn emit_collapsed(mut self, value: Option<CollapsedEntriesEmissionMode>) -> Self {
         self.emit_collapsed = value;
         self

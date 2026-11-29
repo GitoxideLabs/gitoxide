@@ -131,7 +131,6 @@ pub fn walk(
     )?;
     if action.is_continue() {
         state.emit_remaining(may_collapse, options, &mut out, delegate)?;
-        assert_eq!(state.on_hold.len(), 0, "BUG: after emission, on hold must be empty");
     }
     if delegate.should_interrupt() {
         bail!(cancelled("Interrupted"));

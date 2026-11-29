@@ -20,7 +20,8 @@ use pretty_assertions::assert_eq;
 use crate::walk_utils::{
     EntryExt, Options, collect, collect_filtered, collect_filtered_with_cwd, entry, entry_dirstat, entry_nokind,
     entry_nomatch, entryps, entryps_dirstat, fixture, fixture_in, options, options_emit_all, try_collect,
-    try_collect_filtered_opts, try_collect_filtered_opts_collect, try_collect_filtered_opts_collect_with_root,
+    try_collect_filtered, try_collect_filtered_opts, try_collect_filtered_opts_collect,
+    try_collect_filtered_opts_collect_with_root,
 };
 
 #[test]
@@ -810,7 +811,7 @@ fn ignored_entries_dont_make_a_collapsed_directory_of_empty_ones_untracked() -> 
         entries,
         &[entry("with-file", Untracked, Directory)],
         "directories holding only ignored entries and empty directories have no untracked file, \
-         and are skipped like a tree of only empty directories, as Git does"
+         and are skipped like a tree of only empty directories"
     );
 
     let (_, entries) = collect(&root, None, |keep, ctx| {
@@ -835,7 +836,108 @@ fn ignored_entries_dont_make_a_collapsed_directory_of_empty_ones_untracked() -> 
         ],
         "they collapse as empty directories, and the one with an untracked file as before"
     );
+
+    let pathspec_root = fixture("ignored-and-empty-pathspec");
+    for (root, mode, git_mode, pathspec, emit_collapsed) in [
+        (&root, None, "no", None, None),
+        (&root, Some(Matching), "matching", None, None),
+        (&root, Some(Matching), "matching", None, Some(OnStatusMismatch)),
+        (&root, Some(Matching), "matching", None, Some(All)),
+        (&root, Some(CollapseDirectory), "traditional", None, None),
+        (&pathspec_root, Some(CollapseDirectory), "traditional", Some("d"), None),
+    ] {
+        let (_, mut entries) = try_collect_filtered(
+            root,
+            None,
+            |keep, ctx| {
+                walk(
+                    root,
+                    ctx,
+                    walk::Options {
+                        emit_ignored: mode,
+                        emit_untracked: CollapseDirectory,
+                        emit_collapsed,
+                        ..options()
+                    },
+                    keep,
+                )
+            },
+            pathspec,
+        )?;
+        if emit_collapsed.is_some() {
+            // Status skips entries already represented by a visible directory summary.
+            entries.retain(|(_, dir_status)| dir_status.is_none());
+        }
+        let baseline = std::fs::read_to_string(root.join(format!(".git/baseline-status-{git_mode}")))?;
+        let mut expected: Vec<_> = baseline.lines().collect();
+        expected.sort_unstable();
+        assert_eq!(
+            untracked_and_ignored_status_lines(&entries),
+            expected,
+            "paths match git status --ignored={git_mode} (pathspec: {pathspec:?}, emit_collapsed: {emit_collapsed:?})"
+        );
+    }
     Ok(())
+}
+
+#[test]
+fn tracked_directory_with_missing_file_keeps_ignored_children_visible() -> TestResult {
+    let root = fixture("tracked-with-ignored-and-empty");
+    let baseline = std::fs::read_to_string(root.join(".git/baseline-status-traditional"))?;
+    let expected: Vec<_> = baseline
+        .lines()
+        .filter(|line| line.starts_with("!! ") || line.starts_with("?? "))
+        .collect();
+
+    for emit_collapsed in [None, Some(OnStatusMismatch)] {
+        let (_, entries) = try_collect_filtered_opts_collect(
+            &root,
+            None,
+            |keep, ctx| {
+                walk(
+                    &root,
+                    ctx,
+                    walk::Options {
+                        emit_ignored: Some(CollapseDirectory),
+                        emit_untracked: CollapseDirectory,
+                        emit_collapsed,
+                        ..options()
+                    },
+                    keep,
+                )
+            },
+            None::<&str>,
+            Options {
+                fresh_index: false,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(
+            untracked_and_ignored_status_lines(&entries),
+            expected,
+            "the ignored file is reported directly as in Git (emit_collapsed: {emit_collapsed:?})"
+        );
+    }
+    Ok(())
+}
+
+fn untracked_and_ignored_status_lines(entries: &[(gix_dir::Entry, Option<entry::Status>)]) -> Vec<String> {
+    let mut lines = Vec::with_capacity(entries.len());
+    for (entry, dir_status) in entries {
+        assert_eq!(
+            *dir_status, None,
+            "status displays entries outside a collapsed directory"
+        );
+        let status = match entry.status {
+            Ignored(_) => "!!",
+            Untracked => "??",
+            status => unreachable!("unexpected status {status:?}"),
+        };
+        let slash = if entry.disk_kind == Some(Directory) { "/" } else { "" };
+        lines.push(format!("{status} {}{slash}", entry.rela_path));
+    }
+    lines.sort_unstable();
+    lines
 }
 
 #[test]
@@ -1627,7 +1729,7 @@ fn only_untracked_explicit_pathspec_selection() -> TestResult {
 }
 
 #[test]
-fn expendable_and_precious() {
+fn expendable_and_precious() -> TestResult {
     let root = fixture("expendable-and-precious");
     let ((out, _root), entries) = collect(&root, None, |keep, ctx| walk(&root, ctx, options_emit_all(), keep));
     assert_eq!(
@@ -1740,6 +1842,30 @@ fn expendable_and_precious() {
         ],
         "even with collapsing, once there is a tracked file in the directory, we show the untracked file directly"
     );
+
+    let root = fixture("expendable-and-precious-with-empty");
+    let (_, entries) = try_collect(&root, None, |keep, ctx| {
+        walk(
+            &root,
+            ctx,
+            walk::Options {
+                emit_ignored: Some(CollapseDirectory),
+                emit_untracked: CollapseDirectory,
+                ..options()
+            },
+            keep,
+        )
+    })?;
+    assert_eq!(
+        entries,
+        [
+            entry("a/b/file.o", Ignored(Expendable), File),
+            entry("a/b/file.precious", Ignored(Precious), File),
+            entry("a/other.o", Ignored(Expendable), File),
+        ],
+        "both ignore kinds in b prevent a from collapsing into an expendable directory"
+    );
+    Ok(())
 }
 
 #[test]
@@ -2385,6 +2511,14 @@ fn untracked_and_ignored() -> TestResult {
         entries,
         [entry(".gitignore", Untracked, File), entry("d/d", Untracked, Directory)],
         "aggregation kicks in here"
+    );
+    let baseline = std::fs::read_to_string(root.join(".git/baseline-status-no"))?;
+    let mut expected: Vec<_> = baseline.lines().collect();
+    expected.sort_unstable();
+    assert_eq!(
+        untracked_and_ignored_status_lines(&entries),
+        expected,
+        "collapsed untracked paths match git status when ignored entries are hidden"
     );
 
     let ((out, _root), entries) = collect(&root, None, |keep, ctx| {

@@ -106,11 +106,12 @@ pub enum EmissionMode {
     #[default]
     Matching,
     /// Emit only a containing directory if all of its entries are of the same type.
+    /// Tracked directories remain collapse boundaries even when their tracked entries are missing from disk.
     ///
     /// Note that doing so is more expensive as it requires us to keep track of all entries in the directory structure
     /// until it's clear what to finally emit.
     ///
-    /// Also note that empty *untracked* directories aren't empitted, also if these are nested (and empty)
+    /// Use [`Options::emit_empty_directories`] to control whether empty untracked directories are emitted.
     CollapseDirectory,
 }
 
@@ -187,11 +188,15 @@ pub struct Options<'a> {
     pub emit_tracked: bool,
     /// Controls the way untracked files are emitted. By default, this is happening immediately and without any simplification.
     pub emit_untracked: EmissionMode,
-    /// If `true`, emit empty directories as well. Note that a directory also counts as empty if it has any amount or depth of nested
-    /// subdirectories, as long as none of them includes a file.
-    /// Thus, this makes leaf-level empty directories visible, as those don't have any content.
+    /// If `true`, also emit directories marked [`EmptyDirectory`](entry::Property::EmptyDirectory).
+    /// In non-deletion walks, this includes collapsed untracked directories whose only untracked
+    /// contents are empty directories. Those trees can also contain ignored files or directories.
     pub emit_empty_directories: bool,
     /// If `None`, no entries inside of collapsed directories are emitted. Otherwise, act as specified by `Some(mode)`.
+    ///
+    /// When [`Self::emit_empty_directories`] is `false` and suppresses an empty untracked directory
+    /// summary, ignored entries requested via [`Self::emit_ignored`] are emitted as standalone
+    /// entries with `collapsed_directory_status` set to `None`.
     pub emit_collapsed: Option<CollapsedEntriesEmissionMode>,
     /// This is a `libgit2` compatibility flag, and if enabled, symlinks that point to directories will be considered a directory
     /// when checking for exclusion.
