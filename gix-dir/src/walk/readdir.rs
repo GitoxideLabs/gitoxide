@@ -40,6 +40,40 @@ pub(super) fn recursive(
     out: &mut Outcome,
     state: &mut State,
 ) -> Result<(Action, bool)> {
+    visit(
+        Mode::Entries {
+            info: current_info,
+            mark: state.mark(may_collapse),
+            state,
+        },
+        current,
+        current_bstr,
+        ctx,
+        opts,
+        delegate,
+        out,
+    )
+}
+
+enum Mode<'a> {
+    Entries {
+        info: classify::Outcome,
+        mark: Mark,
+        state: &'a mut State,
+    },
+    /// A break means a matching entry was found. The return flag means a directory read failed.
+    CheckForContent,
+}
+
+fn visit(
+    mut mode: Mode<'_>,
+    current: &mut PathBuf,
+    current_bstr: &mut BString,
+    ctx: &mut Context<'_>,
+    opts: Options<'_>,
+    delegate: &mut dyn Delegate,
+    out: &mut Outcome,
+) -> Result<(Action, bool)> {
     if delegate.should_interrupt() {
         bail!(cancelled("Interrupted"));
     }
@@ -55,20 +89,32 @@ pub(super) fn recursive(
     };
 
     let mut num_entries = 0;
-    let mut mark = state.mark(may_collapse);
     let mut prevent_collapse = false;
+    let checking_content = matches!(mode, Mode::CheckForContent);
     for entry in entries {
         if delegate.should_interrupt() {
             bail!(cancelled("Interrupted"));
         }
         let Some(entry) = read_dir_result(entry, current, opts.for_deletion, out)? else {
             // Preserve earlier entries without treating the unreadable directory as empty or collapsible.
-            return Ok((mark.emit_all_held(state, opts, out, delegate)?, true));
+            let action = match &mut mode {
+                Mode::Entries { mark, state, .. } => mark.emit_all_held(state, opts, out, delegate)?,
+                Mode::CheckForContent => std::ops::ControlFlow::Continue(()),
+            };
+            return Ok((action, true));
         };
         // Important to count right away, otherwise the directory could be seen as empty even though it's not.
         // That is, this should be independent of the kind.
         num_entries += 1;
 
+        let disk_kind = if checking_content {
+            let Some(kind) = read_dir_result(entry.file_type(), current, opts.for_deletion, out)? else {
+                return Ok((std::ops::ControlFlow::Continue(()), true));
+            };
+            Some(kind.into())
+        } else {
+            None
+        };
         let prev_len = current_bstr.len();
         if prev_len != 0 {
             current_bstr.push(b'/');
@@ -81,36 +127,32 @@ pub(super) fn recursive(
             current,
             current_bstr,
             if prev_len == 0 { 0 } else { prev_len + 1 },
-            None,
+            disk_kind,
             || entry.file_type().ok().map(Into::into),
             opts,
             ctx,
         )?;
 
-        if can_recurse(
-            current_bstr.as_bstr(),
-            info,
-            opts.for_deletion,
-            false, /* is root */
-            delegate,
-        ) {
-            let subdir_may_collapse = state.may_collapse(current);
-            let (action, subdir_prevent_collapse) = recursive(
-                subdir_may_collapse,
-                current,
-                current_bstr,
-                info,
-                ctx,
-                opts,
-                delegate,
-                out,
-                state,
-            )?;
-            prevent_collapse |= subdir_prevent_collapse;
-            if action.is_break() {
-                return Ok((action, prevent_collapse));
+        let descend = match &mut mode {
+            Mode::Entries { state, .. }
+                if can_recurse(current_bstr.as_bstr(), info, opts.for_deletion, false, delegate) =>
+            {
+                Some(Mode::Entries {
+                    info,
+                    mark: state.mark(state.may_collapse(current)),
+                    state,
+                })
             }
-        } else {
+            Mode::CheckForContent if info.disk_kind == Some(entry::Kind::Directory) && !info.status.is_pruned() => {
+                Some(Mode::CheckForContent)
+            }
+            _ => None,
+        };
+        let action = if let Some(descend) = descend {
+            let (action, subdir_prevent_collapse) = visit(descend, current, current_bstr, ctx, opts, delegate, out)?;
+            prevent_collapse |= subdir_prevent_collapse;
+            action
+        } else if let Mode::Entries { state, .. } = &mut mode {
             if opts.for_deletion == Some(ForDeletionMode::IgnoredDirectoriesCanHideNestedRepositories)
                 && info.disk_kind == Some(entry::Kind::Directory)
                 && matches!(info.status, Status::Ignored(_))
@@ -124,30 +166,72 @@ pub(super) fn recursive(
                     ctx.git_dir_realpath,
                 );
             }
-            if !state.held_for_directory_collapse(current_bstr.as_bstr(), info, &opts) {
-                let action = emit_entry(Cow::Borrowed(current_bstr.as_bstr()), info, None, opts, out, delegate)?;
-                if action.is_break() {
-                    return Ok((action, prevent_collapse));
+            match inspect_skipped_ignored_directory(current, current_bstr, info, opts, ctx, out, delegate)? {
+                Some(info) if !state.held_for_directory_collapse(current_bstr.as_bstr(), info, &opts) => {
+                    emit_entry(Cow::Borrowed(current_bstr.as_bstr()), info, None, opts, out, delegate)?
+                }
+                Some(_) => std::ops::ControlFlow::Continue(()),
+                None => {
+                    prevent_collapse = true;
+                    std::ops::ControlFlow::Continue(())
                 }
             }
-        }
+        } else if !info.status.is_pruned() && info.pathspec_match.is_some_and(|m| m != PathspecMatch::Excluded) {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        };
         current_bstr.truncate(prev_len);
         current.pop();
+        if action.is_break() || (checking_content && prevent_collapse) {
+            return Ok((action, prevent_collapse));
+        }
     }
 
-    let res = mark.reduce_held_entries(
-        num_entries,
-        state,
-        &mut prevent_collapse,
-        current,
-        current_bstr.as_bstr(),
-        current_info,
-        opts,
-        out,
-        ctx,
-        delegate,
-    )?;
-    Ok((res, prevent_collapse))
+    let action = if let Mode::Entries { info, mark, state } = mode {
+        mark.reduce_held_entries(
+            num_entries,
+            state,
+            &mut prevent_collapse,
+            current,
+            current_bstr.as_bstr(),
+            info,
+            opts,
+            out,
+            ctx,
+            delegate,
+        )?
+    } else {
+        std::ops::ControlFlow::Continue(())
+    };
+    Ok((action, prevent_collapse))
+}
+
+/// Check the contents of an opaque ignored directory before using it as a collapse candidate.
+pub(super) fn inspect_skipped_ignored_directory(
+    path: &mut PathBuf,
+    relative_path: &mut BString,
+    mut info: classify::Outcome,
+    opts: Options<'_>,
+    ctx: &mut Context<'_>,
+    out: &mut Outcome,
+    delegate: &mut dyn Delegate,
+) -> Result<Option<classify::Outcome>> {
+    if opts.hide_empty_ignored_directories()
+        && !opts.skip_ignored_directory_checks
+        && info.disk_kind == Some(entry::Kind::Directory)
+        && matches!(info.status, Status::Ignored(_))
+        && info.pathspec_match.is_some_and(|m| m != PathspecMatch::Excluded)
+    {
+        let (action, read_failed) = visit(Mode::CheckForContent, path, relative_path, ctx, opts, delegate, out)?;
+        if read_failed {
+            return Ok(None);
+        }
+        if action.is_continue() {
+            info.property = Some(entry::Property::EmptyDirectory);
+        }
+    }
+    Ok(Some(info))
 }
 
 fn read_dir_result<T>(
@@ -171,17 +255,37 @@ fn read_dir_result<T>(
 
 pub(super) struct State {
     /// The entries to hold back until it's clear what to do with them.
-    pub on_hold: Vec<Entry>,
+    on_hold: Vec<HeldEntry>,
     /// The path the user is currently in, as seen from the workdir root.
     worktree_relative_current_dir: Option<PathBuf>,
 }
 
+struct HeldEntry {
+    entry: Entry,
+    /// True when the walk knows this subtree has no non-directory entries matching the pathspec.
+    ///
+    /// Setting [`entry::Property::EmptyDirectory`] would hide a collapsed ignored directory
+    /// when empty directories are filtered. A collapsed untracked directory can carry that
+    /// property even when its subtree contains ignored files.
+    ///
+    /// This flag carries known emptiness through collapse. With `d/empty/` beside an ignored
+    /// `d/cache/` containing only an empty `leaf/`, the parent can see that the collapsed
+    /// `cache/` contributes no files and suppress an ignored summary for `d/`.
+    subtree_is_empty: bool,
+}
+
 impl State {
+    fn hold(&mut self, rela_path: &BStr, info: classify::Outcome, subtree_is_empty: bool) {
+        self.on_hold.push(HeldEntry {
+            entry: EntryRef::from_outcome(Cow::Borrowed(rela_path), info).into_owned(),
+            subtree_is_empty,
+        });
+    }
+
     /// Hold the entry with the given `status` if it's a candidate for collapsing the containing directory.
     fn held_for_directory_collapse(&mut self, rela_path: &BStr, info: classify::Outcome, opts: &Options<'_>) -> bool {
         if opts.should_hold(info.status) {
-            self.on_hold
-                .push(EntryRef::from_outcome(Cow::Borrowed(rela_path), info).into_owned());
+            self.hold(rela_path, info, info.property == Some(entry::Property::EmptyDirectory));
             true
         } else {
             false
@@ -227,12 +331,13 @@ impl State {
         out: &mut walk::Outcome,
         delegate: &mut dyn walk::Delegate,
     ) -> Result<()> {
-        Mark {
+        let _ = Mark {
             start_index: 0,
             may_collapse,
         }
-        .emit_all_held(self, opts, out, delegate)
-        .map(|_| ())
+        .emit_all_held(self, opts, out, delegate)?;
+        debug_assert!(self.on_hold.is_empty(), "BUG: after emission, on hold must be empty");
+        Ok(())
     }
 }
 
@@ -280,9 +385,7 @@ impl Mark {
                 ..dir_info
             };
             if opts.should_hold(empty_info.status) {
-                state
-                    .on_hold
-                    .push(EntryRef::from_outcome(Cow::Borrowed(dir_rela_path), empty_info).into_owned());
+                state.hold(dir_rela_path, empty_info, true);
                 Ok(std::ops::ControlFlow::Continue(()))
             } else {
                 emit_entry(Cow::Borrowed(dir_rela_path), empty_info, None, opts, out, delegate)
@@ -304,7 +407,7 @@ impl Mark {
         out: &mut walk::Outcome,
         delegate: &mut dyn walk::Delegate,
     ) -> Result<Action> {
-        for entry in state.on_hold.drain(self.start_index..) {
+        for HeldEntry { entry, .. } in state.on_hold.drain(self.start_index..) {
             let info = classify::Outcome::from(&entry);
             let action = emit_entry(Cow::Owned(entry.rela_path), info, None, opts, out, delegate)?;
             if action.is_break() {
@@ -314,6 +417,8 @@ impl Mark {
         Ok(std::ops::ControlFlow::Continue(()))
     }
 
+    /// Collapse the held entries or leave them on hold for the parent's decision.
+    /// On `None`, the caller emits the entries and prevents ancestor collapse.
     #[expect(clippy::too_many_arguments)]
     fn try_collapse(
         &self,
@@ -325,30 +430,41 @@ impl Mark {
         ctx: &mut Context<'_>,
         delegate: &mut dyn walk::Delegate,
     ) -> Result<Option<Action>> {
-        if !self.may_collapse {
+        if !self.may_collapse || dir_info.status == Status::Tracked {
             return Ok(None);
         }
-        let (mut expendable, mut precious, mut untracked, mut entries, mut matching_entries) = (0, 0, 0, 0, 0);
-        for (kind, status, pathspec_match) in state.on_hold[self.start_index..]
-            .iter()
-            .map(|e| (e.disk_kind, e.status, e.pathspec_match))
-        {
+        let (mut expendable, mut precious, mut untracked, mut empty_untracked, mut entries, mut matching_entries) =
+            (0, 0, 0, 0, 0, 0);
+        let mut all_empty = true;
+        let hide_empty_ignored = opts.hide_empty_ignored_directories();
+        for held in &state.on_hold[self.start_index..] {
+            let entry = &held.entry;
             entries += 1;
-            if kind == Some(entry::Kind::Repository) {
+            // Collapsed status can count an ignored repository as a single entry.
+            if entry.disk_kind == Some(entry::Kind::Repository)
+                && !(hide_empty_ignored && matches!(entry.status, Status::Ignored(_)))
+            {
                 return Ok(None);
             }
-            if pathspec_match.is_some_and(|m| matches!(m, PathspecMatch::Verbatim | PathspecMatch::Excluded)) {
+            if entry
+                .pathspec_match
+                .is_some_and(|m| matches!(m, PathspecMatch::Verbatim | PathspecMatch::Excluded))
+            {
                 return Ok(None);
             }
-            matching_entries += usize::from(pathspec_match.is_some_and(|m| !m.should_ignore()));
-            match status {
+            matching_entries += usize::from(entry.pathspec_match.is_some_and(|m| !m.should_ignore()));
+            all_empty &= held.subtree_is_empty;
+            match entry.status {
                 Status::Pruned => {
                     unreachable!("BUG: pruned aren't ever held, check `should_hold()`")
                 }
                 Status::Tracked => { /* causes the folder not to be collapsed */ }
                 Status::Ignored(gix_ignore::Kind::Expendable) => expendable += 1,
                 Status::Ignored(gix_ignore::Kind::Precious) => precious += 1,
-                Status::Untracked => untracked += 1,
+                Status::Untracked => {
+                    untracked += 1;
+                    empty_untracked += usize::from(entry.property == Some(entry::Property::EmptyDirectory));
+                }
             }
         }
 
@@ -356,29 +472,32 @@ impl Mark {
             return Ok(None);
         }
 
-        let dir_status = if opts.emit_untracked == CollapseDirectory
+        let collapse_untracked = opts.emit_untracked == CollapseDirectory
             && untracked != 0
             && untracked + expendable + precious == entries
             && (opts.for_deletion.is_none()
                 || (precious == 0 && expendable == 0)
-                || (precious == 0 && opts.emit_ignored.is_some()))
-        {
-            entry::Status::Untracked
-        } else if opts.emit_ignored == Some(CollapseDirectory) {
-            if expendable != 0 && expendable == entries {
-                entry::Status::Ignored(gix_ignore::Kind::Expendable)
-            } else if precious != 0 && precious == entries {
-                entry::Status::Ignored(gix_ignore::Kind::Precious)
-            } else {
-                return Ok(None);
-            }
+                || (precious == 0 && opts.emit_ignored.is_some()));
+        // Status treats a tree of empty directories and ignored files as having no untracked files.
+        let empty_untracked_collapse =
+            collapse_untracked && opts.for_deletion.is_none() && empty_untracked == untracked;
+        let hide_empty_untracked = empty_untracked_collapse && !opts.emit_empty_directories;
+        // Only promote the summary to ignored if some ignored content might remain.
+        let entries_for_ignored_collapse = if hide_empty_untracked && !all_empty {
+            entries - untracked
         } else {
-            return Ok(None);
+            entries
         };
-
-        if !matches!(dir_status, entry::Status::Untracked | entry::Status::Ignored(_)) {
-            return Ok(None);
-        }
+        let dir_status = match opts.emit_ignored {
+            Some(CollapseDirectory) if expendable != 0 && expendable == entries_for_ignored_collapse => {
+                Status::Ignored(gix_ignore::Kind::Expendable)
+            }
+            Some(CollapseDirectory) if precious != 0 && precious == entries_for_ignored_collapse => {
+                Status::Ignored(gix_ignore::Kind::Precious)
+            }
+            _ if collapse_untracked => Status::Untracked,
+            _ => return Ok(None),
+        };
 
         if !ctx.pathspec.directory_matches_prefix(dir_rela_path, false) {
             return Ok(None);
@@ -387,7 +506,7 @@ impl Mark {
         // Pathspecs affect the collapse of the next level, hence find the highest-value one.
         let dir_pathspec_match = state.on_hold[self.start_index..]
             .iter()
-            .filter_map(|e| e.pathspec_match)
+            .filter_map(|held| held.entry.pathspec_match)
             .max()
             .or_else(|| {
                 // Only take directory matches as value if they are above the 'guessed' ones.
@@ -396,53 +515,60 @@ impl Mark {
                 filter_dir_pathspec(dir_info.pathspec_match)
             });
 
-        // If every collapsed entry is itself an empty directory, the collapsed directory has no files
-        // to track. Keep the `EmptyDirectory` property so callers that skip empty directories by
-        // default (such as `gix status`) behave like Git, which treats a tree of only empty
-        // directories as clean. See https://github.com/GitoxideLabs/gitoxide/issues/2490.
-        //
-        // Restricted to untracked collapses in non-deletion walks: deletion has its own handling of
-        // empty directories, and an explicitly requested *ignored* directory must stay observable even
-        // when empty (it would otherwise be filtered out where empty directories aren't emitted).
-        let collapsed_property = (opts.for_deletion.is_none()
-            && matches!(dir_status, entry::Status::Untracked)
-            && state.on_hold[self.start_index..]
-                .iter()
-                .all(|entry| entry.property == Some(entry::Property::EmptyDirectory)))
-        .then_some(entry::Property::EmptyDirectory);
+        let collapse_as_empty =
+            (dir_status == Status::Untracked && empty_untracked_collapse) || (all_empty && hide_empty_ignored);
+        let property = dir_info
+            .property
+            .or(collapse_as_empty.then_some(entry::Property::EmptyDirectory));
+        let preserve_ignored =
+            hide_empty_untracked && property == Some(entry::Property::EmptyDirectory) && opts.emit_ignored.is_some();
+        let mixed_ignored = expendable != 0 && precious != 0;
+        if preserve_ignored && !all_empty && mixed_ignored && opts.emit_ignored == Some(CollapseDirectory) {
+            // Ancestors need both ignore kinds to decide whether they can emit an ignored summary.
+            return Ok(Some(std::ops::ControlFlow::Continue(())));
+        }
 
         let mut removed_without_emitting = 0;
         let mut action = std::ops::ControlFlow::Continue(());
-        for entry in state.on_hold.drain(self.start_index..) {
-            if action.is_break() {
+        for held in state.on_hold.drain(self.start_index..) {
+            let entry = held.entry;
+            let preserve_entry = preserve_ignored && matches!(entry.status, Status::Ignored(_));
+            if action.is_break() || (preserve_entry && held.subtree_is_empty) {
                 removed_without_emitting += 1;
                 continue;
             }
-            match opts.emit_collapsed {
-                Some(mode) => {
-                    if mode == CollapsedEntriesEmissionMode::All || entry.status != dir_status {
-                        let info = classify::Outcome::from(&entry);
-                        action = emit_entry(Cow::Owned(entry.rela_path), info, Some(dir_status), opts, out, delegate)?;
-                    } else {
-                        removed_without_emitting += 1;
-                    }
-                }
-                None => removed_without_emitting += 1,
-            }
+            let collapsed_directory_status = if preserve_entry {
+                None
+            } else if opts
+                .emit_collapsed
+                .is_some_and(|mode| mode == CollapsedEntriesEmissionMode::All || entry.status != dir_status)
+            {
+                Some(dir_status)
+            } else {
+                removed_without_emitting += 1;
+                continue;
+            };
+            let info = classify::Outcome::from(&entry);
+            action = emit_entry(
+                Cow::Owned(entry.rela_path),
+                info,
+                collapsed_directory_status,
+                opts,
+                out,
+                delegate,
+            )?;
         }
         out.seen_entries += removed_without_emitting as u32;
 
-        state.on_hold.push(
-            EntryRef::from_outcome(
-                Cow::Borrowed(dir_rela_path),
-                classify::Outcome {
-                    status: dir_status,
-                    property: dir_info.property.or(collapsed_property),
-                    pathspec_match: dir_pathspec_match,
-                    ..dir_info
-                },
-            )
-            .into_owned(),
+        state.hold(
+            dir_rela_path,
+            classify::Outcome {
+                status: dir_status,
+                property,
+                pathspec_match: dir_pathspec_match,
+                ..dir_info
+            },
+            all_empty,
         );
         Ok(Some(action))
     }
@@ -458,6 +584,10 @@ fn filter_dir_pathspec(current: Option<PathspecMatch>) -> Option<PathspecMatch> 
 }
 
 impl Options<'_> {
+    pub(super) fn hide_empty_ignored_directories(&self) -> bool {
+        self.emit_ignored == Some(CollapseDirectory) && !self.emit_empty_directories && self.for_deletion.is_none()
+    }
+
     fn should_hold(&self, status: entry::Status) -> bool {
         if status.is_pruned() {
             return false;

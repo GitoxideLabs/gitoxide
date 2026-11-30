@@ -371,6 +371,7 @@ pub fn main() -> Result<()> {
         }),
         Subcommands::Status(crate::plumbing::options::status::Platform {
             ignored,
+            skip_ignored_directory_checks,
             untracked,
             ahead_behind,
             format: status_format,
@@ -388,6 +389,7 @@ pub fn main() -> Result<()> {
                 err,
                 progress,
                 core::repository::status::Options {
+                    skip_ignored_directory_checks,
                     format: match status_format.unwrap_or_default() {
                         crate::plumbing::options::status::Format::Simplified => {
                             core::repository::status::Format::Simplified

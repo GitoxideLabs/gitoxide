@@ -7,7 +7,10 @@ use crate::{Entry, EntryRef, walk::ForDeletionMode};
 pub enum Property {
     /// The entry was named `.git`, matched according to the case-sensitivity rules of the repository.
     DotGit,
-    /// The entry is a directory, and that directory is empty.
+    /// The entry represents a physically empty directory or an untracked directory collapsed as empty.
+    ///
+    /// In non-deletion walks, a collapsed untracked directory counts as empty when all of its
+    /// untracked entries are themselves empty directories. The tree can contain ignored files and directories.
     EmptyDirectory,
     /// The entry is a directory, it is empty and the current working directory.
     ///

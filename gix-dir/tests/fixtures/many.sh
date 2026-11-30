@@ -221,6 +221,8 @@ cp -R subdir-untracked subdir-untracked-and-ignored
 
   echo "*.o" > .gitignore
   echo "generated/" >> .gitignore
+
+  git --no-optional-locks status --porcelain=v1 --untracked-files=normal --ignored=no >.git/baseline-status-no
 )
 
 mkdir untracked-and-ignored-for-collapse
@@ -282,6 +284,17 @@ git init expendable-and-precious
   git commit -m "init"
 )
 
+git init expendable-and-precious-with-empty
+(cd expendable-and-precious-with-empty
+  echo "*.o" > .gitignore
+  echo '$*.precious' >> .gitignore
+  git add .gitignore
+
+  # The only untracked path in b is empty, but both ignore kinds affect a's collapse.
+  mkdir -p a/b/empty
+  touch a/other.o a/b/file.o a/b/file.precious
+)
+
 git init expendable-and-precious-nested-in-ignored-dir
 (cd expendable-and-precious-nested-in-ignored-dir
   echo 'ignored/' > .gitignore
@@ -299,6 +312,69 @@ mkdir empty-and-untracked-dir
   >untracked/file
 )
 
+
+git init ignored-and-empty
+(cd ignored-and-empty
+  # Exercise an ignored file and an ignored directory next to empty subtrees.
+  echo "*.o" >> .gitignore
+  echo "userdata/" >> .gitignore
+  git add .gitignore && git commit -m "init"
+
+  mkdir -p file-and-empty/empty dir-and-empty/userdata nested/ws/userdata nested/ws/shared/empty with-file/empty
+  touch file-and-empty/a.o dir-and-empty/userdata/state nested/ws/userdata/state with-file/b
+  mkdir dir-and-empty/empty
+
+  # Keep the baselines out of the walked worktree.
+  for ignored_mode in no matching traditional; do
+    git --no-optional-locks status --porcelain=v1 --untracked-files=normal --ignored="$ignored_mode" >".git/baseline-status-$ignored_mode"
+  done
+)
+
+git init ignored-and-empty-pathspec
+(cd ignored-and-empty-pathspec
+  echo "cache/" > .gitignore
+  git add .gitignore && git commit -m "init"
+
+  # The pathspec d makes the walk inspect a leaf cache and a cache with an empty subtree.
+  mkdir -p d/empty d/cache d/nested/empty d/nested/cache/leaf
+
+  # The unfiltered walk also sees standalone ignored caches and parents with only ignored children.
+  mkdir -p cache/leaf only-ignored/cache/leaf with-content/cache/leaf
+  touch with-content/cache/leaf/file
+  git --no-optional-locks status --porcelain=v1 --untracked-files=normal --ignored=traditional -- d >.git/baseline-status-traditional-d
+  git --no-optional-locks status --porcelain=v1 --untracked-files=normal --ignored=traditional >.git/baseline-status-traditional
+  git --no-optional-locks status --porcelain=v1 --untracked-files=normal --ignored=traditional \
+    -- ':(exclude)with-content/cache/leaf/file' >.git/baseline-status-traditional-exclude-file
+)
+
+git init tracked-with-ignored-and-empty
+(cd tracked-with-ignored-and-empty
+  echo "*.o" > .gitignore
+  mkdir -p d/empty
+  touch d/tracked d/a.o
+  git add .gitignore d/tracked && git commit -m "init"
+
+  # Keep d tracked in the index while the walk sees only ignored and empty entries inside it.
+  rm d/tracked
+  git --no-optional-locks status --porcelain=v1 --untracked-files=normal --ignored=traditional >.git/baseline-status-traditional
+)
+
+git init ignored-repository-and-empty
+(cd ignored-repository-and-empty
+  echo "cache/" > .gitignore
+  git add .gitignore && git commit -m "init"
+
+  # The nested repository has no worktree files, but Git counts it as an ignored entry.
+  mkdir -p d/empty d/cache/leaf
+  git init d/cache
+  git --no-optional-locks status --porcelain=v1 --untracked-files=normal --ignored=traditional -- d >.git/baseline-status-traditional
+
+  # An exclusion-only pathspec leaves the cache opaque. Its nested repository still counts as content.
+  mkdir -p opaque/cache/repo/leaf
+  git init opaque/cache/repo
+  git --no-optional-locks status --porcelain=v1 --untracked-files=normal --ignored=traditional \
+    -- ':(exclude)opaque/cache/repo/.git' >.git/baseline-status-traditional-exclude-metadata
+)
 
 mkdir complex-empty
 (cd complex-empty
