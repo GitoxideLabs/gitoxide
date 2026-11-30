@@ -1,3 +1,6 @@
+#[cfg(windows)]
+pub(crate) const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
 /// Clear the Windows read-only attribute at `path`, following symbolic links to their targets.
 ///
 /// On Windows, read metadata and clear the attribute only if it is set, propagating I/O errors.
@@ -53,7 +56,6 @@ pub fn open_options_no_follow() -> std::fs::OpenOptions {
     {
         use std::os::windows::fs::OpenOptionsExt;
         // Open the reparse point itself so the handle can be checked without following it.
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     options

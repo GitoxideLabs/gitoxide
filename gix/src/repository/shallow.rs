@@ -25,10 +25,10 @@ impl Repository {
     /// The shared list is shared across all clones of this repository.
     pub fn shallow_commits(&self) -> Result<Option<crate::shallow::Commits>> {
         let shallow_file = self.shallow_file()?;
-        self.shallow_commits.recent_snapshot(
-            || shallow_file.metadata().ok().and_then(|m| m.modified().ok()),
-            || gix_shallow::read(&shallow_file, self.object_hash()),
-        )
+        self.shallow_commits
+            .recent_snapshot(&shallow_file, gix_fs::Symlinks::Follow, |file| {
+                gix_shallow::read_from(file, self.object_hash())
+            })
     }
 
     /// Return the path to the `shallow` file which contains hashes, one per line, that describe commits that don't have their

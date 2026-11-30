@@ -58,17 +58,23 @@ pub fn read(
     shallow_file: &std::path::Path,
     object_hash: gix_hash::Kind,
 ) -> Result<Option<nonempty::NonEmpty<gix_hash::ObjectId>>> {
+    use gix_error::{ErrorExt, bail, message};
+
+    match std::fs::File::open(shallow_file) {
+        Ok(file) => read_from(file, object_hash),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => bail!(err.and_raise(message("Could not open shallow file for reading"))),
+    }
+}
+
+/// Decode shallow commit IDs from an open reader using the same rules as [`read()`].
+pub fn read_from(
+    file: impl std::io::Read,
+    object_hash: gix_hash::Kind,
+) -> Result<Option<nonempty::NonEmpty<gix_hash::ObjectId>>> {
     use std::io::{BufRead, BufReader, Read};
 
-    use gix_error::{ErrorExt, OptionExt, ResultExt, bail, corruption, message};
-
-    let file = match std::fs::File::open(shallow_file) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            bail!(err.and_raise(message("Could not open shallow file for reading")));
-        }
-    };
+    use gix_error::{OptionExt, ResultExt, corruption, message};
 
     // Git's 1024-byte fgets() buffer reserves one byte for the NUL terminator.
     const MAX_RECORD_LEN: usize = 1023;

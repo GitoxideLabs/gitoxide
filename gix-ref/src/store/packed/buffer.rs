@@ -55,22 +55,34 @@ impl packed::Buffer {
     ///
     /// I/O failures include [metadata](gix_error::Error::metadata()) `path` (native path), the packed-refs file.
     pub fn open(path: PathBuf, use_memory_map_if_larger_than_bytes: u64, object_hash: gix_hash::Kind) -> Result<Self> {
-        let backing = (|| -> std::io::Result<packed::Backing> {
-            Ok(
-                if std::fs::metadata(&path)?.len() <= use_memory_map_if_larger_than_bytes {
-                    packed::Backing::InMemory(std::fs::read(&path)?)
-                } else {
-                    packed::Backing::Mapped(
-                        // SAFETY: Git replaces packed-refs rather than changing a mapped file in place.
-                        #[expect(unsafe_code)]
-                        unsafe {
-                            memmap2::MmapOptions::new().map_copy_read_only(&std::fs::File::open(&path)?)?
-                        },
-                    )
-                },
-            )
+        let file = std::fs::File::open(&path)
+            .or_raise(|| Message::new("Could not open packed refs").with("path", path.as_path()))?;
+        Self::from_file(file, path, use_memory_map_if_larger_than_bytes, object_hash)
+    }
+
+    pub(in crate::store_impl) fn from_file(
+        mut file: std::fs::File,
+        path: PathBuf,
+        use_memory_map_if_larger_than_bytes: u64,
+        object_hash: gix_hash::Kind,
+    ) -> Result<Self> {
+        use std::io::Read;
+        let backing = (|| -> std::io::Result<_> {
+            Ok(if file.metadata()?.len() <= use_memory_map_if_larger_than_bytes {
+                let mut data = Vec::new();
+                file.read_to_end(&mut data)?;
+                packed::Backing::InMemory(data)
+            } else {
+                packed::Backing::Mapped(
+                    // SAFETY: Git replaces packed-refs rather than changing a mapped file in place.
+                    #[expect(unsafe_code)]
+                    unsafe {
+                        memmap2::MmapOptions::new().map_copy_read_only(&file)?
+                    },
+                )
+            })
         })()
-        .or_raise(|| Message::new("Could not open packed refs").with("path", path.as_path()))?;
+        .or_raise(|| Message::new("Could not read packed refs").with("path", path.as_path()))?;
         Self::open_with_backing(backing, path, object_hash)
     }
 
