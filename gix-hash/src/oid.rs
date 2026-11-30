@@ -58,6 +58,12 @@ impl std::fmt::Display for HexDisplay<'_> {
     }
 }
 
+impl std::fmt::Debug for HexDisplay<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "\"{self}\"")
+    }
+}
+
 impl HexDisplay<'_> {
     pub(crate) fn eq_str(&self, other: &str) -> bool {
         let full_len = self.inner.as_bytes().len() * 2;
