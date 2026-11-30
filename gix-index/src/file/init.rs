@@ -69,13 +69,32 @@ impl File {
     ) -> Result<Self> {
         let _span = gix_trace::detail!("gix_index::File::at()");
         let path = path.into();
+        let file = std::fs::File::open(&path)
+            .map_err(|source| OpenError {
+                path: path.clone(),
+                source,
+            })
+            .or_error()?;
+        Self::from_file(file, path, object_hash, skip_hash, options)
+    }
+
+    /// Decode the index from an open `file` without reopening it.
+    ///
+    /// The file cursor must be at the beginning of the file (byte 0). Checksum verification reads
+    /// from the current cursor position.
+    ///
+    /// Pass the path from which `file` was opened as `path`. The returned index retains it as its
+    /// [path][Self::path()], and for a split index the shared index is looked up in its parent directory.
+    ///
+    /// See [`Self::at()`] for details on `object_hash`, `skip_hash`, and `options`.
+    pub fn from_file(
+        mut file: std::fs::File,
+        path: PathBuf,
+        object_hash: gix_hash::Kind,
+        skip_hash: bool,
+        options: decode::Options,
+    ) -> Result<Self> {
         let (data, mtime) = {
-            let mut file = std::fs::File::open(&path)
-                .map_err(|source| OpenError {
-                    path: path.clone(),
-                    source,
-                })
-                .or_error()?;
             // SAFETY: we have to take the risk of somebody changing the file underneath. Git never writes into the same file.
             #[expect(unsafe_code)]
             let data = unsafe { memmap2::MmapOptions::new().map_copy_read_only(&file) }
