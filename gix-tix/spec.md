@@ -271,9 +271,11 @@ without trading responsiveness for metadata that is not visible.
   from a file, or from standard input when given `-`. Explicit sources bypass
   the editor and do not add suggested trailers. `--author` replaces the author
   actor while preserving its date. Without an explicit message it prefills the
-  normal editor document; with one it is applied non-interactively. An attached
-  `HEAD` may reword itself without a pin. Every other target requires an existing
-  current-worktree tix pin at that commit or a descendant. As with `tix travel`,
+  normal editor document; with one it is applied non-interactively. A commit
+  reachable from `HEAD` within the edit scope can be reworded without a pin,
+  including detached `HEAD` itself. Checked-out descendants replay eagerly and
+  `HEAD` keeps its attached or detached state. Any other target requires a
+  current-worktree Tix pin at that commit or a descendant. As with `tix travel`,
   an unambiguous default-view change-ID prefix may replace the Git revspec;
   every such covering pin participates so retained forks are rewritten together.
   Eligibility is checked before the editor opens, and an unchanged document is

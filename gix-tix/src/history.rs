@@ -390,17 +390,31 @@ impl HistoryGraph {
     }
 
     pub(crate) fn is_ancestor(&self, ancestor: ObjectId, descendant: ObjectId) -> bool {
+        self.is_ancestor_where(ancestor, descendant, |_| true)
+    }
+
+    /// Check for an ancestry path that a rewrite can follow within the current edit scope.
+    pub(crate) fn is_ancestor_in_edit_scope(&self, ancestor: ObjectId, descendant: ObjectId) -> bool {
+        self.is_ancestor_where(ancestor, descendant, |commit| commit.state & NODE_EDIT_SCOPE != 0)
+    }
+
+    fn is_ancestor_where(
+        &self,
+        ancestor: ObjectId,
+        descendant: ObjectId,
+        includes: impl Fn(&GraphCommit) -> bool,
+    ) -> bool {
         let (Some(ancestor), Some(descendant)) = (self.index(ancestor), self.index(descendant)) else {
             return false;
         };
         let mut seen = vec![false; self.commits.len()];
         let mut pending = vec![descendant];
         while let Some(index) = pending.pop() {
+            if !includes(&self.commits[index.as_usize()]) || std::mem::replace(&mut seen[index.as_usize()], true) {
+                continue;
+            }
             if index == ancestor {
                 return true;
-            }
-            if std::mem::replace(&mut seen[index.as_usize()], true) {
-                continue;
             }
             pending.extend_from_slice(self.known_parents(index));
         }
