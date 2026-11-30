@@ -215,3 +215,28 @@ impl From<ChangeId> for Prefix {
         ObjectId::from(change_id).into()
     }
 }
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for Prefix {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        #[serde(rename = "Prefix")]
+        struct RawPrefix {
+            bytes: ObjectId,
+            hex_len: usize,
+        }
+
+        let RawPrefix { bytes, hex_len } = RawPrefix::deserialize(deserializer)?;
+        let max_len = bytes.kind().len_in_hex();
+        if hex_len > max_len {
+            return Err(serde::de::Error::custom(format_args!(
+                "A prefix of kind {} cannot be larger than {max_len} in hex, but {hex_len} was requested",
+                bytes.kind()
+            )));
+        }
+        Ok(Prefix { bytes, hex_len })
+    }
+}
