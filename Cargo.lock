@@ -2480,6 +2480,7 @@ version = "0.0.0"
 name = "gix-ref"
 version = "0.70.0"
 dependencies = [
+ "criterion",
  "document-features",
  "gix-actor",
  "gix-date",
