@@ -1,6 +1,6 @@
 use super::util;
 
-use crate::error::{ErrorExt, bail, message, validation};
+use crate::error::{ErrorExt, bail, message, unsupported, validation};
 use crate::{
     Result,
     config::{
@@ -67,6 +67,15 @@ impl StageOne {
             }
             (FormatVersion::V0 | FormatVersion::V1, None) => legacy_object_hash()?,
         };
+        // Git also records each written object's ID in the compatibility format, which gix doesn't do.
+        if config.string_implicit("extensions.compatObjectFormat").is_some() {
+            bail!(match repo_format_version {
+                FormatVersion::V0 => validation(
+                    "extensions.compatObjectFormat is a v1-only extension, but the repository format version is 0"
+                ),
+                FormatVersion::V1 => unsupported("extensions.compatObjectFormat is not supported"),
+            });
+        }
 
         // Relative links are resolved by discovery regardless of this compatibility marker.
         let relative_worktrees =

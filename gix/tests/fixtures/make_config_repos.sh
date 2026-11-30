@@ -215,6 +215,20 @@ git init relative-worktrees-invalid-with-repository-format-v1
 EOF
 )
 
+# compatObjectFormat makes Git record each object's ID in a second object format,
+# which gix doesn't do. It is v1-only, and format 0 requires SHA-1.
+for version in 0 1; do
+  git init --object-format=sha1 "compat-object-format-with-repository-format-v$version"
+  (cd "compat-object-format-with-repository-format-v$version"
+    cat <<EOF >>.git/config
+[core]
+	repositoryFormatVersion = $version
+[extensions]
+	compatObjectFormat = sha256
+EOF
+  )
+done
+
 git init ssl-verify-disabled
 (cd ssl-verify-disabled
   git config http.sslVerify false

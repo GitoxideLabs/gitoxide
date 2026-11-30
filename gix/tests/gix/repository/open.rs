@@ -1517,6 +1517,26 @@ mod object_format_extension {
     }
 
     #[test]
+    fn rejects_compat_object_format() -> TestResult {
+        let err = named_subrepo_opts(
+            "make_config_repos.sh",
+            "compat-object-format-with-repository-format-v1",
+            gix::open::Options::isolated(),
+        )
+        .expect_err("gix doesn't record the compatibility object IDs Git expects");
+        assert!(err.is_unsupported(), "the extension is known, but not implemented");
+
+        let err = named_subrepo_opts(
+            "make_config_repos.sh",
+            "compat-object-format-with-repository-format-v0",
+            gix::open::Options::isolated(),
+        )
+        .expect_err("compatObjectFormat is a v1-only extension");
+        assert!(err.is_validation(), "the contradictory configuration is invalid input");
+        Ok(())
+    }
+
+    #[test]
     fn rejects_future_repository_format_versions() -> TestResult {
         let err = named_subrepo_opts(
             "make_config_repos.sh",
