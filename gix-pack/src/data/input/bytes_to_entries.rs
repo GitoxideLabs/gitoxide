@@ -114,7 +114,10 @@ where
             },
         );
 
-        let (bytes_copied, compressed_size) = self.measure.read(&mut compressed_reader).map_err(io_error)?;
+        let (bytes_copied, compressed_size) = self
+            .measure
+            .read(&mut compressed_reader, Some(entry.decompressed_size))
+            .map_err(io_error)?;
         if bytes_copied != entry.decompressed_size {
             bail!(gix_error::corruption(format!(
                 "pack is incomplete: it was decompressed into {bytes_copied} bytes but {} bytes where expected.",
