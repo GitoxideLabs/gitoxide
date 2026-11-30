@@ -358,15 +358,12 @@ fn parse_compact_iso8601(input: &str, now: Option<&ZonedDateTime>) -> Option<Tim
     let rest = &input.get(9..)?; // after T
     let (time_str, offset_str) = split_time_and_offset(rest);
 
-    // Strip subseconds (anything after a dot in the time part, before offset)
-    let time_str = if let Some(dot_pos) = time_str.find('.') {
-        &time_str[..dot_pos]
-    } else {
-        time_str
-    };
+    let (time_str, fraction) = time_str
+        .split_once('.')
+        .map_or((time_str, None), |(clock, fraction)| (clock, Some(fraction)));
 
     // Parse time - could be HH:MM:SS, HHMMSS, HH:MM, HHMM, or HH
-    let time = parse_time_component(time_str)?;
+    let time = parse_time_component(time_str, fraction)?;
 
     // Construct the datetime
     new_time(year, month, day, time, offset_str, now)
@@ -408,14 +405,16 @@ fn parse_flexible_iso8601(input: &str, now: Option<&ZonedDateTime>) -> Option<Ti
     // Split into time and offset
     let (time_str, offset_str) = split_time_and_offset(rest);
 
-    let time_str = match time_str.trim().split_once('.') {
-        Some((clock, fraction)) if !fraction.is_empty() && fraction.bytes().all(|byte| byte.is_ascii_digit()) => clock,
+    let (time_str, fraction) = match time_str.trim().split_once('.') {
+        Some((clock, fraction)) if !fraction.is_empty() && fraction.bytes().all(|byte| byte.is_ascii_digit()) => {
+            (clock, Some(fraction))
+        }
         Some(_) => return None,
-        None => time_str,
+        None => (time_str, None),
     };
 
     // Parse time HH:MM:SS
-    let time = parse_time_component(time_str)?;
+    let time = parse_time_component(time_str, fraction)?;
 
     // Construct the datetime
     new_time(year, month, day, time, offset_str, now)
@@ -433,7 +432,11 @@ fn new_time(
         return None;
     }
     let date = jiff::civil::Date::new(year as i16, month as i8, day as i8).ok()?;
-    let datetime = date.at(hour as i8, minute as i8, second as i8, 0);
+    let datetime = if hour == 24 {
+        date.tomorrow().ok()?.at(0, 0, 0, 0)
+    } else {
+        date.at(hour as i8, minute as i8, second as i8, 0)
+    };
     let zone = if offset.is_empty() {
         now.map_or(jiff::tz::TimeZone::UTC, |now| now.time_zone().clone())
     } else {
@@ -491,7 +494,7 @@ fn split_time_and_offset(input: &str) -> (&str, &str) {
 }
 
 /// Parse time component: HH:MM:SS, HHMMSS, HH:MM, HHMM, or HH
-fn parse_time_component(time: &str) -> Option<(u32, u32, u32)> {
+fn parse_time_component(time: &str, fraction: Option<&str>) -> Option<(u32, u32, u32)> {
     let time = time.trim();
 
     // Time components must be ASCII
@@ -530,7 +533,14 @@ fn parse_time_component(time: &str) -> Option<(u32, u32, u32)> {
             _ => None,
         }
     }?;
-    if hour > 23 || minute > 59 || second > 59 {
+    if hour > 24 || minute > 59 || second > 59 {
+        return None;
+    }
+    if hour == 24
+        && (minute != 0
+            || second != 0
+            || fraction.is_some_and(|fraction| fraction.is_empty() || !fraction.bytes().all(|byte| byte == b'0')))
+    {
         return None;
     }
     (hour, minute, second).into()

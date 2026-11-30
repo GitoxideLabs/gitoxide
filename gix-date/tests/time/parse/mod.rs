@@ -565,6 +565,28 @@ mod textual_dates {
     }
 
     #[test]
+    fn numeric_iso_end_of_day_is_normalized() -> gix_testtools::Result {
+        let expected = gix_date::parse("2008-03-01T00:00:00-05:30", None)?;
+        for input in [
+            "2008-02-29T24:00-05:30",
+            "2008-02-29T24:00:00.000-05:30",
+            "20080229T240000-0530",
+        ] {
+            assert_eq!(gix_date::parse(input, None)?, expected, "{input}");
+        }
+        for input in [
+            "2008-02-29T24:01-05:30",
+            "2008-02-29T24:00:01-05:30",
+            "2008-02-29T24:00:00.001-05:30",
+            "20080229T240000.001-0530",
+            "2008-02-30T24:00:00-05:30",
+        ] {
+            assert!(gix_date::parse(input, None).is_err(), "{input}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn incomplete_or_malformed_dates_are_not_absolute() {
         for input in [
             "February 14 2008 20:30:45. -0500",
