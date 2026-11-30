@@ -90,7 +90,10 @@ mod method {
 mod decode_entry {
     use bstr::ByteSlice;
     use gix_error::Result;
-    use gix_pack::{cache, data::decode::entry::ResolvedBase};
+    use gix_pack::{
+        cache,
+        data::{DecodeLimits, File, decode::entry::ResolvedBase},
+    };
 
     use crate::{SMALL_PACK, data::file::pack_at, fixture_path, fixup};
 
@@ -167,10 +170,9 @@ mod decode_entry {
     fn blob_ofs_delta_two_links() {
         let buf = decode_entry_at_offset(3033);
         assert_eq!(buf.len(), 173, "buffer length is the actual object size");
-        assert_eq!(
-            buf.capacity(),
-            2381,
-            "capacity is much higher as we allocate everything into a single, bigger, reusable buffer, which depends on base sizes"
+        assert!(
+            buf.capacity() >= 2381,
+            "the buffer retains the entire workspace for reuse"
         );
         assert_eq!(
             buf.as_bstr(),
@@ -182,15 +184,75 @@ mod decode_entry {
     fn blob_ofs_delta_single_link() {
         let buf = decode_entry_at_offset(BLOB_DELTA_OFFSET);
         assert_eq!(buf.len(), 1163, "buffer length is the actual object size");
-        assert_eq!(
-            buf.capacity(),
-            2398,
-            "capacity is much higher as we allocate everything into a single, bigger, reusable buffer, which depends on base sizes"
+        assert!(
+            buf.capacity() >= 2398,
+            "the buffer retains the entire workspace for reuse"
         );
         assert_eq!(
             buf.as_bstr(),
             content_of("objects/f139391424a8c623adadf2388caec73e5e90865b.txt").as_bstr()
         );
+    }
+
+    #[test]
+    fn workspace_budget_and_reuse() -> gix_error::TestResult {
+        for (offset, required) in [(1968, 187), (3033, 2381), (BLOB_DELTA_OFFSET, 2398)] {
+            let mut out = Vec::new();
+            let mut inflate = gix_zlib::Inflate::default();
+            let pack = pack_at(SMALL_PACK).with_decode_limits(DecodeLimits {
+                max_decode_workspace_bytes: Some(required - 1),
+                ..Default::default()
+            });
+            let err = pack
+                .decode_entry(
+                    pack.entry(offset)?,
+                    &mut out,
+                    &mut inflate,
+                    &|_, _| Ok(None),
+                    &mut cache::Never,
+                )
+                .expect_err("a budget below the required workspace must fail");
+            assert_eq!(
+                err.dominant_class(),
+                Some(gix_error::Class::ResourceExhaustion(
+                    gix_error::ResourceExhaustionKind::AllocationLimit
+                )),
+                "workspace exhaustion is a configured limit"
+            );
+            assert!(
+                out.capacity() < required as usize,
+                "the full workspace was never reserved"
+            );
+
+            let pack = pack.with_decode_limits(DecodeLimits {
+                max_decode_workspace_bytes: Some(required),
+                ..Default::default()
+            });
+            let mut decode = |out: &mut Vec<u8>| {
+                pack.decode_entry(
+                    pack.entry(offset)?,
+                    out,
+                    &mut inflate,
+                    &|_, _| Ok(None),
+                    &mut cache::Never,
+                )
+            };
+            let outcome = decode(&mut out)?;
+            let expected = out.clone();
+            let (ptr, capacity) = (out.as_ptr(), out.capacity());
+            assert_eq!(
+                decode(&mut out)?,
+                outcome,
+                "reusing the arena doesn't change the outcome"
+            );
+            assert_eq!(out, expected, "reusing the arena doesn't change the decoded bytes");
+            assert_eq!(
+                (out.as_ptr(), out.capacity()),
+                (ptr, capacity),
+                "the caller's arena is reused"
+            );
+        }
+        Ok(())
     }
 
     fn decode_entry_at_offset(offset: u64) -> Vec<u8> {
@@ -200,16 +262,32 @@ mod decode_entry {
 
         let p = pack_at(SMALL_PACK);
         let entry = p.entry(offset).expect("valid object type");
-        let mut buf = Vec::new();
-        p.decode_entry(
-            entry,
-            &mut buf,
-            &mut Default::default(),
-            &resolve_with_panic,
-            &mut cache::Never,
-        )
-        .expect("valid offset provides valid entry");
-        buf
+        let decode = |pack: &File, out: &mut Vec<u8>| {
+            pack.decode_entry(
+                entry.clone(),
+                out,
+                &mut Default::default(),
+                &resolve_with_panic,
+                &mut cache::Never,
+            )
+            .expect("valid offset provides valid entry")
+        };
+        let mut unlimited = Vec::new();
+        let unlimited_outcome = decode(&p, &mut unlimited);
+        let mut limited = Vec::new();
+        let limited_outcome = decode(
+            &p.with_decode_limits(DecodeLimits {
+                max_entry_bytes: Some(4096),
+                max_decode_workspace_bytes: Some(4096),
+            }),
+            &mut limited,
+        );
+        assert_eq!(unlimited, limited, "applicable limits preserve valid object bytes");
+        assert_eq!(
+            unlimited_outcome, limited_outcome,
+            "applicable limits preserve the decode outcome"
+        );
+        limited
     }
 }
 

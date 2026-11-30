@@ -160,7 +160,8 @@ impl crate::Bundle {
                             options.iteration_mode,
                             data::input::EntryDataMode::KeepAndCrc32,
                             object_hash,
-                        )?,
+                        )?
+                        .with_decode_limits(options.decode_limits),
                         thin_pack_lookup,
                         options.compression,
                     );
@@ -193,7 +194,8 @@ impl crate::Bundle {
                         options.iteration_mode,
                         data::input::EntryDataMode::Crc32,
                         object_hash,
-                    )?;
+                    )?
+                    .with_decode_limits(options.decode_limits);
                     let pack_version = pack_entries_iter.version();
                     (Box::new(pack_entries_iter), pack_version)
                 }
@@ -259,7 +261,8 @@ impl crate::Bundle {
                         options.iteration_mode,
                         data::input::EntryDataMode::KeepAndCrc32,
                         object_hash,
-                    )?,
+                    )?
+                    .with_decode_limits(options.decode_limits),
                     thin_pack_lookup,
                     options.compression,
                 );
@@ -280,7 +283,8 @@ impl crate::Bundle {
                     options.iteration_mode,
                     data::input::EntryDataMode::Crc32,
                     object_hash,
-                )?;
+                )?
+                .with_decode_limits(options.decode_limits);
                 let pack_kind = pack_entries_iter.version();
                 (Box::new(pack_entries_iter), pack_kind)
             }
@@ -313,6 +317,7 @@ impl crate::Bundle {
             index_version: index_kind,
             compression: _,
             shared_repository_permissions,
+            decode_limits,
         }: Options,
         data_file: SharedTempFile,
         mut pack_entries_iter: Box<dyn Iterator<Item = Result<data::input::Entry>> + 'a>,
@@ -342,6 +347,7 @@ impl crate::Bundle {
             should_interrupt,
             object_hash,
             pack_version,
+            decode_limits,
         )?;
         drop(pack_entries_iter);
         let files = match (directory, index_file) {

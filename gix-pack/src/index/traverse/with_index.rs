@@ -110,7 +110,9 @@ where
                     &mut progress.add_child_with_id("indexing".into(), ProgressId::TreeFromOffsetsObjects.into()),
                     should_interrupt,
                     self.object_hash,
-                )?;
+                )?
+                .with_decode_limits(pack.decode_limits())
+                .with_exact_entry_ranges();
                 let mut outcome = digest_statistics(tree.traverse(
                     |slice, pack| pack.entry_slice(slice),
                     pack,

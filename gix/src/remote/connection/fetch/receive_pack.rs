@@ -190,6 +190,7 @@ where
         };
 
         let write_pack_options = gix_pack::bundle::write::Options {
+            decode_limits: Default::default(),
             thread_limit: config::index_threads(repo)?,
             index_version: config::pack_index_version(repo)?,
             iteration_mode: gix_pack::data::input::Mode::Verify,

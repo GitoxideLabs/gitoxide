@@ -152,6 +152,10 @@ where
         F: Fn() -> C + Send + Clone,
         D: crate::FileData + Send + Sync,
     {
+        let _span = gix_trace::coarse!(
+            "gix_pack::index::verify_integrity",
+            decode_limits = ?pack.as_ref().map(|pack| pack.data.decode_limits())
+        );
         if let Some(first_invalid) = crate::verify::fan(&self.fan) {
             bail!(corruption(format!(
                 "The fan at index {first_invalid} is out of order as it's larger then the following value."

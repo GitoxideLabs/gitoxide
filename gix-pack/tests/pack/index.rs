@@ -213,6 +213,7 @@ mod version {
                     &|| false,
                     gix_hash::Kind::Sha1,
                     pack_version,
+                    Default::default(),
                 )?;
 
                 assert_eq!(
@@ -322,7 +323,9 @@ fn traverse_with_index_and_forward_ref_deltas() {
 }
 
 #[test]
-fn tree_from_filtered_offsets_caps_speculative_allocation() -> gix_testtools::TestResult {
+fn tree_from_filtered_offsets_traverses_and_caps_speculative_allocation() -> gix_testtools::TestResult {
+    use gix_pack::cache::delta::traverse;
+
     struct LargeUpperBound(std::ops::Range<usize>);
 
     impl Iterator for LargeUpperBound {
@@ -337,24 +340,50 @@ fn tree_from_filtered_offsets_caps_speculative_allocation() -> gix_testtools::Te
         }
     }
 
-    let first_offset = pack::data::header::SIZE as u64;
+    let object_hash = gix_hash::Kind::Sha1;
+    let data = pack::data::File::at(fixture_path(SMALL_PACK), object_hash)?;
+    let index = index::File::at(fixture_path(SMALL_PACK_INDEX), object_hash)?;
+    let sorted_offsets = index.sorted_offsets()?;
+    let first_offset = sorted_offsets[0];
+    let first_entry_end = sorted_offsets[1];
     for count in [0, 1] {
         let offsets = LargeUpperBound(0..count).map(|_| first_offset);
         let mut visited = 0;
         let offsets = offsets.inspect(|_| visited += 1);
-        gix_pack::cache::delta::Tree::from_offsets_in_pack(
-            &fixture_path(SMALL_PACK),
+        let tree = gix_pack::cache::delta::Tree::from_offsets_in_pack(
+            data.path(),
             offsets,
             &|offset| *offset,
             &|_| Ok(None),
             &mut progress::Discard,
             &|| false,
-            gix_hash::Kind::Sha1,
+            object_hash,
         )?;
         assert_eq!(
             visited, count,
             "the upper size hint must not reject entries before iteration"
         );
+        let outcome = tree.traverse(
+            |slice, data| data.entry_slice(slice),
+            &data,
+            data.pack_end() as u64,
+            |offset, _, context| {
+                assert_eq!(context.entry.pack_offset(), *offset, "the selected object is visited");
+                assert_eq!(
+                    context.entry_end, first_entry_end,
+                    "the inspector receives the physical end of the entry"
+                );
+                Ok(())
+            },
+            traverse::Options {
+                object_progress: Box::new(progress::Discard),
+                size_progress: &mut progress::Discard,
+                thread_limit: Some(1),
+                should_interrupt: &|| false,
+                object_hash,
+            },
+        )?;
+        assert_eq!(outcome.roots.len(), count, "only selected base objects were traversed");
     }
     Ok(())
 }

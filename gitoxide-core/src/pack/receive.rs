@@ -300,6 +300,7 @@ fn receive_pack_blocking(
         index_version: pack::index::Version::V2,
         iteration_mode: pack::data::input::Mode::Verify,
         compression: gix::zlib::Compression::BEST_SPEED,
+        decode_limits: Default::default(),
     };
     let outcome = pack::Bundle::write_to_directory(
         &mut input,

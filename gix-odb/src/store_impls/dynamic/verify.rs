@@ -198,7 +198,14 @@ impl super::Store {
                             integrity::ProgressId::VerifyMultiIndex(Default::default()).into(),
                         );
                         let outcome = index
-                            .verify_integrity(&mut child_progress, should_interrupt, options.clone())
+                            .verify_integrity(
+                                &mut child_progress,
+                                should_interrupt,
+                                pack::multi_index::verify::integrity::Options {
+                                    pack: options.clone(),
+                                    decode_limits: Default::default(),
+                                },
+                            )
                             .or_raise(|| {
                                 Message::new("Could not verify multi-pack index").with("path", index.path())
                             })?;

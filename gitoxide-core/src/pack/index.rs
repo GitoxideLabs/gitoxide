@@ -86,6 +86,7 @@ pub fn from_pack(
         index_version: pack::index::Version::default(),
         compression: gix::zlib::Compression::BEST_SPEED,
         shared_repository_permissions: gix::fs::SharedPermissions::Umask,
+        decode_limits: Default::default(),
     };
     let out = ctx.out;
     let format = ctx.format;

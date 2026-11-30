@@ -1,5 +1,7 @@
 use gix_error::{ErrorExt, OptionExt, Result, bail};
 
+use crate::data::decode::decoded_size;
+
 fn corrupt(message: &'static str) -> gix_error::Message {
     gix_error::message!("Corrupt delta data: {message}").corrupted()
 }
@@ -24,7 +26,20 @@ pub(crate) fn decode_header_size(d: &[u8]) -> Result<(u64, usize)> {
     Err(corrupt("delta header size is truncated").raise())
 }
 
-pub(crate) fn apply(base: &[u8], mut target: &mut [u8], data: &[u8]) -> Result {
+pub(crate) fn instructions(delta: &[u8], base_size: usize) -> Result<(usize, &[u8])> {
+    let (declared_base_size, base_header_len) = decode_header_size(delta)?;
+    if declared_base_size != base_size as u64 {
+        bail!(corrupt("delta base size does not match base object size"));
+    }
+    let (result_size, result_header_len) = decode_header_size(&delta[base_header_len..])?;
+
+    Ok((
+        decoded_size(result_size)?,
+        &delta[base_header_len + result_header_len..],
+    ))
+}
+
+pub(crate) fn apply(base: &[u8], target: &mut [u8], data: &[u8]) -> Result {
     fn next_byte(data: &[u8], i: &mut usize) -> Result<u8> {
         let byte = *data
             .get(*i)
@@ -34,6 +49,7 @@ pub(crate) fn apply(base: &[u8], mut target: &mut [u8], data: &[u8]) -> Result {
     }
 
     let mut i = 0;
+    let mut remaining = target.len();
     while let Some(cmd) = data.get(i) {
         i += 1;
         let bytes = match cmd {
@@ -84,18 +100,18 @@ pub(crate) fn apply(base: &[u8], mut target: &mut [u8], data: &[u8]) -> Result {
                 bytes
             }
         };
-        let (out, rest) = target
-            .split_at_mut_checked(bytes.len())
+        let offset = target.len() - remaining;
+        remaining = remaining
+            .checked_sub(bytes.len())
             .ok_or_raise(|| corrupt("delta instructions produced more bytes than promised"))?;
-        out.copy_from_slice(bytes);
-        target = rest;
+        target[offset..offset + bytes.len()].copy_from_slice(bytes);
     }
     debug_assert_eq!(
         i,
         data.len(),
         "delta instructions were not consumed completely, should be impossible"
     );
-    if !target.is_empty() {
+    if remaining != 0 {
         bail!(corrupt("delta instructions produced fewer bytes than promised"));
     }
 

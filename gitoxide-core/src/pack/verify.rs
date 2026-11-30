@@ -166,11 +166,14 @@ where
                 let res = multi_index.verify_integrity(
                     &mut progress,
                     should_interrupt,
-                    gix::odb::pack::index::verify::integrity::Options {
-                        verify_mode: mode,
-                        traversal: algorithm.into(),
-                        thread_limit,
-                        make_pack_lookup_cache: cache,
+                    pack::multi_index::verify::integrity::Options {
+                        pack: pack::index::verify::integrity::Options {
+                            verify_mode: mode,
+                            traversal: algorithm.into(),
+                            thread_limit,
+                            make_pack_lookup_cache: cache,
+                        },
+                        decode_limits: Default::default(),
                     },
                 )?;
                 match output_statistics {

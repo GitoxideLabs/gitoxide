@@ -15,7 +15,7 @@ fn size_of_entry() {
 
 mod new_from_header {
 
-    use std::fs;
+    use std::{fs, io::Write as _};
 
     use gix_odb::{
         pack,
@@ -100,6 +100,40 @@ mod new_from_header {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_inflated_entry_is_rejected() -> gix_testtools::TestResult {
+        let object_hash = gix_hash::Kind::Sha1;
+        let declared_size = 8;
+        let mut data = pack::data::header::encode(pack::data::Version::V2, 1).to_vec();
+        pack::data::entry::Header::Blob.write_to(declared_size, &mut data)?;
+        let mut compress = gix_zlib::stream::deflate::Write::new(Vec::new(), gix_zlib::Compression::NONE);
+        compress.write_all(b"A blob larger than the declared entry size.")?;
+        compress.flush()?;
+        data.extend(compress.into_inner());
+        let mut hash = gix_hash::hasher(object_hash);
+        hash.update(&data);
+        data.extend_from_slice(hash.try_finalize()?.as_slice());
+
+        let mut entries = pack::data::input::BytesToEntriesIter::new_from_header(
+            data.as_slice(),
+            Mode::Verify,
+            EntryDataMode::KeepAndCrc32,
+            object_hash,
+        )?
+        .with_decode_limits(pack::data::DecodeLimits {
+            max_entry_bytes: Some(declared_size),
+
+            ..Default::default()
+        });
+        let err = entries
+            .next()
+            .transpose()
+            .expect_err("the blob exceeds its declared size");
+        assert!(err.is_corrupted(), "excess output makes the entry invalid");
+        assert!(entries.next().is_none(), "an oversized stream ends iteration");
         Ok(())
     }
 

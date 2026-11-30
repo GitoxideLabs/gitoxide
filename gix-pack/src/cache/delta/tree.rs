@@ -8,14 +8,14 @@ use super::Tree;
 pub(super) type RefDeltaChildren = BTreeMap<gix_hash::ObjectId, Vec<u32>>;
 
 /// An item stored within the [`Tree`] whose data is stored in a pack file, identified by
-/// the offset of its first (`offset`) and last (`next_offset`) bytes.
+/// its starting offset (`offset`) and an exclusive upper bound (`next_offset`).
 ///
 /// It represents either a root entry, or one that relies on a base to be resolvable,
 /// alongside associated `data` `T`.
 pub struct Item<T> {
     /// The offset into the pack file at which the pack entry's data is located.
     pub offset: crate::data::Offset,
-    /// The offset of the next item in the pack file.
+    /// The offset of the next selected item, or the end of the pack entries for the last item.
     pub next_offset: crate::data::Offset,
     /// Data to store with each Item, effectively data associated with each entry in a pack.
     pub data: T,
@@ -62,6 +62,8 @@ impl<T> Tree<T> {
             .try_reserve_exact(num_objects / 2)
             .or_raise(|| allocation_error(ResourceExhaustionKind::AllocationFailure))?;
         Ok(Tree {
+            decode_limits: Default::default(),
+            exact_entry_ranges: true,
             root_items,
             child_items,
             last_seen: None,

@@ -8,11 +8,14 @@ use libfuzzer_sys::fuzz_target;
 use std::hint::black_box;
 
 // `try_reserve()` prevents capacity overflows, not the fuzzer's out-of-memory detection.
-const MAX_FUZZ_OBJECT_SIZE: u64 = 64 * 1024 * 1024;
+const LIMITS: data::DecodeLimits = data::DecodeLimits {
+    max_entry_bytes: Some(1024 * 1024),
+    max_decode_workspace_bytes: Some(3 * 1024 * 1024),
+};
 
 fn fuzz(input: &[u8]) -> Result<()> {
     let pack = match data::File::from_data(input, virtual_path(".pack"), gix_hash::Kind::Sha1) {
-        Ok(pack) => pack,
+        Ok(pack) => pack.with_decode_limits(LIMITS),
         Err(err) => {
             _ = black_box(err);
             return Ok(());
@@ -34,10 +37,6 @@ fn fuzz(input: &[u8]) -> Result<()> {
                 continue;
             }
         };
-
-        if entry.decompressed_size > MAX_FUZZ_OBJECT_SIZE {
-            continue;
-        }
 
         let mut out = Vec::new();
         let mut inflate = gix_zlib::Inflate::default();

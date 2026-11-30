@@ -429,6 +429,94 @@ fn ref_delta_chain(
     ))
 }
 
+#[test]
+fn pack_entry_and_workspace_limits_are_checked_before_reserving() -> TestResult {
+    const DECLARED_SIZE: u64 = 128;
+    let delta = [1, 1, 0x90, 1];
+    let (ofs_delta, delta_offset) = ofs_delta_pack(1, &delta, DECLARED_SIZE)?;
+    let (large_base, delta_after_large_base) = ofs_delta_pack(DECLARED_SIZE, &delta, delta.len() as u64)?;
+    let mut large_result = encode_delta_size(1);
+    large_result.extend(encode_delta_size(DECLARED_SIZE));
+    large_result.extend([0x90, 1, 1, b'B']);
+
+    let entry_limit = data::DecodeLimits {
+        max_entry_bytes: Some(16),
+        ..Default::default()
+    };
+    let workspace_limit = data::DecodeLimits {
+        max_decode_workspace_bytes: Some(16),
+        ..Default::default()
+    };
+    for (name, bytes, offset, limits) in [
+        (
+            "entry limit on a valid blob",
+            blob_pack_with_declared_size(b"AB", 2)?,
+            FIRST_ENTRY_OFFSET,
+            data::DecodeLimits {
+                max_entry_bytes: Some(1),
+                ..Default::default()
+            },
+        ),
+        (
+            "workspace limit on a valid blob",
+            blob_pack_with_declared_size(b"AB", 2)?,
+            FIRST_ENTRY_OFFSET,
+            data::DecodeLimits {
+                max_decode_workspace_bytes: Some(1),
+                ..Default::default()
+            },
+        ),
+        ("delta instructions", ofs_delta, delta_offset, entry_limit),
+        ("in-pack base", large_base, delta_after_large_base, workspace_limit),
+        (
+            "delta result",
+            ref_delta_pack(&large_result)?,
+            FIRST_ENTRY_OFFSET,
+            workspace_limit,
+        ),
+        (
+            "workspace limit on a valid delta result",
+            ref_delta_pack(&[1, 2, 0x90, 1, 1, b'B'])?,
+            FIRST_ENTRY_OFFSET,
+            data::DecodeLimits {
+                // Enough for staging and two base-sized slots, but not two result-sized slots.
+                max_decode_workspace_bytes: Some(9),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let pack = data::File::from_data(bytes, PathBuf::from("oversized-declaration.pack"), gix_hash::Kind::Sha1)?;
+        assert_eq!(
+            pack.decode_limits(),
+            data::DecodeLimits::default(),
+            "standalone packs default to no explicit size limits"
+        );
+        let pack = pack.with_decode_limits(limits);
+        let mut out = Vec::new();
+        let err = pack
+            .decode_entry(
+                pack.entry(offset)?,
+                &mut out,
+                &mut Default::default(),
+                &resolve_external_blob,
+                &mut cache::Never,
+            )
+            .expect_err("each oversized entry or result must be rejected");
+        assert_eq!(
+            err.dominant_class(),
+            Some(gix_error::Class::ResourceExhaustion(
+                gix_error::ResourceExhaustionKind::AllocationLimit
+            )),
+            "{name}: a configured limit rejects the oversized value"
+        );
+        assert!(
+            out.capacity() <= 16,
+            "{name}: the oversized value cannot grow the output buffer"
+        );
+    }
+    Ok(())
+}
+
 /// Reproducer for GHSA-x494-mj8g-cj27: malformed delta copy instructions currently reach
 /// `gix_pack::data::File::decode_entry()` and panic while slicing the base object instead of
 /// returning an error for attacker-controlled pack data.
@@ -524,40 +612,70 @@ fn complete_delta_with_mismatched_declared_size_is_rejected() -> gix_testtools::
 
 #[test]
 fn plain_object_with_mismatched_declared_size_is_rejected() -> gix_testtools::TestResult {
-    let mut diagnostics = Vec::new();
     for (blob, decompressed_size) in [(b"A".as_slice(), 2), (b"AB".as_slice(), 1)] {
         let pack_data = blob_pack_with_declared_size(blob, decompressed_size)?;
-        let pack = data::File::from_data(pack_data, PathBuf::from("malformed.pack"), gix_hash::Kind::Sha1)?;
-        let entry = pack.entry(FIRST_ENTRY_OFFSET)?;
-        let mut out = Vec::new();
-        let mut inflate = gix_zlib::Inflate::default();
-
-        let res = pack.decode_entry(entry, &mut out, &mut inflate, &resolve_external_blob, &mut cache::Never);
-
-        diagnostics.push(res.expect_err("malformed pack data must be rejected"));
+        for limits in [
+            data::DecodeLimits::default(),
+            data::DecodeLimits {
+                max_entry_bytes: Some(2),
+                max_decode_workspace_bytes: Some(2),
+            },
+        ] {
+            let pack = data::File::from_data(
+                pack_data.as_slice(),
+                PathBuf::from("malformed.pack"),
+                gix_hash::Kind::Sha1,
+            )?
+            .with_decode_limits(limits);
+            let err = pack
+                .decode_entry(
+                    pack.entry(FIRST_ENTRY_OFFSET)?,
+                    &mut Vec::new(),
+                    &mut Default::default(),
+                    &resolve_external_blob,
+                    &mut cache::Never,
+                )
+                .expect_err("malformed pack data must be rejected");
+            assert!(
+                err.is_corrupted(),
+                "{limits:?}: the stream must produce the declared number of bytes"
+            );
+        }
     }
-    insta::assert_debug_snapshot!(diagnostics, "plain object with mismatched declared size is rejected", @"
-    [
-        Pack entry is truncated: pack entry decompressed size does not match entry header,
-        Pack entry is truncated: pack entry decompressed size does not match entry header,
-    ]
-    ");
     Ok(())
 }
 
 #[test]
 fn empty_plain_object_is_accepted() -> gix_testtools::TestResult {
     let pack_data = blob_pack_with_declared_size(b"", 0)?;
-    let pack = data::File::from_data(pack_data, PathBuf::from("malformed.pack"), gix_hash::Kind::Sha1)?;
-    let entry = pack.entry(FIRST_ENTRY_OFFSET)?;
-    let mut out = Vec::new();
-    let mut inflate = gix_zlib::Inflate::default();
-
-    let res = pack.decode_entry(entry, &mut out, &mut inflate, &resolve_external_blob, &mut cache::Never)?;
-
-    assert_eq!(res.kind, gix_object::Kind::Blob);
-    assert_eq!(res.object_size, 0);
-    assert!(out.is_empty());
+    for limits in [
+        data::DecodeLimits::default(),
+        data::DecodeLimits {
+            max_entry_bytes: Some(0),
+            max_decode_workspace_bytes: Some(0),
+        },
+    ] {
+        let pack = data::File::from_data(pack_data.as_slice(), PathBuf::from("empty.pack"), gix_hash::Kind::Sha1)?
+            .with_decode_limits(limits);
+        let mut out = vec![1];
+        let res = pack.decode_entry(
+            pack.entry(FIRST_ENTRY_OFFSET)?,
+            &mut out,
+            &mut Default::default(),
+            &resolve_external_blob,
+            &mut cache::Never,
+        )?;
+        assert_eq!(
+            res.kind,
+            gix_object::Kind::Blob,
+            "{limits:?}: the header determines the kind"
+        );
+        assert_eq!(
+            res.object_size, 0,
+            "{limits:?}: an empty stream still has a header and trailer"
+        );
+        assert!(out.is_empty(), "{limits:?}: empty output replaces previous bytes");
+    }
     Ok(())
 }
 
@@ -583,20 +701,31 @@ fn delta_with_mismatched_base_size_is_rejected_before_allocating_work_buffers() 
 }
 
 #[test]
-fn in_pack_delta_base_with_mismatched_declared_size_is_rejected() -> gix_testtools::TestResult {
-    let (pack_data, delta_offset) = ofs_delta_pack_with_mismatched_base_size()?;
-    let pack = data::File::from_data(
-        pack_data.as_slice(),
-        PathBuf::from("malformed.pack"),
-        gix_hash::Kind::Sha1,
-    )?;
-    let entry = pack.entry(delta_offset)?;
-    let mut out = Vec::new();
-    let mut inflate = gix_zlib::Inflate::default();
-
-    let res = pack.decode_entry(entry, &mut out, &mut inflate, &resolve_external_blob, &mut cache::Never);
-
-    insta::assert_debug_snapshot!(res.expect_err("malformed pack data must be rejected"), "in pack delta base with mismatched declared size is rejected", @"Corrupt delta data: delta base size does not match base object size");
+fn in_pack_delta_base_size_is_validated_before_and_after_inflating() -> TestResult {
+    // The base stream produces one byte even though its pack entry declares two.
+    for delta_base_size in [1, 2] {
+        let delta = [delta_base_size, 1, 0x90, 1];
+        let (pack_data, delta_offset) = ofs_delta_pack(2, &delta, delta.len() as u64)?;
+        let pack = data::File::from_data(pack_data, PathBuf::from("malformed.pack"), gix_hash::Kind::Sha1)?;
+        let mut out = Vec::new();
+        let err = pack
+            .decode_entry(
+                pack.entry(delta_offset)?,
+                &mut out,
+                &mut Default::default(),
+                &resolve_external_blob,
+                &mut cache::Never,
+            )
+            .expect_err("the delta and the inflated base must each match the base entry's declared size");
+        assert!(err.is_corrupted(), "a base size mismatch is reported as corruption");
+        if delta_base_size == 1 {
+            assert_eq!(
+                out.len(),
+                delta.len(),
+                "a delta base size mismatch leaves only the staged instructions, before allocating slots or inflating the base"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -637,7 +766,6 @@ fn decode_header_with_mismatched_declared_delta_size_is_rejected() -> gix_testto
 
 #[test]
 fn large_mismatched_declared_delta_size_is_rejected_during_full_decode() -> gix_testtools::TestResult {
-    let mut diagnostics = Vec::new();
     for (delta_len, decompressed_size) in [(33, 34), (34, 33)] {
         let delta = padded_delta(delta_len);
         let pack_data = ref_delta_pack_with_declared_size(&delta, decompressed_size)?;
@@ -652,14 +780,12 @@ fn large_mismatched_declared_delta_size_is_rejected_during_full_decode() -> gix_
         let mut out = Vec::new();
         let res = pack.decode_entry(entry, &mut out, &mut inflate, &resolve_external_blob, &mut cache::Never);
 
-        diagnostics.push(res.expect_err("malformed pack data must be rejected"));
+        let err = res.expect_err("malformed pack data must be rejected");
+        assert!(
+            err.is_corrupted(),
+            "a successful header probe does not validate the full stream"
+        );
     }
-    insta::assert_debug_snapshot!(diagnostics, "large mismatched declared delta size is rejected during full decode", @"
-    [
-        Pack entry is truncated: pack entry decompressed size does not match entry header,
-        Pack entry is truncated: pack entry decompressed size does not match entry header,
-    ]
-    ");
     Ok(())
 }
 
@@ -708,25 +834,22 @@ fn blob_pack_with_declared_size(blob: &[u8], decompressed_size: u64) -> Result<V
 
 /// Build a two-entry pack and return the offset of its ofs-delta entry pointing at an in-pack blob base.
 ///
-/// The base blob header declares two decompressed bytes, but its zlib payload only produces `b"A"`.
-/// The delta itself declares a base size of one byte, so this fixture verifies that decoding uses
-/// the in-pack base entry's declared size when allocating the base buffer and rejects the base
-/// stream mismatch instead of slicing past the buffer.
-fn ofs_delta_pack_with_mismatched_base_size() -> Result<(Vec<u8>, data::Offset)> {
+/// The base payload is always `b"A"`. The entry headers can declare sizes independently of the
+/// actual base and delta payloads.
+fn ofs_delta_pack(base_size: u64, delta: &[u8], delta_size: u64) -> Result<(Vec<u8>, data::Offset)> {
     let mut pack = Vec::new();
     pack.extend_from_slice(&data::header::encode(data::Version::V2, 2));
 
     let base_offset = pack.len() as u64;
-    data::entry::Header::Blob.write_to(2, &mut pack)?;
+    data::entry::Header::Blob.write_to(base_size, &mut pack)?;
     pack.extend(deflate(b"A")?);
 
-    let delta = [1, 1, 0x90, 1];
     let delta_offset = pack.len() as u64;
     data::entry::Header::OfsDelta {
         base_distance: delta_offset - base_offset,
     }
-    .write_to(delta.len() as u64, &mut pack)?;
-    pack.extend(deflate(&delta)?);
+    .write_to(delta_size, &mut pack)?;
+    pack.extend(deflate(delta)?);
     pack.extend([0; 20]);
     Ok((pack, delta_offset))
 }

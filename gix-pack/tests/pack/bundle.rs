@@ -160,6 +160,38 @@ mod write_to_directory {
     }
 
     #[test]
+    fn size_limits_abort_pack_ingestion() -> gix_testtools::TestResult {
+        let input = fs::read(fixture_path(SMALL_PACK))?;
+        for iteration_mode in [pack::data::input::Mode::Verify, pack::data::input::Mode::Restore] {
+            let err = pack::Bundle::write_to_directory(
+                &mut Cursor::new(&input),
+                None,
+                &mut progress::Discard,
+                &|| false,
+                None::<gix_object::find::Never>,
+                gix_hash::Kind::Sha1,
+                pack::bundle::write::Options {
+                    iteration_mode,
+                    decode_limits: pack::data::DecodeLimits {
+                        max_entry_bytes: Some(0),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .expect_err("the pack contains nonempty entries");
+            assert_eq!(
+                err.dominant_class(),
+                Some(gix_error::Class::ResourceExhaustion(
+                    gix_error::ResourceExhaustionKind::AllocationLimit
+                )),
+                "{iteration_mode:?} reports the limit to the caller"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     #[cfg(unix)]
     fn immutable_bundle_permissions_match_git_after_umask() -> gix_testtools::TestResult {
         use std::os::unix::fs::PermissionsExt;
@@ -493,6 +525,7 @@ mod write_to_directory {
                             index_version: pack::index::Version::V2,
                             compression: gix_zlib::Compression::BEST_SPEED,
                             shared_repository_permissions: gix_fs::SharedPermissions::Umask,
+                            decode_limits: Default::default(),
                         },
                     )?;
                     assert_eq!(
@@ -579,6 +612,7 @@ mod write_to_directory {
                 index_version: pack::index::Version::V2,
                 compression: gix_zlib::Compression::BEST_SPEED,
                 shared_repository_permissions: gix_fs::SharedPermissions::Umask,
+                decode_limits: Default::default(),
             },
         )
         .expect_err("a ref-delta without an in-pack or external base cannot be indexed");
@@ -658,6 +692,7 @@ mod write_to_directory {
                 index_version: pack::index::Version::V2,
                 compression: gix_zlib::Compression::BEST_SPEED,
                 shared_repository_permissions: gix_fs::SharedPermissions::Umask,
+                decode_limits: Default::default(),
             },
         )?)
     }

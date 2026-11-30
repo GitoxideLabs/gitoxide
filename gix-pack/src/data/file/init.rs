@@ -11,8 +11,8 @@ impl data::File<crate::MMap> {
     /// The `object_hash` is a way to read (and write) the same file format with different hashes, as the hash kind
     /// isn't stored within the file format itself.
     ///
-    /// Untrusted input may require substantial memory; use a separate process with OS resource limits
-    /// when memory exhaustion must not terminate the application.
+    /// Set per-entry and per-object limits with [`Self::with_decode_limits()`]. Use a separate process with OS resource limits
+    /// to contain the memory use of valid large objects.
     pub fn at(path: impl AsRef<Path>, object_hash: gix_hash::Kind) -> Result<Self> {
         Self::at_inner(path.as_ref(), object_hash)
     }
@@ -30,8 +30,8 @@ where
 {
     /// Instantiate a data file from `data` as assumed to be read or memory-mapped from `path`.
     ///
-    /// Untrusted input may require substantial memory; use a separate process with OS resource limits
-    /// when memory exhaustion must not terminate the application.
+    /// Set per-entry and per-object limits with [`Self::with_decode_limits()`]. Use a separate process with OS resource limits
+    /// to contain the memory use of valid large objects.
     pub fn from_data(data: T, path: PathBuf, object_hash: gix_hash::Kind) -> Result<Self> {
         let hash_len = object_hash.len_in_bytes();
         let pack_len = data.len();
@@ -55,6 +55,7 @@ where
             version: kind,
             num_objects,
             object_hash,
+            decode_limits: Default::default(),
         })
     }
 }

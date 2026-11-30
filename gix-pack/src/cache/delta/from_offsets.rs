@@ -22,6 +22,9 @@ impl<T> Tree<T> {
     ///   within this pack. `Err` aborts the operation with the resolver's error unchanged; `Ok(None)` aborts with a missing-base error.
     ///   The callback is only called for ref-deltas, which refer to their base by object ID instead of an encoded offset.
     ///
+    /// Offsets may select a subset of the pack entries. If their count matches the pack header, each entry must end at
+    /// the next offset or the start of the pack trailer.
+    ///
     /// # Ref-delta bases
     ///
     /// This constructor requires every base to have an offset in this pack and an item in `data_sorted_by_offsets`.
@@ -59,13 +62,13 @@ impl<T> Tree<T> {
         let capacity = anticipated_num_objects.min(usize::try_from(pack_len).unwrap_or(usize::MAX));
         let mut tree = Tree::with_capacity(capacity)?;
 
-        {
+        let (_, pack_object_count) = {
             // safety check - assure ourselves it's a pack we can handle
             let mut buf = [0u8; data::header::SIZE];
             r.read_exact(&mut buf)
                 .or_raise(|| message("reading header buffer with at least 12 bytes failed - pack file truncated?"))?;
-            crate::data::header::decode(&buf)?;
-        }
+            crate::data::header::decode(&buf)?
+        };
 
         let then = Instant::now();
 
@@ -110,6 +113,7 @@ impl<T> Tree<T> {
             }
         }
 
+        tree.exact_entry_ranges = tree.num_items() == pack_object_count as usize;
         progress.show_throughput(then);
         Ok(tree)
     }
