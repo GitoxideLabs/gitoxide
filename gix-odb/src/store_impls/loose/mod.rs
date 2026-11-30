@@ -15,6 +15,9 @@ pub struct Options {
     ///
     /// Defaults to [`gix_fs::SharedPermissions::Umask`]. Objects remain read-only.
     pub shared_repository_permissions: gix_fs::SharedPermissions,
+    /// Maximum decode workspace in bytes, counting only the inflated loose object body.
+    /// Defaults to `None`, which imposes no explicit limit.
+    pub max_decode_workspace_bytes: Option<u64>,
 }
 
 impl Default for Options {
@@ -22,6 +25,7 @@ impl Default for Options {
         Options {
             compression: gix_zlib::Compression::BEST_SPEED,
             shared_repository_permissions: gix_fs::SharedPermissions::Umask,
+            max_decode_workspace_bytes: None,
         }
     }
 }
@@ -36,6 +40,7 @@ pub struct Store {
     /// The compression level to use when writing loose objects.
     pub(crate) compression: gix_zlib::Compression,
     pub(crate) shared_repository_permissions: gix_fs::SharedPermissions,
+    pub(crate) max_decode_workspace_bytes: Option<u64>,
 }
 
 /// Initialization
@@ -55,17 +60,20 @@ impl Store {
     ///
     /// In a git repository, this would be `.git/objects`.
     ///
-    /// Use `object_hash` to specify the db’s hash and `options` to configure compression and permissions.
+    /// Use `object_hash` to specify the db’s hash and `options` to configure compression, permissions, and the decode
+    /// workspace limit.
     pub fn at_opts(objects_directory: impl Into<PathBuf>, object_hash: gix_hash::Kind, options: Options) -> Store {
         let Options {
             compression,
             shared_repository_permissions,
+            max_decode_workspace_bytes,
         } = options;
         Store {
             path: objects_directory.into(),
             object_hash,
             compression,
             shared_repository_permissions,
+            max_decode_workspace_bytes,
         }
     }
 

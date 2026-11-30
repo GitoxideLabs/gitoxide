@@ -1,7 +1,7 @@
 use gix_error::Result;
 use std::{cmp::Ordering, collections::HashSet};
 
-use gix_error::{Message, ResultExt, bail, corruption, message};
+use gix_error::{Message, OptionExt, ResultExt, bail, corruption, message};
 
 use crate::store_impls::loose::{HEADER_MAX_SIZE, Store};
 
@@ -76,7 +76,8 @@ impl Store {
     }
 
     /// Return the object identified by the given [`ObjectId`][gix_hash::ObjectId] if present in this database,
-    /// writing its raw data into the given `out` buffer.
+    /// writing its raw data into the given `out` buffer after checking the decode workspace limit.
+    /// The zlib stream must produce exactly the declared body size and consume the entire loose object file.
     ///
     /// Returns `Err` if there was an error locating or reading the object. Returns `Ok<None>` if
     /// there was no such object.
@@ -113,8 +114,7 @@ impl Store {
         Ok(Some((size, kind)))
     }
 
-    /// Decode failures retain [metadata](gix_error::Error::metadata()) `actual` and `expected` (unsigned inflated byte counts).
-    /// Allocation diagnostics include requested sizes in their messages, not metadata.
+    /// Size mismatches retain [metadata](gix_error::Error::metadata()) `actual` and `expected` (unsigned inflated byte counts).
     fn find_inner<'a>(&self, id: &gix_hash::oid, out: &'a mut Vec<u8>) -> Result<Option<gix_object::Data<'a>>> {
         let path = self.object_path(id);
         let map = match self.map_loose_object(&path)? {
@@ -130,40 +130,35 @@ impl Store {
         }
 
         let (kind, size, header_size) = gix_object::decode::loose_header(&header[..consumed_out])?;
-        let size_usize = usize::try_from(size).or_raise(|| {
-            message!(
-                "Cannot store loose object of {size} bytes in memory: the object size cannot be represented in memory"
-            )
-            .allocation_failure()
-        })?;
-        let decompressed_body_prefix_len = consumed_out
-            .checked_sub(header_size)
-            .ok_or_else(|| size_mismatch(consumed_out as u64, header_size as u64))?;
-
-        if decompressed_body_prefix_len > size_usize
-            || (status == gix_zlib::Status::StreamEnd && decompressed_body_prefix_len != size_usize)
-        {
-            return Err(size_mismatch(decompressed_body_prefix_len as u64, size));
+        let body_prefix = &header[header_size..consumed_out];
+        let prefix_size = body_prefix.len() as u64;
+        if prefix_size > size || (status == gix_zlib::Status::StreamEnd && prefix_size != size) {
+            return Err(size_mismatch(prefix_size, size));
         }
 
-        // If the first inflate already reached the end of the stream, the fixed-size `header` buffer
-        // contains the complete decompressed object, so we can skip a second streaming inflate pass.
+        gix_pack::data::DecodeLimits {
+            max_decode_workspace_bytes: self.max_decode_workspace_bytes,
+            ..Default::default()
+        }
+        .check_workspace_size(size)?;
+        let allocation_error = || message!("Cannot store loose object of {size} bytes in memory").allocation_failure();
+        let mut input = &map[consumed_in..];
         out.clear();
-        out.try_reserve(size_usize.saturating_add(header_size))
-            .or_raise(|| message!("Cannot store loose object of {size} bytes in memory"))?;
         if status == gix_zlib::Status::StreamEnd {
-            out.extend_from_slice(&header[header_size..consumed_out]);
+            out.try_reserve(body_prefix.len()).or_raise(allocation_error)?;
+            out.extend_from_slice(body_prefix);
         } else {
-            let n = inflate.rest(
-                &mut &map[consumed_in..],
-                &header[..consumed_out],
-                header_size,
-                out,
-                size_usize,
-            )?;
-            if n as u64 != size {
-                return Err(size_mismatch(n as u64, size));
+            let body_len = usize::try_from(size).or_raise(allocation_error)?;
+            // The sirocco backend needs the header in its output buffer to resume inflation.
+            let buffer_len = body_len.checked_add(header_size).ok_or_raise(allocation_error)?;
+            out.try_reserve(buffer_len).or_raise(allocation_error)?;
+            let actual = inflate.rest(&mut input, &header[..consumed_out], header_size, out, body_len)?;
+            if actual != body_len {
+                return Err(size_mismatch(actual as u64, size));
             }
+        }
+        if !input.is_empty() {
+            bail!(corruption("Garbage at end of loose object"));
         }
         Ok(Some(gix_object::Data {
             kind,

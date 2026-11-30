@@ -244,6 +244,7 @@ impl super::Store {
                             crate::loose::Options {
                                 compression: loose_compression,
                                 shared_repository_permissions: self.shared_repository_permissions,
+                                max_decode_workspace_bytes: self.decode_limits.max_decode_workspace_bytes,
                             },
                         )
                     })

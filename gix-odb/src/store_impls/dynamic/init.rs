@@ -22,6 +22,9 @@ pub struct Options {
     /// The parsed `core.sharedRepository` policy for loose objects written by new handles.
     /// Defaults to [`gix_fs::SharedPermissions::Umask`].
     pub shared_repository_permissions: gix_fs::SharedPermissions,
+    /// Decode limits for inflated pack entries and for the decode workspace.
+    /// The workspace limit also applies to inflated loose object bodies. Both limits are unset by default.
+    pub decode_limits: gix_pack::data::DecodeLimits,
 }
 
 impl Default for Options {
@@ -32,6 +35,7 @@ impl Default for Options {
             current_dir: None,
             loose_compression: gix_zlib::Compression::BEST_SPEED,
             shared_repository_permissions: gix_fs::SharedPermissions::Umask,
+            decode_limits: Default::default(),
         }
     }
 }
@@ -84,6 +88,7 @@ impl Store {
             current_dir,
             loose_compression,
             shared_repository_permissions,
+            decode_limits,
         }: Options,
     ) -> std::io::Result<Self> {
         let _span = gix_trace::detail!("gix_odb::Store::at()");
@@ -142,6 +147,7 @@ impl Store {
             object_hash,
             loose_compression,
             shared_repository_permissions,
+            decode_limits,
             num_handles_stable: Default::default(),
             num_handles_unstable: Default::default(),
             num_disk_state_consolidation: Default::default(),

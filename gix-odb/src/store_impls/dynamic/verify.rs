@@ -82,7 +82,7 @@ pub mod integrity {
 }
 
 impl super::Store {
-    /// Check the integrity of all objects as per the given `options`.
+    /// Check the integrity of all objects as per the given `options`, enforcing this store's decode limits.
     ///
     /// Note that this will not force loading all indices or packs permanently, as we will only use the momentarily loaded disk state.
     /// This does, however, include all alternates.
@@ -150,10 +150,12 @@ impl super::Store {
                         let data = match bundle.data.loaded() {
                             Some(pack) => pack.deref(),
                             None => {
-                                pack = pack::data::File::at(bundle.data.path(), self.object_hash).or_raise(|| {
-                                    Message::new("Could not open pack for verification")
-                                        .with("path", bundle.data.path())
-                                })?;
+                                pack = pack::data::File::at(bundle.data.path(), self.object_hash)
+                                    .or_raise(|| {
+                                        Message::new("Could not open pack for verification")
+                                            .with("path", bundle.data.path())
+                                    })?
+                                    .with_decode_limits(self.decode_limits);
                                 &pack
                             }
                         };
@@ -203,7 +205,7 @@ impl super::Store {
                                 should_interrupt,
                                 pack::multi_index::verify::integrity::Options {
                                     pack: options.clone(),
-                                    decode_limits: Default::default(),
+                                    decode_limits: self.decode_limits,
                                 },
                             )
                             .or_raise(|| {

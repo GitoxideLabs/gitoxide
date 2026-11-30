@@ -376,7 +376,7 @@ mod lookup_prefix {
 
 mod find {
 
-    use gix_error::{Class, Message, MetadataValue, ResourceExhaustionKind};
+    use gix_error::{Class, Message, MetadataValue};
     use gix_object::{BlobRef, CommitRef, Kind, TagRef, TreeRef, bstr::ByteSlice, tree::EntryKind};
 
     use crate::{
@@ -620,112 +620,149 @@ cjHJZXWmV4CcRfmLsXzU8s2cR9A0DBvOxhPD1TlKC2JhBFXigjuL9U4Rbq9tdegB
     }
 
     #[test]
-    fn unrepresentable_allocation_preserves_the_original_cause() -> gix_testtools::TestResult {
+    fn decode_workspace_limit_is_checked_before_reserving() -> gix_testtools::TestResult {
+        let tag_id = hex_to_id("722fe60ad4f0276d5a8121970b5bb9dccdad4ef9");
+        let tag_size = 1024;
+        let db_with_limit = |limit| {
+            gix_odb::loose::Store::at_opts(
+                gix_testtools::fixture_path("objects"),
+                tag_id.kind(),
+                gix_odb::loose::Options {
+                    max_decode_workspace_bytes: Some(limit),
+                    ..Default::default()
+                },
+            )
+        };
+        let db = db_with_limit(tag_size - 1);
+        let mut out = Vec::new();
+        let err = db
+            .try_find(&tag_id, &mut out)
+            .expect_err("the inflated tag body exceeds the decode workspace limit");
+        assert_eq!(
+            err.dominant_class(),
+            Some(Class::ResourceExhaustion(
+                gix_error::ResourceExhaustionKind::AllocationLimit
+            )),
+            "lookup reports the configured decode workspace limit"
+        );
+        assert_eq!(out.capacity(), 0, "the body is rejected before allocating");
+        assert_eq!(
+            db.try_header(&tag_id)?,
+            Some((tag_size, Kind::Tag)),
+            "header lookup needs no body"
+        );
+
+        let tag = db_with_limit(tag_size)
+            .try_find(&tag_id, &mut out)?
+            .expect("only the inflated tag body counts toward the decode workspace limit");
+        assert_eq!(tag.data.len() as u64, tag_size, "the full body fits exactly");
+        Ok(())
+    }
+
+    #[test]
+    fn loose_object_stream_validation() -> gix_testtools::TestResult {
         use std::io::Write;
 
-        let tmp = gix_testtools::tempfile::tempdir()?;
+        #[derive(Clone, Copy)]
+        enum Tail {
+            Valid,
+            MissingChecksum,
+            TrailingBytes,
+        }
+
         let object_hash = gix_testtools::object_hash();
-        let db = ldb_at_opts(tmp.path(), object_hash);
-        let blob_id = object_hash.empty_blob();
-        let path = db.object_path(&blob_id);
-        std::fs::create_dir(path.parent().expect("loose objects have a parent directory"))?;
-        let size = u64::MAX;
-        let mut writer = gix_zlib::stream::deflate::Write::new(Vec::new(), gix_zlib::Compression::DEFAULT);
-        write!(writer, "blob {size}\0")?;
-        // Fill the initial header buffer so inflation is incomplete and allocation is attempted.
-        // The size fails usize conversion on 32-bit targets and Vec capacity checks on 64-bit targets.
-        writer.write_all(&[0; 64])?;
-        writer.flush()?;
-        std::fs::write(&path, writer.into_inner())?;
+        let body = [b'A'; 128];
+        let cases = [
+            ("short body", &body[..], body.len() as u64 + 1, Tail::Valid),
+            ("unrepresentable size", &body[..], u64::MAX, Tail::Valid),
+            ("long body", &body[..], 64, Tail::Valid),
+            ("missing checksum", &body[..], body.len() as u64, Tail::MissingChecksum),
+            ("trailing bytes after prefix", &body[..1], 1, Tail::TrailingBytes),
+            (
+                "trailing bytes after rest",
+                &body[..],
+                body.len() as u64,
+                Tail::TrailingBytes,
+            ),
+        ];
+        let (fixture, ()) =
+            gix_testtools::scripted_fixture_read_only_with_post("repo_with_loose_objects.sh", 6, |fixture| {
+                if let gix_testtools::FixtureState::Uninitialized(path) = fixture {
+                    for (name, body, size, tail) in cases {
+                        let objects = path.join(name);
+                        let store = ldb_at_opts(&objects, object_hash);
+                        let blob_id = gix_object::compute_hash(object_hash, Kind::Blob, body)?;
+                        let object_path = store.object_path(&blob_id);
+                        std::fs::create_dir_all(object_path.parent().expect("loose objects have a parent directory"))?;
+                        let mut writer =
+                            gix_zlib::stream::deflate::Write::new(Vec::new(), gix_zlib::Compression::DEFAULT);
+                        write!(writer, "blob {size}\0")?;
+                        writer.write_all(body)?;
+                        writer.flush()?;
+                        let mut compressed = writer.into_inner();
+                        match tail {
+                            Tail::Valid => {}
+                            Tail::MissingChecksum => {
+                                compressed.pop();
+                            }
+                            Tail::TrailingBytes => compressed.extend_from_slice(b"trailing bytes"),
+                        }
+                        std::fs::write(object_path, compressed)?;
+                        if matches!(tail, Tail::TrailingBytes) {
+                            let git = gix_testtools::git_command(path)
+                                .env("GIT_OBJECT_DIRECTORY", &objects)
+                                .args(["fsck", "--no-reflogs", "--no-dangling", &blob_id.to_string()])
+                                .output()?;
+                            let stderr = String::from_utf8_lossy(&git.stderr);
+                            assert!(!git.status.success(), "{name}: Git rejects the loose object: {stderr}");
+                            let object_suffix = format!(" '{blob_id}'");
+                            let diagnostic = stderr
+                                .lines()
+                                .find_map(|line| line.strip_prefix("error: ")?.strip_suffix(&object_suffix))
+                                .ok_or_else(|| format!("{name}: Git must diagnose the loose object: {stderr}"))?;
+                            std::fs::write(objects.join("fsck.error"), format!("{diagnostic}\n"))?;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
 
-        let mut buf = Vec::new();
-        let err = db
-            .try_find(&blob_id, &mut buf)
-            .expect_err("the advertised allocation cannot be represented");
-        assert!(
-            err.is_resource_exhausted(),
-            "unrepresentable allocations are resource exhaustion"
-        );
-        assert_eq!(
-            err.iter_errors().count(),
-            3,
-            "only path context, allocation context, and the real cause remain"
-        );
-        assert_eq!(
-            err.classify()
-                .map(|classification| classification.class())
-                .collect::<Vec<_>>(),
-            [Class::ResourceExhaustion(ResourceExhaustionKind::AllocationFailure)],
-            "both integer conversion and reservation failures retain their allocation-failure class"
-        );
-        let diagnostic = err
-            .iter_errors()
-            .filter_map(|error| error.downcast_ref::<Message>())
-            .find(|diagnostic| diagnostic.message.starts_with("Cannot store loose object"))
-            .expect("the failed allocation has a diagnostic");
-        assert!(
-            diagnostic.values.is_empty(),
-            "allocation diagnostics do not add size or limit metadata"
-        );
-        if usize::try_from(size).is_err() {
+        for (name, body, size, tail) in cases {
+            let objects = fixture.join(name);
+            let db = ldb_at_opts(&objects, object_hash);
+            let blob_id = gix_object::compute_hash(object_hash, Kind::Blob, body)?;
+            let mut buf = Vec::new();
+            let err = db
+                .try_find(&blob_id, &mut buf)
+                .expect_err("invalid loose streams must fail lookup");
+            if size == u64::MAX {
+                assert!(err.is_resource_exhausted(), "{name}: the size cannot be allocated");
+                assert_eq!(buf.capacity(), 0, "no allocation was attempted");
+                continue;
+            }
+            assert!(err.is_corrupted(), "{name}: invalid loose objects are corrupt");
+            if matches!(tail, Tail::TrailingBytes) {
+                let expected = std::fs::read_to_string(objects.join("fsck.error"))?;
+                assert_eq!(
+                    err.probable_cause().to_string().to_ascii_lowercase(),
+                    expected.trim_end(),
+                    "{name}: lookup diagnoses trailing bytes the same way as Git"
+                );
+            }
+            if size <= body.len() as u64 {
+                continue;
+            }
+            let sizes = err
+                .metadata()
+                .find(|metadata| metadata.get("expected").is_some())
+                .expect("a size mismatch records its byte counts");
+            assert_eq!(sizes["expected"], MetadataValue::from(size), "{name}: declared size");
             assert_eq!(
-                diagnostic.message,
-                format!(
-                    "Cannot store loose object of {size} bytes in memory: the object size cannot be represented in memory"
-                ),
-                "conversion diagnostics retain the full requested object size in prose"
-            );
-            insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&err, &[(&path.to_string_lossy(), "<object-path>")]), "unrepresentable sizes retain the failed integer conversion", @r#"
-            Could not read loose object, path="<object-path>"
-
-            Caused by:
-                0: Cannot store loose object of 18446744073709551615 bytes in memory: the object size cannot be represented in memory
-                1: out of range integral type conversion attempted
-            "#);
-            assert!(
-                err.probable_cause().is::<std::num::TryFromIntError>(),
-                "the actual integer-conversion error remains the cause"
-            );
-            assert_eq!(
-                diagnostic.class,
-                Some(Class::ResourceExhaustion(ResourceExhaustionKind::AllocationFailure)),
-                "the generic context classifies the unrepresentable object size"
-            );
-        } else {
-            assert_eq!(
-                diagnostic.message,
-                format!("Cannot store loose object of {size} bytes in memory"),
-                "reservation diagnostics retain the full requested object size in prose"
-            );
-            insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&err, &[(&path.to_string_lossy(), "<object-path>")]), "impossible allocations retain the failed capacity reservation", @r#"
-            Could not read loose object, path="<object-path>"
-
-            Caused by:
-                0: Cannot store loose object of 18446744073709551615 bytes in memory
-                1: memory allocation failed because the computed capacity exceeded the collection's maximum
-            "#);
-            assert!(
-                err.probable_cause().is::<std::collections::TryReserveError>(),
-                "the actual capacity error remains the cause"
-            );
-            assert_eq!(
-                diagnostic.class, None,
-                "the real reservation error supplies its own classification"
+                sizes["actual"],
+                MetadataValue::from(body.len()),
+                "{name}: inflated size"
             );
         }
-        assert_eq!(
-            *err.metadata().next().expect("the lookup records its path"),
-            [("path".into(), MetadataValue::from(path.as_path()))]
-                .into_iter()
-                .collect::<gix_error::Metadata>(),
-            "the lookup retains only the native object path"
-        );
-        assert_eq!(err.metadata().count(), 1, "only the lookup path carries metadata");
-        assert!(
-            !err.is_corrupted() && !err.can_retry(),
-            "an unrepresentable allocation cannot be repaired by retrying"
-        );
-        assert_eq!(buf.capacity(), 0, "the test must not attempt an actual huge allocation");
         Ok(())
     }
 
