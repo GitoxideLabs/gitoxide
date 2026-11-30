@@ -4,14 +4,63 @@ mod hex_output {
     #[test]
     fn writes_only_the_significant_hex_digits() -> gix_testtools::TestResult {
         let prefix = gix_hash::Prefix::new(&hex_to_id("abcdefabcdefabcdefabcdefabcdefabcdefabcd"), 7)?;
-        let mut buf = [0; 7];
-        assert_eq!(prefix.hex_to_buf(&mut buf), "abcdefa");
+        let mut buf = [0xa5; 10];
+        assert_eq!(
+            prefix.hex_to_buf(&mut buf),
+            "abcdefa",
+            "odd prefix encodes only the significant digits"
+        );
+        assert!(
+            buf[7..].iter().all(|&b| b == 0xa5),
+            "unused trailing bytes in the caller buffer remain untouched"
+        );
         assert_eq!(prefix.to_string(), "abcdefa");
 
         let mut written = Vec::new();
         prefix.write_hex_to(&mut written)?;
         assert_eq!(written, b"abcdefa");
+
+        for id_hex in [
+            "0123456789abcdef123456789abcdef123456789",
+            #[cfg(feature = "sha256")]
+            "0123456789abcdef123456789abcdef1234567890123456789abcdef12345678",
+        ] {
+            let id = hex_to_id(id_hex);
+            let empty = id.to_prefix(0..0);
+            let mut empty_buf = [];
+            assert_eq!(
+                empty.hex_to_buf(&mut empty_buf),
+                "",
+                "empty prefix succeeds with an empty buffer"
+            );
+
+            for hex_len in gix_hash::Prefix::MIN_HEX_LEN..=id.kind().len_in_hex() {
+                let prefix = gix_hash::Prefix::new(&id, hex_len)?;
+                let expected = &id_hex[..hex_len];
+                let mut exact = vec![0xa5; hex_len];
+                assert_eq!(
+                    prefix.hex_to_buf(&mut exact),
+                    expected,
+                    "prefix of length {hex_len} fits an exact-size buffer"
+                );
+                assert_eq!(
+                    prefix.to_string(),
+                    expected,
+                    "Display matches hex_to_buf for prefix length {hex_len}"
+                );
+                assert!(prefix == expected, "prefix compares equal to its exact hex text");
+            }
+        }
         Ok(())
+    }
+
+    #[test]
+    #[should_panic(expected = "buffer size must be at least `hex_len` bytes")]
+    fn panics_when_buffer_is_too_small_for_odd_prefix() {
+        let prefix = gix_hash::Prefix::new(&hex_to_id("abcdefabcdefabcdefabcdefabcdefabcdefabcd"), 7)
+            .expect("valid prefix length");
+        let mut too_small = [0; 6];
+        let _ = prefix.hex_to_buf(&mut too_small);
     }
 }
 
@@ -339,4 +388,36 @@ mod reverse_hex {
                 .expect_err("j is outside the reverse alphabet"), "validates reverse hex like forward hex", @"Invalid hex character");
         Ok(())
     }
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn serde_rejects_lengths_beyond_digest_and_preserves_short_prefixes() -> gix_error::TestResult {
+    use gix_hash::{Kind, ObjectId, Prefix};
+
+    for id_hex in [
+        #[cfg(feature = "sha1")]
+        "0123456789abcdef123456789abcdef123456789",
+        #[cfg(feature = "sha256")]
+        "0123456789abcdef123456789abcdef1234567890123456789abcdef12345678",
+    ] {
+        let id = ObjectId::from_hex(id_hex.as_bytes())?;
+        let max_len = id_hex.len();
+        let raw_prefix = |hex_len| serde_json::json!({ "bytes": id, "hex_len": hex_len });
+        let mut buf = Kind::hex_buf();
+
+        for hex_len in [0, 1, 3, 7, max_len] {
+            let prefix: Prefix = serde_json::from_value(raw_prefix(hex_len))?;
+            assert_eq!(prefix.hex_len(), hex_len, "deserialization preserves the length");
+            assert_eq!(
+                prefix.hex_to_buf(&mut buf),
+                &id_hex[..hex_len],
+                "the deserialized prefix renders exactly {hex_len} digits"
+            );
+        }
+
+        serde_json::from_value::<Prefix>(raw_prefix(max_len + 1))
+            .expect_err("a prefix cannot be longer than its digest");
+    }
+    Ok(())
 }

@@ -50,17 +50,36 @@ pub struct HexDisplay<'a> {
 impl std::fmt::Display for HexDisplay<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut hex = Kind::hex_buf();
-        let hex = self.inner.hex_to_buf(hex.as_mut());
-        let max_len = hex.len();
-        f.write_str(&hex[..self.hex_len.min(max_len)])
+        let hex = faster_hex::Hex::new(self.inner.as_bytes())
+            .leading_digits(self.hex_len)
+            .encode_to(&mut hex)
+            .expect("buffer fits the longest supported hash kind");
+        f.write_str(hex)
+    }
+}
+
+impl std::fmt::Debug for HexDisplay<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "\"{self}\"")
     }
 }
 
 impl HexDisplay<'_> {
     pub(crate) fn eq_str(&self, other: &str) -> bool {
+        let full_len = self.inner.as_bytes().len() * 2;
+        let len = self.hex_len.min(full_len);
+        if other.len() != len {
+            return false;
+        }
+        if len == full_len {
+            return self.inner.eq_str(other);
+        }
         let mut hex = Kind::hex_buf();
-        let hex = self.inner.hex_to_buf(hex.as_mut());
-        hex[..self.hex_len.min(hex.len())] == *other
+        let hex = faster_hex::Hex::new(self.inner.as_bytes())
+            .leading_digits(len)
+            .encode_to(&mut hex)
+            .expect("buffer fits the longest supported hash kind");
+        hex == other
     }
 }
 
@@ -198,7 +217,11 @@ impl oid {
     }
 
     pub(crate) fn eq_str(&self, other: &str) -> bool {
-        self.to_hex().eq_str(other)
+        if other.len() != self.bytes.len() * 2 {
+            return false;
+        }
+        let mut hex = Kind::hex_buf();
+        self.hex_to_buf(&mut hex) == other
     }
 
     /// Returns `true` if this hash consists of all null bytes.

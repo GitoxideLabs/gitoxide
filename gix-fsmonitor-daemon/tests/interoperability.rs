@@ -626,7 +626,7 @@ fn native_queries_normalize_configured_unicode() -> TestResult {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn native_queries_preserve_coverage_through_unicode_and_case_root_aliases() -> TestResult {
+fn native_queries_preserve_coverage_through_unicode_and_case_root_aliases() -> gix_testtools::TestResult {
     let fixture = fixture_named("A\u{308}bc")?;
     gix_testtools::git(fixture.path(), "config core.precomposeUnicode true")?;
     let root = fixture.path();
@@ -635,18 +635,27 @@ fn native_queries_preserve_coverage_through_unicode_and_case_root_aliases() -> T
             continue; // Case-sensitive volumes need not resolve case aliases.
         }
         let _daemon = Daemon::start(&alias)?;
-        let initial = successful(command(&alias).arg("query").output()?)?;
-        let warmed = successful(command(&alias).arg("query").arg(token(&initial)?).output()?)?;
-        assert!(
-            !warmed.ends_with(b"\0/\0"),
-            "root aliases retain useful native synchronization"
-        );
-        std::fs::write(root.join("tracked"), "changed through the physical root\n")?;
-        let changed = successful(command(&alias).arg("query").arg(token(&warmed)?).output()?)?;
-        assert!(
-            changed.split(|byte| *byte == 0).any(|path| path == b"tracked"),
-            "native path spelling must match the daemon's worktree root before stripping its prefix"
-        );
+        let mut since = std::ffi::OsString::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            std::fs::write(root.join("tracked"), "changed through the physical root\n")?;
+            let changed = successful(command(&alias).arg("query").arg(&since).output()?)?;
+            if !changed.ends_with(b"\0/\0") {
+                assert!(
+                    changed.split(|byte| *byte == 0).any(|path| path == b"tracked"),
+                    "the native increment for {alias:?} must report the write relative to the worktree root: {:?}",
+                    gix::bstr::BStr::new(&changed)
+                );
+                break;
+            }
+            // Full responses establish a new baseline after startup or a lost fence.
+            assert!(
+                Instant::now() < deadline,
+                "native synchronization through {alias:?} must recover and produce an incremental reply"
+            );
+            since = token(&changed)?.to_os_string();
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
     Ok(())
 }
