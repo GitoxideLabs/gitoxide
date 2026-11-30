@@ -7,7 +7,7 @@ use gix::{
     object, odb,
     odb::{
         pack,
-        pack::{cache, index},
+        pack::{cache, data::DecodeLimits, index},
     },
 };
 pub use index::verify::Mode;
@@ -88,6 +88,9 @@ impl<const SIZE: usize> pack::cache::DecodeEntry for EitherCache<SIZE> {
     }
 }
 
+/// Verify a pack, pack index, or multi-pack index, enforcing `decode_limits` wherever objects are inflated.
+///
+/// Pass `DecodeLimits::default()` to verify without decode limits.
 pub fn pack_or_pack_index<W1, W2>(
     path: impl AsRef<Path>,
     mut progress: impl NestedProgress + 'static,
@@ -101,6 +104,7 @@ pub fn pack_or_pack_index<W1, W2>(
         should_interrupt,
         object_hash,
     }: Context<'_, W1, W2>,
+    decode_limits: DecodeLimits,
 ) -> Result<()>
 where
     W1: io::Write,
@@ -142,7 +146,8 @@ where
                     .ok();
                     e
                 })
-                .ok();
+                .ok()
+                .map(|pack| pack.with_decode_limits(decode_limits));
 
             idx.verify_integrity(
                 pack.as_ref().map(|p| gix::odb::pack::index::verify::PackContext {
@@ -173,7 +178,7 @@ where
                             thread_limit,
                             make_pack_lookup_cache: cache,
                         },
-                        decode_limits: Default::default(),
+                        decode_limits,
                     },
                 )?;
                 match output_statistics {

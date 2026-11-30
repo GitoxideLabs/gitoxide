@@ -43,6 +43,7 @@ impl PrepareFetch {
         if !self.config_overrides.is_empty() {
             let mut snapshot = repo.config_snapshot_mut();
             snapshot.append_config(&self.config_overrides, gix_config::Source::Api)?;
+            snapshot.commit()?;
         }
 
         let remote_name = match &self.remote_name {

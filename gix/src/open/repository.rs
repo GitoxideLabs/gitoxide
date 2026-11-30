@@ -582,6 +582,8 @@ impl ThreadSafeRepository {
             None => None,
         };
         let replacements = replacements.unwrap_or_default();
+        let decode_limits =
+            gitoxide::Objects::decode_limits(&config.resolved, trust, filter_config_section, lenient_config)?;
 
         Ok(ThreadSafeRepository {
             objects: OwnShared::new(
@@ -594,7 +596,7 @@ impl ThreadSafeRepository {
                         use_multi_pack_index: config.use_multi_pack_index,
                         loose_compression: config.loose_compression,
                         shared_repository_permissions: config.shared_repository_permissions,
-                        decode_limits: Default::default(),
+                        decode_limits,
                         current_dir: current_dir.to_owned().into(),
                     },
                 )

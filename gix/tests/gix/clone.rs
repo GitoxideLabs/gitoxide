@@ -351,6 +351,28 @@ mod blocking_io {
     }
 
     #[test]
+    fn pack_entry_limit_set_at_open_applies_to_initial_fetch() -> TestResult {
+        if gix_testtools::run_in_isolated_process()? {
+            return Ok(());
+        }
+        let destination = gix_testtools::tempfile::TempDir::new()?;
+        let err = gix::clone::PrepareFetch::new(
+            remote::repo("base").path(),
+            destination.path(),
+            gix::create::Kind::WithWorktree,
+            Default::default(),
+            restricted().config_overrides(["gitoxide.objects.maxPackEntryBytes=1"]),
+        )?
+        .fetch_only(gix::progress::Discard, &|| false)
+        .expect_err("the initial pack contains entries larger than one inflated byte");
+        assert!(
+            err.is_resource_exhausted(),
+            "fetch reports the configured entry limit: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn from_non_shallow_then_deepen_then_deepen_since_to_unshallow() -> TestResult {
         if gix_testtools::run_in_isolated_process()? {
             return Ok(());

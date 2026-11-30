@@ -43,6 +43,9 @@ impl PrepareFetch {
     /// Apply the given configuration `values` right before readying the actual fetch from the remote.
     /// The configuration is marked with [source API](gix_config::Source::Api), and will not be written back, it's
     /// retained only in memory.
+    ///
+    /// For settings read at open time, such as object decode limits, pass overrides in the open options to
+    /// [`PrepareFetch::new()`][Self::new()] instead.
     pub fn with_in_memory_config_overrides(mut self, values: impl IntoIterator<Item = impl Into<BString>>) -> Self {
         self.config_overrides = values.into_iter().map(Into::into).collect();
         self

@@ -15,11 +15,12 @@ pub struct Args {
     #[clap(short = 'r', long, default_value = ".")]
     pub repository: PathBuf,
 
-    /// Override trust when opening the selected repository.
+    /// Override trust when opening a repository or verifying a standalone pack via its index.
     ///
     /// This does not change ownership checks during an upward search. Only use full trust for
     /// repositories whose configuration and worktree you trust.
     /// Their configuration can run external commands.
+    /// Standalone index verification defaults to the 64 MiB object and pack entry limits of reduced trust.
     #[clap(long, value_enum)]
     pub repo_trust: Option<Trust>,
 
