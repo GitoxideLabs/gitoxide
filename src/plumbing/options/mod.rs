@@ -593,6 +593,9 @@ pub mod status {
         /// If enabled, show ignored files and directories.
         #[clap(long)]
         pub ignored: Option<Option<Ignored>>,
+        /// Skip checking ignored directory contents with `--ignored=collapsed`. Empty ignored trees may appear.
+        #[clap(long)]
+        pub skip_ignored_directory_checks: bool,
         /// Define how to show untracked files. If set without a value, show all individual untracked files.
         #[clap(long, short = 'u', require_equals = true)]
         pub untracked: Option<Option<Untracked>>,

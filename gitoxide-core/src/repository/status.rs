@@ -37,6 +37,8 @@ pub enum Format {
 
 pub struct Options {
     pub ignored: Option<Ignored>,
+    /// Assume skipped ignored directories contain entries when collapsing ignored output.
+    pub skip_ignored_directory_checks: bool,
     pub format: Format,
     pub output_format: OutputFormat,
     pub submodules: Option<Submodules>,
@@ -57,6 +59,7 @@ pub fn show(
     mut progress: impl gix::NestedProgress + 'static,
     Options {
         ignored,
+        skip_ignored_directory_checks,
         format,
         output_format,
         submodules,
@@ -90,6 +93,7 @@ pub fn show(
     let mut iter = status
         .index_worktree_options_mut(|opts| {
             if let Some((opts, ignored)) = opts.dirwalk_options.as_mut().zip(ignored) {
+                opts.set_skip_ignored_directory_checks(skip_ignored_directory_checks);
                 opts.set_emit_ignored(Some(match ignored {
                     Ignored::Collapsed => gix::dir::walk::EmissionMode::CollapseDirectory,
                     Ignored::Matching => gix::dir::walk::EmissionMode::Matching,

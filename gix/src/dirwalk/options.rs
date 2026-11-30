@@ -15,6 +15,7 @@ impl Options {
             emit_tracked: false,
             emit_untracked: Default::default(),
             emit_empty_directories: false,
+            skip_ignored_directory_checks: false,
             classify_untracked_bare_repositories: false,
             emit_collapsed: None,
             empty_patterns_match_prefix: false,
@@ -35,6 +36,7 @@ impl From<Options> for gix_dir::walk::Options<'static> {
             emit_tracked: v.emit_tracked,
             emit_untracked: v.emit_untracked,
             emit_empty_directories: v.emit_empty_directories,
+            skip_ignored_directory_checks: v.skip_ignored_directory_checks,
             classify_untracked_bare_repositories: v.classify_untracked_bare_repositories,
             emit_collapsed: v.emit_collapsed,
             symlinks_to_directories_are_ignored_like_directories: v
@@ -130,6 +132,10 @@ impl Options {
     /// If `toggle` is `true`, also emit directories marked [`EmptyDirectory`](gix_dir::entry::Property::EmptyDirectory).
     /// In non-deletion walks, this includes collapsed untracked directories whose only untracked
     /// contents are empty directories. Those trees can also contain ignored files or directories.
+    /// With ignored output set to collapse in a non-deletion walk, `false` also checks ignored
+    /// subtrees for contents and suppresses summaries of empty trees.
+    /// See [`Self::skip_ignored_directory_checks()`] for the faster reporting mode.
+    /// Ignored repositories count as single entries when [`Self::recurse_repositories()`] is disabled.
     pub fn emit_empty_directories(mut self, toggle: bool) -> Self {
         self.emit_empty_directories = toggle;
         self
@@ -138,6 +144,27 @@ impl Options {
     /// Like [`emit_empty_directories()`](Self::emit_empty_directories), but only requires a mutably borrowed instance.
     pub fn set_emit_empty_directories(&mut self, toggle: bool) -> &mut Self {
         self.emit_empty_directories = toggle;
+        self
+    }
+
+    /// Assume skipped ignored directories contain entries when ignored output is collapsed and
+    /// empty directories are hidden. This avoids opening those directories for a content check,
+    /// and empty ignored trees can appear in the result. Defaults to `false`.
+    /// Pathspec-driven traversal and the rules for deletion walks still apply.
+    ///
+    /// If `d/` contains only an empty `d/empty/` and an ignored `d/cache/` with an empty `leaf/`,
+    /// a walk with both modes set to collapse and no pathspec suppresses the summary for `d/` by
+    /// default. Setting `toggle` to `true` can report `d/` as ignored. This saves a scan of `cache/`,
+    /// which would need to visit its entire subtree to establish that it is empty. A `d` pathspec
+    /// can still make the walk enter `cache/`.
+    pub fn skip_ignored_directory_checks(mut self, toggle: bool) -> Self {
+        self.skip_ignored_directory_checks = toggle;
+        self
+    }
+
+    /// Like [`skip_ignored_directory_checks()`](Self::skip_ignored_directory_checks), but mutates this instance.
+    pub fn set_skip_ignored_directory_checks(&mut self, toggle: bool) -> &mut Self {
+        self.skip_ignored_directory_checks = toggle;
         self
     }
 

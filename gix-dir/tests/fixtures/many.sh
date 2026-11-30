@@ -337,7 +337,14 @@ git init ignored-and-empty-pathspec
 
   # The pathspec d makes the walk inspect a leaf cache and a cache with an empty subtree.
   mkdir -p d/empty d/cache d/nested/empty d/nested/cache/leaf
-  git --no-optional-locks status --porcelain=v1 --untracked-files=normal --ignored=traditional -- d >.git/baseline-status-traditional
+
+  # The unfiltered walk also sees standalone ignored caches and parents with only ignored children.
+  mkdir -p cache/leaf only-ignored/cache/leaf with-content/cache/leaf
+  touch with-content/cache/leaf/file
+  git --no-optional-locks status --porcelain=v1 --untracked-files=normal --ignored=traditional -- d >.git/baseline-status-traditional-d
+  git --no-optional-locks status --porcelain=v1 --untracked-files=normal --ignored=traditional >.git/baseline-status-traditional
+  git --no-optional-locks status --porcelain=v1 --untracked-files=normal --ignored=traditional \
+    -- ':(exclude)with-content/cache/leaf/file' >.git/baseline-status-traditional-exclude-file
 )
 
 git init tracked-with-ignored-and-empty
@@ -350,6 +357,23 @@ git init tracked-with-ignored-and-empty
   # Keep d tracked in the index while the walk sees only ignored and empty entries inside it.
   rm d/tracked
   git --no-optional-locks status --porcelain=v1 --untracked-files=normal --ignored=traditional >.git/baseline-status-traditional
+)
+
+git init ignored-repository-and-empty
+(cd ignored-repository-and-empty
+  echo "cache/" > .gitignore
+  git add .gitignore && git commit -m "init"
+
+  # The nested repository has no worktree files, but Git counts it as an ignored entry.
+  mkdir -p d/empty d/cache/leaf
+  git init d/cache
+  git --no-optional-locks status --porcelain=v1 --untracked-files=normal --ignored=traditional -- d >.git/baseline-status-traditional
+
+  # An exclusion-only pathspec leaves the cache opaque. Its nested repository still counts as content.
+  mkdir -p opaque/cache/repo/leaf
+  git init opaque/cache/repo
+  git --no-optional-locks status --porcelain=v1 --untracked-files=normal --ignored=traditional \
+    -- ':(exclude)opaque/cache/repo/.git' >.git/baseline-status-traditional-exclude-metadata
 )
 
 mkdir complex-empty

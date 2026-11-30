@@ -73,6 +73,7 @@ pub struct Options {
     emit_tracked: bool,
     emit_untracked: EmissionMode,
     emit_empty_directories: bool,
+    skip_ignored_directory_checks: bool,
     classify_untracked_bare_repositories: bool,
     emit_collapsed: Option<CollapsedEntriesEmissionMode>,
     symlinks_to_directories_are_ignored_like_directories: bool,

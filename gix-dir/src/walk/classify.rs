@@ -136,7 +136,10 @@ pub fn path(
     filename_start_idx: usize,
     disk_kind: Option<entry::Kind>,
     on_demand_disk_kind: impl FnOnce() -> Option<entry::Kind>,
-    Options {
+    options: Options<'_>,
+    ctx: &mut Context<'_>,
+) -> Result<Outcome> {
+    let Options {
         ignore_case,
         recurse_repositories,
         emit_ignored,
@@ -145,9 +148,7 @@ pub fn path(
         symlinks_to_directories_are_ignored_like_directories,
         worktree_relative_worktree_dirs,
         ..
-    }: Options<'_>,
-    ctx: &mut Context<'_>,
-) -> Result<Outcome> {
+    } = options;
     let mut out = Outcome {
         status: entry::Status::Pruned,
         property: None,
@@ -275,13 +276,17 @@ pub fn path(
         .or_raise(|| message("Failed to update the excludes stack to see if a path is excluded"))?
     {
         if emit_ignored.is_some() {
+            let check_ignored_repository = kind == Some(entry::Kind::Directory)
+                && options.hide_empty_ignored_directories()
+                && (!options.skip_ignored_directory_checks || out.pathspec_match.is_none_or(|m| !m.should_ignore()));
             if matches!(
                 for_deletion,
                 Some(
                     ForDeletionMode::FindNonBareRepositoriesInIgnoredDirectories
                         | ForDeletionMode::FindRepositoriesInIgnoredDirectories
                 )
-            ) {
+            ) || check_ignored_repository
+            {
                 kind = maybe_upgrade_to_repository(
                     kind,
                     matches!(

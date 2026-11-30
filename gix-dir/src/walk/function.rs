@@ -17,8 +17,7 @@ use crate::{
 /// * `worktree_root` - the top-most root of the worktree, which must be a prefix to `root`.
 ///     - If [`Options::precompose_unicode`] is enabled, this path must be precomposed.
 ///     - The starting point of the traversal (traversal root) is calculated from by doing `worktree_root + pathspec.common_prefix()`.
-///     - Note that if the traversal root leading to this directory or it itself is excluded, it will be provided to [`Delegate::emit()`]
-///       without further traversal.
+///     - A skipped traversal root or its ignored ancestor is considered for emission as a single entry.
 ///     - If [`Options::precompose_unicode`] is enabled, all involved paths must be precomposed.
 ///     - Must be contained in `worktree_root`.
 /// * `ctx` - everything needed to classify the paths seen during the traversal.
@@ -96,20 +95,31 @@ pub fn walk(
                 root.display()
             );
         }
+        let mut entry_path = worktree_root.join(gix_path::from_bstr(buf.as_bstr())?);
         if options.precompose_unicode {
             buf = gix_path::into_bstr(gix_utils::str::precompose_path(gix_path::from_bstr(buf)?))?.into_owned();
         }
         if delegate.should_interrupt() {
             bail!(cancelled("Interrupted"));
         }
-        let _ = emit_entry(
-            Cow::Borrowed(buf.as_bstr()),
+        if let Some(root_info) = readdir::inspect_skipped_ignored_directory(
+            &mut entry_path,
+            &mut buf,
             root_info,
-            None,
             options,
+            &mut ctx,
             &mut out,
             delegate,
-        )?;
+        )? {
+            let _ = emit_entry(
+                Cow::Borrowed(buf.as_bstr()),
+                root_info,
+                None,
+                options,
+                &mut out,
+                delegate,
+            )?;
+        }
         if delegate.should_interrupt() {
             bail!(cancelled("Interrupted"));
         }
