@@ -13,7 +13,6 @@ include = ["/src/**/*", "/LICENSE-*"]
 
 [lib]
 doctest = false
-test = false
 
 [features]
 serde = ["dep:serde"]
