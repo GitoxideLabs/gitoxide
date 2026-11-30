@@ -391,182 +391,33 @@ mod reverse_hex {
 }
 
 #[cfg(feature = "serde")]
-mod serde_deserialize {
-    use serde::Deserialize as _;
-    use serde::de::{self, IntoDeserializer as _, value::Error as ValueError};
+#[test]
+fn serde_rejects_lengths_beyond_digest_and_preserves_short_prefixes() -> gix_error::TestResult {
+    use gix_hash::{Kind, ObjectId, Prefix};
 
-    use gix_hash::{ObjectId, Prefix};
+    for id_hex in [
+        #[cfg(feature = "sha1")]
+        "0123456789abcdef123456789abcdef123456789",
+        #[cfg(feature = "sha256")]
+        "0123456789abcdef123456789abcdef1234567890123456789abcdef12345678",
+    ] {
+        let id = ObjectId::from_hex(id_hex.as_bytes())?;
+        let max_len = id_hex.len();
+        let raw_prefix = |hex_len| serde_json::json!({ "bytes": id, "hex_len": hex_len });
+        let mut buf = Kind::hex_buf();
 
-    struct ObjectIdDeserializer(ObjectId);
-
-    impl<'de> de::Deserializer<'de> for ObjectIdDeserializer {
-        type Error = ValueError;
-
-        fn deserialize_any<V: de::Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Self::Error> {
-            Err(de::Error::custom("expected enum"))
-        }
-
-        fn deserialize_enum<V: de::Visitor<'de>>(
-            self,
-            _name: &'static str,
-            _variants: &'static [&'static str],
-            visitor: V,
-        ) -> Result<V::Value, Self::Error> {
-            visitor.visit_enum(self)
-        }
-
-        serde::forward_to_deserialize_any! {
-            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-            bytes byte_buf option unit unit_struct newtype_struct seq tuple
-            tuple_struct map struct identifier ignored_any
-        }
-    }
-
-    impl<'de> de::EnumAccess<'de> for ObjectIdDeserializer {
-        type Error = ValueError;
-        type Variant = Self;
-
-        fn variant_seed<V: de::DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self::Variant), Self::Error> {
-            let name = match self.0.kind() {
-                #[cfg(feature = "sha1")]
-                gix_hash::Kind::Sha1 => "Sha1",
-                #[cfg(feature = "sha256")]
-                gix_hash::Kind::Sha256 => "Sha256",
-                other => unreachable!("unsupported hash kind: {other:?}"),
-            };
-            let variant = seed.deserialize(name.into_deserializer())?;
-            Ok((variant, self))
-        }
-    }
-
-    impl<'de> de::VariantAccess<'de> for ObjectIdDeserializer {
-        type Error = ValueError;
-
-        fn unit_variant(self) -> Result<(), Self::Error> {
-            Err(de::Error::custom("expected newtype variant"))
-        }
-
-        fn newtype_variant_seed<T: de::DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, Self::Error> {
-            seed.deserialize(de::value::SeqDeserializer::new(self.0.as_slice().iter().copied()))
-        }
-
-        fn tuple_variant<V: de::Visitor<'de>>(self, _len: usize, _visitor: V) -> Result<V::Value, Self::Error> {
-            Err(de::Error::custom("expected newtype variant"))
-        }
-
-        fn struct_variant<V: de::Visitor<'de>>(
-            self,
-            _fields: &'static [&'static str],
-            _visitor: V,
-        ) -> Result<V::Value, Self::Error> {
-            Err(de::Error::custom("expected newtype variant"))
-        }
-    }
-
-    struct PrefixDeserializer {
-        bytes: ObjectId,
-        hex_len: usize,
-    }
-
-    struct PrefixMapAccess {
-        bytes: Option<ObjectId>,
-        hex_len: Option<usize>,
-        next_field: u8,
-    }
-
-    impl<'de> de::MapAccess<'de> for PrefixMapAccess {
-        type Error = ValueError;
-
-        fn next_key_seed<K: de::DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
-            match self.next_field {
-                0 => {
-                    self.next_field = 1;
-                    seed.deserialize("bytes".into_deserializer()).map(Some)
-                }
-                1 => {
-                    self.next_field = 2;
-                    seed.deserialize("hex_len".into_deserializer()).map(Some)
-                }
-                _ => Ok(None),
-            }
-        }
-
-        fn next_value_seed<V: de::DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
-            match self.next_field {
-                1 => seed.deserialize(ObjectIdDeserializer(self.bytes.take().expect("bytes field once"))),
-                2 => seed.deserialize(self.hex_len.take().expect("hex_len field once").into_deserializer()),
-                _ => Err(de::Error::custom("unexpected map field")),
-            }
-        }
-    }
-
-    impl<'de> de::Deserializer<'de> for PrefixDeserializer {
-        type Error = ValueError;
-
-        fn deserialize_any<V: de::Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Self::Error> {
-            Err(de::Error::custom("expected Prefix struct"))
-        }
-
-        fn deserialize_struct<V: de::Visitor<'de>>(
-            self,
-            name: &'static str,
-            _fields: &'static [&'static str],
-            visitor: V,
-        ) -> Result<V::Value, Self::Error> {
+        for hex_len in [0, 1, 3, 7, max_len] {
+            let prefix: Prefix = serde_json::from_value(raw_prefix(hex_len))?;
+            assert_eq!(prefix.hex_len(), hex_len, "deserialization preserves the length");
             assert_eq!(
-                name, "Prefix",
-                "deserialization must preserve the canonical Prefix struct name"
-            );
-            visitor.visit_map(PrefixMapAccess {
-                bytes: Some(self.bytes),
-                hex_len: Some(self.hex_len),
-                next_field: 0,
-            })
-        }
-
-        serde::forward_to_deserialize_any! {
-            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-            bytes byte_buf option unit unit_struct newtype_struct seq tuple
-            tuple_struct map enum identifier ignored_any
-        }
-    }
-
-    #[test]
-    fn rejects_lengths_beyond_digest_and_preserves_short_prefixes() -> gix_testtools::TestResult {
-        for id_hex in [
-            #[cfg(feature = "sha1")]
-            "0123456789abcdef123456789abcdef123456789",
-            #[cfg(feature = "sha256")]
-            "0123456789abcdef123456789abcdef1234567890123456789abcdef12345678",
-        ] {
-            let id = ObjectId::from_hex(id_hex.as_bytes())?;
-            let max_len = id.kind().len_in_hex();
-
-            for hex_len in [0, 1, 3, 7, max_len] {
-                let prefix = Prefix::deserialize(PrefixDeserializer { bytes: id, hex_len })?;
-                assert_eq!(
-                    prefix.hex_len(),
-                    hex_len,
-                    "deserialized prefix preserves valid hex_len {hex_len}"
-                );
-                let mut buf = gix_hash::Kind::hex_buf();
-                assert_eq!(
-                    prefix.hex_to_buf(&mut buf),
-                    &id_hex[..hex_len],
-                    "hex_to_buf outputs exactly {hex_len} digits for deserialized prefix"
-                );
-            }
-
-            let invalid = Prefix::deserialize(PrefixDeserializer {
-                bytes: id,
-                hex_len: max_len + 1,
-            });
-            assert!(
-                invalid.is_err(),
-                "deserialization must reject hex_len {} exceeding digest max {max_len}",
-                max_len + 1
+                prefix.hex_to_buf(&mut buf),
+                &id_hex[..hex_len],
+                "the deserialized prefix renders exactly {hex_len} digits"
             );
         }
-        Ok(())
+
+        serde_json::from_value::<Prefix>(raw_prefix(max_len + 1))
+            .expect_err("a prefix cannot be longer than its digest");
     }
+    Ok(())
 }

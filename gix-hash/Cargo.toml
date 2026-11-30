@@ -46,6 +46,7 @@ document-features = { version = "0.2.0", optional = true }
 insta = "1.46.3"
 gix-hash = { path = ".", features = ["unstable", "sha1", "sha256", "bstr"] }
 gix-testtools = { path = "../tests/tools", default-features = false }
+serde_json = "1.0.150"
 
 [package.metadata.docs.rs]
 all-features = true

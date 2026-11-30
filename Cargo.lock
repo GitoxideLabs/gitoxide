@@ -2038,6 +2038,7 @@ dependencies = [
  "gix-utils",
  "insta",
  "serde",
+ "serde_json",
  "sha1dc",
  "sha2",
 ]
