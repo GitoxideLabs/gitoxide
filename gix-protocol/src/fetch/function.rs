@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use gix_error::{Result, ResultExt, bail, message, validation};
-use gix_fs::SharedPermissions;
+use gix_fs::{FileStamp, SharedPermissions, Symlinks};
 use gix_utils::progress::DynNestedProgress;
 
 use crate::fetch::{
@@ -91,7 +91,11 @@ where
         arguments.use_include_tag();
     }
     let object_hash = super::refmap::init::extract_object_hash(&handshake.capabilities)?;
-    let (shallow_commits, mut shallow_lock) = add_shallow_args(
+    let ShallowState {
+        commits: shallow_commits,
+        lock: mut shallow_lock,
+        stamp: shallow_stamp,
+    } = add_shallow_args(
         &mut arguments,
         shallow,
         &shallow_file,
@@ -175,7 +179,13 @@ where
                         ));
                     }
                     UnrequestedShallowUpdates::Accept => {
-                        shallow_lock = acquire_shallow_lock(&shallow_file, shared_repository_permissions).map(Some)?;
+                        let lock = acquire_shallow_lock(&shallow_file, shared_repository_permissions)?;
+                        let current = FileStamp::at(&shallow_file, Symlinks::Follow)
+                            .or_raise(|| message("Could not recheck the 'shallow' file under lock"))?;
+                        if current != shallow_stamp {
+                            bail!(validation("The 'shallow' file changed during fetch negotiation"));
+                        }
+                        shallow_lock = Some(lock);
                     }
                     UnrequestedShallowUpdates::KeepLocal => {
                         let boundary_change = || {
@@ -286,20 +296,30 @@ fn acquire_shallow_lock(
     .or_raise(|| message("'shallow' file could not be locked in preparation for writing changes"))
 }
 
+struct ShallowState {
+    commits: Option<nonempty::NonEmpty<gix_hash::ObjectId>>,
+    lock: Option<gix_lock::File>,
+    stamp: Option<FileStamp>,
+}
+
 fn add_shallow_args(
     args: &mut Arguments,
     shallow: &Shallow,
     shallow_file: &std::path::Path,
     object_hash: gix_hash::Kind,
     shared_repository_permissions: SharedPermissions,
-) -> Result<(Option<nonempty::NonEmpty<gix_hash::ObjectId>>, Option<gix_lock::File>)> {
+) -> Result<ShallowState> {
     let expect_change = *shallow != Shallow::NoChange;
     let shallow_lock = expect_change
         .then(|| acquire_shallow_lock(shallow_file, shared_repository_permissions))
         .transpose()?;
 
-    let shallow_commits = gix_shallow::read(shallow_file, object_hash)
-        .or_raise(|| message("Could not read 'shallow' file to send current shallow boundary"))?;
+    let (shallow_commits, stamp) = match FileStamp::open(shallow_file, Symlinks::Follow)
+        .or_raise(|| message("Could not open 'shallow' file to send current shallow boundary"))?
+    {
+        Some((file, stamp)) => (gix_shallow::read_from(file, object_hash)?, Some(stamp)),
+        None => (None, None),
+    };
     if (shallow_commits.is_some() || expect_change) && !args.can_use_shallow() {
         // NOTE: if this is an issue, we can always unshallow the repo ourselves.
         bail!(validation(
@@ -333,7 +353,11 @@ fn add_shallow_args(
             }
         }
     }
-    Ok((shallow_commits, shallow_lock))
+    Ok(ShallowState {
+        commits: shallow_commits,
+        lock: shallow_lock,
+        stamp,
+    })
 }
 
 fn setup_remote_progress<'a>(
