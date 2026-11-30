@@ -111,7 +111,7 @@ impl Store {
                 let mut db_paths =
                     crate::alternate::resolve(objects_dir.clone(), &current_dir).map_err(super::error_to_io)?;
                 db_paths.insert(0, objects_dir.clone());
-                let num_slots = Store::collect_indices_and_mtime_sorted_by_size(db_paths, None, None)
+                let num_slots = Store::collect_indices_sorted_by_size(db_paths, None, None)
                     .map_err(super::error_to_io)?
                     .len();
 
