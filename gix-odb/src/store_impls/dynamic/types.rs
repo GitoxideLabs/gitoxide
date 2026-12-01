@@ -4,7 +4,6 @@ use std::{
         Arc,
         atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering},
     },
-    time::SystemTime,
 };
 
 use arc_swap::ArcSwap;
@@ -135,8 +134,6 @@ impl SlotMapIndex {
 pub(crate) struct OnDiskFile<T: Clone> {
     /// The last known path of the file
     path: Arc<PathBuf>,
-    /// the time the file was last modified
-    mtime: SystemTime,
     state: OnDiskFileState<T>,
 }
 
@@ -260,10 +257,10 @@ impl IndexAndPacks {
         }
     }
 
-    pub(crate) fn mtime(&self) -> SystemTime {
+    pub(crate) fn multi_index_checksum(&self) -> Option<gix_hash::ObjectId> {
         match self {
-            IndexAndPacks::Index(index) => index.index.mtime,
-            IndexAndPacks::MultiIndex(index) => index.multi_index.mtime,
+            IndexAndPacks::Index(_) => None,
+            IndexAndPacks::MultiIndex(bundle) => bundle.multi_index.loaded().map(|index| index.checksum()),
         }
     }
 
@@ -336,29 +333,26 @@ impl IndexAndPacks {
         }
     }
 
-    pub(crate) fn new_single(index_path: PathBuf, mtime: SystemTime) -> Self {
+    pub(crate) fn new_single(index_path: PathBuf) -> Self {
         let data_path = index_path.with_extension("pack");
         Self::Index(IndexFileBundle {
             index: OnDiskFile {
                 path: index_path.into(),
                 state: OnDiskFileState::Unloaded,
-                mtime,
             },
             data: OnDiskFile {
                 path: data_path.into(),
                 state: OnDiskFileState::Unloaded,
-                mtime,
             },
         })
     }
 
-    pub(crate) fn new_multi_from_open_file(multi_index: Arc<gix_pack::multi_index::File>, mtime: SystemTime) -> Self {
+    pub(crate) fn new_multi_from_open_file(multi_index: Arc<gix_pack::multi_index::File>) -> Self {
         let data = Self::index_names_to_pack_paths(&multi_index);
         Self::MultiIndex(MultiIndexFileBundle {
             multi_index: OnDiskFile {
                 path: Arc::new(multi_index.path().to_owned()),
                 state: OnDiskFileState::Loaded(multi_index),
-                mtime,
             },
             data,
         })
@@ -374,7 +368,6 @@ impl IndexAndPacks {
             .map(|idx| OnDiskFile {
                 path: parent_dir.join(idx.with_extension("pack")).into(),
                 state: OnDiskFileState::Unloaded,
-                mtime: SystemTime::UNIX_EPOCH,
             })
             .collect()
     }

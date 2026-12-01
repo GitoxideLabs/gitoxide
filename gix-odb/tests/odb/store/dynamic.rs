@@ -205,17 +205,17 @@ fn multi_index_access() -> gix_testtools::TestResult {
         handle.store_ref().metrics(),
         gix_odb::store::Metrics {
             num_handles: 1,
-            num_refreshes: 2 + 1 /*legit refresh with changes*/ + 1, /*a refresh attempt with no changes, causing 'contains()' to give up*/
+            num_refreshes: 3,
             open_reachable_indices: 1,
             known_reachable_indices: 1,
-            open_reachable_packs: 0,
+            open_reachable_packs: expected.packs,
             known_packs: expected.packs,
             unused_slots: 31,
             loose_dbs: 1,
             unreachable_indices: 0,
             unreachable_packs: 0
         },
-        "everything seems to remain as it was, even though we moved our multi-index to a new slot and removed the old one"
+        "touching an unchanged multi-pack index retains its slot and packs"
     );
 
     assert_eq!(handle.store_ref().structure()?.len(), 2);
@@ -261,11 +261,19 @@ fn multi_index_keep_open() -> gix_testtools::TestResult {
         .location_by_oid(&oid, &mut buf)?
         .expect("oid exists and is packed");
 
+    let midx_path = handle.store_ref().path().join("pack/multi-pack-index");
+    let modified = midx_path.metadata()?.modified()?;
+    gix_testtools::git(dir.path(), "commit --allow-empty -qm new-packed-commit")?;
+    let new_oid = gix_testtools::git(dir.path(), "rev-parse HEAD")?;
+    let new_oid = ObjectId::from_hex(new_oid.trim().as_bytes())?;
+    gix_testtools::git(dir.path(), "repack -d")?;
+    gix_testtools::git(dir.path(), "multi-pack-index write")?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&midx_path)?
+        .set_modified(modified)?;
+
     let non_existing_to_trigger_refresh = missing_id(&handle);
-    filetime::set_file_mtime(
-        handle.store_ref().path().join("pack/multi-pack-index"),
-        filetime::FileTime::now(),
-    )?;
     gix_object::Exists::exists(&handle, &non_existing_to_trigger_refresh);
 
     assert_eq!(
@@ -276,7 +284,7 @@ fn multi_index_keep_open() -> gix_testtools::TestResult {
             open_reachable_indices: 1,
             known_reachable_indices: 1,
             open_reachable_packs: 0, /*no pack is open anymore at least as seen from the index*/
-            known_packs: expected.packs,
+            known_packs: expected.packs + 1,
             unused_slots: 30,
             loose_dbs: 1,
             unreachable_indices: 1,
@@ -288,6 +296,10 @@ fn multi_index_keep_open() -> gix_testtools::TestResult {
     assert!(
         gix_odb::pack::Find::entry_by_location(&stable_handle, &location).is_some(),
         "the entry can still be found even though the location is invalid"
+    );
+    assert!(
+        handle.exists(&new_oid),
+        "a replacement multi-pack index with the same mtime exposes its new pack"
     );
     assert_eq!(handle.store_ref().structure()?.len(), 2);
     Ok(())

@@ -61,16 +61,10 @@ fn packed_reference_iteration_reuses_name_storage() -> TestResult {
 fn loose_reference_iteration_reuses_directory_storage() -> TestResult {
     let repo = open_fixture("make_many_loose_refs.sh", ".")?;
     let prefix = "refs/heads/loose/";
-    // The first ref warms directory 000. Measure what std needs to list the remaining siblings.
-    let mut directory_allocations = 0;
-    for group in 1..10 {
+    let mut directory_allocations = count_directory_allocations(&repo.git_dir().join(prefix))?;
+    for group in 0..10 {
         let path = repo.git_dir().join(format!("{prefix}{group:03}"));
-        let before = ALLOCATIONS.get();
-        for entry in std::fs::read_dir(path)? {
-            let entry = entry?;
-            std::hint::black_box((entry.file_type()?, entry.file_name()));
-        }
-        directory_allocations += ALLOCATIONS.get().wrapping_sub(before);
+        directory_allocations += count_directory_allocations(&path)?;
     }
     check_reference_iteration(&repo, prefix, "refs/heads/loose/000/000", 1_000, directory_allocations)
 }
@@ -78,13 +72,25 @@ fn loose_reference_iteration_reuses_directory_storage() -> TestResult {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn loose_symbolic_reference_iteration_reuses_target_storage() -> TestResult {
+    let repo = open_fixture("make_many_loose_refs.sh", ".")?;
+    let prefix = "refs/heads/symbolic/";
     check_reference_iteration(
-        &open_fixture("make_many_loose_refs.sh", ".")?,
-        "refs/heads/symbolic/",
+        &repo,
+        prefix,
         "refs/heads/symbolic/0000",
         100,
-        0,
+        count_directory_allocations(&repo.git_dir().join(prefix))?,
     )
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn count_directory_allocations(path: &std::path::Path) -> TestResult<usize> {
+    let before = ALLOCATIONS.get();
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        std::hint::black_box((entry.file_type()?, entry.file_name()));
+    }
+    Ok(ALLOCATIONS.get().wrapping_sub(before))
 }
 
 fn check_reference_iteration(
@@ -94,8 +100,15 @@ fn check_reference_iteration(
     expected_count: usize,
     directory_allocations: usize,
 ) -> TestResult {
+    let before = ALLOCATIONS.get();
     let platform = repo.references()?;
     let mut refs = platform.prefixed(prefix)?;
+    let construction_allocations = ALLOCATIONS.get().wrapping_sub(before);
+    // Allow growth of the path, directory, and snapshot buffers beyond std's directory reads.
+    assert!(
+        construction_allocations <= directory_allocations + 64,
+        "iterator construction made {construction_allocations} allocations with {directory_allocations} needed to list the directories"
+    );
     let first = refs.next().expect("the prefix contains references")?;
     assert_eq!(first.name().as_bstr(), first_name, "the smallest matching ref is first");
     let mut previous = first.name().as_bstr().to_vec();
@@ -115,9 +128,9 @@ fn check_reference_iteration(
     }
     let allocations = ALLOCATIONS.get().wrapping_sub(before);
     assert_eq!(count, expected_count, "the prefix matches every generated reference");
-    assert!(
-        allocations <= directory_allocations,
-        "the scan made {allocations} allocations, exceeding the {directory_allocations} used to list the remaining directories"
+    assert_eq!(
+        allocations, 0,
+        "iteration reuses the first reference's name and target buffers"
     );
     Ok(())
 }

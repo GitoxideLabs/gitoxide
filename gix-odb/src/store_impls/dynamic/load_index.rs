@@ -7,10 +7,9 @@ use std::{
         Arc,
         atomic::{AtomicU16, Ordering},
     },
-    time::SystemTime,
 };
 
-use gix_error::{ErrorExt, Message, OptionExt, Result, ResultExt, bail};
+use gix_error::{ErrorExt, Message, OptionExt, Result, bail};
 
 use crate::store::{IndexCtx, RefreshMode, handle, types};
 
@@ -254,7 +253,7 @@ impl super::Store {
             Arc::clone(&index.loose_dbs)
         };
 
-        let indices_by_modification_time = Self::collect_indices_and_mtime_sorted_by_size(
+        let indices_by_size = Self::collect_indices_sorted_by_size(
             db_paths,
             index.slot_indices.len().into(),
             self.use_multi_pack_index.then_some(self.object_hash),
@@ -270,25 +269,26 @@ impl super::Store {
 
         let mut new_slot_map_indices = Vec::new(); // these indices into the slot map still exist there/didn't change
         let mut index_paths_to_add = if was_uninitialized {
-            VecDeque::with_capacity(indices_by_modification_time.len())
+            VecDeque::with_capacity(indices_by_size.len())
         } else {
             Default::default()
         };
 
         // Figure out this number based on what we see while handling the existing indices
         let mut num_loaded_indices = 0;
-        for (index_info, mtime) in indices_by_modification_time.into_iter().map(|(a, b, _)| (a, b)) {
+        for index_info in indices_by_size.into_iter().map(|(index_info, _size)| index_info) {
             match idx_by_index_path.remove(index_info.path()) {
                 Some(slot_idx) => {
                     let slot = &index.files[slot_idx];
                     let files_guard = slot.files.load();
                     let files =
                         Option::as_ref(&files_guard).expect("slot is set or we wouldn't know it points to this file");
-                    if index_info.is_multi_index() && files.mtime() != mtime {
+                    if index_info.is_multi_index() && files.multi_index_checksum() != index_info.multi_index_checksum()
+                    {
                         // we have a changed multi-pack index. We can't just change the existing slot as it may alter slot indices
                         // that are currently available. Instead, we have to move what's there into a new slot, along with the changes,
                         // and later free the slot or dispose of the index in the slot (like we do for removed/missing files).
-                        index_paths_to_add.push_back((index_info, mtime, Some(slot_idx)));
+                        index_paths_to_add.push_back((index_info, Some(slot_idx)));
                         // If the current slot is loaded, the soon-to-be copied multi-index path will be loaded as well.
                         if files.index_is_loaded() {
                             num_loaded_indices += 1;
@@ -297,13 +297,13 @@ impl super::Store {
                         // packs and indices are immutable, so no need to check modification times. Unchanged multi-pack indices also
                         // are handled like this just to be sure they are in the desired state. For these, the only way this could happen
                         // is if somebody deletes and then puts back
-                        if Self::assure_slot_matches_index(&write, slot, index_info, mtime, index.generation) {
+                        if Self::assure_slot_matches_index(&write, slot, index_info, index.generation) {
                             num_loaded_indices += 1;
                         }
                         new_slot_map_indices.push(slot_idx);
                     }
                 }
-                None => index_paths_to_add.push_back((index_info, mtime, None)),
+                None => index_paths_to_add.push_back((index_info, None)),
             }
         }
         let needs_stable_indices = self.maintain_stable_indices(&write);
@@ -313,7 +313,7 @@ impl super::Store {
         let mut num_indices_checked = 0;
         let mut needs_generation_change = false;
         let mut slot_indices_to_remove: Vec<_> = idx_by_index_path.into_values().collect();
-        while let Some((mut index_info, mtime, move_from_slot_idx)) = index_paths_to_add.pop_front() {
+        while let Some((mut index_info, move_from_slot_idx)) = index_paths_to_add.pop_front() {
             'increment_slot_index: loop {
                 if num_indices_checked == files.len() {
                     let needed = index_paths_to_add.len() + 1; // include the index just popped off
@@ -345,14 +345,8 @@ impl super::Store {
                             // don't try to move onto ourselves
                             continue 'increment_slot_index;
                         }
-                        match Self::try_set_index_slot(
-                            &write,
-                            slot,
-                            index_info,
-                            mtime,
-                            index.generation,
-                            needs_stable_indices,
-                        ) {
+                        match Self::try_set_index_slot(&write, slot, index_info, index.generation, needs_stable_indices)
+                        {
                             Ok(dest_was_empty) => {
                                 slot_indices_to_remove.push(move_from_slot_idx);
                                 new_slot_map_indices.push(slot_index);
@@ -366,14 +360,8 @@ impl super::Store {
                         }
                     }
                     None => {
-                        match Self::try_set_index_slot(
-                            &write,
-                            slot,
-                            index_info,
-                            mtime,
-                            index.generation,
-                            needs_stable_indices,
-                        ) {
+                        match Self::try_set_index_slot(&write, slot, index_info, index.generation, needs_stable_indices)
+                        {
                             Ok(dest_was_empty) => {
                                 new_slot_map_indices.push(slot_index);
                                 if !dest_was_empty {
@@ -469,12 +457,12 @@ impl super::Store {
     /// Read failures include [metadata](gix_error::Error::metadata()) `path` (native directory or index path). Multi-pack
     /// capacity failures
     /// also include `actual` and `limit` (unsigned pack counts).
-    pub(crate) fn collect_indices_and_mtime_sorted_by_size(
+    pub(crate) fn collect_indices_sorted_by_size(
         db_paths: Vec<PathBuf>,
         initial_capacity: Option<usize>,
         multi_pack_index_object_hash: Option<gix_hash::Kind>,
-    ) -> Result<Vec<(Either, SystemTime, u64)>> {
-        let mut indices_by_modification_time = Vec::with_capacity(initial_capacity.unwrap_or_default());
+    ) -> Result<Vec<(Either, u64)>> {
+        let mut indices_by_size = Vec::with_capacity(initial_capacity.unwrap_or_default());
         for db_path in db_paths {
             let packs = db_path.join("pack");
             let entries = match std::fs::read_dir(&packs) {
@@ -493,24 +481,19 @@ impl super::Store {
                     (ext == Some(OsStr::new("idx")) && p.with_extension("pack").is_file())
                         || (multi_pack_index_object_hash.is_some() && ext.is_none() && is_multipack_index(p))
                 })
-                .map(|(p, md)| {
-                    let mtime = md.modified().or_raise(|| {
-                        Message::new("Could not read index modification time").with("path", p.as_path())
-                    })?;
-                    Ok((p, mtime, md.len()))
-                })
-                .collect::<Result<Vec<_>>>()?;
+                .map(|(p, md)| (p, md.len()))
+                .collect::<Vec<_>>();
 
             let multi_index_info = multi_pack_index_object_hash
                 .and_then(|hash| {
-                    indices.iter().find_map(|(p, a, b)| {
+                    indices.iter().find_map(|(p, size)| {
                         is_multipack_index(p)
                             .then(|| {
                                 // we always open the multi-pack here to be able to remove indices
                                 gix_pack::multi_index::File::at(p)
                                     .ok()
                                     .filter(|midx| midx.object_hash() == hash)
-                                    .map(|midx| (midx, *a, *b))
+                                    .map(|midx| (midx, *size))
                             })
                             .flatten()
                             .map(|t| {
@@ -527,24 +510,24 @@ impl super::Store {
                     })
                 })
                 .transpose()?;
-            if let Some((multi_index, mtime, flen)) = multi_index_info {
+            if let Some((multi_index, flen)) = multi_index_info {
                 let index_names_in_multi_index: Vec<_> = multi_index.index_names().iter().map(AsRef::as_ref).collect();
-                let mut indices_not_in_multi_index: Vec<(Either, _, _)> = indices
+                let mut indices_not_in_multi_index: Vec<(Either, _)> = indices
                     .into_iter()
-                    .filter_map(|(path, a, b)| {
+                    .filter_map(|(path, size)| {
                         (path != multi_index.path()
                             && !index_names_in_multi_index
                                 .contains(&Path::new(path.file_name().expect("file name present"))))
-                        .then_some((Either::IndexPath(path), a, b))
+                        .then_some((Either::IndexPath(path), size))
                     })
                     .collect();
-                indices_not_in_multi_index.insert(0, (Either::MultiIndexFile(Arc::new(multi_index)), mtime, flen));
-                indices_by_modification_time.extend(indices_not_in_multi_index);
+                indices_not_in_multi_index.insert(0, (Either::MultiIndexFile(Arc::new(multi_index)), flen));
+                indices_by_size.extend(indices_not_in_multi_index);
             } else {
-                indices_by_modification_time.extend(
+                indices_by_size.extend(
                     indices
                         .into_iter()
-                        .filter_map(|(p, a, b)| (!is_multipack_index(&p)).then_some((Either::IndexPath(p), a, b))),
+                        .filter_map(|(p, size)| (!is_multipack_index(&p)).then_some((Either::IndexPath(p), size))),
                 );
             }
         }
@@ -556,8 +539,8 @@ impl super::Store {
         //       repositories. Different algorithms should be provided, like newest packs first, and possibly a mix of both
         //       with big packs first, then sorting by recency for smaller packs.
         //       We also want to implement `fetch.unpackLimit` to alleviate this issue a little.
-        indices_by_modification_time.sort_by(|l, r| l.2.cmp(&r.2).reverse());
-        Ok(indices_by_modification_time)
+        indices_by_size.sort_by(|l, r| l.1.cmp(&r.1).reverse());
+        Ok(indices_by_size)
     }
 
     /// returns `Ok(dest_slot_was_empty)` if the copy could happen because dest-slot was actually free or disposable.
@@ -565,7 +548,6 @@ impl super::Store {
         lock: &parking_lot::MutexGuard<'_, ()>,
         dest_slot: &MutableIndexAndPack,
         index_info: Either,
-        mtime: SystemTime,
         current_generation: Generation,
         needs_stable_indices: bool,
     ) -> std::result::Result<bool, Either> {
@@ -597,7 +579,7 @@ impl super::Store {
                 (true, current_generation)
             }
         };
-        Self::set_slot_to_index(lock, dest_slot, index_info, mtime, generation);
+        Self::set_slot_to_index(lock, dest_slot, index_info, generation);
         Ok(dest_slot_was_empty)
     }
 
@@ -605,7 +587,6 @@ impl super::Store {
         _lock: &parking_lot::MutexGuard<'_, ()>,
         slot: &MutableIndexAndPack,
         index_info: Either,
-        mtime: SystemTime,
         generation: Generation,
     ) {
         let _lock = slot.write.lock();
@@ -616,7 +597,7 @@ impl super::Store {
         // If not, they would fail unable to load a pack or index they need, but that's preferred over returning wrong objects.
         // Safety: can't race as we hold the lock, have to set the generation beforehand to help avoid others to observe the value.
         slot.generation.store(generation, Ordering::SeqCst);
-        *files_mut = Some(index_info.into_index_and_packs(mtime));
+        *files_mut = Some(index_info.into_index_and_packs());
         slot.files.store(files);
     }
 
@@ -625,7 +606,6 @@ impl super::Store {
         _lock: &parking_lot::MutexGuard<'_, ()>,
         slot: &MutableIndexAndPack,
         index_info: Either,
-        mtime: SystemTime,
         current_generation: Generation,
     ) -> bool {
         match Option::as_ref(&slot.files.load()) {
@@ -645,11 +625,6 @@ impl super::Store {
                         .as_mut()
                         .expect("BUG: cannot change from something to nothing, would be race");
                     files_mut.put_back();
-                    debug_assert_eq!(
-                        files_mut.mtime(),
-                        mtime,
-                        "BUG: we can only put back files that didn't obviously change"
-                    );
                     // Safety: can't race as we hold the lock, must be set before replacing the data.
                     // NOTE that we don't change the generation as it's still the very same index we talk about, it doesn't change
                     // identity.
@@ -751,10 +726,17 @@ impl Either {
         }
     }
 
-    fn into_index_and_packs(self, mtime: SystemTime) -> IndexAndPacks {
+    fn into_index_and_packs(self) -> IndexAndPacks {
         match self {
-            Either::IndexPath(path) => IndexAndPacks::new_single(path, mtime),
-            Either::MultiIndexFile(file) => IndexAndPacks::new_multi_from_open_file(file, mtime),
+            Either::IndexPath(path) => IndexAndPacks::new_single(path),
+            Either::MultiIndexFile(file) => IndexAndPacks::new_multi_from_open_file(file),
+        }
+    }
+
+    fn multi_index_checksum(&self) -> Option<gix_hash::ObjectId> {
+        match self {
+            Either::IndexPath(_) => None,
+            Either::MultiIndexFile(file) => Some(file.checksum()),
         }
     }
 

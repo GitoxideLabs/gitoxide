@@ -311,7 +311,7 @@ impl crate::Repository {
     /// Return a platform for iterating references.
     ///
     /// Common kinds of iteration are [all](crate::reference::iter::Platform::all()) or [prefixed](crate::reference::iter::Platform::prefixed())
-    /// references.
+    /// references. Errors loading the `packed-refs` snapshot are returned when creating the iterator, not the platform.
     /// Dropping references as they are processed lets the repository reuse their name and symbolic target buffers for subsequent items.
     ///
     /// # Examples

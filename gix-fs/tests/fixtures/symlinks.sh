@@ -9,3 +9,7 @@ ln -s file link
 printf "contents" >removed-file
 ln -s removed-file dangling-link
 rm removed-file
+
+# A directory link at .gitmodules must be ignored by the no-follow stamp probe.
+mkdir directory
+ln -s directory .gitmodules

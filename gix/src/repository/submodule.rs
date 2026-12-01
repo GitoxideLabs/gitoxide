@@ -17,16 +17,19 @@ impl Repository {
             Some(path) => path,
             None => return Ok(None),
         };
-        let mut file = match gix_fs::open_read_only_no_follow(&path) {
-            Ok(FileOrSymlink::File(file)) => file,
-            Ok(FileOrSymlink::Symlink) => return Ok(None),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err.and_raise(message("Could not open '.gitmodules' file"))),
-        };
+        match gix_fs::open_read_only_no_follow(&path) {
+            Ok(FileOrSymlink::File(file)) => self.read_modules_file(file, path).map(Some),
+            Ok(FileOrSymlink::Symlink) => Ok(None),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.and_raise(message("Could not open '.gitmodules' file"))),
+        }
+    }
+
+    fn read_modules_file(&self, mut file: std::fs::File, path: std::path::PathBuf) -> Result<gix_submodule::File> {
         let mut buf = Vec::new();
         file.read_to_end(&mut buf)
             .or_raise(|| message("Could not read '.gitmodules' file"))?;
-        Ok(Some(self.modules_from_bytes(&buf, Some(path))?))
+        self.modules_from_bytes(&buf, Some(path))
     }
 
     /// Return a shared [`.gitmodules` file](submodule::File) which is updated automatically if the in-memory snapshot
@@ -39,13 +42,13 @@ impl Repository {
     ///
     /// Note that git configuration is also contributing to the result based on the current snapshot.
     pub fn modules(&self) -> Result<Option<submodule::ModulesSnapshot>> {
-        match self.modules.recent_snapshot(
-            || {
-                self.modules_path()
-                    .and_then(|path| path.metadata().and_then(|m| m.modified()).ok())
-            },
-            || self.open_modules_file(),
-        )? {
+        let worktree_modules = match self.modules_path() {
+            Some(path) => self.modules.recent_snapshot(&path, gix_fs::Symlinks::Ignore, |file| {
+                self.read_modules_file(file, path.clone()).map(Some)
+            })?,
+            None => None,
+        };
+        match worktree_modules {
             Some(m) => Ok(Some(m)),
             None => {
                 let id = match self.try_index()?.and_then(|index| {

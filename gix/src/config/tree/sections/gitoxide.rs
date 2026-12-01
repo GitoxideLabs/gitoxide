@@ -137,6 +137,7 @@ mod subsections {
         pub const SHALLOW_FILE: keys::Path = keys::Path::new_path("shallowFile", &Gitoxide::CORE)
             .with_default(b"shallow")
             .with_environment_override("GIT_SHALLOW_FILE")
+            .with_note("Overrides the shallow boundary for read-only operations. Repository fetch does not support this override.")
             .with_deviation(
                 "relative file paths will always be made relative to the git-common-dir, whereas `git` keeps them as is.",
             );

@@ -1,31 +1,33 @@
-// TODO: tests
-use std::ops::Deref;
+use std::{
+    fs::{self, File, Metadata},
+    io,
+    ops::Deref,
+    path::Path,
+    time::SystemTime,
+};
+
+use gix_error::{Message, Result, ResultExt};
 
 use gix_parallel::{MutableOnDemand, OwnShared, get_mut, get_ref};
 
-/// A structure holding enough information to reload a value if its on-disk representation changes as determined by its modified time.
+/// A snapshot of a value and, for a file-backed value, the metadata of the handle used to read it.
 #[gix_macros::unstable(since = "2023-04-13")]
 #[derive(Debug)]
 pub struct FileSnapshot<T: std::fmt::Debug> {
     value: T,
-    modified: std::time::SystemTime,
+    stamp: Option<FileStamp>,
 }
 
 /// Lifecycle
 impl<T: std::fmt::Debug> FileSnapshot<T> {
-    /// A way for users to create 'fake' snapshot from `value` that isn't actually linked to a file on disk.
-    ///
-    /// This is useful if there are alternative ways of obtaining the contained instance as fallback to trying
-    /// to read it from disk.
+    /// Create a snapshot for `value`, which was obtained without reading a file.
     pub fn new(value: T) -> Self {
-        FileSnapshot {
-            value,
-            modified: std::time::UNIX_EPOCH,
-        }
+        FileSnapshot { value, stamp: None }
     }
 }
 
 impl<T: std::fmt::Debug> From<T> for FileSnapshot<T> {
+    /// Store `value` in a snapshot without a file stamp.
     fn from(value: T) -> Self {
         FileSnapshot::new(value)
     }
@@ -35,13 +37,13 @@ impl<T: Clone + std::fmt::Debug> Clone for FileSnapshot<T> {
     fn clone(&self) -> Self {
         Self {
             value: self.value.clone(),
-            modified: self.modified,
+            stamp: self.stamp,
         }
     }
 }
 
 impl<T: Clone + std::fmt::Debug> FileSnapshot<T> {
-    /// Return the contained instance if nobody else is holding it, or clone it otherwise.
+    /// Consume the shared snapshot, returning its value if this is the only owner or cloning it otherwise.
     pub fn into_owned_or_cloned(self: OwnShared<Self>) -> T {
         match OwnShared::try_unwrap(self) {
             Ok(this) => this.value,
@@ -59,8 +61,14 @@ pub type SharedFileSnapshot<T> = OwnShared<FileSnapshot<T>>;
 /// Note that the resource itself is behind another [`OwnShared`] to allow it to be used without holding any kind of lock, hence
 /// without blocking updates while it is used.
 #[gix_macros::unstable(since = "2023-04-13")]
-#[derive(Debug, Default)]
-pub struct SharedFileSnapshotMut<T: std::fmt::Debug>(pub MutableOnDemand<Option<SharedFileSnapshot<T>>>);
+#[derive(Debug)]
+pub struct SharedFileSnapshotMut<T: std::fmt::Debug>(MutableOnDemand<Option<SharedFileSnapshot<T>>>);
+
+impl<T: std::fmt::Debug> Default for SharedFileSnapshotMut<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl<T: std::fmt::Debug> Deref for FileSnapshot<T> {
     type Target = T;
@@ -76,91 +84,254 @@ impl<T: std::fmt::Debug> std::ops::DerefMut for FileSnapshot<T> {
     }
 }
 
-impl<T: std::fmt::Debug> Deref for SharedFileSnapshotMut<T> {
-    type Target = MutableOnDemand<Option<SharedFileSnapshot<T>>>;
+/// Policy for symlinks in the final component of a file path.
+#[gix_macros::unstable(since = "2026-11-30")]
+#[derive(Debug, Clone, Copy)]
+pub enum Symlinks {
+    /// Access the file pointed to by a symlink.
+    Follow,
+    /// Treat the symlink as absent, using the guarantees of [`crate::open_read_only_no_follow()`].
+    Ignore,
+}
 
-    fn deref(&self) -> &Self::Target {
-        &self.0
+/// Metadata for checking whether a file has changed or been replaced.
+///
+/// The comparison includes the file's size, timestamps and, where available, its filesystem identity.
+/// Filesystems with limited metadata or timestamp resolution may report the same stamp for different contents.
+#[gix_macros::unstable(since = "2026-11-30")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64),
+    #[cfg(windows)]
+    identity: Option<(u64, u64)>,
+    #[cfg(unix)]
+    changed: (i64, i64),
+    #[cfg(not(unix))]
+    created: Option<SystemTime>,
+}
+
+impl FileStamp {
+    /// Get the stamp for the file at `path` without reading its contents.
+    ///
+    /// `symlinks` controls whether to follow or ignore a symlink in the final component of `path`.
+    /// A missing file or an ignored symlink, including one to a directory, yields `Ok(None)`.
+    /// Present paths must refer to regular files.
+    pub fn at(path: &Path, symlinks: Symlinks) -> io::Result<Option<Self>> {
+        Self::probe(path, symlinks)?
+            .map(|stamp| stamp.ok_or_else(regular_file_required))
+            .transpose()
+    }
+
+    // An outer `None` means absence. An inner `None` means a present character device.
+    fn probe(path: &Path, symlinks: Symlinks) -> io::Result<Option<Option<Self>>> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            let mut options = fs::OpenOptions::new();
+            if matches!(symlinks, Symlinks::Ignore) {
+                // Directory reparse points need backup semantics even for metadata access.
+                const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+                options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | crate::file::FILE_FLAG_OPEN_REPARSE_POINT);
+            }
+            // Query attributes and identity without requesting permission to read data.
+            return match options.access_mode(0).open(path) {
+                Ok(file) => {
+                    let metadata = file.metadata()?;
+                    if matches!(symlinks, Symlinks::Ignore) && metadata.is_symlink() {
+                        return Ok(None);
+                    }
+                    Self::from_metadata(&metadata, Some(&file)).map(Some)
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(err),
+            };
+        }
+        #[cfg(not(windows))]
+        {
+            let metadata = match symlinks {
+                Symlinks::Follow => fs::metadata(path),
+                Symlinks::Ignore => fs::symlink_metadata(path),
+            };
+            match metadata {
+                Ok(metadata) if matches!(symlinks, Symlinks::Ignore) && metadata.is_symlink() => Ok(None),
+                Ok(metadata) => Self::from_metadata(&metadata, None).map(Some),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(err),
+            }
+        }
+    }
+
+    /// Open the file at `path` for reading and capture its stamp from the same handle before reading its contents.
+    ///
+    /// `symlinks` controls whether to follow or ignore a symlink in the final component of `path`.
+    /// A missing file or an ignored symlink yields `Ok(None)`.
+    /// Present paths must refer to regular files.
+    pub fn open(path: &Path, symlinks: Symlinks) -> io::Result<Option<(File, Self)>> {
+        Self::open_with_optional_stamp(path, symlinks)?
+            .map(|(file, stamp)| Ok((file, stamp.ok_or_else(regular_file_required)?)))
+            .transpose()
+    }
+
+    /// Like [`Self::open()`], but also allow reading Unix character devices.
+    /// A present character device returns its open handle with no stamp.
+    pub fn open_with_optional_stamp(path: &Path, symlinks: Symlinks) -> io::Result<Option<(File, Option<Self>)>> {
+        let file = match symlinks {
+            Symlinks::Follow => File::open(path).map(crate::FileOrSymlink::File),
+            Symlinks::Ignore => crate::open_read_only_no_follow(path),
+        };
+        match file {
+            Ok(crate::FileOrSymlink::File(file)) => {
+                let stamp = Self::from_metadata(&file.metadata()?, Some(&file))?;
+                Ok(Some((file, stamp)))
+            }
+            Ok(crate::FileOrSymlink::Symlink) => Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Build a stamp for a regular file or return `None` for a character device. On Windows, use `_file`, if provided,
+    /// to query the filesystem identity of that same file.
+    fn from_metadata(metadata: &Metadata, _file: Option<&File>) -> io::Result<Option<Self>> {
+        #[cfg(unix)]
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+        if !metadata.is_file() {
+            #[cfg(unix)]
+            if metadata.file_type().is_char_device() {
+                return Ok(None);
+            }
+            return Err(regular_file_required());
+        }
+        Ok(Some(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            identity: (metadata.dev(), metadata.ino()),
+            #[cfg(windows)]
+            identity: _file
+                .and_then(|file| winapi_util::file::information(file).ok())
+                .and_then(|info| (info.file_index() != 0).then(|| (info.volume_serial_number(), info.file_index()))),
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+            #[cfg(not(unix))]
+            created: metadata.created().ok(),
+        }))
     }
 }
 
+fn regular_file_required() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "expected a regular file")
+}
+
 impl<T: std::fmt::Debug> SharedFileSnapshotMut<T> {
-    /// Create a new instance of this type.
-    ///
-    /// Useful in case `Default::default()` isn't working for some reason.
+    /// Create an empty snapshot cache.
     pub fn new() -> Self {
         SharedFileSnapshotMut(MutableOnDemand::new(None))
     }
 
-    /// Refresh `state` forcefully by re-`open`ing the resource. Note that `open()` returns `None` if the resource isn't
-    /// present on disk, and that it's critical that the modified time is obtained _before_ opening the resource.
-    pub fn force_refresh<E>(
+    /// Reload the file at `path` under exclusive cache access, even if its stamp is unchanged.
+    ///
+    /// `symlinks` controls whether to follow or ignore a symlink in the final component of `path`.
+    /// Once the file is open and its stamp is captured, `read` receives the handle and returns the value to cache.
+    /// A missing file, an ignored symlink, or `Ok(None)` from `read` clears the cache.
+    /// I/O and `read` errors are propagated and preserve the previous snapshot.
+    pub fn force_refresh(
         &self,
-        open: impl FnOnce() -> Result<Option<(std::time::SystemTime, T)>, E>,
-    ) -> Result<(), E> {
+        path: &Path,
+        symlinks: Symlinks,
+        read: impl FnOnce(File) -> Result<Option<T>>,
+    ) -> Result {
         let mut state = get_mut(&self.0);
-        *state = open()?.map(|(modified, value)| OwnShared::new(FileSnapshot { value, modified }));
+        *state = Self::load(path, symlinks, false, read)?;
         Ok(())
     }
 
-    /// Assure that the resource in `state` is up-to-date by comparing the `current_modification_time` with the one we know in `state`
-    /// and by acting accordingly.
-    /// Returns the potentially updated/reloaded resource if it is still present on disk, which then represents a snapshot that is up-to-date
-    /// in that very moment, or `None` if the underlying file doesn't exist.
+    /// Reuse the cached snapshot while its stamp matches the file at `path`.
     ///
-    /// Note that even though this is racy, each time a request is made there is a chance to see the actual state.
-    pub fn recent_snapshot<E>(
+    /// `symlinks` controls whether to follow or ignore a symlink in the final component of `path`.
+    /// If the cache needs updating, recheck the file under exclusive cache access. If a fresh value is still needed,
+    /// open the file, capture its stamp, and pass the handle to `read` to obtain the new value.
+    /// A missing file, an ignored symlink, or `Ok(None)` from `read` leaves the cache empty.
+    /// I/O and `read` errors are propagated and preserve the previous snapshot.
+    pub fn recent_snapshot(
         &self,
-        mut current_modification_time: impl FnMut() -> Option<std::time::SystemTime>,
-        open: impl FnOnce() -> Result<Option<T>, E>,
-    ) -> Result<Option<SharedFileSnapshot<T>>, E> {
-        let state = get_ref(self);
-        let recent_modification = current_modification_time();
-        let buffer = match (&*state, recent_modification) {
-            (None, None) => (*state).clone(),
-            (Some(_), None) => {
-                drop(state);
-                let mut state = get_mut(self);
-                *state = None;
-                (*state).clone()
-            }
-            (Some(snapshot), Some(modified_time)) => {
-                if snapshot.modified < modified_time {
-                    drop(state);
-                    let mut state = get_mut(self);
+        path: &Path,
+        symlinks: Symlinks,
+        read: impl FnOnce(File) -> Result<Option<T>>,
+    ) -> Result<Option<SharedFileSnapshot<T>>> {
+        self.recent_snapshot_impl(path, symlinks, false, read)
+    }
 
-                    if let (Some(_snapshot), Some(modified_time)) = (&*state, current_modification_time()) {
-                        *state = open()?.map(|value| {
-                            OwnShared::new(FileSnapshot {
-                                value,
-                                modified: modified_time,
-                            })
-                        });
-                    }
+    /// Like [`Self::recent_snapshot()`], but also allow reading Unix character devices.
+    /// Character devices are reread on every lookup because they have no stamp.
+    pub fn recent_snapshot_with_unstamped_reads(
+        &self,
+        path: &Path,
+        symlinks: Symlinks,
+        read: impl FnOnce(File) -> Result<Option<T>>,
+    ) -> Result<Option<SharedFileSnapshot<T>>> {
+        self.recent_snapshot_impl(path, symlinks, true, read)
+    }
 
-                    (*state).clone()
-                } else {
-                    // Note that this relies on sub-section precision or else is a race when the packed file was just changed.
-                    // It's nothing we can know though, so… up to the caller unfortunately.
-                    Some(snapshot.clone())
-                }
-            }
-            (None, Some(_modified_time)) => {
-                drop(state);
-                let mut state = get_mut(self);
-                // Still in the same situation? If so, load the buffer. This compensates for the trampling herd
-                // during lazy-loading at the expense of another mtime check.
-                if let (None, Some(modified_time)) = (&*state, current_modification_time()) {
-                    *state = open()?.map(|value| {
-                        OwnShared::new(FileSnapshot {
-                            value,
-                            modified: modified_time,
-                        })
-                    });
-                }
-                (*state).clone()
-            }
+    fn recent_snapshot_impl(
+        &self,
+        path: &Path,
+        symlinks: Symlinks,
+        allow_unstamped_reads: bool,
+        read: impl FnOnce(File) -> Result<Option<T>>,
+    ) -> Result<Option<SharedFileSnapshot<T>>> {
+        let observe = || {
+            let result = if allow_unstamped_reads {
+                FileStamp::probe(path, symlinks)
+            } else {
+                FileStamp::at(path, symlinks).map(|stamp| stamp.map(Some))
+            };
+            result.or_raise(|| Message::new("Could not check the cached file").with("path", path))
         };
-        Ok(buffer)
+        let state = get_ref(&self.0);
+        let current = observe()?;
+        let current_stamp = current.flatten();
+        if match &*state {
+            Some(snapshot) => current_stamp.is_some() && snapshot.stamp == current_stamp,
+            None => current.is_none(),
+        } {
+            return Ok(state.clone());
+        }
+        drop(state);
+
+        let mut state = get_mut(&self.0);
+        match observe()? {
+            None => *state = None,
+            Some(Some(stamp)) if state.as_ref().is_some_and(|snapshot| snapshot.stamp == Some(stamp)) => {}
+            Some(_) => *state = Self::load(path, symlinks, allow_unstamped_reads, read)?,
+        }
+        Ok(state.clone())
+    }
+
+    /// Open the file at `path` using the `symlinks` policy for its final component.
+    /// Pass the handle to `read` to obtain the value, or return `Ok(None)` if the file is absent
+    /// or `read` treats it as absent.
+    fn load(
+        path: &Path,
+        symlinks: Symlinks,
+        allow_unstamped_reads: bool,
+        read: impl FnOnce(File) -> Result<Option<T>>,
+    ) -> Result<Option<SharedFileSnapshot<T>>> {
+        let opened = if allow_unstamped_reads {
+            FileStamp::open_with_optional_stamp(path, symlinks)
+        } else {
+            FileStamp::open(path, symlinks).map(|opened| opened.map(|(file, stamp)| (file, Some(stamp))))
+        };
+        let Some((file, stamp)) =
+            opened.or_raise(|| Message::new("Could not open the cached file").with("path", path))?
+        else {
+            return Ok(None);
+        };
+        Ok(read(file)?.map(|value| OwnShared::new(FileSnapshot { value, stamp })))
     }
 }

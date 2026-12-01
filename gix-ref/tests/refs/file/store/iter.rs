@@ -434,6 +434,67 @@ fn overlay_iter() -> gix_testtools::TestResult {
 }
 
 #[test]
+fn overlay_iter_survives_refs_packed_and_deleted_while_iterating() -> gix_testtools::TestResult {
+    use gix_ref::Target::*;
+
+    let (dir, store) = crate::file::store_writable("make_ref_repository.sh")?;
+    let main_id = store.find("main")?.target;
+    gix_testtools::git(dir.path(), "branch z/topic")?;
+    gix_testtools::git(dir.path(), "symbolic-ref refs/heads/z/keep refs/heads/main")?;
+    let platform = store.iter()?;
+    let prefix = b"refs/heads/".try_into()?;
+    let mut iter = platform.prefixed(prefix)?;
+    let first = iter.next().expect("refs/heads/ has loose refs")?;
+    assert_eq!(
+        first.name.as_bstr(),
+        "refs/heads/A",
+        "the first ref is read before its siblings are packed"
+    );
+
+    gix_testtools::git(dir.path(), "pack-refs --all --prune")?;
+    gix_testtools::git(dir.path(), "update-ref -d refs/heads/d1")?;
+    assert!(
+        store.git_dir().join("refs/heads/z/keep").is_file(),
+        "the symbolic ref keeps the nested directory present during pruning"
+    );
+    assert!(
+        !store.git_dir().join("refs/heads/z/topic").exists(),
+        "the nested branch moved to packed-refs"
+    );
+
+    let rest = iter
+        .map(|r| r.map(|r| (r.name.as_bstr().to_owned(), r.target)))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert_eq!(
+        rest,
+        vec![
+            (b"refs/heads/d1".as_bstr().to_owned(), main_id.clone()),
+            (b"refs/heads/dt1".as_bstr().to_owned(), main_id.clone()),
+            (b"refs/heads/main".into(), main_id.clone()),
+            (
+                "refs/heads/multi-link-target1".into(),
+                Symbolic("refs/tags/multi-link-target2".try_into()?),
+            ),
+            ("refs/heads/z/keep".into(), Symbolic("refs/heads/main".try_into()?)),
+            ("refs/heads/z/topic".into(), main_id),
+        ],
+        "the iterator retains the loose snapshot it took before packing and deletion"
+    );
+
+    let git_refs = gix_testtools::git(dir.path(), "for-each-ref --format=%(refname) refs/heads/")?;
+    let current_refs = platform
+        .prefixed(prefix)?
+        .map(|r| r.map(|r| r.name.to_string()))
+        .collect::<gix_error::Result<Vec<_>>>()?;
+    assert_eq!(
+        current_refs,
+        git_refs.lines().collect::<Vec<_>>(),
+        "a new iterator on the same platform sees the packed branches and the deletion"
+    );
+    Ok(())
+}
+
+#[test]
 fn overlay_iter_reproduce_1850() -> gix_testtools::TestResult {
     let store = store_at("make_repo_for_1850_repro.sh")?;
     let ref_names = store

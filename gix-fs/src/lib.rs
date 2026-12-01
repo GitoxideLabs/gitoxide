@@ -121,7 +121,7 @@ pub(crate) use file::{FileOrSymlink, open_options_no_follow, open_read_only_no_f
 #[cfg_attr(not(feature = "unstable"), allow(dead_code))]
 mod snapshot;
 #[cfg(feature = "unstable")]
-pub use snapshot::{FileSnapshot, SharedFileSnapshot, SharedFileSnapshotMut};
+pub use snapshot::{FileSnapshot, FileStamp, SharedFileSnapshot, SharedFileSnapshotMut, Symlinks};
 #[cfg(not(feature = "unstable"))]
 #[allow(unused_imports)]
 pub(crate) use snapshot::{FileSnapshot, SharedFileSnapshot, SharedFileSnapshotMut};

@@ -1,6 +1,6 @@
 use gix_error::{ErrorExt, Message, Result, corruption};
 
-use gix_object::bstr::{BString, ByteSlice};
+use gix_object::bstr::{BStr, BString, ByteSlice};
 
 use crate::store_impl::{packed, packed::decode};
 
@@ -21,12 +21,21 @@ impl packed::Buffer {
     /// Header failures include [metadata](gix_error::Error::metadata()) `input` (bytes), the first selected line without
     /// its newline.
     pub fn iter_prefixed(&self, prefix: BString) -> Result<packed::Iter<'_>> {
-        let first_record_with_prefix = self.binary_search_by(prefix.as_bstr()).unwrap_or_else(|(_, pos)| pos);
-        packed::Iter::new_with_prefix(
-            &self.as_ref()[first_record_with_prefix..],
-            self.object_hash,
-            Some(prefix),
-        )
+        Ok(packed::Iter {
+            data: self.as_ref(),
+            object_hash: self.object_hash,
+            cursor: self.iter_cursor(Some(prefix.as_bstr()))?,
+            prefix: Some(prefix),
+        })
+    }
+
+    pub(crate) fn iter_cursor(&self, prefix: Option<&BStr>) -> Result<Cursor> {
+        let offset = prefix.map_or(0, |prefix| self.binary_search_by(prefix).unwrap_or_else(|(_, pos)| pos));
+        Cursor::new(self.as_ref(), offset)
+    }
+
+    pub(crate) fn next_at(&self, cursor: &mut Cursor, prefix: Option<&BStr>) -> Option<Result<packed::Reference<'_>>> {
+        cursor.next(self.as_ref(), self.object_hash, prefix)
     }
 }
 
@@ -36,29 +45,64 @@ impl<'a> Iterator for packed::Iter<'a> {
     /// Decode failures include [metadata](gix_error::Error::metadata()) `line` (one-based line number within this
     /// iterator's input) and `input` (line bytes).
     fn next(&mut self) -> Option<Self::Item> {
-        if self.cursor.is_empty() {
+        self.cursor.next(
+            self.data,
+            self.object_hash,
+            self.prefix.as_ref().map(|prefix| prefix.as_bstr()),
+        )
+    }
+}
+
+/// The iteration position is independent of the backing buffer so an iterator can own its snapshot.
+pub(crate) struct Cursor {
+    offset: usize,
+    current_line: usize,
+}
+
+impl Cursor {
+    fn new(data: &[u8], mut offset: usize) -> Result<Self> {
+        let mut current_line = 1;
+        let mut input = &data[offset..];
+        if input.first() == Some(&b'#') {
+            let start = input;
+            decode::header(&mut input).map_err(|()| {
+                corruption("Invalid packed reference header")
+                    .with_input(start.lines().next().unwrap_or(start))
+                    .raise()
+            })?;
+            offset += start.len() - input.len();
+            current_line += 1;
+        }
+        Ok(Self { offset, current_line })
+    }
+
+    fn next<'a>(
+        &mut self,
+        data: &'a [u8],
+        object_hash: gix_hash::Kind,
+        prefix: Option<&BStr>,
+    ) -> Option<Result<packed::Reference<'a>>> {
+        let start = &data[self.offset..];
+        if start.is_empty() {
             return None;
         }
 
-        let start = self.cursor;
-        match decode::reference(&mut self.cursor, self.object_hash) {
+        let mut input = start;
+        match decode::reference(&mut input, object_hash) {
             Ok(reference) => {
+                self.offset += start.len() - input.len();
                 self.current_line += 1 + usize::from(reference.object.is_some());
-                if let Some(ref prefix) = self.prefix
-                    && !reference.name.as_bstr().starts_with_str(prefix)
-                {
-                    self.cursor = &[];
+                if prefix.is_some_and(|prefix| !reference.name.as_bstr().starts_with_str(prefix)) {
+                    self.offset = data.len();
                     return None;
                 }
                 Some(Ok(reference))
             }
             Err(err) => {
-                self.cursor = start;
-                let (failed_line, next_cursor) = self
-                    .cursor
+                let (failed_line, next) = start
                     .find_byte(b'\n')
-                    .map_or((self.cursor, &[][..]), |pos| self.cursor.split_at(pos + 1));
-                self.cursor = next_cursor;
+                    .map_or((start, &[][..]), |pos| start.split_at(pos + 1));
+                self.offset += start.len() - next.len();
                 let line_number = self.current_line;
                 self.current_line += 1;
 
@@ -78,56 +122,20 @@ impl<'a> packed::Iter<'a> {
     /// Header failures include [metadata](gix_error::Error::metadata()) `input` (bytes), the first line without its
     /// newline.
     pub fn new(packed: &'a [u8], object_hash: gix_hash::Kind) -> Result<Self> {
-        Self::new_with_prefix(packed, object_hash, None)
-    }
-
-    /// Returns an iterator whose references will only match `prefix`.
-    ///
-    /// It assumes that the underlying `packed` buffer is indeed sorted and parses object ids as `object_hash`.
-    /// Header failures include [metadata](gix_error::Error::metadata()) `input` (bytes), the first line without its
-    /// newline.
-    pub(in crate::store_impl::packed) fn new_with_prefix(
-        packed: &'a [u8],
-        object_hash: gix_hash::Kind,
-        prefix: Option<BString>,
-    ) -> Result<Self> {
-        if packed.is_empty() {
-            Ok(packed::Iter {
-                cursor: packed,
-                object_hash,
-                prefix,
-                current_line: 1,
-            })
-        } else if packed[0] == b'#' {
-            let mut input = packed;
-            decode::header(&mut input).map_err(|()| {
-                corruption("Invalid packed reference header")
-                    .with_input(packed.lines().next().unwrap_or(packed))
-                    .raise()
-            })?;
-            let refs = input;
-            Ok(packed::Iter {
-                cursor: refs,
-                object_hash,
-                prefix,
-                current_line: 2,
-            })
-        } else {
-            Ok(packed::Iter {
-                cursor: packed,
-                object_hash,
-                prefix,
-                current_line: 1,
-            })
-        }
+        Ok(packed::Iter {
+            data: packed,
+            object_hash,
+            cursor: Cursor::new(packed, 0)?,
+            prefix: None,
+        })
     }
 
     /// Like [`Iterator::next()`], but also return the record's raw bytes, including its optional peeled line and line endings.
     pub(in crate::store_impl::packed) fn next_with_record(
         &mut self,
     ) -> Option<Result<(packed::Reference<'a>, &'a [u8])>> {
-        let start = self.cursor;
+        let start = self.cursor.offset;
         let item = self.next()?;
-        Some(item.map(|reference| (reference, &start[..start.len() - self.cursor.len()])))
+        Some(item.map(|reference| (reference, &self.data[start..self.cursor.offset])))
     }
 }

@@ -20,6 +20,10 @@ name = "threaded"
 path = "tests/threaded.rs"
 required-features = ["gix-parallel/parallel"]
 
+[[bench]]
+name = "iteration"
+harness = false
+
 [features]
 ## Enable support for the SHA-1 hash by enabling the respective feature in the `gix-hash` crate.
 sha1 = ["gix-hash/sha1"]
@@ -50,6 +54,7 @@ memmap2 = "0.9.11"
 document-features = { version = "0.2.1", optional = true }
 
 [dev-dependencies]
+criterion = "0.8.2"
 gix-fs = { path = "../gix-fs", features = ["unstable"] }
 gix-lock = { path = "../gix-lock", features = ["unstable"] }
 gix-testtools = { path = "../tests/tools", default-features = false, features = ["sha1", "sha256"] }
@@ -67,6 +72,7 @@ features = ["sha1", "document-features", "serde"]
 
 [package.metadata.qa]
 tests = [
+    { args = ["--no-default-features", "--test", "refs"] },
     { args = ["--all-features", "--features", "gix-parallel/parallel"], env = { GIX_TEST_FIXTURE_HASH = "sha1" } },
     { args = ["--all-features", "--features", "gix-parallel/parallel"], env = { GIX_TEST_FIXTURE_HASH = "sha256" } },
 ]

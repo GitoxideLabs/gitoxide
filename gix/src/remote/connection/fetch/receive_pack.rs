@@ -70,6 +70,7 @@ where
     /// ### Configuration
     ///
     /// - `gitoxide.userAgent` is read to obtain the application user agent for git servers and for HTTP servers as well.
+    /// - A `gitoxide.core.shallowFile` or `GIT_SHALLOW_FILE` override is not supported, even if the fetch would not update the boundary.
     ///
     #[gix_protocol::bisync::bisync]
     pub async fn receive<P>(self, progress: P, should_interrupt: &(dyn Fn() -> bool + Sync)) -> Result<Outcome>
@@ -100,6 +101,12 @@ where
         P: gix_utils::progress::NestedProgress,
         P::SubProgress: 'static,
     {
+        if repo.shallow_file_override().is_some() {
+            bail!(gix_error::unsupported(
+                "Fetching with a shallow-file override is not supported; unset GIT_SHALLOW_FILE or gitoxide.core.shallowFile"
+            ));
+        }
+
         let ref_map = &self.ref_map;
         if ref_map.is_missing_required_mapping() {
             let mut specs = ref_map.refspecs.clone();
@@ -126,7 +133,6 @@ where
             );
         }
 
-        let shallow_file = repo.shallow_file()?;
         let reject_shallow = Clone::REJECT_SHALLOW
             .enrich_error(
                 repo.config
@@ -137,7 +143,7 @@ where
             .unwrap_or(false);
         let fetch_options = gix_protocol::fetch::Options {
             shared_repository_permissions: repo.config.shared_repository_permissions,
-            shallow_file,
+            shallow_file: repo.common_dir().join("shallow"),
             shallow: &self.shallow,
             tags: con.remote.fetch_tags,
             unrequested_shallow_updates: if reject_shallow {

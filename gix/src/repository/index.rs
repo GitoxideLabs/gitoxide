@@ -27,6 +27,11 @@ impl crate::Repository {
     /// # Ok(()) }
     /// ```
     pub fn open_index(&self) -> Result<gix_index::File> {
+        let (skip_hash, options) = self.index_options()?;
+        gix_index::File::at(self.index_path(), self.object_hash(), skip_hash, options)
+    }
+
+    fn index_options(&self) -> Result<(bool, gix_index::decode::Options)> {
         let thread_limit = self
             .config
             .resolved
@@ -43,18 +48,14 @@ impl crate::Repository {
             .with_lenient_default(self.config.lenient_config)?
             .unwrap_or_default();
 
-        let index = gix_index::File::at(
-            self.index_path(),
-            self.object_hash(),
+        Ok((
             skip_hash,
             gix_index::decode::Options {
                 thread_limit,
                 min_extension_block_in_bytes_for_threading: 0,
                 expected_checksum: None,
             },
-        )?;
-
-        Ok(index)
+        ))
     }
 
     /// Return a shared worktree index which is updated automatically if the in-memory snapshot has become stale as the underlying file
@@ -116,23 +117,11 @@ impl crate::Repository {
     ///
     /// The index file is shared across all clones of this repository.
     pub fn try_index(&self) -> Result<Option<worktree::Index>> {
-        self.index.recent_snapshot(
-            || self.index_path().metadata().and_then(|m| m.modified()).ok(),
-            || {
-                self.open_index().map(Some).or_else(|err| {
-                    if err
-                        .downcast_any_ref::<gix_index::file::init::OpenError>()
-                        .is_some_and(|err| {
-                            err.path == self.index_path() && err.source.kind() == std::io::ErrorKind::NotFound
-                        })
-                    {
-                        Ok(None)
-                    } else {
-                        Err(err)
-                    }
-                })
-            },
-        )
+        let path = self.index_path();
+        self.index.recent_snapshot(&path, gix_fs::Symlinks::Follow, |file| {
+            let (skip_hash, options) = self.index_options()?;
+            gix_index::File::from_file(file, path.clone(), self.object_hash(), skip_hash, options).map(Some)
+        })
     }
 
     /// Open the persisted worktree index or generate it from the current `HEAD^{tree}` to live in-memory only.
