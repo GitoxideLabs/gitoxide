@@ -136,7 +136,8 @@ where
                     }
                 }
                 _ => {
-                    if self.inserted_entries_length_in_bytes != 0 {
+                    // Size changes may cancel each other out, so their sum can be zero even though entries have moved.
+                    if !self.inserted_entry_length_at_offset.is_empty() {
                         if let Header::OfsDelta { base_distance } = entry.header {
                             // We have to find the new distance based on the previous distance to the base, using the absolute
                             // pack offset computed from it as stored in `base_pack_offset`.

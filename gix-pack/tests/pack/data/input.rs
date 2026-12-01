@@ -337,4 +337,40 @@ mod lookup_ref_delta_objects {
             "doubling the upper bound must saturate"
         );
     }
+
+    #[test]
+    fn ofs_deltas_are_adjusted_if_size_changes_cancel_each_other_out() -> gix_error::TestResult {
+        let hash_kind = gix_testtools::object_hash();
+        let ref_delta = entry(delta_ref(hash_kind.null()), D_A);
+        let ofs_delta = entry(delta_ofs(ref_delta.bytes_in_pack()), D_B);
+        let mut input = compute_offsets(vec![ref_delta, ofs_delta]);
+        for entry in &mut input {
+            entry.pack_offset += gix_pack::data::header::SIZE as u64;
+        }
+
+        // Stored uncompressed, this base adds as many bytes as are saved by turning its ref-delta into an offset delta.
+        let base_data = match hash_kind {
+            #[cfg(feature = "sha1")]
+            gix_hash::Kind::Sha1 => b"1234567".as_slice(),
+            #[cfg(feature = "sha256")]
+            gix_hash::Kind::Sha256 => b"123456789012345678".as_slice(),
+            _ => unreachable!("unsupported hash kind: {hash_kind:?}"),
+        };
+        let calls = AtomicUsize::default();
+        let db = FindData::new(base_data, &calls);
+        let actual = LookupRefDeltaObjectsIter::new(into_results_iter(input.clone()), &db, gix_zlib::Compression::NONE)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        assert_eq!(actual.len(), 3, "external base was inserted before its delta");
+        assert_eq!(
+            actual[2].pack_offset, input[1].pack_offset,
+            "the last entry does not move as the size changes before it cancel each other out"
+        );
+        assert_eq!(
+            actual[2].pack_offset - extract_delta_offset(actual[2].header),
+            actual[1].pack_offset,
+            "the offset delta must still target the rewritten delta rather than the inserted base"
+        );
+        Ok(())
+    }
 }
