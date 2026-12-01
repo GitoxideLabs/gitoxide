@@ -641,6 +641,42 @@ mod blocking_and_async_io {
     #[bisync::bisync]
     #[cfg_attr(feature = "blocking-network-client", test)]
     #[cfg_attr(feature = "async-network-client-async-std", async_std::test)]
+    async fn ordinary_fetch_rejects_a_shallow_file_override() -> TestResult {
+        #[cfg(feature = "blocking-network-client")]
+        if gix_testtools::run_in_isolated_process()? {
+            return Ok(());
+        }
+        let daemon = spawn_git_daemon_if_async(repo_path("clone-as-base-with-changes"))?;
+        let (mut repo, _tmp) = try_repo_rw("two-origins")?;
+        for path in [
+            "alternate-shallow",
+            #[cfg(unix)]
+            "/dev/null",
+        ] {
+            repo.config_snapshot_mut()
+                .set_value(&gix::config::tree::gitoxide::Core::SHALLOW_FILE, path)?;
+            let err = into_daemon_remote_if_async(repo.find_remote("changes-on-top-of-origin")?, daemon.as_ref(), None)
+                .connect(Fetch)
+                .await?
+                .prepare_fetch(progress::Discard, Default::default())
+                .await?
+                .receive(progress::Discard, &|| false)
+                .await
+                .map(|_| ())
+                .expect_err("even a fetch that doesn't request a shallow change rejects the override");
+            assert!(err.is_unsupported(), "{path}: an override is unsupported in fetch");
+            assert_eq!(
+                err.to_string(),
+                "Fetching with a shallow-file override is not supported; unset GIT_SHALLOW_FILE or gitoxide.core.shallowFile",
+                "{path}: the error explains how to proceed"
+            );
+        }
+        Ok(())
+    }
+
+    #[bisync::bisync]
+    #[cfg_attr(feature = "blocking-network-client", test)]
+    #[cfg_attr(feature = "async-network-client-async-std", async_std::test)]
     async fn ordinary_fetch_requires_local_history_at_remote_shallow_boundaries() -> TestResult {
         #[cfg(feature = "blocking-network-client")]
         if gix_testtools::run_in_isolated_process()? {

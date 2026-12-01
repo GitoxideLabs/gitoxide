@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use crate::{
     Repository, Result,
+    bstr::BString,
     config::tree::{Key, gitoxide},
 };
 
@@ -39,10 +40,14 @@ impl Repository {
     /// Return an error if the configured path cannot be represented natively.
     pub fn shallow_file(&self) -> Result<PathBuf> {
         let shallow_name = self
-            .config
-            .resolved
-            .string_filter(gitoxide::Core::SHALLOW_FILE, &mut self.filter_config_section())
+            .shallow_file_override()
             .unwrap_or_else(|| gitoxide::Core::SHALLOW_FILE.default_value_or_panic().into());
         Ok(self.common_dir().join(gix_path::from_bstr(shallow_name)?))
+    }
+
+    pub(crate) fn shallow_file_override(&self) -> Option<BString> {
+        self.config
+            .resolved
+            .string_filter(gitoxide::Core::SHALLOW_FILE, &mut self.filter_config_section())
     }
 }
