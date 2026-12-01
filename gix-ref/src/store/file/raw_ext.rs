@@ -38,6 +38,8 @@ pub trait ReferenceExt: Sealed {
     /// This is useful to learn where this reference is ultimately pointing to after following all symbolic
     /// refs and all annotated tags to the first non-tag object.
     ///
+    /// Peeling a symbolic ref uses `objects` to apply the finder's replacement settings.
+    ///
     /// Note that this method mutates `self` in place if it does not already point to a
     /// non-symbolic object.
     fn peel_to_id(&mut self, store: &file::Store, objects: &dyn gix_object::Find) -> Result<ObjectId>;
@@ -155,7 +157,10 @@ impl ReferenceExt for Reference {
                 Ok(peeled)
             }
             None => {
-                let mut object_id = self.follow_to_object_packed(store, packed)?;
+                let resolved = self.follow_to_object_packed(store, packed);
+                // The packed peel may reflect different object replacements.
+                self.peeled = None;
+                let mut object_id = resolved?;
                 buf.clear();
                 let peeled_id = loop {
                     let gix_object::Data {

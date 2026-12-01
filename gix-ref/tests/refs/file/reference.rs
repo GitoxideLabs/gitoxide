@@ -92,45 +92,23 @@ mod peel {
     }
 
     #[test]
-    fn packed_refs_whose_header_promises_peeled_objects_need_no_object_lookup() -> gix_testtools::TestResult {
-        let unannotated = ["refs/heads/main", "refs/remotes/origin/main", "refs/tags/light"];
-        for (repo, known_peeled) in [
-            ("fully-peeled", &unannotated[..]),
-            ("peeled", &["refs/tags/light"][..]),
-            ("no-header", &[][..]),
-        ] {
+    fn packed_tags_without_a_peeled_id_use_the_object_finder() -> gix_testtools::TestResult {
+        for repo in ["fully-peeled", "peeled", "no-header"] {
             let store = file::named_store_at("make_packed_refs_with_peel_traits.sh", repo)?;
             let commit_id = store.find("refs/heads/main")?.target.into_id();
-            let mut tag = store.find("refs/tags/annotated")?;
-            assert_eq!(
-                tag.peel_to_id(&store, &gix_object::find::Never)?,
-                commit_id,
-                "{repo}: an annotated tag peels by the object recorded below it, whatever the header"
-            );
-            for name in unannotated {
-                let mut r = store.find(name)?;
-                let peeled = r.peel_to_id(&store, &gix_object::find::Never);
-                if known_peeled.contains(&name) {
-                    assert_eq!(
-                        peeled?, commit_id,
-                        "{repo}: the header promises {name} isn't an annotated tag, so it peels to its target without a lookup"
-                    );
-                } else {
-                    assert!(
-                        peeled.is_err(),
-                        "{repo}: {name} could be an annotated tag, so peeling looks up its object, which isn't there"
-                    );
-                }
-            }
-            for r in store.iter()?.all()? {
-                let r = r?;
-                if let Some(name) = unannotated.iter().find(|n| r.name.as_bstr() == **n) {
-                    assert_eq!(
-                        r.peeled.is_some(),
-                        known_peeled.contains(name),
-                        "{repo}: iterated, {name} is known to be peeled as when found"
-                    );
-                }
+            let odb = file::odb_at(store.git_dir().join("objects"))?;
+            let found = store.find("refs/tags/annotated")?;
+            let iterated = store
+                .iter()?
+                .prefixed(b"refs/tags/".try_into()?)?
+                .next()
+                .expect("the only tag is packed")?;
+            for (source, mut tag) in [("lookup", found), ("iteration", iterated)] {
+                assert_eq!(
+                    tag.peel_to_id(&store, &odb)?,
+                    commit_id,
+                    "{repo}: {source} peels the annotated tag through the object finder"
+                );
             }
         }
         Ok(())
@@ -203,11 +181,20 @@ mod peel {
         for packed in [None, Some("packed")] {
             let store = file::store_at_with_args("make_multi_hop_ref.sh", packed)?;
             let odb = crate::file::odb_at(store.git_dir().join("objects"))?;
-            let mut r: Reference = store.find("multi-hop")?;
-            r.peel_to_id(&store, &odb)?;
 
+            let mut r: Reference = store.find("multi-hop")?;
             let commit_id = hex_to_id("134385f6d781b7e97062102c6a483440bfda2a03");
+            assert_eq!(
+                r.peel_to_id(&store, &odb)?,
+                commit_id,
+                "{packed:?}: peeling walks the resolved tag chain to the commit"
+            );
             assert_eq!(r.peeled, Some(commit_id));
+            assert_eq!(
+                r.target.try_id(),
+                Some(commit_id.as_ref()),
+                "peeling updates the resolved reference to point to the commit"
+            );
 
             let mut buf = Vec::new();
             let obj = odb.find(&commit_id, &mut buf)?;
@@ -226,6 +213,72 @@ mod peel {
             let other_tag_id =
                 r.follow_to_object_packed(&store, store.cached_packed_buffer()?.as_ref().map(|p| &***p))?;
             assert_eq!(other_tag_id, tag_id, "it can follow with multiple hops as well");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn symbolic_refs_peel_with_the_finders_replacement_settings() -> gix_testtools::TestResult {
+        for (mode, packed_with_replacement) in [("replaced", false), ("packed-with-replacement", true)] {
+            let store = file::store_at_with_args("make_multi_hop_ref.sh", [mode])?;
+            let baseline = |name| -> gix_testtools::TestResult<gix_hash::ObjectId> {
+                let hex = std::fs::read_to_string(store.git_dir().with_file_name(name))?;
+                Ok(gix_hash::ObjectId::from_hex(hex.trim().as_bytes())?)
+            };
+            let original_commit_id = baseline("original-peeled")?;
+            let replaced_commit_id = baseline("replaced-peeled")?;
+            assert_ne!(
+                original_commit_id, replaced_commit_id,
+                "the replacement changes the peel"
+            );
+
+            let tag = store.find("refs/tags/dt2")?;
+            let packed_commit_id = if packed_with_replacement {
+                replaced_commit_id
+            } else {
+                original_commit_id
+            };
+            assert_eq!(
+                tag.peeled,
+                Some(packed_commit_id),
+                "{mode}: the packed peel reflects the replacement settings at packing time"
+            );
+
+            let tag_id = tag.target.into_id();
+            let replacement_tag_id = store.find("refs/tags/replacement")?.target.into_id();
+            let open_odb = |replacement: Option<gix_hash::ObjectId>| {
+                gix_odb::at_opts(
+                    store.git_dir().join("objects"),
+                    tag_id.kind(),
+                    replacement.map(|id| (tag_id, id)),
+                    Default::default(),
+                )
+            };
+            for (replacement, ignore, expected_commit_id) in [
+                (Some(replacement_tag_id), false, replaced_commit_id),
+                (Some(replacement_tag_id), true, original_commit_id),
+                (None, false, original_commit_id),
+            ] {
+                let mut odb = open_odb(replacement)?;
+                odb.ignore_replacements = ignore;
+                assert_eq!(
+                    store.find("refs/multi-hop")?.peel_to_id(&store, &odb)?,
+                    expected_commit_id,
+                    "{mode}: peeling agrees with Git for {replacement:?} and ignore_replacements={ignore}"
+                );
+            }
+
+            let odb = open_odb(Some(tag_id.kind().null()))?;
+            let mut alias = store.find("refs/multi-hop")?;
+            for _ in 0..2 {
+                let err = alias
+                    .peel_to_id(&store, &odb)
+                    .expect_err("the replacement object is missing");
+                assert!(
+                    err.is_not_found(),
+                    "{mode}: the packed peel cannot hide a missing replacement"
+                );
+            }
         }
         Ok(())
     }

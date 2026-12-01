@@ -3,12 +3,12 @@ use gix_object::bstr::{BStr, ByteSlice};
 
 use crate::{parse, store_impl::packed};
 
-/// Which refs the `packed-refs` file records the peeled object of, if they have one.
+/// Which refs the `packed-refs` header claims have a peeled ID recorded when peelable.
 ///
 /// Ordered by strength: each promises what the one before it does, and more.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Peeled {
-    /// No promise: a ref without a peeled object may still be an annotated tag.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Peeled {
+    /// No declared coverage.
     Unspecified,
     /// `peeled`: every ref under `refs/tags/` that is an annotated tag has its peeled object recorded.
     Partial,
@@ -19,7 +19,7 @@ pub(crate) enum Peeled {
 /// Information parsed from the header of a packed ref file
 #[derive(Debug, PartialEq, Eq)]
 pub struct Header {
-    pub(crate) peeled: Peeled,
+    peeled: Peeled,
     pub sorted: bool,
 }
 
