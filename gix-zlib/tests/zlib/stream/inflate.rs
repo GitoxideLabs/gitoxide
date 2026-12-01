@@ -109,9 +109,8 @@ fn measure_handles_every_truncation_boundary() -> gix_error::TestResult {
         for end in 0..=input.len() {
             let mut rd = io::BufReader::with_capacity(capacity, &input[..end]);
             let result = measure.read(&mut rd, None);
-            #[cfg(feature = "sirocco")]
             if end < input.len() {
-                let err = result.expect_err("every incomplete stream must be rejected by the scanner");
+                let err = result.expect_err("measurement requires a complete zlib stream");
                 assert_eq!(
                     err.kind(),
                     io::ErrorKind::UnexpectedEof,
@@ -121,8 +120,8 @@ fn measure_handles_every_truncation_boundary() -> gix_error::TestResult {
             }
             assert_eq!(
                 result?,
-                (end.saturating_sub(7).min(data.len()) as u64, end as u64),
-                "measurement reports decoded body bytes and consumed input at byte {end}, reader capacity {capacity}"
+                (data.len() as u64, input.len() as u64),
+                "measurement reports both sizes for complete input with reader capacity {capacity}"
             );
         }
     }

@@ -164,8 +164,9 @@ mod new_from_header {
     #[test]
     fn restore_missing_trailer() -> gix_testtools::TestResult {
         let pack = fs::read(fixture_path(SMALL_PACK))?;
+        let pack_end = pack.len() - gix_hash::Kind::Sha1.len_in_bytes();
         let mut iter = pack::data::input::BytesToEntriesIter::new_from_header(
-            std::io::BufReader::new(&pack[..pack.len() - 20]),
+            std::io::BufReader::new(&pack[..pack_end]),
             Mode::Restore,
             EntryDataMode::Ignore,
             gix_hash::Kind::Sha1,
@@ -176,6 +177,18 @@ mod new_from_header {
             iter.next().expect("last object")?.trailer.expect("trailer id"),
             pack::data::File::at(fixture_path(SMALL_PACK), gix_hash::Kind::Sha1)?.checksum(),
             "the correct checksum should be restored"
+        );
+
+        let iter = pack::data::input::BytesToEntriesIter::new_from_header(
+            std::io::BufReader::new(&pack[..pack_end - 1]),
+            Mode::Restore,
+            EntryDataMode::Ignore,
+            gix_hash::Kind::Sha1,
+        )?;
+        assert_eq!(
+            iter.collect::<gix_error::Result<Vec<_>>>()?.len(),
+            num_objects - 1,
+            "the last entry is not recoverable when its own zlib trailer is incomplete"
         );
         Ok(())
     }

@@ -88,8 +88,8 @@ impl Measure {
     /// Pass `None` for an unbounded measurement. With `Some(max_len)`, exceeding `max_len` yields an
     /// [`InvalidInput`](io::ErrorKind::InvalidInput) error.
     ///
-    /// If `rd` ends before the stream does, the decompressed size is what could be decompressed until then,
-    /// or with the `sirocco` feature, an [`UnexpectedEof`](io::ErrorKind::UnexpectedEof) error.
+    /// If `rd` ends before the stream does, return an [`UnexpectedEof`](io::ErrorKind::UnexpectedEof) error,
+    /// even if all decompressed bytes were produced before the trailer was truncated.
     ///
     /// With `sirocco`, this counts decoded symbols without producing output or checking Adler-32.
     pub fn read(&mut self, rd: &mut impl BufRead, max_len: Option<u64>) -> io::Result<(u64, u64)> {
@@ -120,10 +120,8 @@ impl Measure {
                 let remaining = limit - decompressed;
                 // One extra byte distinguishes an exact fit from a stream that exceeds the limit.
                 let len = remaining.saturating_add(1).min(buf.len() as u64) as usize;
-                let n = read(rd, &mut self.state, &mut buf[..len])? as u64;
-                if n == 0 {
-                    return Ok((decompressed, self.state.total_in()));
-                }
+                let (status, n) = read_with_status(rd, &mut self.state, &mut buf[..len], false)?;
+                let n = n as u64;
                 if n > remaining {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -131,6 +129,12 @@ impl Measure {
                     ));
                 }
                 decompressed += n;
+                if status == Status::StreamEnd {
+                    return Ok((decompressed, self.state.total_in()));
+                }
+                if n == 0 {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Incomplete zlib stream"));
+                }
             }
         }
     }
