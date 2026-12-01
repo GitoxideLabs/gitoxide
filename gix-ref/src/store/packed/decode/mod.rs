@@ -7,7 +7,7 @@ use crate::{parse, store_impl::packed};
 ///
 /// Ordered by strength: each promises what the one before it does, and more.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Peeled {
+pub(super) enum Peeled {
     /// No declared coverage.
     Unspecified,
     /// `peeled`: every ref under `refs/tags/` that is an annotated tag has its peeled object recorded.
@@ -19,7 +19,7 @@ enum Peeled {
 /// Information parsed from the header of a packed ref file
 #[derive(Debug, PartialEq, Eq)]
 pub struct Header {
-    peeled: Peeled,
+    pub(super) peeled: Peeled,
     pub sorted: bool,
 }
 

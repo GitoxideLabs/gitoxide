@@ -22,48 +22,43 @@ impl AsRef<[u8]> for packed::Backing {
 /// Initialization
 impl packed::Buffer {
     fn open_with_backing(backing: packed::Backing, path: PathBuf, object_hash: gix_hash::Kind) -> Result<Self> {
-        let (backing, offset) = {
-            let (offset, sorted) = {
-                let mut input = backing.as_ref();
-                if *input.first().unwrap_or(&b' ') == b'#' {
-                    let header = packed::decode::header(&mut input).map_err(|()| {
-                        corruption("The header could not be parsed, even though first line started with '#'").raise()
-                    })?;
-                    let offset = backing.as_ref().len() - input.len();
-                    (offset, header.sorted)
-                } else {
-                    (0, false)
-                }
-            };
-
-            if !sorted {
-                // this implementation is likely slower than what git does, but it's less code, too.
-                let mut entries = packed::Iter::new(&backing.as_ref()[offset..], object_hash)
-                    .or_raise(|| message("Could not iterate unsorted packed refs"))?
-                    .collect::<Result<Vec<_>>>()?;
-                entries.sort_by_key(|e| e.name.as_bstr());
-                let mut serialized = Vec::<u8>::new();
-                for entry in entries {
-                    serialized.extend_from_slice(entry.target);
-                    serialized.push(b' ');
-                    serialized.extend_from_slice(entry.name.as_bstr());
+        let mut input = backing.as_ref();
+        let header = if input.starts_with(b"#") {
+            packed::decode::header(&mut input).map_err(|()| {
+                corruption("The header could not be parsed, even though first line started with '#'").raise()
+            })?
+        } else {
+            packed::decode::Header::default()
+        };
+        let (data, offset) = if header.sorted {
+            let offset = backing.as_ref().len() - input.len();
+            (backing, offset)
+        } else {
+            // this implementation is likely slower than what git does, but it's less code, too.
+            let mut entries = packed::Iter::new(input, object_hash)
+                .or_raise(|| message("Could not iterate unsorted packed refs"))?
+                .collect::<Result<Vec<_>>>()?;
+            entries.sort_by_key(|e| e.name.as_bstr());
+            let mut serialized = Vec::<u8>::new();
+            for entry in entries {
+                serialized.extend_from_slice(entry.target);
+                serialized.push(b' ');
+                serialized.extend_from_slice(entry.name.as_bstr());
+                serialized.push(b'\n');
+                if let Some(object) = entry.object {
+                    serialized.push(b'^');
+                    serialized.extend_from_slice(object);
                     serialized.push(b'\n');
-                    if let Some(object) = entry.object {
-                        serialized.push(b'^');
-                        serialized.extend_from_slice(object);
-                        serialized.push(b'\n');
-                    }
                 }
-                (packed::Backing::InMemory(serialized), 0)
-            } else {
-                (backing, offset)
             }
+            (packed::Backing::InMemory(serialized), 0)
         };
         Ok(packed::Buffer {
             offset,
-            data: backing,
+            data,
             path,
             object_hash,
+            peeled: header.peeled,
         })
     }
 
