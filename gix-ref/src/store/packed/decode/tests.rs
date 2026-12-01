@@ -286,6 +286,24 @@ mod header {
     }
 
     #[test]
+    fn the_strongest_peel_trait_wins_in_any_order() -> gix_testtools::TestResult {
+        for traits in [
+            "fully-peeled peeled",
+            "peeled fully-peeled",
+            "fully-peeled sorted peeled",
+        ] {
+            let line = format!("# pack-refs with: {traits} \n");
+            let header = decode::header(&mut line.as_bytes()).expect("valid input");
+            assert_eq!(
+                header.peeled,
+                Peeled::Fully,
+                "{traits}: `fully-peeled` promises what `peeled` does and more"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn valid_peeled_unsorted() -> gix_testtools::TestResult {
         let mut input: &[u8] = b"# pack-refs with: peeled\n";
         let header = decode::header(&mut input).unwrap();

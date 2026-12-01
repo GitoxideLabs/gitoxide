@@ -10,10 +10,9 @@ pub struct Reference {
     pub name: FullName,
     /// The target of the reference, either a symbolic reference by full name or a possibly intermediate object by its id.
     pub target: Target,
-    /// The fully peeled object to which this reference ultimately points to after following all symbolic refs and all annotated
-    /// tags. Only guaranteed to be set after
-    /// [`Reference::peel_to_id()`](crate::file::ReferenceExt::peel_to_id) was called or if this reference originated
-    /// from a packed ref.
+    /// The object this reference ultimately points to after following all symbolic refs and annotated tags.
+    /// Set by a successful [`Reference::peel_to_id()`](crate::file::ReferenceExt::peel_to_id) call or when
+    /// the packed reference records a peeled ID. Even a `fully-peeled` file can omit that ID for an annotated tag.
     pub peeled: Option<ObjectId>,
 }
 

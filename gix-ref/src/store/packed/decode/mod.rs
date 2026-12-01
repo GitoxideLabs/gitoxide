@@ -3,17 +3,23 @@ use gix_object::bstr::{BStr, ByteSlice};
 
 use crate::{parse, store_impl::packed};
 
-#[derive(Debug, PartialEq, Eq)]
-enum Peeled {
+/// Which refs the `packed-refs` header claims have a peeled ID recorded when peelable.
+///
+/// Ordered by strength: each promises what the one before it does, and more.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Peeled {
+    /// No declared coverage.
     Unspecified,
+    /// `peeled`: every ref under `refs/tags/` that is an annotated tag has its peeled object recorded.
     Partial,
+    /// `fully-peeled`: every ref that is an annotated tag has its peeled object recorded.
     Fully,
 }
 
 /// Information parsed from the header of a packed ref file
 #[derive(Debug, PartialEq, Eq)]
 pub struct Header {
-    peeled: Peeled,
+    pub(super) peeled: Peeled,
     pub sorted: bool,
 }
 
@@ -57,10 +63,11 @@ pub fn header(input: &mut &[u8]) -> std::result::Result<Header, ()> {
     let mut peeled = Peeled::Unspecified;
     let mut sorted = false;
     for token in traits.split_str(b" ") {
+        // the strongest promise wins, in whatever order the traits come, as with `git`
         if token == b"fully-peeled" {
-            peeled = Peeled::Fully;
+            peeled = peeled.max(Peeled::Fully);
         } else if token == b"peeled" {
-            peeled = Peeled::Partial;
+            peeled = peeled.max(Peeled::Partial);
         } else if token == b"sorted" {
             sorted = true;
         }

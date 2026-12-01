@@ -24,6 +24,8 @@ pub struct Buffer {
     object_hash: gix_hash::Kind,
     /// The offset to the first record, how many bytes to skip past the header
     offset: usize,
+    /// The peel coverage advertised by the original file.
+    peeled: decode::Peeled,
     /// The path from which we were loaded
     path: PathBuf,
 }

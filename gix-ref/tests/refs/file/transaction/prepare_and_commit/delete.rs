@@ -428,6 +428,48 @@ fn packed_refs_are_consulted_when_determining_previous_value_of_ref_to_be_delete
 }
 
 #[test]
+fn rewriting_packed_refs_preserves_peel_coverage() -> TestResult {
+    for (input_header, traits, name) in [
+        ("", "sorted", "refs/tags/annotated"),
+        ("# pack-refs with: peeled \n", "peeled sorted", "refs/custom/annotated"),
+    ] {
+        let (_keep, store) = store_writable("make_packed_ref_repository.sh")?;
+        let packed = store.open_packed_buffer()?.expect("fixture has packed refs");
+        let tag_id = packed.find("refs/tags/dt1")?.target();
+        let commit_id = packed.find("refs/heads/main")?.target();
+        let removed = format!("{commit_id} refs/heads/main\n");
+        let retained = format!("{tag_id} {name}\n");
+        let path = store.packed_refs_path();
+        std::fs::write(&path, [input_header, &removed, &retained].concat())?;
+
+        let show_ref = "show-ref --dereference annotated";
+        let git_before = gix_testtools::git(store.git_dir(), show_ref)?;
+        assert!(git_before.contains("^{}"), "Git peels {name} from the original file");
+
+        store
+            .transaction()
+            .prepare(
+                [RefEdit::delete("refs/heads/main".try_into()?, PreviousValue::MustExist)],
+                Fail::Immediately,
+                Fail::Immediately,
+            )?
+            .commit(None)?;
+
+        assert_eq!(
+            std::fs::read_to_string(path)?,
+            format!("# pack-refs with: {traits} \n{retained}"),
+            "rewriting preserves the peel coverage and unchanged record for {name}"
+        );
+        assert_eq!(
+            gix_testtools::git(store.git_dir(), show_ref)?,
+            git_before,
+            "Git still peels {name} after the rewrite"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn deleting_packed_refs_normalizes_crlf_records_for_git() -> TestResult {
     for name in ["refs/heads/main", "refs/remotes/origin/main"] {
         for (ref_ending, peeled_ending) in [

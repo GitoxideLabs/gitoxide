@@ -1,5 +1,11 @@
 use std::path::Path;
 
+use gix_lock::acquire::Fail;
+use gix_object::bstr::ByteSlice;
+use gix_ref::{
+    file::Store,
+    transaction::{PreviousValue, RefEdit},
+};
 use gix_testtools::fixture_path;
 
 use crate::{file::store_with_packed_refs, packed::write_packed_refs_with};
@@ -38,6 +44,55 @@ fn unsorted_buffers_or_those_without_a_header_can_be_opened_and_searched() {
             );
         }
     }
+}
+
+#[test]
+fn opening_without_a_sorted_trait_preserves_record_bytes() -> gix_error::TestResult {
+    let commit_id = "1".repeat(HASH_KIND.len_in_hex());
+    let tag_id = "2".repeat(HASH_KIND.len_in_hex());
+    let branch = format!("{commit_id} refs/heads/main\r\n");
+    let tag = format!("{tag_id} refs/tags/annotated\r\n^{commit_id}\r\n");
+    let sorted = format!("{branch}{tag}");
+    let header = "# pack-refs with: peeled \n";
+    for (case, input, expected_traits) in [
+        ("ordered, no header", sorted.clone(), "sorted"),
+        ("ordered, no sorted trait", format!("{header}{sorted}"), "peeled sorted"),
+        (
+            "out of order, no sorted trait",
+            format!("{header}{tag}{branch}"),
+            "peeled sorted",
+        ),
+    ] {
+        let (repo, path) = write_packed_refs_with(input.as_bytes())?;
+        let store = Store::at(repo.path().to_owned(), HASH_KIND);
+        let buffer = store.open_packed_buffer()?.expect("the fixture contains packed refs");
+        assert_eq!(
+            buffer.as_ref().as_bstr(),
+            sorted.as_bytes().as_bstr(),
+            "{case}: records are kept verbatim"
+        );
+        assert_eq!(
+            buffer.find("refs/tags/annotated")?.object().to_string(),
+            commit_id,
+            "{case}: the peeled line stays with its tag and can be found"
+        );
+
+        store
+            .transaction()
+            .prepare(
+                [RefEdit::delete("refs/heads/main".try_into()?, PreviousValue::MustExist)],
+                Fail::Immediately,
+                Fail::Immediately,
+            )?
+            .commit(None)?;
+        let expected_header = format!("# pack-refs with: {expected_traits} \n");
+        assert_eq!(
+            std::fs::read_to_string(path)?.split_inclusive('\n').next(),
+            Some(expected_header.as_str()),
+            "{case}: the rewrite adds the sorted trait without changing peel coverage"
+        );
+    }
+    Ok(())
 }
 
 #[test]
