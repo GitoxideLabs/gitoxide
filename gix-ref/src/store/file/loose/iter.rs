@@ -199,18 +199,21 @@ impl SortedLoosePaths {
                 continue;
             }
             self.name.extend_from_slice(&dir.names[entry.sort_name]);
-            if !entry.is_dir {
-                let name = self.name.as_bstr();
-                if self.prefix.as_ref().is_some_and(|prefix| !name.starts_with(prefix))
-                    || self.suffix.as_ref().is_some_and(|suffix| !name.ends_with(suffix))
+            let name = self.name.as_bstr();
+            if let Some(prefix) = &self.prefix
+                && !(name.starts_with(prefix) || entry.is_dir && prefix.starts_with(name))
+            {
+                continue;
+            }
+            if !entry.is_dir
+                && (self.suffix.as_ref().is_some_and(|suffix| !name.ends_with(suffix))
                     || gix_validate::reference::name_partial(name).is_err()
                     || (skip_worktree_private
                         && FullNameRef::new_unchecked(name)
                             .category()
-                            .is_some_and(|cat| cat.is_worktree_private()))
-                {
-                    continue;
-                }
+                            .is_some_and(|cat| cat.is_worktree_private())))
+            {
+                continue;
             }
             let name = gix_path::from_byte_slice(&dir.names[entry.file_name]).expect("entries store native path bytes");
             self.path.push(name);

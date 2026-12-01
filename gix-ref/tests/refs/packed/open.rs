@@ -13,6 +13,67 @@ use crate::{file::store_with_packed_refs, packed::write_packed_refs_with};
 const HASH_KIND: gix_hash::Kind = gix_hash::Kind::Sha1;
 
 #[test]
+#[cfg(any(unix, windows, target_os = "wasi"))]
+fn cached_snapshot_is_reused_until_the_file_is_replaced() -> gix_testtools::TestResult {
+    use std::{
+        fs::{File, OpenOptions, rename},
+        io::Write,
+        time::{Duration, UNIX_EPOCH},
+    };
+
+    let object_hash = crate::fixture_hash_kind();
+    let commit_id = crate::hex_to_id("134385f6d781b7e97062102c6a483440bfda2a03");
+    let (dir, path) = write_packed_refs_with(format!("{commit_id} refs/heads/old\n").as_bytes())?;
+    let modified = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    OpenOptions::new().write(true).open(&path)?.set_modified(modified)?;
+    let store = gix_ref::file::Store::at(dir.path().into(), object_hash);
+    let original = store.cached_packed_buffer()?.expect("packed-refs was written");
+    let unchanged = store.cached_packed_buffer()?.expect("packed-refs is still present");
+    assert!(
+        std::ptr::eq(&**original, &**unchanged),
+        "an unchanged packed-refs keeps the same snapshot"
+    );
+
+    let platform = store.iter()?;
+    let mut old_iter = platform.all()?;
+    drop((original, unchanged));
+    // Keep the size unchanged where we can check file identity.
+    let new_name = if cfg!(any(unix, windows)) {
+        "refs/heads/new"
+    } else {
+        "refs/heads/replacement"
+    };
+    let replacement = path.with_extension("lock");
+    let mut file = File::create(&replacement)?;
+    writeln!(file, "{commit_id} {new_name}")?;
+    file.set_modified(modified)?;
+    drop(file);
+    rename(replacement, &path)?;
+
+    let updated = store.cached_packed_buffer()?.expect("the replacement is present");
+    assert!(
+        updated.try_find(new_name)?.is_some(),
+        "an atomic replacement with the same modification time invalidates the cache"
+    );
+    assert_eq!(
+        platform.all()?.next().expect("one packed ref")?.name,
+        new_name,
+        "a new iterator sees the replacement"
+    );
+    assert_eq!(
+        old_iter.next().expect("one packed ref")?.name,
+        "refs/heads/old",
+        "an existing iterator retains its snapshot"
+    );
+    std::fs::remove_file(path)?;
+    assert!(
+        store.cached_packed_buffer()?.is_none(),
+        "removing packed-refs clears the cache"
+    );
+    Ok(())
+}
+
+#[test]
 fn sorted_buffer_works() {
     let store = store_with_packed_refs().unwrap();
     store.open_packed_buffer().unwrap();

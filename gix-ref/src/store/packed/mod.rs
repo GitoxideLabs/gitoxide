@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use gix_hash::ObjectId;
 use gix_object::bstr::{BStr, BString};
+
 use memmap2::Mmap;
 
 use crate::{FullNameRef, Namespace, file, transaction::RefEdit};
@@ -77,12 +78,10 @@ impl Reference<'_> {
 
 /// An iterator over references in a packed refs file
 pub struct Iter<'a> {
-    /// The position at which to parse the next reference
-    cursor: &'a [u8],
+    data: &'a [u8],
     /// The hash kind to expect when parsing packed references.
     object_hash: gix_hash::Kind,
-    /// The next line, starting at 1
-    current_line: usize,
+    cursor: iter::Cursor,
     /// If set, references returned will match the prefix, the first failed match will stop all iteration.
     prefix: Option<BString>,
 }

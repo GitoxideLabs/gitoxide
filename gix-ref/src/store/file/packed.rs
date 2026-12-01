@@ -43,8 +43,8 @@ impl file::Store {
         }
     }
 
-    /// Return a possibly cached packed buffer with shared ownership. At retrieval it will assure it's up to date, but
-    /// after that it can be considered a snapshot as it cannot change anymore.
+    /// Return a packed buffer with shared ownership. Reuse the cached buffer when the available file metadata
+    /// still matches, including the device and inode on Unix. The returned buffer remains a snapshot across later changes.
     ///
     /// Use this to make successive calls to [`file::Store::try_find_packed()`]
     /// or obtain iterators using [`file::Store::iter_packed()`] in a way that assures the packed-refs content won't change.

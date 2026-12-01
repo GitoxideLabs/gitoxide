@@ -63,7 +63,7 @@ mod init {
                 shared_repository_permissions: gix_fs::SharedPermissions::Umask,
                 namespace: None,
                 prohibit_windows_device_names,
-                packed: gix_fs::SharedFileSnapshotMut::new().into(),
+                packed: Default::default(),
                 object_hash,
                 precompose_unicode,
             }
@@ -102,7 +102,7 @@ mod init {
                 shared_repository_permissions: gix_fs::SharedPermissions::Umask,
                 namespace: None,
                 prohibit_windows_device_names,
-                packed: gix_fs::SharedFileSnapshotMut::new().into(),
+                packed: Default::default(),
                 object_hash,
                 precompose_unicode,
             }
