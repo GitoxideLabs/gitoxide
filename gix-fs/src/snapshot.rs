@@ -118,7 +118,15 @@ impl FileStamp {
     ///
     /// `symlinks` controls whether to follow or ignore a symlink in the final component of `path`.
     /// A missing file or an ignored symlink, including one to a directory, yields `Ok(None)`.
+    /// Present paths must refer to regular files.
     pub fn at(path: &Path, symlinks: Symlinks) -> io::Result<Option<Self>> {
+        Self::probe(path, symlinks)?
+            .map(|stamp| stamp.ok_or_else(regular_file_required))
+            .transpose()
+    }
+
+    // An outer `None` means absence. An inner `None` means a present character device.
+    fn probe(path: &Path, symlinks: Symlinks) -> io::Result<Option<Option<Self>>> {
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
@@ -161,7 +169,16 @@ impl FileStamp {
     ///
     /// `symlinks` controls whether to follow or ignore a symlink in the final component of `path`.
     /// A missing file or an ignored symlink yields `Ok(None)`.
+    /// Present paths must refer to regular files.
     pub fn open(path: &Path, symlinks: Symlinks) -> io::Result<Option<(File, Self)>> {
+        Self::open_with_optional_stamp(path, symlinks)?
+            .map(|(file, stamp)| Ok((file, stamp.ok_or_else(regular_file_required)?)))
+            .transpose()
+    }
+
+    /// Like [`Self::open()`], but also allow reading Unix character devices.
+    /// A present character device returns its open handle with no stamp.
+    pub fn open_with_optional_stamp(path: &Path, symlinks: Symlinks) -> io::Result<Option<(File, Option<Self>)>> {
         let file = match symlinks {
             Symlinks::Follow => File::open(path).map(crate::FileOrSymlink::File),
             Symlinks::Ignore => crate::open_read_only_no_follow(path),
@@ -177,16 +194,20 @@ impl FileStamp {
         }
     }
 
-    /// Build a stamp from the regular file's `metadata`. On Windows, use `_file`, if provided,
+    /// Build a stamp for a regular file or return `None` for a character device. On Windows, use `_file`, if provided,
     /// to query the filesystem identity of that same file.
-    fn from_metadata(metadata: &Metadata, _file: Option<&File>) -> io::Result<Self> {
+    fn from_metadata(metadata: &Metadata, _file: Option<&File>) -> io::Result<Option<Self>> {
         #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
         if !metadata.is_file() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "expected a regular file"));
+            #[cfg(unix)]
+            if metadata.file_type().is_char_device() {
+                return Ok(None);
+            }
+            return Err(regular_file_required());
         }
-        Ok(Self {
+        Ok(Some(Self {
             len: metadata.len(),
             modified: metadata.modified().ok(),
             #[cfg(unix)]
@@ -199,8 +220,12 @@ impl FileStamp {
             changed: (metadata.ctime(), metadata.ctime_nsec()),
             #[cfg(not(unix))]
             created: metadata.created().ok(),
-        })
+        }))
     }
+}
+
+fn regular_file_required() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "expected a regular file")
 }
 
 impl<T: std::fmt::Debug> SharedFileSnapshotMut<T> {
@@ -222,7 +247,7 @@ impl<T: std::fmt::Debug> SharedFileSnapshotMut<T> {
         read: impl FnOnce(File) -> Result<Option<T>>,
     ) -> Result {
         let mut state = get_mut(&self.0);
-        *state = Self::load(path, symlinks, read)?;
+        *state = Self::load(path, symlinks, false, read)?;
         Ok(())
     }
 
@@ -239,14 +264,40 @@ impl<T: std::fmt::Debug> SharedFileSnapshotMut<T> {
         symlinks: Symlinks,
         read: impl FnOnce(File) -> Result<Option<T>>,
     ) -> Result<Option<SharedFileSnapshot<T>>> {
+        self.recent_snapshot_impl(path, symlinks, false, read)
+    }
+
+    /// Like [`Self::recent_snapshot()`], but also allow reading Unix character devices.
+    /// Character devices are reread on every lookup because they have no stamp.
+    pub fn recent_snapshot_with_unstamped_reads(
+        &self,
+        path: &Path,
+        symlinks: Symlinks,
+        read: impl FnOnce(File) -> Result<Option<T>>,
+    ) -> Result<Option<SharedFileSnapshot<T>>> {
+        self.recent_snapshot_impl(path, symlinks, true, read)
+    }
+
+    fn recent_snapshot_impl(
+        &self,
+        path: &Path,
+        symlinks: Symlinks,
+        allow_unstamped_reads: bool,
+        read: impl FnOnce(File) -> Result<Option<T>>,
+    ) -> Result<Option<SharedFileSnapshot<T>>> {
         let observe = || {
-            FileStamp::at(path, symlinks)
-                .or_raise(|| Message::new("Could not check the cached file").with("path", path))
+            let result = if allow_unstamped_reads {
+                FileStamp::probe(path, symlinks)
+            } else {
+                FileStamp::at(path, symlinks).map(|stamp| stamp.map(Some))
+            };
+            result.or_raise(|| Message::new("Could not check the cached file").with("path", path))
         };
         let state = get_ref(&self.0);
         let current = observe()?;
+        let current_stamp = current.flatten();
         if match &*state {
-            Some(snapshot) => current.is_some() && snapshot.stamp == current,
+            Some(snapshot) => current_stamp.is_some() && snapshot.stamp == current_stamp,
             None => current.is_none(),
         } {
             return Ok(state.clone());
@@ -256,30 +307,31 @@ impl<T: std::fmt::Debug> SharedFileSnapshotMut<T> {
         let mut state = get_mut(&self.0);
         match observe()? {
             None => *state = None,
-            Some(stamp) if state.as_ref().is_some_and(|snapshot| snapshot.stamp == Some(stamp)) => {}
-            Some(_) => *state = Self::load(path, symlinks, read)?,
+            Some(Some(stamp)) if state.as_ref().is_some_and(|snapshot| snapshot.stamp == Some(stamp)) => {}
+            Some(_) => *state = Self::load(path, symlinks, allow_unstamped_reads, read)?,
         }
         Ok(state.clone())
     }
 
     /// Open the file at `path` using the `symlinks` policy for its final component.
-    /// Pass the stamped handle to `read` to obtain the value, or return `Ok(None)` if the file is absent
+    /// Pass the handle to `read` to obtain the value, or return `Ok(None)` if the file is absent
     /// or `read` treats it as absent.
     fn load(
         path: &Path,
         symlinks: Symlinks,
+        allow_unstamped_reads: bool,
         read: impl FnOnce(File) -> Result<Option<T>>,
     ) -> Result<Option<SharedFileSnapshot<T>>> {
-        let Some((file, stamp)) = FileStamp::open(path, symlinks)
-            .or_raise(|| Message::new("Could not open the cached file").with("path", path))?
+        let opened = if allow_unstamped_reads {
+            FileStamp::open_with_optional_stamp(path, symlinks)
+        } else {
+            FileStamp::open(path, symlinks).map(|opened| opened.map(|(file, stamp)| (file, Some(stamp))))
+        };
+        let Some((file, stamp)) =
+            opened.or_raise(|| Message::new("Could not open the cached file").with("path", path))?
         else {
             return Ok(None);
         };
-        Ok(read(file)?.map(|value| {
-            OwnShared::new(FileSnapshot {
-                value,
-                stamp: Some(stamp),
-            })
-        }))
+        Ok(read(file)?.map(|value| OwnShared::new(FileSnapshot { value, stamp })))
     }
 }

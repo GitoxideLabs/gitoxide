@@ -51,6 +51,39 @@ fn yes() -> TestResult {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+#[parallel]
+fn dev_null_overrides_a_shallow_boundary() -> TestResult {
+    let mut repo = named_subrepo_opts("make_shallow_repo.sh", "trailing-space", crate::restricted())?;
+    assert!(
+        repo.shallow_commits()?.is_some(),
+        "the fixture starts with a shallow boundary"
+    );
+    repo.config_snapshot_mut()
+        .set_value(&gix::config::tree::gitoxide::Core::SHALLOW_FILE, "/dev/null")?;
+
+    let expected = gix_testtools::git(repo.git_dir(), "--shallow-file /dev/null rev-list HEAD")?;
+    let expected = expected
+        .lines()
+        .map(str::parse::<gix::ObjectId>)
+        .collect::<gix::Result<Vec<_>>>()?;
+    assert!(
+        repo.shallow_commits()?.is_none(),
+        "the override supplies no shallow boundary"
+    );
+    let actual = repo
+        .rev_walk([repo.head_id()?])
+        .all()?
+        .map(|info| info.map(|info| info.id))
+        .collect::<gix::Result<Vec<_>>>()?;
+    assert_eq!(
+        actual, expected,
+        "the override lets the walk reach the same commits as Git"
+    );
+    Ok(())
+}
+
 #[test]
 #[parallel]
 fn shallow_records_match_git() -> TestResult {

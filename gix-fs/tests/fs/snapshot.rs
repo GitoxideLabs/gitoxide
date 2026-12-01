@@ -122,6 +122,30 @@ fn ignoring_a_directory_symlink_reports_no_stamp() -> gix_error::TestResult {
 
 #[test]
 #[cfg(unix)]
+fn character_devices_can_be_read_without_a_stamp() -> gix_error::TestResult {
+    let path = std::path::Path::new("/dev/null");
+    let (file, stamp) = FileStamp::open_with_optional_stamp(path, Symlinks::Follow)?.expect("the null device exists");
+    assert!(stamp.is_none(), "a character device has no content stamp");
+    assert_eq!(read(file)?.as_deref(), Some(""), "the device returns EOF");
+    assert!(
+        FileStamp::at(path, Symlinks::Follow).is_err(),
+        "requiring a stamp distinguishes a character device from an absent path"
+    );
+
+    let cache = SharedFileSnapshotMut::new();
+    assert!(
+        cache.recent_snapshot(path, Symlinks::Follow, read).is_err(),
+        "ordinary snapshots require a regular file"
+    );
+    let get = || cache.recent_snapshot_with_unstamped_reads(path, Symlinks::Follow, read);
+    let first = get()?.expect("first read from the device");
+    let second = get()?.expect("second read from the device");
+    assert!(!std::ptr::eq(&*first, &*second), "every lookup rereads the device");
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
 fn ignoring_symlinks_also_invalidates_a_warm_snapshot() -> gix_error::TestResult {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("content");

@@ -21,12 +21,13 @@ impl Repository {
     /// The list of shallow commits represents the shallow boundary, beyond which we are lacking all (parent) commits.
     /// Note that the list is never empty, as `Ok(None)` is returned in that case indicating the repository
     /// isn't a shallow clone.
+    /// On Unix, a shallow-file override of `/dev/null` supplies no boundary.
     ///
     /// The shared list is shared across all clones of this repository.
     pub fn shallow_commits(&self) -> Result<Option<crate::shallow::Commits>> {
         let shallow_file = self.shallow_file()?;
         self.shallow_commits
-            .recent_snapshot(&shallow_file, gix_fs::Symlinks::Follow, |file| {
+            .recent_snapshot_with_unstamped_reads(&shallow_file, gix_fs::Symlinks::Follow, |file| {
                 gix_shallow::read_from(file, self.object_hash())
             })
     }
