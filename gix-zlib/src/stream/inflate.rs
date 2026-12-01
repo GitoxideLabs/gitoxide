@@ -6,7 +6,22 @@ use std::{io, io::BufRead};
 use crate::{Decompress, FlushDecompress, Status};
 
 /// Read bytes from `rd` and decompress them using `state` into a pre-allocated fitting buffer `dst`, returning the amount of bytes written.
-pub fn read(rd: &mut impl BufRead, state: &mut Decompress, mut dst: &mut [u8]) -> io::Result<usize> {
+pub fn read(rd: &mut impl BufRead, state: &mut Decompress, dst: &mut [u8]) -> io::Result<usize> {
+    read_with_status(rd, state, dst, false).map(|(_, written)| written)
+}
+
+/// Decompress into `dst`, returning the final status and the number of bytes written.
+///
+/// When `finish_stream` is `false`, stop if the input runs out or `dst` fills. When it is `true`, keep going
+/// while the decoder makes progress, even if `dst` is full, so it can consume the trailer without writing more output.
+/// A stalled decoder can still return `Ok` without reaching [`Status::StreamEnd`]. Callers that require a complete
+/// stream must check the returned status.
+pub(crate) fn read_with_status(
+    rd: &mut impl BufRead,
+    state: &mut Decompress,
+    mut dst: &mut [u8],
+    finish_stream: bool,
+) -> io::Result<(Status, usize)> {
     let mut total_written = 0;
     loop {
         let (written, consumed, ret, eof);
@@ -29,14 +44,10 @@ pub fn read(rd: &mut impl BufRead, state: &mut Decompress, mut dst: &mut [u8]) -
         rd.consume(consumed);
 
         match ret {
-            // The stream has officially ended, nothing more to do here.
-            Ok(Status::StreamEnd) => return Ok(total_written),
-            // Either input our output are depleted even though the stream is not depleted yet.
-            Ok(Status::Ok | Status::BufError) if eof || dst.is_empty() => return Ok(total_written),
-            // Some progress was made in both the input and the output, it must continue to reach the end.
-            Ok(Status::Ok | Status::BufError) if consumed != 0 || written != 0 => continue,
-            // A strange state, where zlib makes no progress but isn't done either. Call it out.
-            Ok(Status::Ok | Status::BufError) => unreachable!("Definitely a bug somewhere"),
+            Ok(Status::StreamEnd) => return Ok((Status::StreamEnd, total_written)),
+            Ok(status) if !finish_stream && (eof || dst.is_empty()) => return Ok((status, total_written)),
+            Ok(status) if consumed == 0 && written == 0 => return Ok((status, total_written)),
+            Ok(_) => continue,
             // Keep the underlying zlib error so callers can tell a checksum mismatch
             // (`incorrect data check`) apart from genuine stream corruption.
             Err(err) if err.is_resource_exhausted() => {

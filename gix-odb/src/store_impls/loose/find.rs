@@ -155,7 +155,7 @@ impl Store {
             out.extend_from_slice(&header[header_size..consumed_out]);
         } else {
             let n = inflate.rest(
-                &map[consumed_in..],
+                &mut &map[consumed_in..],
                 &header[..consumed_out],
                 header_size,
                 out,
