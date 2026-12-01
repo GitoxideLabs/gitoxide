@@ -358,6 +358,7 @@ fn parse_compact_iso8601(input: &str, now: Option<&ZonedDateTime>) -> Option<Tim
     let rest = &input.get(9..)?; // after T
     let (time_str, offset_str) = split_time_and_offset(rest);
 
+    let time_str = time_str.trim();
     let (time_str, fraction) = time_str
         .split_once('.')
         .map_or((time_str, None), |(clock, fraction)| (clock, Some(fraction)));
@@ -539,6 +540,7 @@ fn parse_time_component(time: &str, fraction: Option<&str>) -> Option<(u32, u32,
     if hour == 24
         && (minute != 0
             || second != 0
+            || !time.bytes().all(|byte| byte.is_ascii_digit() || byte == b':')
             || fraction.is_some_and(|fraction| fraction.is_empty() || !fraction.bytes().all(|byte| byte == b'0')))
     {
         return None;

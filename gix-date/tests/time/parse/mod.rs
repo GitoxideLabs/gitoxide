@@ -565,15 +565,21 @@ mod textual_dates {
     }
 
     #[test]
-    fn numeric_iso_end_of_day_is_normalized() -> gix_testtools::Result {
+    fn numeric_iso_end_of_day_is_normalized() -> gix_testtools::TestResult {
         let expected = gix_date::parse("2008-03-01T00:00:00-05:30", None)?;
         for input in [
             "2008-02-29T24:00-05:30",
             "2008-02-29T24:00:00.000-05:30",
+            "2008-02-29\t24:00:00 -0530",
             "20080229T240000-0530",
         ] {
             assert_eq!(gix_date::parse(input, None)?, expected, "{input}");
         }
+        assert_eq!(
+            gix_date::parse("2008-02-29T24:00:00+01:02:03", None)?,
+            gix_date::parse("2008-03-01T00:00:00+01:02:03", None)?,
+            "rolling over to midnight preserves the full explicit offset"
+        );
         for input in [
             "2008-02-29T24:01-05:30",
             "2008-02-29T24:00:01-05:30",

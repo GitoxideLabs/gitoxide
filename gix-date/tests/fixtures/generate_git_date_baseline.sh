@@ -252,6 +252,29 @@ baseline '20080214T2030-0400' ''
 baseline '20080214T2030+05:30' ''
 baseline '20080214T20-0400' ''
 
+# In both extended and compact ISO dates, 24:00 on leap day means March 1 at
+# midnight with the supplied offset. See numeric_iso_end_of_day_is_normalized.
+baseline '2008-02-29T24:00:00-05:30' ''
+baseline '2008-02-29T24:00-05:30' ''
+baseline '2008-02-29T24:00:00.000-05:30' ''
+baseline $'2008-02-29\t24:00:00 -0530' ''
+# Preserve offset seconds when rolling over, as for ordinary ISO clocks below.
+baseline '2008-02-29T24:00:00+01:02:03' 'GIX_DIFF:-3'
+baseline '20080229T240000-0530' ''
+baseline '20080229T240000.000  -0530' ''
+# An offset alone supplies no clock to roll over.
+baseline '2008-02-29T+24:00' ''
+baseline '20080229T+24:00' ''
+# The date and end-of-day clock require a separator.
+baseline '2008-02-2924:00:00 -0530' ''
+# Intentional rejection: Git normalizes overflowing clocks or dates and discards
+# fractions. End-of-day rollover requires a valid date and zero minutes, seconds and fraction.
+baseline '2008-02-29T24:01-05:30' 'GIX_REJECT'
+baseline '2008-02-29T24:00:01-05:30' 'GIX_REJECT'
+baseline '2008-02-29T24:00:00.001-05:30' 'GIX_REJECT'
+baseline '20080229T240000.001-0530' 'GIX_REJECT'
+baseline '2008-02-30T24:00:00-05:30' 'GIX_REJECT'
+
 # Subsecond precision (Git ignores the subseconds)
 baseline '2008-02-14 20:30:45.019-04:00' ''
 
