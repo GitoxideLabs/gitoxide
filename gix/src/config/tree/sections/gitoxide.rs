@@ -485,6 +485,66 @@ mod subsections {
                 .with_note("If unset or 0, there is no object cache")
                 .with_environment_override("GIX_OBJECT_CACHE_MEMORY");
 
+        /// The `gitoxide.objects.maxDecodeWorkspaceBytes` key.
+        ///
+        /// Caps required decoded payload bytes, not allocated capacity or total memory. For a loose
+        /// object, this is the inflated payload. Pack lookup counts one payload for a direct entry
+        /// or a cache hit for the requested object, or two slots sized for the largest object in the
+        /// resolved delta chain plus all its inflated instructions. Delta-tree traversal counts the
+        /// inflated root payload or the parent, inflated instructions, and result of one delta task.
+        /// See [`gix_pack::data::DecodeLimits::max_decode_workspace_bytes`] for details.
+        ///
+        /// A value of 0 disables the limit. If unset, the limit is 64 MiB with reduced trust and absent with full trust.
+        /// Git size suffixes are accepted. This setting is independent of `gitoxide.objects.maxPackEntryBytes`
+        /// and `core.bigFileThreshold`.
+        pub const MAX_DECODE_WORKSPACE_BYTES: keys::UnsignedInteger =
+            keys::UnsignedInteger::new_unsigned_integer("maxDecodeWorkspaceBytes", &Gitoxide::OBJECTS);
+
+        /// The `gitoxide.objects.maxPackEntryBytes` key.
+        ///
+        /// Caps the inflated bytes of each pack entry, including a delta's instructions.
+        /// A value of 0 disables the limit. If unset, the limit is 64 MiB with reduced trust and absent with full trust.
+        /// Git size suffixes are accepted.
+        pub const MAX_PACK_ENTRY_BYTES: keys::UnsignedInteger =
+            keys::UnsignedInteger::new_unsigned_integer("maxPackEntryBytes", &Gitoxide::OBJECTS);
+
+        /// Resolve decode workspace and pack entry size limits from configuration overrides alone.
+        ///
+        /// `trust` sets the default for each limit not specified in `overrides`: 64 MiB for
+        /// [`gix_sec::Trust::Reduced`] and no limit for [`gix_sec::Trust::Full`].
+        ///
+        /// `overrides` contains configuration assignments in `key=value` form,
+        /// which are trusted at either trust level.
+        pub fn decode_limits_from_overrides(
+            trust: gix_sec::Trust,
+            overrides: &[crate::bstr::BString],
+        ) -> crate::Result<gix_pack::data::DecodeLimits> {
+            let source = gix_config::Source::Api;
+            let mut config = gix_config::File::new(gix_config::file::Metadata::from(source));
+            crate::config::overrides::append(&mut config, overrides, source, |_| None)?;
+            Self::decode_limits(&config, trust, crate::config::section::is_trusted, false)
+        }
+
+        pub(crate) fn decode_limits(
+            config: &gix_config::File,
+            trust: gix_sec::Trust,
+            mut filter: fn(&gix_config::file::Metadata) -> bool,
+            lenient: bool,
+        ) -> crate::Result<gix_pack::data::DecodeLimits> {
+            use crate::config::cache::util::ApplyLeniency;
+
+            let fallback = (trust == gix_sec::Trust::Reduced).then_some(64 * 1024 * 1024);
+            let mut limit = |key: &'static keys::UnsignedInteger| {
+                key.try_into_u64(config.integer_filter(*key, &mut filter))
+                    .with_leniency(lenient)
+                    .map(|configured| configured.or(fallback).filter(|size| *size != 0))
+            };
+            Ok(gix_pack::data::DecodeLimits {
+                max_entry_bytes: limit(&Self::MAX_PACK_ENTRY_BYTES)?,
+                max_decode_workspace_bytes: limit(&Self::MAX_DECODE_WORKSPACE_BYTES)?,
+            })
+        }
+
         /// The `gitoxide.objects.replaceRefBase` key.
         ///
         /// The ref name prefix used to find replacement objects when opening a repository. The part
@@ -504,7 +564,12 @@ mod subsections {
         }
 
         fn keys(&self) -> &[&dyn Key] {
-            &[&Self::CACHE_LIMIT, &Self::REPLACE_REF_BASE]
+            &[
+                &Self::CACHE_LIMIT,
+                &Self::MAX_DECODE_WORKSPACE_BYTES,
+                &Self::MAX_PACK_ENTRY_BYTES,
+                &Self::REPLACE_REF_BASE,
+            ]
         }
 
         fn parent(&self) -> Option<&dyn Section> {

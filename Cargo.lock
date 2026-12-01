@@ -4,9 +4,9 @@ version = 4
 
 [[package]]
 name = "adler32furious"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67753fa0e5e56fa79255f125be5bb94b2f3570537bd1c66e9b146858f53cd298"
+checksum = "5a7de6b57eacbfc41e2b56113b8ddc1e884ec7f65c10f8613d90923444f195bc"
 
 [[package]]
 name = "aho-corasick"
@@ -5146,9 +5146,9 @@ checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "sirocco"
-version = "0.4.0"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d21a94efed58efe64d20dd378f068fad0019f3604507f98c3e9b76b93b965331"
+checksum = "444375b554f6d8b8ab1cdd0df013dc5840b74027c33247e5b89e5c2fb3a0c7b2"
 dependencies = [
  "adler32furious",
  "crc32fast",

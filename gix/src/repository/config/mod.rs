@@ -191,6 +191,10 @@ impl crate::Repository {
     /// of the [`Repository`](crate::Repository). Use [`reload()`](Self::reload()) to discard them and
     /// refresh the snapshot from disk.
     ///
+    /// The decode workspace and pack entry size limits are fixed when the object database is opened.
+    /// To change them, update the on-disk configuration and call [`reload()`](Self::reload()), or use
+    /// [`reload_with()`](Self::reload_with()) with [`Options::config_overrides()`](crate::open::Options::config_overrides()).
+    ///
     /// Values used to locate repository files are fixed when the repository is opened and aren't reapplied by
     /// committing changes here. This includes `core.worktree` and `gitoxide.core.indexFile`; `GIT_DIR` likewise
     /// cannot retarget an existing repository. Reload after changing persisted configuration or open another

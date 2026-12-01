@@ -729,7 +729,7 @@ fn multi_index_pack_generation_invalid_large_offset_reference() -> gix_testtools
 }
 
 #[test]
-fn pack_location_allocation_failures_are_resource_exhaustion() -> gix_testtools::TestResult {
+fn pack_location_respects_decode_limits() -> gix_testtools::TestResult {
     use gix_error::ResourceExhaustionKind;
     use gix_pack::{Find as _, data};
     use std::io::Write as _;
@@ -740,8 +740,7 @@ fn pack_location_allocation_failures_are_resource_exhaustion() -> gix_testtools:
         std::fs::create_dir(&pack_dir)?;
         let object_hash = gix_testtools::object_hash();
         let blob_id = gix_object::compute_hash(object_hash, Kind::Blob, b"blob")?;
-        // The advertised size is intentionally larger than the body. Location lookup must
-        // reject it before allocating or decompressing, regardless of any existing capacity.
+        // The advertised size exceeds both the configured limit and a representable buffer.
         let mut pack = data::header::encode(data::Version::V2, 1).to_vec();
         let blob_offset = pack.len() as u32;
         data::entry::Header::Blob.write_to(size, &mut pack)?;
@@ -766,6 +765,34 @@ fn pack_location_allocation_failures_are_resource_exhaustion() -> gix_testtools:
         hasher.update(&index);
         index.extend_from_slice(hasher.try_finalize()?.as_slice());
         std::fs::write(pack_dir.join(format!("pack-{pack_id}.idx")), index)?;
+
+        let mut limited = gix_odb::at_opts(
+            dir.path(),
+            object_hash,
+            [],
+            gix_odb::store::init::Options {
+                decode_limits: data::DecodeLimits {
+                    max_entry_bytes: Some(16),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )?;
+        limited.prevent_pack_unload();
+        let mut buf = Vec::new();
+        let err = limited
+            .location_by_oid(&blob_id, &mut buf)
+            .expect_err("the entry limit rejects the size during location lookup");
+        assert_eq!(
+            err.dominant_class(),
+            Some(Class::ResourceExhaustion(ResourceExhaustionKind::AllocationLimit)),
+            "the configured limit takes precedence over an allocation failure"
+        );
+        assert_eq!(
+            buf.capacity(),
+            0,
+            "location lookup checks the limit before reserving a buffer"
+        );
 
         let mut handle = gix_odb::at_opts(
             dir.path(),
@@ -793,29 +820,18 @@ fn pack_location_allocation_failures_are_resource_exhaustion() -> gix_testtools:
             err.metadata().next().is_none(),
             "allocation diagnostics do not imply a size or limit metadata schema"
         );
-        let diagnostic = err
-            .iter_errors()
-            .filter_map(|error| error.downcast_ref::<Message>())
-            .find(|diagnostic| diagnostic.message.starts_with("Cannot store pack entry"))
-            .expect("the failed allocation has a diagnostic");
+        assert!(
+            err.iter_errors()
+                .filter_map(|error| error.downcast_ref::<Message>())
+                .any(|diagnostic| diagnostic.message == "Entry too large to fit in memory"),
+            "lookup retains the pack decoder's allocation diagnostic"
+        );
         if usize::try_from(size).is_err() {
-            assert_eq!(
-                diagnostic.message,
-                format!(
-                    "Cannot store pack entry of {size} bytes in memory: the entry size cannot be represented in memory"
-                ),
-                "conversion diagnostics retain the requested entry size in prose"
-            );
             assert!(
                 err.probable_cause().is::<std::num::TryFromIntError>(),
                 "the original size conversion failure remains accessible"
             );
         } else {
-            assert_eq!(
-                diagnostic.message,
-                format!("Cannot store pack entry of {size} bytes in memory"),
-                "reservation diagnostics retain the requested entry size in prose"
-            );
             assert!(
                 err.probable_cause().is::<std::collections::TryReserveError>(),
                 "the original buffer reservation failure remains accessible"

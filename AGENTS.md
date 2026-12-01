@@ -221,6 +221,7 @@ Follow "purposeful conventional commits" style:
 ### API compatibility
 
 Prefer a breaking change when it makes a major-zero crate's API clearer or simpler.
+For example, change an existing signature instead of adding a second entry point solely to preserve the old one.
 Honor supported API commitments and follow the release requirements in [STABILITY.md](STABILITY.md).
 
 ### Temporary stability exemptions

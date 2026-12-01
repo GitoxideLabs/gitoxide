@@ -288,6 +288,10 @@ fn enforced_reduced_trust_survives_safe_directory_and_reload() -> TestResult {
         .system_config_path(fixture.join("trusted-worktrees.config"));
     options.permissions.config.system = true;
     let mut repo = gix::open_opts(&path, options)?;
+    let reduced_limits = gix_pack::data::DecodeLimits {
+        max_entry_bytes: Some(64 * 1024 * 1024),
+        max_decode_workspace_bytes: Some(64 * 1024 * 1024),
+    };
     assert_eq!(
         repo.git_dir_trust(),
         Trust::Reduced,
@@ -312,9 +316,19 @@ fn enforced_reduced_trust_survives_safe_directory_and_reload() -> TestResult {
         "the local checkout setting stays ineligible"
     );
     assert_eq!(
+        repo.objects.store_ref().decode_limits(),
+        reduced_limits,
+        "reduced trust sets both size limits"
+    );
+    assert_eq!(
         repo.reload()?.git_dir_trust(),
         Trust::Reduced,
         "reload retains enforcement"
+    );
+    assert_eq!(
+        repo.objects.store_ref().decode_limits(),
+        reduced_limits,
+        "reload retains both size limits"
     );
     let err = repo
         .reload_with(|options| options.bail_if_untrusted(true))
@@ -331,6 +345,74 @@ fn enforced_reduced_trust_survives_safe_directory_and_reload() -> TestResult {
         repo.diff_algorithm()?,
         gix::diff::blob::Algorithm::MyersMinimal,
         "full trust restores the configured diff algorithm"
+    );
+    assert_eq!(
+        repo.objects.store_ref().decode_limits(),
+        gix_pack::data::DecodeLimits::default(),
+        "full trust defaults to no size limits"
+    );
+    Ok(())
+}
+
+#[test]
+fn size_limits_accept_only_trusted_configuration() -> TestResult {
+    use gix::sec::Trust;
+    use gix_pack::data::DecodeLimits;
+    use std::io::Write as _;
+
+    let (fixture, ()) =
+        gix_testtools::scripted_fixture_read_only_with_post("make_repository_trust.sh", 2, |fixture| {
+            if let gix_testtools::FixtureState::Uninitialized(path) = fixture {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(path.join("promoted/.git/config"))?
+                    .write_all(
+                        b"
+[gitoxide \"objects\"]
+    maxDecodeWorkspaceBytes = 2m
+    maxPackEntryBytes = 0
+",
+                    )?;
+            }
+            Ok(())
+        })?;
+    let path = fixture.join("promoted");
+    let full = gix::open_opts(&path, crate::restricted().with_enforced_trust(Trust::Full))?;
+    assert_eq!(
+        full.objects.store_ref().decode_limits(),
+        DecodeLimits {
+            max_entry_bytes: None,
+            max_decode_workspace_bytes: Some(2 * 1024 * 1024),
+        },
+        "trusted repository settings configure each limit independently"
+    );
+    let reduced = gix::open_opts(
+        &path,
+        crate::restricted()
+            .with_enforced_trust(Trust::Reduced)
+            .config_overrides(["gitoxide.objects.maxPackEntryBytes=4m", "core.bigFileThreshold=1"]),
+    )?;
+    assert_eq!(
+        reduced.objects.store_ref().decode_limits(),
+        DecodeLimits {
+            max_entry_bytes: Some(4 * 1024 * 1024),
+            max_decode_workspace_bytes: Some(64 * 1024 * 1024),
+        },
+        "reduced trust ignores local limits and accepts a trusted override independently of core.bigFileThreshold"
+    );
+    let disabled = gix::open_opts(
+        &path,
+        crate::restricted()
+            .with_enforced_trust(Trust::Reduced)
+            .config_overrides(["gitoxide.objects.maxDecodeWorkspaceBytes=0"]),
+    )?;
+    assert_eq!(
+        disabled.objects.store_ref().decode_limits(),
+        DecodeLimits {
+            max_entry_bytes: Some(64 * 1024 * 1024),
+            max_decode_workspace_bytes: None,
+        },
+        "an explicit zero disables only the selected limit"
     );
     Ok(())
 }

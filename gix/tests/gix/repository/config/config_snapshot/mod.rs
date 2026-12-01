@@ -231,6 +231,58 @@ fn snapshot_mut_commit_and_forget() -> TestResult {
 }
 
 #[test]
+fn changing_decode_limits_requires_reloading() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only("make_basic_repo.sh")?;
+    let mut repo = gix::open_opts(
+        fixture,
+        crate::restricted().with_enforced_trust(gix::sec::Trust::Reduced),
+    )?;
+    let commit_id = repo.head_id()?.detach();
+    let original_limits = repo.objects.store_ref().decode_limits();
+    let overrides = [
+        "gitoxide.objects.maxDecodeWorkspaceBytes=1",
+        "gitoxide.objects.maxPackEntryBytes=0",
+    ];
+
+    let mut config = repo.config_snapshot_mut();
+    config.append_config(overrides, gix::config::Source::Api)?;
+    config.commit()?;
+    assert_eq!(
+        repo.config_snapshot()
+            .integer(gitoxide::Objects::MAX_DECODE_WORKSPACE_BYTES),
+        Some(1),
+        "the snapshot reflects the new configuration"
+    );
+    assert_eq!(
+        repo.objects.store_ref().decode_limits(),
+        original_limits,
+        "snapshot edits do not change the active limits"
+    );
+    assert!(
+        repo.find_object(commit_id)?.data.len() > 1,
+        "the old limit still applies"
+    );
+
+    repo.reload_with(|options| options.config_overrides(overrides))?;
+    assert_eq!(
+        repo.objects.store_ref().decode_limits(),
+        gix_pack::data::DecodeLimits {
+            max_entry_bytes: None,
+            max_decode_workspace_bytes: Some(1),
+        },
+        "reloading applies the overrides to the object database"
+    );
+    let err = repo
+        .find_object(commit_id)
+        .expect_err("the new limit rejects the loose commit");
+    assert!(
+        err.is_resource_exhausted(),
+        "the configured workspace limit applies: {err}"
+    );
+    Ok(())
+}
+
+#[test]
 fn committing_loose_compression_requires_reopening_the_object_store() -> TestResult {
     use gix::objs::Write;
 

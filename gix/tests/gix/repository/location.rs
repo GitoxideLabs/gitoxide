@@ -45,7 +45,11 @@ fn relative_paths_retain_runtime_state_and_the_selected_index_after_changing_cwd
     std::fs::copy(".git/index", ".git/temporary-index")?;
     let mut repo = gix::open_opts(
         "some/..",
-        crate::restricted().config_overrides(["gitoxide.core.indexFile=temporary-index"]),
+        crate::restricted().config_overrides([
+            "gitoxide.core.indexFile=temporary-index",
+            "gitoxide.objects.maxDecodeWorkspaceBytes=1m",
+            "gitoxide.objects.maxPackEntryBytes=2m",
+        ]),
     )?
     .with_object_memory();
     let current_dir = repo.current_dir().to_owned();
@@ -149,6 +153,14 @@ fn relative_paths_retain_runtime_state_and_the_selected_index_after_changing_cwd
     assert!(
         !disk.has_object(blob_id) && !disk.has_object(next_blob_id),
         "object memory stays enabled, so neither old nor new memory objects reach disk"
+    );
+    assert_eq!(
+        repo.objects.store_ref().decode_limits(),
+        gix_pack::data::DecodeLimits {
+            max_entry_bytes: Some(2 * 1024 * 1024),
+            max_decode_workspace_bytes: Some(1024 * 1024),
+        },
+        "reconstructing the ODB preserves both configured limits"
     );
     assert_eq!(
         Paths::of(&clone),

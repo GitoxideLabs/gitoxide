@@ -75,6 +75,7 @@ fn prefix_can_be_continued_with_rest() -> gix_error::TestResult {
                         data,
                         &input,
                         prefix_len,
+                        b"",
                         &format!("{pattern}, size={size}, level={level:?}"),
                     )?;
                 }
@@ -85,22 +86,51 @@ fn prefix_can_be_continued_with_rest() -> gix_error::TestResult {
 }
 
 #[test]
-fn rest_after_completed_prefix_does_not_start_following_stream() -> gix_error::TestResult {
+fn rest_leaves_a_following_stream_unread() -> gix_error::TestResult {
     let data = b"complete object";
+    let trailing = compressed(b"another object, not part of the first", Compression::BEST_SPEED);
     let mut input = compressed(data, Compression::BEST_SPEED);
-    input.extend_from_slice(&compressed(
-        b"another object, not part of the first",
-        Compression::BEST_SPEED,
-    ));
-    assert_prefix_rest(
-        data,
-        &input,
-        data.len() + 1,
-        "completed stream followed by another stream",
-    )
+    input.extend_from_slice(&trailing);
+    for prefix_len in [1, data.len() + 1] {
+        assert_prefix_rest(
+            data,
+            &input,
+            prefix_len,
+            &trailing,
+            "completed stream followed by another stream",
+        )?;
+    }
+    Ok(())
 }
 
-fn assert_prefix_rest(data: &[u8], input: &[u8], prefix_len: usize, case: &str) -> gix_error::TestResult {
+#[test]
+fn rest_requires_the_stream_to_end() -> gix_error::TestResult {
+    let data = b"header and body";
+    let input = compressed(data, Compression::BEST_SPEED);
+    let mut prefix = [0; 7];
+    let mut out = Vec::new();
+    for (input, len, reason) in [
+        (input.as_slice(), data.len() - 1, "the output buffer is too short"),
+        (&input[..input.len() - 1], data.len(), "the trailer is incomplete"),
+    ] {
+        let mut inflate = Inflate::default();
+        let (status, consumed, written) = inflate.prefix(input, &mut prefix)?;
+        assert_ne!(status, Status::StreamEnd, "the prefix leaves work for rest");
+        let err = inflate
+            .rest(&mut &input[consumed..], &prefix[..written], 0, &mut out, len)
+            .expect_err(reason);
+        assert!(err.is_corrupted(), "{reason}: {err}");
+    }
+    Ok(())
+}
+
+fn assert_prefix_rest(
+    data: &[u8],
+    input: &[u8],
+    prefix_len: usize,
+    trailing: &[u8],
+    case: &str,
+) -> gix_error::TestResult {
     use gix_error::{ResultExt, message};
 
     let expected_written = prefix_len.min(data.len());
@@ -140,15 +170,17 @@ fn assert_prefix_rest(data: &[u8], input: &[u8], prefix_len: usize, case: &str) 
 
             // Reuse a nonempty buffer to ensure rest replaces, rather than appends to, its contents.
             out.resize(data.len() + 23, 0xa5);
+            let mut remaining = &input[consumed..];
             let n = inflate
                 .rest(
-                    &input[consumed..],
+                    &mut remaining,
                     &prefix[..written],
                     skip,
                     &mut out,
                     data.len() - skip + spare,
                 )
                 .or_raise(|| message!("rest: {context}"))?;
+            assert_eq!(remaining, trailing, "rest leaves only trailing input: {context}");
             assert_eq!(
                 n,
                 data.len() - skip,

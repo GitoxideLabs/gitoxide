@@ -3,19 +3,27 @@ use gix_error::Result;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use gix_error::{OptionExt, ResourceExhaustionKind, ResultExt, bail, message};
+use gix_error::{OptionExt, ResultExt, bail, corruption, message};
 use gix_parallel::{self as threading, OwnShared};
 use gix_utils::progress::Progress;
 
 use crate::{
     cache::delta::{
-        traverse::{Context, allocation_error, interrupted, util::ItemSliceSync},
+        traverse::{Context, interrupted, util::ItemSliceSync},
         tree::Item,
     },
-    data,
-    data::EntryRange,
-    data::decode::try_resize,
+    data::{
+        self, DecodeLimits, EntryRange,
+        decode::{decompress_into_vec, try_resize},
+    },
 };
+
+#[derive(Clone, Copy)]
+pub(super) struct DecodeOptions {
+    pub(super) object_hash: gix_hash::Kind,
+    pub(super) limits: DecodeLimits,
+    pub(super) exact_entry_ranges: bool,
+}
 
 mod node {
     use crate::cache::delta::{traverse::util::ItemSliceSync, tree::Item};
@@ -143,7 +151,7 @@ pub(super) unsafe fn all<T, F, MBFN, R>(
     resolve_data: &R,
     modify_base: MBFN,
     ref_delta_children: Option<super::SharedRefDeltaChildren>,
-    object_hash: gix_hash::Kind,
+    decode: DecodeOptions,
     should_interrupt: &(dyn Fn() -> bool + Sync),
 ) -> Result
 where
@@ -178,7 +186,7 @@ where
             resolve_data,
             modify_base,
             ref_delta_children,
-            object_hash,
+            decode,
             should_interrupt,
         )
     }
@@ -195,7 +203,7 @@ where
             resolve_data,
             modify_base,
             ref_delta_children,
-            object_hash,
+            decode,
             should_interrupt,
         )
     }
@@ -218,7 +226,7 @@ fn resolve_serial<T, F, MBFN, R>(
     resolve_data: &R,
     mut modify_base: MBFN,
     ref_delta_children: Option<super::SharedRefDeltaChildren>,
-    object_hash: gix_hash::Kind,
+    decode: DecodeOptions,
     should_interrupt: &(dyn Fn() -> bool + Sync),
 ) -> Result
 where
@@ -244,7 +252,7 @@ where
             resolve_data,
             &mut modify_base,
             ref_delta_children.as_ref(),
-            object_hash,
+            decode,
             &objects,
             &size,
             |child| work.push(child),
@@ -273,7 +281,7 @@ fn resolve_parallel<T, F, MBFN, R>(
     resolve_data: &R,
     modify_base: MBFN,
     ref_delta_children: Option<super::SharedRefDeltaChildren>,
-    object_hash: gix_hash::Kind,
+    decode: DecodeOptions,
     should_interrupt: &(dyn Fn() -> bool + Sync),
 ) -> Result
 where
@@ -346,7 +354,7 @@ where
                                         resolve_data,
                                         &mut modify_base,
                                         ref_delta_children.as_ref(),
-                                        object_hash,
+                                        decode,
                                         objects,
                                         size,
                                         |child| {
@@ -454,7 +462,7 @@ fn resolve_task<'a, T, F, MBFN, R>(
     resolve_data: &R,
     modify_base: &mut MBFN,
     ref_delta_children: Option<&super::SharedRefDeltaChildren>,
-    object_hash: gix_hash::Kind,
+    decode: DecodeOptions,
     objects: &gix_utils::progress::StepShared,
     size: &gix_utils::progress::StepShared,
     mut push: impl FnMut(WorkItem<'a, T>),
@@ -470,39 +478,33 @@ where
     // worker scratch avoids retaining an occasionally huge capacity for the worker's lifetime.
     let mut root_bytes = Vec::new();
     let (entry, entry_end) = if let Some(parent) = parent.as_ref() {
+        let base_size = parent.bytes.len();
         let (mut entry, entry_end) = decompress_from_resolver(
             node.entry_slice(),
+            base_size,
             delta_bytes,
             inflate,
             resolve,
             resolve_data,
-            object_hash,
+            decode,
         )?;
-        let (base_size, consumed) = data::delta::decode_header_size(delta_bytes)?;
-        let base_size = decoded_size(base_size)?;
-        if parent.bytes.len() != base_size {
-            bail!(gix_error::corruption(
-                "Corrupt delta data: delta base size does not match base object size"
-            ));
-        }
-        let (result_size, result_header_size) = data::delta::decode_header_size(&delta_bytes[consumed..])?;
-        let result_size = decoded_size(result_size)?;
+        let (result_size, instructions) = data::delta::instructions(delta_bytes, base_size)?;
+        decode
+            .limits
+            .workspace_size(&[base_size, delta_bytes.len(), result_size])?;
         try_resize(fully_resolved_delta_bytes, result_size)?;
-        data::delta::apply(
-            &parent.bytes,
-            fully_resolved_delta_bytes,
-            &delta_bytes[consumed + result_header_size..],
-        )?;
+        data::delta::apply(&parent.bytes, fully_resolved_delta_bytes, instructions)?;
         entry.header = parent.entry.header;
         (entry, entry_end)
     } else {
         decompress_from_resolver(
             node.entry_slice(),
+            0,
             &mut root_bytes,
             inflate,
             resolve,
             resolve_data,
-            object_hash,
+            decode,
         )?
     };
 
@@ -520,7 +522,7 @@ where
         &resolved.entry,
         &resolved.bytes,
         ref_delta_children,
-        object_hash,
+        decode.object_hash,
     )?;
     let has_children = node.has_children();
     inspect(&mut node, level, &resolved, progress, modify_base, objects, size)?;
@@ -594,14 +596,15 @@ where
 /// Resolve and decompress one pack entry into `out`, returning its parsed metadata and end offset.
 ///
 /// `resolve` keeps traversal independent of pack storage by borrowing the bytes for `slice` from caller-owned
-/// `resolve_data`, such as an in-memory buffer or mapped file.
+/// `resolve_data`, such as an in-memory buffer or mapped file. For roots, `base_size` is zero.
 fn decompress_from_resolver<F, R>(
     slice: EntryRange,
+    base_size: usize,
     out: &mut Vec<u8>,
     inflate: &mut gix_zlib::Inflate,
     resolve: &F,
     resolve_data: &R,
-    object_hash: gix_hash::Kind,
+    decode: DecodeOptions,
 ) -> Result<(data::Entry, u64)>
 where
     F: for<'r> Fn(EntryRange, &'r R) -> Option<&'r [u8]> + Send,
@@ -612,30 +615,20 @@ where
             slice.start
         )
     })?;
-    let entry = data::Entry::from_bytes(bytes, slice.start, object_hash)?;
-    let compressed = &bytes[entry.header_size()..];
-    let decompressed_len = decoded_size(entry.decompressed_size)?;
-    decompress_all_at_once_with(inflate, compressed, decompressed_len, out)?;
-    Ok((entry, slice.end))
-}
-
-fn decompress_all_at_once_with(
-    inflate: &mut gix_zlib::Inflate,
-    b: &[u8],
-    decompressed_len: usize,
-    out: &mut Vec<u8>,
-) -> Result {
-    try_resize(out, decompressed_len)?;
-    inflate.reset();
-    inflate
-        .once(b, out)
-        .or_raise(|| message("Failed to decompress entry"))?;
-    Ok(())
-}
-
-fn decoded_size(size: u64) -> Result<usize> {
-    let size = usize::try_from(size).or_raise(|| allocation_error(ResourceExhaustionKind::AllocationFailure))?;
-    Ok(size)
+    if bytes.len() as u64 > slice.end - slice.start {
+        bail!(corruption(
+            "Pack entry resolver returned bytes beyond the requested range"
+        ));
+    }
+    let entry = data::Entry::from_bytes(bytes, slice.start, decode.object_hash)?;
+    let entry_size = decode.limits.entry_size(&entry)?;
+    decode.limits.workspace_size(&[base_size, entry_size])?;
+    let consumed = decompress_into_vec(&bytes[entry.header_size()..], inflate, entry_size, out)?;
+    let entry_end = entry.data_offset + consumed as u64;
+    if decode.exact_entry_ranges && entry_end != slice.end {
+        bail!(corruption("The zlib stream ends before the pack entry does"));
+    }
+    Ok((entry, entry_end))
 }
 
 #[cfg(test)]
@@ -661,11 +654,238 @@ mod tests {
         let mut inflate = gix_zlib::Inflate::default();
         for size in [64, 65] {
             let payload = vec![b'A'; size];
-            super::decompress_all_at_once_with(&mut inflate, &deflate(&payload), size, &mut out)?;
-            assert_eq!(
-                out, payload,
-                "each entry must decompress correctly into the reused buffer"
+            super::decompress_into_vec(&deflate(&payload), &mut inflate, size, &mut out)?;
+            assert_eq!(out, payload, "each entry replaces the previous output");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn complete_traversal_rejects_bytes_past_the_stream_end() -> gix_testtools::TestResult {
+        let mut pack = Vec::new();
+        let offset = append_entry(&mut pack, data::entry::Header::Blob, 1, b"A");
+        pack.push(0);
+        let mut tree = Tree::with_capacity(1)?;
+        tree.add_root(offset, ())?;
+
+        let err = traverse(
+            tree,
+            &pack,
+            Some(1),
+            |slice, pack| pack.get(slice.start as usize..slice.end as usize),
+            |(), _, _| panic!("an entry with a mismatched boundary must never reach the inspector"),
+        )
+        .expect_err("a complete traversal requires the stream to fill the entry range");
+        assert!(
+            err.is_corrupted(),
+            "an incorrect boundary in a complete pack is corruption"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tree_delta_workers_check_limits_before_reserving() -> gix_testtools::TestResult {
+        const LARGE_SIZE: u64 = 128;
+        let normal = [1, 1, 0x90, 1];
+        let large_result = [1, 0x80, 1, 0x90, 1];
+        for (declared_size, instructions) in [(LARGE_SIZE, &normal[..]), (large_result.len() as u64, &large_result)] {
+            let mut pack = Vec::new();
+            let base_offset = append_entry(&mut pack, data::entry::Header::Blob, 1, b"A");
+            let distance = pack.len() as u64 - base_offset;
+            let delta_offset = append_entry(
+                &mut pack,
+                data::entry::Header::OfsDelta {
+                    base_distance: distance,
+                },
+                declared_size,
+                instructions,
             );
+            let mut tree = Tree::with_capacity(2)?;
+            tree.add_root(base_offset, ())?;
+            tree.add_child(base_offset, delta_offset, ())?;
+            tree.set_pack_entries_end_and_resolve_ref_offsets(pack.len() as u64)?;
+            let (_, mut children, _) = tree.take_root_child_and_refs();
+            let mut child = children.pop().expect("the tree has one leaf delta");
+            let children = super::ItemSliceSync::new(&mut children);
+            // SAFETY: The leaf delta has no child indices.
+            #[expect(unsafe_code)]
+            let node = unsafe { super::Node::new(&mut child, &children) };
+            let object_hash = gix_hash::Kind::Sha1;
+            let parent = super::OwnShared::new(super::ResolvedBase {
+                entry: data::Entry::from_bytes(&pack, base_offset, object_hash)?,
+                entry_end: delta_offset,
+                bytes: vec![b'A'],
+            });
+            let mut delta_bytes = Vec::new();
+            let mut result = Vec::new();
+            let err = super::resolve_task(
+                super::WorkItem {
+                    level: 1,
+                    node,
+                    parent: Some(parent),
+                },
+                &mut delta_bytes,
+                &mut result,
+                &mut Default::default(),
+                &progress::Discard,
+                &|slice, pack: &Vec<u8>| pack.get(slice.start as usize..slice.end as usize),
+                &pack,
+                &mut |(), _, _| panic!("oversized output must not reach the inspector"),
+                None,
+                super::DecodeOptions {
+                    object_hash,
+                    limits: data::DecodeLimits {
+                        max_entry_bytes: Some(16),
+                        max_decode_workspace_bytes: Some(16),
+                    },
+                    exact_entry_ranges: true,
+                },
+                &Default::default(),
+                &Default::default(),
+                |_| panic!("a leaf has no children"),
+            )
+            .expect_err("entry and workspace limits apply during tree traversal");
+
+            assert_eq!(
+                err.dominant_class(),
+                Some(gix_error::Class::ResourceExhaustion(
+                    gix_error::ResourceExhaustionKind::AllocationLimit
+                )),
+                "the oversized buffer is rejected before allocating"
+            );
+            assert!(
+                delta_bytes.capacity() <= 64,
+                "an oversized entry cannot grow the instruction buffer"
+            );
+            assert!(
+                result.capacity() <= 64,
+                "an oversized result cannot grow the result buffer"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tree_root_workspace_limit_checks_inflated_size_before_reserving() -> gix_error::TestResult {
+        let mut pack = Vec::new();
+        let root = append_entry(&mut pack, data::entry::Header::Blob, 4, b"root");
+        let mut out = Vec::new();
+        let mut inflate = gix_zlib::Inflate::default();
+        for limit in [3, 4] {
+            let outcome = super::decompress_from_resolver(
+                root..pack.len() as u64,
+                0,
+                &mut out,
+                &mut inflate,
+                &|slice, pack: &Vec<u8>| pack.get(slice.start as usize..slice.end as usize),
+                &pack,
+                super::DecodeOptions {
+                    object_hash: gix_hash::Kind::Sha1,
+                    limits: data::DecodeLimits {
+                        max_decode_workspace_bytes: Some(limit),
+                        ..Default::default()
+                    },
+                    exact_entry_ranges: true,
+                },
+            );
+            if limit == 4 {
+                outcome?;
+                assert_eq!(out.as_slice(), b"root", "the root fits exactly at its inflated size");
+            } else {
+                let err = outcome.expect_err("the root does not fit below its inflated size");
+                assert_eq!(
+                    err.dominant_class(),
+                    Some(gix_error::Class::ResourceExhaustion(
+                        gix_error::ResourceExhaustionKind::AllocationLimit
+                    )),
+                    "the root workspace rejection is an allocation limit"
+                );
+                assert_eq!(out.capacity(), 0, "the root buffer must not grow");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tree_delta_workspace_limit_checks_both_growth_stages() -> gix_error::TestResult {
+        let mut pack = Vec::new();
+        let base_offset = append_entry(&mut pack, data::entry::Header::Blob, 1, b"A");
+        let delta_offset = append_delta(&mut pack, base_offset, b'B');
+        let mut tree = Tree::with_capacity(2)?;
+        tree.add_root(base_offset, ())?;
+        tree.add_child(base_offset, delta_offset, ())?;
+        tree.set_pack_entries_end_and_resolve_ref_offsets(pack.len() as u64)?;
+        let (_, mut children, _) = tree.take_root_child_and_refs();
+        let mut child = children.pop().expect("the tree has one leaf delta");
+        let children = super::ItemSliceSync::new(&mut children);
+        let object_hash = gix_hash::Kind::Sha1;
+        let parent = super::OwnShared::new(super::ResolvedBase {
+            entry: data::Entry::from_bytes(&pack, base_offset, object_hash)?,
+            entry_end: delta_offset,
+            bytes: vec![b'A'],
+        });
+
+        // One byte for the base, four for the full instruction entry, and one for the result.
+        for (limit, expected_instruction_len) in [(4, 0), (5, 4), (6, 4)] {
+            // SAFETY: The leaf delta has no child indices.
+            #[expect(unsafe_code)]
+            let node = unsafe { super::Node::new(&mut child, &children) };
+            let mut delta_bytes = Vec::new();
+            let mut result = Vec::new();
+            let mut inspected = false;
+            let outcome = super::resolve_task(
+                super::WorkItem {
+                    level: 1,
+                    node,
+                    parent: Some(super::OwnShared::clone(&parent)),
+                },
+                &mut delta_bytes,
+                &mut result,
+                &mut Default::default(),
+                &progress::Discard,
+                &|slice, pack: &Vec<u8>| pack.get(slice.start as usize..slice.end as usize),
+                &pack,
+                &mut |(), _, context| {
+                    assert_eq!(context.decompressed, b"B", "the delta result is decoded");
+                    inspected = true;
+                    Ok(())
+                },
+                None,
+                super::DecodeOptions {
+                    object_hash,
+                    limits: data::DecodeLimits {
+                        max_decode_workspace_bytes: Some(limit),
+                        ..Default::default()
+                    },
+                    exact_entry_ranges: true,
+                },
+                &Default::default(),
+                &Default::default(),
+                |_| panic!("a leaf has no children"),
+            );
+
+            assert_eq!(delta_bytes.len(), expected_instruction_len, "workspace limit: {limit}");
+            if limit == 6 {
+                outcome?;
+                assert!(inspected, "a delta that fits exactly must reach the inspector");
+            } else {
+                let err = outcome.expect_err("the delta workspace does not fit");
+                assert_eq!(
+                    err.dominant_class(),
+                    Some(gix_error::Class::ResourceExhaustion(
+                        gix_error::ResourceExhaustionKind::AllocationLimit
+                    )),
+                    "both delta workspace rejections are allocation limits"
+                );
+                if limit == 4 {
+                    assert_eq!(delta_bytes.capacity(), 0, "the instruction buffer must not grow");
+                }
+                assert_eq!(result.capacity(), 0, "the result buffer must not grow");
+                assert!(
+                    !inspected,
+                    "a delta that exceeds the limit must not reach the inspector"
+                );
+            }
         }
         Ok(())
     }

@@ -387,6 +387,7 @@ impl TryFrom<&super::Store> for super::Store {
                 current_dir: s.current_dir.clone().into(),
                 loose_compression: s.loose_compression,
                 shared_repository_permissions: s.shared_repository_permissions,
+                decode_limits: s.decode_limits,
             },
         )
     }

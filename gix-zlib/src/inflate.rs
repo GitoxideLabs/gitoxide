@@ -1,5 +1,5 @@
 use gix_error::Result;
-use gix_error::{ResultExt, message};
+use gix_error::{ResultExt, bail, corruption, message};
 
 #[cfg(not(feature = "sirocco"))]
 use crate::FlushDecompress;
@@ -19,10 +19,35 @@ impl Inflate {
     /// Decompress the zlib stream at the start of `input` into `out`, returning `(status, consumed_in, written_out)`.
     ///
     /// If `out` can hold the whole decompressed stream, the status is [`Status::StreamEnd`]. Otherwise this behaves
-    /// like [`Self::prefix()`].
+    /// like [`Self::prefix()`]. This may take multiple backend calls if the input or output exceeds the backend's limit.
     /// Cannot be run multiple times without [resetting](Self::reset()) in between.
     pub fn once(&mut self, input: &[u8], out: &mut [u8]) -> Result<(Status, usize, usize)> {
+        #[cfg(not(feature = "sirocco"))]
+        {
+            // zlib-rs uses u32-sized input and output windows for each call.
+            self.once_with_limit(input, out, u32::MAX as usize)
+        }
+        #[cfg(feature = "sirocco")]
         self.prefix(input, out)
+    }
+
+    #[cfg(not(feature = "sirocco"))]
+    fn once_with_limit(&mut self, input: &[u8], out: &mut [u8], limit: usize) -> Result<(Status, usize, usize)> {
+        if input.len().max(out.len()) <= limit {
+            return self.prefix(input, out);
+        }
+
+        let (mut consumed, mut written) = (0usize, 0usize);
+        loop {
+            let input_end = consumed.saturating_add(limit).min(input.len());
+            let output_end = written.saturating_add(limit).min(out.len());
+            let (status, read, produced) = self.prefix(&input[consumed..input_end], &mut out[written..output_end])?;
+            consumed += read;
+            written += produced;
+            if status == Status::StreamEnd || (read == 0 && produced == 0) {
+                return Ok((status, consumed, written));
+            }
+        }
     }
 
     /// Decompress as much of the zlib stream at the start of `input` as fits into `out` in a single step,
@@ -58,18 +83,29 @@ impl Inflate {
         }
     }
 
-    /// Decompress the rest of the stream that [`Self::prefix()`] started, from `input` (what follows the input it
-    /// consumed) until the stream ends or `len` bytes are written.
+    /// Finish decompressing the zlib stream that [`Self::prefix()`] started, using `input` after the bytes it consumed.
     ///
-    /// `prefix` is what `prefix()` wrote. `out` receives the output after its first `skip` bytes, which includes
-    /// `prefix[skip..]`, and is cleared first. Returns how many bytes were written to `out`.
+    /// `prefix` is what `prefix()` wrote. `out` is cleared first and receives all decompressed bytes after the first
+    /// `skip` bytes.
+    ///
     /// `skip` must not exceed `prefix.len()`, and `len` must fit at least `prefix[skip..]`.
-    /// To decode the entire stream, `len` must fit all decompressed bytes after `skip`, including that prefix tail.
-    /// If `prefix()` already finished the stream, only the prefix tail is returned and `input` is left unused.
-    pub fn rest(&mut self, input: &[u8], prefix: &[u8], skip: usize, out: &mut Vec<u8>, len: usize) -> Result<usize> {
+    /// Returns an error if the stream cannot reach its end, for example because the input is incomplete or the output
+    /// would exceed `len` bytes.
+    /// If `prefix()` already finished the stream, `out` contains only `prefix[skip..]`, and `input` is unchanged.
+    ///
+    /// On success, returns `out.len()`, including the bytes copied from `prefix[skip..]`, and advances `input` past
+    /// the end of the zlib stream, leaving any trailing bytes unread.
+    pub fn rest(
+        &mut self,
+        input: &mut &[u8],
+        prefix: &[u8],
+        skip: usize,
+        out: &mut Vec<u8>,
+        len: usize,
+    ) -> Result<usize> {
         out.clear();
         #[cfg(feature = "sirocco")]
-        {
+        let (done, written) = {
             if self.sirocco_done {
                 out.extend_from_slice(&prefix[skip..]);
                 return Ok(out.len());
@@ -83,22 +119,26 @@ impl Inflate {
                 .map_err(sirocco_error)
                 .or_raise(|| message("Could not decode zip stream"))?;
             self.sirocco_done = p.done;
+            *input = &input[p.consumed..];
             let n = prefix.len() + p.output.len() - skip;
             out.drain(..skip);
             out.truncate(n);
-            Ok(n)
-        }
+            (self.sirocco_done, n)
+        };
         #[cfg(not(feature = "sirocco"))]
-        {
+        let (done, written) = {
             out.resize(len, 0);
             let held = prefix.len() - skip;
             out[..held].copy_from_slice(&prefix[skip..]);
-            let mut input = input;
-            let n = crate::stream::inflate::read(&mut input, &mut self.state, &mut out[held..])
+            let (status, n) = crate::stream::inflate::read_with_status(input, &mut self.state, &mut out[held..], true)
                 .or_raise(|| message("Could not decode zip stream"))?;
             out.truncate(held + n);
-            Ok(held + n)
+            (status == Status::StreamEnd, held + n)
+        };
+        if !done {
+            bail!(corruption("Zlib stream did not reach its end"));
         }
+        Ok(written)
     }
 
     /// Ready this instance for decoding another data stream.
@@ -123,5 +163,44 @@ fn sirocco_error(err: sirocco::inflate::Error) -> gix_error::Error {
         }
         sirocco::inflate::Error::Truncated => message("Truncated input data").corrupted_error(),
         _ => message("stream error").into(),
+    }
+}
+
+#[cfg(all(test, not(feature = "sirocco")))]
+mod tests {
+    use std::io::Write as _;
+
+    use super::{Inflate, Status};
+
+    #[test]
+    fn once_continues_across_backend_limits() -> gix_error::TestResult {
+        let payload = [b'a'; 128];
+        for expected in [payload.as_slice(), b""] {
+            let mut writer = crate::stream::deflate::Write::new(Vec::new(), crate::Compression::DEFAULT);
+            writer.write_all(expected)?;
+            writer.flush()?;
+            let mut input = writer.into_inner();
+            let stream_len = input.len();
+            input.extend_from_slice(b"trailing bytes");
+            for limit in [1, 7, 64] {
+                let mut inflate = Inflate::default();
+                let mut out = vec![0; expected.len()];
+                assert_eq!(
+                    inflate.once_with_limit(&input, &mut out, limit)?,
+                    (Status::StreamEnd, stream_len, expected.len()),
+                    "the decoder finishes the first stream across capped calls"
+                );
+                assert_eq!(out, expected, "all output bytes are retained across calls");
+
+                inflate.reset();
+                let (status, _, _) = inflate.once_with_limit(&input[..stream_len - 1], &mut out, limit)?;
+                assert_ne!(
+                    status,
+                    Status::StreamEnd,
+                    "an incomplete trailer cannot finish the stream"
+                );
+            }
+        }
+        Ok(())
     }
 }

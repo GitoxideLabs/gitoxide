@@ -12,6 +12,55 @@ fn missing_id(handle: &gix_odb::Handle) -> ObjectId {
         .expect("valid hex of the store's hash length")
 }
 
+#[test]
+fn decode_limits_are_configurable_and_default_to_none() -> Result {
+    use gix_error::{Class, ResourceExhaustionKind};
+    use gix_pack::data::DecodeLimits;
+
+    let path = fixture_path("objects");
+    let default_store = gix_odb::at(&path, gix_hash::Kind::Sha1)?;
+    assert_eq!(
+        default_store.store_ref().decode_limits(),
+        DecodeLimits::default(),
+        "plumbing stores default to no explicit limits"
+    );
+
+    let limits = DecodeLimits {
+        max_entry_bytes: Some(1024),
+        max_decode_workspace_bytes: Some(4),
+    };
+    let limited = gix_odb::at_opts(
+        &path,
+        gix_hash::Kind::Sha1,
+        None,
+        store::init::Options {
+            decode_limits: limits,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(
+        limited.store_ref().decode_limits(),
+        limits,
+        "both limits are configurable"
+    );
+    let reopened = gix_odb::Store::try_from(limited.store_ref())?;
+    assert_eq!(reopened.decode_limits(), limits, "store conversion retains both limits");
+    for id in [
+        "37d4e6c5c48ba0d245164c4e10d5f41140cab980",
+        "501b297447a8255d3533c6858bb692575cdefaa0",
+    ] {
+        let id = hex_to_id(id);
+        let err = gix_object::Find::try_find(&limited, &id, &mut Vec::new())
+            .expect_err("the shared decode workspace limit applies to packed and loose lookups");
+        assert_eq!(
+            err.dominant_class(),
+            Some(Class::ResourceExhaustion(ResourceExhaustionKind::AllocationLimit)),
+            "lookup propagates the decode workspace limit for {id}"
+        );
+    }
+    Ok(())
+}
+
 fn all_orderings() -> [Ordering; 2] {
     [
         Ordering::PackLexicographicalThenLooseLexicographical,

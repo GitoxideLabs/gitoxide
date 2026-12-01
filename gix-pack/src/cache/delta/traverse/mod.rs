@@ -8,7 +8,7 @@ use gix_utils::progress::{self, DynNestedProgress, Progress};
 
 use crate::{
     cache::delta::{Tree, traverse::util::ItemSliceSync, tree::Item},
-    data::EntryRange,
+    data::{DecodeLimits, EntryRange},
 };
 
 mod resolve;
@@ -16,11 +16,6 @@ pub(crate) mod util;
 
 /// Shared access to ref-delta child indices awaiting a resolved base, keyed by its object ID.
 pub(super) type SharedRefDeltaChildren = OwnShared<Mutable<super::tree::RefDeltaChildren>>;
-
-#[cold]
-pub(super) fn allocation_error(kind: gix_error::ResourceExhaustionKind) -> gix_error::Message {
-    gix_error::resource_exhaustion(kind, "Entry too large to fit in memory")
-}
 
 pub(super) fn interrupted() -> gix_error::Error {
     gix_error::message("Interrupted").cancelled_error()
@@ -63,6 +58,27 @@ pub struct Outcome<T> {
     pub children: Vec<Item<T>>,
 }
 
+/// Builders
+impl<T> Tree<T>
+where
+    T: Send,
+{
+    /// Set the limits on inflated entries and each traversal task's workspace.
+    pub fn with_decode_limits(mut self, limits: DecodeLimits) -> Self {
+        self.decode_limits = limits;
+        self
+    }
+
+    /// Require each entry's zlib stream to end exactly at the end of its pack range.
+    ///
+    /// Use this when the ranges are known to be exact, as with a complete set of pack offsets.
+    /// With filtered offsets, a range can extend past the entry and its end is only an upper bound.
+    pub(crate) fn with_exact_entry_ranges(mut self) -> Self {
+        self.exact_entry_ranges = true;
+        self
+    }
+}
+
 impl<T> Tree<T>
 where
     T: Send,
@@ -74,9 +90,8 @@ where
     /// themselves deltas. All bases must be represented in this tree; external thin-pack bases must be inserted beforehand.
     ///
     /// * `should_run_in_parallel() -> bool` returns true if the underlying pack is big enough to warrant parallel traversal at all.
-    /// * `resolve(EntrySlice, &mut Vec<u8>) -> Option<()>` resolves the bytes in the pack for the given `EntrySlice` and stores them in the
-    ///   output vector. It returns `Some(())` if the object existed in the pack, or `None` to indicate a resolution error, which would abort the
-    ///   operation as well.
+    /// * `resolve` borrows the bytes at the requested pack range or returns `None` to abort traversal. When offsets
+    ///   are filtered, the range end is an upper bound and the inspector receives the actual end of the entry.
     /// * `pack_entries_end` marks one-past-the-last byte of the last entry in the pack, as the last entries size would otherwise
     ///   be unknown as it's not part of the index file.
     /// * `inspect_object(node_data: &mut T, progress: Progress, context: Context<ThreadLocal State>) -> Result<(), CustomError>` is a function
@@ -121,6 +136,11 @@ where
         let resolver_progress = object_progress.add_child("delta resolver".into());
 
         let start = std::time::Instant::now();
+        let decode = resolve::DecodeOptions {
+            object_hash,
+            limits: self.decode_limits,
+            exact_entry_ranges: self.exact_entry_ranges,
+        };
         let (mut root_items, mut child_items_vec, ref_delta_children) = self.take_root_child_and_refs();
         let ref_delta_children =
             (!ref_delta_children.is_empty()).then(|| OwnShared::new(Mutable::new(ref_delta_children)));
@@ -140,7 +160,7 @@ where
                 resolve_data,
                 inspect_object,
                 ref_delta_children.clone(),
-                object_hash,
+                decode,
                 should_interrupt,
             )?;
         }

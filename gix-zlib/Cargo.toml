@@ -13,7 +13,6 @@ include = ["/src/**/*", "/LICENSE-*"]
 
 [lib]
 doctest = false
-test = false
 
 [features]
 serde = ["dep:serde"]
@@ -26,7 +25,7 @@ sirocco = ["dep:sirocco"]
 [dependencies]
 gix-error = { version = "^0.5.3", path = "../gix-error" }
 zlib-rs = "0.6.2"
-sirocco = { version = "0.4.0", optional = true }
+sirocco = { version = "0.4.2", optional = true }
 serde = { version = "1.0.114", optional = true, default-features = false, features = ["derive"] }
 
 [dev-dependencies]

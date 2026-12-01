@@ -3,6 +3,10 @@
 /// while being shareable among threads without a lock.
 /// It does this by making the guarantee that iteration only happens once.
 pub struct Tree<T> {
+    /// The limits on inflated entries and each traversal task's workspace.
+    decode_limits: crate::data::DecodeLimits,
+    /// Whether the next offset is the end of the entry rather than an upper bound.
+    exact_entry_ranges: bool,
     /// The root nodes, i.e. base objects
     // SAFETY invariant: see Item.children
     root_items: Vec<tree::Item<T>>,

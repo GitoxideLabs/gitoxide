@@ -55,6 +55,7 @@ pub fn main() -> Result<()> {
         .and_then(crate::shared::pretty::TraceGuard::output)
         .unwrap_or_default();
     let object_hash = args.object_hash;
+    let repo_trust = args.repo_trust;
     let config = args.config;
     let repository = args.repository;
     let repository_path = repository.clone();
@@ -90,7 +91,7 @@ pub fn main() -> Result<()> {
                     options.cli_overrides(config.clone())
                 }
             };
-            let mut repo = match args.repo_trust {
+            let mut repo = match repo_trust {
                 Some(trust) => trust
                     .apply(configure_open_options(gix::open::Options::default_for_level(
                         trust.level(),
@@ -964,6 +965,10 @@ pub fn main() -> Result<()> {
                     move |progress, out, err| {
                         let mode = verify_mode(decode, re_encode);
                         let output_statistics = if statistics { Some(format) } else { None };
+                        let decode_limits = gix::config::tree::gitoxide::Objects::decode_limits_from_overrides(
+                            repo_trust.map_or(gix::sec::Trust::Reduced, super::options::Trust::level),
+                            &config,
+                        )?;
                         verify::pack_or_pack_index(
                             path,
                             progress,
@@ -977,6 +982,7 @@ pub fn main() -> Result<()> {
                                 should_interrupt: &should_interrupt,
                                 object_hash,
                             },
+                            decode_limits,
                         )
                     },
                 )

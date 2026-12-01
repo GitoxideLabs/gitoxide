@@ -1,7 +1,7 @@
 use gix_error::Result;
 use std::ops::Deref;
 
-use gix_error::{Message, OptionExt, ResultExt, bail, message, not_found};
+use gix_error::{Message, OptionExt, ResultExt, bail, not_found};
 
 use gix_pack::cache::DecodeEntry;
 
@@ -367,19 +367,9 @@ where
                             },
                         };
                         let entry = pack.entry(pack_offset)?;
-                        let size = entry.decompressed_size;
-                        let size_usize = usize::try_from(size).or_raise(|| {
-                            message!("Cannot store pack entry of {size} bytes in memory: the entry size cannot be represented in memory")
-                                .allocation_failure()
-                        })?;
-                        buf.clear();
-                        buf.try_reserve(size_usize).or_raise(|| {
-                            message!("Cannot store pack entry of {size} bytes in memory").allocation_failure()
-                        })?;
-                        buf.resize(size_usize, 0);
                         assert_eq!(pack.id, pack_id.to_intrinsic_pack_id(), "both ids must always match");
 
-                        let entry_size_past_header = pack.decompress_entry(&entry, &mut inflate, buf)?;
+                        let entry_size_past_header = pack.decompress_entry_into(&entry, &mut inflate, buf)?;
                         let location = gix_pack::data::entry::Location {
                             pack_id: pack.id,
                             pack_offset,

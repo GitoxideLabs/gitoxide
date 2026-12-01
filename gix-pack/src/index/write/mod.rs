@@ -93,6 +93,7 @@ pub(super) mod function {
     /// * `object_hash` defines what kind of object hash we write into the index file.
     /// * `pack_version` is the version of the underlying pack for which `entries` are read. It's used in case none of these objects are provided
     ///   to compute a pack-hash.
+    /// * `decode_limits` bounds inflated pack entries and the workspace for each delta-tree task during indexing.
     ///
     /// # Remarks
     ///
@@ -111,6 +112,7 @@ pub(super) mod function {
         should_interrupt: &(dyn Fn() -> bool + Sync),
         object_hash: gix_hash::Kind,
         pack_version: crate::data::Version,
+        decode_limits: crate::data::DecodeLimits,
     ) -> Result<Outcome>
     where
         F: FnOnce() -> io::Result<(F2, R)>,
@@ -128,7 +130,8 @@ pub(super) mod function {
         let mut last_seen_trailer = None;
         let (anticipated_num_objects, upper_bound) = entries.size_hint();
         let worst_case_num_objects_after_thin_pack_resolution = upper_bound.unwrap_or(anticipated_num_objects);
-        let mut tree = Tree::with_capacity(worst_case_num_objects_after_thin_pack_resolution)?;
+        let mut tree =
+            Tree::with_capacity(worst_case_num_objects_after_thin_pack_resolution)?.with_decode_limits(decode_limits);
         let indexing_start = std::time::Instant::now();
 
         root_progress.init(Some(4), progress::steps());

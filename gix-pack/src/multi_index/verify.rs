@@ -4,10 +4,29 @@ use std::{cmp::Ordering, time::Instant};
 use gix_error::{OptionExt, bail, cancelled};
 use gix_utils::progress::{Count, DynNestedProgress, Progress};
 
-use crate::{index, multi_index::File, try_exact_vec};
+use crate::{data::DecodeLimits, index, multi_index::File, try_exact_vec};
 
 ///
 pub mod integrity {
+    use crate::{data::DecodeLimits, index};
+
+    /// Options for verifying a multi-index and its referenced packs.
+    #[derive(Clone)]
+    pub struct Options<F> {
+        /// How to traverse and verify each pack.
+        pub pack: index::verify::integrity::Options<F>,
+        /// Decode limits for each pack opened during verification.
+        pub decode_limits: DecodeLimits,
+    }
+
+    impl Default for Options<fn() -> crate::cache::Never> {
+        fn default() -> Self {
+            Options {
+                pack: Default::default(),
+                decode_limits: Default::default(),
+            }
+        }
+    }
 
     /// Returned by [`multi_index::File::verify_integrity()`][crate::multi_index::File::verify_integrity()].
     pub struct Outcome {
@@ -70,7 +89,7 @@ where
         self.verify_integrity_inner(
             progress,
             should_interrupt,
-            false,
+            None,
             index::verify::integrity::Options::default(),
         )
         .map(|o| o.actual_index_checksum)
@@ -78,25 +97,26 @@ where
 
     /// Similar to [`crate::Bundle::verify_integrity()`] but checks all contained indices and their packs.
     ///
-    /// Note that it's considered a failure if an index doesn't have a corresponding pack.
+    /// The [decode limits][integrity::Options::decode_limits] apply to every pack opened during verification.
+    /// An index without a corresponding pack is an error.
     pub fn verify_integrity<C, F>(
         &self,
         progress: &mut dyn DynNestedProgress,
         should_interrupt: &(dyn Fn() -> bool + Sync),
-        options: index::verify::integrity::Options<F>,
+        options: integrity::Options<F>,
     ) -> Result<integrity::Outcome>
     where
         C: crate::cache::DecodeEntry,
         F: Fn() -> C + Send + Clone,
     {
-        self.verify_integrity_inner(progress, should_interrupt, true, options)
+        self.verify_integrity_inner(progress, should_interrupt, Some(options.decode_limits), options.pack)
     }
 
     fn verify_integrity_inner<C, F>(
         &self,
         progress: &mut dyn DynNestedProgress,
         should_interrupt: &(dyn Fn() -> bool + Sync),
-        deep_check: bool,
+        decode_limits: Option<DecodeLimits>,
         options: index::verify::integrity::Options<F>,
     ) -> Result<integrity::Outcome>
     where
@@ -170,8 +190,9 @@ where
             let mut bundle = None;
             let index_file;
             let index_path = parent.join(index_file_name);
-            let index = if deep_check {
-                let opened_bundle = crate::Bundle::at(index_path, self.object_hash)?;
+            let index = if let Some(decode_limits) = decode_limits {
+                let mut opened_bundle = crate::Bundle::at(index_path, self.object_hash)?;
+                opened_bundle.pack = opened_bundle.pack.with_decode_limits(decode_limits);
                 bundle = Some(opened_bundle);
                 bundle.as_ref().map(|b| &b.index).expect("just set")
             } else {

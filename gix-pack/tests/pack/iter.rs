@@ -15,7 +15,7 @@ fn size_of_entry() {
 
 mod new_from_header {
 
-    use std::fs;
+    use std::{fs, io::Write as _};
 
     use gix_odb::{
         pack,
@@ -104,6 +104,40 @@ mod new_from_header {
     }
 
     #[test]
+    fn oversized_inflated_entry_is_rejected() -> gix_testtools::TestResult {
+        let object_hash = gix_hash::Kind::Sha1;
+        let declared_size = 8;
+        let mut data = pack::data::header::encode(pack::data::Version::V2, 1).to_vec();
+        pack::data::entry::Header::Blob.write_to(declared_size, &mut data)?;
+        let mut compress = gix_zlib::stream::deflate::Write::new(Vec::new(), gix_zlib::Compression::NONE);
+        compress.write_all(b"A blob larger than the declared entry size.")?;
+        compress.flush()?;
+        data.extend(compress.into_inner());
+        let mut hash = gix_hash::hasher(object_hash);
+        hash.update(&data);
+        data.extend_from_slice(hash.try_finalize()?.as_slice());
+
+        let mut entries = pack::data::input::BytesToEntriesIter::new_from_header(
+            data.as_slice(),
+            Mode::Verify,
+            EntryDataMode::KeepAndCrc32,
+            object_hash,
+        )?
+        .with_decode_limits(pack::data::DecodeLimits {
+            max_entry_bytes: Some(declared_size),
+
+            ..Default::default()
+        });
+        let err = entries
+            .next()
+            .transpose()
+            .expect_err("the blob exceeds its declared size");
+        assert!(err.is_corrupted(), "excess output makes the entry invalid");
+        assert!(entries.next().is_none(), "an oversized stream ends iteration");
+        Ok(())
+    }
+
+    #[test]
     fn version_3_is_accepted() -> gix_testtools::TestResult {
         let mut data = fs::read(fixture_path(SMALL_PACK))?;
         data[4..8].copy_from_slice(&3u32.to_be_bytes());
@@ -130,8 +164,9 @@ mod new_from_header {
     #[test]
     fn restore_missing_trailer() -> gix_testtools::TestResult {
         let pack = fs::read(fixture_path(SMALL_PACK))?;
+        let pack_end = pack.len() - gix_hash::Kind::Sha1.len_in_bytes();
         let mut iter = pack::data::input::BytesToEntriesIter::new_from_header(
-            std::io::BufReader::new(&pack[..pack.len() - 20]),
+            std::io::BufReader::new(&pack[..pack_end]),
             Mode::Restore,
             EntryDataMode::Ignore,
             gix_hash::Kind::Sha1,
@@ -142,6 +177,18 @@ mod new_from_header {
             iter.next().expect("last object")?.trailer.expect("trailer id"),
             pack::data::File::at(fixture_path(SMALL_PACK), gix_hash::Kind::Sha1)?.checksum(),
             "the correct checksum should be restored"
+        );
+
+        let iter = pack::data::input::BytesToEntriesIter::new_from_header(
+            std::io::BufReader::new(&pack[..pack_end - 1]),
+            Mode::Restore,
+            EntryDataMode::Ignore,
+            gix_hash::Kind::Sha1,
+        )?;
+        assert_eq!(
+            iter.collect::<gix_error::Result<Vec<_>>>()?.len(),
+            num_objects - 1,
+            "the last entry is not recoverable when its own zlib trailer is incomplete"
         );
         Ok(())
     }

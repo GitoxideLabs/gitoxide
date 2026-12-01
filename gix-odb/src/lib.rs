@@ -182,6 +182,8 @@ pub struct Store {
     loose_compression: gix_zlib::Compression,
     /// The initial sharing policy for newly created handles.
     shared_repository_permissions: gix_fs::SharedPermissions,
+    /// Limits for decoding packed and loose objects.
+    decode_limits: gix_pack::data::DecodeLimits,
 }
 
 /// Create a new cached handle to the object store with support for additional options.
