@@ -6841,7 +6841,11 @@ fn built_in_diff(path: &PathChange, change: &FileChange, rendered: Option<BStrin
     if binary {
         lines.push("Binary files differ".into());
     } else if let Some(rendered) = rendered {
-        lines.extend(rendered.lines().map(BString::from));
+        lines.extend(
+            rendered
+                .lines_with_terminator()
+                .map(|line| BString::from(line.strip_suffix(b"\n").unwrap_or(line))),
+        );
     }
     BuiltInDiff::new(
         format!("{} {}", path.kind.letter(), path.path.to_str_lossy()).into(),
@@ -12390,6 +12394,30 @@ added
                 "the exit code is retained"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn pager_keeps_carriage_returns_in_hunks() -> gix_testtools::TestResult {
+        let fixture = gix_testtools::scripted_fixture_read_only("pager-line-ending.sh")?;
+        let repository = test_repository::open_with(&fixture, ["core.pager=delta"])?;
+        let mut pool = LineDiffPool::new(&fixture, false, 1);
+        let changes = load_worktree_changes(&repository, &mut pool)?;
+        let [path] = changes.paths.as_slice() else {
+            unreachable!("only one file changed");
+        };
+        assert_eq!(path.lines, Some((1, 1)), "changing CRLF to LF replaces one line");
+        let FileDiff::Pager { diff, .. } = prepare_file_diff_with_repository(&repository, &changes.diffs[0], path)?
+        else {
+            unreachable!("the configured pager receives the built-in diff");
+        };
+        let mut patch = Vec::new();
+        diff.write_to(&mut patch)?;
+        assert!(
+            patch.ends_with(b"-b\r\n+b\n"),
+            "the pager receives the difference between CRLF and LF: {:?}",
+            patch.as_bstr()
+        );
         Ok(())
     }
 
