@@ -1394,7 +1394,10 @@ pub fn main() -> Result<()> {
                 })?;
                 if !matched {
                     // Like `git check-ignore`, signal "no path was excluded" through the exit
-                    // status instead of an error message; all output was flushed above.
+                    // status instead of an error message; all output was flushed above. Drop
+                    // the trace guard explicitly so buffered `--trace` output still reaches
+                    // stderr before the process ends.
+                    drop(_trace_guard);
                     std::process::exit(1);
                 }
                 Ok(())
