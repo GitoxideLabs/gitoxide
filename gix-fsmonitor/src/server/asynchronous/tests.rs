@@ -3,7 +3,10 @@ use super::*;
 struct Source {
     housekeeping: Housekeeping,
     batch: Option<Batch>,
+    /// Simulated fence result. Tests can replace it to model recovery without a native watcher.
     fence: std::result::Result<Fence, SynchronizeError>,
+    /// Counts `synchronize_at` calls, including failures, to verify that full-scan replies skip fencing.
+    fence_attempts: usize,
 }
 
 #[allow(clippy::unused_async_trait_impl)]
@@ -29,6 +32,7 @@ impl EventSource for Source {
         _directory: &Path,
         _deadline: Instant,
     ) -> std::result::Result<Fence, SynchronizeError> {
+        self.fence_attempts += 1;
         self.fence
     }
     fn supports_cookie_synchronization(&self) -> bool {
@@ -82,6 +86,7 @@ async fn cookie_cleanup_holds_ownership_until_the_marker_is_removed() -> gix_err
         housekeeping: Housekeeping::default(),
         batch: None,
         fence: Err(SynchronizeError::Unsupported),
+        fence_attempts: 0,
     };
     let cookie = create_cookie(&source, directory.path()).await?;
     let path = cookie.path.clone();
@@ -119,6 +124,7 @@ async fn cancelling_a_root_check_preserves_the_ingested_batch_and_recovery_state
             generation: 7,
             sequence: 42,
         }),
+        fence_attempts: 0,
     };
     let mut monitor = Monitor::new(layout, source, Default::default()).await?;
     let io = monitor.watcher.housekeeping.io.clone();
@@ -176,6 +182,7 @@ async fn async_responses_use_the_shared_loss_generation_and_deadline_rules() -> 
             }),
         ),
         (None, Err(SynchronizeError::TimedOut)),
+        (None, Err(SynchronizeError::Busy)),
         (None, Err(SynchronizeError::CoverageLost)),
     ] {
         let directory = gix_testtools::tempfile::tempdir()?;
@@ -194,11 +201,13 @@ async fn async_responses_use_the_shared_loss_generation_and_deadline_rules() -> 
             housekeeping: Housekeeping::default(),
             batch: None,
             fence,
+            fence_attempts: 0,
         };
         let mut monitor = Monitor::new(layout, source, Default::default()).await?;
-        monitor.generation = Some(7);
         let now = Instant::now();
-        let baseline = monitor.journal.response(b"", true, now);
+        let baseline = monitor.response(b"", now).await;
+        assert!(baseline.ends_with(b"\0/\0"), "a new client needs a full scan");
+        assert_eq!(monitor.watcher.fence_attempts, 0, "a full scan needs no delivery fence");
         let previous = baseline
             .split(|byte| *byte == 0)
             .next()
@@ -233,7 +242,40 @@ async fn async_responses_use_the_shared_loss_generation_and_deadline_rules() -> 
                 "loss, generation conflicts and incomplete fences require a full baseline"
             );
         }
-        if fence.is_err() {
+        if matches!(fence, Err(SynchronizeError::TimedOut | SynchronizeError::Busy)) {
+            assert!(
+                monitor.healthy && monitor.retry.is_none(),
+                "a transient fence failure leaves coverage eligible for the next query"
+            );
+            let full_scan_token = response
+                .split(|byte| *byte == 0)
+                .next()
+                .expect("the full response begins with a token");
+            assert_ne!(
+                full_scan_token, previous,
+                "the full response invalidates earlier tokens"
+            );
+            for _ in 0..5 {
+                assert_eq!(
+                    monitor.response(previous, now).await,
+                    response,
+                    "queued clients with invalidated tokens receive the current full-scan baseline"
+                );
+            }
+            assert_eq!(
+                monitor.watcher.fence_attempts, 1,
+                "only the first client waits on the stalled fence"
+            );
+            monitor.watcher.fence = Ok(Fence {
+                generation: 7,
+                sequence: 42,
+            });
+            let next = monitor.response(full_scan_token, now).await;
+            assert!(
+                !next.ends_with(b"\0/\0"),
+                "the next query can certify incremental delivery within the recovery interval"
+            );
+        } else if fence.is_err() {
             assert!(
                 !monitor.healthy && monitor.retry.is_some(),
                 "failed synchronization schedules recovery"

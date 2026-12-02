@@ -92,6 +92,10 @@ impl<S: EventSource> Monitor<S> {
 
     pub(super) async fn response(&mut self, requested: &[u8], now: Instant) -> Vec<u8> {
         self.maintenance(now).await;
+        if self.state.journal.retained_sequence(requested).is_none() {
+            // The full scan follows this reply, and any pending notifications will be recorded after its token.
+            return self.state.journal.response(requested, false, now);
+        }
         let deadline = Instant::now() + self.state.options.fence_timeout;
         let mut complete = false;
         if self.state.healthy && !self.state.root_lost {
@@ -124,6 +128,9 @@ impl<S: EventSource> Monitor<S> {
                             }
                         }
                     }
+                }
+                Err(gix_notify::SynchronizeError::TimedOut | gix_notify::SynchronizeError::Busy) => {
+                    // Keep the watches. Resetting the journal below lets queued clients skip the fence.
                 }
                 Err(_error) => {
                     gix_trace::warn!(error = %_error, "filesystem synchronization requires a full response");

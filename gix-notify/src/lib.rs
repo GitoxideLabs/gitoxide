@@ -80,8 +80,8 @@
 //! futures do not drain the queue, and draining remains synchronous. This feature is runtime
 //! independent and does not depend on Tokio. Blocking [`Watcher`] remains available.
 //!
-//! Abandoning a reply does not cancel native work. Unobserved registration errors remain queued;
-//! deadlines do not cancel an active native flush. Async watcher drop requests cleanup without
+//! The control owner finishes active filesystem calls even after a reply is abandoned. Unobserved
+//! registration errors remain queued. Async watcher drop requests cleanup without
 //! joining; await its `shutdown()` operation to observe safe native resource release.
 #![deny(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]

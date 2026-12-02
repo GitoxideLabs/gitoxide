@@ -39,10 +39,8 @@ fn native_batches_are_published_before_the_fence_and_keep_byte_paths() {
         flags.as_ptr(),
         std::ptr::null(),
     );
-    let fence = receive
-        .try_recv()
-        .expect("the callback observed its marker")
-        .expect("the callback retained continuous coverage");
+    let fence = wait_for_fence(&receive, Instant::now() + std::time::Duration::from_secs(1))
+        .expect("the callback completes the fence after observing its marker");
     assert_eq!(fence.sequence, 2, "the complete native callback precedes a fence");
     let first = lock(&state).drain(crate::Budget {
         max_events: 1,
@@ -62,6 +60,21 @@ fn native_batches_are_published_before_the_fence_and_keep_byte_paths() {
         b"/watched/\xff",
         "event paths are byte-preserving"
     );
+}
+
+#[test]
+fn a_queued_marker_reply_cannot_certify_an_expired_fence() -> gix_error::TestResult {
+    let (reply, receive) = mpsc::sync_channel(1);
+    reply.send(Ok(Fence {
+        generation: 7,
+        sequence: 42,
+    }))?;
+    assert_eq!(
+        wait_for_fence(&receive, Instant::now()),
+        Err(SynchronizeError::TimedOut),
+        "a marker result is usable only until the fence deadline"
+    );
+    Ok(())
 }
 
 #[test]

@@ -92,9 +92,8 @@ impl Journal {
         }
     }
 
-    pub fn response(&mut self, requested: &[u8], complete: bool, now: Instant) -> Vec<u8> {
-        self.expire(now);
-        let since = std::str::from_utf8(requested)
+    pub(super) fn retained_sequence(&self, requested: &[u8]) -> Option<u64> {
+        std::str::from_utf8(requested)
             .ok()
             .and_then(|token| token.strip_prefix(&self.prefix()))
             .filter(|sequence| {
@@ -103,14 +102,14 @@ impl Journal {
                     && (*sequence == "0" || !sequence.starts_with('0'))
             })
             .and_then(|sequence| sequence.parse::<u64>().ok())
-            .filter(|sequence| *sequence >= self.floor && *sequence <= self.sequence);
+            .filter(|sequence| *sequence >= self.floor && *sequence <= self.sequence)
+    }
+
+    pub fn response(&mut self, requested: &[u8], complete: bool, now: Instant) -> Vec<u8> {
+        self.expire(now);
         let mut out = self.token().into_bytes();
         out.push(0);
-        if !complete || since.is_none() {
-            out.extend_from_slice(b"/\0");
-            return out;
-        }
-        if let Some(since) = since {
+        if complete && let Some(since) = self.retained_sequence(requested) {
             let paths: BTreeSet<_> = self
                 .entries
                 .iter()
@@ -121,6 +120,8 @@ impl Journal {
                 out.extend_from_slice(path);
                 out.push(0);
             }
+        } else {
+            out.extend_from_slice(b"/\0");
         }
         out
     }

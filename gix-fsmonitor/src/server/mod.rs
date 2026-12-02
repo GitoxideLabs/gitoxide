@@ -144,9 +144,11 @@ pub struct Options {
     /// filesystem events do not. An active exchange finishes before idle shutdown is considered.
     pub idle_timeout: Option<Duration>,
     /// Maximum wait for a native delivery fence or synchronization cookie. Defaults to one second.
-    /// An incomplete fence requires a full scan.
+    /// An incomplete fence requires a full scan and invalidates earlier tokens. Queries without a
+    /// retained token return a full-scan response without waiting for synchronization.
     pub fence_timeout: Duration,
-    /// Delay before retrying failed watch registration or synchronization. Defaults to five seconds.
+    /// Delay before retrying failed watch registration or repairing coverage after synchronization
+    /// fails. Defaults to five seconds. A query with a fresh token can retry a timed-out or busy fence.
     pub retry_interval: Duration,
     /// Maximum polling interval for synchronization cookies. Defaults to 20 milliseconds.
     /// IPC clients, source notifications, and shutdown requests wake the server directly.

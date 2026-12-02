@@ -115,7 +115,7 @@ fn immediate_writes_across_roots_are_covered_by_native_fences() -> TestResult {
     assert_eq!(
         watcher.synchronize_at(&first, Instant::now()),
         Err(SynchronizeError::TimedOut),
-        "expired deadlines never block on a native flush"
+        "an expired deadline rejects synchronization immediately"
     );
     Ok(())
 }

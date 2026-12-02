@@ -7,7 +7,7 @@
 //!
 //! Dropping an operation abandons its reply, **not** its native work. Only one operation may
 //! be outstanding; use [`crate::asynchronous::Watcher::idle()`] before retrying after abandoning a reply. Fence
-//! deadlines bound the reply wait but do not cancel an uncancellable native flush. Unobserved
+//! deadlines bound the reply wait while the owner finishes any active filesystem calls. Unobserved
 //! registration failures become queue diagnostics. Dropping a watcher requests shutdown without
 //! joining on the caller's thread; the owner retains native resources until safe teardown finishes.
 //! Await [`crate::asynchronous::Watcher::shutdown()`] to observe completion and release of all resources.

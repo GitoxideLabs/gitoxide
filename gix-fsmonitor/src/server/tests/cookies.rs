@@ -255,8 +255,14 @@ fn cookie_queries_ingest_the_complete_batch_and_its_queued_tail() -> TestResult 
 fn stale_cookie_events_cannot_complete_a_new_query() -> TestResult {
     let fixture = Fixture::new(true)?;
     let initial = fixture.query(b"")?;
+    let warmed = fixture.query(token(&initial))?;
+    assert_eq!(
+        paths(&warmed),
+        b"",
+        "an incremental query gives the source a marker event to replay"
+    );
     *lock(&fixture.delivery) = Delivery::StaleCookies;
-    let incomplete = fixture.query(token(&initial))?;
+    let incomplete = fixture.query(token(&warmed))?;
     assert_eq!(
         paths(&incomplete),
         b"/\0",

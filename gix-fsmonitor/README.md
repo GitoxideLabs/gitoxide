@@ -95,9 +95,11 @@ unique cookie and consumes the complete queued batch; missing cookies,
 notification loss, or changed watch coverage require a full scan.
 
 Reported event loss, incomplete delivery fences, and tokens outside the retained
-journal history require full scans. Native root checks and delivery fences do not
-detect every silent notification gap. Applications that need protection against
-those gaps must arrange independent full verification.
+journal history require full scans. Only requests with a retained token wait for a
+fence. If a fence fails, queued requests with invalidated tokens get a full-scan
+response without waiting for another fence. Native root checks and delivery fences
+do not detect every silent notification gap. Applications that need protection
+against those gaps must arrange independent full verification.
 
 ### Explicit shutdown
 
