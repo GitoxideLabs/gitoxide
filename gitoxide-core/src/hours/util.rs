@@ -5,17 +5,17 @@ use gix::bstr::{BStr, ByteSlice};
 use crate::hours::core::HOURS_PER_WORKDAY;
 
 #[derive(Debug)]
-pub struct WorkByPerson {
-    pub name: Vec<&'static BStr>,
-    pub email: Vec<&'static BStr>,
+pub struct WorkByPerson<'a> {
+    pub name: Vec<&'a BStr>,
+    pub email: Vec<&'a BStr>,
     pub hours: f32,
     pub num_commits: u32,
     pub files: FileStats,
     pub lines: LineStats,
 }
 
-impl WorkByPerson {
-    pub fn merge(&mut self, other: &WorkByEmail) {
+impl<'a> WorkByPerson<'a> {
+    pub fn merge(&mut self, other: &WorkByEmail<'a>) {
         if !self.name.contains(&other.name) {
             self.name.push(other.name);
         }
@@ -29,8 +29,8 @@ impl WorkByPerson {
     }
 }
 
-impl<'a> From<&'a WorkByEmail> for WorkByPerson {
-    fn from(w: &'a WorkByEmail) -> Self {
+impl<'a> From<&WorkByEmail<'a>> for WorkByPerson<'a> {
+    fn from(w: &WorkByEmail<'a>) -> Self {
         WorkByPerson {
             name: vec![w.name],
             email: vec![w.email],
@@ -71,7 +71,7 @@ where
     }
 }
 
-impl WorkByPerson {
+impl WorkByPerson<'_> {
     pub fn write_to(
         &self,
         total_hours: f32,
@@ -117,9 +117,9 @@ impl WorkByPerson {
 }
 
 #[derive(Debug)]
-pub struct WorkByEmail {
-    pub name: &'static BStr,
-    pub email: &'static BStr,
+pub struct WorkByEmail<'a> {
+    pub name: &'a BStr,
+    pub email: &'a BStr,
     pub hours: f32,
     pub num_commits: u32,
     pub files: FileStats,

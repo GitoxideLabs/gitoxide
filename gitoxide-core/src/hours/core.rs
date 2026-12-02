@@ -16,10 +16,11 @@ use crate::hours::{
 const MINUTES_PER_HOUR: f32 = 60.0;
 pub const HOURS_PER_WORKDAY: f32 = 8.0;
 
-pub fn estimate_hours(
-    commits: &[(u32, super::SignatureRef<'static>)],
+pub fn estimate_hours<'a>(
+    email: &'a BStr,
+    commits: &[(u32, super::SignatureRef<'a>)],
     stats: &[(u32, FileStats, LineStats)],
-) -> WorkByEmail {
+) -> WorkByEmail<'a> {
     assert!(!commits.is_empty());
     const MAX_COMMIT_DIFFERENCE_IN_MINUTES: f32 = 2.0 * MINUTES_PER_HOUR;
     const FIRST_COMMIT_ADDITION_IN_MINUTES: f32 = 2.0 * MINUTES_PER_HOUR;
@@ -31,7 +32,7 @@ pub fn estimate_hours(
         let mut cur = commits.next().expect("at least one commit if we are here");
 
         for next in commits {
-            let change_in_minutes = (next.seconds().saturating_sub(cur.seconds())) as f32 / MINUTES_PER_HOUR;
+            let change_in_minutes = next.seconds.saturating_sub(cur.seconds) as f32 / MINUTES_PER_HOUR;
             if change_in_minutes < MAX_COMMIT_DIFFERENCE_IN_MINUTES {
                 hours += change_in_minutes / MINUTES_PER_HOUR;
             } else {
@@ -66,7 +67,7 @@ pub fn estimate_hours(
     };
     WorkByEmail {
         name: author.name,
-        email: author.email,
+        email,
         hours: FIRST_COMMIT_ADDITION_IN_MINUTES / 60.0 + hours_for_commits,
         num_commits: commits.len() as u32,
         files,
@@ -193,9 +194,9 @@ pub fn spawn_tree_delta_threads<'scope>(
     (tx, stat_workers)
 }
 
-pub fn deduplicate_identities(persons: &[WorkByEmail]) -> Vec<WorkByPerson> {
-    let mut email_to_index = HashMap::<&'static BStr, usize>::with_capacity(persons.len());
-    let mut name_to_index = HashMap::<&'static BStr, usize>::with_capacity(persons.len());
+pub fn deduplicate_identities<'a>(persons: &[WorkByEmail<'a>]) -> Vec<WorkByPerson<'a>> {
+    let mut email_to_index = HashMap::<&BStr, usize>::with_capacity(persons.len());
+    let mut name_to_index = HashMap::<&BStr, usize>::with_capacity(persons.len());
     let mut out = Vec::<WorkByPerson>::with_capacity(persons.len());
     for person_by_email in persons {
         match email_to_index.entry(person_by_email.email) {
