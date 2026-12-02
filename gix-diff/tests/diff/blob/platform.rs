@@ -63,14 +63,25 @@ fn byte_lines_without_terminator() -> TestResult {
             (input, input),
             "patch bytes retain line terminators"
         );
-        let input = change.patch_input();
-        let expected = change.patch_data().0.lines_with_terminator().collect::<Vec<_>>();
-        for tokens in [&input.before, &input.after] {
-            assert_eq!(
-                tokens.iter().map(|&token| input.interner[token]).collect::<Vec<_>>(),
+        let with_terminators = input.lines_with_terminator().collect::<Vec<_>>();
+        for (patch_input, expected, behavior) in [
+            (change.patch_input(), with_terminators.as_slice(), "retain terminators"),
+            (
+                change.patch_input_without_line_terminators(),
                 expected,
-                "validated patch input keeps line terminators, like Git: {expected:?}"
-            );
+                "strip LF and CRLF terminators",
+            ),
+        ] {
+            for tokens in [&patch_input.before, &patch_input.after] {
+                assert_eq!(
+                    tokens
+                        .iter()
+                        .map(|&token| patch_input.interner[token])
+                        .collect::<Vec<_>>(),
+                    expected,
+                    "validated patch input must {behavior} in {input:?}"
+                );
+            }
         }
     }
     Ok(())

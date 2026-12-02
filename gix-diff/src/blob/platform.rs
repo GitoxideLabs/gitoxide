@@ -291,7 +291,7 @@ pub mod set_resource {
 pub mod prepare_diff {
     use bstr::BStr;
 
-    use crate::blob::platform::Resource;
+    use crate::blob::platform::{Resource, resource::ByteLinesWithoutTerminator};
 
     /// A present resource with available diffable text, which may be empty or derived by a text conversion.
     /// Obtain this from [`TextChange`]; missing and binary resources cannot be represented by this type.
@@ -372,11 +372,25 @@ pub mod prepare_diff {
         ///
         /// Like in Git, each line keeps its terminator, so lines are only equal if their terminators are equal, too.
         /// Thus, changing `\r\n` to `\n`, or adding a newline to the final line, is a change.
+        /// To ignore line terminators instead, use [`Self::patch_input_without_line_terminators`].
         pub fn patch_input(&self) -> crate::blob::InternedInput<&'a [u8]> {
             let (old, new) = self.patch_data();
             crate::blob::InternedInput::new(
                 imara_diff::sources::byte_lines(old),
                 imara_diff::sources::byte_lines(new),
+            )
+        }
+
+        /// Tokenize validated text without line terminators, interpreting an absent side as empty.
+        ///
+        /// Unlike [`Self::patch_input`], this strips `\n` and any `\r` immediately preceding it, so differences
+        /// only in line terminators do not count as changes. A lone `\r` remains part of the line.
+        /// Use [`crate::blob::unified_diff::ConsumeBinaryHunk::new`] to render these tokens with a chosen newline.
+        pub fn patch_input_without_line_terminators(&self) -> crate::blob::InternedInput<&'a [u8]> {
+            let (old, new) = self.patch_data();
+            crate::blob::InternedInput::new(
+                ByteLinesWithoutTerminator::new(old),
+                ByteLinesWithoutTerminator::new(new),
             )
         }
     }
