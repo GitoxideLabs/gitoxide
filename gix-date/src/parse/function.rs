@@ -68,6 +68,10 @@ use gix_error::{ResultExt, bail};
 /// and dots prefer day/month when the year is last. Short years such as `08` in
 /// `02/14/08` use the same complete 70 pivot as textual dates. Four-digit years retain their literal value.
 ///
+/// An ISO end-of-day clock of `24:00` resolves to midnight on the following date,
+/// preserving any explicit offset. In extended ISO dates, `T` or whitespace must
+/// separate the date and clock. The minutes, seconds, and any fractional digits must be zero.
+///
 /// Numeric and ISO dates without an explicit timezone use `now`'s timezone and the target
 /// date's offset, or UTC without a reference. Explicit offsets always take precedence.
 /// For example, with `now` set to `2025-01-15T10:00:00[America/New_York]`:
@@ -219,9 +223,7 @@ pub fn parse(input: &str, now: Option<ZonedDateTime>) -> Result<Time> {
         Time::new(val.timestamp().as_second(), val.offset().seconds())
     } else if let Ok(val) = rfc2822_relaxed(absolute_input) {
         Time::new(val.timestamp().as_second(), val.offset().seconds())
-    } else if let Ok(val) = strptime_relaxed(ISO8601.0, absolute_input) {
-        Time::new(val.timestamp().as_second(), val.offset().seconds())
-    } else if let Ok(val) = strptime_relaxed(ISO8601_STRICT.0, absolute_input) {
+    } else if let Some(val) = iso8601_relaxed(absolute_input) {
         Time::new(val.timestamp().as_second(), val.offset().seconds())
     } else if let Ok(val) = strptime_relaxed(GITOXIDE.0, absolute_input) {
         Time::new(val.timestamp().as_second(), val.offset().seconds())
@@ -297,6 +299,33 @@ pub fn parse_header(input: &str) -> Option<Time> {
     let offset = parse_offset(offset).unwrap_or_default();
     let time = Time { seconds, offset };
     Some(time)
+}
+
+fn iso8601_relaxed(input: &str) -> Option<ZonedDateTime> {
+    let formats = [ISO8601.0, ISO8601_STRICT.0];
+    let date = formats
+        .into_iter()
+        .find_map(|format| strptime_relaxed(format, input).ok());
+    if date.is_some() || !input.contains("24:") {
+        return date;
+    }
+    // Jiff's space in the format can match zero bytes, so check the separator explicitly.
+    let (_, date_end) = jiff::fmt::strtime::BrokenDownTime::parse_prefix(SHORT.0, input).ok()?;
+    let format = match *input.as_bytes().get(date_end)? {
+        b'T' => ISO8601_STRICT.0,
+        byte if byte.is_ascii_whitespace() => ISO8601.0,
+        _ => return None,
+    };
+    // Match hour 24 literally so Jiff still parses the separators and offset.
+    let parts = jiff::fmt::strtime::parse(format.replace("%H", "24"), input).ok()?;
+    if parts.minute()? != 0 || parts.second()? != 0 {
+        return None;
+    }
+    let next_day = parts.to_date().ok()?.tomorrow().ok()?;
+    next_day
+        .at(0, 0, 0, 0)
+        .to_zoned_datetime(parts.offset()?.to_time_zone())
+        .ok()
 }
 
 /// This is just like `ZonedDateTime::strptime`, but it allows parsing datetimes
