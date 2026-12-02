@@ -7060,10 +7060,15 @@ Native tests: 2s"
         );
         app.actions_expanded = true;
         terminal.draw(|frame| draw(frame, &mut app, &decorations))?;
+        let commit_actions = rendered_line(&terminal, 1);
         assert!(
-            rendered_line(&terminal, 1).contains(" reword · new · New-empty · delete · unpin "),
+            commit_actions.contains(" reword · new · New-empty · delete · Erase · unpin "),
             "the commit actions float above their prefix"
         );
+        let erase_column = commit_actions[..commit_actions.find("Erase").expect("Erase is visible")]
+            .chars()
+            .count() as u16;
+        assert_shortcut(&terminal.backend().buffer()[(erase_column, 1)]);
         assert!(
             rendered_line(&terminal, 3).contains("actions · enrich · 2 stash & return · @ with worktree · copy"),
             "both travel choices stay outside the active actions prefix"
