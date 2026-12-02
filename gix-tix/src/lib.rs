@@ -384,7 +384,7 @@ fn line_counts_for_change(
         FileChange::Worktree { old, new } => {
             let cache = worktree_cache.ok_or_raise(|| message("a working tree is required to count changed lines"))?;
             set_worktree_resources(repository, cache, old.as_ref(), new.as_ref())?;
-            gix::object::blob::diff::Platform { resource_cache: cache }.line_counts()?
+            gix::object::blob::diff::Platform::new(cache).line_counts()?
         }
         FileChange::Unavailable(_) => None,
     };

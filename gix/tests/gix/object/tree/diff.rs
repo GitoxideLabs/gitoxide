@@ -195,6 +195,42 @@ fn line_ending_edits_match_git_numstat_and_retain_blob_bytes() -> TestResult {
             Ok(())
         })?;
         assert_eq!(hunks, 1, "the edit in {} occupies one hunk", change.location());
+
+        let mut diff = diff.strip_line_terminators(true);
+        let expected_insertions = u32::from(change.location() == "append-after-unterminated");
+        let stripped_counts = diff.line_counts()?.expect("both sides are text");
+        assert_eq!(
+            (stripped_counts.insertions, stripped_counts.removals),
+            (expected_insertions, 0),
+            "only content edits count when stripping terminators from {}",
+            change.location()
+        );
+        let mut stripped_insertions = 0;
+        diff.lines(|hunk| {
+            let lines::Change::Addition { lines } = hunk else {
+                panic!(
+                    "stripping terminators leaves no replacement or deletion in {}",
+                    change.location()
+                );
+            };
+            assert_eq!(lines, [b"c".as_bstr()], "the added line has no terminator");
+            stripped_insertions += 1;
+            Ok(())
+        })?;
+        assert_eq!(
+            stripped_insertions,
+            expected_insertions,
+            "callbacks report only content edits in {}",
+            change.location()
+        );
+        assert_eq!(
+            diff.strip_line_terminators(false)
+                .line_counts()?
+                .expect("both sides are text"),
+            counts,
+            "disabling stripping restores the default counts for {}",
+            change.location()
+        );
         Ok(std::ops::ControlFlow::Continue(()))
     })?;
     assert_eq!(numstat, git_numstat, "line-ending edit counts match Git");
