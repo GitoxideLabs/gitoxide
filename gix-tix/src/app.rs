@@ -12,6 +12,7 @@ use gix::{
     traverse::commit::ParentIds,
 };
 
+use crate::edit::delete::Mode as DeleteMode;
 use crate::graph_tiles::{Edge, ROUTE_COLORS, SUBLANES_PER_CELL, Tile, route_edges};
 use crate::index_set::IndexSet;
 
@@ -515,6 +516,7 @@ pub(crate) enum Action {
     Spill,
     Split,
     Delete,
+    Erase,
     Rebase,
     RebaseUpdate,
     #[cfg(feature = "blocking-network-client")]
@@ -578,7 +580,7 @@ pub(crate) enum Effect {
     Unstash(ObjectId),
     Spill(ObjectId),
     Split(ObjectId),
-    Delete(ObjectId),
+    RemoveCommit(ObjectId, DeleteMode),
     Rebase {
         base: ObjectId,
         onto: ObjectId,
@@ -2338,6 +2340,7 @@ impl App {
                 | Action::Spill
                 | Action::Split
                 | Action::Delete
+                | Action::Erase
                 | Action::TimeTravel { .. }
                 | Action::TogglePin
                 | Action::Rebase
@@ -2846,9 +2849,14 @@ impl App {
                 self.actions_expanded = false;
                 return vec![Effect::Discard(self.worktree_changes.selected)];
             }
-            Action::Delete if self.can_delete() => {
-                let id = self.rows[self.selected.expect("delete requires a selection")].id;
-                return vec![Effect::Delete(id)];
+            Action::Delete | Action::Erase if self.can_delete() => {
+                let id = self.rows[self.selected.expect("removing a commit requires a selection")].id;
+                let mode = if action == Action::Erase {
+                    DeleteMode::Erase
+                } else {
+                    DeleteMode::Delete
+                };
+                return vec![Effect::RemoveCommit(id, mode)];
             }
             Action::Rebase if self.can_rebase() => {
                 let base = self.rows[self.selected.expect("rebase requires a selection")].id;
@@ -6834,7 +6842,14 @@ mod tests {
         assert!(!app.can_delete(), "loading history cannot delete commits");
         complete(&mut app);
         assert!(app.can_delete());
-        assert_eq!(app.update(Action::Delete), vec![Effect::Delete(id(2))]);
+        assert_eq!(
+            app.update(Action::Delete),
+            vec![Effect::RemoveCommit(id(2), DeleteMode::Delete)]
+        );
+        assert_eq!(
+            app.update(Action::Erase),
+            vec![Effect::RemoveCommit(id(2), DeleteMode::Erase)]
+        );
 
         let mut merge = App::new(10);
         merge.extend_commits(vec![row_with_parents(3, &[2, 1]), row(2), row(1)]);
@@ -6858,7 +6873,7 @@ mod tests {
             assert!(merge.can_delete(), "an AutoMerge is deletable at HEAD or above it");
             assert_eq!(
                 merge.update(Action::Delete),
-                vec![Effect::Delete(id(3))],
+                vec![Effect::RemoveCommit(id(3), DeleteMode::Delete)],
                 "deletion always dispatches the selected AutoMerge"
             );
         }
@@ -9182,6 +9197,7 @@ mod tests {
             }
             for action in [
                 Action::Delete,
+                Action::Erase,
                 Action::NewEmptyCommit,
                 Action::NewBelowCommit,
                 Action::TogglePin,
