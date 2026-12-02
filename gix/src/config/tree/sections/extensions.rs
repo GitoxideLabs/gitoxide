@@ -11,9 +11,15 @@ impl Extensions {
         keys::Boolean::new_boolean("relativeWorktrees", &config::Tree::EXTENSIONS);
     /// The `extensions.objectFormat` key.
     pub const OBJECT_FORMAT: ObjectFormat = ObjectFormat::new_object_format("objectFormat", &config::Tree::EXTENSIONS);
+    /// The `extensions.compatObjectFormat` key, which tells Git to record object IDs in a second format.
+    ///
+    /// When opening a repository, `gix` checks only for its presence because it does not support the extension.
+    pub const COMPAT_OBJECT_FORMAT: ObjectFormat =
+        ObjectFormat::new_object_format("compatObjectFormat", &config::Tree::EXTENSIONS)
+            .with_deviation("gix rejects repositories setting this key with an explicit core.repositoryFormatVersion");
 }
 
-/// The `extensions.objectFormat` key.
+/// A configuration key whose value is an object format.
 pub type ObjectFormat = keys::Any<validate::ObjectFormat>;
 
 mod object_format {
@@ -50,7 +56,12 @@ impl Section for Extensions {
     }
 
     fn keys(&self) -> &[&dyn Key] {
-        &[&Self::OBJECT_FORMAT, &Self::WORKTREE_CONFIG, &Self::RELATIVE_WORKTREES]
+        &[
+            &Self::OBJECT_FORMAT,
+            &Self::COMPAT_OBJECT_FORMAT,
+            &Self::WORKTREE_CONFIG,
+            &Self::RELATIVE_WORKTREES,
+        ]
     }
 }
 

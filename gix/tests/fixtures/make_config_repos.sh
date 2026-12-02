@@ -215,6 +215,73 @@ git init relative-worktrees-invalid-with-repository-format-v1
 EOF
 )
 
+# compatObjectFormat makes Git record each object's ID in a second object format,
+# which gix doesn't do. It is v1-only, and format 0 requires SHA-1.
+for version in 0 1; do
+  git init --object-format=sha1 "compat-object-format-with-repository-format-v$version"
+  (cd "compat-object-format-with-repository-format-v$version"
+    cat <<EOF >>.git/config
+[core]
+	repositoryFormatVersion = $version
+[extensions]
+	compatObjectFormat = sha256
+EOF
+  )
+done
+
+# Git falls back to ordinary SHA-1 and ignores the extension when the format version is absent.
+git init --object-format=sha1 compat-object-format-without-repository-format-version
+(cd compat-object-format-without-repository-format-version
+  git config --unset core.repositoryFormatVersion
+  git config extensions.compatObjectFormat sha256
+)
+
+# Exercise the same extension negotiation as Git's t1302-repo-version.sh.
+init_extension_repo() (
+  git init --object-format=sha1 "$1"
+  cd "$1"
+  if test "$2" = unversioned; then
+    git config --unset core.repositoryFormatVersion
+  else
+    git config core.repositoryFormatVersion "$2"
+  fi
+  cat >>.git/config
+  status=0
+  git rev-parse --show-object-format >git-object-format.stdout 2>git-object-format.stderr || status=$?
+  printf '%s\n' "$status" >git-object-format.status
+)
+
+for version in unversioned 0 1; do
+  init_extension_repo "unknown-extension-$version" "$version" <<'EOF'
+[ExTenSions]
+	futureExtension
+EOF
+done
+
+for version in 0 1; do
+  init_extension_repo "noop-v1-extension-$version" "$version" <<'EOF'
+[extensions]
+	NoOp
+	NoOp-v1
+EOF
+done
+
+init_extension_repo extension-subsection 1 <<'EOF'
+[extensions "scope"]
+	noop = true
+EOF
+
+init_extension_repo unversioned-format-extensions unversioned <<'EOF'
+[extensions]
+	objectFormat = sha256
+	relativeWorktrees = true
+EOF
+
+init_extension_repo alternate-object-storage 1 <<'EOF'
+[extensions]
+	objectStorage = files://alternate-objects
+EOF
+
 git init ssl-verify-disabled
 (cd ssl-verify-disabled
   git config http.sslVerify false

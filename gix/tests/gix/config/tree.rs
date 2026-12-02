@@ -1301,6 +1301,10 @@ mod extensions {
             None,
         );
         assert!(Extensions::OBJECT_FORMAT.validate("invalid".into()).is_err());
+        assert!(
+            Extensions::COMPAT_OBJECT_FORMAT.validate("invalid".into()).is_err(),
+            "the compatibility extension also requires a known object format"
+        );
         Ok(())
     }
 }

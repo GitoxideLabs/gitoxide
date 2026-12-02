@@ -38,7 +38,7 @@ reintegrating into a topic branch, use
 
 - Protect against regression and make implementing features easy
 - Keep it practical - the Rust compiler handles mundane things
-- Use git itself as reference implementation; run same tests against git where feasible. Consider Git's test cases and fixtures where appropriate.
+- Use Git as the reference implementation where feasible. Consider Git's test cases and fixtures.
 - Never use `.unwrap()` in production code, avoid it in tests in favor of `.expect()` or `?`. Use `gix_error::TestResult` for test functions and helpers.
 - Use `.expect("why")` with context explaining why expectations should hold, but only if it's relevant to the test.
 
@@ -208,6 +208,9 @@ Follow "purposeful conventional commits" style:
 - Fixture scripts should document what behavior they exercise and what makes
   the fixture special. Leave clear-text breadcrumbs so future readers can tell
   which details are essential to the test. Use markdown doc-strings when available.
+- When a test using a scripted fixture compares against Git, record Git's output
+  or exit status in the fixture script. Rust tests must read that baseline from
+  the fixture.
 - Stabilize fixtures whose generated contents can vary by using the
   `_needs_archive` variants of functions in `gix-testtools`; these always use
   packaged archived fixtures instead of platform-local generated output.

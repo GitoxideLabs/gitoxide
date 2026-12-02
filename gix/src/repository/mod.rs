@@ -35,12 +35,15 @@ pub enum FormatVersion {
     V0,
     /// Version 0's base format with explicit extension negotiation.
     ///
-    /// The version number alone does not change storage or enable features. Git requires readers to understand
-    /// every configured `extensions.*` key and its value before operating on a version-1 repository.
+    /// The version number alone does not change storage or enable features. Git and `gix` reject unrecognized
+    /// `extensions.*` keys in the shared repository configuration of a version-1 repository.
     /// Examples of version-1-only extensions include:
     ///
     /// - `objectFormat`: selects SHA-1 or SHA-256 objects; without it, SHA-1 remains the default.
     ///   `gix` needs the corresponding `sha1` or `sha256` Cargo feature.
+    /// - `compatObjectFormat`: makes Git also record each object's ID in a second object format.
+    ///   `gix` doesn't record these IDs and refuses to open such repositories. When the repository
+    ///   format version is absent, Git and `gix` ignore this extension.
     /// - `relativeWorktrees`: records that worktrees may use relative links to their administrative Git directories.
     ///   Creating relative links is controlled separately by `worktree.useRelativePaths`.
     /// - `refStorage`: selects Git's reference storage backend, including reftable.
@@ -51,6 +54,45 @@ pub enum FormatVersion {
 }
 
 impl FormatVersion {
+    const LEGACY_EXTENSIONS: [&str; 4] = ["noop", "preciousobjects", "partialclone", "worktreeconfig"];
+
+    pub(crate) fn validate_extensions(self, config: &gix_config::File) -> crate::Result<()> {
+        use crate::error::{bail, unsupported, validation};
+
+        for section in config.sections_by_name("extensions").into_iter().flatten() {
+            let subsection = section.header().subsection_name_original();
+            for name in section.value_names() {
+                let extension = name.to_ascii_lowercase();
+                let error = match (self, subsection, extension.as_str()) {
+                    // The bootstrap configuration validates these extensions individually.
+                    (_, None, "objectformat" | "compatobjectformat" | "relativeworktrees") => continue,
+                    (Self::V0, None, "noop-v1" | "objectstorage" | "refstorage" | "submodulepathconfig") => {
+                        validation("Repository extension requires format version 1")
+                    }
+                    (Self::V0, _, _) | (Self::V1, None, "noop-v1") => continue,
+                    (Self::V1, None, extension) if Self::LEGACY_EXTENSIONS.contains(&extension) => continue,
+                    (Self::V1, None, "objectstorage" | "refstorage") => {
+                        let Some(value) = section.value(&name) else {
+                            bail!(validation("Repository storage extension requires a value").with("extension", name));
+                        };
+                        // Standard reftable repositories support metadata access. Reference access reports its own error.
+                        if value == "files" || (extension == "refstorage" && value == "reftable") {
+                            continue;
+                        }
+                        unsupported("Unsupported repository storage format").with_input(value)
+                    }
+                    (Self::V1, _, _) => unsupported("Unsupported repository extension"),
+                }
+                .with("extension", name);
+                bail!(match subsection {
+                    Some(subsection) => error.with("subsection", subsection),
+                    None => error,
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Validate that upgrading this repository format to version 1 will not activate unsupported extensions.
     ///
     /// For version 0, permit only Git's grandfathered `noop`, `preciousObjects`, `partialClone`, and `worktreeConfig`
@@ -67,7 +109,7 @@ impl FormatVersion {
         for section in config.sections_by_name("extensions").into_iter().flatten() {
             for name in section.value_names() {
                 if section.header().subsection_name().is_some()
-                    || !["noop", "preciousobjects", "partialclone", "worktreeconfig"]
+                    || !Self::LEGACY_EXTENSIONS
                         .iter()
                         .any(|known| name.eq_ignore_ascii_case(known))
                 {
