@@ -197,7 +197,7 @@ where
             buf.push(line_type.to_prefix() as u8);
             buf.extend_from_slice(content);
 
-            if !content.ends_with_str(self.newline) {
+            if !content.ends_with(b"\n") {
                 buf.push_str(self.newline);
             }
         }
@@ -242,8 +242,8 @@ impl<'a, D> ConsumeBinaryHunk<'a, D>
 where
     D: ConsumeBinaryHunkDelegate,
 {
-    /// Create a new instance that writes stringified hunks to `delegate`, which uses `newline` to separate header and hunk,
-    /// as well as hunk lines that don't naturally end in a newline.
+    /// Create a new instance that writes stringified hunks to `delegate`, ending the header and any unterminated lines
+    /// with `newline`. Existing LF and CRLF endings are preserved.
     pub fn new(delegate: D, newline: &'a str) -> ConsumeBinaryHunk<'a, D> {
         ConsumeBinaryHunk {
             newline,
