@@ -18,42 +18,35 @@ pub mod diff {
     pub mod lines {
         use crate::bstr::BStr;
 
-        /// A change to a hunk of lines.
+        /// A change to a hunk of lines. Each line retains its LF or CRLF terminator, if present.
         pub enum Change<'a, 'data> {
             /// Lines were added.
             Addition {
-                /// The lines themselves without terminator.
+                /// The added lines.
                 lines: &'a [&'data BStr],
             },
             /// Lines were removed.
             Deletion {
-                /// The lines themselves without terminator.
+                /// The removed lines.
                 lines: &'a [&'data BStr],
             },
             /// Lines have been replaced.
             Modification {
-                /// The replaced lines without terminator.
+                /// The replaced lines.
                 lines_before: &'a [&'data BStr],
-                /// The new lines without terminator.
+                /// The new lines.
                 lines_after: &'a [&'data BStr],
             },
         }
     }
 
-    /// Remove the line terminator that interned lines keep to be diffed like Git does, as [`lines::Change`] documents.
-    fn without_terminator(mut line: &crate::bstr::BStr) -> &crate::bstr::BStr {
-        if let Some(stripped) = line.strip_suffix(b"\n") {
-            line = stripped.as_bstr();
-            if let Some(stripped) = line.strip_suffix(b"\r") {
-                line = stripped.as_bstr();
-            }
-        }
-        line
-    }
-
     impl Platform<'_> {
         /// Perform a diff on lines between the old and the new version of a blob, passing each hunk of lines to `process_hunk`.
         /// The diffing algorithm is determined by the `diff.algorithm` configuration, or individual diff drivers.
+        ///
+        /// The comparison includes line terminators, so a change from CRLF to LF or a change to the
+        /// final newline can produce a replacement hunk. Callback lines retain their terminators.
+        ///
         /// Note that `process_hunk` is not called if one of the involved resources is binary or both are missing,
         /// but that can be determined by introspecting the outcome.
         pub fn lines<FnH>(
@@ -83,13 +76,13 @@ pub mod diff {
                         lines.extend(
                             input.before[before.start as usize..before.end as usize]
                                 .iter()
-                                .map(|&line| without_terminator(input.interner[line].as_bstr())),
+                                .map(|&line| input.interner[line].as_bstr()),
                         );
                         let end_of_before = lines.len();
                         lines.extend(
                             input.after[after.start as usize..after.end as usize]
                                 .iter()
-                                .map(|&line| without_terminator(input.interner[line].as_bstr())),
+                                .map(|&line| input.interner[line].as_bstr()),
                         );
                         let hunk_before = &lines[..end_of_before];
                         let hunk_after = &lines[end_of_before..];
@@ -119,6 +112,11 @@ pub mod diff {
         }
 
         /// Count the amount of removed and inserted lines efficiently.
+        ///
+        /// As in [`Self::lines`], the comparison includes line terminators. Changing an otherwise
+        /// identical line's terminator, including adding or removing its final LF, counts as one
+        /// removal and one insertion.
+        ///
         /// Histogram counts use the same slider postprocessing as [`Self::lines`].
         /// If one of the inputs is binary or both are missing, `None` will be returned.
         pub fn line_counts(&mut self) -> Result<Option<gix_diff::blob::DiffLineStats>> {

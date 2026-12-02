@@ -11,8 +11,9 @@ impl Change<'_, '_, '_> {
     /// deletion or rewrite.
     /// Use `resource_cache` to store the diffable data and possibly reuse previously stored data, usually obtained with
     /// [Repository::diff_resource_cache()].
-    /// Afterward the platform, which holds on to `resource_cache`, can be used to perform ready-made operations on the
-    /// pre-set resources.
+    /// Use the returned platform's [`lines`](crate::object::blob::diff::Platform::lines) or
+    /// [`line_counts`](crate::object::blob::diff::Platform::line_counts) to compare the prepared
+    /// text including its line terminators.
     ///
     /// ### Warning about Memory Consumption
     ///

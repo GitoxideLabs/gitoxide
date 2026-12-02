@@ -1,7 +1,10 @@
 use gix_testtools::TestResult;
 
 use gix::object::{blob::diff::lines, tree::diff::Change};
-use gix_object::{bstr::ByteSlice, tree::EntryKind};
+use gix_object::{
+    bstr::{BStr, ByteSlice},
+    tree::EntryKind,
+};
 
 use crate::named_repo;
 
@@ -62,10 +65,8 @@ fn changes_against_tree_modified() -> TestResult {
                     assert_eq!(lines.len(), 1);
                     assert_eq!(
                         lines[0],
-                        expected_data.as_bytes()[expected_previous_data.len()..]
-                            .as_bstr()
-                            .trim(),
-                        "diffed lines don't have newlines anymore"
+                        expected_data.as_bytes()[expected_previous_data.len()..].as_bstr(),
+                        "diffed lines retain their terminators"
                     );
                 }
                 lines::Change::Modification { .. } => unreachable!("there was no modification"),
@@ -143,6 +144,60 @@ fn changes_against_tree_modified() -> TestResult {
         "two files with one added line each"
     );
 
+    Ok(())
+}
+
+#[test]
+fn line_ending_edits_match_git_numstat_and_retain_blob_bytes() -> TestResult {
+    use std::fmt::Write;
+
+    fn changed_lines(data: &[u8]) -> Vec<&BStr> {
+        data.lines_with_terminator().skip(1).map(ByteSlice::as_bstr).collect()
+    }
+
+    let repo = named_repo("make_line_ending_diff_repo.sh")?;
+    let from = repo.rev_parse_single("HEAD^")?.object()?.peel_to_tree()?;
+    let to = repo.head_tree()?;
+    let git_numstat = std::fs::read_to_string(repo.git_dir().join("line-endings.numstat"))?;
+    let mut numstat = String::new();
+    let mut cache = repo.diff_resource_cache(gix_diff::blob::pipeline::Mode::ToGit, Default::default())?;
+
+    from.changes()?.for_each_to_obtain_tree(&to, |change| {
+        let Change::Modification { previous_id, id, .. } = &change else {
+            unreachable!("the fixture only modifies existing files");
+        };
+        let old = previous_id.object()?;
+        let new = id.object()?;
+        let old_lines = changed_lines(&old.data);
+        let new_lines = changed_lines(&new.data);
+        let mut diff = change.diff(&mut cache)?;
+        let counts = diff.line_counts()?.expect("both sides are text");
+        writeln!(
+            numstat,
+            "{}\t{}\t{}",
+            counts.insertions,
+            counts.removals,
+            change.location()
+        )
+        .expect("writing to a String is infallible");
+        let mut hunks = 0;
+        diff.lines(|hunk| {
+            let lines::Change::Modification {
+                lines_before,
+                lines_after,
+            } = hunk
+            else {
+                unreachable!("Git reports a replacement for {}", change.location());
+            };
+            assert_eq!(lines_before, old_lines, "removed bytes for {}", change.location());
+            assert_eq!(lines_after, new_lines, "inserted bytes for {}", change.location());
+            hunks += 1;
+            Ok(())
+        })?;
+        assert_eq!(hunks, 1, "the edit in {} occupies one hunk", change.location());
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?;
+    assert_eq!(numstat, git_numstat, "line-ending edit counts match Git");
     Ok(())
 }
 

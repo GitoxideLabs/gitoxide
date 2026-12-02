@@ -37,14 +37,16 @@ impl Repository {
         )
     }
 
-    /// Produce the changes that would need to be applied to `old_tree` to create `new_tree`.
+    /// Report changes to tree entries from `old_tree` to `new_tree`.
     /// If `options` are unset, they will be filled in according to the git configuration of this repository, and with
     /// [full paths being tracked](crate::diff::Options::track_path()) as well, which typically means that
     /// rewrite tracking might be disabled if done so explicitly by the user.
     /// If `options` are set, the user can take full control over the settings.
     ///
     /// Note that this method exists to evoke similarity to `git2`, and makes it easier to fully control diff settings.
-    /// A more fluent version [may be used as well](Tree::changes()).
+    /// A more fluent version is available through [`Tree::changes()`].
+    /// For blob hunks or line counts, [attach a change](crate::ext::TreeDiffChangeExt::attach)
+    /// and call [`crate::object::tree::diff::Change::diff`].
     pub fn diff_tree_to_tree<'a, 'old_repo: 'a, 'new_repo: 'a>(
         &self,
         old_tree: impl Into<Option<&'a Tree<'old_repo>>>,
