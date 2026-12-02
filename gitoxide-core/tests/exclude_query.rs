@@ -1,5 +1,5 @@
 use gix::bstr::BString;
-use gix_testtools::{TestResult, git_command, scripted_fixture_read_only};
+use gix_testtools::{TestResult, scripted_fixture_read_only};
 
 use gitoxide_core::OutputFormat;
 use gitoxide_core::repository::{PathsOrPatterns, exclude};
@@ -27,16 +27,21 @@ fn query(repo: &gix::Repository, paths: &[&str]) -> gix::Result<(String, bool)> 
     ))
 }
 
-/// Run `git check-ignore -v` in the fixture repository to obtain the baseline. `core.quotePath`
-/// is off so non-ASCII paths stay unquoted, which is the form `gix exclude query` prints them in.
-fn check_ignore(workdir: &std::path::Path, paths: &[&str]) -> std::process::Output {
-    let mut cmd = git_command(workdir);
-    cmd.args(["-c", "core.quotePath=false", "check-ignore", "--verbose", "--"]);
-    for path in paths {
-        cmd.arg(path);
-    }
-    cmd.output()
-        .expect("git is available to produce the `check-ignore` baseline")
+/// The fixture script recorded `git check-ignore -v` for each scenario with
+/// `core.quotePath=false` so non-ASCII paths stay unquoted, which is the form
+/// `gix exclude query` prints them in. It left the byte-exact stdout in
+/// `check-ignore-<scenario>.baseline` and the exit status - 1 means nothing
+/// matched - in `check-ignore-<scenario>.status` next to the repository.
+fn recorded_baseline(fixture: &std::path::Path, scenario: &str) -> TestResult<(String, i32)> {
+    let stdout = std::fs::read_to_string(fixture.join(format!("check-ignore-{scenario}.baseline")))?;
+    let status = std::fs::read_to_string(fixture.join(format!("check-ignore-{scenario}.status")))?;
+    Ok((
+        stdout,
+        status
+            .trim()
+            .parse()
+            .expect("the fixture records a valid git exit status"),
+    ))
 }
 
 fn open_fixture_repo(fixture: &std::path::Path) -> gix::Result<gix::Repository> {
@@ -45,14 +50,15 @@ fn open_fixture_repo(fixture: &std::path::Path) -> gix::Result<gix::Repository> 
 
 /// `git check-ignore` prints exclude sources relative to its working directory, while the
 /// `gix` API hands out the absolute location the repository was opened with. Remove that
-/// location so both sides can be compared byte for byte.
+/// location, assembled with native separators so the comparison also works on Windows.
 fn without_absolute_source(actual: String, repo_dir: &std::path::Path) -> String {
     let prefix = format!(
-        "{}/",
+        "{}{}",
         repo_dir
             .canonicalize()
             .expect("fixture repositories always exist")
-            .display()
+            .display(),
+        std::path::MAIN_SEPARATOR
     );
     actual.replace(&prefix, "")
 }
@@ -68,17 +74,13 @@ fn matching_paths_are_reported_exactly_like_git_check_ignore() -> TestResult {
         "tracked.txt",
         "ünïcode-dir/ünï file name.txt",
     ];
-    let baseline = check_ignore(&fixture.join("repo"), &paths);
-    assert_eq!(
-        baseline.status.code(),
-        Some(0),
-        "git reports the ignored path and exits successfully"
-    );
+    let (expected, git_status) = recorded_baseline(&fixture, "mixed")?;
+    assert_eq!(git_status, 0, "git reports the ignored path and exits successfully");
     let (actual, any_match) = query(&repo, &paths)?;
     assert_eq!(
         without_absolute_source(actual, &fixture.join("repo")),
-        String::from_utf8(baseline.stdout).expect("git output is valid UTF-8"),
-        "`gix exclude query` output must match `git check-ignore -v` byte for byte, \
+        expected,
+        "`gix exclude query` output must match the recorded `git check-ignore -v` bytes, \
         with sources spelled like Git's"
     );
     assert!(any_match, "an excluded path means the command exits with 0");
@@ -91,14 +93,10 @@ fn without_a_match_nothing_is_printed_and_the_exit_status_is_one() -> TestResult
     let repo = open_fixture_repo(&fixture).expect("fixture repositories always open");
 
     let paths = ["untracked.txt", "ünïcode-dir/ünï file name.txt"];
-    let baseline = check_ignore(&fixture.join("repo"), &paths);
-    assert_eq!(
-        baseline.status.code(),
-        Some(1),
-        "git signals 'nothing excluded' with exit status 1"
-    );
+    let (expected, git_status) = recorded_baseline(&fixture, "no-match")?;
+    assert_eq!(git_status, 1, "git signals 'nothing excluded' with exit status 1");
     assert!(
-        baseline.stdout.is_empty(),
+        expected.is_empty(),
         "git prints nothing for non-matching paths unless `--non-matching` is given"
     );
     let (actual, any_match) = query(&repo, &paths)?;
@@ -119,17 +117,13 @@ fn non_ascii_paths_are_reported_exactly_like_git_check_ignore() -> TestResult {
     let repo = open_fixture_repo(&fixture).expect("fixture repositories always open");
 
     let paths = ["ünïcode-dir/ünï file name.txt", "ünïcode-dir/debug.log"];
-    let baseline = check_ignore(&fixture.join("repo"), &paths);
-    assert_eq!(
-        baseline.status.code(),
-        Some(0),
-        "the ignored non-ASCII path makes git exit successfully"
-    );
+    let (expected, git_status) = recorded_baseline(&fixture, "non-ascii")?;
+    assert_eq!(git_status, 0, "the ignored non-ASCII path makes git exit successfully");
     let (actual, any_match) = query(&repo, &paths)?;
     assert_eq!(
         without_absolute_source(actual, &fixture.join("repo")),
-        String::from_utf8(baseline.stdout).expect("git output is valid UTF-8"),
-        "non-ASCII paths must match `git check-ignore -v` byte for byte, \
+        expected,
+        "non-ASCII paths must match the recorded `git check-ignore -v` bytes, \
         with sources spelled like Git's"
     );
     assert!(any_match, "the excluded non-ASCII path means the command exits with 0");
