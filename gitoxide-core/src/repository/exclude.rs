@@ -21,6 +21,13 @@ pub mod query {
     }
 }
 
+/// Print which exclude pattern matches each given path, in the same form as
+/// `git check-ignore --verbose`. Like `git check-ignore` by default, paths without a
+/// matching pattern are not printed at all.
+///
+/// Returns `Ok(true)` if at least one path is excluded, which callers turn into a zero
+/// exit status, and `Ok(false)` otherwise so they can exit with status 1 like
+/// `git check-ignore` does.
 pub fn query(
     repo: gix::Repository,
     input: PathsOrPatterns,
@@ -32,7 +39,7 @@ pub fn query(
         show_ignore_patterns,
         statistics,
     }: query::Options,
-) -> Result<()> {
+) -> Result<bool> {
     if format != OutputFormat::Human {
         bail!(gix::error::unsupported("JSON output isn't implemented yet"));
     }
@@ -51,6 +58,7 @@ pub fn query(
         PathsOrPatterns::Paths(paths) => paths,
         PathsOrPatterns::Patterns(paths) => Box::new(paths.into_iter()),
     };
+    let mut any_match = false;
     for path in paths {
         let mode = gix::path::from_bstr(Cow::Borrowed(path.as_ref()))?
             .metadata()
@@ -62,14 +70,15 @@ pub fn query(
         let match_ = entry
             .matching_exclude_pattern()
             .filter(|m| show_ignore_patterns || !m.pattern.is_negative());
-        print_match_unless_tracked(match_, &index, query_path.as_bstr(), path.as_ref(), &mut out).or_error()?;
+        any_match |=
+            print_match_unless_tracked(match_, &index, query_path.as_bstr(), path.as_ref(), &mut out).or_error()?;
     }
 
     if let Some(stats) = statistics.then(|| cache.take_statistics()) {
         out.flush().or_error()?;
         writeln!(err, "{stats:#?}").ok();
     }
-    Ok(())
+    Ok(any_match)
 }
 
 fn is_directory_query(path: &BStr) -> bool {
@@ -82,7 +91,7 @@ fn print_match_unless_tracked(
     query_path: &BStr,
     display_path: &BStr,
     out: impl std::io::Write,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     print_match(
         match_.filter(|_| !is_tracked(index, query_path, is_directory_query(display_path))),
         display_path,
@@ -99,16 +108,25 @@ fn print_match(
     m: Option<gix::ignore::search::Match<'_>>,
     path: &BStr,
     mut out: impl std::io::Write,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     match m {
-        Some(m) => writeln!(
-            out,
-            "{}:{}:{}\t{}",
-            m.source.map(std::path::Path::to_string_lossy).unwrap_or_default(),
-            m.sequence_number,
-            m.pattern,
-            path
-        ),
-        None => writeln!(out, "::\t{path}"),
+        Some(m) => {
+            writeln!(
+                out,
+                "{}:{}:{}\t{}",
+                m.source
+                    .map(|source| source.strip_prefix("./").unwrap_or(source).to_string_lossy())
+                    .unwrap_or_default(),
+                m.sequence_number,
+                m.pattern,
+                path
+            )?;
+            // A negative pattern only un-excludes its path, so it doesn't make the query
+            // successful, just like `git check-ignore`.
+            Ok(!m.pattern.is_negative())
+        }
+        // `git check-ignore` prints nothing for paths without a matching pattern; its `::`-form
+        // is exclusive to `--non-matching`, which this command doesn't offer.
+        None => Ok(false),
     }
 }

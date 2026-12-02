@@ -1366,31 +1366,39 @@ pub fn main() -> Result<()> {
                 patterns,
                 paths,
                 show_ignore_patterns,
-            } => prepare_and_run("exclude-query", verbose, None, move |_progress, out, err| {
-                let repo = repository(Mode::Strict)?;
-                let paths = if paths.is_empty() {
-                    PathsOrPatterns::Paths(Box::new(
-                        stdin_or_bail()?
-                            .byte_lines()
-                            .filter_map(std::result::Result::ok)
-                            .map(BString::from),
-                    ))
-                } else {
-                    PathsOrPatterns::Patterns(paths)
-                };
-                core::repository::exclude::query(
-                    repo,
-                    paths,
-                    out,
-                    err,
-                    core::repository::exclude::query::Options {
-                        format,
-                        show_ignore_patterns,
-                        overrides: patterns,
-                        statistics,
-                    },
-                )
-            }),
+            } => {
+                let matched = prepare_and_run("exclude-query", verbose, None, move |_progress, out, err| {
+                    let repo = repository(Mode::Strict)?;
+                    let paths = if paths.is_empty() {
+                        PathsOrPatterns::Paths(Box::new(
+                            stdin_or_bail()?
+                                .byte_lines()
+                                .filter_map(std::result::Result::ok)
+                                .map(BString::from),
+                        ))
+                    } else {
+                        PathsOrPatterns::Patterns(paths)
+                    };
+                    core::repository::exclude::query(
+                        repo,
+                        paths,
+                        out,
+                        err,
+                        core::repository::exclude::query::Options {
+                            format,
+                            show_ignore_patterns,
+                            overrides: patterns,
+                            statistics,
+                        },
+                    )
+                })?;
+                if !matched {
+                    // Like `git check-ignore`, signal "no path was excluded" through the exit
+                    // status instead of an error message; all output was flushed above.
+                    std::process::exit(1);
+                }
+                Ok(())
+            }
         },
         Subcommands::Index(cmd) => match cmd {
             index::Subcommands::Entries {

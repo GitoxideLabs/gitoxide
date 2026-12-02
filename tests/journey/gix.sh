@@ -247,7 +247,7 @@ title "gix (with repository)"
       }
       it "doesn't show ignore patterns for tracked paths" && {
         WITH_SNAPSHOT="$snapshot/tracked-path-with-ignore-patterns" \
-        expect_run $SUCCESSFULLY "$exe_plumbing" --no-verbose exclude query --show-ignore-patterns src/bin/stub_gen.rs
+        expect_run $WITH_FAILURE "$exe_plumbing" --no-verbose exclude query --show-ignore-patterns src/bin/stub_gen.rs
       }
       it "keeps positional output in input order" && {
         WITH_SNAPSHOT="$snapshot/positional-output-order" \
