@@ -23,6 +23,10 @@ begin empty-to-line '' 'a\n'
 begin crlf-modified 'a\r\nb\r\n' 'a\r\nc\r\n'
 begin lone-cr-is-not-a-terminator 'a\rb\n' 'ab\n'
 
+# Git marks unterminated lines even when both sides lack a final LF or the line is context.
+begin unterminated-line-modified 'a' 'b'
+begin unterminated-context 'a\nb' 'c\nb'
+
 # Cases where Git counts lines that are only distinguished by their terminator.
 begin final-line-gains-newline 'a\nb' 'a\nb\n'
 begin line-appended-after-unterminated-line 'a\nb' 'a\nb\nc\n'

@@ -59,6 +59,7 @@ pub struct ConsumeBinaryHunk<'a, D> {
     /// The delegate to receive stringified hunks.
     pub delegate: D,
 
+    mark_missing_newlines: bool,
     header_buf: String,
     hunk_buf: Vec<u8>,
 }

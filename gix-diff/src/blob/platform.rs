@@ -372,6 +372,7 @@ pub mod prepare_diff {
         ///
         /// Like in Git, each line keeps its terminator, so lines are only equal if their terminators are equal, too.
         /// Thus, changing `\r\n` to `\n`, or adding a newline to the final line, is a change.
+        /// Use [`crate::blob::unified_diff::ConsumeBinaryHunk::with_line_terminators`] to render these tokens.
         /// To ignore line terminators instead, use [`Self::patch_input_without_line_terminators`].
         pub fn patch_input(&self) -> crate::blob::InternedInput<&'a [u8]> {
             let (old, new) = self.patch_data();

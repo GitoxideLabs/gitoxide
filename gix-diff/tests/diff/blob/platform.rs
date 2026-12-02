@@ -6,7 +6,7 @@ use gix_diff::blob::{
 };
 use gix_object::{
     Write,
-    bstr::{BString, ByteSlice},
+    bstr::{BStr, BString, ByteSlice},
     tree::EntryKind,
 };
 use gix_testtools::TestResult;
@@ -89,26 +89,72 @@ fn byte_lines_without_terminator() -> TestResult {
 
 #[test]
 fn line_endings_are_counted_and_diffed_like_git_does() -> TestResult {
+    use std::{fs, path::Path};
+
     use gix_diff::blob::{
         Diff, DiffLineStats, UnifiedDiff, diff_with_slider_heuristics,
         unified_diff::{ConsumeBinaryHunk, ContextSize},
     };
 
-    fn body_lines(content: &[u8]) -> Vec<&str> {
-        content
-            .lines()
-            .map(|line| line.to_str().expect("diff output is valid UTF-8"))
-            .filter(|line| !line.starts_with("@@ "))
-            .collect()
+    struct Case {
+        name: String,
+        before: Vec<u8>,
+        after: Vec<u8>,
+        git_counts: (u32, u32),
+        git_lines: Vec<BString>,
+    }
+
+    impl Case {
+        fn from_dir(dir: &Path) -> TestResult<Self> {
+            fn parse_numstat(numstat: &str) -> (u32, u32) {
+                let Some(line) = numstat.lines().next() else {
+                    return (0, 0);
+                };
+                let mut fields = line.split('\t');
+                let insertions = fields
+                    .next()
+                    .expect("insertions")
+                    .parse()
+                    .expect("insertions are a number");
+                let removals = fields.next().expect("removals").parse().expect("removals are a number");
+                (insertions, removals)
+            }
+
+            fn parse_git_patch(patch: &[u8]) -> Vec<BString> {
+                body_lines(
+                    patch
+                        .lines_with_terminator()
+                        .skip_while(|line| !line.starts_with(b"@@ ")),
+                )
+                .map(ToOwned::to_owned)
+                .collect()
+            }
+
+            Ok(Self {
+                name: dir
+                    .file_name()
+                    .expect("case directory name")
+                    .to_string_lossy()
+                    .into_owned(),
+                before: fs::read(dir.join("before"))?,
+                after: fs::read(dir.join("after"))?,
+                git_counts: parse_numstat(&fs::read_to_string(dir.join("numstat"))?),
+                git_lines: parse_git_patch(&fs::read(dir.join("patch"))?),
+            })
+        }
+    }
+
+    fn body_lines<'a>(lines: impl Iterator<Item = &'a [u8]>) -> impl Iterator<Item = &'a BStr> {
+        lines.filter(|line| !line.starts_with(b"@@ ")).map(ByteSlice::as_bstr)
     }
 
     let root = crate::scripted_fixture_read_only("make_blob_line_endings_git_baseline.sh")?;
     let baseline_dir = root.join(".git/baseline");
-    let mut cases = std::fs::read_dir(&baseline_dir)?
+    let mut case_dirs = fs::read_dir(&baseline_dir)?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<std::io::Result<Vec<_>>>()?;
-    cases.sort();
-    assert_eq!(cases.len(), 13, "the built-in Git baseline must contain all cases");
+    case_dirs.sort();
+    assert_eq!(case_dirs.len(), 15, "the built-in Git baseline must contain all cases");
 
     let db = object_db();
     let mut platform = new_platform(
@@ -121,28 +167,15 @@ fn line_endings_are_counted_and_diffed_like_git_does() -> TestResult {
     );
     platform.filter.roots.old_root = None;
     let mut mismatches = Vec::new();
-    for case_dir in cases {
-        let case = case_dir.file_name().expect("case directory name").to_string_lossy();
-        let git_numstat = std::fs::read_to_string(case_dir.join("numstat"))?;
-        let (git_insertions, git_removals) = git_numstat.lines().next().map_or((0, 0), |line| {
-            let mut fields = line.split('\t');
-            let insertions = fields
-                .next()
-                .expect("insertions")
-                .parse()
-                .expect("insertions are a number");
-            let removals = fields.next().expect("removals").parse().expect("removals are a number");
-            (insertions, removals)
-        });
-        let git_patch = std::fs::read(case_dir.join("patch"))?;
-        let folded = (!git_patch.is_empty()).then(|| crate::blob::skip_header_and_fold_to_unidiff(&git_patch));
-        let git_lines = match &folded {
-            Some(folded) => body_lines(folded.as_bytes()),
-            None => Vec::new(),
-        };
+    for case_dir in case_dirs {
+        let Case {
+            name: case,
+            before,
+            after,
+            git_counts: (git_insertions, git_removals),
+            git_lines,
+        } = Case::from_dir(&case_dir)?;
 
-        let before = std::fs::read(case_dir.join("before"))?;
-        let after = std::fs::read(case_dir.join("after"))?;
         let old_id = db.write_buf(gix_object::Kind::Blob, &before)?;
         let new_id = db.write_buf(gix_object::Kind::Blob, &after)?;
         platform.clear_resource_cache();
@@ -180,14 +213,11 @@ fn line_endings_are_counted_and_diffed_like_git_does() -> TestResult {
         let rendered = UnifiedDiff::new(
             &diff,
             &input,
-            ConsumeBinaryHunk::new(BString::default(), "\n"),
+            ConsumeBinaryHunk::with_line_terminators(BString::default()),
             ContextSize::default(),
         )
-        .consume()?
-        .to_str()
-        .expect("gix-diff output is valid UTF-8")
-        .to_owned();
-        let gix_lines = body_lines(rendered.as_bytes());
+        .consume()?;
+        let gix_lines = body_lines(rendered.lines_with_terminator()).collect::<Vec<_>>();
         if (stats.insertions, stats.removals) != (git_insertions, git_removals) {
             mismatches.push(format!(
                 "{case}: `git diff --numstat` counts ({git_insertions}, {git_removals}), gix-diff counts ({}, {})",
@@ -202,7 +232,7 @@ fn line_endings_are_counted_and_diffed_like_git_does() -> TestResult {
     }
     assert!(
         mismatches.is_empty(),
-        "line endings must be diffed like Git does (insertions, removals; '\\ No newline' markers omitted):\n{}",
+        "line counts and rendered hunk bodies must match Git:\n{}",
         mismatches.join("\n")
     );
     Ok(())

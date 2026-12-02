@@ -199,6 +199,10 @@ where
 
             if !content.ends_with(b"\n") {
                 buf.push_str(self.newline);
+                if self.mark_missing_newlines {
+                    buf.push_str("\\ No newline at end of file");
+                    buf.push_str(self.newline);
+                }
             }
         }
 
@@ -244,12 +248,25 @@ where
 {
     /// Create a new instance that writes stringified hunks to `delegate`, ending the header and any unterminated lines
     /// with `newline`. Existing LF and CRLF endings are preserved.
+    ///
+    /// Use [`Self::with_line_terminators`] to mark unterminated lines when the input preserves terminators.
     pub fn new(delegate: D, newline: &'a str) -> ConsumeBinaryHunk<'a, D> {
         ConsumeBinaryHunk {
             newline,
             delegate,
+            mark_missing_newlines: false,
             header_buf: String::new(),
             hunk_buf: Vec::with_capacity(128),
+        }
+    }
+
+    /// Write hunks from input that preserves the original LF or CRLF terminators.
+    ///
+    /// Use LF for patch formatting and emit Git's `\ No newline at end of file` marker after each unterminated line.
+    pub fn with_line_terminators(delegate: D) -> Self {
+        Self {
+            mark_missing_newlines: true,
+            ..Self::new(delegate, "\n")
         }
     }
 }
