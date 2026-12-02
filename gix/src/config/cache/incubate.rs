@@ -55,8 +55,19 @@ impl StageOne {
 
         let is_bare = util::config_bool_opt(&config, &Core::BARE, "core.bare", lenient)?;
         let repo_format_version = Core::REPOSITORY_FORMAT_VERSION
-            .try_into_repository_format_version(config.integer(Core::REPOSITORY_FORMAT_VERSION))?
-            .unwrap_or_default();
+            .try_into_repository_format_version(config.integer(Core::REPOSITORY_FORMAT_VERSION))?;
+        // Git ignores this extension without a format version. Check it before selecting the primary hash.
+        if let Some(repo_format_version) = repo_format_version
+            && config.string_implicit(Extensions::COMPAT_OBJECT_FORMAT).is_some()
+        {
+            bail!(match repo_format_version {
+                FormatVersion::V0 => validation(
+                    "extensions.compatObjectFormat is a v1-only extension, but the repository format version is 0"
+                ),
+                FormatVersion::V1 => unsupported("extensions.compatObjectFormat is not supported"),
+            });
+        }
+        let repo_format_version = repo_format_version.unwrap_or_default();
         let object_hash = match (repo_format_version, config.string(Extensions::OBJECT_FORMAT)) {
             // objectFormat is a repository format version 1 extension.
             (FormatVersion::V1, Some(format)) => Extensions::OBJECT_FORMAT.try_into_object_format(format)?,
@@ -67,15 +78,6 @@ impl StageOne {
             }
             (FormatVersion::V0 | FormatVersion::V1, None) => legacy_object_hash()?,
         };
-        // Git also records each written object's ID in the compatibility format, which gix doesn't do.
-        if config.string_implicit("extensions.compatObjectFormat").is_some() {
-            bail!(match repo_format_version {
-                FormatVersion::V0 => validation(
-                    "extensions.compatObjectFormat is a v1-only extension, but the repository format version is 0"
-                ),
-                FormatVersion::V1 => unsupported("extensions.compatObjectFormat is not supported"),
-            });
-        }
 
         // Relative links are resolved by discovery regardless of this compatibility marker.
         let relative_worktrees =

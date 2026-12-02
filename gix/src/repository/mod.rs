@@ -42,7 +42,8 @@ pub enum FormatVersion {
     /// - `objectFormat`: selects SHA-1 or SHA-256 objects; without it, SHA-1 remains the default.
     ///   `gix` needs the corresponding `sha1` or `sha256` Cargo feature.
     /// - `compatObjectFormat`: makes Git also record each object's ID in a second object format.
-    ///   `gix` doesn't record these IDs and refuses to open such repositories.
+    ///   `gix` doesn't record these IDs and refuses to open such repositories. When the repository
+    ///   format version is absent, Git and `gix` ignore this extension.
     /// - `relativeWorktrees`: records that worktrees may use relative links to their administrative Git directories.
     ///   Creating relative links is controlled separately by `worktree.useRelativePaths`.
     /// - `refStorage`: selects Git's reference storage backend, including reftable.

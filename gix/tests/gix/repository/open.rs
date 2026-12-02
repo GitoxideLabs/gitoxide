@@ -1525,6 +1525,11 @@ mod object_format_extension {
         )
         .expect_err("gix doesn't record the compatibility object IDs Git expects");
         assert!(err.is_unsupported(), "the extension is known, but not implemented");
+        assert_eq!(
+            err.probable_cause().to_string(),
+            "extensions.compatObjectFormat is not supported",
+            "the error identifies the unsupported extension"
+        );
 
         let err = named_subrepo_opts(
             "make_config_repos.sh",
@@ -1533,6 +1538,35 @@ mod object_format_extension {
         )
         .expect_err("compatObjectFormat is a v1-only extension");
         assert!(err.is_validation(), "the contradictory configuration is invalid input");
+        assert_eq!(
+            err.probable_cause().to_string(),
+            "extensions.compatObjectFormat is a v1-only extension, but the repository format version is 0",
+            "the error identifies the extension that requires format version 1"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ignores_compat_object_format_without_repository_format_version() -> TestResult {
+        let repo = named_subrepo_opts(
+            "make_config_repos.sh",
+            "compat-object-format-without-repository-format-version",
+            gix::open::Options::isolated(),
+        );
+        #[cfg(feature = "sha1")]
+        assert_eq!(
+            repo?.object_hash(),
+            gix::hash::Kind::Sha1,
+            "the legacy format uses SHA-1"
+        );
+        #[cfg(not(feature = "sha1"))]
+        assert_eq!(
+            repo.expect_err("the legacy format requires SHA-1")
+                .probable_cause()
+                .to_string(),
+            "Cannot handle objects formatted as \"sha1\"",
+            "the error identifies the unavailable storage hash"
+        );
         Ok(())
     }
 

@@ -229,6 +229,13 @@ EOF
   )
 done
 
+# Git falls back to ordinary SHA-1 and ignores the extension when the format version is absent.
+git init --object-format=sha1 compat-object-format-without-repository-format-version
+(cd compat-object-format-without-repository-format-version
+  git config --unset core.repositoryFormatVersion
+  git config extensions.compatObjectFormat sha256
+)
+
 git init ssl-verify-disabled
 (cd ssl-verify-disabled
   git config http.sslVerify false
