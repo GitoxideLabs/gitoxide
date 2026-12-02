@@ -44,7 +44,6 @@ enum EnrichmentEdit<'a> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Tree {
-    #[cfg_attr(not(test), allow(dead_code))]
     LeaveAsIs,
     LeaveAsIsAndMark,
     LeaveAsIsAndMarkDescendants,
@@ -1060,6 +1059,7 @@ fn perform_inner(
         Edit::Split { target, source, upper } => (Some(target), Some(source), false, false, false, false, Some(upper)),
         Edit::Repeat { base, .. } | Edit::Travel { base, .. } => (Some(base), None, false, false, false, true, None),
     };
+    let erase = removed && tree_mode == Tree::LeaveAsIs;
     let below = insert_lower.is_some();
     let extra_commits = usize::from(split_upper.is_some() || below);
 
@@ -1088,6 +1088,7 @@ fn perform_inner(
         None
     };
     let mut checkout_path: HashSet<_> = checkout
+        .filter(|_| !erase)
         .into_iter()
         .flat_map(|checkout| {
             affected
@@ -1118,7 +1119,8 @@ fn perform_inner(
             eager: HashSet::new(),
         }
     } else {
-        let auto_checkout = repeat_checkout.or(checkout).filter(|_| !below);
+        // Erase uses the inputs' recorded snapshots, including inputs that are already pending.
+        let auto_checkout = repeat_checkout.or(checkout).filter(|_| !below && !erase);
         checkout_path = auto_merge::checkout_path(&repo, replay_graph, auto_checkout)?;
         auto_merge::prepare(
             &repo,
@@ -1268,7 +1270,8 @@ fn perform_inner(
                 .collect(),
         };
         if auto_merge::is_auto_merge(&commit) {
-            let eager = !header_only && conflict.is_none() && auto.eager.contains(&old_id);
+            let eager =
+                !header_only && conflict.is_none() && (auto.eager.contains(&old_id) || erase && !is_pending(&commit));
             let (new_id, _, did_collapse) = replay.auto_merge(
                 old_id,
                 commit,
@@ -1304,7 +1307,7 @@ fn perform_inner(
         }
         if Some(old_id) != root
             && old_parents == new_parents
-            && (!is_pending(&commit) || travel && !replay_graph.is_in_edit_scope(old_id))
+            && (erase || !is_pending(&commit) || travel && !replay_graph.is_in_edit_scope(old_id))
         {
             progress.processed += 1;
             report(None, progress);
@@ -1331,7 +1334,7 @@ fn perform_inner(
         let original_parents =
             recorded_parent.map_or_else(|| old_parents.clone(), |parent| parent.into_iter().collect::<Vec<_>>());
         let optional = auto.optional.contains(&old_id) && !checkout_path.contains(&old_id);
-        let parent_pending = replay_parents_pending(&repo, &commit, &new_parents, &replay.frozen_parents)?;
+        let parent_pending = !erase && replay_parents_pending(&repo, &commit, &new_parents, &replay.frozen_parents)?;
         let resolving_merge = Some(old_id) == root
             && pending_checkout == PendingCheckout::FinalizeEditedHead
             && has_merge_replay(&commit);
@@ -1348,12 +1351,13 @@ fn perform_inner(
         eager_checkout_rewrite |= !repeat && eager;
         let mut commit_tree_mode = if eager {
             Tree::CherryPick
-        } else if repeat || conflict.is_some() || optional {
+        } else if repeat || conflict.is_some() || optional || erase && is_pending(&commit) {
             Tree::LeaveAsIsAndMark
         } else {
             tree_mode
         };
-        let finalize_empty = original_parents.len() <= 1
+        let finalize_empty = !erase
+            && original_parents.len() <= 1
             && !has_merge_replay(&commit)
             && !header_only
             && conflict.is_none()
@@ -1408,7 +1412,7 @@ fn perform_inner(
             replay.reparented_state(
                 old_id,
                 &commit,
-                recorded_parent.flatten().or_else(|| old_parents.first().copied()),
+                original_parents.first().copied(),
                 conflict.is_none() && new_conflict.is_none() && !optional_conflict,
             )?
         } else {
@@ -3542,7 +3546,7 @@ impl<'repo> Replay<'repo> {
             muted: false,
         };
         let ordinary_merge = old_parents.len() > 1 || has_merge_replay(commit);
-        let tree = if ordinary_merge {
+        let tree = if ordinary_merge && mode != Tree::LeaveAsIs {
             merge::rewrite(
                 self.repo,
                 source_commit_id.ok_or_raise(|| message("a merge replay needs its source"))?,

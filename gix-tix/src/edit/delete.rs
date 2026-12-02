@@ -8,6 +8,21 @@ use gix::{
 
 use super::rebase;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Mode {
+    Delete,
+    Erase,
+}
+
+impl Mode {
+    pub(crate) fn verb(self) -> &'static str {
+        match self {
+            Self::Delete => "delete",
+            Self::Erase => "erase",
+        }
+    }
+}
+
 pub(crate) struct Outcome {
     pub selected: Option<ObjectId>,
     pub notice: Option<String>,
@@ -43,7 +58,7 @@ impl Conflict {
 #[cfg(test)]
 #[tracing::instrument(skip_all, fields(commit_id = %id))]
 pub(crate) fn perform(repo: gix::Repository, graph: &crate::history::HistoryGraph, id: ObjectId) -> Result<Outcome> {
-    perform_conflict(repo, graph, id, |_| {})?.complete()
+    perform_conflict(repo, graph, id, Mode::Delete, |_| {})?.complete()
 }
 
 #[tracing::instrument(skip_all, fields(commit_id = %id))]
@@ -51,6 +66,7 @@ pub(crate) fn perform_conflict(
     repo: gix::Repository,
     graph: &crate::history::HistoryGraph,
     id: ObjectId,
+    mode: Mode,
     report: impl FnMut(rebase::Progress),
 ) -> Result<Perform> {
     let commit = repo.find_commit(id)?.decode()?.into_owned()?;
@@ -70,13 +86,17 @@ pub(crate) fn perform_conflict(
     } else {
         None
     };
+    let trees = match mode {
+        Mode::Delete => rebase::Tree::LeaveAsIsAndMark,
+        Mode::Erase => rebase::Tree::LeaveAsIs,
+    };
     let result = if deletions.is_empty() {
         rebase::perform_with_progress(
             &repo,
             graph,
             rebase::Edit::Remove { target: id },
             rebase::Signature::RedoIfNeeded,
-            rebase::Tree::LeaveAsIsAndMark,
+            trees,
             None,
             report,
         )
@@ -86,7 +106,7 @@ pub(crate) fn perform_conflict(
             graph,
             rebase::Edit::Remove { target: id },
             rebase::Signature::RedoIfNeeded,
-            rebase::Tree::LeaveAsIsAndMark,
+            trees,
             deletions,
             report,
         )
@@ -184,6 +204,125 @@ mod tests {
 
     fn open(path: &Path) -> gix_testtools::Result<gix::Repository> {
         Ok(crate::test_repository::open(path)?)
+    }
+
+    #[test]
+    fn erasing_a_conflicting_ancestor_keeps_the_checkout_and_fork_snapshots() -> gix_testtools::Result {
+        let fixture = gix_testtools::scripted_fixture_writable("rebase_conflict.sh")?;
+        let repo = open(fixture.path())?;
+        let tip_commit_id = repo.head_id()?.detach();
+        let target_commit_id = repo.rev_parse_single("HEAD~1")?.detach();
+        let base_commit_id = repo.rev_parse_single("HEAD~2")?.detach();
+        let mut fork = repo.find_commit(tip_commit_id)?.decode()?.into_owned()?;
+        fork.message = "fork containing only the erased commit's changes\n".into();
+        fork.tree = repo.find_commit(target_commit_id)?.tree_id()?.detach();
+        let fork_commit_id = repo.write_object(&fork)?.detach();
+        repo.reference(
+            "refs/heads/fork",
+            fork_commit_id,
+            gix::refs::transaction::PreviousValue::MustNotExist,
+            "retain an off-checkout descendant",
+        )?;
+        fork.extra_headers
+            .push(("tix-rebase-parent".into(), target_commit_id.to_string().into()));
+        let pending_commit_id = repo.write_object(&fork)?.detach();
+        repo.reference(
+            "refs/heads/pending",
+            pending_commit_id,
+            gix::refs::transaction::PreviousValue::MustNotExist,
+            "retain a pending descendant with an empty recorded patch",
+        )?;
+        let graph = super::super::loaded_graph(&repo)?;
+        assert!(
+            matches!(
+                perform_conflict(repo.clone(), &graph, target_commit_id, Mode::Delete, |_| {})?,
+                Perform::Conflict(_)
+            ),
+            "delete would suspend while cherry-picking the same-line edit"
+        );
+        std::fs::write(fixture.path().join("file"), b"staged\n")?;
+        gix_testtools::git(fixture.path(), "add file")?;
+        std::fs::write(fixture.path().join("file"), b"unstaged\n")?;
+        let index = std::fs::read(repo.index_path())?;
+
+        let Perform::Complete(outcome) = perform_conflict(repo.clone(), &graph, target_commit_id, Mode::Erase, |_| {})?
+        else {
+            return Err("erasing must finish without replaying the checkout".into());
+        };
+        assert_eq!(outcome.selected, Some(base_commit_id), "erase selects the new parent");
+        for (branch, original_commit_id, was_pending) in [
+            ("main", tip_commit_id, false),
+            ("fork", fork_commit_id, false),
+            ("pending", pending_commit_id, true),
+        ] {
+            let reference = repo.find_reference(format!("refs/heads/{branch}").as_str())?;
+            let rewritten = repo.find_commit(reference.id())?;
+            let commit = rewritten.decode()?.into_owned()?;
+            assert_eq!(
+                commit.parents.as_slice(),
+                [base_commit_id],
+                "{branch} bypasses the erased commit"
+            );
+            assert_eq!(
+                commit.tree,
+                repo.find_commit(original_commit_id)?.tree_id()?,
+                "{branch} keeps its exact tree"
+            );
+            assert_eq!(
+                rebase::is_pending(&commit),
+                was_pending,
+                "{branch} keeps its replay status"
+            );
+            assert_eq!(
+                rebase::marked_parent_ref(&rewritten.decode()?)?,
+                was_pending.then_some(Some(target_commit_id)),
+                "pending replay retains its original base"
+            );
+        }
+        assert_eq!(std::fs::read(repo.index_path())?, index, "staged changes remain intact");
+        assert_eq!(
+            std::fs::read(fixture.path().join("file"))?,
+            b"unstaged\n",
+            "worktree edits remain intact"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn erasing_keeps_recorded_merge_resolutions_and_parent_order() -> gix_testtools::Result {
+        let fixture = gix_testtools::scripted_fixture_writable("rebase_merge.sh")?;
+        gix_testtools::git(fixture.path(), "checkout diamond")?;
+        let repo = open(fixture.path())?;
+        let base_commit_id = repo.rev_parse_single("main")?.detach();
+        let left_commit_id = repo.rev_parse_single("left")?.detach();
+        let right_commit_id = repo.rev_parse_single("right")?.detach();
+        let extra_commit_id = repo.rev_parse_single("extra")?.detach();
+        let cases = [
+            ("diamond", vec![base_commit_id, right_commit_id]),
+            ("octopus", vec![base_commit_id, right_commit_id, extra_commit_id]),
+        ];
+        let original_trees = cases
+            .iter()
+            .map(|(branch, _)| repo.find_commit(repo.rev_parse_single(*branch)?)?.tree_id())
+            .collect::<Result<Vec<_>>>()?;
+
+        let graph = super::super::loaded_graph(&repo)?;
+        perform_conflict(repo.clone(), &graph, left_commit_id, Mode::Erase, |_| {})?.complete()?;
+        assert_eq!(
+            repo.rev_parse_single("left")?,
+            base_commit_id,
+            "the erased tip ref follows its parent"
+        );
+        for ((branch, parents), tree_id) in cases.into_iter().zip(original_trees) {
+            let commit = repo
+                .find_commit(repo.rev_parse_single(branch)?)?
+                .decode()?
+                .into_owned()?;
+            assert_eq!(commit.parents.as_slice(), parents, "{branch} keeps its parent order");
+            assert_eq!(commit.tree, tree_id, "{branch} keeps its recorded merge resolution");
+            assert!(!rebase::is_pending(&commit), "{branch} is finalized during erase");
+        }
+        Ok(())
     }
 
     #[test]

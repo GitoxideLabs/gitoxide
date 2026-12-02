@@ -482,6 +482,49 @@ fn metadata_only_parent_rewrites_leave_merges_final() -> gix_testtools::Result {
 }
 
 #[test]
+fn erasing_a_parent_updates_the_destination_slots_of_a_pending_merge() -> gix_testtools::Result {
+    use crate::edit::delete::{Mode, Perform, perform_conflict};
+
+    let fixture = gix_testtools::scripted_fixture_writable("rebase_merge.sh")?;
+    let repo = crate::test_repository::open(fixture.path())?;
+    let source_commit_id = branch(&repo, "diamond")?;
+    let left_commit_id = branch(&repo, "left")?;
+    let extra_commit_id = branch(&repo, "extra")?;
+    let base_commit_id = branch(&repo, "main")?;
+    let pending_commit_id = replay_merge(&repo, source_commit_id, &[left_commit_id, extra_commit_id], false)?;
+    let pending = repo.find_commit(pending_commit_id)?.decode()?.into_owned()?;
+    assert!(rebase::is_pending(&pending), "the original replay is deferred");
+
+    let graph = crate::edit::loaded_graph(&repo)?;
+    assert!(
+        matches!(
+            perform_conflict(repo.clone(), &graph, left_commit_id, Mode::Erase, |_| {})?,
+            Perform::Complete(_)
+        ),
+        "erase finishes without replaying the pending merge"
+    );
+    let rewritten = repo.find_commit(branch(&repo, "diamond")?)?;
+    let commit = rewritten.decode()?.into_owned()?;
+    assert_eq!(commit.tree, pending.tree, "the deferred merge keeps its tree");
+    assert_eq!(
+        commit.parents.as_slice(),
+        [base_commit_id, extra_commit_id],
+        "the merge bypasses the erased parent"
+    );
+    assert_eq!(
+        rebase::replay_parents(&commit)?,
+        Some(commit.parents.to_vec()),
+        "replay uses the new destinations"
+    );
+    assert_eq!(
+        rebase::replay_source_ref(&rewritten.decode()?)?,
+        Some(source_commit_id),
+        "replay keeps its original merge source"
+    );
+    Ok(())
+}
+
+#[test]
 fn converged_parent_slots_survive_amend_and_a_saved_continuation() -> gix_testtools::Result {
     let fixture = gix_testtools::scripted_fixture_writable("rebase_merge.sh")?;
     let path = fixture.path();
