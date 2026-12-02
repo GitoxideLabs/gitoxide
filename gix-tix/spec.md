@@ -1219,6 +1219,7 @@ views.
   per-path external diff drivers.
 - Diff preparation honors Git attributes, text conversion, binary detection,
   external diff commands, and the configured `core.pager` pipeline.
+- Hunks sent to the pager preserve the carriage returns in CRLF lines.
 - Only validated text is tokenized for patches and line counts, including counts
   for external diff commands. Additions and deletions compare the existing text
   with an empty side; an existing empty file remains a text resource. Binary

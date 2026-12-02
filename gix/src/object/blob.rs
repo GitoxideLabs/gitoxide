@@ -3,7 +3,7 @@ use crate::{Blob, ObjectDetached};
 ///
 #[cfg(feature = "blob-diff")]
 pub mod diff {
-    use gix_diff::blob::platform::prepare_diff::Operation;
+    use gix_diff::blob::platform::prepare_diff::{Operation, TextChange};
 
     use crate::{Result, bstr::ByteSlice};
 
@@ -12,37 +12,67 @@ pub mod diff {
     pub struct Platform<'a> {
         /// The cache holding diffable data related to our blobs.
         pub resource_cache: &'a mut gix_diff::blob::Platform,
+        strip_line_terminators: bool,
     }
 
     ///
     pub mod lines {
         use crate::bstr::BStr;
 
-        /// A change to a hunk of lines.
+        /// A change to a hunk of lines. Each line retains its LF or CRLF terminator, if present,
+        /// unless [`super::Platform::strip_line_terminators`] is enabled.
         pub enum Change<'a, 'data> {
             /// Lines were added.
             Addition {
-                /// The lines themselves without terminator.
+                /// The added lines.
                 lines: &'a [&'data BStr],
             },
             /// Lines were removed.
             Deletion {
-                /// The lines themselves without terminator.
+                /// The removed lines.
                 lines: &'a [&'data BStr],
             },
             /// Lines have been replaced.
             Modification {
-                /// The replaced lines without terminator.
+                /// The replaced lines.
                 lines_before: &'a [&'data BStr],
-                /// The new lines without terminator.
+                /// The new lines.
                 lines_after: &'a [&'data BStr],
             },
+        }
+    }
+
+    /// Lifecycle
+    impl<'a> Platform<'a> {
+        /// Create a diff platform from a cache with both resources set.
+        pub fn new(resource_cache: &'a mut gix_diff::blob::Platform) -> Self {
+            Self {
+                resource_cache,
+                strip_line_terminators: false,
+            }
+        }
+    }
+
+    /// Builder
+    impl Platform<'_> {
+        /// If `true`, strip LF and CRLF terminators before comparing lines in [`Self::lines`] and
+        /// [`Self::line_counts`]. Changes only to line terminators, including a missing final newline,
+        /// are then ignored, and callback lines have no terminators. A lone CR remains part of the line.
+        /// The default is `false`, which retains terminators as Git does.
+        pub fn strip_line_terminators(mut self, enable: bool) -> Self {
+            self.strip_line_terminators = enable;
+            self
         }
     }
 
     impl Platform<'_> {
         /// Perform a diff on lines between the old and the new version of a blob, passing each hunk of lines to `process_hunk`.
         /// The diffing algorithm is determined by the `diff.algorithm` configuration, or individual diff drivers.
+        ///
+        /// By default, the comparison includes line terminators, so a change from CRLF to LF or a change to the
+        /// final newline can produce a replacement hunk. Callback lines retain their terminators unless
+        /// [`Self::strip_line_terminators`] is enabled.
+        ///
         /// Note that `process_hunk` is not called if one of the involved resources is binary or both are missing,
         /// but that can be determined by introspecting the outcome.
         pub fn lines<FnH>(
@@ -57,7 +87,7 @@ pub mod diff {
             let prep = self.resource_cache.prepare_diff()?;
             match prep.operation {
                 Operation::InternalDiff { algorithm, change } => {
-                    let input = change.patch_input();
+                    let input = Self::patch_input(change, self.strip_line_terminators);
                     let diff = gix_diff::blob::diff_with_slider_heuristics(algorithm, &input);
                     let mut err = None;
                     let mut lines = Vec::new();
@@ -108,6 +138,11 @@ pub mod diff {
         }
 
         /// Count the amount of removed and inserted lines efficiently.
+        ///
+        /// As in [`Self::lines`], the comparison includes line terminators unless [`Self::strip_line_terminators`]
+        /// is enabled. By default, changing an otherwise identical line's terminator, including adding or
+        /// removing its final LF, counts as one removal and one insertion.
+        ///
         /// Histogram counts use the same slider postprocessing as [`Self::lines`].
         /// If one of the inputs is binary or both are missing, `None` will be returned.
         pub fn line_counts(&mut self) -> Result<Option<gix_diff::blob::DiffLineStats>> {
@@ -116,7 +151,7 @@ pub mod diff {
             let prep = self.resource_cache.prepare_diff()?;
             match prep.operation {
                 Operation::InternalDiff { algorithm, change } => {
-                    let input = change.patch_input();
+                    let input = Self::patch_input(change, self.strip_line_terminators);
                     let diff = if algorithm == gix_diff::blob::Algorithm::Histogram {
                         gix_diff::blob::diff_with_slider_heuristics(algorithm, &input)
                     } else {
@@ -133,6 +168,14 @@ pub mod diff {
                     unreachable!("we disabled that")
                 }
                 Operation::SourceOrDestinationIsBinary | Operation::NeitherExists => Ok(None),
+            }
+        }
+
+        fn patch_input(change: TextChange<'_>, strip_line_terminators: bool) -> gix_diff::blob::InternedInput<&[u8]> {
+            if strip_line_terminators {
+                change.patch_input_without_line_terminators()
+            } else {
+                change.patch_input()
             }
         }
     }

@@ -153,6 +153,8 @@ impl Platform<'_, '_> {
 }
 
 /// Provide aggregated information of a diff between two trees.
+///
+/// See [`Platform::stats`] for how changes to line terminators are counted.
 #[derive(Default, Debug, Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
 #[doc(alias = "DiffStats", alias = "git2")]
 pub struct Stats {
@@ -169,6 +171,9 @@ pub struct Stats {
 /// Convenience
 impl Platform<'_, '_> {
     /// Calculate statistics about the lines of the diff between our current and the `other` tree.
+    ///
+    /// These aggregate [`crate::object::blob::diff::Platform::line_counts`]. A replacement that changes only
+    /// a line terminator, such as CRLF to LF or adding a final newline, contributes one addition and one removal.
     ///
     /// ### Performance Notes
     ///

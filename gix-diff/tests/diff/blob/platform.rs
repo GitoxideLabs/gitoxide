@@ -6,7 +6,7 @@ use gix_diff::blob::{
 };
 use gix_object::{
     Write,
-    bstr::{BString, ByteSlice},
+    bstr::{BStr, BString, ByteSlice},
     tree::EntryKind,
 };
 use gix_testtools::TestResult;
@@ -63,15 +63,178 @@ fn byte_lines_without_terminator() -> TestResult {
             (input, input),
             "patch bytes retain line terminators"
         );
-        let input = change.patch_input();
-        for tokens in [&input.before, &input.after] {
-            assert_eq!(
-                tokens.iter().map(|&token| input.interner[token]).collect::<Vec<_>>(),
+        let with_terminators = input.lines_with_terminator().collect::<Vec<_>>();
+        for (patch_input, expected, behavior) in [
+            (change.patch_input(), with_terminators.as_slice(), "retain terminators"),
+            (
+                change.patch_input_without_line_terminators(),
                 expected,
-                "validated patch input strips only LF and its immediately preceding CR"
-            );
+                "strip LF and CRLF terminators",
+            ),
+        ] {
+            for tokens in [&patch_input.before, &patch_input.after] {
+                assert_eq!(
+                    tokens
+                        .iter()
+                        .map(|&token| patch_input.interner[token])
+                        .collect::<Vec<_>>(),
+                    expected,
+                    "validated patch input must {behavior} in {input:?}"
+                );
+            }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn line_endings_are_counted_and_diffed_like_git_does() -> TestResult {
+    use std::{fs, path::Path};
+
+    use gix_diff::blob::{
+        Diff, DiffLineStats, UnifiedDiff, diff_with_slider_heuristics,
+        unified_diff::{ConsumeBinaryHunk, ContextSize},
+    };
+
+    struct Case {
+        name: String,
+        before: Vec<u8>,
+        after: Vec<u8>,
+        git_counts: (u32, u32),
+        git_lines: Vec<BString>,
+    }
+
+    impl Case {
+        fn from_dir(dir: &Path) -> TestResult<Self> {
+            fn parse_numstat(numstat: &str) -> (u32, u32) {
+                let Some(line) = numstat.lines().next() else {
+                    return (0, 0);
+                };
+                let mut fields = line.split('\t');
+                let insertions = fields
+                    .next()
+                    .expect("insertions")
+                    .parse()
+                    .expect("insertions are a number");
+                let removals = fields.next().expect("removals").parse().expect("removals are a number");
+                (insertions, removals)
+            }
+
+            fn parse_git_patch(patch: &[u8]) -> Vec<BString> {
+                body_lines(
+                    patch
+                        .lines_with_terminator()
+                        .skip_while(|line| !line.starts_with(b"@@ ")),
+                )
+                .map(ToOwned::to_owned)
+                .collect()
+            }
+
+            Ok(Self {
+                name: dir
+                    .file_name()
+                    .expect("case directory name")
+                    .to_string_lossy()
+                    .into_owned(),
+                before: fs::read(dir.join("before"))?,
+                after: fs::read(dir.join("after"))?,
+                git_counts: parse_numstat(&fs::read_to_string(dir.join("numstat"))?),
+                git_lines: parse_git_patch(&fs::read(dir.join("patch"))?),
+            })
+        }
+    }
+
+    fn body_lines<'a>(lines: impl Iterator<Item = &'a [u8]>) -> impl Iterator<Item = &'a BStr> {
+        lines.filter(|line| !line.starts_with(b"@@ ")).map(ByteSlice::as_bstr)
+    }
+
+    let root = crate::scripted_fixture_read_only("make_blob_line_endings_git_baseline.sh")?;
+    let baseline_dir = root.join(".git/baseline");
+    let mut case_dirs = fs::read_dir(&baseline_dir)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    case_dirs.sort();
+    assert_eq!(case_dirs.len(), 15, "the built-in Git baseline must contain all cases");
+
+    let db = object_db();
+    let mut platform = new_platform(
+        Some(gix_diff::blob::Driver {
+            name: "a".into(),
+            is_binary: Some(false),
+            ..Default::default()
+        }),
+        pipeline::Mode::default(),
+    );
+    platform.filter.roots.old_root = None;
+    let mut mismatches = Vec::new();
+    for case_dir in case_dirs {
+        let Case {
+            name: case,
+            before,
+            after,
+            git_counts: (git_insertions, git_removals),
+            git_lines,
+        } = Case::from_dir(&case_dir)?;
+
+        let old_id = db.write_buf(gix_object::Kind::Blob, &before)?;
+        let new_id = db.write_buf(gix_object::Kind::Blob, &after)?;
+        platform.clear_resource_cache();
+        platform.set_resource(
+            Some(old_id),
+            EntryKind::Blob,
+            "a".into(),
+            ResourceKind::OldOrSource,
+            &db,
+        )?;
+        platform.set_resource(
+            Some(new_id),
+            EntryKind::Blob,
+            "a".into(),
+            ResourceKind::NewOrDestination,
+            &db,
+        )?;
+        let Operation::InternalDiff { algorithm, change } = platform.prepare_diff()?.operation else {
+            panic!("{case}: both resources are forced text");
+        };
+
+        // Same as `gix::object::blob::Platform::line_counts()`.
+        let input = change.patch_input();
+        let diff = if algorithm == Algorithm::Histogram {
+            diff_with_slider_heuristics(algorithm, &input)
+        } else {
+            Diff::compute(algorithm, &input)
+        };
+        let stats = DiffLineStats {
+            removals: diff.count_removals(),
+            insertions: diff.count_additions(),
+            before: input.before.len(),
+            after: input.after.len(),
+        };
+        let rendered = UnifiedDiff::new(
+            &diff,
+            &input,
+            ConsumeBinaryHunk::with_line_terminators(BString::default()),
+            ContextSize::default(),
+        )
+        .consume()?;
+        let gix_lines = body_lines(rendered.lines_with_terminator()).collect::<Vec<_>>();
+        if (stats.insertions, stats.removals) != (git_insertions, git_removals) {
+            mismatches.push(format!(
+                "{case}: `git diff --numstat` counts ({git_insertions}, {git_removals}), gix-diff counts ({}, {})",
+                stats.insertions, stats.removals
+            ));
+        }
+        if gix_lines != git_lines {
+            mismatches.push(format!(
+                "{case}: `git diff` prints {git_lines:?}, gix-diff prints {gix_lines:?}"
+            ));
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "line counts and rendered hunk bodies must match Git:\n{}",
+        mismatches.join("\n")
+    );
     Ok(())
 }
 
@@ -798,8 +961,11 @@ fn validated_text_changes_cover_resource_states() -> TestResult {
                 for (tokens, data) in [(&input.before, old_data), (&input.after, new_data)] {
                     assert_eq!(
                         tokens.iter().map(|&token| input.interner[token]).collect::<Vec<_>>(),
-                        data.as_slice().unwrap_or_default().lines().collect::<Vec<_>>(),
-                        "patch input uses validated text and strips line terminators: {case}"
+                        data.as_slice()
+                            .unwrap_or_default()
+                            .lines_with_terminator()
+                            .collect::<Vec<_>>(),
+                        "patch input uses validated text and keeps line terminators, like Git: {case}"
                     );
                 }
             }

@@ -296,6 +296,22 @@ fn added_on_top_keeps_context_correctly_sized() -> TestResult {
 }
 
 #[test]
+fn crlf_fallback_preserves_existing_line_endings() -> TestResult {
+    let input = gix_diff::blob::InternedInput::new(&b"keep\nold\r\nlast"[..], &b"keep\nnew\r\nfinal"[..]);
+    let actual = render(
+        Algorithm::Myers,
+        &input,
+        ConsumeBinaryHunk::new(String::new(), "\r\n"),
+        ContextSize::symmetrical(1),
+    )?;
+    assert_eq!(
+        actual, "@@ -1,3 +1,3 @@\r\n keep\n-old\r\n-last\r\n+new\r\n+final\r\n",
+        "CRLF is added only to the header and lines without a terminator"
+    );
+    Ok(())
+}
+
+#[test]
 fn removed_modified_added_with_newlines_in_tokens() -> TestResult {
     let a = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10";
     let b = "2\n3\n4\n5\nsix\n7\n8\n9\n10\neleven\ntwelve";
