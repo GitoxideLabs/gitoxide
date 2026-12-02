@@ -40,18 +40,20 @@ impl<S: EventSource> Monitor<S> {
             .or_raise(|| message("registering complete worktree coverage"))
     }
 
-    pub(super) async fn repair(&mut self, now: Instant) {
-        let result = self.register().await;
-        match result {
+    pub(super) async fn repair(&mut self, now: Instant) -> bool {
+        match self.register().await {
             Ok(()) => {
                 self.state.healthy = true;
                 self.state.retry = None;
+                // Apply the registration loss before issuing a baseline for the repaired watches.
+                self.drain(now).await
             }
             Err(_err) => {
                 gix_trace::warn!(error = %_err, "filesystem monitoring will retry");
                 self.state.healthy = false;
                 self.state.retry = Some(now + self.state.options.retry_interval);
                 self.state.journal.reset();
+                false
             }
         }
     }
@@ -79,13 +81,18 @@ impl<S: EventSource> Monitor<S> {
         }
     }
 
-    pub(super) async fn maintenance(&mut self, now: Instant) -> bool {
+    async fn drain(&mut self, now: Instant) -> bool {
         let batch = self.watcher.drain(Budget::default());
         let more = batch.more;
         self.ingest(batch, now).await;
+        more
+    }
+
+    pub(super) async fn maintenance(&mut self, now: Instant) -> bool {
+        let mut more = self.drain(now).await;
         self.state.journal.expire(now);
         if !self.state.root_lost && self.state.retry.is_some_and(|retry| now >= retry) {
-            self.repair(now).await;
+            more |= self.repair(now).await;
         }
         more
     }
@@ -93,6 +100,10 @@ impl<S: EventSource> Monitor<S> {
     pub(super) async fn response(&mut self, requested: &[u8], now: Instant) -> Vec<u8> {
         self.maintenance(now).await;
         let deadline = Instant::now() + self.state.options.fence_timeout;
+        if self.state.journal.retained_sequence(requested).is_none() {
+            // The full scan follows this reply, and any pending notifications will be recorded after its token.
+            return self.full_scan_response(now, deadline).await;
+        }
         let mut complete = false;
         if self.state.healthy && !self.state.root_lost {
             let directory = self.state.layout.cookie_dir.clone();
@@ -125,6 +136,9 @@ impl<S: EventSource> Monitor<S> {
                         }
                     }
                 }
+                Err(gix_notify::SynchronizeError::TimedOut | gix_notify::SynchronizeError::Busy) => {
+                    // Keep the watches. Resetting the journal below lets queued clients skip the fence.
+                }
                 Err(_error) => {
                     gix_trace::warn!(error = %_error, "filesystem synchronization requires a full response");
                     self.state.healthy = false;
@@ -132,10 +146,27 @@ impl<S: EventSource> Monitor<S> {
                 }
             }
         }
-        if !complete {
-            self.state.journal.reset();
+        if complete {
+            return self.state.journal.response(requested, true, now);
         }
-        self.state.journal.response(requested, complete, now)
+        self.state.journal.reset();
+        self.full_scan_response(now, deadline).await
+    }
+
+    async fn full_scan_response(&mut self, now: Instant, deadline: Instant) -> Vec<u8> {
+        if self.state.healthy && !self.state.root_lost {
+            match self.watcher.verify_coverage(deadline).await {
+                Ok(()) => return self.state.journal.response(b"", false, now),
+                Err(gix_notify::SynchronizeError::TimedOut | gix_notify::SynchronizeError::Busy) => {}
+                Err(_error) => {
+                    gix_trace::warn!(error = %_error, "filesystem monitor coverage check failed");
+                    self.state.healthy = false;
+                    self.state.retry.get_or_insert(now + self.state.options.retry_interval);
+                    self.state.journal.reset();
+                }
+            }
+        }
+        super::journal::UNVERIFIED_RESPONSE.to_vec()
     }
 
     pub(super) async fn synchronize_cookie(&mut self, now: Instant, deadline: Instant) -> io::Result<bool> {

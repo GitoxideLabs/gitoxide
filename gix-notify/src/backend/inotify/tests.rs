@@ -84,6 +84,29 @@ fn directory_aliases_are_unsupported() -> TestResult {
 }
 
 #[test]
+fn baseline_verification_reports_a_changed_mount_snapshot() -> TestResult {
+    let (_directory, mut stream, state) = setup()?;
+    let generation = lock(&state).fence()?.generation;
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    stream.verify_coverage(generation, deadline)?;
+
+    // Simulate a different mount table without replacing the watched directory or emitting an event.
+    stream.mounts = mounts::snapshot(&BTreeMap::new())?;
+    assert_eq!(
+        stream.verify_coverage(generation, deadline),
+        Err(SynchronizeError::CoverageLost),
+        "a matching root identity cannot certify a changed mount table"
+    );
+    let batch = lock(&state).drain(Budget::default());
+    assert_eq!(batch.loss, Some(Loss::Rescan), "the consumer must rescan after repair");
+    assert_ne!(
+        batch.generation, generation,
+        "a mount change invalidates earlier coverage"
+    );
+    Ok(())
+}
+
+#[test]
 fn kernel_overflow_after_marker_requires_reinstallation_even_after_draining() -> TestResult {
     let (directory, mut stream, state) = setup()?;
     let marker = directory.path().join("marker");

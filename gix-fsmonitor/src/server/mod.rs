@@ -65,6 +65,11 @@ trait EventSource {
     /// the server performs path conversion and invalidation. An empty batch does not certify delivery.
     fn drain(&mut self, budget: Budget) -> Batch;
 
+    /// Check watch coverage before starting a scan that will serve as an incremental baseline.
+    fn verify_coverage(&mut self, _deadline: Instant) -> std::result::Result<(), SynchronizeError> {
+        Ok(())
+    }
+
     /// Fence preceding writes using `directory`, which is covered by this same stream, before `deadline`.
     ///
     /// A successful fence must certify publication of the complete native batch containing the marker.
@@ -97,6 +102,11 @@ impl EventSource for Watcher {
 
     fn drain(&mut self, budget: Budget) -> Batch {
         Watcher::drain(self, budget)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_coverage(&mut self, deadline: Instant) -> std::result::Result<(), SynchronizeError> {
+        Watcher::verify_coverage(self, deadline)
     }
 
     fn synchronize_at(&mut self, directory: &Path, deadline: Instant) -> std::result::Result<Fence, SynchronizeError> {
@@ -143,10 +153,13 @@ pub struct Options {
     /// The duration must be positive. Completed connections, including status probes, restart the timer;
     /// filesystem events do not. An active exchange finishes before idle shutdown is considered.
     pub idle_timeout: Option<Duration>,
-    /// Maximum wait for a native delivery fence or synchronization cookie. Defaults to one second.
-    /// An incomplete fence requires a full scan.
+    /// Time budget for a delivery fence, synchronization cookie, or watch coverage check.
+    /// Defaults to one second. An incomplete fence requires a full scan and invalidates earlier tokens.
+    /// Queries without a retained token skip the delivery fence. On Linux a reusable baseline
+    /// requires a successful coverage check.
     pub fence_timeout: Duration,
-    /// Delay before retrying failed watch registration or synchronization. Defaults to five seconds.
+    /// Delay before retrying failed watch registration or repairing coverage after synchronization
+    /// fails. Defaults to five seconds. A query with a fresh token can retry a timed-out or busy fence.
     pub retry_interval: Duration,
     /// Maximum polling interval for synchronization cookies. Defaults to 20 milliseconds.
     /// IPC clients, source notifications, and shutdown requests wake the server directly.

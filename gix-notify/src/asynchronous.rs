@@ -7,7 +7,7 @@
 //!
 //! Dropping an operation abandons its reply, **not** its native work. Only one operation may
 //! be outstanding; use [`crate::asynchronous::Watcher::idle()`] before retrying after abandoning a reply. Fence
-//! deadlines bound the reply wait but do not cancel an uncancellable native flush. Unobserved
+//! deadlines bound the reply wait while the owner finishes any active filesystem calls. Unobserved
 //! registration failures become queue diagnostics. Dropping a watcher requests shutdown without
 //! joining on the caller's thread; the owner retains native resources until safe teardown finishes.
 //! Await [`crate::asynchronous::Watcher::shutdown()`] to observe completion and release of all resources.
@@ -228,6 +228,25 @@ impl Watcher {
     /// Consume ready notifications synchronously, with the same budget and guarantees as [`crate::Watcher::drain()`].
     pub fn drain(&mut self, budget: Budget) -> Batch {
         lock(&self.state).drain(budget)
+    }
+
+    /// Start the Linux watch coverage check described by [`crate::Watcher::verify_coverage()`].
+    #[cfg(target_os = "linux")]
+    pub fn verify_coverage(
+        &mut self,
+        deadline: Instant,
+    ) -> std::result::Result<Operation<std::result::Result<(), SynchronizeError>>, SynchronizeError> {
+        if Instant::now() >= deadline {
+            return Err(SynchronizeError::TimedOut);
+        }
+        let (reply, receive) = async_channel::bounded(1);
+        self.start(Box::new(move |watcher| {
+            let result = watcher.verify_coverage(deadline);
+            Box::new(move || {
+                let _ = reply.try_send(result);
+            })
+        }))?;
+        Ok(Operation::new(receive, || Err(SynchronizeError::Stopped)))
     }
 
     /// Initiate a same-stream marker fence. Awaiting never waits for native work on the executor thread.

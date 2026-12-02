@@ -80,8 +80,8 @@
 //! futures do not drain the queue, and draining remains synchronous. This feature is runtime
 //! independent and does not depend on Tokio. Blocking [`Watcher`] remains available.
 //!
-//! Abandoning a reply does not cancel native work. Unobserved registration errors remain queued;
-//! deadlines do not cancel an active native flush. Async watcher drop requests cleanup without
+//! The control owner finishes active filesystem calls even after a reply is abandoned. Unobserved
+//! registration errors remain queued. Async watcher drop requests cleanup without
 //! joining; await its `shutdown()` operation to observe safe native resource release.
 #![deny(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -431,6 +431,21 @@ impl Watcher {
     #[cfg(feature = "async")]
     pub fn is_ready(&self) -> bool {
         lock(&self.state).is_ready()
+    }
+
+    /// On Linux, check that inotify's watched roots and intersecting mounts still match registration.
+    ///
+    /// Call this before relying on the watch set to track changes after a baseline scan. A mismatch
+    /// reports coverage loss and requires registration to be retried. The deadline bounds the wait
+    /// for the check. This operation leaves pending notifications available and creates no delivery
+    /// fence. Use [`Self::synchronize_at()`] to certify delivery of preceding writes.
+    #[cfg(target_os = "linux")]
+    pub fn verify_coverage(&mut self, deadline: Instant) -> std::result::Result<(), SynchronizeError> {
+        let generation = lock(&self.state).fence()?.generation;
+        self.backend
+            .as_ref()
+            .ok_or(SynchronizeError::Unsupported)?
+            .verify_coverage(deadline, generation)
     }
 
     /// Request a delivery barrier without writing a filesystem marker.

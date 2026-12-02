@@ -1,5 +1,5 @@
-//! FSEvents ownership stays on one control thread. A private serial dispatch queue publishes
-//! complete native callbacks; native flushes never run on that queue.
+//! One control thread owns the FSEvents stream. A serial dispatch queue publishes complete
+//! native callbacks and acknowledges observed markers.
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{CStr, CString, OsString, c_void},
@@ -103,6 +103,10 @@ impl Backend {
                             deadline,
                             reply,
                         }) => {
+                            if Instant::now() >= deadline {
+                                let _ = reply.send(Err(SynchronizeError::TimedOut));
+                                continue;
+                            }
                             let result = check_roots(&mut stream, &sender).and_then(|()| {
                                 let result = stream
                                     .as_ref()
@@ -164,24 +168,34 @@ impl Backend {
                 mpsc::TrySendError::Full(_) => SynchronizeError::Busy,
                 mpsc::TrySendError::Disconnected(_) => SynchronizeError::Stopped,
             })?;
-        receive
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .map_err(|error| match error {
-                mpsc::RecvTimeoutError::Timeout => SynchronizeError::TimedOut,
-                mpsc::RecvTimeoutError::Disconnected => SynchronizeError::Stopped,
-            })?
+        wait_for_fence(&receive, deadline)
     }
 }
 
 impl Drop for Backend {
     fn drop(&mut self) {
-        // Closing the command channel stops the worker after any active native flush. FlushSync
-        // has no cancellation primitive; caller deadlines do not pretend to cancel it.
+        // Closing the command channel stops the worker and tears down the stream.
         self.commands = None;
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
     }
+}
+
+fn wait_for_fence(
+    receive: &mpsc::Receiver<std::result::Result<Fence, SynchronizeError>>,
+    deadline: Instant,
+) -> std::result::Result<Fence, SynchronizeError> {
+    let fence = receive
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|error| match error {
+            mpsc::RecvTimeoutError::Timeout => SynchronizeError::TimedOut,
+            mpsc::RecvTimeoutError::Disconnected => SynchronizeError::Stopped,
+        })??;
+    if Instant::now() >= deadline {
+        return Err(SynchronizeError::TimedOut);
+    }
+    Ok(fence)
 }
 
 fn check_roots(stream: &mut Option<Stream>, sender: &queue::Sender) -> std::result::Result<(), SynchronizeError> {
@@ -340,9 +354,6 @@ impl Stream {
         {
             return Err(SynchronizeError::Unsupported);
         }
-        if Instant::now() >= deadline {
-            return Err(SynchronizeError::TimedOut);
-        }
         self.context.sender.fence(generation)?;
         let directory = directory.canonicalize().map_err(|error| self.marker_error(error))?;
         if !self.roots.iter().any(|root| directory.starts_with(&root.path)) {
@@ -358,6 +369,9 @@ impl Stream {
             self.context.sender.publish(Vec::new(), Some(Loss::Rescan), Some(error));
             SynchronizeError::CoverageLost
         })?;
+        if Instant::now() >= deadline {
+            return Err(SynchronizeError::TimedOut);
+        }
         let mut cookie = tempfile::Builder::new()
             .prefix(".gix-notify-sync-")
             .tempfile_in(&directory)
@@ -377,23 +391,10 @@ impl Stream {
         // Close the file handle but keep its name present until observation (or timeout), so
         // native create/remove coalescing cannot erase the marker before it is delivered.
         let _cookie = cookie.into_temp_path();
-        unsafe {
-            // SAFETY: only the control worker calls this on a started stream. FlushSync reduces
-            // latency, but does NOT fence writes whose kernel events have not reached the service.
-            // The callback must actually observe our unique marker before returning a fence.
-            fs::FSEventStreamFlushSync(self.stream.as_ptr());
-        }
-        let result = receive
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .map_err(|error| match error {
-                mpsc::RecvTimeoutError::Timeout => SynchronizeError::TimedOut,
-                mpsc::RecvTimeoutError::Disconnected => SynchronizeError::Stopped,
-            });
+        // Let FSEvents deliver the marker on its normal schedule, as Git does.
+        let result = wait_for_fence(&receive, deadline);
         lock(&self.context.pending).take();
-        let fence = result??;
-        if Instant::now() >= deadline {
-            return Err(SynchronizeError::TimedOut);
-        }
+        let fence = result?;
         if identity(&directory).ok() != Some(anchor_identity) {
             self.context.sender.publish(Vec::new(), Some(Loss::Rescan), None);
             return Err(SynchronizeError::CoverageLost);
