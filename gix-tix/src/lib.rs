@@ -4817,22 +4817,24 @@ fn event_loop(
                         Err(err) => app.leave_error(format!("unstash: {err:#}")),
                     }
                 }
-                Effect::Delete(id) => {
+                Effect::RemoveCommit(id, mode) => {
                     fill_repository.retain = false;
                     fill_repository.retained = None;
+                    let verb = mode.verb();
+                    let operation = format!("{verb} commit");
                     let cancels_review = app.rows.iter().any(|row| row.id == id && row.is_review);
                     if cancels_review {
                         app.dismiss_undo_position();
                     }
                     let result = history_graph
                         .as_ref()
-                        .ok_or_raise(|| message("delete requires a completed history graph"))
+                        .ok_or_raise(|| message!("{verb} requires a completed history graph"))
                         .and_then(|graph| {
                             if cancels_review {
                                 clear_undo_history(&repository_path, repository_is_bare)
                                     .or_raise(|| message("could not clear undo history before cancelling review"))?;
                             }
-                            delete_commit(terminal, &repository_path, repository_is_bare, graph, id)
+                            remove_commit(terminal, &repository_path, repository_is_bare, graph, id, mode)
                         });
                     match result {
                         Ok(edit::delete::Perform::Complete(outcome)) => {
@@ -4873,7 +4875,7 @@ fn event_loop(
                                             &mut app,
                                             &repository_path,
                                             repository_is_bare,
-                                            "delete commit",
+                                            &operation,
                                             &ref_changes,
                                             message,
                                         );
@@ -4882,7 +4884,7 @@ fn event_loop(
                                 Ok(None) => {
                                     let message = outcome
                                         .notice
-                                        .unwrap_or_else(|| format!("deleted {}", id.to_hex_with_len(7)));
+                                        .unwrap_or_else(|| format!("{verb}d {}", id.to_hex_with_len(7)));
                                     if cancels_review {
                                         app.leave_success(message);
                                     } else {
@@ -4890,7 +4892,7 @@ fn event_loop(
                                             &mut app,
                                             &repository_path,
                                             repository_is_bare,
-                                            "delete commit",
+                                            &operation,
                                             &ref_changes,
                                             message,
                                         );
@@ -4911,7 +4913,7 @@ fn event_loop(
                             app.select_commit(original);
                             pending_rebase_conflict = Some(conflict);
                         }
-                        Err(err) => app.leave_error(format!("delete: {err:#}")),
+                        Err(err) => app.leave_error(format!("{verb}: {err:#}")),
                     }
                 }
                 Effect::Rebase { base, onto, commits } => {
@@ -8447,18 +8449,19 @@ fn split_commit(
 }
 
 #[tracing::instrument(skip_all, fields(commit_id = %id))]
-fn delete_commit(
+fn remove_commit(
     terminal: &mut Terminal,
     repository_path: &Path,
     bare: bool,
     graph: &HistoryGraph,
     id: gix::ObjectId,
+    mode: edit::delete::Mode,
 ) -> Result<edit::delete::Perform> {
     run_with_todo_progress(terminal, move |report| {
         let mut repository = open_repository(repository_path, bare, false)
-            .or_raise(|| message("could not open repository before deleting commit"))?;
+            .or_raise(|| message!("could not open repository to {} commit", mode.verb()))?;
         repository.object_cache_size(None);
-        edit::delete::perform_conflict(repository, graph, id, report)
+        edit::delete::perform_conflict(repository, graph, id, mode, report)
     })
 }
 
@@ -14968,6 +14971,8 @@ added
             ),
             (KeyEvent::new(KeyCode::Char('S'), KeyModifiers::NONE), Action::Split),
             (KeyEvent::new(KeyCode::Char('s'), KeyModifiers::SHIFT), Action::Split),
+            (KeyEvent::new(KeyCode::Char('E'), KeyModifiers::NONE), Action::Erase),
+            (KeyEvent::new(KeyCode::Char('e'), KeyModifiers::SHIFT), Action::Erase),
             (KeyEvent::new(KeyCode::Char('M'), KeyModifiers::NONE), Action::AutoMerge),
             (
                 KeyEvent::new(KeyCode::Char('m'), KeyModifiers::SHIFT),

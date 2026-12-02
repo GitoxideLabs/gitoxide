@@ -22,6 +22,7 @@ pub(crate) enum CommandId {
     Spill,
     Split,
     Delete,
+    Erase,
     Discard,
     Pin,
     Unpin,
@@ -97,6 +98,7 @@ const BINDINGS: &[(CommandId, CommandGroup, &str, Action)] = {
         (Id::Spill, Actions, "al", Action::Spill),
         (Id::Split, Actions, "aS", Action::Split),
         (Id::Delete, Actions, "ad", Action::Delete),
+        (Id::Erase, Actions, "aE", Action::Erase),
         (Id::Discard, Actions, "ad", Action::Delete),
         (Id::Pin, Actions, "ai", Action::TogglePin),
         (Id::Unpin, Actions, "ai", Action::TogglePin),
@@ -260,7 +262,10 @@ impl Command {
             }
             CommandId::Spill => "Spill HEAD's changes into the worktree, leaving an empty commit.",
             CommandId::Split => "Amend unstaged changes into HEAD and create a child from staged changes.",
-            CommandId::Delete => "Delete the selected commit and reparent its descendants.",
+            CommandId::Delete => "Delete the selected commit and replay descendant changes onto their new parents.",
+            CommandId::Erase => {
+                "Remove the selected commit, keep ordinary descendant trees, and rebuild affected AutoMerges."
+            }
             CommandId::Discard => "Discard the selected worktree path's changes; staged paths also reset the index.",
             CommandId::Pin => "Pin the selected commit to keep it in this worktree's history view.",
             CommandId::Unpin => "Remove the selected commit's history pin.",
@@ -460,6 +465,7 @@ pub(crate) fn commands(app: &App, decorations: &Decorations, has_verifiable_sign
         }
         if app.changes_focus.is_none() && app.can_delete() {
             push(CommandId::Delete, 0, "delete", true);
+            push(CommandId::Erase, 0, "Erase", true);
         }
         if app.changes_focus.is_none()
             && let Some(selected) = app.selected.and_then(|index| app.rows.get(index))
@@ -746,6 +752,11 @@ mod tests {
         let amend = help(&app, CommandId::Amend);
         let spill = help(&app, CommandId::Spill);
         let delete = help(&app, CommandId::Delete);
+        let erase = help(&app, CommandId::Erase);
+        assert!(
+            erase.contains("keep ordinary descendant trees"),
+            "erase describes which trees it preserves"
+        );
         assert!(amend.contains("HEAD"), "history amend describes the whole HEAD commit");
         assert!(spill.contains("HEAD"), "history spill describes the whole HEAD commit");
 
@@ -810,6 +821,7 @@ mod tests {
             CommandId::NewEmptyCommit,
             CommandId::Reword,
             CommandId::Delete,
+            CommandId::Erase,
             CommandId::Pin,
             CommandId::Todo,
             CommandId::ChecksPass,
@@ -893,6 +905,7 @@ mod tests {
         assert!(app.actions_expanded, "the worktree actions prefix can be opened");
         let catalog = commands(&app, &Decorations::default(), false);
         assert!(!has(&catalog, CommandId::Delete), "history deletion stays hidden");
+        assert!(!has(&catalog, CommandId::Erase), "history erasure stays hidden");
         let items = crate::command_picker_items(&catalog);
         let mut menu = Menu::default();
         for query in ["discard", "a dscrd", "worktree"] {
@@ -948,7 +961,7 @@ mod tests {
         app.changes_focus = None;
         assert_eq!(
             app.update(shortcut),
-            vec![Effect::Delete(id(1))],
+            vec![Effect::RemoveCommit(id(1), crate::edit::delete::Mode::Delete)],
             "history retains delete"
         );
         app.changes_focus = Some(ChangePane::Worktree);

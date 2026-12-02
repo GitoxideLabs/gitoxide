@@ -2391,6 +2391,21 @@ views.
   unborn. A selected detached root is rejected because it cannot produce a valid
   unborn `HEAD`. Success refreshes history and selects the parent when present.
 
+### Erase commits
+
+- `a Shift-E` removes the selected commit and reparents its descendants to bypass
+  it. Ordinary descendants keep their exact trees. Changes from the erased
+  commit that are present in those snapshots become part of the new history at
+  those descendants. Pending descendants remain pending with their replay state
+  mapped to the new ancestry.
+- Affected AutoMerges re-merge from their updated inputs using the usual
+  subscription rules. Pending AutoMerges update their inputs and retain their
+  recorded trees until replay. Erase does not replay any input commits.
+- Erase uses the same commit eligibility, ref updates, undo, and selected-tip
+  checkout behavior as Delete. When `HEAD` is a rewritten ordinary descendant,
+  its tree, index, and worktree stay intact, including staged and unstaged
+  changes. A checked-out AutoMerge follows its rebuilt tree.
+
 ### Transactional rebases
 
 - All edits share one in-memory rebase primitive.
@@ -2401,8 +2416,8 @@ views.
   `LeaveAsIsAndMark` records the original parent in `tix-rebase-parent` for ordinary
   single-parent commits, or the merge replay state described below, only when later
   replay needs it; and `CherryPick` transplants each tree delta.
-  Any edit that rewrites the current worktree's checked-out ancestry eagerly
-  cherry-picks that affected path before committing the operation. The edited
+  Edits that replay commit trees do so eagerly along the affected path through
+  the current worktree's checked-out ancestry before publication. The edited
   root of a direct amend or spill already has its final tree and does not receive
   a redundant worktree transition. Transplants additionally replay every selected
   path and required pending destination ancestry. Other affected descendants on
@@ -2820,7 +2835,8 @@ views.
   matches them without case sensitivity.
 - `a o` rewords, `a w` creates a rebased child, `a Shift-W` inserts below `@`,
   `a Shift-N` creates an empty child, `a e` amends `@`, `a l` spills `@`, `a Shift-S` splits staged from
-  unstaged changes, and `a d` deletes a commit when each action is available.
+  unstaged changes, `a d` deletes a commit, and `a Shift-E` erases a commit when
+  each action is available.
   With a Worktree path selected, `a d` discards that path's changes instead.
   `a b` rebases an eligible hidden base,
   `a u` rebases it onto the newer hidden branch tip when available, `a r` starts
