@@ -126,13 +126,15 @@ where
 
     let (commit_authors, stats, is_shallow, skipped_merge_commits, num_commits) = {
         std::thread::scope(|scope| -> Result<_> {
+            // Amortize signature-worker wakeups across commits.
+            const SIGNATURE_BATCH_SIZE: usize = 1024;
             let start = Instant::now();
-            let (tx, rx) = std::sync::mpsc::channel::<(u32, Vec<u8>)>();
+            let (signature_tx, signature_rx) = std::sync::mpsc::channel::<Vec<(u32, Vec<u8>)>>();
             let mailmap = repo.open_mailmap();
 
             let extract_signatures = scope.spawn(gix::trace::in_thread(move || -> Result<Vec<_>> {
                 let mut out = Vec::new();
-                for (commit_idx, commit_data) in rx {
+                for (commit_idx, commit_data) in signature_rx.into_iter().flatten() {
                     if let Ok((commit_author, authors)) = commit_author_identities(&commit_data, commit_id.kind()) {
                         let mut string_ref = |s: &[u8]| -> &'static BStr {
                             match string_heap.get(s) {
@@ -225,6 +227,7 @@ where
             let mut chunk = Vec::with_capacity(CHUNK_SIZE);
             let mut commit_iter = commit_id.ancestors(&repo.objects);
             let mut is_shallow = false;
+            let mut signature_batch = Vec::with_capacity(SIGNATURE_BATCH_SIZE);
             let traversal_result = (|| -> Result<()> {
                 while let Some(c) = commit_iter.next() {
                     progress.inc();
@@ -233,7 +236,12 @@ where
                     }
                     match c {
                         Ok(c) => {
-                            tx.send((commit_idx, commit_iter.commit_data().to_owned())).ok();
+                            signature_batch.push((commit_idx, commit_iter.commit_data().to_owned()));
+                            if signature_batch.len() == SIGNATURE_BATCH_SIZE {
+                                let batch =
+                                    std::mem::replace(&mut signature_batch, Vec::with_capacity(SIGNATURE_BATCH_SIZE));
+                                signature_tx.send(batch).ok();
+                            }
                             let tree_delta_info = tx_tree_id.as_ref().and_then(|tx| {
                                 let mut parents = c.parent_ids.into_iter();
                                 parents
@@ -272,7 +280,10 @@ where
                 Ok(())
             })();
             drop(tx_tree_id);
-            drop(tx);
+            if !signature_batch.is_empty() {
+                signature_tx.send(signature_batch).ok();
+            }
+            drop(signature_tx);
             if traversal_result.is_ok() {
                 progress.show_throughput(start);
                 if let Some((stat_progress, ..)) = stats_progresses.as_mut() {
