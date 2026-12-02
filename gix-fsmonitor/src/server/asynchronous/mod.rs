@@ -23,6 +23,9 @@ pub(super) trait EventSource {
     fn housekeeping(&self) -> &Housekeeping;
     async fn register(&mut self, watches: &[Watch]) -> Result;
     fn drain(&mut self, budget: Budget) -> Batch;
+    async fn verify_coverage(&mut self, _deadline: Instant) -> std::result::Result<(), SynchronizeError> {
+        Ok(())
+    }
     async fn synchronize_at(
         &mut self,
         directory: &Path,
@@ -86,6 +89,10 @@ impl EventSource for Watcher {
     }
     fn drain(&mut self, budget: Budget) -> Batch {
         self.native.drain(budget)
+    }
+    #[cfg(target_os = "linux")]
+    async fn verify_coverage(&mut self, deadline: Instant) -> std::result::Result<(), SynchronizeError> {
+        self.native.verify_coverage(deadline)?.await
     }
     async fn synchronize_at(
         &mut self,

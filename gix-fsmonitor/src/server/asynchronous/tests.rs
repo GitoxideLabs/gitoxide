@@ -3,10 +3,25 @@ use super::*;
 struct Source {
     housekeeping: Housekeeping,
     batch: Option<Batch>,
+    generation: u64,
+    coverage: std::result::Result<(), SynchronizeError>,
     /// Simulated fence result. Tests can replace it to model recovery without a native watcher.
     fence: std::result::Result<Fence, SynchronizeError>,
     /// Counts `synchronize_at` calls, including failures, to verify that full-scan replies skip fencing.
     fence_attempts: usize,
+}
+
+impl Source {
+    fn empty_batch(&self) -> Batch {
+        Batch {
+            events: Vec::new(),
+            loss: None,
+            error: None,
+            generation: self.generation,
+            sequence: 42,
+            more: false,
+        }
+    }
 }
 
 #[allow(clippy::unused_async_trait_impl)]
@@ -15,17 +30,18 @@ impl EventSource for Source {
         &self.housekeeping
     }
     async fn register(&mut self, _watches: &[Watch]) -> Result {
+        self.generation += 1;
+        self.batch = Some(Batch {
+            loss: Some(gix_notify::Loss::WatchSetChanged),
+            ..self.empty_batch()
+        });
         Ok(())
     }
     fn drain(&mut self, _budget: Budget) -> Batch {
-        self.batch.take().unwrap_or_else(|| Batch {
-            events: Vec::new(),
-            loss: None,
-            error: None,
-            generation: 7,
-            sequence: 42,
-            more: false,
-        })
+        self.batch.take().unwrap_or_else(|| self.empty_batch())
+    }
+    async fn verify_coverage(&mut self, _deadline: Instant) -> std::result::Result<(), SynchronizeError> {
+        self.coverage
     }
     async fn synchronize_at(
         &mut self,
@@ -85,6 +101,8 @@ async fn cookie_cleanup_holds_ownership_until_the_marker_is_removed() -> gix_err
     let source = Source {
         housekeeping: Housekeeping::default(),
         batch: None,
+        generation: 6,
+        coverage: Ok(()),
         fence: Err(SynchronizeError::Unsupported),
         fence_attempts: 0,
     };
@@ -120,6 +138,8 @@ async fn cancelling_a_root_check_preserves_the_ingested_batch_and_recovery_state
     let source = Source {
         housekeeping: Housekeeping::default(),
         batch: None,
+        generation: 6,
+        coverage: Ok(()),
         fence: Ok(Fence {
             generation: 7,
             sequence: 42,
@@ -200,6 +220,8 @@ async fn async_responses_use_the_shared_loss_generation_and_deadline_rules() -> 
         let source = Source {
             housekeeping: Housekeeping::default(),
             batch: None,
+            generation: 6,
+            coverage: Ok(()),
             fence,
             fence_attempts: 0,
         };
@@ -283,5 +305,93 @@ async fn async_responses_use_the_shared_loss_generation_and_deadline_rules() -> 
         }
         monitor.close().await?;
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn full_scan_tokens_require_verified_coverage() -> gix_error::TestResult {
+    let directory = gix_testtools::tempfile::tempdir()?;
+    let worktree = directory.path().canonicalize()?;
+    let git_dir = worktree.join(".git");
+    std::fs::create_dir(&git_dir)?;
+    let layout = Layout::from_context(Context {
+        worktree,
+        git_dir: git_dir.clone(),
+        common_dir: git_dir.clone(),
+        endpoint: git_dir.join("socket"),
+        precompose_unicode: false,
+        ignore_case: false,
+    });
+    let source = Source {
+        housekeeping: Housekeeping::default(),
+        batch: None,
+        generation: 6,
+        coverage: Ok(()),
+        fence: Ok(Fence {
+            generation: 7,
+            sequence: 42,
+        }),
+        fence_attempts: 0,
+    };
+    let options = Options::default();
+    let mut monitor = Monitor::new(layout, source, options).await?;
+    let now = Instant::now();
+    let baseline = monitor.response(b"", now).await;
+    let previous = baseline.strip_suffix(b"\0/\0").expect("a new client needs a full scan");
+
+    for error in [
+        SynchronizeError::Busy,
+        SynchronizeError::TimedOut,
+        SynchronizeError::CoverageLost,
+    ] {
+        monitor.watcher.coverage = Err(error);
+        let response = monitor.response(b"foreign", now).await;
+        let token = response
+            .strip_suffix(b"\0/\0")
+            .expect("coverage failure requires a full scan");
+        assert!(!token.is_empty(), "the v2 hook requires a token");
+        assert!(
+            monitor.journal.retained_sequence(token).is_none(),
+            "a scan started after {error} cannot be an incremental baseline"
+        );
+    }
+    assert!(
+        monitor.journal.retained_sequence(previous).is_none(),
+        "reported coverage loss invalidates earlier baselines"
+    );
+    assert!(monitor.retry.is_some(), "reported loss schedules watch repair");
+
+    monitor.watcher.coverage = Ok(());
+    let recovered = monitor.response(b"foreign", now + options.retry_interval).await;
+    let token = recovered
+        .strip_suffix(b"\0/\0")
+        .expect("recovery starts with a full scan");
+    assert!(
+        monitor.journal.retained_sequence(token).is_some(),
+        "verified coverage can establish a reusable baseline"
+    );
+    assert_eq!(monitor.watcher.fence_attempts, 0, "full scans skip marker delivery");
+
+    monitor.watcher.fence = Ok(Fence {
+        generation: 8,
+        sequence: 42,
+    });
+    assert_eq!(
+        monitor.response(token, now + options.retry_interval).await,
+        [token, b"\0"].concat(),
+        "the first baseline after repair is reusable on the next query"
+    );
+
+    monitor.watcher.fence = Err(SynchronizeError::TimedOut);
+    monitor.watcher.coverage = Err(SynchronizeError::TimedOut);
+    let fallback = monitor.response(token, now + options.retry_interval).await;
+    let token = fallback
+        .strip_suffix(b"\0/\0")
+        .expect("a timed-out fence needs a full scan");
+    assert!(
+        monitor.journal.retained_sequence(token).is_none(),
+        "falling back after a fence timeout also requires verified coverage for reuse"
+    );
+    monitor.close().await?;
     Ok(())
 }

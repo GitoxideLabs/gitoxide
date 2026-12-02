@@ -19,13 +19,20 @@ use crate::{Event, EventKind, Fence, Loss, PathKind, SynchronizeError, Watch, qu
 
 mod mounts;
 
+type Reply<T> = SyncSender<std::result::Result<T, SynchronizeError>>;
+
 enum Command {
     Replace(Vec<Watch>, SyncSender<Result>),
+    VerifyCoverage {
+        generation: u64,
+        deadline: Instant,
+        reply: Reply<()>,
+    },
     Synchronize {
         directory: PathBuf,
         generation: u64,
         deadline: Instant,
-        reply: SyncSender<std::result::Result<Fence, SynchronizeError>>,
+        reply: Reply<Fence>,
     },
 }
 
@@ -100,12 +107,11 @@ impl Backend {
             .or_raise(|| conflict("inotify stopped while replacing watches"))?
     }
 
-    pub(crate) fn synchronize_at(
-        &mut self,
-        directory: &Path,
+    fn request<T>(
+        &self,
         deadline: Instant,
-        generation: u64,
-    ) -> std::result::Result<Fence, SynchronizeError> {
+        command: impl FnOnce(Reply<T>) -> Command,
+    ) -> std::result::Result<T, SynchronizeError> {
         if Instant::now() >= deadline {
             return Err(SynchronizeError::TimedOut);
         }
@@ -113,12 +119,7 @@ impl Backend {
         self.commands
             .as_ref()
             .ok_or(SynchronizeError::Stopped)?
-            .try_send(Command::Synchronize {
-                directory: directory.to_owned(),
-                generation,
-                deadline,
-                reply,
-            })
+            .try_send(command(reply))
             .map_err(|error| match error {
                 mpsc::TrySendError::Full(_) => SynchronizeError::Busy,
                 mpsc::TrySendError::Disconnected(_) => SynchronizeError::Stopped,
@@ -130,6 +131,32 @@ impl Backend {
                 mpsc::RecvTimeoutError::Timeout => SynchronizeError::TimedOut,
                 mpsc::RecvTimeoutError::Disconnected => SynchronizeError::Stopped,
             })?
+    }
+
+    pub(crate) fn verify_coverage(
+        &self,
+        deadline: Instant,
+        generation: u64,
+    ) -> std::result::Result<(), SynchronizeError> {
+        self.request(deadline, |reply| Command::VerifyCoverage {
+            generation,
+            deadline,
+            reply,
+        })
+    }
+
+    pub(crate) fn synchronize_at(
+        &mut self,
+        directory: &Path,
+        deadline: Instant,
+        generation: u64,
+    ) -> std::result::Result<Fence, SynchronizeError> {
+        self.request(deadline, |reply| Command::Synchronize {
+            directory: directory.to_owned(),
+            generation,
+            deadline,
+            reply,
+        })
     }
 }
 
@@ -221,6 +248,13 @@ impl Stream {
                             return Ok(());
                         }
                     }
+                }
+                Ok(Command::VerifyCoverage {
+                    generation,
+                    deadline,
+                    reply,
+                }) => {
+                    let _ = reply.send(self.verify_coverage(generation, deadline));
                 }
                 Ok(Command::Synchronize {
                     directory,
@@ -442,6 +476,18 @@ impl Stream {
         self.failed = true;
         self.sender.publish(Vec::new(), Some(Loss::Rescan), Some(error));
         SynchronizeError::CoverageLost
+    }
+
+    fn verify_coverage(&mut self, generation: u64, deadline: Instant) -> std::result::Result<(), SynchronizeError> {
+        self.sender.fence(generation)?;
+        if Instant::now() >= deadline {
+            return Err(SynchronizeError::TimedOut);
+        }
+        self.verify().map_err(|error| self.coverage_lost(error))?;
+        if Instant::now() >= deadline {
+            return Err(SynchronizeError::TimedOut);
+        }
+        self.sender.fence(generation).map(|_| ())
     }
 
     fn synchronize_at(

@@ -3,6 +3,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Git's v2 hook requires a nonempty token. This token belongs to no journal generation.
+pub(super) const UNVERIFIED_RESPONSE: &[u8] = b"gix:unverified\0/\0";
+
 struct Entry {
     sequence: u64,
     observed: Instant,

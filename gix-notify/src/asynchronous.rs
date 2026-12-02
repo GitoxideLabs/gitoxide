@@ -230,6 +230,25 @@ impl Watcher {
         lock(&self.state).drain(budget)
     }
 
+    /// Start the Linux watch coverage check described by [`crate::Watcher::verify_coverage()`].
+    #[cfg(target_os = "linux")]
+    pub fn verify_coverage(
+        &mut self,
+        deadline: Instant,
+    ) -> std::result::Result<Operation<std::result::Result<(), SynchronizeError>>, SynchronizeError> {
+        if Instant::now() >= deadline {
+            return Err(SynchronizeError::TimedOut);
+        }
+        let (reply, receive) = async_channel::bounded(1);
+        self.start(Box::new(move |watcher| {
+            let result = watcher.verify_coverage(deadline);
+            Box::new(move || {
+                let _ = reply.try_send(result);
+            })
+        }))?;
+        Ok(Operation::new(receive, || Err(SynchronizeError::Stopped)))
+    }
+
     /// Initiate a same-stream marker fence. Awaiting never waits for native work on the executor thread.
     /// The deadline and unsupported-platform behavior follow [`crate::Watcher::synchronize_at()`].
     pub fn synchronize_at(

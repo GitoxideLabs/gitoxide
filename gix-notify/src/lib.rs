@@ -433,6 +433,21 @@ impl Watcher {
         lock(&self.state).is_ready()
     }
 
+    /// On Linux, check that inotify's watched roots and intersecting mounts still match registration.
+    ///
+    /// Call this before relying on the watch set to track changes after a baseline scan. A mismatch
+    /// reports coverage loss and requires registration to be retried. The deadline bounds the wait
+    /// for the check. This operation leaves pending notifications available and creates no delivery
+    /// fence. Use [`Self::synchronize_at()`] to certify delivery of preceding writes.
+    #[cfg(target_os = "linux")]
+    pub fn verify_coverage(&mut self, deadline: Instant) -> std::result::Result<(), SynchronizeError> {
+        let generation = lock(&self.state).fence()?.generation;
+        self.backend
+            .as_ref()
+            .ok_or(SynchronizeError::Unsupported)?
+            .verify_coverage(deadline, generation)
+    }
+
     /// Request a delivery barrier without writing a filesystem marker.
     ///
     /// Current backends cannot certify preceding filesystem writes this way, and return

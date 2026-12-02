@@ -90,13 +90,14 @@ An initial registration failure fails startup; later coverage failures are
 retried. `stop` releases watches and the IPC endpoint, while `flush` only resets
 the token history. Detached daemons outlive the process that launched them.
 
-The macOS and Linux backends synchronize each query through a marker under the
+The macOS and Linux backends synchronize incremental queries through a marker under the
 worktree's Git directory, including linked worktrees with an external administrative
 directory. This provides useful incremental replies, including changes made
 immediately before a query, on supported local filesystems. Linux uses inotify;
-directory moves or lost native coverage require registration recovery and full
-verification. Windows uses Git's cookie-observation approach: it creates a unique
-marker in the same administrative directory and waits for its notification before
+it verifies watch coverage before issuing a reusable full-scan token. Directory
+moves or lost native coverage require registration recovery and full verification.
+For incremental queries, Windows creates a unique marker in the same
+administrative directory and waits for its notification before
 replying. Ready worktree notifications are published before external cookies, so
 linked worktrees also receive incremental results. Missing cookies, notification
 loss, and filesystems without supported synchronization require full verification.
