@@ -1484,6 +1484,88 @@ mod object_format_extension {
     use gix_testtools::TestResult;
 
     #[test]
+    fn repository_extensions_follow_git_format_version() -> TestResult {
+        use gix_error::Class;
+
+        let fixtures = gix_testtools::scripted_fixture_read_only("make_config_repos.sh")?;
+        for (name, rejection) in [
+            ("unknown-extension-unversioned", None),
+            ("unknown-extension-0", None),
+            ("unknown-extension-1", Some(("futureExtension", Class::Unsupported))),
+            ("noop-v1-extension-0", Some(("NoOp-v1", Class::Validation))),
+            ("noop-v1-extension-1", None),
+            ("extension-subsection", Some(("noop", Class::Unsupported))),
+            ("unversioned-format-extensions", None),
+        ] {
+            let path = fixtures.join(name);
+            let git_status = std::fs::read_to_string(path.join("git-object-format.status"))?;
+            assert_eq!(
+                git_status.trim() == "0",
+                rejection.is_none(),
+                "Git's behavior for {name}: {}",
+                std::fs::read_to_string(path.join("git-object-format.stderr"))?
+            );
+
+            let repo = gix::open_opts(&path, gix::open::Options::isolated());
+            if let Some((extension, class)) = rejection {
+                let err = repo.expect_err("the extension prevents opening the repository");
+                assert_eq!(
+                    err.classify().next().map(|item| item.class()),
+                    Some(class),
+                    "the error class for {name}"
+                );
+                let diagnostic = err.probable_cause().to_string();
+                assert!(
+                    diagnostic.contains(&format!("extension=\"{extension}\"")),
+                    "the error identifies the extension in {name}: {diagnostic}"
+                );
+                if name == "extension-subsection" {
+                    assert!(
+                        diagnostic.contains("subsection=\"scope\""),
+                        "the error includes the subsection"
+                    );
+                }
+            } else {
+                #[cfg(feature = "sha1")]
+                {
+                    let git_hash = std::fs::read_to_string(path.join("git-object-format.stdout"))?;
+                    assert_eq!(
+                        repo?.object_hash().to_string(),
+                        git_hash.trim(),
+                        "the storage hash for {name}"
+                    );
+                }
+                #[cfg(not(feature = "sha1"))]
+                assert_eq!(
+                    repo.expect_err("the repository still requires SHA-1")
+                        .probable_cause()
+                        .to_string(),
+                    "Cannot handle objects formatted as \"sha1\"",
+                    "the storage hash is the only reason {name} cannot be opened"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_alternate_object_storage() -> TestResult {
+        let err = named_subrepo_opts(
+            "make_config_repos.sh",
+            "alternate-object-storage",
+            gix::open::Options::isolated(),
+        )
+        .expect_err("opening the default object store would ignore the configured location");
+        assert!(err.is_unsupported(), "alternate storage paths require backend support");
+        assert_eq!(
+            err.metadata().find_map(|metadata| metadata.get("extension")),
+            Some(&gix_error::MetadataValue::from("objectStorage")),
+            "the error identifies the storage extension"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn rejects_object_format_on_v0_repo() -> TestResult {
         let mut error_snapshots = Vec::new();
         // objectFormat is a "v1-only" extension: git refuses to operate on a version-0 repo that

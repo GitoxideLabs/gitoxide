@@ -56,6 +56,9 @@ impl StageOne {
         let is_bare = util::config_bool_opt(&config, &Core::BARE, "core.bare", lenient)?;
         let repo_format_version = Core::REPOSITORY_FORMAT_VERSION
             .try_into_repository_format_version(config.integer(Core::REPOSITORY_FORMAT_VERSION))?;
+        if let Some(version) = repo_format_version {
+            version.validate_extensions(&config)?;
+        }
         // Git ignores this extension without a format version. Check it before selecting the primary hash.
         if let Some(repo_format_version) = repo_format_version
             && config.string_implicit(Extensions::COMPAT_OBJECT_FORMAT).is_some()
@@ -67,26 +70,32 @@ impl StageOne {
                 FormatVersion::V1 => unsupported("extensions.compatObjectFormat is not supported"),
             });
         }
-        let repo_format_version = repo_format_version.unwrap_or_default();
-        let object_hash = match (repo_format_version, config.string(Extensions::OBJECT_FORMAT)) {
-            // objectFormat is a repository format version 1 extension.
-            (FormatVersion::V1, Some(format)) => Extensions::OBJECT_FORMAT.try_into_object_format(format)?,
-            (FormatVersion::V0, Some(_)) => {
+
+        // Relative links are resolved by discovery regardless of this compatibility marker.
+        if let Some(version) = repo_format_version {
+            let relative_worktrees =
+                Extensions::RELATIVE_WORKTREES.enrich_error(config.boolean(Extensions::RELATIVE_WORKTREES))?;
+            if version == FormatVersion::V0 && relative_worktrees.is_some() {
+                bail!(validation(
+                    "extensions.relativeWorktrees requires core.repositoryFormatVersion=1",
+                ));
+            }
+        }
+
+        // An omitted version selects the legacy hash even when objectFormat is set.
+        let object_hash = match (repo_format_version, config.string_implicit(Extensions::OBJECT_FORMAT)) {
+            (Some(FormatVersion::V1), Some(Some(format))) => {
+                Extensions::OBJECT_FORMAT.try_into_object_format(format)?
+            }
+            (Some(FormatVersion::V1), Some(None)) => bail!(validation("extensions.objectFormat requires a value")),
+            (Some(FormatVersion::V0), Some(_)) => {
                 bail!(validation(
                     "extensions.objectFormat is a v1-only extension, but the repository format version is 0; set core.repositoryFormatVersion=1 to use it, or remove extensions.objectFormat to fall back to the default Sha1 format (if supported by this build)"
                 ));
             }
-            (FormatVersion::V0 | FormatVersion::V1, None) => legacy_object_hash()?,
+            _ => legacy_object_hash()?,
         };
 
-        // Relative links are resolved by discovery regardless of this compatibility marker.
-        let relative_worktrees =
-            Extensions::RELATIVE_WORKTREES.enrich_error(config.boolean(Extensions::RELATIVE_WORKTREES))?;
-        if repo_format_version == FormatVersion::V0 && relative_worktrees.is_some() {
-            bail!(validation(
-                "extensions.relativeWorktrees requires core.repositoryFormatVersion=1",
-            ));
-        }
         let extension_worktree = util::config_bool(
             &config,
             &Extensions::WORKTREE_CONFIG,
