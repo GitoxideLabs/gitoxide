@@ -16,7 +16,7 @@ use gix_index::{entry::Stat, extension::UntrackedCache, fs::Metadata};
 
 impl super::Refresh {
     pub(in crate::status) fn cached_listing<'index>(
-        mut refresh: Option<&mut Self>,
+        refresh: Option<&mut Self>,
         repo: &Repository,
         index: &'index gix_index::State,
         lookup: Option<&gix_index::AccelerateLookup<'index>>,
@@ -24,11 +24,10 @@ impl super::Refresh {
         has_pathspec: bool,
     ) -> Result<Option<CachedListing>> {
         let _span = gix_trace::detail!("gix::status::fsmonitor::cached_listing");
-        let Some(cache_flags) = (match refresh.as_deref() {
+        let Some(cache) = (match refresh.as_deref() {
             Some(refresh) => refresh.untracked.as_ref(),
             None => index.untracked(),
-        })
-        .map(UntrackedCache::dir_flags) else {
+        }) else {
             return Ok(None);
         };
         if repo
@@ -48,7 +47,7 @@ impl super::Refresh {
             0
         };
         if index.is_sparse()
-            || cache_flags != flags
+            || cache.dir_flags() != flags
             || has_pathspec
             || dirwalk.recurse_repositories
             || dirwalk.emit_ignored.is_some()
@@ -62,40 +61,27 @@ impl super::Refresh {
             gix_trace::debug!("untracked cache options differ from Git's cached walk");
             return Ok(None);
         }
-        let (cache, trust_monitor) = match refresh.as_deref_mut() {
-            Some(Self {
-                untracked: Some(cache),
-                use_untracked,
-                valid,
-                changed,
-                ..
-            }) => {
-                if *use_untracked {
-                    // An uncertain tracked entry must not create a phantom child in a cached listing.
-                    for (entry, valid) in index.entries().iter().zip(valid) {
-                        if !valid.load(Ordering::Relaxed)
-                            || entry.flags.intersects(
-                                gix_index::entry::Flags::SKIP_WORKTREE | gix_index::entry::Flags::ASSUME_VALID,
-                            )
-                        {
-                            *changed.get_mut() |= cache.invalidate_path(entry.path(index), lookup.is_some());
-                        }
-                    }
-                }
-                (&*cache, *use_untracked)
-            }
-            Some(_) => return Ok(None),
-            None => {
-                let Some(cache) = index.untracked() else {
-                    return Ok(None);
-                };
-                (cache, false)
-            }
-        };
+        let monitor = refresh.as_deref().filter(|refresh| refresh.use_untracked);
+        let trust_monitor = monitor.is_some();
         if !trust_monitor && !supported_names(index, cache) {
             return Ok(None);
         }
-        if cache.directories().iter().all(|dir| dir.stat().is_none()) {
+        // Skip listings we cannot reconstruct from the index while preserving Git's cache for writeback.
+        let mut valid_listings: Vec<_> = cache.directories().iter().map(|dir| dir.stat().is_some()).collect();
+        if let Some(monitor) = monitor {
+            for (entry, valid) in index.entries().iter().zip(&monitor.valid) {
+                if !valid.load(Ordering::Relaxed)
+                    || entry
+                        .flags
+                        .intersects(gix_index::entry::Flags::SKIP_WORKTREE | gix_index::entry::Flags::ASSUME_VALID)
+                {
+                    cache.for_each_affected_directory(entry.path(index), lookup.is_some(), |position| {
+                        valid_listings[position] = false;
+                    });
+                }
+            }
+        }
+        if !valid_listings.iter().any(|&valid| valid) {
             gix_trace::debug!("untracked cache has no valid directory listings; scanning directories");
             return Ok(None);
         }
@@ -103,6 +89,7 @@ impl super::Refresh {
             repo,
             index,
             cache,
+            &valid_listings,
             lookup,
             trust_monitor,
             dirwalk.allow_untyped_untracked && options.rewrites.is_none(),
@@ -148,6 +135,7 @@ fn listing<'index>(
     repo: &Repository,
     index: &'index gix_index::State,
     cache: &UntrackedCache,
+    valid_listings: &[bool],
     lookup: Option<&gix_index::AccelerateLookup<'index>>,
     trust_monitor: bool,
     allow_untyped: bool,
@@ -217,7 +205,7 @@ fn listing<'index>(
     let dirs = cache.directories();
     let mut needed = vec![false; dirs.len()];
     for (pos, dir) in dirs.iter().enumerate().rev() {
-        needed[pos] = dir.stat().is_some() || dir.sub_directories().iter().any(|&child| needed[child]);
+        needed[pos] = valid_listings[pos] || dir.sub_directories().iter().any(|&child| needed[child]);
     }
     let mut out = CachedListing::default();
     let mut parents = Vec::new();
@@ -246,7 +234,7 @@ fn listing<'index>(
                     && Stat::from_fs(&metadata).is_ok_and(|actual| cached.matches(&actual, options))
             })
         } else {
-            dir.stat().is_some()
+            valid_listings[position]
         };
         if (!valid || dir.exclude_file_oid().is_some() || stat_options.is_some())
             && !validate_ignore(
