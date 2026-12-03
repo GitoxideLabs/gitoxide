@@ -1,4 +1,4 @@
-use gix_notify::{Budget, Loss, Options, SynchronizeError, Watch, Watcher};
+use gix_notify::{BackendMode, Budget, Loss, Options, SynchronizeError, Watch, Watcher};
 use std::time::{Duration, Instant};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -239,6 +239,7 @@ fn file_path_watches_follow_replacement_and_symlink_retargeting() -> gix_error::
     std::fs::write(nested.join("unrelated"), "unrelated")?;
 
     let mut watcher = Watcher::new_for_files(Options {
+        backend: BackendMode::Poll,
         root_check_interval: Some(Duration::from_millis(50)),
         ..Default::default()
     })?;
@@ -250,7 +251,7 @@ fn file_path_watches_follow_replacement_and_symlink_retargeting() -> gix_error::
     assert_eq!(
         watcher.drain(Budget::default()).loss,
         Some(Loss::WatchSetChanged),
-        "initial registration of a missing path needs a baseline"
+        "file mode can register a missing path, even when the options request polling"
     );
     let (wake, ready) = std::sync::mpsc::channel();
     watcher.set_waker(move || {

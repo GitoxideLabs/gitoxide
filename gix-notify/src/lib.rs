@@ -45,6 +45,11 @@
 //! owned `ReadDirectoryChangesW` backend; other platforms use `notify`. macOS and Linux support
 //! marker-based delivery fences on the filesystems described by [`Watcher::synchronize_at()`];
 //! other backends return [`SynchronizeError::Unsupported`].
+//! [`BackendMode::Auto`] selects polling for watch sets with known polling-only roots,
+//! including Linux NFS, SMB, 9P and most FUSE mounts. Use [`Options::backend`] to override it.
+//! Polling can miss edits and replacements whose modification time stays the same or moves backward,
+//! as with timestamp-preserving copies.
+//!
 //! BSD kqueue topology changes require re-registration and a fresh baseline, as descendant
 //! watch installation and unpaired rename notifications cannot certify complete incremental coverage.
 //! On iOS, kqueue removal or rename of a registered root also requires re-registration
@@ -91,7 +96,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -107,9 +112,42 @@ mod tests;
 #[cfg(feature = "async")]
 pub mod asynchronous;
 
+/// Select how filesystem changes are observed.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BackendMode {
+    /// Prefer native notifications. Poll watch sets that include known polling-only filesystems.
+    #[default]
+    Auto,
+    /// Require the platform's native watcher.
+    Native,
+    /// Poll all registered paths.
+    Poll,
+}
+
+impl BackendMode {
+    /// Whether this policy selects polling for a watch at `path`.
+    /// Automatic selection uses the nearest existing ancestor when the path is absent.
+    pub fn requires_polling(self, path: &Path) -> bool {
+        self.requires_polling_with(path, backend::polling::requires_polling)
+    }
+
+    fn requires_polling_with(self, path: &Path, probe: impl FnOnce(&Path) -> bool) -> bool {
+        match self {
+            Self::Auto => probe(path),
+            Self::Native => false,
+            Self::Poll => true,
+        }
+    }
+}
+
 /// Notification queue limits and native coverage checks.
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
+    /// Backend selection, automatic by default.
+    pub backend: BackendMode,
+    /// Interval between scans in [`BackendMode::Poll`] or when [`BackendMode::Auto`] selects polling.
+    /// Must be nonzero. Defaults to two seconds.
+    pub poll_interval: Duration,
     /// Maximum number of queued events. Must be nonzero.
     pub max_events: usize,
     /// Maximum estimated bytes owned by queued events and their paths. Must be nonzero.
@@ -131,6 +169,9 @@ pub struct Options {
 
 impl Options {
     fn validate(&self) -> Result {
+        if self.poll_interval.is_zero() {
+            return Err(validation("filesystem polling interval must be nonzero").raise());
+        }
         if self.max_events == 0 || self.max_bytes == 0 {
             return Err(validation("filesystem notification queue limits must be nonzero").raise());
         }
@@ -146,6 +187,8 @@ impl Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            backend: BackendMode::Auto,
+            poll_interval: Duration::from_secs(2),
             max_events: 4096,
             max_bytes: 4 * 1024 * 1024,
             root_check_interval: Some(Duration::from_secs(1)),
@@ -307,6 +350,7 @@ impl std::error::Error for SynchronizeError {
 
 enum WatcherBackend {
     Directory(Option<backend::Backend>),
+    Poll(Option<backend::polling::Backend>),
     #[cfg(target_os = "macos")]
     Files(Option<backend::files::Backend>),
 }
@@ -315,6 +359,7 @@ impl WatcherBackend {
     fn clear(&mut self) {
         match self {
             Self::Directory(backend) => *backend = None,
+            Self::Poll(backend) => *backend = None,
             #[cfg(target_os = "macos")]
             Self::Files(backend) => *backend = None,
         }
@@ -414,6 +459,14 @@ impl Watcher {
     /// promise gap-free replacement. Failed registration leaves no partial set installed.
     /// Relative paths return a [validation error](Error::is_validation) without changing coverage.
     pub fn replace(&mut self, watches: impl IntoIterator<Item = Watch>) -> Result {
+        self.replace_with_probe(watches, backend::polling::requires_polling)
+    }
+
+    fn replace_with_probe(
+        &mut self,
+        watches: impl IntoIterator<Item = Watch>,
+        needs_polling: impl Fn(&Path) -> bool,
+    ) -> Result {
         let mut paths = std::collections::BTreeMap::new();
         for watch in watches {
             if !watch.path.is_absolute() {
@@ -436,18 +489,28 @@ impl Watcher {
                 recursive: *recursive,
             })
             .collect();
+        let polling = desired
+            .iter()
+            .any(|watch| self.options.backend.requires_polling_with(&watch.path, &needs_polling));
+        #[cfg(target_os = "macos")]
+        let polling = polling && !matches!(self.backend, WatcherBackend::Files(_));
+        let same_backend_kind = polling == matches!(self.backend, WatcherBackend::Poll(_));
         let (reuse_backend, registration) = {
             // A callback cannot request a restart between the reuse decision and this transition.
             #[cfg(not(test))]
             let mut state = lock(&self.state);
             #[cfg(test)]
             let mut state = tests::lock_for_reuse(&self.state);
-            if desired == self.desired && !state.needs_restart {
+            if desired == self.desired && same_backend_kind && !state.needs_restart {
                 return Ok(());
             }
-            let reuse_backend = matches!(self.backend, WatcherBackend::Directory(Some(_)))
+            let reuse_backend = same_backend_kind
                 && !state.needs_restart
-                && !desired.is_empty();
+                && !desired.is_empty()
+                && matches!(
+                    self.backend,
+                    WatcherBackend::Directory(Some(_)) | WatcherBackend::Poll(Some(_))
+                );
             if !reuse_backend {
                 state.registration = state.registration.wrapping_add(1);
                 state.needs_restart = false;
@@ -456,7 +519,13 @@ impl Watcher {
             (reuse_backend, state.registration)
         };
         self.desired = desired;
-        if !reuse_backend {
+        if !same_backend_kind {
+            self.backend = if polling {
+                WatcherBackend::Poll(None)
+            } else {
+                WatcherBackend::Directory(None)
+            };
+        } else if !reuse_backend {
             self.backend.clear();
         }
         queue::wake(&self.state);
@@ -478,6 +547,13 @@ impl Watcher {
     fn install(&mut self, registration: u64) -> Result {
         let sender = || queue::Sender::new(self.state.clone(), registration);
         match &mut self.backend {
+            WatcherBackend::Poll(backend) => {
+                let backend = match backend {
+                    Some(backend) => backend,
+                    None => backend.insert(backend::polling::Backend::new(sender(), self.options.poll_interval)?),
+                };
+                backend.replace(&self.desired)?;
+            }
             WatcherBackend::Directory(Some(backend)) => return backend.replace(&self.desired),
             WatcherBackend::Directory(backend) => {
                 *backend = Some(backend::Backend::new(&self.desired, sender(), self.options)?);
@@ -518,11 +594,10 @@ impl Watcher {
     #[cfg(target_os = "linux")]
     pub fn verify_coverage(&mut self, deadline: Instant) -> std::result::Result<(), SynchronizeError> {
         let generation = lock(&self.state).fence()?.generation;
-        let WatcherBackend::Directory(backend) = &self.backend;
-        backend
-            .as_ref()
-            .ok_or(SynchronizeError::Unsupported)?
-            .verify_coverage(deadline, generation)
+        let WatcherBackend::Directory(Some(backend)) = &self.backend else {
+            return Err(SynchronizeError::Unsupported);
+        };
+        backend.verify_coverage(deadline, generation)
     }
 
     /// Request a delivery barrier without writing a filesystem marker.
