@@ -16,6 +16,16 @@ We are happy to have you and help you get started. If you have questions, feel f
 We recommend running `just test` during development to assure CI is green before pushing. See the
 [development guide] for implementation practices.
 
+### Differential checks against Git
+
+We encourage differential checks against Git for behavior that the `gix` library crate
+and plumbing crates are intended to share with it. 
+
+The `gix` CLI and Git serve different purposes. Do not run differential checks of `gix`
+CLI behavior against Git, including comparisons of command output and exit status. Do not
+submit PRs that add such checks or change `gix` CLI behavior solely to match Git. Test each
+command against its intended behavior, including when exercising it through `gitoxide-core`.
+
 ## Prevent agent impersonation
 
 AI agents communicating through a person's account must identify themselves, for example in issue or
