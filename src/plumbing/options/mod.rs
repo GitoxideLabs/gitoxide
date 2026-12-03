@@ -389,6 +389,7 @@ pub mod watch {
             }
             Ok((
                 gix::notify::Options {
+                    watch_pool: None,
                     metadata: !self.no_metadata,
                     all_worktrees: self.all_worktrees,
                     worktree_filter: self.worktree_filter,
