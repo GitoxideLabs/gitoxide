@@ -1,3 +1,5 @@
+pub(crate) mod polling;
+
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 #[forbid(unsafe_code)]
 mod compat;
