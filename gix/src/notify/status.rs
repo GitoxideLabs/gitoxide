@@ -139,6 +139,9 @@ impl RepositoryMonitor {
             bail!(validation("status worktree must share the monitor's common directory"));
         }
         let primary = same_path(&layout.git_dir, &self.layout.git_dir, self.ignore_case);
+        if primary && self.primary_missing {
+            bail!(validation("the monitored Git directory is missing"));
+        }
         if !(primary || self.all_worktrees_enabled() && self.includes_worktree(&layout.git_dir)) {
             bail!(validation(
                 "status worktree must be included in all-worktree monitoring"
@@ -405,10 +408,16 @@ impl RepositoryMonitor {
     }
 
     pub(super) fn publish_status(&self, out: &Outcome) {
+        let retired_primary = match &out.primary {
+            Some(super::PrimaryChange::Missing) => Some(&self.layout.git_dir),
+            Some(super::PrimaryChange::Relocated { previous_git_dir }) => Some(previous_git_dir),
+            _ => None,
+        };
         lock(&self.status.handles).retain(|weak| {
             let Some(handle) = weak.upgrade() else { return false };
             let mut pending = lock(&handle.pending);
             let git_dir = &handle.layout.git_dir;
+            pending.closed |= retired_primary.is_some_and(|old| same_path(old, git_dir, self.ignore_case));
             let primary = same_path(git_dir, &self.layout.git_dir, self.ignore_case);
             let mut changes = status_changes(if primary {
                 out.changes.clone()

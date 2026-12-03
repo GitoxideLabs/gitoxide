@@ -501,9 +501,26 @@ pub enum WorktreeChange {
     Changed(Changes),
 }
 
+/// A change to the Git directory at the primary checkout.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PrimaryChange {
+    /// The Git directory disappeared. The monitor keeps retrying and can discover its return.
+    Missing,
+    /// The Git directory is accessible again at the same path.
+    Restored,
+    /// The checkout now resolves to a different Git directory.
+    Relocated {
+        /// The Git directory previously used by the primary checkout.
+        previous_git_dir: PathBuf,
+    },
+}
+
 /// Invalidations and failures from a service call. Failures never discard simultaneous changes.
 #[derive(Default)]
 pub struct Outcome {
+    /// A primary repository transition, including while coverage is being repaired.
+    /// Establish a fresh status baseline after restoration or relocation.
+    pub primary: Option<PrimaryChange>,
     /// Cached information to refresh.
     pub changes: Changes,
     /// Changes in other checkouts when [`Options::all_worktrees`] is enabled.
@@ -689,6 +706,7 @@ pub struct RepositoryMonitor {
     retired_worktrees: Vec<WorktreeChanges>,
     worktree_transition: Option<WorktreeChange>,
     maintenance_failed: bool,
+    primary_missing: bool,
     undiscovered_worktrees: BTreeMap<PathBuf, Instant>,
 }
 
@@ -772,6 +790,7 @@ impl Repository {
             retired_worktrees: Vec::new(),
             worktree_transition: None,
             maintenance_failed: false,
+            primary_missing: false,
             undiscovered_worktrees: BTreeMap::new(),
         })
     }
@@ -1206,21 +1225,25 @@ impl RepositoryMonitor {
                 self.maintain_all(now, &mut out.statistics)
                     .map(|_| self.maintenance_recovered(now))
             } else {
-                opener()
-                    .or_raise(|| message("could not reopen repository for filesystem monitoring"))
-                    .and_then(|repo| {
-                        if self.all_worktrees_enabled() && !same_path(
-                            &absolute_path(repo.git_dir(), repo.current_dir(), self.precompose_unicode)?,
-                            &self.layout.git_dir,
-                            self.ignore_case,
-                        ) {
-                            return Err(gix_error::validation("all-worktree monitoring requires the same primary repository; drop this monitor and create a new instance to switch").raise());
+                match opener() {
+                    Ok(repo) => self.maintain_primary(&repo, now, &mut out),
+                    Err(error) => {
+                        if !self.primary_missing
+                            && error.is_not_found()
+                            && match std::fs::metadata(&self.layout.git_dir) {
+                                Ok(metadata) => !metadata.is_dir(),
+                                Err(error) => matches!(
+                                    error.kind(),
+                                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                                ),
+                            }
+                        {
+                            self.primary_missing = true;
+                            out.primary = Some(PrimaryChange::Missing);
                         }
-                        if self.all_worktrees_enabled() {
-                            self.maintain_other_worktrees(&repo, now, &mut out.statistics, &mut out.errors)?;
-                        }
-                        self.maintain(&repo, now, &mut out.statistics, &mut out.errors)
-                    })
+                        Err(error.and_raise(message("could not reopen repository for filesystem monitoring")))
+                    }
+                }
             };
             if let Err(err) = result {
                 out.errors.push(err);
@@ -1421,6 +1444,46 @@ impl RepositoryMonitor {
             .is_some_and(|loss| worktree || !loss.worktree_only)
     }
 
+    fn maintain_primary(&mut self, repo: &Repository, now: Instant, out: &mut Outcome) -> Result {
+        let layout = Layout::for_options(repo, &self.options)?;
+        let relocated = !same_path(&layout.git_dir, &self.layout.git_dir, self.ignore_case);
+        if relocated && self.all_worktrees_enabled() {
+            if !self
+                .layout
+                .worktree
+                .as_ref()
+                .zip(layout.worktree.as_ref())
+                .is_some_and(|(old, new)| same_path(old, new, self.ignore_case))
+            {
+                return Err(gix_error::validation("all-worktree monitoring requires the same primary checkout; drop this monitor and create a new instance to switch").raise());
+            }
+            // Child registrations are keyed by their Git directories, which may move with the primary.
+            for (_, other) in std::mem::take(&mut self.other_worktrees) {
+                out.statistics.removed += other.worktree.registered.len();
+                #[cfg(target_os = "macos")]
+                {
+                    out.statistics.removed += other.external_ignores.registered_len();
+                }
+                self.retired_worktrees
+                    .extend(other.worktree_change(WorktreeChange::Removed));
+            }
+            self.undiscovered_worktrees.clear();
+        }
+        if relocated {
+            out.primary = Some(PrimaryChange::Relocated {
+                previous_git_dir: self.layout.git_dir.clone(),
+            });
+        } else if self.primary_missing {
+            out.primary = Some(PrimaryChange::Restored);
+        }
+        self.primary_missing = false;
+        self.update_layout(layout, now);
+        if self.all_worktrees_enabled() {
+            self.maintain_other_worktrees(repo, now, &mut out.statistics, &mut out.errors)?;
+        }
+        self.maintain_coverage(repo, now, &mut out.statistics, &mut out.errors)
+    }
+
     fn maintain(
         &mut self,
         repo: &Repository,
@@ -1429,6 +1492,11 @@ impl RepositoryMonitor {
         errors: &mut Vec<Error>,
     ) -> Result {
         let layout = Layout::for_options(repo, &self.options)?;
+        self.update_layout(layout, now);
+        self.maintain_coverage(repo, now, statistics, errors)
+    }
+
+    fn update_layout(&mut self, layout: Layout, now: Instant) {
         if self.layout != layout {
             self.metadata_dirty = true;
             self.inventory_dirty = true;
@@ -1449,6 +1517,15 @@ impl RepositoryMonitor {
                 self.pending_worktree.merge(Changes::worktree_all());
             }
         }
+    }
+
+    fn maintain_coverage(
+        &mut self,
+        repo: &Repository,
+        now: Instant,
+        statistics: &mut Statistics,
+        errors: &mut Vec<Error>,
+    ) -> Result {
         let filesystem = repo
             .config
             .fs_capabilities(None)
