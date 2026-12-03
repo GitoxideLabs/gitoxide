@@ -79,7 +79,10 @@ use gix_hashtable::hash_table::HashTable;
 pub use gix_notify as plumbing;
 use plumbing::{Event, EventKind, PathKind};
 
-use crate::{Error, Repository, Result, bstr::BString};
+use crate::{
+    Error, Repository, Result,
+    bstr::{BStr, BString},
+};
 
 #[cfg(feature = "async-notify")]
 mod asynchronous;
@@ -936,6 +939,39 @@ impl RepositoryMonitor {
     /// Additional layouts are discovered during service and available through [`other_worktrees()`](Self::other_worktrees).
     pub fn layout(&self) -> &Layout {
         &self.layout
+    }
+
+    /// Check the cached Git exclude rules for a worktree-relative Git path.
+    ///
+    /// Pass the checkout's Git directory from [`Self::layout()`] or [`Self::other_worktrees()`].
+    /// The result describes the rule match even if the path is tracked. Directory-only patterns
+    /// require `is_directory` to reflect the path's type. The stack may read per-directory rules
+    /// on demand.
+    ///
+    /// Returns `None` when the checkout has no current exclude cache. This cache is available
+    /// after servicing a checkout with [`WorktreeCoverage::ExcludeIgnoredFiles`] and does not
+    /// require an active status handle.
+    pub fn is_excluded(&mut self, git_dir: &Path, path: &BStr, is_directory: bool) -> Result<Option<bool>> {
+        let checkout = if same_path(git_dir, &self.layout.git_dir, self.ignore_case) {
+            self
+        } else if let Some(checkout) = self.other_worktrees.get_mut(git_dir) {
+            checkout
+        } else {
+            return Ok(None);
+        };
+        if checkout.inventory_dirty
+            || checkout.index_dirty
+            || checkout.maintenance_failed
+            || checkout.deferred_loss.is_some()
+        {
+            return Ok(None);
+        }
+        checkout
+            .directory_inventory
+            .as_mut()
+            .and_then(|directories| directories.files.as_mut())
+            .map(|files| files.is_excluded(path, is_directory))
+            .transpose()
     }
 
     /// Borrow the monitor's current options, including resolved paths and any subscription updates.
