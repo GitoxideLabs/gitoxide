@@ -126,6 +126,7 @@ pub fn main() -> Result<()> {
                 max_bytes: command.max_bytes.get(),
                 root_check_interval: (command.root_check_ms != 0)
                     .then(|| std::time::Duration::from_millis(command.root_check_ms)),
+                ..Default::default()
             },
             gix::notify::plumbing::Budget {
                 max_events: command.batch_events.get(),
