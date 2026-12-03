@@ -106,6 +106,13 @@ root checks and delivery fences do not detect every silent notification gap.
 Applications that need protection against those gaps must arrange independent
 full verification.
 
+### Background status refreshes
+
+An embedded blocking daemon can register a status refresh callback with
+`daemon::serve()`. Clients call `daemon::request_status_refresh()` to queue
+a refresh for the daemon's worktree without waiting for it. Pending requests
+coalesce, and the embedding application controls how the refresh is performed.
+
 ### Explicit shutdown
 
 Use `Handle::shutdown()` to stop and join the server, or `request_shutdown()`

@@ -56,6 +56,33 @@ fn query(handle: &server::Handle, token: &[u8]) -> TestResult<Vec<u8>> {
     )?)
 }
 
+#[cfg(feature = "daemon")]
+#[test]
+fn status_refresh_requests_are_opt_in_and_coalesce() -> TestResult {
+    let fixture = Fixture::new()?;
+    for accept in [false, true] {
+        let handle = server::spawn_with_status_refresh(fixture.context(), Default::default(), accept)?;
+        let response = query(&handle, b"")?;
+        let checkpoint = token(&response)?;
+        for _ in 0..2 {
+            assert_eq!(
+                crate::daemon::request_status_refresh(handle.endpoint(), Duration::from_secs(2))?,
+                accept,
+                "only a daemon with a handler acknowledges a status refresh"
+            );
+        }
+        assert_eq!(handle.take_status_refresh_request(), accept, "requests coalesce");
+        assert!(!handle.take_status_refresh_request(), "taking the request clears it");
+        assert_eq!(
+            query(&handle, checkpoint)?,
+            [checkpoint, b"\0"].concat(),
+            "a refresh request does not invalidate monitor checkpoints"
+        );
+        handle.shutdown()?;
+    }
+    Ok(())
+}
+
 fn token(response: &[u8]) -> TestResult<&[u8]> {
     let end = response
         .iter()
@@ -203,6 +230,7 @@ fn idle_server_waits_for_source_notifications_clients_and_shutdown() -> TestResu
             retry_interval: Duration::from_millis(50),
             ..Default::default()
         },
+        false,
         |_| {
             Ok(IdleSource {
                 drained,
@@ -301,7 +329,7 @@ fn injected_source_uses_normalized_context_and_owns_the_ready_server_lifecycle()
         idle_interval: Duration::from_millis(2),
         ..Default::default()
     };
-    let handle = server::spawn_with_source(context, options, move |context| {
+    let handle = server::spawn_with_source(context, options, false, move |context| {
         RecordingSource::new(context, send, false)
     })?;
     assert_eq!(
@@ -400,7 +428,7 @@ fn injected_factory_and_registration_failures_release_the_endpoint_before_return
     let fixture = Fixture::new()?;
     for fail_factory in [true, false] {
         let (send, receive) = mpsc::channel();
-        let result = server::spawn_with_source(fixture.context(), server::Options::default(), move |context| {
+        let result = server::spawn_with_source(fixture.context(), server::Options::default(), false, move |context| {
             if fail_factory {
                 return Err(message("injected factory failure").raise());
             }
@@ -451,7 +479,7 @@ fn injected_relative_paths_are_rejected_before_starting_a_server() -> TestResult
     {
         let (send, receive) = mpsc::channel();
         assert!(
-            server::spawn_with_source(context, server::Options::default(), move |context| {
+            server::spawn_with_source(context, server::Options::default(), false, move |context| {
                 RecordingSource::new(context, send, false)
             })
             .is_err(),
