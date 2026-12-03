@@ -2561,6 +2561,7 @@ fn event_loop(
                 tree_selection_refs = None;
                 app.leave_attention("tree selection cancelled: references changed");
             }
+            app.configure_hidden_filter(!next.hidden_tips.is_empty());
             ref_snapshot = next;
             app.set_worktree_branch(current_worktree_branch(&ref_snapshot));
             app.set_active_branch(active_branch_name(&ref_snapshot));

@@ -405,6 +405,8 @@ without trading responsiveness for metadata that is not visible.
 - Revisions must resolve and peel to commits. Invalid or non-commit visible
   revisions are errors. An unavailable hidden revision emits a warning and is
   ignored when another hidden revision resolves; if none resolve, startup fails.
+  During a history refresh, a hidden branch that disappears is skipped, and
+  remaining exclusions still apply.
 - References that disappear during enumeration are ignored. Other errors while
   reading references are reported.
 - The interactive UI owns the alternate screen by default. `--no-alt-screen`
