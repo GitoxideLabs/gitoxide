@@ -34,6 +34,10 @@
 //! Reftable notifications are conservative invalidations, not reference reads. Ignore-aware coverage
 //! retains `gix`'s limitations for reftable branch-conditioned configuration.
 //!
+//! Use [`Options::watch_pool`](crate::notify::Options::watch_pool) to share physical watches with
+//! other monitors or with consumers of raw filesystem events. Each consumer keeps its own paths
+//! and independently bounded queue.
+//!
 //! For raw native events, use [`plumbing::Watcher`](crate::notify::plumbing::Watcher) directly and
 //! register the desired paths with [`replace()`](crate::notify::plumbing::Watcher::replace) before
 //! establishing a baseline. The caller owns the
@@ -141,8 +145,8 @@ pub struct Layout {
     /// Configuration, ignore and attribute dependencies used by the monitor.
     ///
     /// Includes configured pattern files even when missing, and the selected fallbacks for absent
-    /// optional candidates. External ignore files receive shallow parent watches for ignore-aware
-    /// worktree coverage; external configuration and attribute files are not watched.
+    /// optional candidates. Ignore-aware worktree coverage also observes external ignore files.
+    /// Configuration and attribute dependencies stay within repository roots.
     pub dependencies: Vec<Dependency>,
 }
 
@@ -205,6 +209,11 @@ pub struct InvalidationPath {
 /// Durations must fit the platform's monotonic clock range; [`Repository::monitor()`] rejects overflow.
 #[derive(Clone, Debug)]
 pub struct Options {
+    /// Share physical watches with other repository monitors and raw event consumers.
+    ///
+    /// The pool's backend policy and queue limits apply to this monitor and its linked checkouts
+    /// and submodules. Independently requested coverage is registered once.
+    pub watch_pool: Option<plumbing::WatchPool>,
     /// Publish repository metadata invalidations, including the index when worktree coverage is enabled.
     ///
     /// Defaults to `true`. If disabled, outcomes contain only worktree scopes, even after errors or
@@ -283,6 +292,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            watch_pool: None,
             metadata: true,
             all_worktrees: false,
             worktree_filter: None,
@@ -572,7 +582,12 @@ impl Domain {
         self.rebuild = true;
     }
 
-    fn replace(&mut self, desired: BTreeMap<PathBuf, bool>, statistics: &mut Statistics) -> Result<bool> {
+    fn replace(
+        &mut self,
+        desired: BTreeMap<PathBuf, bool>,
+        pool: Option<&plumbing::WatchPool>,
+        statistics: &mut Statistics,
+    ) -> Result<bool> {
         if self.rebuild {
             self.watcher = None;
         }
@@ -582,9 +597,10 @@ impl Domain {
         }
         let watcher = match self.watcher.as_mut() {
             Some(watcher) => watcher,
-            None => self
-                .watcher
-                .insert(gix_notify::Watcher::new(gix_notify::Options::default())?),
+            None => self.watcher.insert(match pool {
+                Some(pool) => pool.watcher(),
+                None => gix_notify::Watcher::new(gix_notify::Options::default())?,
+            }),
         };
         if let Err(err) = watcher.replace(desired.iter().map(|(path, recursive)| gix_notify::Watch {
             path: path.clone(),
@@ -626,9 +642,10 @@ impl Domain {
 /// Repository subscriptions stay within the selected checkouts and their private and shared Git directories, without
 /// additional parent subscriptions to detect replacement of an entire root directory. External
 /// configuration and attribute files are not watched unless supplied in [`Options::additional_paths`].
-/// Ignore-aware worktree coverage also observes external ignore dependencies. On macOS,
-/// these use a separate file watcher so unrelated activity under their parent directories stays
-/// out of the repository's FSEvents streams. Reopen the repository to read current external configuration.
+/// Ignore-aware worktree coverage also observes external ignore dependencies. Standalone macOS
+/// monitors use a separate file watcher to keep unrelated parent-directory activity out of their
+/// FSEvents streams. Pooled monitors watch the parent directories of configured external ignore
+/// paths and their resolved targets. Reopen the repository to read current external configuration.
 ///
 /// Reported event loss requests inventory repair and cache invalidation on [`service()`](Self::service).
 /// Use [`set_loss_debounce()`](Self::set_loss_debounce) to coalesce recoverable loss. Lost native
@@ -812,8 +829,9 @@ impl Layout {
                 if layout.contains(&path)
                     || ignore_aware && layout.worktree.is_some() && dependency.kind == DependencyKind::Ignore
                 {
-                    // The file watcher follows external symlinks from their configured name.
-                    let watch_name = cfg!(target_os = "macos") && !layout.contains(&path);
+                    // The standalone macOS file watcher follows symlinks from their configured name.
+                    let watch_name =
+                        cfg!(target_os = "macos") && options.watch_pool.is_none() && !layout.contains(&path);
                     layout.dependencies.push(Dependency {
                         path,
                         kind: dependency.kind,
@@ -1441,8 +1459,10 @@ impl RepositoryMonitor {
         self.precompose_unicode = filesystem.precompose_unicode;
         self.ignore_case = filesystem.ignore_case;
         #[cfg(target_os = "macos")]
-        self.external_ignores
-            .configure(&self.layout, now, self.options.retry_interval, statistics, errors);
+        if self.options.watch_pool.is_none() {
+            self.external_ignores
+                .configure(&self.layout, now, self.options.retry_interval, statistics, errors);
+        }
         #[cfg(not(target_os = "macos"))]
         let _ = errors;
         let mut verify = false;
@@ -1469,6 +1489,19 @@ impl RepositoryMonitor {
                 &mut watches,
                 inventory::additional_watches(&self.options.additional_paths)?,
             );
+            // In a shared pool, keep external ignore dependencies on the same path stream.
+            // Standalone macOS monitors use a dedicated file watcher to avoid broad parent watches.
+            #[cfg(target_os = "macos")]
+            if self.options.watch_pool.is_some() && self.worktree_enabled() && self.ignore_aware() {
+                for dependency in &self.layout.dependencies {
+                    if dependency.kind == DependencyKind::Ignore
+                        && !self.layout.contains(&dependency.path)
+                        && let Some(parent) = dependency.path.ancestors().skip(1).find(|path| path.is_dir())
+                    {
+                        watches.entry(parent.to_owned()).or_insert(false);
+                    }
+                }
+            }
             if self.metadata_is_shared() && self.worktree_enabled() {
                 inventory::watch_parent(&self.layout, &mut watches, &self.layout.index);
             }
@@ -1481,7 +1514,10 @@ impl RepositoryMonitor {
                 for other in self.other_worktrees.values() {
                     inventory::merge_watches(&mut watches, other.metadata.registered.clone());
                 }
-                match self.metadata.replace(watches, statistics) {
+                match self
+                    .metadata
+                    .replace(watches, self.options.watch_pool.as_ref(), statistics)
+                {
                     Ok(changed) => {
                         self.metadata_dirty = false;
                         if changed {
@@ -1604,10 +1640,12 @@ impl RepositoryMonitor {
         now: Instant,
         statistics: &mut Statistics,
     ) -> Result<bool> {
-        self.worktree.replace(watches, statistics).inspect_err(|_| {
-            // Registration failure loses native coverage even during an existing maintenance failure.
-            self.coverage_lost(true, now);
-        })
+        self.worktree
+            .replace(watches, self.options.watch_pool.as_ref(), statistics)
+            .inspect_err(|_| {
+                // Registration failure loses native coverage even during an existing maintenance failure.
+                self.coverage_lost(true, now);
+            })
     }
 
     fn maintain_all(&mut self, now: Instant, statistics: &mut Statistics) -> Result<bool> {
@@ -1615,7 +1653,7 @@ impl RepositoryMonitor {
             let watches = inventory::additional_watches(&self.options.additional_paths)?;
             let changed = self
                 .metadata
-                .replace(watches, statistics)
+                .replace(watches, self.options.watch_pool.as_ref(), statistics)
                 .inspect_err(|_| self.coverage_lost(false, now))?;
             self.metadata_dirty = false;
             if changed {

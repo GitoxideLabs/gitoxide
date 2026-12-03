@@ -133,6 +133,7 @@ fn visit(
             };
             let worktree = ignore != crate::submodule::config::Ignore::Dirty;
             let mut monitor_options = crate::notify::Options {
+                watch_pool: options.watch_pool.clone(),
                 all_worktrees: false,
                 worktree_filter: None,
                 checkout_filter: None,
