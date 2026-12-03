@@ -851,14 +851,27 @@ mod native {
     fn removing_an_untracked_directory_keeps_status_incremental() -> TestResult {
         use std::sync::atomic::AtomicBool;
 
-        for coverage in [WorktreeCoverage::IgnoreAware, WorktreeCoverage::ExcludeIgnoredFiles] {
+        for (coverage, shared) in [
+            (WorktreeCoverage::IgnoreAware, false),
+            (WorktreeCoverage::ExcludeIgnoredFiles, false),
+            (WorktreeCoverage::ExcludeIgnoredFiles, true),
+        ] {
             let fixture = gix_testtools::scripted_fixture_writable("make_status_monitor_index.sh")?;
             let root = fixture.path();
             std::fs::create_dir(root.join("dir"))?;
             std::fs::write(root.join("dir/file"), "untracked")?;
             std::fs::create_dir(root.join("sibling"))?;
             let repo = gix::open_opts(root, crate::restricted())?;
+            let watch_pool = shared.then(gix::notify::plumbing::WatchPool::default);
+            let mut raw = watch_pool.as_ref().map(|pool| pool.watcher());
+            if let Some(watcher) = raw.as_mut() {
+                watcher.replace([Watch {
+                    path: root.to_owned(),
+                    recursive: true,
+                }])?;
+            }
             let mut project = repo.monitor(Options {
+                watch_pool,
                 worktree_coverage: Some(coverage),
                 ..Options::default()
             })?;
