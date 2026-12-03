@@ -59,20 +59,25 @@ pub(crate) fn find_scheme(input: &BStr) -> InputScheme {
         return InputScheme::Url { protocol_end };
     }
 
-    // Find colon, but skip over IPv6 brackets if present
-    let colon = if input.starts_with(b"[") {
-        // IPv6 address, find the closing bracket first
-        if let Some(bracket_end) = input.find_byte(b']') {
-            // Look for colon after the bracket
-            input[bracket_end + 1..]
-                .find_byte(b':')
-                .map(|pos| bracket_end + 1 + pos)
-        } else {
-            // No closing bracket, treat as regular search
-            input.find_byte(b':')
+    // Find the host/path separator colon, but skip over a bracketed IPv6 host if present.
+    // The brackets may be preceded by a `user@` part, as in `user@[::1]:path`, so look for the
+    // opening bracket anywhere before the first colon rather than only at the very start of the
+    // input. This matches Git, which reads `user@[::1]:path` as user `user`, host `::1`, path `path`.
+    let colon = match (input.find_byte(b'['), input.find_byte(b':')) {
+        (Some(bracket_start), Some(first_colon)) if bracket_start < first_colon => {
+            match input[bracket_start..].find_byte(b']') {
+                // Look for the first colon after the closing bracket.
+                Some(rel_bracket_end) => {
+                    let bracket_end = bracket_start + rel_bracket_end;
+                    input[bracket_end + 1..]
+                        .find_byte(b':')
+                        .map(|pos| bracket_end + 1 + pos)
+                }
+                // No closing bracket, fall back to the first colon.
+                None => Some(first_colon),
+            }
         }
-    } else {
-        input.find_byte(b':')
+        (_, colon) => colon,
     };
 
     if let Some(colon) = colon {
@@ -205,7 +210,8 @@ pub(crate) fn url(input: &BStr, protocol_end: usize) -> Result<crate::Url> {
 pub(crate) fn scp(input: &BStr, colon: usize) -> Result<crate::Url> {
     let input = input_to_utf8(input, UrlKind::Scp)?;
 
-    // TODO: this incorrectly splits at IPv6 addresses, check for `[]` before splitting
+    // `find_scheme` places `colon` after a bracketed IPv6 host, so this split is safe for
+    // inputs like `user@[::1]:path` as well as plain `host:path`.
     let (host, path) = input.split_at(colon);
     debug_assert_eq!(path.get(..1), Some(":"), "{path} should start with :");
     let path = &path[1..];
