@@ -505,8 +505,10 @@ without trading responsiveness for metadata that is not visible.
   ancestry stays hidden. The projection follows the current view tips, including
   after restarting Tix; unpinning hides any rows no remaining tip needs. With no
   visible stack, only the applicable hidden tips are shown.
-- Boundary rows retain graph styling but use terminal-default colors, are dimmed,
-  and can be selected, paged to, restored as a selection, copied, and inspected.
+- Boundary rows retain graph styling and are normally dimmed in terminal-default
+  colors. A base with a newer hidden branch tip uses a subtle red background with
+  readable text, including when selected. Boundary rows can be selected, paged
+  to, restored as a selection, copied, and inspected.
   They cannot be reworded, deleted, or signature-verified. During review-base
   selection, only an eligible base boundary remains selectable among hidden rows.
   They may be used for time travel or as the anchor of an independent transplant.
