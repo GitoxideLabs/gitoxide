@@ -223,8 +223,10 @@ impl FilesystemMonitor {
         notifications: gix::notify::Options,
         status_options: gix::status::monitor::Options,
     ) -> Result<Self> {
+        let mut repository = repo.monitor(notifications)?;
+        repository.set_loss_debounce(Some(Duration::from_millis(250)))?;
         Ok(Self {
-            repository: repo.monitor(notifications)?,
+            repository,
             status: None,
             status_options,
         })
@@ -16211,6 +16213,7 @@ added
     #[test]
     fn worktree_monitor_preserves_options_and_skips_unchanged_coverage() -> gix_error::TestResult {
         let fixture = gix_testtools::scripted_fixture_read_only("history.sh")?;
+        let loss_debounce = Some(Duration::from_millis(250));
         for all_worktrees in [false, true] {
             let options = gix::notify::Options {
                 all_worktrees,
@@ -16236,6 +16239,11 @@ added
                     ..Default::default()
                 },
             )?;
+            assert_eq!(
+                initial.repository.loss_debounce(),
+                loss_debounce,
+                "Tix waits for quiet after recoverable notification loss"
+            );
             let options = initial.repository.options().clone();
             let mut monitor = Some(initial);
             sync_worktree_monitor(&mut monitor, true, false, || {
@@ -16257,17 +16265,15 @@ added
                     opens += 1;
                     test_repository::open(&fixture)
                 })?;
-                let actual = monitor
-                    .as_ref()
-                    .expect("successful replacement restores monitoring")
-                    .repository
-                    .options();
+                let replacement = monitor.as_ref().expect("successful replacement restores monitoring");
+                let actual = replacement.repository.options();
                 assert_eq!(
-                    monitor
-                        .as_ref()
-                        .expect("monitoring was restored")
-                        .status_options
-                        .thread_limit,
+                    replacement.repository.loss_debounce(),
+                    loss_debounce,
+                    "replacing the monitor keeps the loss quiet period"
+                );
+                assert_eq!(
+                    replacement.status_options.thread_limit,
                     Some(2),
                     "coverage transitions preserve the tracked-worker limit"
                 );
