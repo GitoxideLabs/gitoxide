@@ -734,10 +734,11 @@ baseline_relative '1 hour FROM NOW' 'GIX_REJECT' 1251660000
 baseline 'Feb 14 2008 0:30 PM -0500' 'GIX_REJECT'
 baseline 'Feb 14 2008 13:30 PM -0500' 'GIX_REJECT'
 
-# Numeric short dates and annotated ISO dates remain unsupported formats, not correctness
-# extensions. Reject them rather than guess unrelated calendar fields or lose an offset.
-# See delimited_numeric_dates_are_not_guessed_as_separate_fields and annotated_iso_dates_do_not_reach_relative_guessing.
-baseline_relative '02/14/2008' 'GIX_REJECT' 1251660000
+# Date-only delimited numeric dates now parse like Git, filling the clock from the fixed
+# reference. Annotated ISO dates remain unsupported formats, not correctness extensions:
+# reject them rather than guess unrelated calendar fields or lose an offset.
+# See delimited_numeric_dates_are_absolute_not_relative_guesses and annotated_iso_dates_do_not_reach_relative_guessing.
+baseline_relative '02/14/2008' '' 1251660000
 baseline_relative '2008-02-14 20:30:45 -0500 (EST)' 'GIX_REJECT' 1251660000
 
 # Intentional reference-free short-date behavior: choose deterministic midnight UTC,

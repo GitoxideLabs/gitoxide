@@ -280,7 +280,8 @@ fn parse_textual_offset(zone: &str) -> Option<i32> {
 
 /// Normalize numeric dates using Git's separator-dependent month/day preference.
 fn parse_numeric_date(input: &str, now: Option<&ZonedDateTime>) -> Option<Time> {
-    let (date, rest) = input.trim().split_once(char::is_whitespace)?;
+    let input = input.trim();
+    let (date, rest) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
     let (first, _) = date.split_once(['.', '/'])?;
     let (_, last) = date.rsplit_once(['.', '/'])?;
     let formats = match (date.contains('/'), first.len() == 4, last.len() == 4) {
@@ -295,6 +296,20 @@ fn parse_numeric_date(input: &str, now: Option<&ZonedDateTime>) -> Option<Time> 
         Some(formats) => formats.iter().find_map(|fmt| Date::strptime(fmt, date).ok())?,
         None => parse_numeric_date_with_short_year(date)?,
     };
+    if rest.is_empty() {
+        // Like Git, a missing clock is filled from `now`; without a reference it defaults to
+        // midnight UTC, like ISO date-only dates.
+        let zoned = match now {
+            Some(now) => {
+                let clock = now.time();
+                date.at(clock.hour(), clock.minute(), clock.second(), clock.subsec_nanosecond())
+                    .to_zoned_datetime(now.time_zone().clone())
+            }
+            None => date.to_zoned_datetime(jiff::tz::TimeZone::UTC),
+        }
+        .ok()?;
+        return Some(Time::new(zoned.timestamp().as_second(), zoned.offset().seconds()));
+    }
     parse_flexible_iso8601(&format!("{date} {rest}"), now)
 }
 
