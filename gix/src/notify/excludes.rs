@@ -59,13 +59,18 @@ impl FileFilter {
         self.tracked == other.tracked
     }
 
-    pub(super) fn is_ignored(&mut self, path: &BStr) -> Result<bool> {
-        if !self
+    pub(super) fn is_excluded(&mut self, path: &BStr, is_directory: bool) -> Result<bool> {
+        use gix_index::entry::Mode;
+        let mode = if is_directory { Mode::DIR } else { Mode::FILE };
+        Ok(self
             .rules
-            .at_entry(path, Some(gix_index::entry::Mode::FILE), &self.blobs)
+            .at_entry(path, Some(mode), &self.blobs)
             .or_raise(|| message!("could not check ignore rules for {path}"))?
-            .is_excluded()
-        {
+            .is_excluded())
+    }
+
+    pub(super) fn is_ignored(&mut self, path: &BStr) -> Result<bool> {
+        if !self.is_excluded(path, false)? {
             return Ok(false);
         }
         let mut path = path.to_owned();

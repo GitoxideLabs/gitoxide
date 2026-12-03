@@ -1166,6 +1166,21 @@ mod native {
                 quiet_since.elapsed() >= Duration::from_millis(500)
             });
 
+            let git_dir = monitor.layout().git_dir.clone();
+            for (path, is_directory, excluded) in [
+                ("drop.ignored", false, true),
+                ("keep.ignored", false, false),
+                ("tracked.ignored", false, true),
+                ("only-dir", false, false),
+                ("only-dir", true, true),
+            ] {
+                assert_eq!(
+                    monitor.is_excluded(&git_dir, gix::bstr::BStr::new(path), is_directory)?,
+                    filter_files.then_some(excluded),
+                    "the optional exclude cache checks Git rules for {path}"
+                );
+            }
+
             for path in ignored.iter().chain(&interesting) {
                 std::fs::write(root.join(path), "changed after startup\n")?;
             }
