@@ -99,22 +99,36 @@ impl UntrackedCache {
     /// Changes to inherited ignore rules require invalidating every affected descendant as well.
     /// Return whether any cached data changed.
     pub fn invalidate_path(&mut self, path: &BStr, ignore_case: bool) -> bool {
+        let mut affected = smallvec::SmallVec::<[usize; 8]>::new();
+        self.for_each_affected_directory(path, ignore_case, |position| affected.push(position));
+        let mut changed = false;
+        for position in affected {
+            changed |= self.directories[position].invalidate();
+        }
+        changed
+    }
+
+    /// Visit the positions in [the directory list](Self::directories) that would be invalidated by
+    /// [a change at this path](Self::invalidate_path), leaving the cache intact.
+    ///
+    /// If the entire cache must be invalidated, positions already visited may be visited again.
+    pub fn for_each_affected_directory(&self, path: &BStr, ignore_case: bool, mut visit: impl FnMut(usize)) {
         let path = path.strip_suffix(b"/").unwrap_or(path);
         if path.is_empty()
             || path
                 .split(|byte| *byte == b'/')
                 .any(|part| part.is_empty() || part == b"." || part == b"..")
         {
-            return self.invalidate_all();
+            (0..self.directories.len()).for_each(visit);
+            return;
         }
-        let mut changed = false;
         let mut directory_index = 0;
         for component in path.split(|byte| *byte == b'/') {
-            let Some(directory) = self.directories.get_mut(directory_index) else {
-                return changed;
+            let Some(directory) = self.directories.get(directory_index) else {
+                return;
             };
-            changed |= directory.invalidate();
-            let children = &self.directories[directory_index].sub_directories;
+            visit(directory_index);
+            let children = &directory.sub_directories;
             let next = if ignore_case {
                 let mut matches = children
                     .iter()
@@ -122,7 +136,8 @@ impl UntrackedCache {
                     .filter(|&index| self.directories[index].name.as_slice().eq_ignore_ascii_case(component));
                 let first = matches.next();
                 if matches.next().is_some() {
-                    return self.invalidate_all() || changed;
+                    (0..self.directories.len()).for_each(visit);
+                    return;
                 }
                 first
             } else {
@@ -132,18 +147,17 @@ impl UntrackedCache {
                     .map(|pos| children[pos])
             };
             let Some(next) = next else {
-                return changed;
+                return;
             };
             directory_index = next;
         }
         let mut pending = vec![directory_index];
         while let Some(index) = pending.pop() {
-            if let Some(directory) = self.directories.get_mut(index) {
+            if let Some(directory) = self.directories.get(index) {
                 pending.extend_from_slice(&directory.sub_directories);
-                changed |= directory.invalidate();
+                visit(index);
             }
         }
-        changed
     }
 
     /// Serialize this extension, including its header, using `object_hash` for every stored object id.

@@ -784,6 +784,85 @@ fn nested_ignore_event_preserves_siblings_across_writeback() -> TestResult {
 }
 
 #[test]
+fn a_dirty_tracked_entry_does_not_change_gits_untracked_cache() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = writable_fixture()?;
+    let root = fixture.path();
+    let paths = root.join(".git/fsmonitor-paths");
+    let token = root.join(".git/fsmonitor-token");
+    std::fs::write(root.join("mixed/tracked"), "modified tracked file\n")?;
+    std::fs::write(&paths, b"mixed/tracked\0")?;
+    std::fs::write(&token, b"tracked-file-modified")?;
+    gix_testtools::git(root, "status --porcelain")?;
+    std::fs::write(&paths, b"")?;
+    gix_testtools::git(root, "status --porcelain")?;
+
+    let repo = gix::open_opts(root, gix::open::Options::isolated())?;
+    let index = repo.index()?;
+    let entry = index
+        .entry_index_by_path("mixed/tracked".into())
+        .expect("the dirty file is tracked");
+    let valid = index
+        .fs_monitor()
+        .expect("Git wrote the monitor checkpoint")
+        .valid_entries(index.entries().len())
+        .expect("the checkpoint applies to this index");
+    assert!(!valid[entry], "Git leaves the modified file dirty");
+    assert!(
+        index
+            .untracked()
+            .expect("Git cached the untracked files")
+            .directories()
+            .iter()
+            .all(|dir| dir.stat().is_some()),
+        "a dirty tracked file can coexist with a fully valid Git untracked cache"
+    );
+
+    let index_path = root.join(".git/index");
+    let before = std::fs::read(&index_path)?;
+    let (actual, mut outcome) = status(&repo)?;
+    assert_eq!(actual, git_paths(root, &[], false)?);
+    assert!(
+        outcome.write_changes().is_none(),
+        "checking an already-dirty entry must leave Git's index untouched"
+    );
+    gix_testtools::git(root, "status --porcelain")?;
+    assert_eq!(
+        std::fs::read(&index_path)?,
+        before,
+        "both tools can reuse the same index"
+    );
+
+    std::fs::write(root.join("stable/new-file"), "untracked\n")?;
+    std::fs::write(&paths, b"stable/new-file\0")?;
+    std::fs::write(&token, b"untracked-file-created")?;
+    let (actual, mut outcome) = status(&repo)?;
+    assert_eq!(actual, git_paths(root, &[], false)?);
+    outcome.write_changes().expect("the real event invalidated a listing")?;
+    let written = repo.index()?;
+    let dirs = written.untracked().expect("writeback preserves UNTR").directories();
+    for (name, valid) in [("mixed", true), ("stable", false)] {
+        assert_eq!(
+            dirs.iter()
+                .find(|dir| dir.name() == name)
+                .expect("cached directory")
+                .stat()
+                .is_some(),
+            valid,
+            "{name}: only the reported change affects persisted validity"
+        );
+    }
+    assert_eq!(
+        git_paths(root, &[], true)?,
+        actual,
+        "Git sees the new file after writeback"
+    );
+    Ok(())
+}
+
+#[test]
 fn writeback_preserves_valid_siblings_and_git_can_read_the_result() -> TestResult {
     if gix_testtools::run_in_isolated_process()? {
         return Ok(());
