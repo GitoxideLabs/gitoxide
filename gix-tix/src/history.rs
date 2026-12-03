@@ -1711,11 +1711,30 @@ fn snapshot_inner(
     }
     let mut seen = HashSet::new();
     view_tips.retain(|id| seen.insert(*id));
+    let mut hidden_refs = if hidden.is_empty() {
+        referenced_refs(repo, hidden)?
+    } else {
+        HashMap::new()
+    };
+    let mut hidden_tips = Vec::with_capacity(hidden.len());
+    for revision in hidden {
+        let revision = gix::path::os_str_into_bstr(revision)
+            .or_raise(|| message!("hidden revision {} is not valid UTF-8", revision.to_string_lossy()))?;
+        let (commit_id, reference) = match resolve_revision(repo, revision) {
+            Ok(resolved) => resolved,
+            Err(err) if err.downcast_any_ref::<gix::refs::file::find::NotFound>().is_some() => continue,
+            Err(err) => return Err(err).or_raise(|| message!("could not resolve hidden revision {revision}")),
+        };
+        if let Some(reference) = reference {
+            insert_ref_chain(repo, reference.as_bstr(), &mut hidden_refs)?;
+        }
+        hidden_tips.push(commit_id);
+    }
     Ok(RefSnapshot {
         view,
-        hidden: referenced_refs(repo, hidden)?,
+        hidden: hidden_refs,
         view_tips,
-        hidden_tips: resolve_revisions(repo, hidden, "hidden ")?,
+        hidden_tips,
         pins,
         active_branch,
         #[cfg(feature = "blocking-network-client")]
@@ -3107,9 +3126,14 @@ mod tests {
             "the symbolic target of HEAD is watched as well"
         );
 
-        let explicit = snapshot(&repo, &[OsString::from("main")], &[OsString::from("topic")], false)?;
+        let explicit = snapshot(&repo, &["main".into()], &["topic".into(), "missing".into()], false)?;
         assert!(explicit.view.contains_key(b"refs/heads/main".as_bstr()));
         assert!(explicit.hidden.contains_key(b"refs/heads/topic".as_bstr()));
+        assert_eq!(
+            explicit.hidden_tips,
+            [repo.rev_parse_single("topic")?.detach()],
+            "a disappeared exclusion leaves the surviving branch hidden"
+        );
         Ok(())
     }
 
