@@ -211,9 +211,18 @@ pub struct Handle {
     shutdown: OwnShared<AtomicBool>,
     wake: OwnShared<transport::Wake>,
     worker: Option<JoinHandle<Result<()>>>,
+    #[cfg(feature = "daemon")]
+    status_refresh_requested: Option<OwnShared<AtomicBool>>,
 }
 
 impl Handle {
+    #[cfg(feature = "daemon")]
+    pub(crate) fn take_status_refresh_request(&self) -> bool {
+        self.status_refresh_requested
+            .as_ref()
+            .is_some_and(|requested| requested.swap(false, Ordering::Relaxed))
+    }
+
     /// The endpoint owned by this server, typically `<git_dir>/fsmonitor--daemon.ipc`.
     /// Use it with [`ipc::query()`] to query or control this server.
     pub fn endpoint(&self) -> &Path {
@@ -273,7 +282,12 @@ impl Drop for Handle {
 /// The `options` control synchronization, recovery, and idle behavior; [`Options::default()`]
 /// disables idle shutdown.
 pub fn spawn(context: Context, options: Options) -> Result<Handle> {
-    spawn_with_source(context, options, |_| Watcher::new(Default::default()))
+    spawn_with_source(context, options, false, |_| Watcher::new(Default::default()))
+}
+
+#[cfg(feature = "daemon")]
+pub(crate) fn spawn_with_status_refresh(context: Context, options: Options, accept_requests: bool) -> Result<Handle> {
+    spawn_with_source(context, options, accept_requests, |_| Watcher::new(Default::default()))
 }
 
 /// Like [`spawn()`] with `context` and `options`, using the notification stream from `make_source`.
@@ -286,12 +300,14 @@ pub fn spawn(context: Context, options: Options) -> Result<Handle> {
 fn spawn_with_source<S: EventSource + 'static>(
     context: Context,
     options: Options,
+    accept_refresh_requests: bool,
     make_source: impl FnOnce(&Context) -> Result<S> + Send + 'static,
 ) -> Result<Handle> {
     let (ready, receive) = mpsc::sync_channel(1);
     let mut handle = start_worker(
         context,
         options,
+        accept_refresh_requests,
         make_source,
         move |endpoint| {
             ready
@@ -313,6 +329,7 @@ fn spawn_with_source<S: EventSource + 'static>(
 fn start_worker<S: EventSource + 'static>(
     context: Context,
     options: Options,
+    accept_refresh_requests: bool,
     make_source: impl FnOnce(&Context) -> Result<S> + Send + 'static,
     ready: impl FnOnce(PathBuf) -> Result + Send + 'static,
     finished: impl FnOnce() + Send + 'static,
@@ -321,6 +338,9 @@ fn start_worker<S: EventSource + 'static>(
     let endpoint = context.endpoint.clone();
     let shutdown = OwnShared::new(AtomicBool::new(false));
     let stop = OwnShared::clone(&shutdown);
+    let status_refresh_requested = accept_refresh_requests.then(|| OwnShared::new(AtomicBool::new(false)));
+    #[cfg(feature = "daemon")]
+    let refresh_requests = status_refresh_requested.clone();
     let wake =
         OwnShared::new(transport::Wake::new().or_raise(|| message("creating the filesystem monitor wake signal"))?);
     let worker_wake = OwnShared::clone(&wake);
@@ -347,6 +367,7 @@ fn start_worker<S: EventSource + 'static>(
                     || stop.load(Ordering::Relaxed),
                     options,
                     &worker_wake,
+                    status_refresh_requested.as_deref(),
                 )
             })();
             finished();
@@ -358,6 +379,8 @@ fn start_worker<S: EventSource + 'static>(
         shutdown,
         wake,
         worker: Some(worker),
+        #[cfg(feature = "daemon")]
+        status_refresh_requested: refresh_requests,
     })
 }
 
@@ -592,6 +615,7 @@ fn run<S: EventSource>(
     mut should_stop: impl FnMut() -> bool,
     options: Options,
     wake: &transport::Wake,
+    status_refresh_requested: Option<&AtomicBool>,
 ) -> Result<()> {
     let mut last_activity = Instant::now();
     while !should_stop() {
@@ -640,6 +664,15 @@ fn run<S: EventSource>(
             let _ = protocol::write_message(&mut stream, &[]);
             let _ = stream.finish();
             return Ok(());
+        }
+        if request == ipc::REFRESH_STATUS
+            && let Some(requested) = status_refresh_requested
+        {
+            requested.store(true, Ordering::Relaxed);
+            if protocol::write_message(&mut stream, ipc::STATUS_REFRESH_QUEUED).is_ok() {
+                let _ = stream.finish();
+            }
+            continue;
         }
         if request == b"flush" {
             monitor.journal.reset();
