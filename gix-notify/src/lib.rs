@@ -45,7 +45,7 @@
 //! owned `ReadDirectoryChangesW` backend; other platforms use `notify`. macOS and Linux support
 //! marker-based delivery fences on the filesystems described by [`Watcher::synchronize_at()`];
 //! other backends return [`SynchronizeError::Unsupported`].
-//! [`BackendMode::Auto`] selects polling for watch sets with known polling-only roots,
+//! [`BackendMode::Auto`] selects polling for known polling-only roots,
 //! including Linux NFS, SMB, 9P and most FUSE mounts. Use [`Options::backend`] to override it.
 //! Polling can miss edits and replacements whose modification time stays the same or moves backward,
 //! as with timestamp-preserving copies.
@@ -103,6 +103,9 @@ use gix_parallel::{Mutable, OwnShared, lock};
 
 mod backend;
 mod queue;
+mod shared;
+
+pub use shared::WatchPool;
 
 /// Runtime-independent asynchronous operations using the same native backends and bounded queue.
 #[cfg(feature = "async")]
@@ -111,7 +114,8 @@ pub mod asynchronous;
 /// Select how filesystem changes are observed.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum BackendMode {
-    /// Prefer native notifications. Poll watch sets that include known polling-only filesystems.
+    /// Prefer native notifications. Poll known polling-only roots and any recursive
+    /// watch that covers one of those roots.
     #[default]
     Auto,
     /// Require the platform's native watcher.
@@ -241,7 +245,7 @@ pub struct Event {
 pub enum Loss {
     /// The desired watch set changed, or coverage is being re-established.
     WatchSetChanged,
-    /// The native backend requires a fresh recursive scan.
+    /// The backend or shared watch pool requires a fresh scan of the watched paths.
     Rescan,
     /// The bounded event queue overflowed.
     Overflow,
@@ -344,9 +348,10 @@ pub struct Watcher {
     state: OwnShared<Mutable<queue::State>>,
     options: Options,
     desired: Vec<Watch>,
+    subscription: Option<shared::Subscription>,
     backend: Option<backend::Backend>,
     poll_backend: Option<backend::polling::Backend>,
-    polling: bool,
+    polled: Vec<Watch>,
     #[cfg(target_os = "macos")]
     file_backend: Option<backend::files::Backend>,
     #[cfg(target_os = "macos")]
@@ -380,9 +385,10 @@ impl Watcher {
             state,
             options,
             desired: Vec::new(),
+            subscription: None,
             backend: None,
             poll_backend: None,
-            polling: false,
+            polled: Vec::new(),
             #[cfg(target_os = "macos")]
             file_backend: None,
             #[cfg(target_os = "macos")]
@@ -441,6 +447,9 @@ impl Watcher {
     /// promise gap-free replacement. Failed registration leaves no partial set installed.
     /// Relative paths return a [validation error](Error::is_validation) without changing coverage.
     pub fn replace(&mut self, watches: impl IntoIterator<Item = Watch>) -> Result {
+        if let Some(subscription) = self.subscription.as_mut() {
+            return subscription.replace(watches);
+        }
         let mut paths = std::collections::BTreeMap::new();
         for watch in watches {
             if !watch.path.is_absolute() {
@@ -455,28 +464,42 @@ impl Watcher {
                 .and_modify(|recursive| *recursive |= watch.recursive)
                 .or_insert(watch.recursive);
         }
-        let desired: Vec<_> = paths
+        let backend_mode = self.options.backend;
+        #[cfg(target_os = "macos")]
+        let backend_mode = if self.watch_files {
+            BackendMode::Native
+        } else {
+            backend_mode
+        };
+        // Recursive roots subsume their children. Select polling for the whole root
+        // if it covers a requested path that requires polling.
+        let polling_roots: std::collections::BTreeSet<_> = paths
+            .keys()
+            .filter(|path| backend_mode.requires_polling(path))
+            .map(|path| {
+                path.ancestors()
+                    .skip(1)
+                    .filter(|ancestor| paths.get(*ancestor) == Some(&true))
+                    .last()
+                    .unwrap_or(path)
+            })
+            .collect();
+        let (polled, desired): (Vec<_>, Vec<_>) = paths
             .iter()
             .filter(|(path, _)| !path.ancestors().skip(1).any(|parent| paths.get(parent) == Some(&true)))
             .map(|(path, recursive)| Watch {
                 path: path.clone(),
                 recursive: *recursive,
             })
-            .collect();
-        let polling = desired
-            .iter()
-            .any(|watch| self.options.backend.requires_polling(&watch.path));
-        #[cfg(target_os = "macos")]
-        let polling = polling && !self.watch_files;
+            .partition(|watch| polling_roots.contains(watch.path.as_path()));
         let reuse_backend = {
             let state = lock(&self.state);
-            if desired == self.desired && polling == self.polling && !state.needs_restart {
+            if desired == self.desired && polled == self.polled && !state.needs_restart {
                 return Ok(());
             }
-            polling == self.polling
-                && (self.backend.is_some() || self.poll_backend.is_some())
+            self.backend.is_none() == desired.is_empty()
+                && self.poll_backend.is_none() == polled.is_empty()
                 && !state.needs_restart
-                && !desired.is_empty()
         };
         let registration = {
             let mut state = lock(&self.state);
@@ -488,7 +511,7 @@ impl Watcher {
             state.registration
         };
         self.desired = desired;
-        self.polling = polling;
+        self.polled = polled;
         if !reuse_backend {
             self.backend = None;
             self.poll_backend = None;
@@ -496,7 +519,7 @@ impl Watcher {
             drop(self.file_backend.take());
         }
         queue::wake(&self.state);
-        if !self.desired.is_empty() {
+        if !self.desired.is_empty() || !self.polled.is_empty() {
             let result = self.install(registration);
             if let Err(error) = result {
                 {
@@ -513,14 +536,18 @@ impl Watcher {
     }
 
     fn install(&mut self, registration: u64) -> Result {
-        if self.polling {
-            if self.poll_backend.is_none() {
-                let sender = queue::Sender::new(self.state.clone(), registration);
-                self.poll_backend = Some(backend::polling::Backend::new(sender, self.options.poll_interval)?);
-            }
-            if let Some(backend) = self.poll_backend.as_mut() {
-                return backend.replace(&self.desired);
-            }
+        if !self.polled.is_empty() {
+            let backend = match self.poll_backend.as_mut() {
+                Some(backend) => backend,
+                None => self.poll_backend.insert(backend::polling::Backend::new(
+                    queue::Sender::new(self.state.clone(), registration),
+                    self.options.poll_interval,
+                )?),
+            };
+            backend.replace(&self.polled)?;
+        }
+        if self.desired.is_empty() {
+            return Ok(());
         }
         if let Some(backend) = self.backend.as_mut() {
             return backend.replace(&self.desired);
@@ -562,6 +589,9 @@ impl Watcher {
     /// fence. Use [`Self::synchronize_at()`] to certify delivery of preceding writes.
     #[cfg(target_os = "linux")]
     pub fn verify_coverage(&mut self, deadline: Instant) -> std::result::Result<(), SynchronizeError> {
+        if !self.polled.is_empty() {
+            return Err(SynchronizeError::Unsupported);
+        }
         let generation = lock(&self.state).fence()?.generation;
         self.backend
             .as_ref()
@@ -607,6 +637,9 @@ impl Watcher {
         deadline: Instant,
         generation: u64,
     ) -> std::result::Result<Fence, SynchronizeError> {
+        if !self.polled.is_empty() {
+            return Err(SynchronizeError::Unsupported);
+        }
         match self.backend.as_mut() {
             Some(backend) => backend.synchronize_at(directory, deadline, generation),
             None => Err(SynchronizeError::Unsupported),

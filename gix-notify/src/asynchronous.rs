@@ -95,8 +95,11 @@ pub struct Watcher {
 impl Watcher {
     /// Create an empty watcher and its control owner. Native coverage starts with [`Self::replace()`].
     pub fn new(options: Options) -> Result<Self> {
-        options.validate()?;
-        let state = OwnShared::new(Mutable::new(queue::State::new(options)));
+        Self::from_watcher(crate::Watcher::new(options)?)
+    }
+
+    pub(crate) fn from_watcher(mut watcher: crate::Watcher) -> Result<Self> {
+        let state = watcher.state.clone();
         let native_state = state.clone();
         let (commands, receive) = async_channel::bounded::<Command>(1);
         let (done, finished) = async_channel::bounded(1);
@@ -109,7 +112,6 @@ impl Watcher {
             .name("gix-notify control".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut watcher = crate::Watcher::with_state(options, native_state.clone());
                     while let Ok(command) = receive.recv_blocking() {
                         let complete = command(&mut watcher);
                         active.busy.store(false, Ordering::Release);

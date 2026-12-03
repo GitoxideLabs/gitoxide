@@ -60,7 +60,7 @@ impl State {
         !self.events.is_empty() || self.loss.is_some() || self.error.is_some()
     }
 
-    fn publish(&mut self, events: Vec<Event>) {
+    pub(crate) fn publish(&mut self, events: Vec<Event>) {
         let bytes = events
             .iter()
             .fold(0usize, |sum, event| sum.saturating_add(event_bytes(event)));
