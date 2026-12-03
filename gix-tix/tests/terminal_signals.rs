@@ -27,6 +27,42 @@ fn normal_quit_restores_the_terminal() -> gix_error::TestResult {
 }
 
 #[test]
+fn deleting_an_inferred_hidden_branch_refreshes_the_history() -> gix_error::TestResult {
+    let repository = fixture()?;
+    let path = repository.path();
+    for command in [
+        "commit --allow-empty -m main-boundary",
+        "checkout -b master",
+        "commit --allow-empty -m fork-boundary",
+        "checkout -b topic",
+        "commit --allow-empty -m topic-tip",
+        "remote add origin .",
+        "update-ref refs/remotes/origin/main main",
+        "symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main",
+        "remote add fork .",
+        "update-ref refs/remotes/fork/master master",
+        "symbolic-ref refs/remotes/fork/HEAD refs/remotes/fork/master",
+    ] {
+        git(path, command)?;
+    }
+
+    let (mut terminal, _) = Pty::spawn(path, true)?;
+    terminal.wait_for(|output| contains(output, b"topic-tip"))?;
+
+    let refresh = terminal.output.len();
+    git(path, "branch -D master")?;
+    // A title with different characters makes the partial redraw write the whole title.
+    git(path, "commit --allow-empty -m recovered-view")?;
+    terminal.wait_for(|output| contains(&output[refresh..], b"recovered-view"))?;
+    terminal.master.write_all(b"qq")?;
+    assert!(
+        terminal.wait_for_exit()?.success(),
+        "the view refreshes and remains usable after its hidden boundary is deleted"
+    );
+    Ok(())
+}
+
+#[test]
 fn externally_materialized_merge_conflict_reopens_hidden_changes() -> gix_error::TestResult {
     let repository = fixture()?;
     let path = repository.path();
