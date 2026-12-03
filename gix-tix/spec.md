@@ -3085,12 +3085,13 @@ views.
 - Worktree updates retain the history selection and restore changed-path
   selection by raw path and relative viewport position. They never select the
   newest commit merely because status changed.
-- Native event queues and service batches are bounded by count and bytes. Queue
-  overflow and backend coverage loss request a complete refresh. Worktree events
-  are published on the next service call; metadata transactions wait for 100 ms of
-  quiet, capped at 250 ms from their first event. Monitoring failures retry after
-  five seconds while still needed. Updates follow native notifications and reported
-  coverage loss. Initial registration and runtime monitoring failures remain
+- Native event queues and service batches are bounded by count and bytes.
+  Recoverable watch loss, including queue overflow, defers the full refresh until
+  at least 250 ms after the most recent loss. Coverage is treated as unverified
+  while waiting. Ordinary worktree events are published on the next service call.
+  Metadata transactions wait for 100 ms of quiet, capped at 250 ms from their
+  first event. Monitoring failures retry after five seconds while still needed.
+  Initial registration and runtime monitoring failures remain
   visible in the worktree changes pane through successful status reloads and
   navigation. Warnings remain visible during retry backoff and while root and
   child subscriptions await verification. They clear when coverage is verified
