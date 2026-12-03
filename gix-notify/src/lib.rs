@@ -418,6 +418,9 @@ impl Watcher {
     /// including for native roots and aliased registrations. Events in flight for removed paths may still arrive.
     #[cfg(target_os = "macos")]
     pub fn try_remove_subtree(&mut self, path: &std::path::Path) -> bool {
+        if let Some(subscription) = self.subscription.as_mut() {
+            return subscription.try_remove_subtree(path);
+        }
         if lock(&self.state).needs_restart {
             return false;
         }

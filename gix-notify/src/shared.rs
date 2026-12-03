@@ -165,6 +165,30 @@ impl Subscription {
         OwnShared::as_ptr(&self.state) as usize
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn try_remove_subtree(&mut self, path: &Path) -> bool {
+        let watcher = lock(&self.pool.watcher);
+        if lock(&watcher.state).needs_restart
+            || !watcher
+                .desired
+                .iter()
+                .any(|watch| watch.recursive && path != watch.path && path.starts_with(&watch.path))
+        {
+            return false;
+        }
+        let mut subscribers = lock(&self.pool.subscribers);
+        let Some(subscriber) = subscribers.get_mut(&self.key()) else {
+            return false;
+        };
+        if !subscriber.paths.contains_key(path) {
+            return false;
+        }
+        // A retained recursive root still covers this subtree physically. Other consumers
+        // can keep observing it without interrupting this subscription's incremental changes.
+        subscriber.paths.retain(|watch, _| !watch.starts_with(path));
+        true
+    }
+
     pub(crate) fn replace(&mut self, watches: impl IntoIterator<Item = Watch>) -> Result {
         let mut paths = BTreeMap::<PathBuf, bool>::new();
         for Watch { path, recursive } in watches {
