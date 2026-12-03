@@ -595,7 +595,10 @@ fn partial_listings_preserve_collapses_with_empty_and_ignored_children() -> Test
         if emit_untracked == CollapseDirectory {
             assert!(
                 actual.iter().all(|(entry, _)| {
-                    !matches!(entry.rela_path.as_slice(), b"parent" | b"with-pruned" | b"nested" | b"only-empty")
+                    !matches!(
+                        entry.rela_path.as_slice(),
+                        b"parent" | b"with-pruned" | b"nested" | b"only-empty"
+                    )
                 }),
                 "ignored and pruned files do not make trees of empty untracked directories reportable"
             );
