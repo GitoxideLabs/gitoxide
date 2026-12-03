@@ -1,0 +1,295 @@
+use std::{
+    collections::BTreeMap,
+    fmt,
+    path::{Path, PathBuf},
+};
+
+use gix_error::{Result, ResultExt, message};
+use gix_parallel::{Mutable, OwnShared, lock};
+
+use crate::{Budget, EventKind, Loss, Options, PathKind, Watch, Watcher, queue};
+
+type Queue = OwnShared<Mutable<queue::State>>;
+type Subscribers = OwnShared<Mutable<BTreeMap<usize, Subscriber>>>;
+
+/// A physical watch set shared by independent filesystem notification consumers.
+///
+/// Subscribe with [`Self::watcher()`] and give each subscriber its own watch set. The pool
+/// installs the union, coalescing duplicate roots and paths already covered by a recursive
+/// root. Each subscriber has its own bounded event queue and receives raw events relevant
+/// to its paths. A change in physical coverage may require all subscribers to rescan.
+#[derive(Clone)]
+pub struct WatchPool {
+    options: Options,
+    watcher: OwnShared<Mutable<Watcher>>,
+    subscribers: Subscribers,
+}
+
+impl fmt::Debug for WatchPool {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WatchPool")
+            .field("options", &self.options)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for WatchPool {
+    fn default() -> Self {
+        Self::with_options(Options::default())
+    }
+}
+
+impl WatchPool {
+    /// Create a pool with the supplied backend policy and per-subscriber queue limits.
+    pub fn new(options: Options) -> Result<Self> {
+        options.validate()?;
+        Ok(Self::with_options(options))
+    }
+
+    fn with_options(options: Options) -> Self {
+        let state = OwnShared::new(Mutable::new(queue::State::new(options)));
+        let subscribers = Subscribers::default();
+        let mut watcher = Watcher::with_state(options, state.clone());
+        let source = OwnShared::downgrade(&state);
+        let routes = OwnShared::downgrade(&subscribers);
+        watcher.set_waker(move || {
+            if let (Some(source), Some(routes)) = (source.upgrade(), routes.upgrade()) {
+                distribute(&source, &routes);
+            }
+        });
+        Self {
+            options,
+            watcher: OwnShared::new(Mutable::new(watcher)),
+            subscribers,
+        }
+    }
+
+    /// Create a subscriber with an empty watch set. Dropping it releases its registrations.
+    ///
+    /// Use absolute paths. The pool resolves them at registration to route events using physical
+    /// paths. Synchronization fences are unsupported for a subscriber. Wake callbacks may
+    /// inspect readiness but must not change watch registrations.
+    pub fn watcher(&self) -> Watcher {
+        let state = OwnShared::new(Mutable::new(queue::State::new(self.options)));
+        let mut watcher = Watcher::with_state(self.options, state.clone());
+        watcher.subscription = Some(Subscription {
+            pool: self.clone(),
+            state,
+        });
+        watcher
+    }
+
+    /// Create a subscriber whose registrations and release run off the executor thread.
+    #[cfg(feature = "async")]
+    pub fn watcher_async(&self) -> Result<crate::asynchronous::Watcher> {
+        crate::asynchronous::Watcher::from_watcher(self.watcher())
+    }
+
+    fn replace_union(&self, watcher: &mut Watcher) -> Result {
+        let union: BTreeMap<_, _> = {
+            let subscribers = lock(&self.subscribers);
+            let mut union = BTreeMap::<PathBuf, bool>::new();
+            for subscriber in subscribers.values() {
+                for (path, &recursive) in &subscriber.paths {
+                    union
+                        .entry(path.clone())
+                        .and_modify(|existing| *existing |= recursive)
+                        .or_insert(recursive);
+                }
+            }
+            union
+        };
+        let watches =
+            |entries: BTreeMap<PathBuf, bool>| entries.into_iter().map(|(path, recursive)| Watch { path, recursive });
+        watcher.replace(watches(union.clone())).or_else(|error| {
+            // A stale root from another subscriber must not prevent unrelated roots from recovering.
+            let surviving: BTreeMap<_, _> = union
+                .iter()
+                .filter(|(path, _)| {
+                    !matches!(
+                        std::fs::metadata(path),
+                        Err(error) if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        )
+                    )
+                })
+                .map(|(path, &recursive)| (path.clone(), recursive))
+                .collect();
+            if surviving.len() == union.len() {
+                return Err(error);
+            }
+            watcher.replace(watches(surviving.clone()))?;
+            let queues: Vec<_> = lock(&self.subscribers)
+                .values()
+                .filter(|subscriber| subscriber.paths.keys().any(|path| !surviving.contains_key(path)))
+                .map(|subscriber| subscriber.state.clone())
+                .collect();
+            for queue in queues {
+                report_loss(&queue, &error);
+            }
+            Ok(())
+        })
+    }
+}
+
+struct Subscriber {
+    paths: BTreeMap<PathBuf, bool>,
+    state: Queue,
+}
+
+impl Subscriber {
+    fn matches(&self, path: &Path, may_affect_descendants: bool) -> bool {
+        path.ancestors().enumerate().any(|(depth, ancestor)| {
+            self.paths
+                .get(ancestor)
+                .is_some_and(|&recursive| recursive || depth <= 1)
+        }) || may_affect_descendants
+            && self
+                .paths
+                .range(path.to_owned()..)
+                .next()
+                .is_some_and(|(root, _)| root.starts_with(path))
+    }
+}
+
+pub(crate) struct Subscription {
+    pool: WatchPool,
+    state: Queue,
+}
+
+impl Subscription {
+    fn key(&self) -> usize {
+        OwnShared::as_ptr(&self.state) as usize
+    }
+
+    pub(crate) fn replace(&mut self, watches: impl IntoIterator<Item = Watch>) -> Result {
+        let mut paths = BTreeMap::<PathBuf, bool>::new();
+        for Watch { path, recursive } in watches {
+            if !path.is_absolute() {
+                return Err(message!("watched path must be absolute: {}", path.display()).validation_error());
+            }
+            let physical = path
+                .canonicalize()
+                .or_raise(|| message!("could not resolve watched path {}", path.display()))?;
+            paths
+                .entry(physical)
+                .and_modify(|existing| *existing |= recursive)
+                .or_insert(recursive);
+        }
+
+        let mut watcher = lock(&self.pool.watcher);
+        let previous = {
+            let mut subscribers = lock(&self.pool.subscribers);
+            match subscribers.get_mut(&self.key()) {
+                Some(subscriber) if subscriber.paths == paths => None,
+                Some(subscriber) => Some(std::mem::replace(&mut subscriber.paths, paths)),
+                None if paths.is_empty() => return Ok(()),
+                None => {
+                    subscribers.insert(
+                        self.key(),
+                        Subscriber {
+                            paths,
+                            state: self.state.clone(),
+                        },
+                    );
+                    Some(BTreeMap::new())
+                }
+            }
+        };
+        if previous.is_some() {
+            lock(&self.state).invalidate(Loss::WatchSetChanged);
+        }
+        if let Err(error) = self.pool.replace_union(&mut watcher) {
+            if let Some(previous) = previous {
+                if let Some(subscriber) = lock(&self.pool.subscribers).get_mut(&self.key()) {
+                    subscriber.paths = previous;
+                }
+                if let Err(recovery_error) = self.pool.replace_union(&mut watcher) {
+                    let queues: Vec<_> = lock(&self.pool.subscribers)
+                        .values()
+                        .map(|subscriber| subscriber.state.clone())
+                        .collect();
+                    for queue in queues {
+                        report_loss(&queue, &recovery_error);
+                    }
+                }
+            }
+            return Err(error);
+        }
+        queue::wake(&self.state);
+        Ok(())
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        let mut watcher = lock(&self.pool.watcher);
+        if lock(&self.pool.subscribers).remove(&self.key()).is_some()
+            && let Err(error) = self.pool.replace_union(&mut watcher)
+        {
+            let queues: Vec<_> = lock(&self.pool.subscribers)
+                .values()
+                .map(|subscriber| subscriber.state.clone())
+                .collect();
+            for queue in queues {
+                report_loss(&queue, &error);
+            }
+        }
+    }
+}
+
+fn report_loss(queue: &Queue, error: &crate::Error) {
+    {
+        let mut state = lock(queue);
+        state.invalidate(Loss::BackendError);
+        state.error = Some(message!("shared filesystem watcher failed: {error:#}").conflict_error());
+    }
+    queue::wake(queue);
+}
+
+fn distribute(source: &Queue, subscribers: &Subscribers) {
+    let queues = {
+        let subscribers = lock(subscribers);
+        let batch = lock(source).drain(Budget {
+            max_events: usize::MAX,
+            max_bytes: usize::MAX,
+        });
+        let mut queues = Vec::new();
+        for subscriber in subscribers.values().filter(|subscriber| !subscriber.paths.is_empty()) {
+            let mut state = lock(&subscriber.state);
+            if let Some(loss) = batch.loss {
+                state.invalidate(loss);
+            }
+            if let Some(error) = &batch.error {
+                state.error = Some(message!("shared filesystem watcher failed: {error:#}").conflict_error());
+            }
+            state.publish(
+                batch
+                    .events
+                    .iter()
+                    .filter(|event| {
+                        let may_affect_descendants = event.path_kind != PathKind::File
+                            && matches!(
+                                event.kind,
+                                EventKind::Create | EventKind::Remove | EventKind::Rename | EventKind::Any
+                            );
+                        event
+                            .paths
+                            .iter()
+                            .any(|path| subscriber.matches(path, may_affect_descendants))
+                    })
+                    .cloned()
+                    .collect(),
+            );
+            if state.is_ready() {
+                queues.push(subscriber.state.clone());
+            }
+        }
+        queues
+    };
+    for queue in queues {
+        queue::wake(&queue);
+    }
+}

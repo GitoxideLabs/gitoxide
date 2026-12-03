@@ -7,7 +7,7 @@ use std::{
 };
 
 use gix_error::{Class, ErrorExt, TestResult, message};
-use gix_notify::{BackendMode, Budget, Loss, Options, SynchronizeError, Watch, Watcher};
+use gix_notify::{BackendMode, Budget, Loss, Options, SynchronizeError, Watch, WatchPool, Watcher};
 
 #[test]
 fn native_recursive_capability_is_available_before_registration() {
@@ -17,6 +17,79 @@ fn native_recursive_capability_is_available_before_registration() {
         cfg!(any(target_os = "macos", windows)),
         "only FSEvents and ReadDirectoryChangesW provide native subtree coverage"
     );
+}
+
+#[test]
+fn shared_watches_route_events_without_replacing_overlapping_coverage() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let child = root.join("child");
+    fs::create_dir(&child)?;
+    for backend in [BackendMode::Auto, BackendMode::Poll] {
+        let pool = WatchPool::new(Options {
+            backend,
+            poll_interval: Duration::from_millis(20),
+            ..Options::default()
+        })?;
+        let mut broad = pool.watcher();
+        let mut narrow = pool.watcher();
+        broad.replace([Watch {
+            path: root.clone(),
+            recursive: true,
+        }])?;
+        let baseline = broad.drain(Budget::default());
+        narrow.replace([Watch {
+            path: child.clone(),
+            recursive: true,
+        }])?;
+        assert_eq!(
+            broad.drain(Budget::default()).generation,
+            baseline.generation,
+            "a subscriber under an existing recursive root needs no physical replacement"
+        );
+        assert_eq!(
+            narrow.drain(Budget::default()).loss,
+            Some(Loss::WatchSetChanged),
+            "a new subscriber still needs to establish a baseline"
+        );
+
+        let outside = root.join(format!("{backend:?}-outside"));
+        let inside = child.join(format!("{backend:?}-inside"));
+        fs::write(&outside, "parent only")?;
+        fs::write(&inside, "both subscribers")?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut broad_paths = Vec::new();
+        let mut narrow_paths = Vec::new();
+        loop {
+            for (watcher, paths) in [(&mut broad, &mut broad_paths), (&mut narrow, &mut narrow_paths)] {
+                let batch = watcher.drain(Budget::default());
+                assert!(
+                    batch.error.is_none(),
+                    "shared watch registration stays healthy: {batch:?}"
+                );
+                paths.extend(batch.events.into_iter().flat_map(|event| event.paths));
+            }
+            if broad_paths.contains(&outside) && broad_paths.contains(&inside) && narrow_paths.contains(&inside) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "both consumers should receive changes to their paths"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !narrow_paths.contains(&outside),
+            "siblings outside a subscriber's scope are filtered"
+        );
+        drop(narrow);
+        assert_eq!(
+            broad.drain(Budget::default()).generation,
+            baseline.generation,
+            "dropping the redundant subscription retains the shared coverage"
+        );
+    }
+    Ok(())
 }
 
 #[test]
