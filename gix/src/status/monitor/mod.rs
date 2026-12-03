@@ -218,6 +218,7 @@ impl WorktreeStatusHandle {
         Self {
             subscription,
             notifications: crate::notify::Options {
+                watch_pool: notifications.watch_pool.clone(),
                 all_worktrees: false,
                 worktree_filter: None,
                 checkout_filter: None,

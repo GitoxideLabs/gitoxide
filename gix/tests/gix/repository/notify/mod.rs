@@ -1138,6 +1138,64 @@ mod native {
     }
 
     #[test]
+    fn shared_repository_and_raw_watches_keep_independent_ignore_semantics() -> TestResult {
+        use gix::notify::plumbing::{Budget, Watch, WatchPool};
+
+        let fixture = writable_fixture("event-filter")?;
+        let repo = gix::open_opts(fixture.path(), crate::restricted())?;
+        let root = repo.workdir().expect("fixture is a checkout").canonicalize()?;
+        let pool = WatchPool::default();
+        let mut raw = pool.watcher();
+        raw.replace([Watch {
+            path: root.clone(),
+            recursive: true,
+        }])?;
+        let baseline = raw.drain(Budget::default());
+        let mut monitor = repo.monitor(Options {
+            watch_pool: Some(pool),
+            ..worktree_only(WorktreeCoverage::ExcludeIgnoredFiles)
+        })?;
+        wait_for(&mut monitor, &repo, "shared ignore-aware coverage", |out| {
+            out.coverage == CoverageStatus::Healthy
+        });
+        assert_eq!(
+            raw.drain(Budget::default()).generation,
+            baseline.generation,
+            "the recursive checkout watch covers the repository's registrations"
+        );
+
+        let ignored = root.join("drop.ignored");
+        std::fs::write(
+            &ignored,
+            "ignored by Git
+",
+        )?;
+        std::fs::write(
+            root.join("keep.ignored"),
+            "visible to both consumers
+",
+        )?;
+        let mut raw_saw_ignored = false;
+        let mut monitor_saw_kept = false;
+        wait_for(&mut monitor, &repo, "raw and filtered notifications", |out| {
+            raw_saw_ignored |= raw
+                .drain(Budget::default())
+                .events
+                .iter()
+                .any(|event| event.paths.contains(&ignored));
+            if let Some(Scope::Paths(paths)) = &out.changes.worktree {
+                assert!(
+                    paths.iter().all(|path| path.path != "drop.ignored"),
+                    "Git consumers skip ignored, untracked files"
+                );
+                monitor_saw_kept |= paths.iter().any(|path| path.path == "keep.ignored");
+            }
+            monitor_saw_kept && raw_saw_ignored
+        });
+        Ok(())
+    }
+
+    #[test]
     fn file_exclusions_are_opt_in_and_preserve_tracked_files_and_negations() -> TestResult {
         let interesting = [
             "this",
