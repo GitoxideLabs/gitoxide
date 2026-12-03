@@ -26,6 +26,33 @@
 //!    directory changes. Keep draining while [`Batch::more`] indicates queued work, allowing other
 //!    event-loop work between batches as needed.
 //!
+//! # Sharing watch coverage
+//!
+//! When several consumers watch overlapping paths, create one [`WatchPool`] and give each consumer
+//! a [`Watcher`] from [`WatchPool::watcher()`] instead of [`Watcher::new()`]. Each subscriber follows
+//! the workflow above with its own watch set and bounded queue. The pool registers the combined
+//! coverage and filters and copies events into the relevant queues. Sharing saves backend work,
+//! not the work each subscriber does to reconcile its paths:
+//!
+//! - **macOS (FSEvents):** share one stream, dispatch queue, control worker, and set of root
+//!   identity checks. With separate watchers, a change on an overlapping path can reach each
+//!   stream's callback; a pool uses one stream for its subscribers. FSEvents already covers
+//!   subtrees without a registration for each directory.
+//! - **Linux (inotify):** share one instance and avoid walking and registering overlapping directory
+//!   trees twice. This saves entries against the per-user inotify watch limit.
+//! - **Windows (`ReadDirectoryChangesW`):** share one completion port and worker. Avoid duplicate
+//!   directory handles and 64 KiB read buffers, even when subscribers watch different files in the
+//!   same directory.
+//! - **`notify` with kqueue:** avoid duplicate per-path registrations and open file descriptors for
+//!   overlapping subtrees.
+//! - **Polling:** share the periodic tree walk and metadata snapshot for paths already covered by
+//!   another subscriber's recursive watch.
+//!
+//! A change in effective coverage can cause [`Loss::Rescan`] even if a subscriber's own watch set
+//! did not change, and loss in the underlying watcher can affect every subscriber. Prefer standalone
+//! watchers when coverage changes need to be isolated or when you need a delivery fence on a
+//! supported platform.
+//!
 //! # Knowing when delivery has caught up
 //!
 //! An empty batch does not prove that nothing changed: native notifications may still be in transit.
@@ -87,7 +114,8 @@
 //! keeps registration, native waits, and teardown off executor threads. Starting an operation
 //! is synchronous; its `Operation` can be awaited or waited for on a blocking thread. Readiness
 //! futures do not drain the queue, and draining remains synchronous. This feature is runtime
-//! independent and does not depend on Tokio. Blocking [`Watcher`] remains available.
+//! independent and does not depend on Tokio. Blocking [`Watcher`] remains available. Use
+//! `WatchPool::watcher_async()` to create an async subscriber to a shared pool.
 //!
 //! The control owner finishes active filesystem calls even after a reply is abandoned. Unobserved
 //! registration errors remain queued. Async watcher drop requests cleanup without
@@ -105,8 +133,11 @@ use gix_parallel::{Mutable, OwnShared, lock};
 
 mod backend;
 mod queue;
+mod shared;
 #[cfg(test)]
 mod tests;
+
+pub use shared::WatchPool;
 
 /// Runtime-independent asynchronous operations using the same native backends and bounded queue.
 #[cfg(feature = "async")]
@@ -251,7 +282,7 @@ pub struct Event {
 pub enum Loss {
     /// The desired watch set changed, or coverage is being re-established.
     WatchSetChanged,
-    /// The native backend requires a fresh recursive scan.
+    /// The backend or shared watch pool requires a fresh scan of the watched paths.
     Rescan,
     /// The bounded event queue overflowed.
     Overflow,
@@ -360,6 +391,9 @@ pub struct Watcher {
     state: OwnShared<Mutable<queue::State>>,
     options: Options,
     desired: Vec<Watch>,
+    /// When set, the pool manages registrations and routes events into this subscriber's queue.
+    /// The subscriber does not start its own backends.
+    subscription: Option<shared::Subscription>,
     backend: WatcherBackend,
     /// Not a `WatcherBackend` variant: `BackendMode::Auto` can poll one root while the native
     /// directory backend watches disjoint roots. Both publish into the same queue.
@@ -395,6 +429,7 @@ impl Watcher {
             state,
             options,
             desired: Vec::new(),
+            subscription: None,
             backend: WatcherBackend::Directory(None),
             poll_backend: None,
             polled: Vec::new(),
@@ -423,6 +458,9 @@ impl Watcher {
     /// including for native roots and aliased registrations. Events in flight for removed paths may still arrive.
     #[cfg(target_os = "macos")]
     pub fn try_remove_subtree(&mut self, path: &std::path::Path) -> bool {
+        if let Some(subscription) = self.subscription.as_mut() {
+            return subscription.try_remove_subtree(path);
+        }
         if lock(&self.state).needs_restart {
             return false;
         }
@@ -455,6 +493,9 @@ impl Watcher {
     /// promise gap-free replacement. Failed registration leaves no partial set installed.
     /// Relative paths return a [validation error](Error::is_validation) without changing coverage.
     pub fn replace(&mut self, watches: impl IntoIterator<Item = Watch>) -> Result {
+        if let Some(subscription) = self.subscription.as_mut() {
+            return subscription.replace(watches);
+        }
         self.replace_with_probe(watches, backend::polling::requires_polling)
     }
 
