@@ -7,7 +7,7 @@ use std::{
 };
 
 use gix_error::{Class, ErrorExt, TestResult, message};
-use gix_notify::{Budget, Loss, Options, SynchronizeError, Watch, Watcher};
+use gix_notify::{BackendMode, Budget, Loss, Options, SynchronizeError, Watch, Watcher};
 
 #[test]
 fn native_recursive_capability_is_available_before_registration() {
@@ -282,6 +282,15 @@ fn root_check_interval_must_be_nonzero_or_disabled() -> TestResult {
 #[test]
 fn application_reconciles_one_shot_changes_and_recovers_from_loss() -> TestResult {
     exercise_application(Options::default())
+}
+
+#[test]
+fn application_can_select_polling_for_a_local_directory() -> TestResult {
+    exercise_application(Options {
+        backend: BackendMode::Poll,
+        poll_interval: Duration::from_millis(20),
+        ..Options::default()
+    })
 }
 
 #[test]

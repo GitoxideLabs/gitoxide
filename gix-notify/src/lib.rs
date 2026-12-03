@@ -45,6 +45,11 @@
 //! owned `ReadDirectoryChangesW` backend; other platforms use `notify`. macOS and Linux support
 //! marker-based delivery fences on the filesystems described by [`Watcher::synchronize_at()`];
 //! other backends return [`SynchronizeError::Unsupported`].
+//! [`BackendMode::Auto`] selects polling for watch sets with known polling-only roots,
+//! including Linux NFS, SMB, 9P and most FUSE mounts. Use [`Options::backend`] to override it.
+//! Polling can miss edits and replacements whose modification time stays the same or moves backward,
+//! as with timestamp-preserving copies.
+//!
 //! BSD kqueue topology changes require re-registration and a fresh baseline, as descendant
 //! watch installation and unpaired rename notifications cannot certify complete incremental coverage.
 //! [`Watcher::supports_native_recursive_watches()`] reports whether recursive coverage is provided
@@ -89,7 +94,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -103,9 +108,37 @@ mod queue;
 #[cfg(feature = "async")]
 pub mod asynchronous;
 
+/// Select how filesystem changes are observed.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BackendMode {
+    /// Prefer native notifications. Poll watch sets that include known polling-only filesystems.
+    #[default]
+    Auto,
+    /// Require the platform's native watcher.
+    Native,
+    /// Poll all registered paths.
+    Poll,
+}
+
+impl BackendMode {
+    /// Whether this policy selects polling for a watch at `path`.
+    /// Automatic selection uses the nearest existing ancestor when the path is absent.
+    pub fn requires_polling(self, path: &Path) -> bool {
+        match self {
+            Self::Auto => backend::polling::requires_polling(path),
+            Self::Native => false,
+            Self::Poll => true,
+        }
+    }
+}
+
 /// Notification queue limits and native coverage checks.
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
+    /// Backend selection, automatic by default.
+    pub backend: BackendMode,
+    /// Interval between polling scans. Must be nonzero. Defaults to two seconds.
+    pub poll_interval: Duration,
     /// Maximum number of queued events. Must be nonzero.
     pub max_events: usize,
     /// Maximum estimated bytes owned by queued events and their paths. Must be nonzero.
@@ -127,6 +160,9 @@ pub struct Options {
 
 impl Options {
     fn validate(&self) -> Result {
+        if self.poll_interval.is_zero() {
+            return Err(validation("filesystem polling interval must be nonzero").raise());
+        }
         if self.max_events == 0 || self.max_bytes == 0 {
             return Err(validation("filesystem notification queue limits must be nonzero").raise());
         }
@@ -142,6 +178,8 @@ impl Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            backend: BackendMode::Auto,
+            poll_interval: Duration::from_secs(2),
             max_events: 4096,
             max_bytes: 4 * 1024 * 1024,
             root_check_interval: Some(Duration::from_secs(1)),
@@ -307,6 +345,8 @@ pub struct Watcher {
     options: Options,
     desired: Vec<Watch>,
     backend: Option<backend::Backend>,
+    poll_backend: Option<backend::polling::Backend>,
+    polling: bool,
     #[cfg(target_os = "macos")]
     file_backend: Option<backend::files::Backend>,
     #[cfg(target_os = "macos")]
@@ -341,6 +381,8 @@ impl Watcher {
             options,
             desired: Vec::new(),
             backend: None,
+            poll_backend: None,
+            polling: false,
             #[cfg(target_os = "macos")]
             file_backend: None,
             #[cfg(target_os = "macos")]
@@ -421,12 +463,20 @@ impl Watcher {
                 recursive: *recursive,
             })
             .collect();
+        let polling = desired
+            .iter()
+            .any(|watch| self.options.backend.requires_polling(&watch.path));
+        #[cfg(target_os = "macos")]
+        let polling = polling && !self.watch_files;
         let reuse_backend = {
             let state = lock(&self.state);
-            if desired == self.desired && !state.needs_restart {
+            if desired == self.desired && polling == self.polling && !state.needs_restart {
                 return Ok(());
             }
-            self.backend.is_some() && !state.needs_restart && !desired.is_empty()
+            polling == self.polling
+                && (self.backend.is_some() || self.poll_backend.is_some())
+                && !state.needs_restart
+                && !desired.is_empty()
         };
         let registration = {
             let mut state = lock(&self.state);
@@ -438,8 +488,10 @@ impl Watcher {
             state.registration
         };
         self.desired = desired;
+        self.polling = polling;
         if !reuse_backend {
             self.backend = None;
+            self.poll_backend = None;
             #[cfg(target_os = "macos")]
             drop(self.file_backend.take());
         }
@@ -453,6 +505,7 @@ impl Watcher {
                     state.registration = state.registration.wrapping_add(1);
                 }
                 self.backend = None;
+                self.poll_backend = None;
                 return Err(error);
             }
         }
@@ -460,6 +513,15 @@ impl Watcher {
     }
 
     fn install(&mut self, registration: u64) -> Result {
+        if self.polling {
+            if self.poll_backend.is_none() {
+                let sender = queue::Sender::new(self.state.clone(), registration);
+                self.poll_backend = Some(backend::polling::Backend::new(sender, self.options.poll_interval)?);
+            }
+            if let Some(backend) = self.poll_backend.as_mut() {
+                return backend.replace(&self.desired);
+            }
+        }
         if let Some(backend) = self.backend.as_mut() {
             return backend.replace(&self.desired);
         }
