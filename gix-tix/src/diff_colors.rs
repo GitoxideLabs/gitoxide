@@ -8,6 +8,9 @@ use crate::{
     structural_diff::outline::{Change, Language},
 };
 
+pub(crate) const DEFAULT_BASE_UPDATE_STYLE: Style =
+    Style::new().fg(Color::Rgb(224, 216, 216)).bg(Color::Rgb(38, 20, 24));
+
 #[derive(Clone, Copy)]
 pub(crate) struct Palette {
     pub(crate) colored: bool,
@@ -17,6 +20,7 @@ pub(crate) struct Palette {
     pub(crate) header: Style,
     pub(crate) metadata: Style,
     pub(crate) warning: Style,
+    pub(crate) base_update: Style,
     positive: Style,
     negative: Style,
     type_changed: Style,
@@ -43,6 +47,7 @@ impl Default for Palette {
             header: context.fg(Color::Blue).add_modifier(Modifier::BOLD),
             metadata: context.fg(Color::Cyan),
             warning: modified,
+            base_update: DEFAULT_BASE_UPDATE_STYLE,
             positive: added,
             negative: removed,
             type_changed: context.fg(Color::Magenta),
@@ -61,6 +66,7 @@ impl Palette {
             header: plain.add_modifier(Modifier::BOLD),
             metadata: plain,
             warning: plain,
+            base_update: plain,
             positive: plain,
             negative: plain,
             type_changed: plain,
@@ -110,6 +116,7 @@ impl Palette {
                 .add_modifier(Modifier::BOLD),
             metadata: flat(Color::Cyan),
             warning: flat(Color::Yellow),
+            base_update: text_on(blend(background, source(Color::Red), 18)),
             positive: flat(Color::Green),
             negative: flat(Color::Red),
             type_changed: flat(Color::Magenta),
@@ -522,6 +529,17 @@ mod tests {
                     "word emphasis and headers preserve contrast"
                 );
             }
+            let base = palette.base_update;
+            let base_background = rgb(base.bg.expect("the base update tints the background"));
+            assert_eq!(
+                base_background,
+                blend(background, ansi[1], 18),
+                "the base uses a subtle red tint"
+            );
+            assert!(
+                contrast(rgb(base.fg.expect("the base update has a foreground")), base_background) >= 4.5,
+                "the base update text stays readable"
+            );
             assert_ne!(
                 palette.rows[1].bg, palette.rows[2].bg,
                 "theme red and green produce different tints"
