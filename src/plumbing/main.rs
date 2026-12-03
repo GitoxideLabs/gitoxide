@@ -56,7 +56,7 @@ pub fn main() -> Result<()> {
         .unwrap_or_default();
     let object_hash = args.object_hash;
     let repo_trust = args.repo_trust;
-    let config = args.config;
+    let config_overrides = args.config;
     let repository = args.repository;
     let repository_path = repository.clone();
     enum Mode {
@@ -67,15 +67,8 @@ pub fn main() -> Result<()> {
     }
 
     let repository = {
-        let config = config.clone();
-        move |mut mode: Mode| -> Result<gix::Repository> {
-            if !config.is_empty() {
-                mode = match mode {
-                    Mode::Lenient => Mode::Strict,
-                    Mode::LenientWithGitInstallConfig => Mode::StrictWithGitInstallConfig,
-                    _ => mode,
-                };
-            }
+        let config_overrides = config_overrides.clone();
+        move |mode: Mode| -> Result<gix::Repository> {
             let strict_toggle = matches!(mode, Mode::Strict | Mode::StrictWithGitInstallConfig) || args.strict;
             let git_installation = matches!(
                 mode,
@@ -85,11 +78,7 @@ pub fn main() -> Result<()> {
                 let mut options = options.strict_config(strict_toggle);
                 options.permissions.config.git_binary = git_installation;
                 options.permissions.attributes.git_binary = git_installation;
-                if config.is_empty() {
-                    options
-                } else {
-                    options.cli_overrides(config.clone())
-                }
+                config_overrides.apply(options)
             };
             let mut repo = match repo_trust {
                 Some(trust) => trust
@@ -104,9 +93,9 @@ pub fn main() -> Result<()> {
                 )
                 .map(Into::into),
             }?;
-            if !config.is_empty() {
+            if !config_overrides.values.is_empty() {
                 repo.config_snapshot_mut()
-                    .append_config(config.iter(), gix::config::Source::Cli)
+                    .append_config(config_overrides.values.iter(), gix::config::Source::Cli)
                     .or_raise(|| message("Unable to parse command-line configuration"))?;
             }
             {
@@ -123,6 +112,7 @@ pub fn main() -> Result<()> {
         }
     };
 
+    let config = config_overrides.values;
     let auto_verbose = !args.no_verbose;
 
     gix::interrupt::init_handler_default(1)?;

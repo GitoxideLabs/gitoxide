@@ -14,8 +14,14 @@ pub fn main() -> Result<()> {
     let args: Args = Args::parse_from(gix::env::args_os());
     gix::interrupt::init_handler_default(1)?;
     let verbose = !args.quiet;
+    let config = args.config;
     #[cfg(feature = "gitoxide-core-tools")]
     let threads = args.threads;
+    #[cfg(feature = "gitoxide-core-tools")]
+    let discover = |directory: &std::path::Path| {
+        gix::ThreadSafeRepository::discover_opts(directory, Default::default(), |options, _| config.apply(options))
+            .map(Into::into)
+    };
 
     match args.cmd {
         #[cfg(debug_assertions)]
@@ -25,6 +31,14 @@ pub fn main() -> Result<()> {
             crate::shared::STANDARD_RANGE,
             move |_progress, _out, _err| panic!("something went very wrong"),
         ),
+        Subcommands::Init { directory } if !config.values.is_empty() => gix::ThreadSafeRepository::init_opts(
+            directory.unwrap_or_default(),
+            gix::create::Kind::WithWorktree,
+            Default::default(),
+            config.apply(gix::open::Options::default_for_level(gix::sec::Trust::Full)),
+        )
+        .or_raise(|| message("Repository initialization failed"))
+        .map(|_| ()),
         Subcommands::Init { directory } => core::repository::init(directory).map(|_| ()),
         #[cfg(feature = "gitoxide-core-tools")]
         Subcommands::Tool(tool) => match tool {
@@ -41,8 +55,8 @@ pub fn main() -> Result<()> {
                     verbose,
                     crate::shared::STANDARD_RANGE,
                     move |mut progress, out, err| {
-                        let engine = query::prepare(
-                            &repo_dir,
+                        let engine = query::prepare_with_repository(
+                            discover(&repo_dir)?,
                             &mut progress,
                             &mut *err,
                             query::Options {
@@ -84,8 +98,8 @@ pub fn main() -> Result<()> {
                     verbose,
                     crate::shared::STANDARD_RANGE,
                     move |progress, out, _err| {
-                        hours::estimate(
-                            &working_dir,
+                        hours::estimate_with_repository(
+                            discover(&working_dir)?,
                             rev_spec.as_ref(),
                             progress,
                             hours::Context {
@@ -129,7 +143,13 @@ pub fn main() -> Result<()> {
                     verbose,
                     crate::shared::STANDARD_RANGE,
                     move |progress, _out, _err| {
-                        organize::run(
+                        let origin_url = if config.values.is_empty() {
+                            None
+                        } else {
+                            gix::config(None, &config.apply(gix::open::Options::isolated()))?
+                                .string("remote.origin.url")
+                        };
+                        organize::run_with_origin_override(
                             if execute {
                                 organize::Mode::Execute
                             } else {
@@ -139,6 +159,7 @@ pub fn main() -> Result<()> {
                             destination_directory.unwrap_or_else(|| [std::path::Component::CurDir].iter().collect()),
                             progress,
                             threads,
+                            origin_url.as_ref().map(AsRef::as_ref),
                         )
                     },
                 )

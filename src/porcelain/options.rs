@@ -2,10 +2,15 @@ use std::path::PathBuf;
 
 use clap_complete::Shell;
 
+use crate::shared::ConfigOverrides;
+
 #[derive(Debug, clap::Parser)]
 #[clap(name = "ein", about = "The rusty git", version = option_env!("GIX_VERSION"))]
 #[clap(subcommand_required = true)]
 pub struct Args {
+    #[command(flatten)]
+    pub config: ConfigOverrides,
+
     /// Do not display verbose messages and progress information.
     #[clap(long, short = 'q')]
     pub quiet: bool,

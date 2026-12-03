@@ -217,6 +217,26 @@ mod clap {
     use gitoxide_core as core;
     use gix::bstr::BString;
 
+    #[derive(Clone, Debug, clap::Args)]
+    pub(crate) struct ConfigOverrides {
+        /// Add these values to the configuration in the form of `key=value` or `key`.
+        ///
+        /// For example, if `key` is `core.abbrev`, set configuration like `[core] abbrev = key`,
+        /// or `remote.origin.url = foo` to set `[remote "origin"] url = foo`.
+        #[arg(id = "config", long = "config", short = 'c', value_name = "CONFIG", value_parser = AsBString)]
+        pub(crate) values: Vec<BString>,
+    }
+
+    impl ConfigOverrides {
+        pub(crate) fn apply(&self, options: gix::open::Options) -> gix::open::Options {
+            if self.values.is_empty() {
+                options
+            } else {
+                options.strict_config(true).cli_overrides(self.values.iter().cloned())
+            }
+        }
+    }
+
     #[derive(Clone)]
     pub struct AsBString;
 
@@ -393,6 +413,7 @@ mod clap {
         }
     }
 }
+pub(crate) use self::clap::ConfigOverrides;
 pub use self::clap::{
     AsBString, AsHashKind, AsOutputFormat, AsPartialRefName, AsPathSpec, AsRange, AsTime, CheckPathSpec,
     ParseRenameFraction, parse_pathspec_argument,

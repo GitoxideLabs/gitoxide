@@ -9,7 +9,7 @@ use std::{
 use gix::{
     NestedProgress, Progress, Result,
     error::{ErrorExt, Exn, ResultExt, bail, message},
-    objs::bstr::ByteSlice,
+    objs::bstr::{BStr, ByteSlice},
     progress,
 };
 use parking_lot::Mutex;
@@ -134,7 +134,10 @@ pub fn find_git_repository_workdirs(
     })
 }
 
-fn find_origin_remote(repo: &Path) -> Result<Option<gix_url::Url>> {
+fn find_origin_remote(repo: &Path, origin_url: Option<&BStr>) -> Result<Option<gix_url::Url>> {
+    if let Some(url) = origin_url {
+        return gix_url::Url::from_bytes(url).map(Some);
+    }
     let non_bare = repo.join(".git").join("config");
     let local = gix::config::Source::Local;
     let config = gix::config::File::from_path_no_includes(non_bare.as_path().into(), local)
@@ -152,6 +155,7 @@ fn handle(
     kind: gix::repository::Kind,
     git_workdir: &Path,
     canonicalized_destination: &Path,
+    origin_url: Option<&BStr>,
     progress: &mut impl Progress,
 ) -> Result<()> {
     // Skip linked worktrees - we only handle Common and Submodule kinds
@@ -192,7 +196,9 @@ fn handle(
         return Ok(());
     }
 
-    let url = match find_origin_remote(git_workdir).or_raise(|| message("Failed to read repository origin URL"))? {
+    let url = match find_origin_remote(git_workdir, origin_url)
+        .or_raise(|| message("Failed to read repository origin URL"))?
+    {
         None => {
             progress.info(format!(
                 "Skipping repository {:?} without 'origin' remote",
@@ -361,8 +367,20 @@ pub fn run<P: NestedProgress>(
     mode: Mode,
     source_dir: impl AsRef<Path>,
     destination: impl AsRef<Path>,
+    progress: P,
+    threads: Option<usize>,
+) -> Result<()> {
+    run_with_origin_override(mode, source_dir, destination, progress, threads, None)
+}
+
+/// Like [`run()`], using the supplied `origin_url` for every repository.
+pub fn run_with_origin_override<P: NestedProgress>(
+    mode: Mode,
+    source_dir: impl AsRef<Path>,
+    destination: impl AsRef<Path>,
     mut progress: P,
     threads: Option<usize>,
+    origin_url: Option<&BStr>,
 ) -> Result<()> {
     let mut errors = Vec::new();
     let destination = destination.as_ref().canonicalize().or_raise(|| {
@@ -373,7 +391,7 @@ pub fn run<P: NestedProgress>(
             .collect::<Vec<_>>();
     repositories.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     for (path_to_move, kind) in repositories {
-        if let Err(err) = handle(mode, kind, &path_to_move, &destination, &mut progress) {
+        if let Err(err) = handle(mode, kind, &path_to_move, &destination, origin_url, &mut progress) {
             progress.fail(format!(
                 "Failed to organize repository {:?}: {}",
                 path_to_move.display(),

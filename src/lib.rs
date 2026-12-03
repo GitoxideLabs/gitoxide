@@ -11,6 +11,8 @@
 //! needs built right into it.
 //! For now, it's most useful for its assorted set of `tools` which help to build automations or learn something about `git` repositories.
 //!
+//! Both binaries accept repeatable `-c key=value` options to override Git configuration for an invocation.
+//!
 //! ## Feature Flags
 //!
 //! Feature configuration can be complex and this document seeks to provide an overview.

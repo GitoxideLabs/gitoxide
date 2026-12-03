@@ -190,8 +190,17 @@ impl Signatures {
 /// * `_working_dir_` - The directory containing a '.git/' folder.
 /// * `_refname_` - The name of the ref like 'main' or 'master' at which to start iterating the commit graph.
 /// * `_progress_` - A way to provide progress and performance information
-pub fn estimate<W, P>(
-    working_dir: &Path,
+pub fn estimate<W, P>(working_dir: &Path, rev_spec: &BStr, progress: P, ctx: Context<W>) -> Result<()>
+where
+    W: io::Write,
+    P: NestedProgress,
+{
+    estimate_with_repository(gix::discover(working_dir)?, rev_spec, progress, ctx)
+}
+
+/// Estimate hours in a repository that the caller already opened, using its resolved configuration.
+pub fn estimate_with_repository<W, P>(
+    repo: gix::Repository,
     rev_spec: &BStr,
     mut progress: P,
     Context {
@@ -208,7 +217,6 @@ where
     W: io::Write,
     P: NestedProgress,
 {
-    let repo = gix::discover(working_dir)?;
     let commit_id = repo.rev_parse_single(rev_spec)?.detach();
     let needs_stats = file_stats || line_stats;
     let threads = gix::parallel::num_threads(threads);

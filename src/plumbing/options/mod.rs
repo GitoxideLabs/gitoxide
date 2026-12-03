@@ -2,9 +2,8 @@ use std::path::PathBuf;
 
 use clap_complete::Shell;
 use gitoxide_core as core;
-use gix::bstr::BString;
 
-use crate::shared::{AsRange, AsTime};
+use crate::shared::{AsRange, AsTime, ConfigOverrides};
 
 #[derive(Debug, clap::Parser)]
 #[clap(name = "gix", about = "The git underworld", version = option_env!("GIX_VERSION"))]
@@ -24,12 +23,8 @@ pub struct Args {
     #[clap(long, value_enum)]
     pub repo_trust: Option<Trust>,
 
-    /// Add these values to the configuration in the form of `key=value` or `key`.
-    ///
-    /// For example, if `key` is `core.abbrev`, set configuration like `[core] abbrev = key`,
-    /// or `remote.origin.url = foo` to set `[remote "origin"] url = foo`.
-    #[clap(long, short = 'c', value_parser = crate::shared::AsBString)]
-    pub config: Vec<BString>,
+    #[command(flatten)]
+    pub config: ConfigOverrides,
 
     /// The amount of threads to use for some operations.
     ///
