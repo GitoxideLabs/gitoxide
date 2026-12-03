@@ -419,6 +419,7 @@ pub mod watch {
                     metadata_debounce: Duration::from_millis(self.debounce_ms),
                     max_latency: Duration::from_millis(self.max_latency_ms),
                     retry_interval: Duration::from_millis(self.retry_ms),
+                    ..Default::default()
                 },
                 Duration::from_millis(self.poll_ms),
             ))
