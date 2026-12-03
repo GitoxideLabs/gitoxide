@@ -153,6 +153,9 @@ pub struct Options {
     /// The duration must be positive. Completed connections, including status probes, restart the timer;
     /// filesystem events do not. An active exchange finishes before idle shutdown is considered.
     pub idle_timeout: Option<Duration>,
+    /// Discard journal entries after this duration. With `None` (the default),
+    /// the journal retains history subject to its entry and byte limits.
+    pub journal_max_age: Option<Duration>,
     /// Time budget for a delivery fence, synchronization cookie, or watch coverage check.
     /// Defaults to one second. An incomplete fence requires a full scan and invalidates earlier tokens.
     /// Queries without a retained token skip the delivery fence. On Linux a reusable baseline
@@ -171,6 +174,7 @@ impl Default for Options {
         Self {
             allow_remote: false,
             idle_timeout: None,
+            journal_max_age: None,
             fence_timeout: Duration::from_secs(1),
             retry_interval: Duration::from_secs(5),
             idle_interval: Duration::from_millis(20),

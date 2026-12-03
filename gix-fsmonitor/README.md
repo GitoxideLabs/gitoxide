@@ -95,7 +95,9 @@ unique cookie and consumes the complete queued batch; missing cookies,
 notification loss, or changed watch coverage require a full scan.
 
 Reported event loss, incomplete delivery fences, and tokens outside the retained
-journal history require full scans. After watch repair, the server applies the new
+journal history require full scans. History is bounded by entry count and bytes.
+Embedders can also set `server::Options::journal_max_age` to limit event age.
+After watch repair, the server applies the new
 watch generation before issuing a baseline token. Only requests with a retained
 token wait for a fence. Before issuing a reusable full-scan token on Linux, the
 server checks the watched roots and mount table. If coverage cannot be verified

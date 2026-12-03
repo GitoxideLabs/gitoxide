@@ -22,11 +22,11 @@ pub(crate) struct Journal {
     bytes: usize,
     max_entries: usize,
     max_bytes: usize,
-    max_age: Duration,
+    max_age: Option<Duration>,
 }
 
 impl Journal {
-    pub fn new(max_entries: usize, max_bytes: usize, max_age: Duration) -> std::io::Result<Self> {
+    pub fn new(max_entries: usize, max_bytes: usize, max_age: Option<Duration>) -> std::io::Result<Self> {
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).map_err(std::io::Error::other)?;
         Ok(Self {
@@ -86,7 +86,9 @@ impl Journal {
         while self.entries.front().is_some_and(|entry| {
             self.entries.len() > self.max_entries
                 || self.bytes > self.max_bytes
-                || now.saturating_duration_since(entry.observed) > self.max_age
+                || self
+                    .max_age
+                    .is_some_and(|max_age| now.saturating_duration_since(entry.observed) > max_age)
         }) {
             if let Some(entry) = self.entries.pop_front() {
                 self.bytes -= entry.path.capacity() + std::mem::size_of::<Entry>();
@@ -144,7 +146,7 @@ mod tests {
     #[test]
     fn independent_clients_keep_history_and_receive_deduplicated_paths() -> std::io::Result<()> {
         let now = Instant::now();
-        let mut journal = Journal::new(10, 4096, Duration::from_secs(300))?;
+        let mut journal = Journal::new(10, 4096, None)?;
         let initial = journal.response(b"", true, now);
         assert!(
             initial.ends_with(b"\0/\0"),
@@ -178,7 +180,7 @@ mod tests {
     #[test]
     fn expiration_loss_and_foreign_tokens_require_full_responses() -> std::io::Result<()> {
         let now = Instant::now();
-        let mut journal = Journal::new(1, 4096, Duration::from_secs(1))?;
+        let mut journal = Journal::new(1, 4096, Some(Duration::from_secs(1)))?;
         let old = journal.response(b"", true, now);
         journal.record(b"a".to_vec(), now);
         let recent = journal.response(token(&old), true, now);
@@ -217,7 +219,7 @@ mod tests {
     #[test]
     fn oversized_path_expires_every_earlier_baseline() -> std::io::Result<()> {
         let now = Instant::now();
-        let mut journal = Journal::new(10, 64, Duration::from_secs(300))?;
+        let mut journal = Journal::new(10, 64, None)?;
         let old = journal.response(b"", true, now);
         journal.record(vec![b'x'; 65], now);
         assert!(
@@ -230,7 +232,7 @@ mod tests {
     #[test]
     fn malformed_same_epoch_tokens_require_a_full_response() -> std::io::Result<()> {
         let now = Instant::now();
-        let mut journal = Journal::new(10, 4096, Duration::from_secs(300))?;
+        let mut journal = Journal::new(10, 4096, None)?;
         journal.record(b"path".to_vec(), now);
         for malformed in ["", "+1", "01", " 1", "1 ", "-1", "18446744073709551616"] {
             let token = format!("{}{malformed}", journal.prefix());
@@ -239,7 +241,7 @@ mod tests {
                 "only canonical sequence numbers from a retained baseline are accepted"
             );
         }
-        let fresh = Journal::new(10, 4096, Duration::from_secs(300))?;
+        let fresh = Journal::new(10, 4096, None)?;
         assert_ne!(
             journal.instance, fresh.instance,
             "daemon instances use independent random epochs"
