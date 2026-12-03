@@ -12,6 +12,8 @@
 //! For now, it's most useful for its assorted set of `tools` which help to build automations or learn something about `git` repositories.
 //!
 //! Both binaries accept repeatable `-c key=value` options to override Git configuration for an invocation.
+//! With the `tracing` feature, both also accept `-t` (`--trace`) up to four times and write traces to stderr
+//! when the command finishes. In these builds, use `ein --threads` to set the thread limit.
 //!
 //! ## Feature Flags
 //!

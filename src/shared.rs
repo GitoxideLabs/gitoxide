@@ -45,7 +45,10 @@ pub mod pretty {
     use std::io::{self, stderr, stdout};
 
     use gix::progress;
-    use gix::{Result, error::ResultExt};
+    use gix::{
+        Result,
+        error::{OptionExt, ResultExt, message},
+    };
 
     use crate::shared::ProgressRange;
 
@@ -81,6 +84,26 @@ pub mod pretty {
         handle.shutdown_and_wait();
         write_output(&out, &err, &mut stdout(), &mut stderr()).or_error()?;
         res
+    }
+
+    pub(crate) fn generate_completions(
+        mut app: clap::Command,
+        shell: Option<clap_complete::Shell>,
+        out_dir: Option<String>,
+    ) -> Result<()> {
+        prepare_and_run("completions", false, None, move |_progress, out, _err| {
+            let shell = shell
+                .or_else(clap_complete::Shell::from_env)
+                .ok_or_raise(|| message("The shell could not be derived from the environment"))?;
+
+            let bin_name = app.get_name().to_owned();
+            if let Some(out_dir) = out_dir {
+                clap_complete::generate_to(shell, &mut app, bin_name, out_dir).or_error()?;
+            } else {
+                clap_complete::generate(shell, &mut app, bin_name, out);
+            }
+            Ok(())
+        })
     }
 
     fn write_output(out: &[u8], err: &[u8], stdout: &mut dyn io::Write, stderr: &mut dyn io::Write) -> io::Result<()> {
@@ -235,6 +258,24 @@ mod clap {
                 options.strict_config(true).cli_overrides(self.values.iter().cloned())
             }
         }
+    }
+
+    #[derive(Debug, clap::Args)]
+    pub(crate) struct TraceOptions {
+        /// Display tracing output. Repeat for more detail and a flat format.
+        ///
+        /// Once is forest-formatted at `info`, twice is forest-formatted at `debug`,
+        /// three times is flat at `debug`, and four times is flat at `trace`.
+        /// Output is buffered independently and written to stderr when the command finishes.
+        /// Colors follow stderr's terminal capabilities and environment configuration.
+        #[cfg_attr(feature = "tracing", arg(
+            long,
+            short = 't',
+            action = clap::ArgAction::Count,
+            value_parser = clap::value_parser!(u8).range(0..=4)
+        ))]
+        #[cfg_attr(not(feature = "tracing"), arg(skip))]
+        pub(crate) trace: u8,
     }
 
     #[derive(Clone)]
@@ -413,11 +454,11 @@ mod clap {
         }
     }
 }
-pub(crate) use self::clap::ConfigOverrides;
 pub use self::clap::{
     AsBString, AsHashKind, AsOutputFormat, AsPartialRefName, AsPathSpec, AsRange, AsTime, CheckPathSpec,
     ParseRenameFraction, parse_pathspec_argument,
 };
+pub(crate) use self::clap::{ConfigOverrides, TraceOptions};
 
 #[cfg(test)]
 mod value_parser_tests {

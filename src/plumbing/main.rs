@@ -6,10 +6,12 @@ use std::{
 use clap::{CommandFactory, Parser};
 use gitoxide_core as core;
 use gitoxide_core::{pack::verify, repository::PathsOrPatterns};
+#[cfg(feature = "gitoxide-core-tools-corpus")]
+use gix::error::OptionExt;
 use gix::{
     Result,
     bstr::{BString, io::BufReadExt},
-    error::{OptionExt, ResultExt, bail, message},
+    error::{ResultExt, bail, message},
 };
 
 use crate::{
@@ -20,7 +22,7 @@ use crate::{
         },
         show_progress,
     },
-    shared::pretty::{init_tracing, prepare_and_run},
+    shared::pretty::{generate_completions, init_tracing, prepare_and_run},
 };
 
 pub fn main() -> Result<()> {
@@ -28,10 +30,7 @@ pub fn main() -> Result<()> {
     let thread_limit = args.threads;
     let verbose = args.verbose;
     let format = args.format;
-    #[cfg(feature = "tracing")]
-    let trace = args.trace;
-    #[cfg(not(feature = "tracing"))]
-    let trace = 0;
+    let trace = args.tracing.trace;
     let cmd = args.cmd;
     #[cfg(feature = "tix")]
     let cmd = match cmd {
@@ -1448,23 +1447,7 @@ pub fn main() -> Result<()> {
                 statistics.then_some(err),
             )
         }),
-        Subcommands::Completions { shell, out_dir } => {
-            prepare_and_run("completions", false, None, move |_progress, out, _err| {
-                let mut app = Args::command();
-
-                let shell = shell
-                    .or_else(clap_complete::Shell::from_env)
-                    .ok_or_raise(|| message("The shell could not be derived from the environment"))?;
-
-                let bin_name = app.get_name().to_owned();
-                if let Some(out_dir) = out_dir {
-                    clap_complete::generate_to(shell, &mut app, bin_name, &out_dir).or_error()?;
-                } else {
-                    clap_complete::generate(shell, &mut app, bin_name, out);
-                }
-                Ok(())
-            })
-        }
+        Subcommands::Completions { shell, out_dir } => generate_completions(Args::command(), shell, out_dir),
     }?;
     Ok(())
 }
@@ -1639,7 +1622,7 @@ mod tests {
         #[cfg(feature = "tracing")]
         {
             let args = Args::try_parse_from(["gix", "-tt", "tix"])?;
-            assert_eq!(args.trace, 2);
+            assert_eq!(args.tracing.trace, 2);
             assert_eq!(
                 Args::try_parse_from(["gix", "tix", "-t"])
                     .expect_err("embedded tix does not repeat the trace flag")

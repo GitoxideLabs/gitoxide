@@ -2,16 +2,17 @@ use clap::{CommandFactory, Parser};
 use gitoxide_core as core;
 use gix::{
     Result,
-    error::{OptionExt, ResultExt, message},
+    error::{ResultExt, message},
 };
 
 use crate::{
     porcelain::options::{Args, Subcommands},
-    shared::pretty::prepare_and_run,
+    shared::pretty::{generate_completions, init_tracing, prepare_and_run},
 };
 
 pub fn main() -> Result<()> {
     let args: Args = Args::parse_from(gix::env::args_os());
+    let _trace_guard = init_tracing(args.tracing.trace)?;
     gix::interrupt::init_handler_default(1)?;
     let verbose = !args.quiet;
     let config = args.config;
@@ -31,15 +32,19 @@ pub fn main() -> Result<()> {
             crate::shared::STANDARD_RANGE,
             move |_progress, _out, _err| panic!("something went very wrong"),
         ),
-        Subcommands::Init { directory } if !config.values.is_empty() => gix::ThreadSafeRepository::init_opts(
-            directory.unwrap_or_default(),
-            gix::create::Kind::WithWorktree,
-            Default::default(),
-            config.apply(gix::open::Options::default_for_level(gix::sec::Trust::Full)),
-        )
-        .or_raise(|| message("Repository initialization failed"))
-        .map(|_| ()),
-        Subcommands::Init { directory } => core::repository::init(directory).map(|_| ()),
+        Subcommands::Init { directory } => gix::trace::coarse!("run").into_scope(|| {
+            if config.values.is_empty() {
+                return core::repository::init(directory).map(|_| ());
+            }
+            gix::ThreadSafeRepository::init_opts(
+                directory.unwrap_or_default(),
+                gix::create::Kind::WithWorktree,
+                Default::default(),
+                config.apply(gix::open::Options::default_for_level(gix::sec::Trust::Full)),
+            )
+            .or_raise(|| message("Repository initialization failed"))
+            .map(|_| ())
+        }),
         #[cfg(feature = "gitoxide-core-tools")]
         Subcommands::Tool(tool) => match tool {
             #[cfg(feature = "gitoxide-core-tools-query")]
@@ -165,21 +170,7 @@ pub fn main() -> Result<()> {
                 )
             }
         },
-        Subcommands::Completions { shell, out_dir } => {
-            let mut app = Args::command();
-
-            let shell = shell
-                .or_else(clap_complete::Shell::from_env)
-                .ok_or_raise(|| message("The shell could not be derived from the environment"))?;
-
-            let bin_name = app.get_name().to_owned();
-            if let Some(out_dir) = out_dir {
-                clap_complete::generate_to(shell, &mut app, bin_name, &out_dir).or_error()?;
-            } else {
-                clap_complete::generate(shell, &mut app, bin_name, &mut std::io::stdout());
-            }
-            Ok(())
-        }
+        Subcommands::Completions { shell, out_dir } => generate_completions(Args::command(), shell, out_dir),
     }?;
     Ok(())
 }
