@@ -286,6 +286,7 @@ fn monitor() -> RepositoryMonitor {
         retired_worktrees: Vec::new(),
         worktree_transition: None,
         maintenance_failed: false,
+        primary_missing: false,
         undiscovered_worktrees: BTreeMap::new(),
     }
 }
