@@ -1,6 +1,6 @@
 use super::{Layout, Options, journal};
 use gix_error::{Result, ResultExt, message};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub(super) struct State {
     pub(super) layout: Layout,
@@ -17,7 +17,7 @@ impl State {
         let state = Self {
             layout,
             options,
-            journal: journal::Journal::new(16384, 16 * 1024 * 1024, Duration::from_secs(300))
+            journal: journal::Journal::new(16384, 16 * 1024 * 1024, options.journal_max_age)
                 .or_raise(|| message("generating a fresh filesystem monitor token epoch"))?,
             generation: None,
             retry: None,

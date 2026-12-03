@@ -63,7 +63,7 @@ fn idle_maintenance_preserves_history_until_loss_is_reported() -> gix_error::Tes
         .next()
         .expect("responses begin with a token");
     monitor.journal.record(b"changed".to_vec(), now);
-    let later = now + Duration::from_secs(120);
+    let later = now + Duration::from_secs(600);
     monitor.maintenance(later);
     assert_eq!(
         monitor
