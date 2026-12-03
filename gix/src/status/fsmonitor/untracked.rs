@@ -52,17 +52,20 @@ impl super::Refresh {
             gix_trace::debug!("untracked cache options differ from Git's cached walk");
             return Ok(None);
         }
-        // An uncertain tracked entry must not create a phantom child in a cached listing.
+        // Skip listings we cannot reconstruct from the index while preserving Git's cache for writeback.
+        let mut valid_listings: Vec<_> = cache.directories().iter().map(|dir| dir.stat().is_some()).collect();
         for (entry, valid) in index.entries().iter().zip(&self.valid) {
             if !valid.load(Ordering::Relaxed)
                 || entry
                     .flags
                     .intersects(gix_index::entry::Flags::SKIP_WORKTREE | gix_index::entry::Flags::ASSUME_VALID)
             {
-                *self.changed.get_mut() |= cache.invalidate_path(entry.path(index), lookup.is_some());
+                cache.for_each_affected_directory(entry.path(index), lookup.is_some(), |position| {
+                    valid_listings[position] = false;
+                });
             }
         }
-        if cache.directories().iter().all(|dir| dir.stat().is_none()) {
+        if !valid_listings.iter().any(|&valid| valid) {
             gix_trace::debug!("untracked cache has no valid directory listings; scanning directories");
             return Ok(None);
         }
@@ -70,6 +73,7 @@ impl super::Refresh {
             repo,
             index,
             cache,
+            &valid_listings,
             lookup,
             dirwalk.allow_untyped_untracked && options.rewrites.is_none(),
         );
@@ -98,6 +102,7 @@ fn listing<'index>(
     repo: &Repository,
     index: &'index gix_index::State,
     cache: &UntrackedCache,
+    valid_listings: &[bool],
     lookup: Option<&gix_index::AccelerateLookup<'index>>,
     allow_untyped: bool,
 ) -> Result<Option<CachedListing>> {
@@ -159,7 +164,7 @@ fn listing<'index>(
     let dirs = cache.directories();
     let mut needed = vec![false; dirs.len()];
     for (pos, dir) in dirs.iter().enumerate().rev() {
-        needed[pos] = dir.stat().is_some() || dir.sub_directories().iter().any(|&child| needed[child]);
+        needed[pos] = valid_listings[pos] || dir.sub_directories().iter().any(|&child| needed[child]);
     }
     let mut out = CachedListing::default();
     let mut parents = Vec::new();
@@ -175,7 +180,7 @@ fn listing<'index>(
         if !needed[position] {
             continue;
         }
-        if (dir.stat().is_none() || dir.exclude_file_oid().is_some())
+        if (!valid_listings[position] || dir.exclude_file_oid().is_some())
             && !validate_ignore(
                 &root.join(crate::path::from_bstr(&path)?).join(".gitignore"),
                 dir.exclude_file_oid(),
@@ -192,7 +197,7 @@ fn listing<'index>(
             }
             pending.push((child, join(path.as_bstr(), name)));
         }
-        if dir.stat().is_none()
+        if !valid_listings[position]
             || dir.check_only()
             || (!allow_untyped && dir.untracked_entries().iter().any(|name| !name.ends_with(b"/")))
         {
