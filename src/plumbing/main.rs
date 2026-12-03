@@ -6,10 +6,12 @@ use std::{
 use clap::{CommandFactory, Parser};
 use gitoxide_core as core;
 use gitoxide_core::{pack::verify, repository::PathsOrPatterns};
+#[cfg(feature = "gitoxide-core-tools-corpus")]
+use gix::error::OptionExt;
 use gix::{
     Result,
     bstr::{BString, io::BufReadExt},
-    error::{OptionExt, ResultExt, bail, message},
+    error::{ResultExt, bail, message},
 };
 
 use crate::{
@@ -20,7 +22,7 @@ use crate::{
         },
         show_progress,
     },
-    shared::pretty::{init_tracing, prepare_and_run},
+    shared::pretty::{generate_completions, init_tracing, prepare_and_run},
 };
 
 pub fn main() -> Result<()> {
@@ -28,10 +30,7 @@ pub fn main() -> Result<()> {
     let thread_limit = args.threads;
     let verbose = args.verbose;
     let format = args.format;
-    #[cfg(feature = "tracing")]
-    let trace = args.trace;
-    #[cfg(not(feature = "tracing"))]
-    let trace = 0;
+    let trace = args.tracing.trace;
     let cmd = args.cmd;
     #[cfg(feature = "tix")]
     let cmd = match cmd {
@@ -56,7 +55,7 @@ pub fn main() -> Result<()> {
         .unwrap_or_default();
     let object_hash = args.object_hash;
     let repo_trust = args.repo_trust;
-    let config = args.config;
+    let config_overrides = args.config;
     let repository = args.repository;
     let repository_path = repository.clone();
     enum Mode {
@@ -67,15 +66,8 @@ pub fn main() -> Result<()> {
     }
 
     let repository = {
-        let config = config.clone();
-        move |mut mode: Mode| -> Result<gix::Repository> {
-            if !config.is_empty() {
-                mode = match mode {
-                    Mode::Lenient => Mode::Strict,
-                    Mode::LenientWithGitInstallConfig => Mode::StrictWithGitInstallConfig,
-                    _ => mode,
-                };
-            }
+        let config_overrides = config_overrides.clone();
+        move |mode: Mode| -> Result<gix::Repository> {
             let strict_toggle = matches!(mode, Mode::Strict | Mode::StrictWithGitInstallConfig) || args.strict;
             let git_installation = matches!(
                 mode,
@@ -85,11 +77,7 @@ pub fn main() -> Result<()> {
                 let mut options = options.strict_config(strict_toggle);
                 options.permissions.config.git_binary = git_installation;
                 options.permissions.attributes.git_binary = git_installation;
-                if config.is_empty() {
-                    options
-                } else {
-                    options.cli_overrides(config.clone())
-                }
+                config_overrides.apply(options)
             };
             let mut repo = match repo_trust {
                 Some(trust) => trust
@@ -104,9 +92,9 @@ pub fn main() -> Result<()> {
                 )
                 .map(Into::into),
             }?;
-            if !config.is_empty() {
+            if !config_overrides.values.is_empty() {
                 repo.config_snapshot_mut()
-                    .append_config(config.iter(), gix::config::Source::Cli)
+                    .append_config(config_overrides.values.iter(), gix::config::Source::Cli)
                     .or_raise(|| message("Unable to parse command-line configuration"))?;
             }
             {
@@ -123,6 +111,7 @@ pub fn main() -> Result<()> {
         }
     };
 
+    let config = config_overrides.values;
     let auto_verbose = !args.no_verbose;
 
     gix::interrupt::init_handler_default(1)?;
@@ -1458,23 +1447,7 @@ pub fn main() -> Result<()> {
                 statistics.then_some(err),
             )
         }),
-        Subcommands::Completions { shell, out_dir } => {
-            prepare_and_run("completions", false, None, move |_progress, out, _err| {
-                let mut app = Args::command();
-
-                let shell = shell
-                    .or_else(clap_complete::Shell::from_env)
-                    .ok_or_raise(|| message("The shell could not be derived from the environment"))?;
-
-                let bin_name = app.get_name().to_owned();
-                if let Some(out_dir) = out_dir {
-                    clap_complete::generate_to(shell, &mut app, bin_name, &out_dir).or_error()?;
-                } else {
-                    clap_complete::generate(shell, &mut app, bin_name, out);
-                }
-                Ok(())
-            })
-        }
+        Subcommands::Completions { shell, out_dir } => generate_completions(Args::command(), shell, out_dir),
     }?;
     Ok(())
 }
@@ -1649,7 +1622,7 @@ mod tests {
         #[cfg(feature = "tracing")]
         {
             let args = Args::try_parse_from(["gix", "-tt", "tix"])?;
-            assert_eq!(args.trace, 2);
+            assert_eq!(args.tracing.trace, 2);
             assert_eq!(
                 Args::try_parse_from(["gix", "tix", "-t"])
                     .expect_err("embedded tix does not repeat the trace flag")

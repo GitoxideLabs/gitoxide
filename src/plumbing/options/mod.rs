@@ -2,9 +2,8 @@ use std::path::PathBuf;
 
 use clap_complete::Shell;
 use gitoxide_core as core;
-use gix::bstr::BString;
 
-use crate::shared::{AsRange, AsTime};
+use crate::shared::{AsRange, AsTime, ConfigOverrides, TraceOptions};
 
 #[derive(Debug, clap::Parser)]
 #[clap(name = "gix", about = "The git underworld", version = option_env!("GIX_VERSION"))]
@@ -24,12 +23,8 @@ pub struct Args {
     #[clap(long, value_enum)]
     pub repo_trust: Option<Trust>,
 
-    /// Add these values to the configuration in the form of `key=value` or `key`.
-    ///
-    /// For example, if `key` is `core.abbrev`, set configuration like `[core] abbrev = key`,
-    /// or `remote.origin.url = foo` to set `[remote "origin"] url = foo`.
-    #[clap(long, short = 'c', value_parser = crate::shared::AsBString)]
-    pub config: Vec<BString>,
+    #[command(flatten)]
+    pub config: ConfigOverrides,
 
     /// The amount of threads to use for some operations.
     ///
@@ -44,20 +39,8 @@ pub struct Args {
     #[clap(long, short = 'v')]
     pub verbose: bool,
 
-    /// Display tracing output; repeat for more detail and a flat format.
-    ///
-    /// Once is forest-formatted at `info`, twice is forest-formatted at `debug`,
-    /// three times is flat at `debug`, and four times is flat at `trace`.
-    /// Output is buffered independently and written to stderr when the command finishes.
-    /// Colors follow stderr's terminal capabilities and environment configuration.
-    #[clap(
-        long,
-        short = 't',
-        action = clap::ArgAction::Count,
-        value_parser = clap::value_parser!(u8).range(0..=4)
-    )]
-    #[cfg(feature = "tracing")]
-    pub trace: u8,
+    #[command(flatten)]
+    pub tracing: TraceOptions,
 
     /// Turn off verbose message display for commands where these are shown by default.
     #[clap(long, conflicts_with("verbose"))]

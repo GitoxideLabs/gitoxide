@@ -2,17 +2,26 @@ use std::path::PathBuf;
 
 use clap_complete::Shell;
 
+use crate::shared::{ConfigOverrides, TraceOptions};
+
 #[derive(Debug, clap::Parser)]
 #[clap(name = "ein", about = "The rusty git", version = option_env!("GIX_VERSION"))]
 #[clap(subcommand_required = true)]
 pub struct Args {
+    #[command(flatten)]
+    pub config: ConfigOverrides,
+
     /// Do not display verbose messages and progress information.
     #[clap(long, short = 'q')]
     pub quiet: bool,
 
     /// The number of threads to use. If unset or 0, use the command default; repository discovery uses 8 on macOS.
-    #[clap(short = 't', long)]
+    #[clap(long)]
+    #[cfg_attr(not(feature = "tracing"), clap(short = 't'))]
     pub threads: Option<usize>,
+
+    #[command(flatten)]
+    pub tracing: TraceOptions,
 
     #[clap(subcommand)]
     pub cmd: Subcommands,

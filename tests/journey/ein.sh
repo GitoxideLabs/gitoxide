@@ -36,7 +36,6 @@ title "Porcelain ${kind}"
         (with "a $object_format repository"
           (sandbox
             git init --object-format="$object_format" -q
-            git config core.abbrev no
             echo first >file
             git add file
             git commit -q -m "first"
@@ -47,7 +46,7 @@ title "Porcelain ${kind}"
 
             it "traces the path with its full commit ID" && {
               WITH_SNAPSHOT="$PWD/expected" \
-              expect_run $SUCCESSFULLY "$exe" -q tool query . trace-path file
+              expect_run $SUCCESSFULLY "$exe" -q -c core.abbrev=no tool query . trace-path file
             }
           )
         )
@@ -70,6 +69,20 @@ title "Porcelain ${kind}"
               WITH_SNAPSHOT="$snapshot/show-pii-success" \
               expect_run_sh $SUCCESSFULLY "$exe tool estimate-hours --show-pii 2>/dev/null"
             }
+          )
+          (with "configuration overrides"
+            (small-repo-in-sandbox
+              printf '%s\n' 'Local Author <local@example.com> <git@example.com>' >local-mailmap
+              printf '%s\n' 'CLI Author <cli@example.com> <git@example.com>' >cli-mailmap
+              git config --local mailmap.file local-mailmap
+              it "uses the last override in place of the local and environment values" && {
+                expect_run_sh $SUCCESSFULLY "
+                  GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=mailmap.file GIT_CONFIG_VALUE_0=local-mailmap \\
+                    '$exe' -q -c mailmap.file=local-mailmap --config mailmap.file=cli-mailmap t hours -p |
+                    grep -Fx 'CLI Author <cli@example.com>' &&
+                  test \"\$(git config --local --get mailmap.file)\" = local-mailmap"
+              }
+            )
           )
           (with "the omit-unify-identities argument"
             it "succeeds and doesn't show unified identities (in this case there is only one author anyway)" && {
@@ -144,6 +157,17 @@ title "Porcelain ${kind}"
         title "ein tool organize"
         (when "running 'organize'"
           snapshot="$snapshot/organize"
+          (with "an origin URL override"
+            (sandbox
+              repo-with-remotes source origin https://example.com/original
+              mkdir destination
+              it "uses the override to choose the destination" && {
+                expect_run_sh $SUCCESSFULLY "
+                  '$exe' -q -c remote.origin.url=https://example.com/override t organize --execute -f source -t destination &&
+                  test -f destination/example.com/override/.git/HEAD"
+              }
+            )
+          )
           (with "no arguments"
             it "succeeds and informs about the operations that it WOULD do" && {
               WITH_SNAPSHOT="$snapshot/no-args-success" \
@@ -213,6 +237,16 @@ title "Porcelain ${kind}"
   title "ein init"
   (when "running 'init'"
     snapshot="$snapshot/init"
+    (with "a default branch override"
+      (sandbox
+        it "initializes the requested branch without storing the override" && {
+          expect_run_sh $SUCCESSFULLY "
+            '$exe' -c init.defaultBranch=topic init &&
+            test \"\$(git symbolic-ref HEAD)\" = refs/heads/topic &&
+            ! git config --local --get init.defaultBranch"
+        }
+      )
+    )
     (with "no argument"
       (with "an empty directory"
         (sandbox

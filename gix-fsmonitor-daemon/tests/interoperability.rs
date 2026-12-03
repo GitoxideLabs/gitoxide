@@ -466,12 +466,22 @@ fn native_fence_gives_useful_empty_queries_and_immediate_write_coverage() -> Tes
     // A server supplies candidates for every client index; it must not load its own index.
     std::fs::write(dir.path().join(".git/index"), "not a Git index\n")?;
     let _daemon = Daemon::start(dir.path())?;
-    let initial = client_query(dir.path(), OsStr::new(""))?;
-    let warmed = client_query(dir.path(), token(&initial)?)?;
-    assert!(
-        !warmed.ends_with(b"\0/\0"),
-        "native synchronization must produce useful incremental replies"
-    );
+    let mut baseline = client_query(dir.path(), OsStr::new(""))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let warmed = loop {
+        let reply = client_query(dir.path(), token(&baseline)?)?;
+        if !reply.ends_with(b"\0/\0") {
+            break reply;
+        }
+        // FSEvents can report creation of the daemon's cookie directories after startup.
+        assert!(
+            Instant::now() < deadline,
+            "native synchronization must produce an incremental reply after startup: {:?}",
+            gix::bstr::BStr::new(&reply)
+        );
+        baseline = reply;
+        std::thread::sleep(Duration::from_millis(10));
+    };
     assert_eq!(
         warmed.splitn(2, |byte| *byte == 0).nth(1),
         Some(&b""[..]),

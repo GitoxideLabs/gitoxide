@@ -18,11 +18,20 @@ pub use engine::Command;
 
 pub fn prepare(
     repo_dir: &std::path::Path,
+    progress: impl gix::NestedProgress,
+    err: impl std::io::Write,
+    opts: Options,
+) -> Result<Engine> {
+    prepare_with_repository(gix::discover(repo_dir)?, progress, err, opts)
+}
+
+/// Prepare the query database using a repository already opened by the caller.
+pub fn prepare_with_repository(
+    repo: gix::Repository,
     mut progress: impl gix::NestedProgress,
     err: impl std::io::Write,
     opts: Options,
 ) -> Result<Engine> {
-    let repo = gix::discover(repo_dir)?;
     let mut con = db::create(
         repo.git_dir().join("ein.query"),
         repo.refs.shared_repository_permissions,

@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gix::fsmonitor::server::{Options, ipc};
 
@@ -88,12 +88,20 @@ fn embedded_server_uses_linked_worktree_layout_and_idle_options() -> gix_error::
         ipc::query(&endpoint, ipc::Request::Message(b""))?.ends_with(b"\0/\0"),
         "clients independently locate the owned server after its repository handle is dropped"
     );
-    std::thread::sleep(Duration::from_millis(700));
-    assert!(
-        !ipc::is_running(handle.endpoint())?,
-        "repository startup forwards the configured idle timeout and releases the endpoint"
-    );
+    // An IPC status probe counts as a connection and extends the idle timeout.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !handle.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "repository startup forwards the configured idle timeout"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     handle.wait()?;
+    assert!(
+        !ipc::is_running(&endpoint)?,
+        "idle shutdown releases the linked worktree's endpoint"
+    );
 
     let handle = main.fsmonitor_server(Options::default())?;
     #[cfg(any(target_os = "macos", windows))]
