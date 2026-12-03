@@ -36,14 +36,15 @@ pub(super) fn options(repo: &crate::Repository) -> Result<Options> {
 }
 
 pub(super) fn query(repo: &crate::Repository, token: &BStr, options: Options) -> Result<Vec<u8>> {
-    let git_dir = repo.realpath(repo.git_dir())?;
-    // shortcut: remote Git directories can use a different socket location; fall back to scanning until supported.
-    gix_fsmonitor::client::daemon::query(
-        &git_dir.join("fsmonitor--daemon.ipc"),
-        token,
-        || repo.command_context().map(Err),
-        options,
-    )
+    #[cfg(feature = "fsmonitor-server")]
+    let endpoint = repo.fsmonitor_server_context()?.endpoint;
+    #[cfg(not(feature = "fsmonitor-server"))]
+    let endpoint = {
+        // shortcut: client-only builds need endpoint selection without enabling the server to support alternate sockets.
+        let git_dir = repo.realpath(repo.git_dir())?;
+        git_dir.join("fsmonitor--daemon.ipc")
+    };
+    gix_fsmonitor::client::daemon::query(&endpoint, token, || repo.command_context().map(Err), options)
 }
 
 #[cfg(test)]
