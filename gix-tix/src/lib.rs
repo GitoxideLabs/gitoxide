@@ -1574,6 +1574,7 @@ fn event_loop(
     #[cfg(feature = "blocking-network-client")]
     app.set_fetch_remote(ref_snapshot.fetch_remote.clone());
     app.commit_pane_background = commit_pane_background;
+    app.base_update_style = terminal.backend().diff_colors().base_update;
     if recovered_at_startup {
         app.leave_attention("worktree removed; using the common repository without worktree changes");
     }

@@ -1275,6 +1275,8 @@ fn draw_history(
             }
         };
         let hidden_branch_behind = app.hidden_branch_behind(row.id);
+        let hidden = app.is_row_hidden(row_index);
+        let is_behind_base = hidden && hidden_branch_behind.is_some();
         let line_width = match row_alignment {
             HistoryAlignment::None => lane
                 .chars()
@@ -1472,13 +1474,17 @@ fn draw_history(
                 frame.buffer_mut()[(x, y)].set_style(Style::default().add_modifier(Modifier::DIM));
             }
         }
-        if app.is_row_hidden(row_index) {
-            for x in body.x..body.right() {
-                frame.buffer_mut()[(x, y)]
-                    .set_fg(Color::Reset)
-                    .set_bg(Color::Reset)
-                    .set_style(Style::default().add_modifier(Modifier::DIM));
-            }
+        if hidden {
+            let style = if is_behind_base {
+                app.base_update_style
+                    .remove_modifier(Modifier::DIM | Modifier::REVERSED)
+            } else {
+                Style::new()
+                    .fg(Color::Reset)
+                    .bg(Color::Reset)
+                    .add_modifier(Modifier::DIM)
+            };
+            frame.buffer_mut().set_style(Rect::new(body.x, y, body.width, 1), style);
             if selected && let Some(area) = selection_info_area {
                 frame.render_widget(
                     Paragraph::new(selection_info.clone()).style(Style::default().remove_modifier(Modifier::REVERSED)),
@@ -1511,17 +1517,18 @@ fn draw_history(
             );
         }
         if let Some((marker, x, width)) = hidden_branch_marker {
+            let style = if is_behind_base {
+                app.base_update_style.add_modifier(Modifier::BOLD)
+            } else {
+                color(Color::LightRed)
+            };
+            let area = Rect::new(x, y, width, 1);
             frame.buffer_mut()[(x - 1, y)].set_symbol(" ");
-            frame.render_widget(
-                Paragraph::new(marker).style(color(Color::LightRed)),
-                Rect::new(x, y, width, 1),
-            );
+            frame.render_widget(Paragraph::new(marker).style(style), area);
             frame.buffer_mut()[(x + width, y)].set_symbol(" ");
-            for marker_x in x..x + width {
-                let cell = &mut frame.buffer_mut()[(marker_x, y)];
-                cell.set_fg(Color::LightRed);
-                cell.modifier.remove(Modifier::DIM | Modifier::REVERSED);
-            }
+            frame
+                .buffer_mut()
+                .set_style(area, style.remove_modifier(Modifier::DIM | Modifier::REVERSED));
         }
     }
     app.mouse_regions = mouse_regions;
@@ -11214,7 +11221,7 @@ Clippy: 1s"
     }
 
     #[test]
-    fn renders_hidden_boundary_rows_without_colors() -> Result<(), Box<dyn std::error::Error>> {
+    fn renders_hidden_boundary_rows_and_marks_available_updates() -> Result<(), Box<dyn std::error::Error>> {
         let commit = |n: u8| Commit {
             id: gix::ObjectId::Sha1([n; 20]),
             parent_ids: Default::default(),
@@ -11313,21 +11320,25 @@ Clippy: 1s"
         );
         for x in 0..terminal.backend().buffer().area.width {
             let cell = &terminal.backend().buffer()[(x, 1)];
+            assert_eq!(
+                Some(cell.bg),
+                app.base_update_style.bg,
+                "an available update tints the base row"
+            );
+            assert!(
+                !cell.modifier.intersects(Modifier::DIM | Modifier::REVERSED),
+                "the selected base keeps the update colors readable"
+            );
             if (marker..marker + 2).contains(&x) {
-                assert_eq!(cell.fg, Color::LightRed, "behind information uses its usual color");
-                assert!(!cell.modifier.contains(Modifier::DIM));
-                continue;
+                assert!(cell.modifier.contains(Modifier::BOLD), "the behind count stands out");
             }
-            if (added..added + 2).contains(&x) || (removed..removed + 2).contains(&x) {
-                assert!(
-                    !cell.modifier.contains(Modifier::DIM),
-                    "branch diff-stat remains prominent"
+            if !(added..added + 2).contains(&x) && !(removed..removed + 2).contains(&x) {
+                assert_eq!(
+                    Some(cell.fg),
+                    app.base_update_style.fg,
+                    "the base uses a readable foreground"
                 );
-                continue;
             }
-            assert_eq!(cell.fg, Color::Reset, "the hidden row has no foreground colors");
-            assert_eq!(cell.bg, Color::Reset, "the hidden row has no background colors");
-            assert!(cell.modifier.contains(Modifier::DIM), "the hidden row is dimmed");
         }
         assert_eq!(
             terminal.backend().buffer()[(8, 1)].symbol(),
@@ -11369,6 +11380,16 @@ Clippy: 1s"
             "the selected hidden base offers rebasing from actions: {:?}",
             rendered_line(&commit, 1)
         );
+
+        app.actions_expanded = false;
+        app.set_hidden_branch_updates(Default::default());
+        terminal.draw(|frame| draw(frame, &mut app, &Decorations::new()))?;
+        let line = rendered_line(&terminal, 1);
+        let hash = line.find("0202020").expect("the hidden hash is visible") as u16;
+        let cell = &terminal.backend().buffer()[(hash, 1)];
+        assert_eq!(cell.fg, Color::Reset, "an up-to-date base uses the terminal foreground");
+        assert_eq!(cell.bg, Color::Reset, "an up-to-date base uses the terminal background");
+        assert!(cell.modifier.contains(Modifier::DIM), "an up-to-date base is dimmed");
         Ok(())
     }
 
