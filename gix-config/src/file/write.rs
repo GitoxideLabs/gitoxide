@@ -27,14 +27,17 @@ impl File {
                 event.write_to_in(&self.backing, &mut out)?;
             }
 
-            if !ends_with_newline(self.frontmatter_events.as_ref(), &self.backing, nl, true)
+            let newlines = frontmatter_newlines_needed(&self.frontmatter_events, &self.backing);
+            if newlines != 0
                 && self
                     .sections
                     .values()
                     .map(|section| SectionRef::from_data(section, &self.backing))
                     .any(|section| filter(&section))
             {
-                out.write_all(nl)?;
+                for _ in 0..newlines {
+                    out.write_all(nl)?;
+                }
             }
         }
 
@@ -74,6 +77,19 @@ impl File {
     /// as it was parsed.
     pub fn write_to(&self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
         self.write_to_filter(out, |_| true)
+    }
+}
+
+pub(crate) fn frontmatter_newlines_needed(events: &[Event], backing: &[u8]) -> usize {
+    let mut tail = events.iter().rev().skip_while(|event| {
+        matches!(event, Event::Whitespace(_))
+            || matches!(event, Event::ValueDone(span) if span.as_slice_in(backing).is_empty())
+    });
+    // A continued value may end at EOF, so the next line needs its own unescaped newline.
+    match tail.next() {
+        Some(Event::Newline(_)) => usize::from(matches!(tail.next(), Some(Event::ValueNotDone(_)))),
+        Some(Event::ValueNotDone(_)) => 2,
+        _ => usize::from(!events.is_empty()),
     }
 }
 

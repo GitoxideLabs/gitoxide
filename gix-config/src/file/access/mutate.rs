@@ -4,7 +4,7 @@ use gix_parallel::OwnShared;
 
 use crate::{
     AsBStrOpt, File,
-    file::{self, IntoBStringOpt, Metadata, SectionId, SectionMut, write::ends_with_newline},
+    file::{self, IntoBStringOpt, Metadata, SectionId, SectionMut, write::frontmatter_newlines_needed},
     lookup,
     parse::{Event, FrontMatterEvents, Span, section},
 };
@@ -400,38 +400,50 @@ impl File {
         Ok(())
     }
 
-    /// Append another File to the end of ourselves, without losing any information.
+    /// Append another file, keeping its section order.
+    /// A preamble containing unsectioned keys is added before the first section to preserve their scope.
     pub fn append(&mut self, other: Self) -> Result<&mut Self> {
         self.append_or_insert(other, None)
     }
 
-    /// Append another File to the end of ourselves, without losing any information.
+    /// Like [`Self::append`], but insert sections after `insert_after` when given.
     pub(crate) fn append_or_insert(
         &mut self,
         mut other: Self,
         mut insert_after: Option<SectionId>,
     ) -> Result<&mut Self> {
-        let nl = self.detect_newline_style_smallvec();
-        let our_last_section_before_append = insert_after.or_else(|| self.section_order.last().copied());
-        let needs_separator = if other.frontmatter_events.is_empty() {
-            false
+        let postmatter_section = if other
+            .frontmatter_events
+            .iter()
+            .any(|event| matches!(event, Event::SectionValueName(_)))
+        {
+            None
         } else {
-            let lhs_ends_with_newline = match our_last_section_before_append {
+            insert_after.or_else(|| self.section_order.last().copied())
+        };
+        let separator = if let Some(first) = other.frontmatter_events.first() {
+            let lhs = match postmatter_section {
                 Some(id) => self
                     .frontmatter_post_section
                     .get(&id)
-                    .is_none_or(|events| ends_with_newline(events, &self.backing, &nl, true)),
-                None => ends_with_newline(self.frontmatter_events.as_ref(), &self.backing, &nl, true),
+                    .map_or(&[][..], |events| events.as_slice()),
+                None => self.frontmatter_events.as_slice(),
             };
-            !lhs_ends_with_newline
-                && !other
-                    .frontmatter_events
-                    .first()
-                    .is_none_or(|event| event.to_bstr_lossy_in(&other.backing).starts_with(nl.as_ref()))
+            let newlines = frontmatter_newlines_needed(lhs, &self.backing)
+                .saturating_sub(usize::from(matches!(first, Event::Newline(_))));
+            (newlines != 0)
+                .then(|| {
+                    let nl = self.detect_newline_style_smallvec();
+                    let mut separator = smallvec::SmallVec::<[u8; 4]>::new();
+                    for _ in 0..newlines {
+                        separator.extend_from_slice(&nl);
+                    }
+                    Span::append(&mut self.backing, &separator).map(Event::Newline)
+                })
+                .transpose()?
+        } else {
+            None
         };
-        let separator = needs_separator
-            .then(|| Span::append(&mut self.backing, nl.as_ref()).map(Event::Newline))
-            .transpose()?;
         other.rebase_events(self.backing.len())?;
         self.backing.extend_from_slice(&other.backing);
 
@@ -462,7 +474,7 @@ impl File {
             return Ok(self);
         }
 
-        match our_last_section_before_append {
+        match postmatter_section {
             Some(last_id) => extend_with_separator(
                 self.frontmatter_post_section.entry(last_id).or_default(),
                 separator,

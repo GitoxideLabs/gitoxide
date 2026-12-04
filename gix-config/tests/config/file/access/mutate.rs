@@ -1,4 +1,5 @@
 mod append {
+    use bstr::ByteSlice;
     use gix_config::File;
 
     use crate::TestResult;
@@ -25,6 +26,54 @@ mod append {
             "[keep]\n# after keep\n# one\n# two\n[new]\n",
             "appended comments attach after the last surviving section in file order"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn appended_unsectioned_keys_stay_at_file_scope() -> TestResult {
+        let mut config: File = "# original".parse()?;
+        config.append(
+            "[keep]
+choice = original
+[removed]
+"
+            .parse()?,
+        )?;
+        config.remove_section("removed", None).expect("present");
+        config.append("choice = other".parse()?)?;
+
+        let serialized = config.to_bstring();
+        let reloaded = File::try_from(serialized.as_bstr())?;
+        assert_eq!(
+            reloaded.raw_value("keep.choice")?,
+            "original",
+            "the unsectioned key does not override the section key after reloading"
+        );
+        assert_eq!(
+            serialized, "# original\nchoice = other\n[keep]\nchoice = original\n",
+            "the unsectioned key is preserved before the first section"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn appended_unsectioned_continuations_end_before_the_next_item() -> TestResult {
+        for input in ["choice = other\\", "choice = other\\\n"] {
+            let mut config: File = "[keep]\n".parse()?;
+            config.append(input.parse()?)?;
+            assert_eq!(
+                config.to_bstring(),
+                "choice = other\\\n\n[keep]\n",
+                "the continuation cannot consume the first section header"
+            );
+
+            config.append("another = value".parse()?)?;
+            assert_eq!(
+                config.to_bstring(),
+                "choice = other\\\n\nanother = value\n[keep]\n",
+                "the continuation cannot consume the next file-scope assignment"
+            );
+        }
         Ok(())
     }
 
