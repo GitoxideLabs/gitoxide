@@ -11,6 +11,7 @@ use crate::data::input;
 ///
 /// It is able to deal with an unknown amount of objects as it will rewrite the pack header once the entries iterator
 /// is depleted and compute the hash in one go by re-reading the whole file.
+/// It stops after yielding the first error.
 pub struct EntriesToBytesIter<I: Iterator, W, Interrupt> {
     /// An iterator for input [`input::Entry`] instances
     pub input: Peekable<I>,
@@ -23,7 +24,7 @@ pub struct EntriesToBytesIter<I: Iterator, W, Interrupt> {
     data_version: crate::data::Version,
     /// The amount of entries seen so far
     num_entries: u32,
-    /// If we are done, no additional writes will occur
+    /// Whether iteration ended after writing the trailer or encountering an error.
     is_done: bool,
     /// The kind of hash to use for the digest
     object_hash: gix_hash::Kind,
@@ -60,8 +61,7 @@ where
         }
     }
 
-    /// Returns the trailing hash over all ~ entries once done.
-    /// It's `None` if we are not yet done writing.
+    /// Returns the pack trailer after it has been written successfully.
     pub fn digest(&self) -> Option<gix_hash::ObjectId> {
         self.trailer
     }
@@ -130,7 +130,7 @@ where
     W: std::io::Read + std::io::Write + std::io::Seek,
     Interrupt: FnMut() -> bool,
 {
-    /// The amount of bytes written to `out` if `Ok` or the error `E` received from the input.
+    /// The entry written to the output or an error from reading or writing the pack.
     type Item = Result<input::Entry>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -138,32 +138,31 @@ where
             return None;
         }
 
-        match self.input.next() {
-            Some(res) => Some(match res {
-                Ok(entry) => self
-                    .next_inner(entry)
-                    .and_then(|mut entry| {
-                        if self.input.peek().is_none() {
-                            self.write_header_and_digest(Some(&mut entry)).map(|_| entry)
-                        } else {
-                            Ok(entry)
-                        }
-                    })
-                    .map_err(hash_io_error),
-                Err(err) => {
-                    self.is_done = true;
-                    Err(err)
-                }
-            }),
-            None => match self.write_header_and_digest(None) {
-                Ok(_) => None,
-                Err(err) => Some(Err(hash_io_error(err))),
-            },
+        let result = match self.input.next() {
+            Some(Ok(entry)) => self
+                .next_inner(entry)
+                .and_then(|mut entry| {
+                    if self.input.peek().is_none() {
+                        self.write_header_and_digest(Some(&mut entry))?;
+                    }
+                    Ok(Some(entry))
+                })
+                .map_err(hash_io_error),
+            Some(Err(err)) => Err(err),
+            None => self.write_header_and_digest(None).map(|()| None).map_err(hash_io_error),
+        };
+        if result.is_err() {
+            self.is_done = true;
         }
+        result.transpose()
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.input.size_hint()
+        if self.is_done {
+            (0, Some(0))
+        } else {
+            self.input.size_hint()
+        }
     }
 }
 

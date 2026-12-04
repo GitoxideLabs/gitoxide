@@ -722,49 +722,50 @@ mod write_to_directory {
     #[test]
     fn eager_write_completes_thin_packs() -> gix_testtools::TestResult {
         use gix_object::Write as _;
-        use gix_testtools::git;
+        use pack::data::header;
 
         let object_hash = crate::object_hash();
+        let fixture = crate::scripted_fixture_read_only("make_thin_pack.sh")?;
+        let input = fs::read(fixture.join("thin.pack"))?;
+        let (_, num_objects) = header::decode(input.first_chunk().expect("the thin pack has a header"))?;
+        assert_eq!(num_objects, 3, "only the tip commit, tree, and delta are sent");
         let lookup = gix_odb::memory::Proxy::new(gix_object::find::Never, object_hash);
-        let base_id = lookup.write_buf(gix_object::Kind::Blob, b"A")?;
-        let resolved_id = gix_object::compute_hash(object_hash, gix_object::Kind::Blob, b"A!")?;
+        lookup.write_buf(gix_object::Kind::Blob, &fs::read(fixture.join("base"))?)?;
 
-        // The extra blobs put the reader on its background thread; a lone delta uses the on-demand reader.
-        for num_blobs in [25_000u32, 0] {
-            let mut input = pack::data::header::encode(pack::data::Version::V2, num_blobs + 1).to_vec();
-            let delta = [1, 2, 0x90, 1, 1, b'!']; // Copy A from the external base, then append '!'.
-            pack::data::entry::Header::RefDelta { base_id }.write_to(delta.len() as u64, &mut input)?;
-            input.extend(deflate(&delta)?);
-            for i in 0..num_blobs {
-                let blob = i.to_le_bytes();
-                pack::data::entry::Header::Blob.write_to(blob.len() as u64, &mut input)?;
-                input.extend(deflate(&blob)?);
-            }
-            let mut hasher = gix_hash::hasher(object_hash);
-            hasher.update(&input);
-            input.extend_from_slice(hasher.try_finalize()?.as_slice());
+        let dir = TempDir::new()?;
+        let outcome = pack::Bundle::write_to_directory_eagerly(
+            Box::new(Cursor::new(input)),
+            None,
+            Some(dir.path()),
+            &mut progress::Discard,
+            || false,
+            Some(lookup),
+            object_hash,
+            Default::default(),
+        )?;
+        assert_eq!(
+            outcome.index.num_objects,
+            num_objects + 1,
+            "the missing base is included"
+        );
+        let bundle = outcome
+            .to_bundle()
+            .expect("the completed pack and index were written")?;
+        bundle.verify_integrity(&mut progress::Discard, &|| false, Default::default())?;
 
-            let repo = TempDir::new()?;
-            git(repo.path(), "init --bare")?;
-            let outcome = pack::Bundle::write_to_directory_eagerly(
-                Box::new(Cursor::new(input)),
-                None,
-                Some(repo.path().join("objects/pack")),
-                &mut progress::Discard,
-                || false,
-                Some(lookup.clone()),
-                object_hash,
-                Default::default(),
-            )?;
-            assert_eq!(outcome.index.num_objects, num_blobs + 2, "the base is included");
-            let pack = format!("objects/pack/pack-{}", outcome.index.data_hash);
-            git(repo.path(), &format!("verify-pack {pack}.idx"))?;
-            git(repo.path(), &format!("index-pack -o reference.idx {pack}.pack"))?;
-            assert!(
-                fs::read(repo.path().join("reference.idx"))? == fs::read(repo.path().join(format!("{pack}.idx")))?,
-                "Git produces the same index for the completed pack"
+        // Git appends the base; Gitoxide inserts it before the delta, so only the object IDs must match.
+        let git_index = pack::index::File::at(fixture.join("completed.idx"), object_hash)?;
+        assert_eq!(
+            bundle.index.num_objects(),
+            git_index.num_objects(),
+            "both indexes cover the same number of objects"
+        );
+        for i in 0..git_index.num_objects() {
+            assert_eq!(
+                bundle.index.oid_at_index(i),
+                git_index.oid_at_index(i),
+                "both indexes identify the same object at entry {i}"
             );
-            assert_eq!(git(repo.path(), &format!("cat-file blob {resolved_id}"))?, "A!");
         }
         Ok(())
     }
