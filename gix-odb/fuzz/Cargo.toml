@@ -40,6 +40,11 @@ features = ["sha1", "test-support"]
 path = "../../tests/tools"
 default-features = false
 
+[build-dependencies.gix-testtools]
+path = "../../tests/tools"
+default-features = false
+features = ["sha1", "sha256"]
+
 [workspace]
 members = ["."]
 

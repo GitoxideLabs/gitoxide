@@ -167,10 +167,17 @@ struct OdbFixtureFile {
 
 impl OdbFixtureTemplate {
     pub fn from_script() -> Result<Self> {
-        let source = gix_testtools::scripted_fixture_read_only_needs_archive("make_odb_scenarios.sh")?;
+        Self::from_directory(gix_testtools::scripted_fixture_read_only_needs_archive(
+            "make_odb_scenarios.sh",
+        )?)
+    }
+
+    /// Read an unpacked fixture directory into memory so its source can be removed before instantiation.
+    pub fn from_directory(source: impl AsRef<Path>) -> Result<Self> {
+        let source = source.as_ref();
         let mut directories = Vec::new();
         let mut files = Vec::new();
-        Self::read_directory(&source, Path::new(""), &mut directories, &mut files)?;
+        Self::read_directory(source, Path::new(""), &mut directories, &mut files)?;
         let manifest = files
             .iter()
             .find(|file| file.path == Path::new("manifest"))

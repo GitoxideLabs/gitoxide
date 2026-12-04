@@ -2,7 +2,6 @@
 
 use std::{
     collections::{BTreeMap, HashSet},
-    path::Path,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -41,12 +40,10 @@ fn trace_enabled() -> bool {
 fn fixture_template() -> &'static OdbFixtureTemplate {
     static TEMPLATE: OnceLock<OdbFixtureTemplate> = OnceLock::new();
     TEMPLATE.get_or_init(|| {
-        let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("the fuzz crate is nested in gix-odb");
-        let _cwd = gix_testtools::set_current_dir(crate_root)
-            .expect("the process can enter the gix-odb crate to locate fixture scripts");
-        OdbFixtureTemplate::from_script().expect("gix-testtools can create the ODB fixture template")
+        let archive = include_bytes!(concat!(env!("OUT_DIR"), "/make_odb_scenarios_sha256.tar"));
+        let root = gix_testtools::unpack_fixture_tar(archive.as_slice())
+            .expect("the generated fixture archive can be extracted");
+        OdbFixtureTemplate::from_directory(root.path()).expect("the embedded ODB fixture can be loaded")
     })
 }
 
@@ -185,7 +182,7 @@ impl Machine {
                 initial: slots.min(16) as u16,
             }
         };
-        let value = gix_odb::at_opts(
+        let value = match gix_odb::at_opts(
             self.fixture.objects_dir(Database::Primary),
             self.fixture.manifest.object_hash,
             Vec::new(),
@@ -198,8 +195,13 @@ impl Machine {
                 })),
                 ..Default::default()
             },
-        )
-        .expect("the VM always provides an accessible ODB with valid alternates");
+        ) {
+            Ok(value) => value,
+            Err(err) if err.to_string().contains("number_of_slots") => {
+                return Outcome::Rejected;
+            }
+            Err(err) => panic!("the VM provides an accessible ODB with valid alternates: {err}"),
+        };
         self.handles[slot] = Some(Handle {
             value,
             store_id,
