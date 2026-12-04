@@ -62,7 +62,9 @@ pub(super) mod function {
     /// - Invalid urls can't be used to obtain credential helpers as they are rejected early when creating a valid `url` here.
     /// - Parsed urls will automatically drop the port if it's the default, i.e. `http://host:80` becomes `http://host` when parsed.
     ///   This affects the prompt provided to the user, so that git will use the verbatim url, whereas we use `http://host`.
-    /// - Upper-case scheme and host will be lower-cased automatically when parsing into a url, so prompts differ compared to git.
+    /// - Upper-case schemes and upper-case HTTP/HTTPS hosts are lower-cased automatically when parsing into a url, so
+    ///   prompts can differ compared to git. Non-HTTP hosts keep their written case; URL matching folds host case like
+    ///   git does.
     /// - A **difference in prompt might affect the matching of getting existing stored credentials**, and it's a question of this being
     ///   a feature or a bug.
     // TODO: when dealing with `http.*.*` configuration, generalize this algorithm as needed and support precedence.
@@ -214,7 +216,14 @@ pub(super) mod function {
                     return false;
                 }
                 lfields.zip(rfields).all(|(pat, value)| {
-                    gix_glob::wildmatch(pat.into(), value.into(), gix_glob::wildmatch::Mode::empty())
+                    // Git folds the case of hosts in both the configured pattern and the request URL during URL
+                    // normalization before comparing them (`url_normalize_1()` in urlmatch.c), so host matching
+                    // ignores case while globs keep their meaning.
+                    gix_glob::wildmatch(
+                        pat.to_ascii_lowercase().as_str().into(),
+                        value.to_ascii_lowercase().as_str().into(),
+                        gix_glob::wildmatch::Mode::empty(),
+                    )
                 })
             }
             (None, None) => true,
