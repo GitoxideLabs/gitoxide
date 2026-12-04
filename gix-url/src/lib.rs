@@ -192,7 +192,8 @@ pub struct Url {
     ///
     /// Brackets around parsed hosts are preserved. Serialization adds brackets to unbracketed colon-containing hosts
     /// when needed to disambiguate a port or scoped IPv6 address.
-    /// DNS-like ASCII hosts are lowercased. Non-HTTP hosts are percent-decoded for Git compatibility, while HTTP and
+    /// DNS-like ASCII hosts are lowercased for HTTP and HTTPS. Non-HTTP hosts are percent-decoded and keep the case
+    /// they were written in, matching Git which passes the host to transports like ssh verbatim, while HTTP and
     /// HTTPS host escapes remain encoded. Use [`Self::host_unbracketed()`] when a bare host is needed for
     /// socket address resolution.
     pub host: Option<String>,

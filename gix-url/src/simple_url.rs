@@ -9,7 +9,7 @@ pub(crate) struct ParsedUrl {
     pub scheme: String,
     pub username: Option<String>, // An empty username still denotes explicit userinfo.
     pub password: Option<String>, // Owned to allow percent-decoding
-    pub host: Option<String>,     // Owned to allow normalization to lowercase
+    pub host: Option<String>,     // Owned to allow case-preserving normalization and percent-decoding
     pub port: Option<u16>,
     pub path: String, // Owned to allow percent-decoding
     /// The original path when it contains percent escapes, allowing lossless serialization.
@@ -317,17 +317,13 @@ impl ParsedUrl {
         })
     }
 
-    /// Decode percent escapes before normalizing DNS-like hostnames for Git-compatible, non-HTTP authorities.
+    /// Decode percent escapes before keeping the host exactly as written for Git-compatible, non-HTTP authorities.
     ///
-    /// This is separate from [`Self::normalize_http_hostname`] because Git passes the decoded host to transports, whereas
-    /// HTTP and HTTPS retain escaped host spelling and apply stricter hostname validation.
+    /// This is separate from [`Self::normalize_http_hostname`] because Git hands the host to transports like ssh
+    /// verbatim, including its case, whereas HTTP and HTTPS lowercase DNS-like hostnames, retain escaped host
+    /// spelling and apply stricter hostname validation.
     fn normalize_git_hostname(host: &str) -> Result<String> {
-        let host = percent_decode(host)?;
-        Ok(if Self::is_normalizable_hostname(&host) {
-            host.to_ascii_lowercase()
-        } else {
-            host
-        })
+        percent_decode(host)
     }
 }
 
