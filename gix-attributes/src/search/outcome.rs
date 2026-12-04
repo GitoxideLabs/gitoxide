@@ -75,14 +75,15 @@ impl Outcome {
         });
     }
 
-    /// A performance optimization which allows results from this instance to be efficiently copied over to `dest`.
-    /// For this to work, `collection` must be the one used to initialize our state, and `dest` should not have been initialized
-    /// with any meaningful collection initially, i.e. be empty the first time this method is called.
+    /// Copy saved matches to `dest` using the current metadata from `collection`.
     ///
-    /// Note that it's safe to call it multiple times, so that it can be called after this instance was used to store a search result.
+    /// Use the collection from the original search, which may have grown since then. Start with a destination
+    /// without stored search results. It can be reused for subsequent copies from this outcome.
     pub fn copy_into(&self, collection: &MetadataCollection, dest: &mut Self) {
         dest.initialize(collection);
-        dest.matches_by_id.clone_from(&self.matches_by_id);
+        for (dest_slot, saved_slot) in dest.matches_by_id.iter_mut().zip(&self.matches_by_id) {
+            dest_slot.r#match.clone_from(&saved_slot.r#match);
+        }
         if dest.patterns.len() != self.patterns.len() {
             dest.patterns = self.patterns.clone();
         }

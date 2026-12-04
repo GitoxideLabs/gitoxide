@@ -272,6 +272,35 @@ fn given_attributes_are_made_available_in_given_order() -> gix_testtools::TestRe
 }
 
 #[test]
+fn copied_outcome_can_be_reinitialized_after_collection_grows() -> gix_testtools::TestResult {
+    let (group, mut collection, base, _) = baseline::user_attributes("basics")?;
+    let mut saved = Outcome::default();
+    saved.initialize(&collection);
+    assert!(
+        group.pattern_matching_relative_path("global".into(), Case::Sensitive, None, &mut saved),
+        "the original search result has a match"
+    );
+
+    let group = gix_attributes::Search::new_globals([base.join(".gitattributes")], &mut Vec::new(), &mut collection)?;
+    let mut copied = Outcome::default();
+    saved.copy_into(&collection, &mut copied);
+    assert_eq!(
+        copied.iter().collect::<Vec<_>>(),
+        saved.iter().collect::<Vec<_>>(),
+        "copying preserves the original matches"
+    );
+
+    copied.initialize(&collection);
+    group.pattern_matching_relative_path("recursive".into(), Case::Sensitive, None, &mut copied);
+    assert_eq!(
+        copied.iter().map(|m| m.assignment.to_string()).collect::<Vec<_>>(),
+        ["test-double-star-slash"],
+        "the copied outcome can match an attribute added after the original search"
+    );
+    Ok(())
+}
+
+#[test]
 fn macro_attributes_expand_only_when_macro_is_set() -> gix_testtools::TestResult {
     assert_baseline("macro-expansion")?;
     Ok(())
