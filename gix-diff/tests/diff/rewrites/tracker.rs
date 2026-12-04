@@ -276,9 +276,16 @@ fn unavailable_empty_ids_respect_track_empty_and_missing_resources() -> TestResu
                         );
                         if let Some(source) = source {
                             assert_eq!(source.kind, SourceKind::Rename, "content establishes a rename: {case}");
-                            assert_eq!(source.location, old_path, "{case}");
-                            assert_eq!(destination.location, new_path, "{case}");
-                            assert_eq!(source.similarity.map(Similarity::fraction), expected, "{case}");
+                            assert_eq!(source.location, old_path, "the rename source is the deleted path: {case}");
+                            assert_eq!(
+                                destination.location, new_path,
+                                "the rename destination is the added path: {case}"
+                            );
+                            assert_eq!(
+                                source.similarity.map(Similarity::fraction),
+                                expected,
+                                "two empty files match perfectly; an empty and a nonempty file have zero similarity: {case}"
+                            );
                         }
                         emitted += 1;
                         std::ops::ControlFlow::Continue(())
