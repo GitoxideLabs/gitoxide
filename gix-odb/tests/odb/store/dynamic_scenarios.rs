@@ -543,69 +543,71 @@ fn a_midx_rewrite_does_not_reuse_a_stable_standalone_pack_id() -> Result {
 }
 
 #[test]
-fn stable_clones_share_locations_discovered_after_cloning() -> Result {
-    use gix_pack::Find;
+fn pack_generation_copies_entries_retained_by_the_counting_clone() -> Result {
+    use gix_pack::data::output::{count::objects, entry};
+    use gix_parallel::Finalize as _;
+    use gix_utils::progress::Discard;
 
     for use_multi_index in [false, true] {
-        for use_find in [false, true] {
-            let mut fixture = OdbFixture::from_script()?;
-            fixture.install_pack(Database::Primary, Pack::A)?;
-            if use_multi_index {
-                fixture.write_multi_index(Database::Primary, &[Pack::A])?;
-            }
-            let mut parent = open(&fixture, 4)?.into_arc()?;
-            parent.prevent_pack_unload();
-            let sibling = parent.clone();
-            let producer = parent.clone();
-            let object_id = fixture.manifest.pack(Pack::A).object_ids[0];
-            let location = std::thread::spawn(move || {
-                let mut buffer = Vec::new();
-                if use_find {
-                    Find::try_find(&producer, &object_id, &mut buffer)
-                        .expect("the clone reads a packed object")
-                        .expect("the fixture object is present")
-                        .1
-                } else {
-                    producer
-                        .location_by_oid(&object_id, &mut buffer)
-                        .expect("the clone locates a packed object")
-                }
-                .expect("the clone obtains a pack location")
-            })
-            .join()
-            .expect("the producing clone does not panic");
-
-            for remove_pack in [false, true] {
-                if remove_pack {
-                    fixture.remove(Database::Primary, Pack::A, Component::Pack)?;
-                    fixture.remove(Database::Primary, Pack::A, Component::Index)?;
-                    if use_multi_index {
-                        fixture.remove_multi_index(Database::Primary)?;
-                    }
-                }
-                for consumer in [&parent, &sibling] {
-                    if remove_pack {
-                        assert!(
-                            consumer
-                                .location_by_oid(&fixture.manifest.missing_id(), &mut Vec::new())?
-                                .is_none(),
-                            "a miss refreshes the consumer after maintenance"
-                        );
-                    }
-                    assert!(
-                        consumer.entry_by_location(&location).is_some(),
-                        "an existing clone retains locations discovered by another, even after maintenance"
-                    );
-                    assert!(
-                        consumer
-                            .pack_offsets_and_oid(location.pack_id)?
-                            .expect("the retained index is shared too")
-                            .contains(&(location.pack_offset, object_id)),
-                        "the shared index maps the retained entry back to its object"
-                    );
-                }
-            }
+        let mut fixture = OdbFixture::from_script()?;
+        fixture.install_pack(Database::Primary, Pack::A)?;
+        if use_multi_index {
+            fixture.write_multi_index(Database::Primary, &[Pack::A])?;
         }
+        let store = std::sync::Arc::new(gix_odb::Store::at_opts(
+            fixture.objects_dir(Database::Primary),
+            fixture.manifest.object_hash,
+            &mut std::iter::empty(),
+            gix_odb::store::init::Options {
+                use_multi_pack_index: use_multi_index,
+                ..Default::default()
+            },
+        )?);
+        let mut writer = store.to_cache_arc();
+        writer.prevent_pack_unload();
+        let object_id = fixture.manifest.pack(Pack::A).object_ids[0];
+        let (counts, _) = objects(
+            writer.clone(),
+            Box::new(std::iter::once(Ok(object_id))),
+            &Discard,
+            &|| false,
+            objects::Options {
+                thread_limit: Some(1),
+                ..Default::default()
+            },
+        )?;
+
+        fixture.remove_pack(Database::Primary, Pack::A)?;
+        if use_multi_index {
+            fixture.remove_multi_index(Database::Primary)?;
+        }
+        let mut buffer = Vec::new();
+        assert!(
+            writer.try_find(&fixture.manifest.missing_id(), &mut buffer)?.is_none(),
+            "a miss refreshes the writer after maintenance"
+        );
+        assert!(
+            writer.try_find(&object_id, &mut buffer)?.is_none(),
+            "the source object is no longer visible to normal lookups"
+        );
+
+        let mut entries = entry::iter_from_counts(
+            counts,
+            writer,
+            Box::new(Discard),
+            entry::iter_from_counts::Options {
+                thread_limit: Some(1),
+                ..Default::default()
+            },
+        )?;
+        for chunk in entries.by_ref() {
+            chunk?;
+        }
+        assert_eq!(
+            entries.finalize()?.objects_copied_from_pack,
+            1,
+            "the writer copies the entry from the pack retained by the counting clone: multi={use_multi_index}"
+        );
     }
     Ok(())
 }
