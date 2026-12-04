@@ -2,6 +2,7 @@ use std::io;
 use std::str::FromStr;
 
 use gix_error::{OptionExt, Result};
+use jiff::{ZonedDateTime, civil::Date, tz::TimeZone};
 
 use crate::Time;
 
@@ -73,6 +74,18 @@ impl FromStr for Time {
     fn from_str(s: &str) -> Result<Self> {
         crate::parse_header(s).ok_or_raise(|| gix_error::validation("invalid time").with_input(s.as_bytes()))
     }
+}
+
+fn resolve_date_only(date: Date, now: Option<&ZonedDateTime>) -> std::result::Result<Time, jiff::Error> {
+    let zoned = if let Some(now) = now {
+        let clock = now.time();
+        // Drop fractions before conversion: timestamp seconds truncate toward zero before the epoch.
+        date.at(clock.hour(), clock.minute(), clock.second(), 0)
+            .to_zoned_datetime(now.time_zone().clone())
+    } else {
+        date.to_zoned_datetime(TimeZone::UTC)
+    }?;
+    Ok(Time::new(zoned.timestamp().as_second(), zoned.offset().seconds()))
 }
 
 pub(crate) mod function;

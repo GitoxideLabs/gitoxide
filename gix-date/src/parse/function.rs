@@ -1,13 +1,13 @@
 use gix_error::{Result, validation};
 use std::str::FromStr;
 
-use jiff::{ZonedDateTime, civil::Date, fmt::rfc2822, tz::TimeZone};
+use jiff::{ZonedDateTime, civil::Date, fmt::rfc2822};
 
-use crate::parse::git::{normalize_named_timezone, parse_git_date_format};
+use crate::parse::git::{normalize_named_timezone, parse_git_date_format, parse_numeric_date};
 use crate::parse::raw::parse_raw;
 use crate::{
     OffsetInSeconds, SecondsSinceUnixEpoch, Time,
-    parse::relative,
+    parse::{relative, resolve_date_only},
     time::format::{DEFAULT, GITOXIDE, ISO8601, ISO8601_STRICT, SHORT},
 };
 use gix_error::{ResultExt, bail};
@@ -24,8 +24,8 @@ use gix_error::{ResultExt, bail};
 /// *   `1950-12-31`
 /// *   `2024-12-31`
 ///
-/// With `now`, a short date keeps its local clock and timezone. Without a reference,
-/// it resolves to midnight UTC.
+/// With `now`, a short date keeps its local clock to whole seconds and its timezone.
+/// Without a reference, it resolves to midnight UTC.
 /// Intentional difference: use the target date's timezone rules instead of Git's reference
 /// daylight-saving flag, which can shift the requested clock across DST boundaries and historical eras.
 /// Ambiguous clocks use the earlier occurrence; nonexistent clocks move forward across the gap.
@@ -64,7 +64,7 @@ use gix_error::{ResultExt, bail};
 /// *   `1970-01-01 00:00:00 -0500`
 ///
 /// Numeric dates with slashes (`02/14/2008`, `2008/02/14`) or dots (`14.02.2008`,
-/// `2008.02.14`) are also accepted when followed by a time. Slashes prefer month/day
+/// `2008.02.14`) are also accepted, with or without a time. Slashes prefer month/day
 /// and dots prefer day/month when the year is last. Short years such as `08` in
 /// `02/14/08` use the same complete 70 pivot as textual dates. Four-digit years retain their literal value.
 ///
@@ -89,7 +89,8 @@ use gix_error::{ResultExt, bail};
 ///
 /// Slash- and dot-separated dates require nonempty ASCII digits after a clock's decimal point;
 /// these fractional seconds are discarded while preserving the explicit offset.
-/// Without a clock, slash- and dot-separated dates are rejected rather than guessed as relative fields.
+/// Without a clock, slash- and dot-separated dates fill the clock from `now` like SHORT dates,
+/// or resolve to midnight UTC without a reference; they are never guessed as relative fields.
 /// Unsupported annotations on numeric dates are also rejected before relative guessing.
 ///
 /// ### 5. ISO8601_STRICT Format
@@ -211,16 +212,12 @@ pub fn parse(input: &str, now: Option<ZonedDateTime>) -> Result<Time> {
             return Ok(Time::new(seconds, 0));
         }
     }
-    Ok(if let Ok(date) = Date::strptime(SHORT.0, input) {
-        let val = if let Some(now) = now.as_ref() {
-            let clock = now.time();
-            date.at(clock.hour(), clock.minute(), clock.second(), clock.subsec_nanosecond())
-                .to_zoned_datetime(now.time_zone().clone())
-        } else {
-            date.to_zoned_datetime(TimeZone::UTC)
-        }
-        .or_raise(|| validation("Timezone conversion failed").with_input(original_input.as_bytes()))?;
-        Time::new(val.timestamp().as_second(), val.offset().seconds())
+    let date_only = Date::strptime(SHORT.0, input)
+        .ok()
+        .or_else(|| parse_numeric_date(input));
+    Ok(if let Some(date) = date_only {
+        resolve_date_only(date, now.as_ref())
+            .or_raise(|| validation("Timezone conversion failed").with_input(original_input.as_bytes()))?
     } else if let Ok(val) = rfc2822_relaxed(absolute_input) {
         Time::new(val.timestamp().as_second(), val.offset().seconds())
     } else if let Some(val) = iso8601_relaxed(absolute_input) {

@@ -65,9 +65,9 @@ function baseline_relative() {
 # ============================================================================
 # Tests from https://github.com/git/git/blob/master/t/t0006-date.sh
 
-# A date without a clock retains the current local time. Use the fixed-now helper
-# to make Git's fallback into approxidate reproducible.
-for date in 2008-12-01 2009-12-01 1979-02-26; do
+# A date without a clock retains the current local time, including dotted and slashed
+# numeric dates. Use the fixed-now helper to make Git's approxidate fallback reproducible.
+for date in 2008-12-01 2009-12-01 1979-02-26 2005.04.07 14.02.2008 02/14/2008 02/14/08; do
     baseline_relative "$date" '' 1251660000
 done
 
@@ -734,12 +734,15 @@ baseline_relative '1 hour FROM NOW' 'GIX_REJECT' 1251660000
 baseline 'Feb 14 2008 0:30 PM -0500' 'GIX_REJECT'
 baseline 'Feb 14 2008 13:30 PM -0500' 'GIX_REJECT'
 
-# Numeric short dates and annotated ISO dates remain unsupported formats, not correctness
-# extensions. Reject them rather than guess unrelated calendar fields or lose an offset.
-# See delimited_numeric_dates_are_not_guessed_as_separate_fields and annotated_iso_dates_do_not_reach_relative_guessing.
-baseline_relative '02/14/2008' 'GIX_REJECT' 1251660000
+# Reject unsupported annotated ISO dates rather than guess unrelated calendar fields or lose
+# an offset. See annotated_iso_dates_do_not_reach_relative_guessing.
 baseline_relative '2008-02-14 20:30:45 -0500 (EST)' 'GIX_REJECT' 1251660000
 
 # Intentional reference-free short-date behavior: choose deterministic midnight UTC,
-# instead of acquiring the process's current clock. See parse::short.
+# instead of acquiring the process's current clock. See parse::short and
+# numeric_dates::date_only_dotted_and_slashed_dates_parse_like_git.
 baseline '1979-02-26' 'GIX_VALUE:288835200'
+baseline '2005.04.07' 'GIX_VALUE:1112832000' # April 7, 2005
+for date in 14.02.2008 02/14/2008 02/14/08; do
+    baseline "$date" 'GIX_VALUE:1202947200' # February 14, 2008
+done

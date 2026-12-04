@@ -43,14 +43,14 @@ fn named_timezone_hours(name: &str) -> Option<i32> {
 
 /// Parse Git-style flexible date formats that aren't covered by standard strptime:
 /// - Complete textual dates: `February 14th, 2008 20:30:45 -0500`
-/// - Numeric dates with dots or slashes: `2008.02.14`, `14.02.2008`, `02/14/2008`, `02/14/08`
+/// - Numeric dates with dots or slashes and a clock: `2008.02.14 20:30:45`, `02/14/08 20:30:45`
 /// - Compact ISO8601: `20080214T203045`, `20080214T20:30:45`, `20080214T2030`, `20080214T20`
 /// - Z suffix for UTC: `1970-01-01 00:00:00 Z`
 /// - 2-digit hour offset: `2008-02-14 20:30:45 -05`
 /// - Colon-separated offset: `2008-02-14 20:30:45 -05:00`
 /// - Subsecond precision (ignored): `20080214T203045.019-04:00`
 pub fn parse_git_date_format(input: &str, now: Option<&ZonedDateTime>) -> Option<Time> {
-    parse_numeric_date(input, now)
+    parse_numeric_date_with_clock(input, now)
         .or_else(|| parse_textual_date(input, now))
         .or_else(|| parse_compact_iso8601(input, now))
         .or_else(|| parse_flexible_iso8601(input, now))
@@ -278,11 +278,19 @@ fn parse_textual_offset(zone: &str) -> Option<i32> {
     parse_flexible_offset(zone)
 }
 
-/// Normalize numeric dates using Git's separator-dependent month/day preference.
-fn parse_numeric_date(input: &str, now: Option<&ZonedDateTime>) -> Option<Time> {
+fn parse_numeric_date_with_clock(input: &str, now: Option<&ZonedDateTime>) -> Option<Time> {
     let (date, rest) = input.trim().split_once(char::is_whitespace)?;
+    let date = parse_numeric_date(date)?;
+    parse_flexible_iso8601(&format!("{date} {rest}"), now)
+}
+
+/// Parse a dotted or slashed calendar date using Git's separator-dependent month/day preference.
+pub(super) fn parse_numeric_date(date: &str) -> Option<Date> {
     let (first, _) = date.split_once(['.', '/'])?;
     let (_, last) = date.rsplit_once(['.', '/'])?;
+    if date.contains(char::is_whitespace) {
+        return None;
+    }
     let formats = match (date.contains('/'), first.len() == 4, last.len() == 4) {
         (true, true, _) => Some(["%Y/%m/%d", "%Y/%d/%m"]),
         (false, true, _) => Some(["%Y.%m.%d", "%Y.%d.%m"]),
@@ -291,11 +299,10 @@ fn parse_numeric_date(input: &str, now: Option<&ZonedDateTime>) -> Option<Time> 
         _ => None,
     };
     // Preserve literal four-digit years, including Jiff's wider range, before expanding short years.
-    let date = match formats {
-        Some(formats) => formats.iter().find_map(|fmt| Date::strptime(fmt, date).ok())?,
-        None => parse_numeric_date_with_short_year(date)?,
-    };
-    parse_flexible_iso8601(&format!("{date} {rest}"), now)
+    match formats {
+        Some(formats) => formats.iter().find_map(|fmt| Date::strptime(fmt, date).ok()),
+        None => parse_numeric_date_with_short_year(date),
+    }
 }
 
 fn parse_numeric_date_with_short_year(date: &str) -> Option<Date> {

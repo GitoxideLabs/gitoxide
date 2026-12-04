@@ -59,6 +59,23 @@ fn parse_errors_retain_original_input() -> TestResult {
 }
 
 #[test]
+fn date_only_conversion_errors_retain_their_cause() {
+    for input in ["9999-12-31", " 9999.12.31 ", "12/31/9999"] {
+        let err =
+            gix_date::parse(input, None).expect_err("midnight UTC on this date is outside Jiff's timestamp range");
+        assert!(
+            err.downcast_any_ref::<jiff::Error>().is_some(),
+            "{input:?}: retain the range error for a recognized date: {err:?}"
+        );
+        assert_eq!(
+            err.metadata().next().and_then(|values| values.get("input")),
+            Some(&gix_error::MetadataValue::Bytes(input.as_bytes().into())),
+            "a conversion error retains the original input, including padding"
+        );
+    }
+}
+
+#[test]
 fn named_timezones_do_not_change_relative_or_raw_inputs() -> TestResult {
     let now = jiff::Timestamp::from_second(1_251_660_000)?.to_zoned_datetime(jiff::tz::TimeZone::UTC);
     for reference in [None, Some(now)] {
@@ -95,6 +112,14 @@ fn short() -> gix_testtools::Result {
         },
         "without a reference, a short date continues to use UTC midnight"
     );
+    let fractional_reference: gix_date::ZonedDateTime = "2009-08-30T23:59:59.5[UTC]".parse()?;
+    for input in ["1969.12.31", "12/31/1969", "1969-12-31"] {
+        assert_eq!(
+            gix_date::parse(input, Some(fractional_reference.clone()))?,
+            Time::new(-1, 0),
+            "{input}: a fractional reference must not advance the requested date to January 1, 1970"
+        );
+    }
     Ok(())
 }
 
@@ -718,6 +743,43 @@ mod numeric_dates {
     }
 
     #[test]
+    fn date_only_dotted_and_slashed_dates_parse_like_git() {
+        for (date, seconds) in [
+            ("2005.04.07", 1112832000),
+            ("14.02.2008", 1202947200),
+            ("02/14/2008", 1202947200),
+            ("02/14/08", 1202947200),
+        ] {
+            assert_eq!(
+                gix_date::parse(date, None).expect("date-only numeric dates are supported like Git"),
+                Time::new(seconds, 0),
+                "{date}: without a reference time the clock defaults to midnight UTC, like ISO date-only dates"
+            );
+        }
+        let now: jiff::ZonedDateTime = "2009-08-30T19:20:00[UTC]"
+            .parse()
+            .expect("the hard-coded reference time is a valid UTC datetime");
+        for (date, seconds) in [
+            ("2005.04.07", 1112832000 + 69600),
+            ("14.02.2008", 1202947200 + 69600),
+            ("02/14/2008", 1202947200 + 69600),
+            ("02/14/08", 1202947200 + 69600),
+        ] {
+            assert_eq!(
+                gix_date::parse(date, Some(now.clone())).expect("a reference time fills the clock like Git"),
+                Time::new(seconds, 0),
+                "{date}: the clock comes from `now` while the date stays on the input"
+            );
+        }
+        // Control: a dotted date with a time part keeps its explicit clock and offset.
+        assert_eq!(
+            gix_date::parse("2008.02.14 20:30:45 -0500", None).expect("complete dates keep their existing parse"),
+            Time::new(1203039045, -18000),
+            "a dotted date with a time part is unchanged"
+        );
+    }
+
+    #[test]
     fn unsupported_years_and_malformed_dates_are_rejected() {
         for date in [
             "02/14/100",
@@ -737,10 +799,6 @@ mod numeric_dates {
                 "{input}: short-year support does not guess individual tokens or normalize invalid calendar dates"
             );
         }
-        assert!(
-            gix_date::parse("02/14/08", None).is_err(),
-            "a numeric date without a clock does not acquire one from the current time"
-        );
         for clock in ["20:30:45:garbage", "20:30:45:00", "20:30:45:", "20:", "20::30"] {
             for date in ["02/14/08", "20080214T", "2008-02-14"] {
                 let input = format!("{date} {clock} -0500");

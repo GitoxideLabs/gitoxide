@@ -37,9 +37,27 @@ fn punctuation_between_relative_counts_and_units() -> gix_testtools::TestResult 
 }
 
 #[test]
-fn delimited_numeric_dates_are_not_guessed_as_separate_fields() -> gix_testtools::TestResult {
+fn delimited_numeric_dates_are_absolute_not_relative_guesses() -> gix_testtools::TestResult {
     let now = jiff::Timestamp::from_second(1_251_660_000)?.to_zoned_datetime(TimeZone::UTC);
-    for input in ["02/14/2008", "2008/02/14", "14.02.2008", "02/14/08", "02/30/2008"] {
+    // Like Git, a date-only numeric date fills the clock from `now`, or uses midnight UTC without one.
+    for (input, midnight) in [
+        ("02/14/2008", 1_202_947_200),
+        ("2008/02/14", 1_202_947_200),
+        ("14.02.2008", 1_202_947_200),
+        ("02/14/08", 1_202_947_200),
+    ] {
+        assert_eq!(
+            gix_date::parse(input, None)?,
+            gix_date::Time::new(midnight, 0),
+            "{input}: without a reference the clock defaults to midnight UTC, like ISO date-only dates"
+        );
+        assert_eq!(
+            gix_date::parse(input, Some(now.clone()))?,
+            gix_date::Time::new(midnight + 69_600, 0),
+            "{input}: like Git, the missing clock is filled from the current time"
+        );
+    }
+    for input in ["02/30/2008"] {
         for reference in [None, Some(now.clone())] {
             assert!(
                 gix_date::parse(input, reference).is_err(),
