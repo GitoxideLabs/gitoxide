@@ -189,6 +189,15 @@ fn https_with_ipv6_user_and_port() -> gix_testtools::TestResult {
 }
 
 #[test]
+fn mixed_case_ipv6_host_is_lowercased_like_git_http() -> gix_testtools::TestResult {
+    assert_url(
+        "http://[2001:DB8::A]/repo",
+        url(Scheme::Http, None, "[2001:db8::a]", None, b"/repo"),
+    )?;
+    Ok(())
+}
+
+#[test]
 fn percent_encoded_path() -> gix_testtools::TestResult {
     let url = gix_url::parse("https://example.com/path/with%20spaces/file")?;
     assert_eq!(url.path, "/path/with spaces/file", "paths are now decoded");

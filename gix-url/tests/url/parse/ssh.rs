@@ -426,6 +426,24 @@ fn ipv6_full_address() -> gix_testtools::TestResult {
 }
 
 #[test]
+fn mixed_case_ipv6_host_is_kept_like_git() -> gix_testtools::TestResult {
+    assert_ipv6_url_roundtrip(
+        "ssh://[2001:DB8::A]/repo",
+        url(Scheme::Ssh, None, "[2001:DB8::A]", None, b"/repo"),
+        "2001:DB8::A",
+    )
+}
+
+#[test]
+fn mixed_case_ipv6_host_with_port_is_kept_like_git() -> gix_testtools::TestResult {
+    assert_ipv6_url_roundtrip(
+        "ssh://[2001:DB8::A]:2222/repo",
+        url(Scheme::Ssh, None, "[2001:DB8::A]", 2222, b"/repo"),
+        "2001:DB8::A",
+    )
+}
+
+#[test]
 fn scoped_ipv6_address() -> gix_testtools::TestResult {
     for (input, bare_host, serialized) in [
         (
