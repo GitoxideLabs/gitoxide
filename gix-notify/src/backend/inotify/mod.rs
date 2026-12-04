@@ -17,7 +17,7 @@ use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
 
 use crate::{Event, EventKind, Fence, Loss, PathKind, SynchronizeError, Watch, queue};
 
-mod mounts;
+pub(super) mod mounts;
 
 type Reply<T> = SyncSender<std::result::Result<T, SynchronizeError>>;
 
