@@ -15,6 +15,7 @@ impl File {
 
     /// Stream ourselves to the given `out` in order to reproduce this file mostly losslessly
     /// as it was parsed, while writing only sections for which `filter` returns true.
+    /// Insert line endings as needed to preserve section boundaries.
     pub fn write_to_filter(
         &self,
         mut out: &mut dyn std::io::Write,
@@ -27,7 +28,7 @@ impl File {
                 event.write_to_in(&self.backing, &mut out)?;
             }
 
-            let newlines = frontmatter_newlines_needed(&self.frontmatter_events, &self.backing);
+            let newlines = newlines_needed(&self.frontmatter_events, &self.backing);
             if newlines != 0
                 && self
                     .sections
@@ -41,32 +42,36 @@ impl File {
             }
         }
 
-        let mut prev_section_ended_with_newline = true;
+        let mut ended_with_newline = true;
+        let mut needs_separator = false;
         for section_id in &self.section_order {
-            if !prev_section_ended_with_newline {
-                out.write_all(nl)?;
-            }
             let section_data = self.sections.get(section_id).expect("known section-id");
             let section = SectionRef::from_data(section_data, &self.backing);
             if !filter(&section) {
                 continue;
             }
+            if needs_separator {
+                out.write_all(nl)?;
+            }
             section.write_to(&mut *out)?;
 
-            prev_section_ended_with_newline = ends_with_newline(section_data.body.0.as_ref(), &self.backing, nl, false);
+            let body = section_data.body.0.as_ref();
+            ended_with_newline = ends_with_newline(body, &self.backing, nl, false);
+            // An escaped newline can end the file, but the next header or comment needs an unescaped one.
+            needs_separator = !ended_with_newline || newlines_needed(body, &self.backing) != 0;
             if let Some(post_matter) = self.frontmatter_post_section.get(section_id) {
-                if !prev_section_ended_with_newline {
+                if needs_separator {
                     out.write_all(nl)?;
                 }
                 for event in post_matter {
                     event.write_to_in(&self.backing, &mut out)?;
                 }
-                prev_section_ended_with_newline =
-                    ends_with_newline(post_matter, &self.backing, nl, prev_section_ended_with_newline);
+                ended_with_newline = ends_with_newline(post_matter, &self.backing, nl, ended_with_newline);
+                needs_separator = !ended_with_newline;
             }
         }
 
-        if !prev_section_ended_with_newline {
+        if !ended_with_newline {
             out.write_all(nl)?;
         }
 
@@ -80,7 +85,8 @@ impl File {
     }
 }
 
-pub(crate) fn frontmatter_newlines_needed(events: &[Event], backing: &[u8]) -> usize {
+/// Count the newlines to append to these events before writing another item.
+pub(crate) fn newlines_needed(events: &[Event], backing: &[u8]) -> usize {
     let mut tail = events.iter().rev().skip_while(|event| {
         matches!(event, Event::Whitespace(_))
             || matches!(event, Event::ValueDone(span) if span.as_slice_in(backing).is_empty())

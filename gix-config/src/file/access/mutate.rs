@@ -4,7 +4,7 @@ use gix_parallel::OwnShared;
 
 use crate::{
     AsBStrOpt, File,
-    file::{self, IntoBStringOpt, Metadata, SectionId, SectionMut, write::frontmatter_newlines_needed},
+    file::{self, IntoBStringOpt, Metadata, SectionId, SectionMut, write::newlines_needed},
     lookup,
     parse::{Event, FrontMatterEvents, Span, section},
 };
@@ -431,8 +431,8 @@ impl File {
                     .map_or(&[][..], |events| events.as_slice()),
                 None => self.frontmatter_events.as_slice(),
             };
-            let newlines = frontmatter_newlines_needed(lhs, &self.backing)
-                .saturating_sub(usize::from(matches!(first, Event::Newline(_))));
+            let newlines =
+                newlines_needed(lhs, &self.backing).saturating_sub(usize::from(matches!(first, Event::Newline(_))));
             (newlines != 0)
                 .then(|| {
                     let nl = self.detect_newline_style_smallvec();
