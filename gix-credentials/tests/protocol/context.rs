@@ -278,6 +278,7 @@ mod to_url {
             ("https", "exa%20mple.example:8443", "exa%20mple.example:8443"),
             ("ssh", "[fe80::1%eth0]:8443", "[fe80::1%25eth0]:8443"),
             ("ssh", "exa%mple.example:8443", "exa%25mple.example:8443"),
+            ("ssh", "Build_Box.example:8443", "Build_Box.example:8443"),
             (
                 "https",
                 "trusted.example/path@evil.example",

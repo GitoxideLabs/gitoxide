@@ -21,6 +21,8 @@ pub struct Program {
     child: Option<std::process::Child>,
 }
 
+pub mod config;
+
 ///
 pub mod helper;
 

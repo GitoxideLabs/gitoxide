@@ -2,7 +2,8 @@
 //!
 //! This normalizes raw URL bytes for comparison, not transport dispatch. In particular, scheme case
 //! is insignificant here, and the authority must be checked before decoding any host escapes.
-//! Use [crate::parse()] instead to interpret a Git remote location.
+//! Use [crate::parse()] instead to interpret a Git remote location. Config traversal, including
+//! deciding whether and how to rank matches or apply fallbacks, is the caller's responsibility.
 
 use bstr::{BString, ByteSlice};
 use gix_error::{OptionExt, Result, bail, ensure, validation};
@@ -22,6 +23,21 @@ pub struct Url {
 #[derive(Debug, Clone)]
 pub struct Pattern(Url);
 
+/// The specificity of a successful URL pattern match, ordered from least to most specific.
+///
+/// Git compares the normalized pattern's host length in bytes first (counting each `*` as one
+/// byte), then the path match length in bytes (including the final slash, even if implicit),
+/// and finally whether the pattern specified a matching username.
+///
+/// With Git's default configuration selection, prefer the later entry on equal scores.
+/// Unscoped entries rank below any successful scoped match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MatchScore {
+    host_len: usize,
+    path_match_len: usize,
+    user_matched: bool,
+}
+
 impl Url {
     /// Normalize `input` for matching. It must contain `://` and a literal, unescaped host
     /// (which may be empty for `file` URLs). This is not a full transport URL validator.
@@ -40,11 +56,17 @@ impl Pattern {
         normalize(input.as_bstr(), true).map(Self)
     }
 
-    /// Return whether this pattern matches `url`. Scheme, host and port must match; if the
-    /// pattern specifies a username, it must match exactly. Passwords are not compared.
-    /// The path must match exactly or be a prefix ending at a slash boundary, treating a
-    /// trailing slash as optional. Git includes query and fragment bytes in this comparison.
+    /// Return whether this pattern matches `url`. See [`Self::match_score()`] for the matching rules.
     pub fn matches(&self, url: &Url) -> bool {
+        self.match_score(url).is_some()
+    }
+
+    /// Return the [specificity][MatchScore] of this pattern's match against `url`, or `None` if
+    /// it does not match. Scheme, host and port must match; if the pattern specifies a username,
+    /// it must match exactly. Passwords are not compared. The path must match exactly or be a
+    /// prefix ending at a slash boundary, treating a trailing slash as optional. Git includes
+    /// query and fragment bytes in this comparison.
+    pub fn match_score(&self, url: &Url) -> Option<MatchScore> {
         let pattern = &self.0;
         if pattern.scheme != url.scheme
             || pattern.port != url.port
@@ -54,16 +76,19 @@ impl Pattern {
                 .is_some_and(|user| Some(user) != url.user.as_ref())
             || !host_matches(&pattern.host, &url.host)
         {
-            return false;
+            return None;
         }
 
         let prefix = pattern
             .path_and_suffix
             .strip_suffix(b"/")
             .unwrap_or(&pattern.path_and_suffix);
-        url.path_and_suffix
-            .strip_prefix(prefix)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+        let rest = url.path_and_suffix.strip_prefix(prefix)?;
+        (rest.is_empty() || rest.starts_with(b"/")).then_some(MatchScore {
+            host_len: pattern.host.len(),
+            path_match_len: prefix.len() + 1,
+            user_matched: pattern.user.is_some(),
+        })
     }
 }
 
