@@ -455,6 +455,25 @@ fn refresh_after_duration_is_shared_by_handles_until_the_deadline() -> Result {
 }
 
 #[test]
+fn newly_published_packs_bypass_the_refresh_deadline() -> Result {
+    use std::time::Duration;
+
+    let mut fixture = OdbFixture::from_script()?;
+    let mut handle = open(&fixture, 1)?;
+    handle.refresh = gix_odb::store::RefreshMode::AfterDuration(Duration::MAX);
+    let missing_id = fixture.manifest.missing_id();
+    assert_missing(&handle, &missing_id)?;
+    let mut publisher = handle.clone();
+    publisher.refresh = gix_odb::store::RefreshMode::AfterAllIndicesLoaded;
+    let id = fixture.manifest.pack(Pack::A).object_ids[0];
+
+    fixture.install_pack(Database::Primary, Pack::A)?;
+    assert_object(&publisher, &id)?;
+    assert_object(&handle, &id)?;
+    Ok(())
+}
+
+#[test]
 fn a_failed_refresh_does_not_renew_the_freshness_window() -> Result {
     use std::{
         sync::{Arc, Mutex},
