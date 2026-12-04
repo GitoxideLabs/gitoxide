@@ -449,8 +449,10 @@ pub struct Options {
     /// When [`rewrites`](Self::rewrites) is `None`, file-rename detection is disabled, so directory renames cannot
     /// be inferred. Every value of this field then behaves like [`DirectoryRenames::Disabled`]: new paths stay
     /// at their explicit locations, without relocation or file-location conflicts from inferred directory renames.
-    /// With rewrite tracking enabled, this field only controls inferred directory relocation; selecting
-    /// [`DirectoryRenames::Disabled`] does not disable explicit file-rename detection.
+    /// With rewrite tracking enabled, file rename detection uses directory hints even with
+    /// [`DirectoryRenames::Disabled`].
+    /// With relocation enabled, rename detection can skip further similarity checks for source files
+    /// left unchanged on the opposite side once their directory destinations are settled.
     pub directory_renames: DirectoryRenames,
     /// If *not* `None`, rename tracking will be performed when determining the changes of each side of the merge.
     ///

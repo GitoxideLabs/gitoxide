@@ -96,7 +96,7 @@ fn directory_destinations_and_diagnostics_match_git() -> TestResult {
             )?;
         }
     }
-    assert_eq!(count, 72, "all layouts, policies, and merge directions are covered");
+    assert_eq!(count, 114, "all layouts, policies, and merge directions are covered");
     assert!(failures.is_empty(), "directory outcomes differ from Git:\n{failures}");
     Ok(())
 }

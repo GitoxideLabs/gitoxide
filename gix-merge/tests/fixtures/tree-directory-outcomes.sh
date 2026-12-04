@@ -24,11 +24,18 @@ second_blob_id=$(printf 'second\n' | git hash-object -w --stdin)
 third_blob_id=$(printf 'third\n' | git hash-object -w --stdin)
 added_blob_id=$(printf 'added\n' | git hash-object -w --stdin)
 blocked_blob_id=$(printf 'occupied\n' | git hash-object -w --stdin)
+source_blob_id=$(printf '%s\n' original 1 2 3 4 5 | git hash-object -w --stdin)
+edited_blob_id=$(printf '%s\n' original 1 2 3 4 5 6 | git hash-object -w --stdin)
+opposite_edit_blob_id=$(printf '%s\n' updated 1 2 3 4 5 | git hash-object -w --stdin)
+weaker_edit_blob_id=$(printf '%s\n' original 1 2 3 4 5 6 7 8 | git hash-object -w --stdin)
 
 for layout in root nested-root tie blocked-file blocked-parent collision \
   surviving-ancestor-split surviving-ancestor-new-subdir \
   removed-ancestor-split removed-ancestor-indirect-split removed-ancestor-indirect-relocation \
-  both-removed-child-split; do
+  removed-ancestor-pruned-similarity removed-ancestor-basename-similarity \
+  removed-ancestor-modified-similarity removed-ancestor-unsettled-similarity \
+  removed-ancestor-duplicate-basename removed-ancestor-duplicate-basename-below-threshold \
+  removed-ancestor-duplicate-basename-tied-hint both-removed-child-split; do
   base=(old/a "$first_blob_id")
   ours=(a "$first_blob_id")
   theirs=(old/a "$first_blob_id" old/new "$added_blob_id")
@@ -85,6 +92,45 @@ for layout in root nested-root tie blocked-file blocked-parent collision \
       base=(a/f0 "$third_blob_id" a/b/c/f1 "$first_blob_id" a/b/d/f2 "$second_blob_id")
       ours=(target/f0 "$third_blob_id" other/c/f1 "$first_blob_id" other/d/f2 "$second_blob_id")
       theirs=("${base[@]}" a/new "$added_blob_id" a/b/newdir/nested "$blocked_blob_id") ;;
+    removed-ancestor-duplicate-basename*)
+      # The exact sibling move hints at target/b/f, even though else/f is a better content match.
+      # The deeper exact move votes for a/ -> target/ but contributes no vote for a/b/.
+      base=(a/b/anchor "$first_blob_id" a/b/c/anchor "$second_blob_id")
+      ours=(target/b/anchor "$first_blob_id" target/b/c/anchor "$second_blob_id")
+      target_blob_id=$weaker_edit_blob_id
+      else_blob_id=$edited_blob_id
+      case "$layout" in
+        removed-ancestor-duplicate-basename-below-threshold)
+          # A hinted match still needs the stricter basename similarity score.
+          target_blob_id=$(printf '%s\n' original 1 2 3 4 5 6 7 8 9 10 | git hash-object -w --stdin) ;;
+        removed-ancestor-duplicate-basename-tied-hint)
+          # The exact votes tie. Git visits else/ first and tests its weaker basename match.
+          base+=(a/b/other-anchor "$third_blob_id")
+          ours+=(else/other-anchor "$third_blob_id")
+          target_blob_id=$edited_blob_id
+          else_blob_id=$weaker_edit_blob_id ;;
+      esac
+      theirs=("${base[@]}" a/b/f "$opposite_edit_blob_id" a/new "$added_blob_id" a/b/newdir/nested "$blocked_blob_id")
+      base+=(a/b/f "$source_blob_id")
+      ours+=(target/b/f "$target_blob_id" else/f "$else_blob_id") ;;
+    removed-ancestor-*-similarity)
+      # With a single possible vote left, two exact renames settle a/ -> target/.
+      # Git then skips the differently named, unchanged source, leaving a/b/ without a vote.
+      base=(a/b/c/f1 "$first_blob_id" a/b/d/f2 "$second_blob_id")
+      ours=(target/b/c/f1 "$first_blob_id" target/b/d/f2 "$second_blob_id")
+      destination=other/renamed
+      opposite_blob_id=$source_blob_id
+      case "$layout" in
+        # Basename matching has already accepted the rename by the pruning stage.
+        removed-ancestor-basename-similarity) destination=other/edited ;;
+        # The source is still needed for the content merge.
+        removed-ancestor-modified-similarity) opposite_blob_id=$opposite_edit_blob_id ;;
+        # The extra deletion could have been another rename, so the lead is only a potential tie.
+        removed-ancestor-unsettled-similarity) base+=(a/b/unmatched "$third_blob_id") ;;
+      esac
+      theirs=("${base[@]}" a/b/edited "$opposite_blob_id" a/new "$added_blob_id" a/b/newdir/nested "$blocked_blob_id")
+      base+=(a/b/edited "$source_blob_id")
+      ours+=("$destination" "$edited_blob_id") ;;
   esac
   base_commit_id=$(git commit-tree "$(tree "${base[@]}")" -m "$layout base")
   git update-ref "refs/heads/A-$layout" "$(git commit-tree "$(tree "${ours[@]}")" -p "$base_commit_id" -m ours)"

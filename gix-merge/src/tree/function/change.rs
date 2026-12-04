@@ -88,7 +88,7 @@ pub(super) fn destination_orders(collected: &super::path::Collected) -> [Vec<&BS
         }
         directories.insert(path.as_bstr(), directory);
     }
-    let deferred_orders = deferred.map(|paths| deferred_directory_order(&paths));
+    let deferred_orders = deferred.map(|paths| directories::git_hashmap_order(&paths));
     std::array::from_fn(|index| {
         let side = index + 1;
         let mut destinations: Vec<_> = traversal()
@@ -113,46 +113,6 @@ pub(super) fn destination_orders(collected: &super::path::Collected) -> [Vec<&BS
         }
         destinations
     })
-}
-
-/// ORT drains pending directories in Git's `hashmap` iteration order. This order
-/// determines which exact rename consumes an ambiguous source, so retain its
-/// FNV hashing, head insertion and growth behavior independently of Rust hashing.
-fn deferred_directory_order(paths: &[&BStr]) -> Vec<usize> {
-    if paths.len() < 2 {
-        return vec![0; paths.len()];
-    }
-    let hashes: Vec<_> = paths
-        .iter()
-        .map(|path| {
-            path.iter().fold(0x811c9dc5_u32, |hash, byte| {
-                hash.wrapping_mul(0x01000193) ^ u32::from(*byte)
-            }) as usize
-        })
-        .collect();
-    let mut buckets = vec![Vec::new(); 64];
-    for index in 0..paths.len() {
-        let bucket = hashes[index] & (buckets.len() - 1);
-        buckets[bucket].push(index);
-        if index + 1 > buckets.len() * 80 / 100 {
-            let size = buckets.len() * 4;
-            let old = std::mem::replace(&mut buckets, vec![Vec::new(); size]);
-            for chain in old {
-                for index in chain.into_iter().rev() {
-                    buckets[hashes[index] & (size - 1)].push(index);
-                }
-            }
-        }
-    }
-    let mut order = vec![0; paths.len()];
-    for (position, index) in buckets
-        .into_iter()
-        .flat_map(|chain| chain.into_iter().rev())
-        .enumerate()
-    {
-        order[index] = position;
-    }
-    order
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -209,6 +169,7 @@ pub(super) fn collect(
             (None, None) => {}
         }
     }
+    let relevance = directories::Relevance::new(collected, side, directory_renames);
     tracked
         .emit(
             |destination, source| {
@@ -241,10 +202,11 @@ pub(super) fn collect(
             objects,
             |push| push_copy_sources(base_tree, objects, push),
             tracker::Context { destination_order },
+            (!relevance.is_empty()).then_some(&relevance),
         )
         .or_raise(|| message("Tree merge rename discovery failed"))?;
-    if directory_renames != crate::tree::DirectoryRenames::Disabled {
-        changes.directories = directories::infer(collected, &changes.entries, side);
+    if directory_renames != crate::tree::DirectoryRenames::Disabled && !relevance.is_empty() {
+        changes.directories = relevance.infer(&changes.entries);
     }
     Ok(changes)
 }
