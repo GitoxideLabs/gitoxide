@@ -471,10 +471,10 @@ fn writes_avoid_io_using_duplicate_check() -> TestResult {
 }
 
 #[test]
-fn object_checks_and_writes_preserve_index_load_errors() -> gix_error::TestResult {
+fn object_checks_preserve_index_load_errors_while_writes_stay_permissive() -> gix_error::TestResult {
     use gix_object::{Exists, Kind::Blob, Write};
 
-    let repo = crate::named_repo("make_repo_with_malformed_pack_index.sh")?;
+    let (repo, _tmp) = crate::repo_rw("make_repo_with_malformed_pack_index.sh")?;
     let data = b"not yet written";
     let blob_id = gix_object::compute_hash(repo.object_hash(), Blob, data)?;
     let expected = repo
@@ -492,16 +492,6 @@ fn object_checks_and_writes_preserve_index_load_errors() -> gix_error::TestResul
             .expect_err("object presence must report a failed lookup"),
         repo.exists(&blob_id)
             .expect_err("the object trait must preserve lookup errors"),
-        repo.write_blob(data)
-            .expect_err("blob writes must preserve duplicate-check errors"),
-        repo.write_blob_stream(&data[..])
-            .expect_err("stream writes must preserve duplicate-check errors"),
-        repo.write_object(gix::objs::BlobRef { data })
-            .expect_err("object writes must preserve duplicate-check errors"),
-        repo.write_buf(Blob, data)
-            .expect_err("buffer writes must preserve duplicate-check errors"),
-        repo.write_buf_with_known_id(Blob, data, blob_id)
-            .expect_err("known IDs must preserve duplicate-check errors"),
     ] {
         assert_eq!(
             err.to_string(),
@@ -510,6 +500,15 @@ fn object_checks_and_writes_preserve_index_load_errors() -> gix_error::TestResul
         );
         assert!(!err.is_not_found(), "index corruption is not object absence");
     }
+    assert_eq!(repo.write_blob(data)?, blob_id);
+    assert_eq!(repo.write_blob_stream(&data[..])?, blob_id);
+    assert_eq!(repo.write_object(gix::objs::BlobRef { data })?, blob_id);
+    assert_eq!(repo.write_buf(Blob, data)?, blob_id);
+    assert_eq!(
+        repo.write_buf_with_known_id(Blob, data, blob_id)?,
+        blob_id,
+        "all duplicate checks permit a loose write when packed-object coverage cannot be established"
+    );
     Ok(())
 }
 

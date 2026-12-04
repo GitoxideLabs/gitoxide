@@ -1048,19 +1048,22 @@ fn lookup() -> gix_error::TestResult {
 }
 
 #[test]
-fn exists_without_refresh() -> gix_error::TestResult {
+fn contains_for_write_does_not_refresh() -> gix_error::TestResult {
     let handle = db();
     assert!(
-        handle.exists_without_refresh(&hex_to_id("dd25c539efbb0ab018caa4cda2d133285634e9b5"))?,
+        handle.contains_for_write(&hex_to_id("dd25c539efbb0ab018caa4cda2d133285634e9b5")),
         "the store still reads the object directory once and loads the indices it finds"
     );
     assert!(
-        handle.exists_without_refresh(&hex_to_id("37d4e6c5c48ba0d245164c4e10d5f41140cab980"))?,
+        handle.contains_for_write(&hex_to_id("37d4e6c5c48ba0d245164c4e10d5f41140cab980")),
         "loose objects are found too"
     );
 
     let num_refreshes = handle.store_ref().metrics().num_refreshes;
-    assert!(!handle.exists_without_refresh(&missing_id(&handle))?);
+    assert!(
+        !handle.contains_for_write(&missing_id(&handle)),
+        "an absent object can be written"
+    );
     assert_eq!(
         handle.store_ref().metrics().num_refreshes,
         num_refreshes,

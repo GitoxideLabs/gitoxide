@@ -459,8 +459,10 @@ fn corrupt_single_pack_offsets_are_propagated() -> gix_error::TestResult {
             .expect_err("header lookup must report the bad offset even if a healthy copy exists");
         assert!(err.is_corrupted(), "header lookup reports index corruption for {id}");
     }
+    let err = gix_object::Exists::exists(&handle, &broken).expect_err("presence checks must report the bad offset");
+    assert!(err.is_corrupted(), "presence checks retain index corruption");
     assert!(
-        !handle.exists_without_refresh(&broken)?,
+        !handle.contains_for_write(&broken),
         "an unusable index match must not suppress an object write"
     );
     Ok(())
@@ -499,7 +501,18 @@ fn multi_index_corrupt_reference_is_fallible(large_offset: bool) -> gix_error::T
     let location = handle
         .location_by_oid(&valid_id, &mut Vec::new())?
         .expect("an unrelated valid reference remains usable");
+    assert!(
+        handle.contains_for_write(&valid_id),
+        "an unrelated valid MIDX entry is present"
+    );
+    assert_eq!(
+        handle.contains_for_write(&object_id),
+        gix_odb::loose::Store::at(&objects, object_id.kind()).contains(&object_id),
+        "skipping an unusable MIDX entry leaves only any existing loose copy"
+    );
     for err in [
+        gix_object::Exists::exists(&handle, &object_id)
+            .expect_err("ordinary presence checks report the invalid MIDX entry"),
         handle
             .location_by_oid(&object_id, &mut Vec::new())
             .expect_err("the invalid reference must fail location lookup"),
@@ -933,7 +946,7 @@ fn healthy_indices_remain_searchable_after_index_load_failures() -> gix_error::T
                     2 => handle.location_by_oid(&healthy_blob_id, &mut buffer)?.is_some(),
                     3 => gix_pack::Find::contains(&handle, &healthy_blob_id)?,
                     4 => gix_object::Exists::exists(&handle, &healthy_blob_id)?,
-                    _ => handle.exists_without_refresh(&healthy_blob_id)?,
+                    _ => handle.contains_for_write(&healthy_blob_id),
                 };
                 assert!(
                     found,
@@ -944,9 +957,6 @@ fn healthy_indices_remain_searchable_after_index_load_failures() -> gix_error::T
                         .expect_err("a presence check reports the deferred corruption"),
                     gix_object::Exists::exists(&handle, &missing_id)
                         .expect_err("the object existence trait forwards the corruption"),
-                    handle
-                        .exists_without_refresh(&missing_id)
-                        .expect_err("disabling refresh preserves index-loading failures"),
                     handle
                         .disambiguate_prefix(gix_odb::store::prefix::disambiguate::Candidate::new(
                             missing_id,
@@ -976,6 +986,10 @@ fn healthy_indices_remain_searchable_after_index_load_failures() -> gix_error::T
                         "misses and full enumeration preserve the deferred corruption diagnostic"
                     );
                 }
+                assert!(
+                    !handle.contains_for_write(&missing_id),
+                    "incomplete index coverage permits a write when no copy was found"
+                );
             }
         }
     }
@@ -993,24 +1007,25 @@ fn memory_presence_checks_preserve_index_load_errors() -> gix_error::TestResult 
         proxy.exists(&blob_id)?,
         "in-memory objects bypass the corrupt disk indices"
     );
-    assert!(
-        proxy.exists_without_refresh(&blob_id)?,
-        "the write check also uses memory"
-    );
+    assert!(proxy.contains_for_write(&blob_id), "the write check also uses memory");
 
     proxy.take_object_memory();
     let expected = gix_odb::Header::try_header(&proxy, &blob_id)
         .expect_err("the disk indices cannot establish whether the blob exists")
         .to_string();
-    for result in [proxy.exists(&blob_id), proxy.exists_without_refresh(&blob_id)] {
-        let err = result.expect_err("without memory, presence checks preserve the disk lookup error");
-        assert_eq!(
-            err.to_string(),
-            expected,
-            "presence checks preserve the index-loading diagnostic"
-        );
-        assert!(!err.is_not_found(), "index corruption is not object absence");
-    }
+    let err = proxy
+        .exists(&blob_id)
+        .expect_err("without memory, presence checks preserve the disk lookup error");
+    assert_eq!(
+        err.to_string(),
+        expected,
+        "presence checks preserve the index-loading diagnostic"
+    );
+    assert!(!err.is_not_found(), "index corruption is not object absence");
+    assert!(
+        !proxy.contains_for_write(&blob_id),
+        "the write check permits writing the object after its in-memory copy is removed"
+    );
     Ok(())
 }
 

@@ -114,7 +114,7 @@ pub(crate) mod index_lookup {
         sync::Arc,
     };
 
-    use gix_error::Result;
+    use gix_error::{Result, ResultExt};
     use gix_hash::oid;
 
     use crate::store::{handle, handle::IntraPackLookup, types};
@@ -196,13 +196,17 @@ pub(crate) mod index_lookup {
             }
         }
 
-        /// Return true if the given object id exists in this index
-        pub(crate) fn contains(&self, object_id: &oid) -> bool {
+        /// Return true if the given object id exists in this index and its pack location can be read.
+        pub(crate) fn contains(&self, object_id: &oid) -> Result<bool> {
             match &self.file {
-                handle::SingleOrMultiIndex::Single { index, .. } => index
-                    .lookup(object_id)
-                    .is_some_and(|entry| index.pack_offset_at_index(entry).is_ok()),
-                handle::SingleOrMultiIndex::Multi { index, .. } => index.lookup(object_id).is_some(),
+                handle::SingleOrMultiIndex::Single { index, .. } => index.lookup(object_id).map_or_else(
+                    || Ok(false),
+                    |entry| index.pack_offset_at_index(entry).map(|_| true).or_error(),
+                ),
+                handle::SingleOrMultiIndex::Multi { index, .. } => index.lookup(object_id).map_or_else(
+                    || Ok(false),
+                    |entry| index.pack_id_and_pack_offset_at_index(entry).map(|_| true).or_error(),
+                ),
             }
         }
 

@@ -218,6 +218,61 @@ mod update {
     }
 
     #[test]
+    fn corrupt_source_object_offsets_are_not_object_absence() -> TestResult {
+        let fixture = gix_testtools::scripted_fixture_writable("make_packed_and_loose.sh")?;
+        let (remote_id, pack_dir) = {
+            let repo = gix::open_opts(fixture.path(), restricted())?;
+            (
+                repo.rev_parse_single("HEAD~1")?.detach(),
+                repo.objects.store_ref().path().join("pack"),
+            )
+        };
+        let mut corrupted = false;
+        for entry in std::fs::read_dir(pack_dir)? {
+            let path = entry?.path();
+            if path.extension().is_none_or(|extension| extension != "idx") {
+                continue;
+            }
+            let mut data = std::fs::read(&path)?;
+            let index = gix_pack::index::File::from_data(data.as_slice(), path.clone(), remote_id.kind())?;
+            let Some(entry_index) = index.lookup(remote_id) else {
+                continue;
+            };
+            let table = 8 + 256 * 4 + index.num_objects() as usize * (remote_id.kind().len_in_bytes() + 4);
+            drop(index);
+            let offset = table + entry_index as usize * 4;
+            data[offset..offset + 4].copy_from_slice(&(1u32 << 31).to_be_bytes());
+            // Git can create the original index read-only.
+            let replacement = path.with_extension("idx.new");
+            std::fs::write(&replacement, data)?;
+            gix_testtools::rename(replacement, path)?;
+            corrupted = true;
+            break;
+        }
+        assert!(corrupted, "the remote source object is in a standalone pack index");
+
+        let repo = gix::open_opts(fixture.path(), restricted())?;
+        let (mappings, specs) = mapping_from_spec(&format!("{remote_id}:refs/heads/corrupt-source"), &repo);
+        let err = fetch::refs::update(
+            &repo,
+            prefixed("fetch"),
+            &mappings,
+            &specs,
+            &[],
+            fetch::Tags::None,
+            fetch::DryRun::No,
+            fetch::WritePackedRefs::Never,
+        )
+        .expect_err("ref updates must not reinterpret an unreadable pack offset as object absence");
+        assert!(
+            err.is_corrupted(),
+            "the update preserves the corrupt index diagnostic: {err}"
+        );
+        assert!(!err.is_not_found(), "index corruption is not object absence");
+        Ok(())
+    }
+
+    #[test]
     fn checked_out_branches_in_worktrees_are_rejected_with_additional_information() -> TestResult {
         let root = gix_path::realpath(gix_testtools::scripted_fixture_read_only_with_args_single_archive(
             "make_fetch_worktrees.sh",

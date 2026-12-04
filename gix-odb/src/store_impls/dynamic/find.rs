@@ -343,22 +343,29 @@ where
         self.packed_object_count.borrow_mut().take();
     }
 
-    /// Like [`exists()`](gix_object::Exists::exists), but never look for packs that were added since the last refresh,
-    /// whatever this handle's [refresh mode](super::RefreshMode) is. The indices that the store already knows are still loaded.
-    ///
-    /// Use it to avoid writing objects that already exist. A new object always misses, and in the default refresh
-    /// mode each miss lists the pack directory again, which is slow with many packs. Here a miss costs at most a
-    /// redundant write.
-    ///
-    pub fn exists_without_refresh(&self, id: &gix_hash::oid) -> Result<bool> {
-        self.contains_with_refresh_mode(id, super::RefreshMode::Never)
+    /// Check whether `id` is present to avoid a redundant write, without triggering a pack refresh.
+    /// This can still initialize the store and load known indices. Index-load and pack-location
+    /// errors may result in `false`, allowing a redundant loose write.
+    pub fn contains_for_write(&self, id: &gix_hash::oid) -> bool {
+        self.contains_with_refresh_mode(id, super::RefreshMode::Never, true)
+            .unwrap_or(false)
     }
 
-    fn contains_with_refresh_mode(&self, id: &gix_hash::oid, refresh_mode: super::RefreshMode) -> Result<bool> {
+    fn contains_with_refresh_mode(
+        &self,
+        id: &gix_hash::oid,
+        refresh_mode: super::RefreshMode,
+        ignore_index_errors: bool,
+    ) -> Result<bool> {
         let mut snapshot = self.snapshot.borrow_mut();
         loop {
             for (idx, index) in snapshot.indices.iter().enumerate() {
-                if index.contains(id) {
+                let contains = match index.contains(id) {
+                    Ok(contains) => contains,
+                    Err(_) if ignore_index_errors => false,
+                    Err(err) => return Err(err),
+                };
+                if contains {
                     snapshot.move_to_front(idx);
                     return Ok(true);
                 }
@@ -373,12 +380,14 @@ where
             match self.store.load_one_index(super::IndexCtx {
                 refresh_mode,
                 ..self.index_ctx(snapshot.marker)
-            })? {
-                Some(new_snapshot) => {
+            }) {
+                Ok(Some(new_snapshot)) => {
                     *snapshot = new_snapshot;
                     self.clear_cache();
                 }
-                None => return Ok(false), // nothing more to load, or our refresh mode doesn't allow disk refreshes
+                Ok(None) => return Ok(false), // nothing more to load, or our refresh mode doesn't allow disk refreshes
+                Err(_) if ignore_index_errors => return Ok(false),
+                Err(err) => return Err(err),
             }
         }
     }
@@ -389,7 +398,7 @@ where
     S: Deref<Target = super::Store> + Clone,
 {
     fn contains(&self, id: &gix_hash::oid) -> Result<bool> {
-        self.contains_with_refresh_mode(id, self.refresh)
+        self.contains_with_refresh_mode(id, self.refresh, false)
     }
 
     fn try_find_cached<'a>(
