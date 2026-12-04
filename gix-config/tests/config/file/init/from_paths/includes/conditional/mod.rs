@@ -126,6 +126,17 @@ fn include_and_includeif_correct_inclusion_order_and_delayed_resolve_include() -
             config_string + "# appended\n",
             "comments follow the last section, not the last include"
         );
+
+        let mut expected = config.raw_values("section.value")?;
+        let mut values = config.raw_values_mut("section.value")?;
+        assert_eq!(values.get()?, expected, "mutable lookup follows the same file order");
+        values.set_string_at(1, "edited include")?;
+        expected[1] = bstring("edited include");
+        assert_eq!(
+            config.raw_values("section.value")?,
+            expected,
+            "index 1 edits the first included value, not the next value from the root file"
+        );
     }
     Ok(())
 }
