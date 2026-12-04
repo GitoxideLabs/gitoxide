@@ -174,7 +174,7 @@ mod cmp_oid {
             assert_eq!(
                 candidates.map(|id| prefix.cmp_oid(&id)),
                 [Ordering::Greater, Ordering::Greater, Ordering::Less],
-                "prefix length {hex_len}"
+                "at {hex_len} digits, shared digits determine order; a tie sorts the longer prefix later"
             );
         }
         Ok(())

@@ -97,7 +97,11 @@ fn lookup_prefix_longer_than_index_hash() -> gix_testtools::TestResult {
     }
     let (file, _path) = multi_index(object_hash);
     let prefix = gix_hash::Prefix::from_hex(&format!("{}0", file.oid_at_index(0)))?;
-    assert_eq!(file.lookup_prefix(prefix, None), None);
+    assert_eq!(
+        file.lookup_prefix(prefix, None),
+        None,
+        "a prefix longer than a SHA-1 object ID cannot match, even if it starts with that ID"
+    );
     Ok(())
 }
 

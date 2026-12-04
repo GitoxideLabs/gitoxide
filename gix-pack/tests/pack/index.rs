@@ -169,8 +169,16 @@ mod version {
             let file = index::File::at(fixture_path(INDEX_V2), gix_hash::Kind::Sha1)?;
             let prefix = gix_hash::Prefix::from_hex(&format!("{}0", file.oid_at_index(0)))?;
             let mut candidates = 1..2;
-            assert_eq!(file.lookup_prefix(prefix, Some(&mut candidates)), None);
-            assert_eq!(candidates, 0..0);
+            assert_eq!(
+                file.lookup_prefix(prefix, Some(&mut candidates)),
+                None,
+                "a prefix longer than a SHA-1 object ID cannot match, even if it starts with that ID"
+            );
+            assert_eq!(
+                candidates,
+                0..0,
+                "a lookup with no match clears the supplied candidate range"
+            );
             Ok(())
         }
     }
