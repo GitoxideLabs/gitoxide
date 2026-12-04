@@ -59,6 +59,23 @@ fn parse_errors_retain_original_input() -> TestResult {
 }
 
 #[test]
+fn date_only_conversion_errors_retain_their_cause() {
+    for input in ["9999-12-31", " 9999.12.31 ", "12/31/9999"] {
+        let err =
+            gix_date::parse(input, None).expect_err("midnight UTC on this date is outside Jiff's timestamp range");
+        assert!(
+            err.downcast_any_ref::<jiff::Error>().is_some(),
+            "{input:?}: retain the range error for a recognized date: {err:?}"
+        );
+        assert_eq!(
+            err.metadata().next().and_then(|values| values.get("input")),
+            Some(&gix_error::MetadataValue::Bytes(input.as_bytes().into())),
+            "a conversion error retains the original input, including padding"
+        );
+    }
+}
+
+#[test]
 fn named_timezones_do_not_change_relative_or_raw_inputs() -> TestResult {
     let now = jiff::Timestamp::from_second(1_251_660_000)?.to_zoned_datetime(jiff::tz::TimeZone::UTC);
     for reference in [None, Some(now)] {
@@ -95,6 +112,14 @@ fn short() -> gix_testtools::Result {
         },
         "without a reference, a short date continues to use UTC midnight"
     );
+    let fractional_reference: gix_date::ZonedDateTime = "2009-08-30T23:59:59.5[UTC]".parse()?;
+    for input in ["1969.12.31", "12/31/1969", "1969-12-31"] {
+        assert_eq!(
+            gix_date::parse(input, Some(fractional_reference.clone()))?,
+            Time::new(-1, 0),
+            "{input}: a fractional reference must not advance the requested date to January 1, 1970"
+        );
+    }
     Ok(())
 }
 
