@@ -235,17 +235,21 @@ fn path_join_handling() {
 }
 
 #[test]
-fn empty_paths_are_noop_if_no_path_was_pushed_before() {
+fn empty_paths_push_the_root_only_once() -> TestResult {
     let root = PathBuf::from(".");
     let mut s = Stack::new(root.clone());
 
     let mut r = Record::default();
-    s.make_relative_path_current("", &mut r).unwrap();
+    s.make_relative_path_current("", &mut r)?;
+    s.make_relative_path_current("", &mut r)?;
     assert_eq!(
         s.current_relative().to_string_lossy(),
         "",
-        "it's fine to push an empty path to get a value for the stack root, once"
+        "an empty path selects the root"
     );
+    s.make_relative_path_current("file", &mut r)?;
+    assert_eq!(r.dirs, [root]);
+    Ok(())
 }
 
 #[test]

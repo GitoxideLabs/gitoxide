@@ -117,10 +117,9 @@ impl Stack {
 
 /// A delegate for use in a [`Stack`].
 pub trait Delegate {
-    /// Called whenever we push a directory on top of the stack, and after the respective call to [`push()`](Self::push).
+    /// Called for the root before any components, then after [`push()`](Self::push) for leading directories.
     ///
-    /// It is only called if the currently acted on path is a directory in itself, which is determined by knowing
-    /// that it's not the last component of the path.
+    /// The root is never popped. An error must leave no directory state to pop.
     /// Use [`Stack::current()`] to see the directory.
     fn push_directory(&mut self, stack: &Stack) -> std::io::Result<()>;
 
@@ -146,7 +145,7 @@ impl Stack {
             current_relative: PathBuf::with_capacity(128),
             valid_components: 0,
             root,
-            current_is_directory: true,
+            current_has_directory_state: false,
         }
     }
 
@@ -169,8 +168,9 @@ impl Stack {
         if self.valid_components != 0 && components.peek().is_none() {
             return Err(std::io::Error::other("empty inputs are not allowed"));
         }
-        if self.valid_components == 0 {
+        if self.valid_components == 0 && !self.current_has_directory_state {
             delegate.push_directory(self)?;
+            self.current_has_directory_state = true;
         }
 
         let mut existing_components = self.current_relative.components();
@@ -195,28 +195,28 @@ impl Stack {
         for _ in 0..self.valid_components - matching_components {
             self.current.pop();
             self.current_relative.pop();
-            if self.current_is_directory {
+            if self.current_has_directory_state {
                 delegate.pop_directory();
             }
-            self.current_is_directory = true;
+            self.current_has_directory_state = true;
         }
         self.valid_components = matching_components;
 
         if matching_components != 0 && components.peek().is_none() {
             // The caller may replace this entry, so it must no longer be cached as a leading directory.
-            if self.current_is_directory {
+            if self.current_has_directory_state {
                 delegate.pop_directory();
-                self.current_is_directory = false;
+                self.current_has_directory_state = false;
             }
             return delegate.push(true, self);
         }
 
-        if !self.current_is_directory && components.peek().is_some() {
+        if !self.current_has_directory_state && components.peek().is_some() {
             delegate.push(false, self)?;
-            // Make sure we don't consider this a directory if the `push` above fails.
-            self.current_is_directory = true;
+            // Wait until `push` succeeds so an error leaves the terminal entry uncached.
+            self.current_has_directory_state = true;
             if let Err(err) = delegate.push_directory(self) {
-                self.current_is_directory = false;
+                self.current_has_directory_state = false;
                 return Err(err);
             }
         }
@@ -224,8 +224,8 @@ impl Stack {
         while let Some(comp) = components.next() {
             let comp = comp.map_err(std::io::Error::other)?;
             let is_last_component = components.peek().is_none();
-            let parent_is_directory = self.current_is_directory;
-            self.current_is_directory = !is_last_component;
+            let parent_has_directory_state = self.current_has_directory_state;
+            self.current_has_directory_state = !is_last_component;
             self.current.push(comp);
             self.current_relative.push(comp);
             self.valid_components += 1;
@@ -234,16 +234,16 @@ impl Stack {
                 self.current.pop();
                 self.current_relative.pop();
                 self.valid_components -= 1;
-                self.current_is_directory = parent_is_directory;
+                self.current_has_directory_state = parent_has_directory_state;
                 return Err(err);
             }
-            if self.current_is_directory
+            if self.current_has_directory_state
                 && let Err(err) = delegate.push_directory(self)
             {
                 self.current.pop();
                 self.current_relative.pop();
                 self.valid_components -= 1;
-                self.current_is_directory = parent_is_directory;
+                self.current_has_directory_state = parent_has_directory_state;
                 return Err(err);
             }
         }

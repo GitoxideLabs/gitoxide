@@ -289,8 +289,12 @@ pub struct Stack {
     current_relative: PathBuf,
     /// The amount of path components of 'current' beyond the roots components.
     valid_components: usize,
-    /// Whether `current` has active delegate directory state, rather than being a terminal entry.
-    current_is_directory: bool,
+    /// Whether `current` has active delegate directory state.
+    /// Terminal entries leave this `false`, even if they are directories.
+    ///
+    /// A new stack starts at `root` with this flag `false`. It becomes `true` once
+    /// [`stack::Delegate::push_directory()`] succeeds for the root, before any relative components are pushed.
+    current_has_directory_state: bool,
 }
 
 #[cfg(unix)]
