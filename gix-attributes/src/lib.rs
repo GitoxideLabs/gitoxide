@@ -3,18 +3,15 @@
 //! ## Examples
 //!
 //! ```
-//! use gix_attributes::search::{MetadataCollection, Outcome};
-//! use gix_glob::pattern::Case;
+//! use gix_attributes::{
+//!     glob::{pattern::Case, search::pattern::List},
+//!     search::{Attributes, MetadataCollection, Outcome},
+//! };
 //!
 //! let mut search = gix_attributes::Search::default();
 //! let mut collection = MetadataCollection::default();
-//! search.add_patterns_buffer(
-//!     b"*.sh text eol=lf",
-//!     "<memory>".into(),
-//!     None,
-//!     &mut collection,
-//!     true,
-//! )?;
+//! let list = List::from_bytes(b"*.sh text eol=lf", "<memory>".into(), None, Attributes)?;
+//! search.add_pattern_list(list, &mut collection, true);
 //!
 //! let mut out = Outcome::default();
 //! out.initialize_with_selection(&collection, ["text", "eol"]);

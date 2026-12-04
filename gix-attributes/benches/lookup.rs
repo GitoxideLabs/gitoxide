@@ -4,9 +4,9 @@ use bstr::ByteSlice;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use gix_attributes::{
     Search,
-    search::{MetadataCollection, Outcome},
+    search::{Attributes, MetadataCollection, Outcome},
 };
-use gix_glob::pattern::Case;
+use gix_glob::{pattern::Case, search::pattern::List};
 
 fn attributes(num_entries: usize, file_index: usize) -> Vec<u8> {
     let mut out = String::with_capacity(num_entries * 32);
@@ -33,15 +33,9 @@ fn single_file(c: &mut Criterion) {
     for num_entries in [1, 10, 100, 1_000] {
         let mut search = Search::default();
         let mut collection = MetadataCollection::default();
-        search
-            .add_patterns_buffer(
-                &attributes(num_entries, 0),
-                ".gitattributes".into(),
-                None,
-                &mut collection,
-                true,
-            )
+        let list = List::from_bytes(&attributes(num_entries, 0), ".gitattributes".into(), None, Attributes)
             .expect("benchmark pattern sources are valid UTF-8 paths");
+        search.add_pattern_list(list, &mut collection, true);
 
         assert_eq!(lookup(&search, &collection, "file.rs"), num_entries);
         group.throughput(Throughput::Elements(num_entries as u64));
@@ -75,15 +69,14 @@ fn five_file_hierarchy(c: &mut Criterion) {
         } else {
             Path::new(directory).join(".gitattributes")
         };
-        search
-            .add_patterns_buffer(
-                &attributes(num_entries, file_index),
-                source,
-                Some(Path::new("")),
-                &mut collection,
-                true,
-            )
-            .expect("benchmark pattern sources are valid UTF-8 paths");
+        let list = List::from_bytes(
+            &attributes(num_entries, file_index),
+            source,
+            Some(Path::new("")),
+            Attributes,
+        )
+        .expect("benchmark pattern sources are valid UTF-8 paths");
+        search.add_pattern_list(list, &mut collection, true);
     }
 
     let num_entries = ENTRIES.into_iter().sum::<usize>();
