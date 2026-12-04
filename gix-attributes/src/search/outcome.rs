@@ -15,21 +15,24 @@ impl Outcome {
     /// Initialize this instance to collect outcomes for all names in `collection`, which represents all possible attributes
     /// or macros we may visit, and [`reset`][Self::reset()] it unconditionally.
     ///
-    /// This must be called after each time `collection` changes.
+    /// Call this whenever the collection changes. Any previous selection is retained by name.
     pub fn initialize(&mut self, collection: &MetadataCollection) {
-        if self.matches_by_id.len() != collection.name_to_meta.len() {
-            let global_num_attrs = collection.name_to_meta.len();
+        if self
+            .metadata_version
+            .as_ref()
+            .is_none_or(|version| !OwnShared::ptr_eq(version, &collection.version))
+        {
+            self.matches_by_id
+                .resize(collection.name_to_meta.len(), Default::default());
 
-            self.matches_by_id.resize(global_num_attrs, Default::default());
-
-            // NOTE: This works only under the assumption that macros remain defined.
-            for (order, macro_attributes) in collection.iter().filter_map(|(_, meta)| {
-                (!meta.macro_attributes.is_empty()).then_some((meta.id.0, &meta.macro_attributes))
-            }) {
-                self.matches_by_id[order].macro_attributes.clone_from(macro_attributes);
+            for (_, meta) in collection.iter() {
+                self.matches_by_id[meta.id.0]
+                    .macro_attributes
+                    .clone_from(&meta.macro_attributes);
             }
+            self.metadata_version = Some(collection.version.clone());
 
-            for (name, id) in self.selected.iter_mut().filter(|(_, id)| id.is_none()) {
+            for (name, id) in &mut self.selected {
                 *id = collection.name_to_meta.get(name.as_ref()).map(|meta| meta.id);
             }
         }
@@ -295,22 +298,10 @@ impl MetadataCollection {
 
 impl MetadataCollection {
     pub(crate) fn id_for_macro(&mut self, name: &str, attrs: &mut Assignments) -> AttributeId {
-        let order = match self.name_to_meta.get_mut(name) {
-            Some(meta) => meta.id,
-            None => {
-                let order = AttributeId(self.name_to_meta.len());
-                self.name_to_meta.insert(
-                    NameRef(name).to_owned(),
-                    Metadata {
-                        id: order,
-                        macro_attributes: Default::default(),
-                    },
-                );
-                order
-            }
-        };
+        let order = self.id_for_attribute(name);
 
         self.assign_order_to_attributes(attrs);
+        OwnShared::make_mut(&mut self.version);
         self.name_to_meta
             .get_mut(name)
             .expect("just added")
@@ -324,6 +315,7 @@ impl MetadataCollection {
             Some(meta) => meta.id,
             None => {
                 let order = AttributeId(self.name_to_meta.len());
+                OwnShared::make_mut(&mut self.version);
                 self.name_to_meta.insert(NameRef(name).to_owned(), order.into());
                 order
             }
