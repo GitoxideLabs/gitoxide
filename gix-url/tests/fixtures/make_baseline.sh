@@ -224,4 +224,72 @@ http://[2001:DB8::A]/repo http://[2001:db8::a]/repo
 https://[2001:DB8::A]:8443/repo https://[2001:db8::a]:8443/repo
 EOF
 
+# Exercise Git's generic URL matcher (urlmatch.c) with an arbitrary config key, never a transport.
+# Without a global value, a nonmatch exits 1. For patterns Git cannot normalize, also
+# provide a global value to record that Git ignores the URL-scoped subsection.
+while read -r pattern url fallback
+do
+  case "$pattern" in ''|\#*) continue ;; esac
+  config=(-c "urlmatchbaseline.$pattern.value=matched")
+  if [[ $fallback == fallback ]]; then
+    config+=(-c urlmatchbaseline.value=fallback)
+  fi
+  status=0
+  result=$(git -C temp-repo "${config[@]}" config --get-urlmatch urlmatchbaseline.value "$url") || status=$?
+  case "$status:$result" in
+    0:matched|0:fallback) ;;
+    1:) result=no-match ;;
+    *)
+      printf 'Unexpected Git result for %s against %s: %s:%s\n' "$pattern" "$url" "$status" "$result" >&2
+      exit 1
+      ;;
+  esac
+  printf '%s\t%s\t%s\n' "$pattern" "$url" "$result"
+done >git-baseline.urlmatch <<'EOF'
+# Scheme and host fold even for SSH. Each wildcard consumes exactly one label.
+SSH://MiXeD.test/repo sSh://mixed.TEST/repo/sub
+ssh://*.MiXeD.test/repo ssh://one.mixed.test/repo
+ssh://*.mixed.test/repo ssh://mixed.test/repo
+ssh://*.mixed.test/repo ssh://two.one.mixed.test/repo
+ssh://api.*.mixed.test/repo ssh://api.one.mixed.test/repo
+ssh://on*.mixed.test/repo ssh://one.mixed.test/repo
+
+# HTTP(S) default ports normalize away, but SSH has no default in urlmatch.c.
+http://example.test:080/repo http://example.test/repo
+https://example.test/repo https://example.test:0443/repo
+https://example.test/repo https://example.test:8443/repo
+https://example.test/repo http://example.test/repo
+ssh://mixed.test/repo ssh://mixed.test:22/repo
+
+# Passwords do not participate, but a specified username must match exactly.
+https://User:one@example.test/repo https://User:two@example.test/repo
+https://User:one@example.test/repo https://User@example.test/repo
+https://User@example.test/repo https://user@example.test/repo
+https://User@example.test/repo https://example.test/repo
+https://example.test/repo https://User:two@example.test/repo
+
+# Compare normalized path prefixes at slash boundaries, without decoding escaped delimiters.
+https://example.test/repo/ https://example.test/repo
+https://example.test/repo https://example.test/repository
+https://example.test/repo https://example.test/Repo
+https://example.test/dir/%2e/other/%2e%2E/%7Euser/a%2fb https://example.test/skip/../dir/~user/a%2Fb/child
+https://example.test/dir/~user/a%2Fb https://example.test/dir/~user/a/b/child
+
+# Query and fragment bytes participate in the prefix comparison, even slashes in a fragment.
+https://example.test/repo https://example.test/repo?query#frag
+https://example.test/repo https://example.test/repo#frag
+https://example.test/repo https://example.test/repo/sub?query#frag
+https://example.test/repo?query https://example.test/repo?other
+https://example.test/repo?query https://example.test/repo?query#frag
+https://example.test/repo?query#frag https://example.test/repo?query#frag
+https://example.test/repo?query#frag https://example.test/repo?query#other
+https://example.test/repo#frag https://example.test/repo#frag/sub
+https://example.test/repo%3fquery https://example.test/repo?query
+https://example.test/repo%23frag https://example.test/repo#frag
+
+# The normalizer rejects escapes and plus signs in raw hosts.
+https://ex%61mple.test/repo https://example.test/repo fallback
+https://ex+ample.test/repo https://example.test/repo fallback
+EOF
+
 rm -rf temp-repo

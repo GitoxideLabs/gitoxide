@@ -348,6 +348,12 @@ git clone --shared base credential-helpers
     git config credential.ssh://host/with-user.helper ssh://host/with-user
     git config credential.ssh://host:21/path.helper ssh://host:21/path
     git config credential.ssh://host/path.helper ssh://host/path
+    # SSH URL matching folds the configured scheme and checks path prefixes at slash boundaries.
+    git config credential.SSH://host/scheme.helper SSH://host/scheme
+    git config credential.ssh://host/repo.helper ssh://host/repo
+    # Only a whole host label can be a wildcard, even when both patterns could match the same label.
+    git config 'credential.ssh://*.wildcard.invalid/repo.helper' 'ssh://*.wildcard.invalid/repo'
+    git config 'credential.ssh://build*.wildcard.invalid/repo.helper' 'ssh://build*.wildcard.invalid/repo'
     git config credential.git://host.org.helper git://host.org
 
     git config credential.https://dev.azure.com.usehttppath true
@@ -382,6 +388,11 @@ git clone --shared base credential-helpers
     baseline "ssh://user@host/with-user"
     baseline "ssh://host/path"
     baseline "ssh://host/PATH"
+    baseline "ssh://host/scheme"
+    baseline "ssh://host/repo"
+    baseline "ssh://host/repo/sub"
+    baseline "ssh://host/repository"
+    baseline "ssh://builder.wildcard.invalid/repo"
     baseline "ssh://host:21/path"
     baseline "ssh://host:21"
     baseline "ssh://host"

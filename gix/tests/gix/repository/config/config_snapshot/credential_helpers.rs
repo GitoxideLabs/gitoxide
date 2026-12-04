@@ -404,9 +404,22 @@ fn user_rules_only_match_urls_with_user() -> TestResult {
 }
 
 #[test]
+fn ssh_credential_url_scheme_matching_is_case_insensitive() {
+    baseline::agrees_with("ssh://host/scheme");
+}
+
+#[test]
 fn ssh_host_with_path_via_url_match() {
     baseline::agrees_with("ssh://host/path");
     baseline::agrees_with("ssh://host/PATH");
+    baseline::agrees_with("ssh://host/repo");
+    baseline::agrees_with("ssh://host/repo/sub");
+    baseline::agrees_with("ssh://host/repository");
+}
+
+#[test]
+fn ssh_credential_url_wildcards_match_whole_host_labels() {
+    baseline::agrees_with("ssh://builder.wildcard.invalid/repo");
 }
 
 #[test]
