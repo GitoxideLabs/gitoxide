@@ -129,10 +129,10 @@ fn interior_relative_file_path_without_protocol() -> gix_testtools::TestResult {
 
 #[test]
 fn url_from_relative_path_with_colon_in_name() -> gix_testtools::TestResult {
-    Ok(assert_url_roundtrip(
-        "./weird/directory/na:me",
-        url_alternate(Scheme::File, None, None, None, b"./weird/directory/na:me"),
-    )?)
+    for path in ["./weird/directory/na:me", "./user@[::1]", "[::1]"] {
+        assert_url_roundtrip(path, url_alternate(Scheme::File, None, None, None, path.as_bytes()))?;
+    }
+    Ok(())
 }
 
 #[test]

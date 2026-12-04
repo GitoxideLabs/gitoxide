@@ -645,10 +645,12 @@ fn ipv6_address_scp_like() -> gix_testtools::TestResult {
 
 #[test]
 fn ipv6_address_scp_like_with_user() -> gix_testtools::TestResult {
-    let result = gix_url::parse("user@[::1]:repo");
-    assert!(
-        result.is_err(),
-        "SCP-like format with brackets is not supported - Git doesn't support this either"
-    );
-    Ok(())
+    // Git parses this as user `user`, host `::1`, path `repo`:
+    //   `git fetch-pack --diag-url 'user@[::1]:repo'` reports `userandhost=user@::1`, `path=repo`.
+    // The bracketed host may be preceded by a `user@` part, just like the no-user form above.
+    assert_ipv6_url_roundtrip(
+        "user@[::1]:repo",
+        url_alternate(Scheme::Ssh, "user", "[::1]", None, b"repo"),
+        "::1",
+    )
 }

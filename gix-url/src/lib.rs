@@ -61,6 +61,9 @@ mod simple_url;
 /// Errors with input context include offending bytes as `input` [metadata](gix_error::Error::metadata()).
 /// Overlong URLs may retain only a prefix of the input.
 ///
+/// A user-qualified bracketed IPv6 target requires a repository path, as in `user@[::1]:repo`.
+/// Prefix a local path resembling such a target with `./`, as in `./user@[::1]`.
+///
 /// Locations of the `<helper>::<address>` form described in
 /// [`gitremote-helpers`](https://git-scm.com/docs/gitremote-helpers) are recognized before any URL
 /// syntax, so an address may itself contain `://`. They are represented as

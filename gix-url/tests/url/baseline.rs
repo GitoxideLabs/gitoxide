@@ -41,6 +41,49 @@ fn parse_remote_helpers_like_git() -> gix_testtools::TestResult {
 }
 
 #[test]
+fn bracketed_scp_deviations_from_git() -> gix_testtools::TestResult {
+    use std::fmt::Write;
+
+    let base = gix_testtools::scripted_fixture_read_only("make_baseline.sh")?;
+    let baseline = std::fs::read_to_string(base.join("git-baseline.scp-deviations"))?.replace("\r\n", "\n");
+    let mut comparison = String::new();
+    for record in baseline.trim_end().split("\n\n") {
+        let (input, git) = record
+            .split_once('\n')
+            .expect("the fixture records the URL and Git's result");
+        writeln!(comparison, "{input:?}\n{git}")?;
+        match gix_url::parse(input) {
+            Ok(url) => writeln!(comparison, "Gitoxide: {:?}, path={:?}\n", url.scheme, url.path)?,
+            Err(err) => writeln!(comparison, "Gitoxide: {err:#?}\n")?,
+        }
+    }
+    insta::assert_snapshot!(comparison.trim_end(), "Known differences in bracketed SCP and local paths", @r#"
+    "./user@[::1]"
+    Diag: url=./user@[::1]
+    Diag: protocol=file
+    Diag: hostandport=./user@[::1
+    Diag: path=]
+    Git exit: 0
+    Gitoxide: File, path="./user@[::1]"
+
+    "[::1]"
+    fatal: no path specified; see 'git help pull' for valid url syntax
+    Git exit: 128
+    Gitoxide: File, path="[::1]"
+
+    "user@[::1]:"
+    Diag: url=user@[::1]:
+    Diag: protocol=ssh
+    Diag: userandhost=user@::1
+    Diag: port=NONE
+    Diag: path=
+    Git exit: 0
+    Gitoxide: SCP-like target does not specify a path to a repository, input="user@[::1]:"
+    "#);
+    Ok(())
+}
+
+#[test]
 fn parse_and_compare_baseline_urls() {
     let mut passed = 0;
     let mut failed = 0;

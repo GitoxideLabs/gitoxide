@@ -26,7 +26,7 @@ impl UrlKind {
 
 pub(crate) enum InputScheme {
     Url { protocol_end: usize },
-    Scp { colon: usize },
+    Scp { colon: Option<usize> },
     Local,
     RemoteHelper { helper_end: usize },
 }
@@ -59,35 +59,32 @@ pub(crate) fn find_scheme(input: &BStr) -> InputScheme {
         return InputScheme::Url { protocol_end };
     }
 
-    // Find colon, but skip over IPv6 brackets if present
-    let colon = if input.starts_with(b"[") {
-        // IPv6 address, find the closing bracket first
-        if let Some(bracket_end) = input.find_byte(b']') {
-            // Look for colon after the bracket
-            input[bracket_end + 1..]
-                .find_byte(b':')
-                .map(|pos| bracket_end + 1 + pos)
-        } else {
-            // No closing bracket, treat as regular search
-            input.find_byte(b':')
-        }
-    } else {
-        input.find_byte(b':')
+    let Some(first_colon) = input.find_byte(b':') else {
+        return InputScheme::Local;
+    };
+    // Only a leading `[` or an `@[` before the first colon can open a bracketed host.
+    // Brackets elsewhere must not hide the host/path separator.
+    let user_bracket = input[..first_colon].find("@[").map(|at| at + 1);
+    let host_end = user_bracket
+        .or_else(|| input.starts_with(b"[").then_some(0))
+        .and_then(|start| input[start..].find_byte(b']').map(|end| start + end + 1));
+    let colon = match host_end {
+        Some(end) => input[end..].find_byte(b':').map(|pos| end + pos),
+        None => Some(first_colon),
     };
 
-    if let Some(colon) = colon {
-        // allow user to select files containing a `:` by passing them as absolute or relative path
-        // this is behavior explicitly mentioned by the scp and git manuals
-        let explicitly_local = &input[..colon].contains(&b'/');
-        let has_drive =
-            cfg!(windows) && gix_path::windows_drive_prefix(input).is_some_and(|prefix| prefix.len() == colon + 1);
+    // A slash before the colon lets users select a local path that contains a `:`.
+    let explicitly_local = input[..colon.unwrap_or(first_colon)].contains(&b'/');
+    let has_drive = cfg!(windows)
+        && gix_path::windows_drive_prefix(input).is_some_and(|prefix| Some(prefix.len()) == colon.map(|pos| pos + 1));
 
-        if !explicitly_local && !has_drive {
-            return InputScheme::Scp { colon };
-        }
+    // A user-qualified bracketed host without a separator is an incomplete SCP target,
+    // but an unqualified bracketed literal without one still defaults to a local path.
+    if !explicitly_local && !has_drive && (colon.is_some() || user_bracket.is_some()) {
+        InputScheme::Scp { colon }
+    } else {
+        InputScheme::Local
     }
-
-    InputScheme::Local
 }
 
 /// Parse remote-helper syntax like `codecommit::eu-central-1://repository`, with `helper_end` pointing at the first
@@ -202,22 +199,18 @@ pub(crate) fn url(input: &BStr, protocol_end: usize) -> Result<crate::Url> {
     })
 }
 
-pub(crate) fn scp(input: &BStr, colon: usize) -> Result<crate::Url> {
+pub(crate) fn scp(input: &BStr, colon: Option<usize>) -> Result<crate::Url> {
     let input = input_to_utf8(input, UrlKind::Scp)?;
 
-    // TODO: this incorrectly splits at IPv6 addresses, check for `[]` before splitting
-    let (host, path) = input.split_at(colon);
-    debug_assert_eq!(path.get(..1), Some(":"), "{path} should start with :");
-    let path = &path[1..];
-
-    if path.is_empty() {
+    let Some(colon) = colon.filter(|&pos| pos + 1 < input.len()) else {
         bail!(
             "{} does not specify a path to a repository"
                 .validation()
                 .with_input(input.as_bytes()),
             UrlKind::Scp.as_str()
         );
-    }
+    };
+    let (host, path) = (&input[..colon], &input[colon + 1..]);
 
     // The path returned by the parsed url often has the wrong number of leading `/` characters but
     // should never differ in any other way (ssh URLs should not contain a query or fragment part).

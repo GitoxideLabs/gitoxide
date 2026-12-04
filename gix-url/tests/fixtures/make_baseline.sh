@@ -55,7 +55,7 @@ for path in "repo" "re:po" "re/po"; do
     tests+=("./$protocol:$host/~$path")
   done
   # SCP like urls
-  for host in "user@name@host" "user_name@host" "host" "[::1]" "[fe80::1%Eth0]"; do
+  for host in "user@name@host" "user_name@host" "host" "[::1]" "user@[::1]" "[fe80::1%Eth0]"; do
     tests+=("$host:$path")
     tests+=("$host:/~$path")
   done
@@ -85,6 +85,12 @@ tests+=(
   "ssh://host/%23fragment"
   "ssh://host/%252F"
   "git://host/a%2Fb"
+)
+# Only brackets at the start of the host can hide colons from the SCP separator search.
+tests+=(
+  "foo[bar:baz]"
+  "team[ops@host:repo]"
+  "team[ops]@[::1]:repo"
 )
 tests_unix+=(
   "file:///repo"
@@ -124,6 +130,22 @@ do
   echo ";"
   git -C temp-repo fetch-pack --diag-url "$url"
 done | tee -a git-baseline.unix >>git-baseline.windows
+
+# A user-qualified IPv6 host without an SCP separator fails before Git emits a `Diag:` record.
+{
+  url="user@[::1]"
+  printf '%s\n' "$url"
+  LC_ALL=C git -C temp-repo fetch-pack --diag-url "$url" 2>&1 || :
+} >git-baseline.scp-missing-path
+
+# Keep known deviations separate from the parity baseline so a change on either side is visible.
+for url in "./user@[::1]" "[::1]" "user@[::1]:"
+do
+  printf '%s\n' "$url"
+  status=0
+  LC_ALL=C git -C temp-repo fetch-pack --diag-url "$url" 2>&1 || status=$?
+  printf 'Git exit: %s\n\n' "$status"
+done >git-baseline.scp-deviations
 
 # `fetch-pack --diag-url` rejects remote-helper syntax before reaching Git's remote-helper
 # dispatch. Use a minimal helper to record how Git splits `<helper>::<address>` instead.
