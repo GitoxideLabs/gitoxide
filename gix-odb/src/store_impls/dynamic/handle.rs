@@ -38,7 +38,7 @@ pub(crate) enum IntraPackLookup<'a> {
     },
 }
 
-impl IntraPackLookup<'_> {
+impl<'a> IntraPackLookup<'a> {
     pub(crate) fn matches(&self, files: &types::IndexAndPacks) -> bool {
         match (self, files) {
             (IntraPackLookup::Single(expected), types::IndexAndPacks::Index(bundle)) => bundle
@@ -70,6 +70,25 @@ impl IntraPackLookup<'_> {
                 None => None,
             },
         })
+    }
+
+    pub(crate) fn iter(self) -> Box<dyn Iterator<Item = Result<gix_pack::index::Entry>> + 'a> {
+        match self {
+            Self::Single(index) => Box::new(index.iter()),
+            // MIDX entries are ordered by object ID, not grouped by pack. Without a per-pack
+            // lookup table, finding one pack's entries requires scanning the MIDX.
+            Self::Multi {
+                index,
+                required_pack_index,
+            } => Box::new(index.iter().filter_map(move |entry| match entry {
+                Ok(e) => (e.pack_index == required_pack_index).then_some(Ok(gix_pack::index::Entry {
+                    oid: e.oid,
+                    pack_offset: e.pack_offset,
+                    crc32: None,
+                })),
+                Err(err) => Some(Err(err)),
+            })),
+        }
     }
 }
 
@@ -117,26 +136,21 @@ pub(crate) mod index_lookup {
             &self,
             pack_id: gix_pack::data::Id,
         ) -> Option<Box<dyn Iterator<Item = Result<gix_pack::index::Entry>> + '_>> {
-            match &self.file {
-                handle::SingleOrMultiIndex::Single { index, data, .. } => (data.as_ref()?.id == pack_id).then(
-                    || -> Box<dyn Iterator<Item = Result<gix_pack::index::Entry>> + '_> { Box::new(index.iter()) },
-                ),
+            let index = match &self.file {
+                handle::SingleOrMultiIndex::Single { index, data, .. } if data.as_ref()?.id == pack_id => {
+                    IntraPackLookup::Single(index)
+                }
                 handle::SingleOrMultiIndex::Multi {
                     index,
                     pack_id_to_index,
                     ..
-                } => {
-                    let &pack_index = pack_id_to_index.get(&pack_id)?;
-                    Some(Box::new(index.iter().filter_map(move |entry| match entry {
-                        Ok(e) => (e.pack_index == pack_index).then_some(Ok(gix_pack::index::Entry {
-                            oid: e.oid,
-                            pack_offset: e.pack_offset,
-                            crc32: None,
-                        })),
-                        Err(err) => Some(Err(err)),
-                    })))
-                }
-            }
+                } => IntraPackLookup::Multi {
+                    index,
+                    required_pack_index: *pack_id_to_index.get(&pack_id)?,
+                },
+                _ => return None,
+            };
+            Some(index.iter())
         }
 
         pub(crate) fn pack(&self, pack_id: gix_pack::data::Id) -> Option<&Arc<gix_pack::data::File>> {

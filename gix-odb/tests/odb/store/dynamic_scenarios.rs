@@ -613,6 +613,51 @@ fn pack_generation_copies_entries_retained_by_the_counting_clone() -> Result {
 }
 
 #[test]
+fn independent_stable_handles_resolve_live_pack_locations() -> Result {
+    use gix_pack::Find;
+
+    let fixture = gix_testtools::scripted_fixture_read_only("make_repo_multi_index.sh")?;
+    let objects_dir = fixture.join(".git/objects");
+    let index = gix_pack::multi_index::File::at(objects_dir.join("pack/multi-pack-index"))?;
+    let object_id = index.oid_at_index(0);
+    for use_multi_pack_index in [false, true] {
+        let store = std::sync::Arc::new(gix_odb::Store::at_opts(
+            objects_dir.clone(),
+            index.object_hash(),
+            &mut std::iter::empty(),
+            gix_odb::store::init::Options {
+                use_multi_pack_index,
+                ..Default::default()
+            },
+        )?);
+        let mut consumer = store.to_handle_arc();
+        consumer.prevent_pack_unload();
+        assert!(
+            consumer.packed_object_count()? > 0,
+            "the consumer loads the index before another handle maps the pack"
+        );
+
+        let mut producer = store.to_handle_arc();
+        producer.prevent_pack_unload();
+        let location = producer
+            .location_by_oid(object_id, &mut Vec::new())?
+            .expect("the fixture object is packed");
+        assert!(
+            consumer.entry_by_location(&location).is_some(),
+            "the consumer reads entries from the pack mapped by the producer: multi={use_multi_pack_index}"
+        );
+        assert!(
+            consumer
+                .pack_offsets_and_oid(location.pack_id)?
+                .expect("the shared index is available")
+                .contains(&(location.pack_offset, object_id.to_owned())),
+            "the consumer resolves offsets through the shared index: multi={use_multi_pack_index}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn a_stable_location_keeps_a_deleted_midx_pack_available_across_refresh() -> Result {
     let mut fixture = OdbFixture::from_script()?;
     fixture.publish(Database::Primary, Pack::A, Component::Pack)?;

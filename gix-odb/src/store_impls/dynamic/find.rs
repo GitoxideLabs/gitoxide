@@ -1,9 +1,16 @@
-use std::{ops::Deref, sync::Arc};
+use std::{
+    ops::Deref,
+    sync::{Arc, atomic::Ordering},
+};
 
 use gix_error::{Message, OptionExt, Result, ResultExt, bail, not_found};
 use gix_pack::cache::DecodeEntry;
 
-use crate::store::{handle, load_index};
+use crate::store::{
+    handle::{self, IntraPackLookup},
+    load_index,
+    types::IndexAndPacks,
+};
 
 #[derive(Copy, Clone)]
 pub(crate) struct DeltaBaseRecursion<'a> {
@@ -38,6 +45,52 @@ pub(super) fn delta_base_lookup_error(base_id: &gix_hash::oid, object_id: &gix_h
     Message::new("Could not resolve delta base object")
         .with("base_id", base_id.to_string())
         .with("object_id", object_id.to_string())
+}
+
+impl super::Store {
+    /// Resolve `pack_id` in the shared catalog when a handle's local and retained lookups miss.
+    ///
+    /// Search only slots reachable from the captured catalog, skipping slots with a newer generation.
+    /// `use_pack` borrows the already-loaded pack and its matching index from the same pinned bundle,
+    /// so they stay paired even if maintenance replaces the slot. Return `None` if the pair is
+    /// unavailable, without loading files or refreshing the catalog.
+    fn with_live_pack<T>(
+        &self,
+        pack_id: gix_pack::data::Id,
+        use_pack: impl FnOnce(IntraPackLookup<'_>, &Arc<gix_pack::data::File>) -> T,
+    ) -> Option<T> {
+        let catalog = self.catalog.load();
+        for &slot_id in &catalog.index.slot_indices {
+            let slot = &catalog.slots[slot_id];
+            // Pin the bundle before checking whether the slot was reused.
+            let files = slot.files.load();
+            if slot.generation.load(Ordering::SeqCst) > catalog.index.generation {
+                continue;
+            }
+            match files.as_ref() {
+                Some(IndexAndPacks::Index(bundle)) => {
+                    if let Some(pack) = bundle.data.loaded().filter(|pack| pack.id == pack_id) {
+                        return Some(use_pack(IntraPackLookup::Single(bundle.index.loaded()?), pack));
+                    }
+                }
+                Some(IndexAndPacks::MultiIndex(bundle)) => {
+                    if let Some((pack_index, pack)) = bundle.data.iter().enumerate().find_map(|(index, file)| {
+                        file.loaded()
+                            .filter(|pack| pack.id == pack_id)
+                            .map(|pack| (index, pack))
+                    }) {
+                        let index = IntraPackLookup::Multi {
+                            index: bundle.multi_index.loaded()?,
+                            required_pack_index: pack_index as gix_pack::multi_index::PackIndex,
+                        };
+                        return Some(use_pack(index, pack));
+                    }
+                }
+                None => {}
+            }
+        }
+        None
+    }
 }
 
 impl<S> super::Handle<S>
@@ -471,6 +524,14 @@ where
                         .collect::<Result<Vec<_>>>()
                         .map(Some);
                 }
+                if let Some(offsets) = self.store.with_live_pack(pack_id, |index, _| {
+                    index
+                        .iter()
+                        .map(|e| e.map(|e| (e.pack_offset, e.oid)))
+                        .collect::<Result<Vec<_>>>()
+                }) {
+                    return offsets.map(Some);
+                }
             }
 
             {
@@ -499,7 +560,8 @@ where
                     .lock()
                     .iter()
                     .find_map(|index| index.pack(location.pack_id).cloned())
-            })?;
+            })
+            .or_else(|| self.store.with_live_pack(location.pack_id, |_, pack| Arc::clone(pack)))?;
         pack.entry_slice(location.entry_range(location.pack_offset))
             .map(|data| gix_pack::find::Entry {
                 data: data.to_owned(),

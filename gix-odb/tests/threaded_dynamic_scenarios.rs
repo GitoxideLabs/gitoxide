@@ -66,6 +66,82 @@ fn contended_lookup(
 }
 
 #[test]
+fn live_pack_locations_do_not_wait_for_unrelated_index_loads() -> Result {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Duration,
+    };
+
+    use gix_odb::{pack::Find as _, store::init::debug};
+
+    let mut fixture = OdbFixture::from_script()?;
+    fixture.install_pack(Database::Primary, Pack::A)?;
+    let (locked_tx, locked_rx) = crossbeam_channel::bounded(1);
+    let (resume_tx, resume_rx) = crossbeam_channel::bounded(1);
+    let pause = Arc::new(AtomicBool::new(false));
+    let store = Arc::new(gix_odb::Store::at_opts(
+        fixture.objects_dir(Database::Primary),
+        fixture.manifest.object_hash,
+        &mut std::iter::empty(),
+        gix_odb::store::init::Options {
+            debug: Some(debug::Options::new({
+                let pause = Arc::clone(&pause);
+                move |point| {
+                    if matches!(point, debug::Point::IndexSlotLocked { .. }) && pause.swap(false, Ordering::SeqCst) {
+                        locked_tx.send(()).expect("the test waits for the new index load");
+                        resume_rx.recv().expect("the test releases the new index load");
+                    }
+                }
+            })),
+            ..Default::default()
+        },
+    )?);
+    let mut reader = store.to_handle_arc();
+    reader.prevent_pack_unload();
+    reader.packed_object_count()?;
+    let mut producer = store.to_handle_arc();
+    producer.prevent_pack_unload();
+    let id = fixture.manifest.pack(Pack::A).object_ids[0];
+    let location = producer
+        .location_by_oid(&id, &mut Vec::new())?
+        .expect("the producer maps the already indexed pack");
+    let offset = location.pack_offset;
+
+    fixture.install_pack(Database::Primary, Pack::B)?;
+    let new_id = fixture.manifest.pack(Pack::B).object_ids[0];
+    pause.store(true, Ordering::SeqCst);
+    let loader = std::thread::spawn(move || producer.location_by_oid(&new_id, &mut Vec::new()));
+    locked_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the new index load starts");
+
+    let (read_tx, read_rx) = crossbeam_channel::bounded(1);
+    let reader = std::thread::spawn(move || {
+        let entry = reader.entry_by_location(&location);
+        let offsets = reader.pack_offsets_and_oid(location.pack_id);
+        read_tx
+            .send((entry, offsets))
+            .expect("the test reads the lookup results");
+    });
+    let result = read_rx.recv_timeout(Duration::from_secs(5));
+    resume_tx.send(())?;
+    assert!(loader.join().expect("the loader does not panic")?.is_some());
+    reader.join().expect("the reader does not panic");
+    let (entry, offsets) = result.expect("live pack access finishes while the other index is loading");
+    assert!(entry.is_some(), "the shared pack provides the entry");
+    assert!(
+        offsets?
+            .expect("the shared pack provides its index")
+            .contains(&(offset, id)),
+        "the index resolves the entry back to its object"
+    );
+    Ok(())
+}
+
+#[test]
 fn healthy_index_loads_do_not_block_independent_slots() -> Result {
     use std::{
         sync::{
