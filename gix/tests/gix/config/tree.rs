@@ -67,6 +67,7 @@ mod keys {
             (&gix::config::tree::gpg::Ssh::PROGRAM, BStr::new(b"ssh-keygen")),
             (&gix::config::tree::Commit::GPG_SIGN, BStr::new(b"false")),
             (&gix::config::tree::gitoxide::Core::SHALLOW_FILE, BStr::new(b"shallow")),
+            (&gix::config::tree::gitoxide::Objects::REFRESH_AFTER, BStr::new(b"1000")),
             (
                 &gix::config::tree::gitoxide::Objects::REPLACE_REF_BASE,
                 BStr::new(b"refs/replace/"),
@@ -1714,6 +1715,21 @@ mod gitoxide {
             assert_eq!(
                 gitoxide::Committer::EMAIL_FALLBACK.validated_assignment("email".into())?,
                 "gitoxide.committer.emailFallback=email"
+            );
+            Ok(())
+        }
+    }
+    mod objects {
+        use std::time::Duration;
+
+        use gix::config::tree::{Key, gitoxide};
+        use gix_testtools::TestResult;
+
+        #[test]
+        fn refresh_after() -> TestResult {
+            assert_eq!(
+                gitoxide::Objects::REFRESH_AFTER.validated_assignment_fmt(&Duration::from_secs(1).as_millis())?,
+                "gitoxide.objects.refreshAfter=1000"
             );
             Ok(())
         }

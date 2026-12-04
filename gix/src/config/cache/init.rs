@@ -130,6 +130,7 @@ impl Cache {
         let object_kind_hint = util::disambiguate_hint(&config, lenient_config)?;
         let (static_pack_cache_limit_bytes, pack_cache_bytes, object_cache_bytes) =
             util::parse_object_caches(&config, lenient_config, filter_config_section)?;
+        let object_refresh_mode = util::parse_object_refresh_mode(&config, lenient_config, filter_config_section)?;
         let loose_compression = super::access::loose_compression(&config, lenient_config, filter_config_section)?;
         let shared_repository_permissions =
             config::file_mut::shared_repository_permissions(&config, filter_config_section)
@@ -146,6 +147,7 @@ impl Cache {
             static_pack_cache_limit_bytes,
             pack_cache_bytes,
             object_cache_bytes,
+            object_refresh_mode,
             loose_compression,
             reflog,
             shared_repository_permissions,
@@ -208,6 +210,8 @@ impl Cache {
                 .with_lenient_default(self.lenient_config)?;
         let refs_namespace = util::query_refs_namespace(config, self.lenient_config, self.filter_config_section)?;
         let object_caches = util::parse_object_caches(config, self.lenient_config, self.filter_config_section)?;
+        let object_refresh_mode =
+            util::parse_object_refresh_mode(config, self.lenient_config, self.filter_config_section)?;
         let loose_compression =
             super::access::loose_compression(config, self.lenient_config, self.filter_config_section)?;
 
@@ -225,6 +229,7 @@ impl Cache {
             self.pack_cache_bytes,
             self.object_cache_bytes,
         ) = object_caches;
+        self.object_refresh_mode = object_refresh_mode;
         self.loose_compression = loose_compression;
 
         self.user_agent = Default::default();
@@ -442,15 +447,20 @@ impl crate::Repository {
             previous_static_pack_cache_limit_bytes,
             previous_pack_cache_bytes,
             previous_object_cache_bytes,
+            previous_object_refresh_mode,
             previous_loose_compression,
         ) = (
             self.config.static_pack_cache_limit_bytes,
             self.config.pack_cache_bytes,
             self.config.object_cache_bytes,
+            self.config.object_refresh_mode,
             self.config.loose_compression,
         );
         self.config.reread_values_and_clear_caches_replacing_config(config)?;
         self.apply_changed_values();
+        if previous_object_refresh_mode != self.config.object_refresh_mode {
+            self.objects.refresh = self.config.object_refresh_mode;
+        }
         if previous_static_pack_cache_limit_bytes != self.config.static_pack_cache_limit_bytes
             || previous_pack_cache_bytes != self.config.pack_cache_bytes
             || previous_object_cache_bytes != self.config.object_cache_bytes

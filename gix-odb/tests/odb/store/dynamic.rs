@@ -68,6 +68,24 @@ fn all_orderings() -> [Ordering; 2] {
     ]
 }
 
+#[test]
+fn unallocatable_initial_slot_count_is_an_error() -> gix_error::TestResult {
+    let result = gix_odb::Store::at_opts(
+        fixture_path("objects"),
+        gix_hash::Kind::Sha1,
+        &mut std::iter::empty(),
+        store::init::Options {
+            slots: store::init::Slots::AsNeededByDiskState {
+                multiplier: 1.0,
+                minimum: usize::MAX,
+            },
+            ..Default::default()
+        },
+    );
+    assert!(result.is_err(), "an impossible slot allocation returns an I/O error");
+    Ok(())
+}
+
 #[derive(Debug, Copy, Clone)]
 struct PackMetrics {
     objects: usize,
@@ -121,6 +139,222 @@ fn db_with_all_object_sources() -> Result<(gix_odb::Handle, gix_testtools::tempf
 }
 
 #[test]
+fn stable_locations_distinguish_packs_with_colliding_path_crcs() -> gix_error::TestResult {
+    use gix_pack::Find;
+
+    let fixture = crate::scripted_fixture_read_only("make_pack_id_collision.sh")?;
+    let objects_dir = fixture.join("objects");
+    let mut handle = crate::odb_at(&objects_dir)?;
+    handle.prevent_pack_unload();
+    let object_hash = handle.store_ref().object_hash();
+    let packs = [
+        gix_pack::data::File::at(objects_dir.join("pack/pack-446fae5b7acbf932.pack"), object_hash)?,
+        gix_pack::data::File::at(objects_dir.join("pack/pack-da48020c4b9ad19b.pack"), object_hash)?,
+    ];
+    assert_eq!(packs[0].id, packs[1].id, "the fixture reproduces a path-CRC collision");
+
+    let mut locations = Vec::new();
+    for pack in &packs {
+        let index = gix_pack::index::File::at(pack.path().with_extension("idx"), object_hash)?;
+        assert_eq!(index.num_objects(), 1, "each fixture pack has its own single blob");
+        let object_id = index.oid_at_index(0).to_owned();
+        let location = handle
+            .location_by_oid(&object_id, &mut Vec::new())?
+            .expect("the packed fixture object is present");
+        locations.push((location, object_id));
+    }
+    assert_ne!(
+        locations[0].0.pack_id, locations[1].0.pack_id,
+        "locations identify distinct packs despite their colliding path CRCs"
+    );
+    for (pack, (location, object_id)) in packs.iter().zip(locations) {
+        assert_eq!(
+            handle.entry_by_location(&location).expect("the pack is retained").data,
+            pack.entry_slice(location.entry_range(location.pack_offset))
+                .expect("the location names a complete entry"),
+            "a retained location returns bytes from its own pack"
+        );
+        assert_eq!(
+            handle
+                .pack_offsets_and_oid(location.pack_id)?
+                .expect("the index is retained"),
+            vec![(location.pack_offset, object_id)],
+            "the retained index maps the location to the correct object"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_invalidation_retries_repairs_with_unchanged_metadata() -> gix_testtools::TestResult {
+    for (extension, use_multi_pack_index) in [("idx", false), ("pack", false), ("pack", true)] {
+        let fixture = crate::scripted_fixture_writable("make_repo_multi_index.sh")?;
+        gix_testtools::git(fixture.path(), "prune-packed")?;
+        let objects_dir = fixture.path().join(".git/objects");
+        let pack_dir = objects_dir.join("pack");
+        let object_hash = gix_testtools::object_hash();
+        let index_path = {
+            let multi_index = gix_pack::multi_index::File::at(pack_dir.join("multi-pack-index"))?;
+            pack_dir.join(
+                multi_index
+                    .index_names()
+                    .first()
+                    .expect("the fixture has packed objects"),
+            )
+        };
+        let object_id = {
+            let index = gix_pack::index::File::at(&index_path, object_hash)?;
+            index.oid_at_index(0).to_owned()
+        };
+        let path = index_path.with_extension(extension);
+        let original = std::fs::read(&path)?;
+        let mtime = filetime::FileTime::from_last_modification_time(&std::fs::metadata(&path)?);
+        let mut malformed = original.clone();
+        // Both formats store their version at bytes 4..8; an unknown version fails before retaining a mapping.
+        malformed[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
+        let mut permissions = std::fs::metadata(&path)?.permissions();
+        #[expect(clippy::permissions_set_readonly_false, reason = "disposable fixture copy")]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&path, permissions)?;
+        std::fs::write(&path, &malformed)?;
+        filetime::set_file_mtime(&path, mtime)?;
+        let failed_metadata = std::fs::metadata(&path)?;
+        let mut handle = gix_odb::at_opts(
+            objects_dir,
+            object_hash,
+            Vec::new(),
+            store::init::Options {
+                use_multi_pack_index,
+                ..Default::default()
+            },
+        )?;
+        handle.refresh = store::RefreshMode::AfterDuration(std::time::Duration::from_secs(60));
+        let mut buffer = Vec::new();
+        handle
+            .find(&object_id, &mut buffer)
+            .expect_err("the malformed file cannot load");
+
+        std::fs::write(&path, &original)?;
+        filetime::set_file_mtime(&path, mtime)?;
+        let repaired_metadata = std::fs::metadata(&path)?;
+        assert_eq!(
+            repaired_metadata.len(),
+            failed_metadata.len(),
+            "repair preserves the file length"
+        );
+        assert_eq!(
+            repaired_metadata.modified()?,
+            failed_metadata.modified()?,
+            "repair preserves the modification time"
+        );
+        let verified = gix_testtools::git_command(fixture.path())
+            .arg("verify-pack")
+            .arg(&index_path)
+            .output()?;
+        assert!(
+            verified.status.success(),
+            "Git verifies the repaired pack and index: {}",
+            String::from_utf8_lossy(&verified.stderr)
+        );
+        handle
+            .find(&object_id, &mut buffer)
+            .expect_err("unchanged metadata retains the previous load error");
+        let metrics = handle.store_ref().metrics();
+        handle.store_ref().mark_disk_state_stale();
+        assert_eq!(
+            handle.store_ref().metrics(),
+            metrics,
+            "invalidation does not eagerly load files, scan the disk, or discard existing mappings"
+        );
+        let object = handle.find(&object_id, &mut buffer)?;
+        assert_eq!(
+            gix_object::compute_hash(object_hash, object.kind, object.data)?,
+            object_id,
+            "explicit invalidation makes the repaired object readable"
+        );
+        let loaded = handle.store_ref().metrics();
+        handle.store_ref().mark_disk_state_stale();
+        assert_eq!(
+            handle.store_ref().metrics(),
+            loaded,
+            "loaded packs and indices remain mapped"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_invalidation_recovers_a_failed_pack_in_a_retired_multi_index() -> gix_testtools::TestResult {
+    use std::time::Duration;
+
+    use gix_object::Find as _;
+
+    let fixture = crate::scripted_fixture_writable("make_repo_multi_index.sh")?;
+    let objects_dir = fixture.path().join(".git/objects");
+    let pack_dir = objects_dir.join("pack");
+    let multi_index_path = pack_dir.join("multi-pack-index");
+    let object_hash = gix_testtools::object_hash();
+    let index_path = {
+        let multi_index = gix_pack::multi_index::File::at(&multi_index_path)?;
+        pack_dir.join(
+            multi_index
+                .index_names()
+                .first()
+                .expect("the fixture has packed objects"),
+        )
+    };
+    let object_id = {
+        let index = gix_pack::index::File::at(&index_path, object_hash)?;
+        index.oid_at_index(0).to_owned()
+    };
+    let pack_path = index_path.with_extension("pack");
+    let original = std::fs::read(&pack_path)?;
+    let mtime = filetime::FileTime::from_last_modification_time(&std::fs::metadata(&pack_path)?);
+    let mut malformed = original.clone();
+    malformed[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
+    let mut permissions = std::fs::metadata(&pack_path)?.permissions();
+    #[expect(clippy::permissions_set_readonly_false, reason = "disposable fixture copy")]
+    permissions.set_readonly(false);
+    std::fs::set_permissions(&pack_path, permissions)?;
+    std::fs::write(&pack_path, &malformed)?;
+    filetime::set_file_mtime(&pack_path, mtime)?;
+    let handle = crate::odb_at(objects_dir)?;
+    let mut buffer = Vec::new();
+    handle
+        .find(&object_id, &mut buffer)
+        .expect_err("the old MIDX records the failed pack load");
+    let mut current = handle.clone();
+    current.refresh = store::RefreshMode::AfterAllIndicesLoaded;
+
+    std::fs::write(&pack_path, &original)?;
+    filetime::set_file_mtime(&pack_path, mtime)?;
+    handle
+        .find(&object_id, &mut buffer)
+        .expect_err("same-metadata repair keeps the old error cached");
+    // A changed MIDX timestamp replaces its resource node even when its contents stay the same.
+    let changed = std::fs::metadata(&multi_index_path)?.modified()? + Duration::from_secs(1);
+    filetime::set_file_mtime(&multi_index_path, filetime::FileTime::from_system_time(changed))?;
+    let refreshes = handle.store_ref().metrics().num_refreshes;
+    assert!(
+        current.try_find(&missing_id(&current), &mut buffer)?.is_none(),
+        "another handle refreshes the MIDX while looking for a missing object"
+    );
+    assert!(
+        handle.store_ref().metrics().num_refreshes > refreshes,
+        "the store replaced the MIDX resource after observing its changed timestamp"
+    );
+
+    handle.store_ref().mark_disk_state_stale();
+    let object = handle.find(&object_id, &mut buffer)?;
+    assert_eq!(
+        gix_object::compute_hash(object_hash, object.kind, object.data)?,
+        object_id,
+        "the old handle leaves its retired MIDX node and reads the repaired pack"
+    );
+    Ok(())
+}
+
+#[test]
 fn multi_index_access() -> gix_testtools::TestResult {
     let dir = crate::scripted_fixture_writable("make_repo_multi_index.sh")?;
     let expected = expected_pack_metrics(dir.path())?;
@@ -148,7 +382,7 @@ fn multi_index_access() -> gix_testtools::TestResult {
         let mut buf = Vec::new();
         for oid in handle.iter()?.with_ordering(order) {
             let oid = oid?;
-            assert!(handle.exists(&oid));
+            assert!(handle.exists(&oid)?);
             let obj = handle.find(&oid, &mut buf)?;
             let hdr = handle.try_header(&oid)?.expect("exists");
             assert_eq!(hdr.kind(), obj.kind);
@@ -176,7 +410,7 @@ fn multi_index_access() -> gix_testtools::TestResult {
     );
 
     let non_existing_to_trigger_refresh = missing_id(&handle);
-    handle.exists(&non_existing_to_trigger_refresh);
+    handle.exists(&non_existing_to_trigger_refresh)?;
 
     assert_eq!(
         handle.store_ref().metrics(),
@@ -199,7 +433,7 @@ fn multi_index_access() -> gix_testtools::TestResult {
         handle.store_ref().path().join("pack/multi-pack-index"),
         filetime::FileTime::now(),
     )?;
-    handle.exists(&non_existing_to_trigger_refresh);
+    handle.exists(&non_existing_to_trigger_refresh)?;
 
     assert_eq!(
         handle.store_ref().metrics(),
@@ -224,6 +458,64 @@ fn multi_index_access() -> gix_testtools::TestResult {
         0,
         "there are no alternates"
     );
+    Ok(())
+}
+
+#[test]
+fn multi_index_pack_locations_after_lazy_loading() -> gix_testtools::TestResult {
+    use gix_odb::HeaderExt as _;
+    use gix_pack::Find as _;
+
+    let dir = crate::scripted_fixture_read_only("make_repo_multi_index.sh")?;
+    let objects_dir = dir.join(".git/objects");
+    let multi_index = gix_pack::multi_index::File::at(objects_dir.join("pack/multi-pack-index"))?;
+    let mut object_ids = std::collections::BTreeMap::new();
+    for entry in multi_index.iter() {
+        let entry = entry?;
+        object_ids.entry(entry.pack_index).or_insert(entry.oid);
+    }
+    for load_method in 0..3 {
+        let mut handle = crate::odb_at(&objects_dir)?;
+        handle.prevent_pack_unload();
+        for (&pack_index, object_id) in &object_ids {
+            let mut buf = Vec::new();
+            match load_method {
+                0 => {
+                    handle.find(object_id, &mut buf)?;
+                }
+                1 => {
+                    handle.header(object_id)?;
+                }
+                _ => {}
+            }
+            let location = handle
+                .location_by_oid(object_id, &mut buf)?
+                .expect("the MIDX object is packed");
+            let pack_path = objects_dir
+                .join("pack")
+                .join(&multi_index.index_names()[pack_index as usize])
+                .with_extension("pack");
+            let pack = gix_pack::data::File::at(pack_path, gix_testtools::object_hash())?;
+            assert_eq!(
+                handle
+                    .clone()
+                    .entry_by_location(&location)
+                    .expect("the clone retains the loaded pack")
+                    .data,
+                pack.entry_slice(location.entry_range(location.pack_offset))
+                    .expect("the entry is in its component pack"),
+                "every loading path preserves direct lookup of each MIDX component"
+            );
+            assert!(
+                handle
+                    .pack_offsets_and_oid(location.pack_id)?
+                    .expect("the loaded pack has an index")
+                    .iter()
+                    .any(|(_, id)| id == object_id),
+                "the pack ID also selects the correct MIDX entries"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -274,7 +566,7 @@ fn multi_index_keep_open() -> gix_testtools::TestResult {
         .set_modified(modified)?;
 
     let non_existing_to_trigger_refresh = missing_id(&handle);
-    gix_object::Exists::exists(&handle, &non_existing_to_trigger_refresh);
+    gix_object::Exists::exists(&handle, &non_existing_to_trigger_refresh)?;
 
     assert_eq!(
         handle.store_ref().metrics(),
@@ -285,12 +577,12 @@ fn multi_index_keep_open() -> gix_testtools::TestResult {
             known_reachable_indices: 1,
             open_reachable_packs: 0, /*no pack is open anymore at least as seen from the index*/
             known_packs: expected.packs + 1,
-            unused_slots: 30,
+            unused_slots: 31,
             loose_dbs: 1,
-            unreachable_indices: 1,
-            unreachable_packs: 1
+            unreachable_indices: 0,
+            unreachable_packs: 0
         },
-        "now there is an unreachable index and pack which is still loaded, but whose pack hasn't been loaded"
+        "the old catalog resources are retained only by the stable handle"
     );
 
     assert!(
@@ -298,7 +590,7 @@ fn multi_index_keep_open() -> gix_testtools::TestResult {
         "the entry can still be found even though the location is invalid"
     );
     assert!(
-        handle.exists(&new_oid),
+        handle.exists(&new_oid)?,
         "a replacement multi-pack index with the same mtime exposes its new pack"
     );
     assert_eq!(handle.store_ref().structure()?.len(), 2);
@@ -375,7 +667,7 @@ fn an_object_in_a_pack_moved_by_an_external_process_can_be_found_from_a_stale_ha
     let stale_handle = gix_odb::at(tmp.path().join("objects"), gix_hash::Kind::Sha1)?;
     let id = hex_to_id("dd25c539efbb0ab018caa4cda2d133285634e9b5");
     assert!(
-        stale_handle.exists(&id),
+        stale_handle.exists(&id)?,
         "the soon-to-be-stale handle records the original index without loading its pack"
     );
     assert_eq!(
@@ -390,7 +682,7 @@ fn an_object_in_a_pack_moved_by_an_external_process_can_be_found_from_a_stale_ha
     std::fs::rename(original.with_extension("idx"), moved.with_extension("idx"))?;
     std::fs::rename(original.with_extension("pack"), moved.with_extension("pack"))?;
     assert!(
-        !refresh_handle.exists(&missing_id(&refresh_handle)),
+        !refresh_handle.exists(&missing_id(&refresh_handle))?,
         "a miss refreshes the shared store after the pack pair moved"
     );
 
@@ -569,10 +861,10 @@ fn object_replacement() -> gix_testtools::TestResult {
 }
 
 #[test]
-fn contains() {
+fn contains() -> gix_error::TestResult {
     let handle = db();
 
-    assert!(handle.exists(&hex_to_id("37d4e6c5c48ba0d245164c4e10d5f41140cab980"))); // loose object
+    assert!(handle.exists(&hex_to_id("37d4e6c5c48ba0d245164c4e10d5f41140cab980"))?); // loose object
     assert_eq!(
         handle.store_ref().metrics(),
         gix_odb::store::Metrics {
@@ -591,7 +883,7 @@ fn contains() {
     );
 
     // pack c043, the biggest one
-    assert!(handle.exists(&hex_to_id("dd25c539efbb0ab018caa4cda2d133285634e9b5")));
+    assert!(handle.exists(&hex_to_id("dd25c539efbb0ab018caa4cda2d133285634e9b5"))?);
 
     assert_eq!(
         handle.store_ref().metrics(),
@@ -613,7 +905,7 @@ fn contains() {
     // pack, the smallest one
     // The new handle should make no difference.
     let mut new_handle = handle.clone();
-    assert!(new_handle.exists(&hex_to_id("501b297447a8255d3533c6858bb692575cdefaa0")));
+    assert!(new_handle.exists(&hex_to_id("501b297447a8255d3533c6858bb692575cdefaa0"))?);
     assert_eq!(
         new_handle.store_ref().metrics(),
         gix_odb::store::Metrics {
@@ -631,7 +923,7 @@ fn contains() {
         "when asking for an object in the smallest pack, all in between packs are also loaded."
     );
 
-    assert!(!new_handle.exists(&missing_id(&new_handle)));
+    assert!(!new_handle.exists(&missing_id(&new_handle))?);
     assert_eq!(
         new_handle.store_ref().metrics(),
         gix_odb::store::Metrics {
@@ -650,7 +942,7 @@ fn contains() {
     );
 
     new_handle.refresh_never();
-    assert!(!new_handle.exists(&missing_id(&new_handle)));
+    assert!(!new_handle.exists(&missing_id(&new_handle))?);
     assert_eq!(
         new_handle.store_ref().metrics(),
         gix_odb::store::Metrics {
@@ -668,23 +960,25 @@ fn contains() {
         "if no refreshes are allowed, there is no additional refresh"
     );
 
-    assert_eq!(handle.store_ref().structure().unwrap().len(), 4);
+    assert_eq!(handle.store_ref().structure()?.len(), 4);
+    Ok(())
 }
 
 #[test]
-fn lookup() {
+fn lookup() -> gix_error::TestResult {
     let mut handle = db();
 
-    fn can_locate(db: &gix_odb::Handle, hex_id: &str) {
+    fn can_locate(db: &gix_odb::Handle, hex_id: &str) -> gix_error::TestResult {
         let id = hex_to_id(hex_id);
-        assert!(db.exists(&id));
+        assert!(db.exists(&id)?);
 
         let mut buf = Vec::new();
         let obj = db.find(&id, &mut buf).expect("exists");
 
-        let hdr = db.try_header(&id).unwrap().expect("exists");
+        let hdr = db.try_header(&id)?.expect("exists");
         assert_eq!(obj.kind, hdr.kind());
         assert_eq!(obj.data.len() as u64, hdr.size());
+        Ok(())
     }
     assert_eq!(
         handle.store_ref().metrics(),
@@ -704,9 +998,9 @@ fn lookup() {
     );
 
     // pack (in sort order inherent to the store)
-    can_locate(&handle, "501b297447a8255d3533c6858bb692575cdefaa0"); // pack 11fd
-    can_locate(&handle, "4dac9989f96bc5b5b1263b582c08f0c5f0b58542"); // pack a2bf
-    can_locate(&handle, "dd25c539efbb0ab018caa4cda2d133285634e9b5"); // pack c043
+    can_locate(&handle, "501b297447a8255d3533c6858bb692575cdefaa0")?; // pack 11fd
+    can_locate(&handle, "4dac9989f96bc5b5b1263b582c08f0c5f0b58542")?; // pack a2bf
+    can_locate(&handle, "dd25c539efbb0ab018caa4cda2d133285634e9b5")?; // pack c043
 
     let mut all_loaded = gix_odb::store::Metrics {
         num_handles: 1,
@@ -727,13 +1021,13 @@ fn lookup() {
     );
 
     // Loose
-    can_locate(&handle, "37d4e6c5c48ba0d245164c4e10d5f41140cab980");
+    can_locate(&handle, "37d4e6c5c48ba0d245164c4e10d5f41140cab980")?;
 
     assert!(matches!(
         handle.refresh_mode(),
         store::RefreshMode::AfterAllIndicesLoaded
     ));
-    assert!(!handle.exists(&missing_id(&handle)));
+    assert!(!handle.exists(&missing_id(&handle))?);
 
     all_loaded.num_refreshes += 1;
     assert_eq!(
@@ -744,40 +1038,45 @@ fn lookup() {
 
     handle.refresh_never();
     let previous_refresh_count = all_loaded.num_refreshes;
-    assert!(!handle.exists(&missing_id(&handle)));
+    assert!(!handle.exists(&missing_id(&handle))?);
     assert_eq!(
         handle.store_ref().metrics().num_refreshes,
         previous_refresh_count,
         "it didn't try to refresh the on-disk state after failing to find the object."
     );
+    Ok(())
 }
 
 #[test]
-fn exists_without_refresh() {
+fn contains_for_write_does_not_refresh() -> gix_error::TestResult {
     let handle = db();
     assert!(
-        handle.exists_without_refresh(&hex_to_id("dd25c539efbb0ab018caa4cda2d133285634e9b5")),
+        handle.contains_for_write(&hex_to_id("dd25c539efbb0ab018caa4cda2d133285634e9b5")),
         "the store still reads the object directory once and loads the indices it finds"
     );
     assert!(
-        handle.exists_without_refresh(&hex_to_id("37d4e6c5c48ba0d245164c4e10d5f41140cab980")),
+        handle.contains_for_write(&hex_to_id("37d4e6c5c48ba0d245164c4e10d5f41140cab980")),
         "loose objects are found too"
     );
 
     let num_refreshes = handle.store_ref().metrics().num_refreshes;
-    assert!(!handle.exists_without_refresh(&missing_id(&handle)));
+    assert!(
+        !handle.contains_for_write(&missing_id(&handle)),
+        "an absent object can be written"
+    );
     assert_eq!(
         handle.store_ref().metrics().num_refreshes,
         num_refreshes,
         "a miss doesn't look for new packs…"
     );
 
-    assert!(!handle.exists(&missing_id(&handle)));
+    assert!(!handle.exists(&missing_id(&handle))?);
     assert_eq!(
         handle.store_ref().metrics().num_refreshes,
         num_refreshes + 1,
         "…while `exists()` does, as the handle's refresh mode allows it"
     );
+    Ok(())
 }
 
 fn assert_all_indices_loaded(handle: &gix_odb::Handle, num_refreshes: usize, open_reachable_indices: usize) {
@@ -833,7 +1132,7 @@ fn a_hit_moves_its_index_to_the_front_and_keeps_the_others_in_order() -> Result 
     // pack locations valid; it asserts the mode even for this read-only fixture.
     handle.prevent_pack_unload();
     assert!(
-        !gix_pack::Find::contains(&handle, gix_testtools::object_hash().null_ref()),
+        !gix_pack::Find::contains(&handle, gix_testtools::object_hash().null_ref())?,
         "a miss loads every index, so each clone below starts with all of them, biggest first"
     );
     assert_eq!(
@@ -846,7 +1145,7 @@ fn a_hit_moves_its_index_to_the_front_and_keeps_the_others_in_order() -> Result 
 
     type Lookup = fn(&StoreHandle, &ObjectId) -> Result<bool>;
     let lookups: [(&str, Lookup); 4] = [
-        ("contains", |handle, id| Ok(gix_pack::Find::contains(handle, id))),
+        ("contains", |handle, id| Ok(gix_pack::Find::contains(handle, id)?)),
         ("try_header", |handle, id| {
             Ok(gix_odb::Header::try_header(handle, id)?.is_some())
         }),
@@ -1055,7 +1354,7 @@ fn delta_base_lookup_keeps_its_pack(read_header: bool) -> gix_error::TestResult 
                 handle.prevent_pack_unload();
                 if load_all_indices {
                     assert!(
-                        !gix_pack::Find::contains(&handle, &ObjectId::null(object_hash)),
+                        !gix_pack::Find::contains(&handle, &ObjectId::null(object_hash))?,
                         "a miss loads every index"
                     );
                     assert_eq!(
@@ -1354,9 +1653,9 @@ mod lookup_prefix {
 }
 
 #[test]
-fn missing_objects_triggers_everything_is_loaded() {
+fn missing_objects_triggers_everything_is_loaded() -> gix_error::TestResult {
     let handle = db();
-    assert!(!handle.exists(&missing_id(&handle)));
+    assert!(!handle.exists(&missing_id(&handle))?);
 
     assert_eq!(
         handle.store_ref().metrics(),
@@ -1394,6 +1693,7 @@ fn missing_objects_triggers_everything_is_loaded() {
         },
         "there are still no packs opened as no index contained the object"
     );
+    Ok(())
 }
 
 #[test]
@@ -1408,7 +1708,7 @@ fn iterate_over_a_bunch_of_loose_and_packed_objects() -> gix_testtools::TestResu
         );
         assert_eq!(iter.count(), 146, "it sees the correct amount of objects");
         for id in db.iter()? {
-            assert!(db.exists(&id?), "each object exists");
+            assert!(db.exists(&id?)?, "each object exists");
         }
     }
     Ok(())
@@ -1519,20 +1819,29 @@ fn auto_refresh_with_and_without_id_stability() -> gix_testtools::TestResult {
                 known_reachable_indices: 1,
                 open_reachable_packs: 1,
                 known_packs: 1,
-                unused_slots: 30,
+                unused_slots: 31,
                 loose_dbs: 1,
-                unreachable_indices: 1,
-                unreachable_packs: 1
+                unreachable_indices: 0,
+                unreachable_packs: 0
             },
-            "the removed pack is still loaded"
+            "the removed pack is retained by the stable handle, not the store"
         );
         assert!(
             stable_handle.entry_by_location(&location).is_some(),
             "it finds the old removed location (still loaded) on the old id, it's still cached in the handle, too"
         );
         assert!(
-            stable_handle.clone().entry_by_location(&location).is_some(),
+            stable_handle.pack_offsets_and_oid(location.pack_id)?.is_some(),
+            "the index describing the removed pack is retained along with its data"
+        );
+        let cloned_stable_handle = stable_handle.clone();
+        assert!(
+            cloned_stable_handle.entry_by_location(&location).is_some(),
             "handles without any internal cache also work"
+        );
+        assert!(
+            cloned_stable_handle.pack_offsets_and_oid(location.pack_id)?.is_some(),
+            "clones retain enough index information to consume an existing location"
         );
     }
 
@@ -1554,12 +1863,12 @@ fn auto_refresh_with_and_without_id_stability() -> gix_testtools::TestResult {
             known_reachable_indices: 1,
             open_reachable_packs: 1,
             known_packs: 1,
-            unused_slots: 30,
+            unused_slots: 31,
             loose_dbs: 1,
-            unreachable_indices: 1,
-            unreachable_packs: 1
+            unreachable_indices: 0,
+            unreachable_packs: 0
         },
-        "garbaged slots aren't reclaimed until there is the need. Keeping indices open despite them not being accessible anymore."
+        "the store can immediately reclaim slots after stable handles release their retained resources"
     );
     Ok(())
 }
@@ -1640,7 +1949,7 @@ fn sharing_changes_apply_to_open_databases_without_affecting_other_handles() -> 
             },
         )?;
         assert!(
-            !db.contains(&gix_testtools::object_hash().null()),
+            !db.contains(gix_testtools::object_hash().null_ref())?,
             "a lookup opens the loose database before policy changes"
         );
         let other = db.clone();

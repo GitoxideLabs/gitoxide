@@ -163,8 +163,8 @@ impl<T> gix_object::Exists for Proxy<T>
 where
     T: gix_object::Exists,
 {
-    fn exists(&self, id: &gix_hash::oid) -> bool {
-        self.memory.as_ref().is_some_and(|map| map.borrow().contains_key(id)) || self.inner.exists(id)
+    fn exists(&self, id: &gix_hash::oid) -> Result<bool> {
+        Ok(self.memory.as_ref().is_some_and(|map| map.borrow().contains_key(id)) || self.inner.exists(id)?)
     }
 }
 
@@ -172,10 +172,10 @@ impl<S> Proxy<Cache<crate::store::Handle<S>>>
 where
     S: Deref<Target = crate::Store> + Clone,
 {
-    /// Like [`exists()`](gix_object::Exists::exists), but never look for packs that were added since the last refresh.
-    /// See [`Handle::exists_without_refresh()`](crate::store::Handle::exists_without_refresh()).
-    pub fn exists_without_refresh(&self, id: &gix_hash::oid) -> bool {
-        self.memory.as_ref().is_some_and(|map| map.borrow().contains_key(id)) || self.inner.exists_without_refresh(id)
+    /// Check memory and the object store for an object to avoid a redundant write.
+    /// See [`Handle::contains_for_write()`](crate::store::Handle::contains_for_write) for disk lookup behavior.
+    pub fn contains_for_write(&self, id: &gix_hash::oid) -> bool {
+        self.memory.as_ref().is_some_and(|map| map.borrow().contains_key(id)) || self.inner.contains_for_write(id)
     }
 }
 

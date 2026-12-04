@@ -16,6 +16,7 @@ impl crate::Repository {
         shallow_commits: crate::shallow::CommitsStorage,
         #[cfg(feature = "attributes")] modules: crate::submodule::ModulesFileStorage,
     ) -> Self {
+        objects.refresh = config.object_refresh_mode;
         setup_objects(&mut objects, &config);
         crate::Repository {
             bufs: Some(RefCell::new(Vec::with_capacity(4))),
@@ -87,7 +88,6 @@ impl crate::Repository {
     }
 }
 
-#[cfg_attr(not(feature = "max-performance"), allow(unused_variables, unused_mut))]
 pub(crate) fn setup_objects(objects: &mut crate::OdbHandle, config: &crate::config::Cache) {
     objects.shared_repository_permissions = config.shared_repository_permissions;
     #[cfg(feature = "max-performance")]

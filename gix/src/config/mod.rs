@@ -233,6 +233,8 @@ pub(crate) struct Cache {
     pub(crate) pack_cache_bytes: Option<usize>,
     /// The amount of bytes to use for caching whole objects, or 0 to turn it off entirely.
     pub(crate) object_cache_bytes: usize,
+    /// The policy for filesystem refreshes caused by object misses.
+    pub(crate) object_refresh_mode: gix_odb::store::RefreshMode,
     /// The compression level to use when writing loose objects, from `core.looseCompression` or `core.compression`.
     pub(crate) loose_compression: gix_zlib::Compression,
     /// The amount of bytes we can hold in our static LRU cache. Otherwise, go with the defaults.

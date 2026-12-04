@@ -586,6 +586,7 @@ impl ThreadSafeRepository {
             gitoxide::Objects::decode_limits(&config.resolved, trust, filter_config_section, lenient_config)?;
 
         Ok(ThreadSafeRepository {
+            #[allow(clippy::needless_update, reason = "test-support adds a feature-gated field")]
             objects: OwnShared::new(
                 gix_odb::Store::at_opts(
                     common_dir_ref.join("objects"),
@@ -598,6 +599,7 @@ impl ThreadSafeRepository {
                         shared_repository_permissions: config.shared_repository_permissions,
                         decode_limits,
                         current_dir: current_dir.to_owned().into(),
+                        ..Default::default()
                     },
                 )
                 .or_error()?,

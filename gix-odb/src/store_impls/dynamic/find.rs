@@ -1,11 +1,16 @@
-use gix_error::Result;
-use std::ops::Deref;
+use std::{
+    ops::Deref,
+    sync::{Arc, atomic::Ordering},
+};
 
-use gix_error::{Message, OptionExt, ResultExt, bail, not_found};
-
+use gix_error::{Message, OptionExt, Result, ResultExt, bail, not_found};
 use gix_pack::cache::DecodeEntry;
 
-use crate::store::{handle, load_index};
+use crate::store::{
+    handle::{self, IntraPackLookup},
+    load_index,
+    types::IndexAndPacks,
+};
 
 #[derive(Copy, Clone)]
 pub(crate) struct DeltaBaseRecursion<'a> {
@@ -26,8 +31,6 @@ impl<'a> DeltaBaseRecursion<'a> {
     }
 }
 
-use crate::store::types::PackId;
-
 /// The raised error's [metadata](gix_error::Error::metadata()) `max_depth` (unsigned) and `object_id` (hex text) identify
 /// the recursion limit and original object.
 pub(super) fn delta_base_recursion_limit_error(max_depth: usize, object_id: &gix_hash::oid) -> Message {
@@ -44,10 +47,70 @@ pub(super) fn delta_base_lookup_error(base_id: &gix_hash::oid, object_id: &gix_h
         .with("object_id", object_id.to_string())
 }
 
+impl super::Store {
+    /// Resolve `pack_id` in the shared catalog when a handle's local and retained lookups miss.
+    ///
+    /// Search only slots reachable from the captured catalog, skipping slots with a newer generation.
+    /// `use_pack` borrows the already-loaded pack and its matching index from the same pinned bundle,
+    /// so they stay paired even if maintenance replaces the slot. Return `None` if the pair is
+    /// unavailable, without loading files or refreshing the catalog.
+    fn with_live_pack<T>(
+        &self,
+        pack_id: gix_pack::data::Id,
+        use_pack: impl FnOnce(IntraPackLookup<'_>, &Arc<gix_pack::data::File>) -> T,
+    ) -> Option<T> {
+        let catalog = self.catalog.load();
+        for &slot_id in &catalog.index.slot_indices {
+            let slot = &catalog.slots[slot_id];
+            // Pin the bundle before checking whether the slot was reused.
+            let files = slot.files.load();
+            if slot.generation.load(Ordering::SeqCst) > catalog.index.generation {
+                continue;
+            }
+            match files.as_ref() {
+                Some(IndexAndPacks::Index(bundle)) => {
+                    if let Some(pack) = bundle.data.loaded().filter(|pack| pack.id == pack_id) {
+                        return Some(use_pack(IntraPackLookup::Single(bundle.index.loaded()?), pack));
+                    }
+                }
+                Some(IndexAndPacks::MultiIndex(bundle)) => {
+                    if let Some((pack_index, pack)) = bundle.data.iter().enumerate().find_map(|(index, file)| {
+                        file.loaded()
+                            .filter(|pack| pack.id == pack_id)
+                            .map(|pack| (index, pack))
+                    }) {
+                        let index = IntraPackLookup::Multi {
+                            index: bundle.multi_index.loaded()?,
+                            required_pack_index: pack_index as gix_pack::multi_index::PackIndex,
+                        };
+                        return Some(use_pack(index, pack));
+                    }
+                }
+                None => {}
+            }
+        }
+        None
+    }
+}
+
 impl<S> super::Handle<S>
 where
     S: Deref<Target = super::Store> + Clone,
 {
+    fn retain_pack(
+        &self,
+        index: &handle::IndexLookup,
+        pack_index: Option<gix_pack::multi_index::PackIndex>,
+        pack: Arc<gix_pack::data::File>,
+    ) {
+        let mut retained = self.retained_indices.lock();
+        if let Some(known) = retained.iter_mut().find(|known| known.same_index(index)) {
+            known.set_pack(pack_index, pack);
+        } else {
+            retained.push(index.clone());
+        }
+    }
+
     /// Delta resolution failures include [metadata](gix_error::Error::metadata()) `object_id` and `base_id` (hex text).
     /// Recursion limits include `object_id` (hex text) and `max_depth` (unsigned).
     fn try_find_cached_inner<'a, 'b>(
@@ -78,33 +141,51 @@ where
         'outer: loop {
             {
                 let marker = snapshot.marker;
-                for (mut idx, index) in snapshot.indices.iter_mut().enumerate() {
+                'indices: for (mut idx, index) in snapshot.indices.iter_mut().enumerate() {
                     if let Some(handle::index_lookup::Outcome {
-                        object_index: handle::IndexForObjectInPack { pack_id, pack_offset },
+                        object_index:
+                            handle::IndexForObjectInPack {
+                                pack_index,
+                                pack_offset,
+                            },
                         index_file,
                         pack: possibly_pack,
+                        pack_id_to_index,
+                        retained,
+                        slot,
+                        slot_id,
                     }) = index.lookup(id)?
                     {
-                        let pack = match possibly_pack {
+                        let pack_arc = match possibly_pack {
                             Some(pack) => pack,
-                            None => match self.store.load_pack(pack_id, marker).or_error()? {
+                            None => match self
+                                .store
+                                .load_pack(slot, slot_id, pack_index, &index_file, marker)
+                                .or_error()?
+                            {
                                 Some(pack) => {
+                                    if let (Some(pack_ids), Some(pack_index)) = (pack_id_to_index, pack_index) {
+                                        pack_ids.insert(pack.id, pack_index);
+                                    }
                                     *possibly_pack = Some(pack);
-                                    possibly_pack.as_deref().expect("just put it in")
+                                    possibly_pack.as_mut().expect("just put it in")
                                 }
                                 None => {
                                     // The pack wasn't available anymore so we are supposed to try another round with a fresh index
-                                    match self.store.load_one_index(self.index_ctx(marker))? {
+                                    match self.store.load_one_index(self.index_ctx(marker).force_refresh())? {
                                         Some(new_snapshot) => {
                                             *snapshot = new_snapshot;
                                             self.clear_cache();
                                             continue 'outer;
                                         }
-                                        None => continue,
+                                        None => continue 'indices,
                                     }
                                 }
                             },
                         };
+                        let pack = pack_arc.as_ref();
+                        let pack_id = pack.id;
+                        let object_hash = pack.object_hash();
                         let entry = pack.entry(pack_offset)?;
                         let header_size = entry.header_size();
                         let res = pack.decode_entry(
@@ -122,16 +203,20 @@ where
                             },
                             pack_cache,
                         );
-
+                        if matches!(self.token.as_ref(), Some(handle::Mode::KeepDeletedPacksAvailable)) && !*retained {
+                            *retained = true;
+                            let pack = Arc::clone(pack_arc);
+                            self.retain_pack(index, pack_index, pack);
+                        }
                         let res = match res {
                             Ok(r) => Ok((
                                 gix_object::Data {
                                     kind: r.kind,
-                                    object_hash: pack.object_hash(),
+                                    object_hash,
                                     data: buffer.as_slice(),
                                 },
                                 Some(gix_pack::data::entry::Location {
-                                    pack_id: pack.id,
+                                    pack_id,
                                     pack_offset,
                                     entry_size: r.compressed_size + header_size,
                                 }),
@@ -175,12 +260,12 @@ where
                                     })?
                                     .0
                                     .kind;
-                                // A refreshed snapshot may reuse pack ids; retry through normal pack loading.
+                                // A refreshed snapshot may reuse slots; retry through normal pack loading.
                                 if snapshot.store_state_changed_since(marker) {
                                     continue 'outer;
                                 }
                                 // Base lookup can reorder indices; keep the original pack and delta representation.
-                                idx = match snapshot.indices.iter().position(|index| index.id == pack_id.index) {
+                                idx = match snapshot.indices.iter().position(|index| index.slot_id == slot_id) {
                                     Some(idx) => idx,
                                     None => continue 'outer,
                                 };
@@ -258,29 +343,37 @@ where
         self.packed_object_count.borrow_mut().take();
     }
 
-    /// Like [`exists()`](gix_object::Exists::exists), but never look for packs that were added since the last refresh,
-    /// whatever this handle's [refresh mode](super::RefreshMode) is. The indices that the store already knows are still loaded.
-    ///
-    /// Use it to avoid writing objects that already exist. A new object always misses, and in the default refresh
-    /// mode each miss lists the pack directory again, which is slow with many packs. Here a miss costs at most a
-    /// redundant write.
-    pub fn exists_without_refresh(&self, id: &gix_hash::oid) -> bool {
-        self.contains_with_refresh_mode(id, super::RefreshMode::Never)
+    /// Check whether `id` is present to avoid a redundant write, without triggering a pack refresh.
+    /// This can still initialize the store and load known indices. Index-load and pack-location
+    /// errors may result in `false`, allowing a redundant loose write.
+    pub fn contains_for_write(&self, id: &gix_hash::oid) -> bool {
+        self.contains_with_refresh_mode(id, super::RefreshMode::Never, true)
+            .unwrap_or(false)
     }
 
-    fn contains_with_refresh_mode(&self, id: &gix_hash::oid, refresh_mode: super::RefreshMode) -> bool {
+    fn contains_with_refresh_mode(
+        &self,
+        id: &gix_hash::oid,
+        refresh_mode: super::RefreshMode,
+        ignore_index_errors: bool,
+    ) -> Result<bool> {
         let mut snapshot = self.snapshot.borrow_mut();
         loop {
             for (idx, index) in snapshot.indices.iter().enumerate() {
-                if index.contains(id) {
+                let contains = match index.contains(id) {
+                    Ok(contains) => contains,
+                    Err(_) if ignore_index_errors => false,
+                    Err(err) => return Err(err),
+                };
+                if contains {
                     snapshot.move_to_front(idx);
-                    return true;
+                    return Ok(true);
                 }
             }
 
             for lodb in snapshot.loose_dbs.iter() {
                 if lodb.contains(id) {
-                    return true;
+                    return Ok(true);
                 }
             }
 
@@ -292,8 +385,9 @@ where
                     *snapshot = new_snapshot;
                     self.clear_cache();
                 }
-                Ok(None) => return false, // nothing more to load, or our refresh mode doesn't allow disk refreshes
-                Err(_) => return false, // something went wrong, nothing we can communicate here with this trait. TODO: Maybe that should change?
+                Ok(None) => return Ok(false), // nothing more to load, or our refresh mode doesn't allow disk refreshes
+                Err(_) if ignore_index_errors => return Ok(false),
+                Err(err) => return Err(err),
             }
         }
     }
@@ -303,9 +397,8 @@ impl<S> gix_pack::Find for super::Handle<S>
 where
     S: Deref<Target = super::Store> + Clone,
 {
-    // TODO: make this method fallible to propagate index loading failures.
-    fn contains(&self, id: &gix_hash::oid) -> bool {
-        self.contains_with_refresh_mode(id, self.refresh)
+    fn contains(&self, id: &gix_hash::oid) -> Result<bool> {
+        self.contains_with_refresh_mode(id, self.refresh, false)
     }
 
     fn try_find_cached<'a>(
@@ -339,35 +432,49 @@ where
         'outer: loop {
             {
                 let marker = snapshot.marker;
-                for (idx, index) in snapshot.indices.iter_mut().enumerate() {
+                'indices: for (idx, index) in snapshot.indices.iter_mut().enumerate() {
                     if let Some(handle::index_lookup::Outcome {
-                        object_index: handle::IndexForObjectInPack { pack_id, pack_offset },
-                        index_file: _,
+                        object_index:
+                            handle::IndexForObjectInPack {
+                                pack_index,
+                                pack_offset,
+                            },
+                        index_file,
                         pack: possibly_pack,
+                        pack_id_to_index,
+                        retained,
+                        slot,
+                        slot_id,
                     }) = index.lookup(id)?
                     {
                         let pack = match possibly_pack {
                             Some(pack) => pack,
-                            None => match self.store.load_pack(pack_id, marker).or_error()? {
+                            None => match self
+                                .store
+                                .load_pack(slot, slot_id, pack_index, &index_file, marker)
+                                .or_error()?
+                            {
                                 Some(pack) => {
+                                    if let (Some(pack_ids), Some(pack_index)) = (pack_id_to_index, pack_index) {
+                                        pack_ids.insert(pack.id, pack_index);
+                                    }
                                     *possibly_pack = Some(pack);
-                                    possibly_pack.as_deref().expect("just put it in")
+                                    possibly_pack.as_mut().expect("just put it in")
                                 }
                                 None => {
                                     // The pack wasn't available anymore so we are supposed to try another round with a fresh index
-                                    match self.store.load_one_index(self.index_ctx(marker))? {
+                                    match self.store.load_one_index(self.index_ctx(marker).force_refresh())? {
                                         Some(new_snapshot) => {
                                             *snapshot = new_snapshot;
                                             self.clear_cache();
                                             continue 'outer;
                                         }
-                                        None => continue,
+                                        None => continue 'indices,
                                     }
                                 }
                             },
                         };
                         let entry = pack.entry(pack_offset)?;
-                        assert_eq!(pack.id, pack_id.to_intrinsic_pack_id(), "both ids must always match");
 
                         let entry_size_past_header = pack.decompress_entry_into(&entry, &mut inflate, buf)?;
                         let location = gix_pack::data::entry::Location {
@@ -375,6 +482,11 @@ where
                             pack_offset,
                             entry_size: entry.header_size() + entry_size_past_header,
                         };
+                        if !*retained {
+                            *retained = true;
+                            let pack = Arc::clone(pack);
+                            self.retain_pack(index, pack_index, pack);
+                        }
 
                         snapshot.move_to_front(idx);
                         return Ok(Some(location));
@@ -397,7 +509,6 @@ where
             matches!(self.token.as_ref(), Some(handle::Mode::KeepDeletedPacksAvailable)),
             "BUG: handle must be configured to `prevent_pack_unload()` before using this method"
         );
-        let pack_id = PackId::from_intrinsic_pack_id(pack_id);
         loop {
             let snapshot = self.snapshot.borrow();
             {
@@ -408,6 +519,26 @@ where
                             .collect::<Result<Vec<_>>>()
                             .map(Some);
                     }
+                }
+                let retained = self
+                    .retained_indices
+                    .lock()
+                    .iter()
+                    .find(|index| index.pack(pack_id).is_some())
+                    .cloned();
+                if let Some(iter) = retained.as_ref().and_then(|index| index.iter(pack_id)) {
+                    return iter
+                        .map(|e| e.map(|e| (e.pack_offset, e.oid)))
+                        .collect::<Result<Vec<_>>>()
+                        .map(Some);
+                }
+                if let Some(offsets) = self.store.with_live_pack(pack_id, |index, _| {
+                    index
+                        .iter()
+                        .map(|e| e.map(|e| (e.pack_offset, e.oid)))
+                        .collect::<Result<Vec<_>>>()
+                }) {
+                    return offsets.map(Some);
                 }
             }
 
@@ -426,40 +557,24 @@ where
             matches!(self.token.as_ref(), Some(handle::Mode::KeepDeletedPacksAvailable)),
             "BUG: handle must be configured to `prevent_pack_unload()` before using this method"
         );
-        let pack_id = PackId::from_intrinsic_pack_id(location.pack_id);
-        let mut snapshot = self.snapshot.borrow_mut();
-        let marker = snapshot.marker;
-        loop {
-            {
-                for index in &mut snapshot.indices {
-                    if let Some(possibly_pack) = index.pack(pack_id) {
-                        let pack = match possibly_pack {
-                            Some(pack) => pack,
-                            None => {
-                                let pack = self.store.load_pack(pack_id, marker).ok()?.expect(
-                                "BUG: pack must exist from previous call to location_by_oid() and must not be unloaded",
-                            );
-                                *possibly_pack = Some(pack);
-                                possibly_pack.as_deref().expect("just put it in")
-                            }
-                        };
-                        return pack
-                            .entry_slice(location.entry_range(location.pack_offset))
-                            .map(|data| gix_pack::find::Entry {
-                                data: data.to_owned(),
-                                version: pack.version(),
-                            });
-                    }
-                }
-            }
-
-            snapshot.indices.insert(
-                0,
-                self.store
-                    .index_by_id(pack_id, marker)
-                    .expect("BUG: index must always be present, must not be unloaded or overwritten"),
-            );
-        }
+        let pack = self
+            .snapshot
+            .borrow()
+            .indices
+            .iter()
+            .find_map(|index| index.pack(location.pack_id).cloned())
+            .or_else(|| {
+                self.retained_indices
+                    .lock()
+                    .iter()
+                    .find_map(|index| index.pack(location.pack_id).cloned())
+            })
+            .or_else(|| self.store.with_live_pack(location.pack_id, |_, pack| Arc::clone(pack)))?;
+        pack.entry_slice(location.entry_range(location.pack_offset))
+            .map(|data| gix_pack::find::Entry {
+                data: data.to_owned(),
+                version: pack.version(),
+            })
     }
 }
 
@@ -495,7 +610,169 @@ where
     S: Deref<Target = super::Store> + Clone,
     Self: gix_pack::Find,
 {
-    fn exists(&self, id: &gix_hash::oid) -> bool {
+    fn exists(&self, id: &gix_hash::oid) -> Result<bool> {
         gix_pack::Find::contains(self, id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gix_pack::Find;
+
+    #[test]
+    fn local_pack_entries_do_not_lock_shared_retention() -> gix_error::TestResult {
+        let fixture = gix_testtools::scripted_fixture_read_only_needs_archive("make_repo_multi_index.sh")?;
+        let objects_dir = fixture.join(".git/objects");
+        let index = gix_pack::multi_index::File::at(objects_dir.join("pack/multi-pack-index"))?;
+        let object_id = index.oid_at_index(0).to_owned();
+        for use_multi_pack_index in [false, true] {
+            let store = Arc::new(crate::Store::at_opts(
+                objects_dir.clone(),
+                index.object_hash(),
+                &mut std::iter::empty(),
+                crate::store::init::Options {
+                    use_multi_pack_index,
+                    ..Default::default()
+                },
+            )?);
+            let mut parent = store.to_handle_arc();
+            parent.prevent_pack_unload();
+            let location = parent
+                .location_by_oid(&object_id, &mut Vec::new())?
+                .expect("the fixture object is packed");
+            let expected = parent.entry_by_location(&location).expect("the pack is retained").data;
+            for handle in [parent.clone(), parent] {
+                let location = location.clone();
+                let retained = Arc::clone(&handle.retained_indices);
+                let lock = retained.lock();
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let worker = std::thread::spawn(move || {
+                    sender
+                        .send(handle.entry_by_location(&location).map(|entry| entry.data))
+                        .expect("the test waits for the local entry lookup");
+                });
+                let result = receiver.recv_timeout(std::time::Duration::from_secs(5));
+                drop(lock);
+                worker.join().expect("the entry lookup worker does not panic");
+                assert_eq!(
+                    result.expect("a local pack lookup does not wait for shared retention"),
+                    Some(expected.clone()),
+                    "the local snapshot supplies the correct bytes for parent and cloned handles"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn warm_stable_lookups_do_not_lock_retention() -> gix_error::TestResult {
+        let fixture = gix_testtools::scripted_fixture_read_only_needs_archive("make_repo_multi_index.sh")?;
+        let objects_dir = fixture.join(".git/objects");
+        let multi_index = gix_pack::multi_index::File::at(objects_dir.join("pack/multi-pack-index"))?;
+        let object_id = multi_index
+            .iter()
+            .next()
+            .expect("the fixture contains packed objects")?
+            .oid;
+
+        for use_multi_pack_index in [false, true] {
+            let store = Arc::new(crate::Store::at_opts(
+                objects_dir.clone(),
+                multi_index.object_hash(),
+                &mut std::iter::empty(),
+                crate::store::init::Options {
+                    use_multi_pack_index,
+                    ..Default::default()
+                },
+            )?);
+            let mut parent = store.to_handle_arc();
+            parent.prevent_pack_unload();
+            for handle in [parent.clone(), parent] {
+                let location = handle
+                    .location_by_oid(&object_id, &mut Vec::new())?
+                    .expect("the stable handle locates the fixture object");
+                let retained = Arc::clone(&handle.retained_indices);
+                let lock = retained.lock();
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let worker = std::thread::spawn(move || {
+                    let mut buffer = Vec::new();
+                    let found = Find::try_find(&handle, &object_id, &mut buffer)
+                        .expect("warm lookup succeeds")
+                        .expect("the packed object is available")
+                        .1
+                        .expect("the object has a pack location");
+                    assert_eq!(found, location, "a warm object lookup preserves the pack location");
+                    assert_eq!(
+                        handle
+                            .location_by_oid(&object_id, &mut buffer)
+                            .expect("warm location lookup succeeds"),
+                        Some(location),
+                        "a warm location lookup preserves the pack location"
+                    );
+                    sender.send(()).expect("the test waits for both warm lookups");
+                });
+                let completed = receiver.recv_timeout(std::time::Duration::from_secs(5));
+                drop(lock);
+                worker.join().expect("the lookup worker does not panic");
+                assert!(
+                    completed.is_ok(),
+                    "warm lookups finish while another worker holds the retention lock"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stable_handles_retain_one_lookup_per_multi_index() -> gix_testtools::Result {
+        let fixture = gix_testtools::scripted_fixture_read_only_needs_archive("make_repo_multi_index.sh")?;
+        let objects_dir = fixture.join(".git/objects");
+        let multi_index = gix_pack::multi_index::File::at(objects_dir.join("pack/multi-pack-index"))?;
+        let mut object_ids = vec![None; multi_index.num_indices() as usize];
+        for entry in multi_index.iter() {
+            let entry = entry?;
+            object_ids[entry.pack_index as usize].get_or_insert(entry.oid);
+        }
+        assert!(
+            object_ids.len() > 1,
+            "the fixture exercises incremental MIDX pack loading"
+        );
+
+        for use_find in [false, true] {
+            let store = Arc::new(crate::Store::at_opts(
+                objects_dir.clone(),
+                multi_index.object_hash(),
+                &mut std::iter::empty(),
+                Default::default(),
+            )?);
+            let mut handle = store.to_handle_arc();
+            handle.prevent_pack_unload();
+            for (pack_number, object_id) in object_ids.iter().enumerate() {
+                let object_id = object_id.expect("each fixture pack contributes objects to the MIDX");
+                let mut buffer = Vec::new();
+                let location = if use_find {
+                    Find::try_find(&handle, &object_id, &mut buffer)?.and_then(|(_, location)| location)
+                } else {
+                    handle.location_by_oid(&object_id, &mut buffer)?
+                };
+                assert!(location.is_some(), "the next MIDX pack is available");
+                let retained = handle.retained_indices.lock();
+                assert_eq!(
+                    retained.len(),
+                    1,
+                    "loading another pack does not duplicate the MIDX lookup"
+                );
+                let handle::SingleOrMultiIndex::Multi { data, .. } = &retained[0].file else {
+                    panic!("the fixture is accessed through its MIDX");
+                };
+                assert_eq!(
+                    data.iter().flatten().count(),
+                    pack_number + 1,
+                    "the single retained lookup accumulates each loaded pack"
+                );
+            }
+        }
+        Ok(())
     }
 }
