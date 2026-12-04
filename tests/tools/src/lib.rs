@@ -2620,6 +2620,15 @@ fn is_lfs_pointer_file(path: &Path) -> bool {
         .is_ok_and(|mut f| f.read_exact(&mut buf).is_ok_and(|_| buf.starts_with(PREFIX)))
 }
 
+/// Write the contents of `source` as an uncompressed fixture tar with deterministic headers.
+pub fn write_fixture_tar(source: &Path, output: impl std::io::Write) -> std::io::Result<()> {
+    let mut archive = tar::Builder::new(output);
+    archive.mode(tar::HeaderMode::Deterministic);
+    archive.follow_symlinks(false);
+    archive.append_dir_all(".", source)?;
+    archive.finish()
+}
+
 /// The `script_identity` will be baked into the soon to be created `archive` as it identifies the script
 /// that created the contents of `source_dir`.
 fn create_archive_if_we_should(
@@ -2643,13 +2652,7 @@ fn create_archive_if_we_should(
     let meta_dir = populate_meta_dir(source_dir, script_identity)?;
     let res = (move || {
         let mut buf = Vec::<u8>::new();
-        {
-            let mut ar = tar::Builder::new(&mut buf);
-            ar.mode(tar::HeaderMode::Deterministic);
-            ar.follow_symlinks(false);
-            ar.append_dir_all(".", source_dir)?;
-            ar.finish()?;
-        }
+        write_fixture_tar(source_dir, &mut buf)?;
         #[cfg_attr(feature = "xz", allow(unused_mut))]
         let mut archive = std::fs::OpenOptions::new()
             .write(true)
@@ -2756,7 +2759,19 @@ fn extract_archive(
         return Err(std::io::ErrorKind::NotFound.into());
     }
 
-    for entry in tar::Archive::new(&mut &*archive_buf).entries()? {
+    unpack_fixture_tar_into(archive_buf.as_slice(), destination_dir)?;
+    Ok((archive_identity, platform))
+}
+
+/// Unpack an uncompressed fixture tar into a temporary directory, skipping fixture cache metadata.
+pub fn unpack_fixture_tar(input: impl Read) -> std::io::Result<tempfile::TempDir> {
+    let destination = tempfile::tempdir()?;
+    unpack_fixture_tar_into(input, destination.path())?;
+    Ok(destination)
+}
+
+fn unpack_fixture_tar_into(input: impl Read, destination_dir: &Path) -> std::io::Result<()> {
+    for entry in tar::Archive::new(input).entries()? {
         let mut entry = entry?;
         let path = entry.path()?;
         if path.to_str() == Some(META_DIR_NAME) || path.parent().and_then(Path::to_str) == Some(META_DIR_NAME) {
@@ -2764,7 +2779,7 @@ fn extract_archive(
         }
         entry.unpack_in(destination_dir)?;
     }
-    Ok((archive_identity, platform))
+    Ok(())
 }
 
 fn family_name() -> &'static str {
