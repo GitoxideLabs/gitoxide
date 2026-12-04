@@ -341,9 +341,15 @@ mod lookup_ref_delta_objects {
     #[test]
     fn ofs_deltas_are_adjusted_if_size_changes_cancel_each_other_out() -> gix_error::TestResult {
         let hash_kind = gix_testtools::object_hash();
+        let in_pack_base = entry(base(), D_C);
         let ref_delta = entry(delta_ref(hash_kind.null()), D_A);
         let ofs_delta = entry(delta_ofs(ref_delta.bytes_in_pack()), D_B);
-        let mut input = compute_offsets(vec![ref_delta, ofs_delta]);
+        let mut unchanged_delta = entry(
+            delta_ofs(in_pack_base.bytes_in_pack() + ref_delta.bytes_in_pack() + ofs_delta.bytes_in_pack()),
+            D_D,
+        );
+        unchanged_delta.crc32 = None;
+        let mut input = compute_offsets(vec![in_pack_base, ref_delta, ofs_delta, unchanged_delta]);
         for entry in &mut input {
             entry.pack_offset += gix_pack::data::header::SIZE as u64;
         }
@@ -361,15 +367,23 @@ mod lookup_ref_delta_objects {
         let actual = LookupRefDeltaObjectsIter::new(into_results_iter(input.clone()), &db, gix_zlib::Compression::NONE)
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        assert_eq!(actual.len(), 3, "external base was inserted before its delta");
         assert_eq!(
-            actual[2].pack_offset, input[1].pack_offset,
-            "the last entry does not move as the size changes before it cancel each other out"
+            actual.len(),
+            input.len() + 1,
+            "external base was inserted before its delta"
         );
         assert_eq!(
-            actual[2].pack_offset - extract_delta_offset(actual[2].header),
-            actual[1].pack_offset,
+            actual[3].pack_offset, input[2].pack_offset,
+            "the offset delta does not move when the size changes before it cancel out"
+        );
+        assert_eq!(
+            actual[3].pack_offset - extract_delta_offset(actual[3].header),
+            actual[2].pack_offset,
             "the offset delta must still target the rewritten delta rather than the inserted base"
+        );
+        assert_eq!(
+            actual[4], input[3],
+            "the delta whose base and offset stay put keeps its original header and CRC state"
         );
         Ok(())
     }
