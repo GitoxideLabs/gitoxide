@@ -132,21 +132,21 @@ fn include_and_includeif_correct_inclusion_order_and_delayed_resolve_include() -
 
 #[test]
 fn include_section_and_key_names_ignore_case_but_conditions_do_not() -> TestResult {
-    let dir = tempdir()?;
-    let root = dir.path().join("config");
-    let git_dir = dir.path().join(".git");
-    fs::create_dir(&git_dir)?;
-    fs::write(dir.path().join("included"), "[test]\nmarker = found\n")?;
+    let fixture = crate::scripted_fixture_read_only("make_include_case.sh")?;
+    let git_dir = fixture.join(".git");
 
-    for (header, included) in [
-        ("[INCLUDE]", true),
-        (r#"[INCLUDEIF "gitdir:.git"]"#, true),
-        (r#"[INCLUDEIF "GITDIR:.git"]"#, false),
+    for (name, included) in [
+        ("include.config", true),
+        ("gitdir.config", true),
+        ("uppercase-gitdir.config", false),
     ] {
-        fs::write(&root, format!("{header}\nPATH = included\n"))?;
-        let mut config = File::from_path_no_includes(root.clone(), gix_config::Source::Local)?;
+        let mut config = File::from_path_no_includes(fixture.join(name), gix_config::Source::Local)?;
         config.resolve_includes(options_with_git_dir(&git_dir))?;
-        assert_eq!(config.string("test.marker").is_some(), included, "{header}");
+        assert_eq!(
+            config.string("test.marker").is_some(),
+            included,
+            "{name}: include directives and keys ignore case, but condition prefixes do not"
+        );
     }
     Ok(())
 }
