@@ -447,15 +447,20 @@ impl crate::Repository {
             previous_static_pack_cache_limit_bytes,
             previous_pack_cache_bytes,
             previous_object_cache_bytes,
+            previous_object_refresh_mode,
             previous_loose_compression,
         ) = (
             self.config.static_pack_cache_limit_bytes,
             self.config.pack_cache_bytes,
             self.config.object_cache_bytes,
+            self.config.object_refresh_mode,
             self.config.loose_compression,
         );
         self.config.reread_values_and_clear_caches_replacing_config(config)?;
         self.apply_changed_values();
+        if previous_object_refresh_mode != self.config.object_refresh_mode {
+            self.objects.refresh = self.config.object_refresh_mode;
+        }
         if previous_static_pack_cache_limit_bytes != self.config.static_pack_cache_limit_bytes
             || previous_pack_cache_bytes != self.config.pack_cache_bytes
             || previous_object_cache_bytes != self.config.object_cache_bytes
@@ -475,7 +480,6 @@ impl crate::Repository {
         self.refs.shared_repository_permissions = self.config.shared_repository_permissions;
         self.objects.shared_repository_permissions = self.config.shared_repository_permissions;
         self.refs.namespace.clone_from(&self.config.refs_namespace);
-        self.objects.refresh = self.config.object_refresh_mode;
     }
 }
 

@@ -1888,6 +1888,50 @@ mod object_refresh {
     }
 
     #[test]
+    fn unrelated_config_edits_preserve_runtime_refresh_overrides() -> gix_testtools::TestResult {
+        let mut repo = repo_opts("make_packed_and_loose.sh", gix::open::Options::isolated())?.to_thread_local();
+        repo.objects.refresh_never();
+        {
+            let mut config = repo.config_snapshot_mut();
+            config.set_raw_value("user.name", "temporary")?;
+            let mut committed = config.commit_auto_rollback()?;
+            assert_eq!(
+                committed
+                    .repo
+                    .as_deref_mut()
+                    .expect("auto-rollback retains its repository")
+                    .objects
+                    .refresh_mode(),
+                RefreshMode::Never,
+                "applying an unrelated edit keeps the runtime refresh override"
+            );
+            committed.rollback()?;
+        }
+        {
+            let mut config = repo.config_snapshot_mut();
+            config.set_raw_value("gitoxide.objects.cacheLimit", "1m")?;
+            let mut committed = config.commit_auto_rollback()?;
+            assert_eq!(
+                committed
+                    .repo
+                    .as_deref_mut()
+                    .expect("auto-rollback retains its repository")
+                    .objects
+                    .refresh_mode(),
+                RefreshMode::Never,
+                "a cache-limit-only edit keeps the runtime refresh override"
+            );
+            committed.rollback()?;
+        }
+        assert_eq!(
+            repo.objects.refresh_mode(),
+            RefreshMode::Never,
+            "rolling back an unchanged refreshAfter value also keeps the runtime override"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn defaults_to_a_configurable_freshness_window() -> crate::Result {
         let mut default = repo_opts("make_packed_and_loose.sh", crate::util::restricted())?.to_thread_local();
         assert_eq!(
