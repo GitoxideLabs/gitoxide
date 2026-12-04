@@ -94,7 +94,11 @@ fn long_paths_match_git() -> TestResult {
                 "length bits are disk-only"
             );
             let extended = expected == "v3" && entry.path(&file).starts_with(b"b");
-            assert_eq!(entry.flags.contains(entry::Flags::SKIP_WORKTREE), extended);
+            assert_eq!(
+                entry.flags.contains(entry::Flags::SKIP_WORKTREE),
+                extended,
+                "skip-worktree was set for the v3 index specifically"
+            );
         }
         let mut out = Vec::new();
         file.write_to(&mut out, only_tree_ext())?;
