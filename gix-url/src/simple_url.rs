@@ -9,7 +9,7 @@ pub(crate) struct ParsedUrl {
     pub scheme: String,
     pub username: Option<String>, // An empty username still denotes explicit userinfo.
     pub password: Option<String>, // Owned to allow percent-decoding
-    pub host: Option<String>,     // Owned to allow normalization to lowercase
+    pub host: Option<String>,     // Owned to allow case-preserving normalization and percent-decoding
     pub port: Option<u16>,
     pub path: String, // Owned to allow percent-decoding
     /// The original path when it contains percent escapes, allowing lossless serialization.
@@ -69,20 +69,24 @@ fn percent_decode_path(s: &str) -> Result<(String, Option<String>)> {
 
 /// Validate and normalize the contents of a bracketed IPv6 host literal.
 ///
-/// The IPv6 address is lowercased. An optional zone identifier must be introduced by the URI-encoded `%25`
-/// delimiter and contain only unreserved or percent-encoded characters; its spelling is otherwise preserved.
+/// The IPv6 address is lowercased when `lowercase` is set, as HTTP and HTTPS do; otherwise its spelling is
+/// preserved, like Git for non-HTTP schemes. An optional zone identifier must be introduced by the URI-encoded
+/// `%25` delimiter and contain only unreserved or percent-encoded characters; its spelling is otherwise preserved.
 /// Brackets are not part of the input or output.
 ///
 /// Examples:
-/// - `2001:DB8::1` becomes `2001:db8::1`.
+/// - `2001:DB8::1` becomes `2001:db8::1` with `lowercase`, and remains `2001:DB8::1` without.
 /// - `fe80::1%25Eth0` remains `fe80::1%25Eth0`.
 /// - `fe80::1%25` and `not-ip` are rejected with `None`.
-fn normalize_ipv6_literal(host: &str) -> Option<String> {
+fn normalize_ipv6_literal(host: &str, lowercase: bool) -> Option<String> {
     let Some((address, zone)) = host.split_once("%25") else {
-        return host
-            .parse::<std::net::Ipv6Addr>()
-            .is_ok()
-            .then(|| host.to_ascii_lowercase());
+        return host.parse::<std::net::Ipv6Addr>().is_ok().then(|| {
+            if lowercase {
+                host.to_ascii_lowercase()
+            } else {
+                host.to_owned()
+            }
+        });
     };
     if address.parse::<std::net::Ipv6Addr>().is_err() || zone.is_empty() || percent_decode(zone).is_err() {
         return None;
@@ -101,7 +105,14 @@ fn normalize_ipv6_literal(host: &str) -> Option<String> {
             return None;
         }
     }
-    Some(format!("{}%25{zone}", address.to_ascii_lowercase()))
+    Some(format!(
+        "{}%25{zone}",
+        if lowercase {
+            address.to_ascii_lowercase()
+        } else {
+            address.to_owned()
+        }
+    ))
 }
 
 impl ParsedUrl {
@@ -204,7 +215,7 @@ impl ParsedUrl {
         if host_port.starts_with('[') {
             if let Some(bracket_end) = host_port.find(']') {
                 let inner = &host_port[1..bracket_end];
-                let host = match normalize_ipv6_literal(inner) {
+                let host = match normalize_ipv6_literal(inner, strict_authority) {
                     Some(host) if !strict_authority => percent_decode(&host)?,
                     Some(host) => host,
                     None if !strict_authority => percent_decode(inner)?,
@@ -237,7 +248,7 @@ impl ParsedUrl {
                     .strip_suffix(':')
                     .is_some_and(|host| host.parse::<std::net::Ipv6Addr>().is_ok()))
         {
-            return Ok((Some(host_port.to_ascii_lowercase()), None));
+            return Ok((Some(host_port.to_owned()), None));
         }
 
         // Handle regular host:port. Unbracketed colons cannot be part of a host.
@@ -317,17 +328,13 @@ impl ParsedUrl {
         })
     }
 
-    /// Decode percent escapes before normalizing DNS-like hostnames for Git-compatible, non-HTTP authorities.
+    /// Decode percent escapes before keeping the host exactly as written for Git-compatible, non-HTTP authorities.
     ///
-    /// This is separate from [`Self::normalize_http_hostname`] because Git passes the decoded host to transports, whereas
-    /// HTTP and HTTPS retain escaped host spelling and apply stricter hostname validation.
+    /// This is separate from [`Self::normalize_http_hostname`] because Git hands the host to transports like ssh
+    /// verbatim, including its case, whereas HTTP and HTTPS lowercase DNS-like hostnames, retain escaped host
+    /// spelling and apply stricter hostname validation.
     fn normalize_git_hostname(host: &str) -> Result<String> {
-        let host = percent_decode(host)?;
-        Ok(if Self::is_normalizable_hostname(&host) {
-            host.to_ascii_lowercase()
-        } else {
-            host
-        })
+        percent_decode(host)
     }
 }
 

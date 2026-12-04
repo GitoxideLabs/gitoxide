@@ -91,6 +91,52 @@ fn username_with_dot_is_not_percent_encoded() -> gix_testtools::TestResult {
 }
 
 #[test]
+fn scp_like_mixed_case_host_is_kept_like_git() -> gix_testtools::TestResult {
+    Ok(assert_url_roundtrip(
+        "User@C:/repo.git",
+        url_alternate(Scheme::Ssh, "User", "C", None, b"/repo.git"),
+    )?)
+}
+
+#[test]
+fn mixed_case_host_is_kept_like_git() -> gix_testtools::TestResult {
+    Ok(assert_url_roundtrip(
+        "ssh://MiXeDcase.xz/repo.git",
+        url(Scheme::Ssh, None, "MiXeDcase.xz", None, b"/repo.git"),
+    )?)
+}
+
+#[test]
+fn mixed_case_host_with_port_survives_a_canonical_roundtrip() -> gix_testtools::TestResult {
+    let actual = gix_url::parse("ssh://MiXeDcase.xz:2222/repo.git")?;
+    assert_eq!(
+        actual.host(),
+        Some("MiXeDcase.xz"),
+        "the host keeps the case it was written in"
+    );
+    assert_eq!(
+        gix_url::parse(actual.to_bstring())?,
+        actual,
+        "the host case survives a canonical roundtrip"
+    );
+    Ok(())
+}
+
+#[test]
+fn percent_decoded_host_keeps_its_case_like_git() -> gix_testtools::TestResult {
+    let actual = assert_url(
+        "ssh://ex%41mple.xz/repo.git",
+        url(Scheme::Ssh, None, "exAmple.xz", None, b"/repo.git"),
+    )?;
+    assert_eq!(
+        actual.to_bstring(),
+        "ssh://exAmple.xz/repo.git",
+        "non-HTTP hosts are serialized decoded, like Git does"
+    );
+    Ok(())
+}
+
+#[test]
 fn with_user_and_port_and_absolute_path() -> gix_testtools::TestResult {
     Ok(assert_url_roundtrip(
         "ssh://user@host.xz:42/.git",
@@ -376,6 +422,24 @@ fn ipv6_full_address() -> gix_testtools::TestResult {
         "ssh://[2001:db8::1]/repo",
         url(Scheme::Ssh, None, "[2001:db8::1]", None, b"/repo"),
         "2001:db8::1",
+    )
+}
+
+#[test]
+fn mixed_case_ipv6_host_is_kept_like_git() -> gix_testtools::TestResult {
+    assert_ipv6_url_roundtrip(
+        "ssh://[2001:DB8::A]/repo",
+        url(Scheme::Ssh, None, "[2001:DB8::A]", None, b"/repo"),
+        "2001:DB8::A",
+    )
+}
+
+#[test]
+fn mixed_case_ipv6_host_with_port_is_kept_like_git() -> gix_testtools::TestResult {
+    assert_ipv6_url_roundtrip(
+        "ssh://[2001:DB8::A]:2222/repo",
+        url(Scheme::Ssh, None, "[2001:DB8::A]", 2222, b"/repo"),
+        "2001:DB8::A",
     )
 }
 

@@ -295,6 +295,83 @@ fn case_sensitive_host_matching() {
 }
 
 #[test]
+fn ssh_credential_url_host_matching() -> TestResult {
+    let mut repo = remote::repo("credential-helpers");
+    let config = "[credential]
+        helper =
+        [credential \"ssh://mixed-pattern.invalid/repo\"]
+        helper = lowercase-pattern
+        [credential \"ssh://MIXED-PATTERN.INVALID/repo\"]
+        helper = uppercase-pattern
+        [credential \"ssh://prod+blue.invalid/repo\"]
+        helper = literal-pattern
+        [credential \"ssh://prod+*.invalid/repo\"]
+        helper = literal-star-pattern
+        [credential \"ssh://%50rodBlue.encoded.invalid/repo\"]
+        helper = escaped-pattern
+        [credential \"ssh://*.glob.invalid/repo\"]
+        helper = glob-pattern
+        ";
+    repo.config_snapshot_mut()
+        .append(gix_config::File::from_bytes_no_includes(
+            config.as_bytes(),
+            gix_config::file::Metadata::from(gix_config::Source::Api),
+            Default::default(),
+        )?)?;
+    let folded: &[_] = &["lowercase-pattern", "uppercase-pattern"];
+    for (url, expected) in [
+        ("ssh://mixed-pattern.invalid/repo", folded),
+        ("ssh://MIXED-PATTERN.INVALID/repo", folded),
+        ("ssh://Mixed-Pattern.invalid/repo", folded),
+        ("ssh://Prod+Blue.invalid/repo", &[]),
+        ("ssh://prod+blue.invalid/repo", &["literal-pattern"]),
+        ("ssh://ProdBlue.encoded.invalid/repo", &["escaped-pattern"]),
+        ("ssh://prodblue.encoded.invalid/repo", &[]),
+        ("ssh://Build.GLOB.invalid/repo", &["glob-pattern"]),
+        ("ssh://build+blue.glob.invalid/repo", &[]),
+    ] {
+        let (cascade, _, _) = repo.config_snapshot().credential_helpers(url.try_into()?)?;
+        let helpers: Vec<_> = cascade
+            .programs
+            .iter()
+            .map(|program| match &program.kind {
+                gix_credentials::program::Kind::ExternalName { name_and_args } => name_and_args.to_owned(),
+                _ => panic!("need name helper"),
+            })
+            .collect();
+        assert_eq!(
+            helpers, expected,
+            "{url}: credential sections fold host case during URL normalization and match literally in the fallback"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ssh_credential_url_paths_are_case_sensitive() -> TestResult {
+    let mut repo = remote::repo("credential-helpers");
+    let config = "[credential]
+        helper =
+        [credential \"ssh://case-pattern.invalid/PATH\"]
+        helper = path-pattern
+        ";
+    repo.config_snapshot_mut()
+        .append(gix_config::File::from_bytes_no_includes(
+            config.as_bytes(),
+            gix_config::file::Metadata::from(gix_config::Source::Api),
+            Default::default(),
+        )?)?;
+    for url in ["ssh://case-pattern.invalid/path", "ssh://CASE-PATTERN.invalid/path"] {
+        let (cascade, _, _) = repo.config_snapshot().credential_helpers(url.try_into()?)?;
+        assert!(
+            cascade.programs.is_empty(),
+            "{url}: a credential section with a differently cased path does not match"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn subdomain_globs_match_on_their_level() {
     baseline::agrees_with("http://a.example.com");
     baseline::agrees_with("http://b.example.com/path");

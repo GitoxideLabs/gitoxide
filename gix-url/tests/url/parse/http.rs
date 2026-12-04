@@ -20,6 +20,15 @@ fn username_expansion_is_unsupported() -> gix_testtools::TestResult {
 }
 
 #[test]
+fn mixed_case_host_is_lowercased_like_git_http() -> gix_testtools::TestResult {
+    assert_url(
+        "http://MiXeDcase.xz/repo.git",
+        url(Scheme::Http, None, "mixedcase.xz", None, b"/repo.git"),
+    )?;
+    Ok(())
+}
+
+#[test]
 fn empty_user_roundtrips_and_differs_from_no_user() -> gix_testtools::TestResult {
     let with_empty_user = "http://@example.com/~byron/hello";
     let without_user = "http://example.com/~byron/hello";
@@ -177,6 +186,15 @@ fn https_with_ipv6_user_and_port() -> gix_testtools::TestResult {
         "https://user@[2001:db8::1]:8443/repo",
         url(Scheme::Https, "user", "[2001:db8::1]", 8443, b"/repo"),
     )?)
+}
+
+#[test]
+fn mixed_case_ipv6_host_is_lowercased_like_git_http() -> gix_testtools::TestResult {
+    assert_url(
+        "http://[2001:DB8::A]/repo",
+        url(Scheme::Http, None, "[2001:db8::a]", None, b"/repo"),
+    )?;
+    Ok(())
 }
 
 #[test]
