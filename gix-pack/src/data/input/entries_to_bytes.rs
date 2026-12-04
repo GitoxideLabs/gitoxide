@@ -11,7 +11,7 @@ use crate::data::input;
 ///
 /// It is able to deal with an unknown amount of objects as it will rewrite the pack header once the entries iterator
 /// is depleted and compute the hash in one go by re-reading the whole file.
-pub struct EntriesToBytesIter<I: Iterator, W> {
+pub struct EntriesToBytesIter<I: Iterator, W, Interrupt> {
     /// An iterator for input [`input::Entry`] instances
     pub input: Peekable<I>,
     /// A way of writing encoded bytes.
@@ -27,18 +27,27 @@ pub struct EntriesToBytesIter<I: Iterator, W> {
     is_done: bool,
     /// The kind of hash to use for the digest
     object_hash: gix_hash::Kind,
+    should_interrupt: Interrupt,
 }
 
-impl<I, W> EntriesToBytesIter<I, W>
+impl<I, W, Interrupt> EntriesToBytesIter<I, W, Interrupt>
 where
     I: Iterator<Item = Result<input::Entry>>,
     W: std::io::Read + std::io::Write + std::io::Seek,
+    Interrupt: FnMut() -> bool,
 {
     /// Create a new instance reading [entries][input::Entry] from an `input` iterator and write pack data bytes to
     /// `output` writer, resembling a pack of `version`. The amount of entries will be dynamically determined and
     /// the pack is completed once the last entry was written.
     /// `object_hash` is the kind of hash to use for the pack checksum and maybe other places, depending on the version.
-    pub fn new(input: I, output: W, version: crate::data::Version, object_hash: gix_hash::Kind) -> Self {
+    /// Returning `true` from `should_interrupt` cancels hashing the completed pack.
+    pub fn new(
+        input: I,
+        output: W,
+        version: crate::data::Version,
+        object_hash: gix_hash::Kind,
+        should_interrupt: Interrupt,
+    ) -> Self {
         EntriesToBytesIter {
             input: input.peekable(),
             output,
@@ -47,6 +56,7 @@ where
             trailer: None,
             data_version: version,
             is_done: false,
+            should_interrupt,
         }
     }
 
@@ -98,7 +108,7 @@ where
             num_bytes_written,
             self.object_hash,
             &mut gix_utils::progress::Discard,
-            || false,
+            &mut self.should_interrupt,
         )?;
         self.output
             .write_all(digest.as_slice())
@@ -114,10 +124,11 @@ where
     }
 }
 
-impl<I, W> Iterator for EntriesToBytesIter<I, W>
+impl<I, W, Interrupt> Iterator for EntriesToBytesIter<I, W, Interrupt>
 where
     I: Iterator<Item = Result<input::Entry>>,
     W: std::io::Read + std::io::Write + std::io::Seek,
+    Interrupt: FnMut() -> bool,
 {
     /// The amount of bytes written to `out` if `Ok` or the error `E` received from the input.
     type Item = Result<input::Entry>;

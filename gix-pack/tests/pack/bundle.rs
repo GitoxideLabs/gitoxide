@@ -588,6 +588,53 @@ mod write_to_directory {
     }
 
     #[test]
+    fn rewriting_a_pack_checks_for_cancellation_while_hashing() -> gix_error::TestResult {
+        use std::{
+            io,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+
+        let object_hash = crate::object_hash();
+        let pack_data = ref_delta_pack(object_hash, &[b"A", b"B"], pack::data::Version::V2)?;
+        for eager in [false, true] {
+            let mut input = Cursor::new(pack_data.clone());
+            let read_started = AtomicBool::new(false);
+            // The small pack fits in one read. Cancel at the first check after that read.
+            let should_interrupt = move || read_started.swap(true, Ordering::Relaxed);
+            let result = if eager {
+                pack::Bundle::write_to_directory_eagerly(
+                    Box::new(input),
+                    None,
+                    None::<&Path>,
+                    &mut progress::Discard,
+                    should_interrupt,
+                    Some(gix_object::find::Never),
+                    object_hash,
+                    Default::default(),
+                )
+            } else {
+                pack::Bundle::write_to_directory(
+                    &mut input,
+                    None,
+                    &mut progress::Discard,
+                    &should_interrupt,
+                    Some(gix_object::find::Never),
+                    object_hash,
+                    Default::default(),
+                )
+            };
+            let err = result.expect_err("cancelling while hashing prevents indexing the pack");
+            assert!(err.is_cancelled(), "cancellation keeps its classification");
+            assert_eq!(
+                err.downcast_any_ref::<io::Error>().map(io::Error::kind),
+                Some(io::ErrorKind::Interrupted),
+                "eager={eager}: cancellation comes from hashing the rewritten pack"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn unresolved_ref_delta_base_is_reported() -> gix_testtools::TestResult {
         let object_hash = gix_hash::Kind::Sha1;
         let base_id = object_hash.null();
