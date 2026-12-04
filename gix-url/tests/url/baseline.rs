@@ -84,6 +84,24 @@ fn bracketed_scp_deviations_from_git() -> gix_testtools::TestResult {
 }
 
 #[test]
+fn normalize_http_host_case_like_git_url_matching() -> gix_testtools::TestResult {
+    let base = gix_testtools::scripted_fixture_read_only("make_baseline.sh")?;
+    let baseline = std::fs::read(base.join("git-baseline.http-host-case"))?;
+    assert_eq!(baseline.lines().count(), 4, "Git matched every mixed-case HTTP(S) URL");
+    for line in baseline.lines() {
+        let (input, matched_url) = line
+            .split_once_str(b"\t")
+            .expect("the fixture records the input and its matched canonical URL");
+        assert_eq!(
+            gix_url::parse(input)?.to_bstring(),
+            matched_url,
+            "the parsed URL serializes to the canonical URL matched by Git: {input:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn parse_and_compare_baseline_urls() {
     let mut passed = 0;
     let mut failed = 0;

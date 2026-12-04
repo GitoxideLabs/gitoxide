@@ -63,8 +63,8 @@ pub(super) mod function {
     /// - Parsed urls will automatically drop the port if it's the default, i.e. `http://host:80` becomes `http://host` when parsed.
     ///   This affects the prompt provided to the user, so that git will use the verbatim url, whereas we use `http://host`.
     /// - Upper-case schemes and upper-case HTTP/HTTPS hosts are lower-cased automatically when parsing into a url, so
-    ///   prompts can differ compared to git. Non-HTTP hosts keep their written case; URL matching folds host case like
-    ///   git does.
+    ///   prompts can differ compared to git. Non-HTTP hosts keep their written case. Credential matching folds host
+    ///   case during URL normalization and compares hosts literally when the configured authority requires fallback.
     /// - A **difference in prompt might affect the matching of getting existing stored credentials**, and it's a question of this being
     ///   a feature or a bug.
     // TODO: when dealing with `http.*.*` configuration, generalize this algorithm as needed and support precedence.
@@ -89,7 +89,7 @@ pub(super) mod function {
         if let Some(credential_sections) = config.sections_by_name_and_filter("credential", &mut filter) {
             for section in credential_sections {
                 let section = match section.header().subsection_name() {
-                    Some(pattern) => parse_pattern(pattern).and_then(|mut pattern| {
+                    Some(pattern) => parse_pattern(pattern).and_then(|(mut pattern, host_normalizes)| {
                         normalize(&mut pattern);
                         let is_http = matches!(pattern.scheme, gix_url::Scheme::Https | gix_url::Scheme::Http);
                         let scheme = &pattern.scheme;
@@ -107,13 +107,14 @@ pub(super) mod function {
                         if pattern.user().is_some() && pattern.user() != url.user() {
                             return None;
                         }
-                        (scheme == &url.scheme && host_matches(host, url.host()) && ports.0 == ports.1).then_some((
-                            section,
-                            &credential::UrlParameter::HELPER,
-                            &credential::UrlParameter::USERNAME,
-                            &credential::UrlParameter::USE_HTTP_PATH,
-                            &credential::UrlParameter::PROTECT_PROTOCOL,
-                        ))
+                        (scheme == &url.scheme && host_matches(host, url.host(), host_normalizes) && ports.0 == ports.1)
+                            .then_some((
+                                section,
+                                &credential::UrlParameter::HELPER,
+                                &credential::UrlParameter::USERNAME,
+                                &credential::UrlParameter::USE_HTTP_PATH,
+                                &credential::UrlParameter::PROTECT_PROTOCOL,
+                            ))
                     }),
                     None => Some((
                         section,
@@ -207,28 +208,32 @@ pub(super) mod function {
         ))
     }
 
-    fn host_matches(pattern: Option<&str>, host: Option<&str>) -> bool {
+    fn host_matches(pattern: Option<&str>, host: Option<&str>, pattern_normalizes: bool) -> bool {
+        if !pattern_normalizes {
+            return pattern == host;
+        }
         match (pattern, host) {
             (Some(pattern), Some(host)) => {
+                // Git's credential formatter escapes other host bytes, and `url_normalize_1()` rejects host escapes.
+                if !host.bytes().all(is_unescaped_credential_host_byte) {
+                    return false;
+                }
                 let lfields = pattern.split('.');
                 let rfields = host.split('.');
                 if lfields.clone().count() != rfields.clone().count() {
                     return false;
                 }
                 lfields.zip(rfields).all(|(pat, value)| {
-                    // Git folds the case of hosts in both the configured pattern and the request URL during URL
-                    // normalization before comparing them (`url_normalize_1()` in urlmatch.c), so host matching
-                    // ignores case while globs keep their meaning.
-                    gix_glob::wildmatch(
-                        pat.to_ascii_lowercase().as_str().into(),
-                        value.to_ascii_lowercase().as_str().into(),
-                        gix_glob::wildmatch::Mode::empty(),
-                    )
+                    gix_glob::wildmatch(pat.into(), value.into(), gix_glob::wildmatch::Mode::IGNORE_CASE)
                 })
             }
             (None, None) => true,
             (Some(_), None) | (None, Some(_)) => false,
         }
+    }
+
+    fn is_unescaped_credential_host_byte(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b':' | b'[' | b']')
     }
 
     fn normalize(url: &mut gix_url::Url) {
@@ -246,15 +251,26 @@ pub(super) mod function {
         }
     }
 
-    fn parse_pattern(pattern: &crate::bstr::BStr) -> Option<gix_url::Url> {
+    fn parse_pattern(pattern: &crate::bstr::BStr) -> Option<(gix_url::Url, bool)> {
         let mut pattern = pattern.to_owned();
-        if let Some(scheme_end) = pattern.find("://") {
+        let host_normalizes = if let Some(scheme_end) = pattern.find("://") {
             let scheme = &mut pattern[..scheme_end];
             if scheme.eq_ignore_ascii_case(b"http") || scheme.eq_ignore_ascii_case(b"https") {
                 // Transport dispatch is case-sensitive, but Git's credential URL matcher follows URL semantics.
                 scheme.make_ascii_lowercase();
             }
-        }
-        gix_url::parse(pattern).ok()
+            let authority = pattern[scheme_end + 3..]
+                .split(|byte| matches!(byte, b'/' | b'?' | b'#'))
+                .next()
+                .unwrap_or_default();
+            let host_and_port = authority.rsplit(|byte| *byte == b'@').next().unwrap_or_default();
+            // Git checks the configured authority before the fallback parser decodes host escapes.
+            host_and_port
+                .iter()
+                .all(|&byte| is_unescaped_credential_host_byte(byte) || matches!(byte, b'_' | b'*'))
+        } else {
+            false
+        };
+        gix_url::parse(pattern).ok().map(|url| (url, host_normalizes))
     }
 }

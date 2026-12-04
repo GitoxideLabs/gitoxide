@@ -86,6 +86,20 @@ tests+=(
   "ssh://host/%252F"
   "git://host/a%2Fb"
 )
+# Non-HTTP transports keep the host's case, including after percent decoding.
+tests+=(
+  "User@C:/repo.git"
+  "ssh://MiXeDcase.xz/repo.git"
+  "ssh://MiXeDcase.xz:2222/repo.git"
+  "ssh://ex%41mple.xz/repo.git"
+  "ssh://[2001:DB8::A]/repo"
+  "ssh://[2001:DB8::A]:2222/repo"
+  "ssh://2001:DB8::A/repo"
+  "ssh://[FE80::A%25Eth0]/repo"
+  "User@[2001:DB8::A]:repo"
+  "git://ex%41mple.xz:9419/repo.git"
+  "git://[2001:DB8::A]/repo"
+)
 # Only brackets at the start of the host can hide colons from the SCP separator search.
 tests+=(
   "foo[bar:baz]"
@@ -195,5 +209,19 @@ do
   )
   printf '%s\n' "$block" | tee -a git-baseline.unix >>git-baseline.windows
 done
+
+# HTTP config uses Git's URL normalizer (url_normalize in http.c), unlike `credential fill`,
+# which reports the host as entered. Use the canonical URL as the value of a URL-scoped
+# option to record which URL Git matched, without making an HTTP request.
+while read -r url canonical
+do
+  printf '%s\t' "$url"
+  git -C temp-repo -c "http.$canonical.proxy=$canonical" config --get-urlmatch http.proxy "$url"
+done >git-baseline.http-host-case <<'EOF'
+http://MiXeDcase.xz/repo.git http://mixedcase.xz/repo.git
+https://MiXeDcase.xz/repo.git https://mixedcase.xz/repo.git
+http://[2001:DB8::A]/repo http://[2001:db8::a]/repo
+https://[2001:DB8::A]:8443/repo https://[2001:db8::a]:8443/repo
+EOF
 
 rm -rf temp-repo
