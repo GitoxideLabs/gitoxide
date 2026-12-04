@@ -15,6 +15,7 @@ impl File {
 
     /// Stream ourselves to the given `out` in order to reproduce this file mostly losslessly
     /// as it was parsed, while writing only sections for which `filter` returns true.
+    /// The filter is called once per section, in file order.
     /// Insert line endings as needed to preserve section boundaries.
     pub fn write_to_filter(
         &self,
@@ -23,34 +24,19 @@ impl File {
     ) -> std::io::Result<()> {
         let nl = self.detect_newline_style();
 
-        {
-            for event in self.frontmatter_events.as_ref() {
-                event.write_to_in(&self.backing, &mut out)?;
-            }
-
-            let newlines = newlines_needed(&self.frontmatter_events, &self.backing);
-            if newlines != 0
-                && self
-                    .sections
-                    .values()
-                    .map(|section| SectionRef::from_data(section, &self.backing))
-                    .any(|section| filter(&section))
-            {
-                for _ in 0..newlines {
-                    out.write_all(nl)?;
-                }
-            }
+        for event in self.frontmatter_events.as_ref() {
+            event.write_to_in(&self.backing, &mut out)?;
         }
 
+        let mut separator_newlines = newlines_needed(&self.frontmatter_events, &self.backing);
         let mut ended_with_newline = true;
-        let mut needs_separator = false;
         for section_id in &self.section_order {
             let section_data = self.sections.get(section_id).expect("known section-id");
             let section = SectionRef::from_data(section_data, &self.backing);
             if !filter(&section) {
                 continue;
             }
-            if needs_separator {
+            for _ in 0..separator_newlines {
                 out.write_all(nl)?;
             }
             section.write_to(&mut *out)?;
@@ -58,16 +44,16 @@ impl File {
             let body = section_data.body.0.as_ref();
             ended_with_newline = ends_with_newline(body, &self.backing, nl, false);
             // An escaped newline can end the file, but the next header or comment needs an unescaped one.
-            needs_separator = !ended_with_newline || newlines_needed(body, &self.backing) != 0;
+            separator_newlines = usize::from(!ended_with_newline || newlines_needed(body, &self.backing) != 0);
             if let Some(post_matter) = self.frontmatter_post_section.get(section_id) {
-                if needs_separator {
+                if separator_newlines != 0 {
                     out.write_all(nl)?;
                 }
                 for event in post_matter {
                     event.write_to_in(&self.backing, &mut out)?;
                 }
                 ended_with_newline = ends_with_newline(post_matter, &self.backing, nl, ended_with_newline);
-                needs_separator = !ended_with_newline;
+                separator_newlines = usize::from(!ended_with_newline);
             }
         }
 
