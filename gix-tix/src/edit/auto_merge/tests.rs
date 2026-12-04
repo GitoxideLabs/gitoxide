@@ -804,6 +804,112 @@ fn deleting_the_checked_out_merge_returns_to_its_first_parent() -> gix_testtools
 }
 
 #[test]
+fn erasing_an_input_remerges_without_replaying_ordinary_descendants() -> gix_testtools::Result {
+    use super::super::delete::{Mode, Perform, perform_conflict};
+
+    for (ordinary_checkout, pending) in [(false, false), (true, false), (true, true)] {
+        let fixture = gix_testtools::scripted_fixture_writable("auto_merge.sh")?;
+        let repo = crate::test_repository::open(fixture.path())?;
+        let base_commit_id = input(&repo, "main")?.commit_id;
+        let a = input(&repo, "A")?;
+        let b = input(&repo, "B")?;
+        let (merge_commit_id, _) = apply(&repo, a.commit_id, Change::Add(b.reference.clone()))?;
+        let mut recorded = repo.find_commit(merge_commit_id)?.decode()?.into_owned()?;
+        let definition = Definition::from_commit(&recorded)?.expect("the merge has live inputs");
+        assert!(definition.inputs[1].muted, "B conflicts with A and is muted");
+        let merge_commit_id = if pending {
+            recorded
+                .extra_headers
+                .push(("tix-rebase-parent".into(), a.commit_id.to_string().into()));
+            repo.write_object(&recorded)?.detach()
+        } else {
+            merge_commit_id
+        };
+        repo.reference(
+            "refs/heads/combined",
+            merge_commit_id,
+            gix::refs::transaction::PreviousValue::MustNotExist,
+            "retain the AutoMerge across checkout changes",
+        )?;
+        if ordinary_checkout {
+            gix_testtools::git(fixture.path(), &format!("checkout -qb topic {merge_commit_id}"))?;
+            gix_testtools::git(fixture.path(), "commit --allow-empty -qm tip")?;
+        }
+
+        assert!(
+            matches!(
+                perform_conflict(repo.clone(), &graph(&repo)?, a.commit_id, Mode::Erase, |_| {})?,
+                Perform::Complete(_)
+            ),
+            "erase finishes without a replay conflict"
+        );
+        let rewritten_merge_id = input(&repo, "combined")?.commit_id;
+        let rewritten = repo.find_commit(rewritten_merge_id)?.decode()?.into_owned()?;
+        let definition = Definition::from_commit(&rewritten)?.expect("erase keeps the AutoMerge live");
+        let mut expected_b = named_input(b.clone());
+        expected_b.muted = pending;
+        assert_eq!(
+            definition.inputs,
+            [named_input(input(&repo, "A")?), expected_b],
+            "the subscriptions follow their rewritten inputs"
+        );
+        assert_eq!(
+            rewritten.parents.as_slice(),
+            [base_commit_id, b.commit_id],
+            "the input branch follows A's parent"
+        );
+        let expected_tree = if pending {
+            recorded.tree
+        } else {
+            repo.find_commit(b.commit_id)?.tree_id()?.detach()
+        };
+        assert_eq!(
+            rewritten.tree, expected_tree,
+            "only a ready AutoMerge incorporates B immediately"
+        );
+        assert_eq!(
+            rebase::is_pending(&rewritten),
+            pending,
+            "the AutoMerge retains its pending status"
+        );
+
+        let head = repo.head_commit()?.decode()?.into_owned()?;
+        if ordinary_checkout {
+            assert_eq!(
+                head.parents.as_slice(),
+                [rewritten_merge_id],
+                "the ordinary descendant follows the rebuilt merge"
+            );
+            assert_eq!(
+                head.tree, recorded.tree,
+                "the ordinary descendant keeps its recorded tree"
+            );
+            assert!(
+                !rebase::is_pending(&head),
+                "the ordinary descendant has no deferred replay"
+            );
+            assert_eq!(
+                std::fs::read(fixture.path().join("shared"))?,
+                b"A\n",
+                "the ordinary checkout keeps its content"
+            );
+        } else {
+            assert_eq!(
+                repo.head_id()?,
+                rewritten_merge_id,
+                "the checked-out AutoMerge follows the rebuild"
+            );
+            assert_eq!(
+                std::fs::read(fixture.path().join("shared"))?,
+                b"B\n",
+                "the checkout reflects the rebuilt tree"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn unnamed_inputs_survive_creation_and_rewrites_without_tracking_refs() -> gix_testtools::Result {
     let fixture = gix_testtools::scripted_fixture_writable("auto_merge.sh")?;
     let repo = crate::test_repository::open(fixture.path())?;

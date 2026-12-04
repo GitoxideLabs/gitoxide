@@ -1,7 +1,14 @@
 use gix_error::{ErrorExt, Result, ResultExt, message};
-use notify::{EventKind as Kind, Watcher as _};
+use notify::Watcher as _;
 
-use crate::{Event, EventKind, Loss, PathKind, Watch, queue};
+use crate::{Watch, queue};
+
+#[cfg(test)]
+use {
+    super::polling::translate,
+    crate::{EventKind, Loss},
+    notify::EventKind as Kind,
+};
 
 pub(crate) struct Backend {
     watcher: notify::RecommendedWatcher,
@@ -18,7 +25,12 @@ impl Backend {
         Err(crate::SynchronizeError::Unsupported)
     }
 
-    pub(crate) fn new(watches: &[Watch], sender: queue::Sender, _options: crate::Options) -> Result<Self> {
+    pub(crate) fn new(watches: &[Watch], sender: queue::Sender, options: crate::Options) -> Result<Self> {
+        if options.backend == crate::BackendMode::Native
+            && notify::RecommendedWatcher::kind() == notify::WatcherKind::PollWatcher
+        {
+            return Err(gix_error::unsupported("this platform has no native filesystem watcher").raise());
+        }
         let watcher = notify::recommended_watcher(move |event| receive(&sender, event))
             .or_raise(|| message("could not create filesystem notification backend"))?;
         let mut out = Self {
@@ -79,73 +91,16 @@ impl Backend {
 }
 
 fn receive(sender: &queue::Sender, event: notify::Result<notify::Event>) {
-    match event {
-        Ok(event) => {
-            // Loss flags are meaningful even on events whose paths or access kind we ignore.
-            // kqueue publishes creates before installing descendant watches and cannot pair renames.
-            let repair = cfg!(any(
-                target_os = "freebsd",
-                target_os = "openbsd",
-                target_os = "netbsd",
-                target_os = "dragonfly"
-            )) && matches!(
-                event.kind,
-                Kind::Create(_) | Kind::Remove(_) | Kind::Modify(notify::event::ModifyKind::Name(_))
-            );
-            let loss = (event.need_rescan() || repair).then_some(Loss::Rescan);
-            let error = repair.then(|| {
-                gix_error::conflict("filesystem notification topology changed; re-register compatibility watches")
-                    .raise()
-            });
-            if let Some(event) = translate(event) {
-                if event.paths.is_empty() {
-                    sender.publish(Vec::new(), Some(loss.unwrap_or(Loss::Rescan)), error);
-                } else {
-                    sender.publish(vec![event], loss, error);
-                }
-            } else if loss.is_some() {
-                sender.publish(Vec::new(), loss, error);
-            }
-        }
-        Err(error) => sender.publish(
-            Vec::new(),
-            Some(Loss::BackendError),
-            Some(error.and_raise(message("filesystem notification backend failed").conflict())),
-        ),
-    }
-}
-
-fn translate(event: notify::Event) -> Option<Event> {
-    use notify::event::{AccessKind, AccessMode, CreateKind, ModifyKind, RemoveKind};
-
-    let (kind, path_kind) = match event.kind {
-        Kind::Access(AccessKind::Close(AccessMode::Write)) => (EventKind::Modify, PathKind::Any),
-        Kind::Access(_) => return None,
-        Kind::Create(kind) => (
-            EventKind::Create,
-            match kind {
-                CreateKind::File => PathKind::File,
-                CreateKind::Folder => PathKind::Directory,
-                _ => PathKind::Any,
-            },
-        ),
-        Kind::Remove(kind) => (
-            EventKind::Remove,
-            match kind {
-                RemoveKind::File => PathKind::File,
-                RemoveKind::Folder => PathKind::Directory,
-                _ => PathKind::Any,
-            },
-        ),
-        Kind::Modify(ModifyKind::Name(_)) => (EventKind::Rename, PathKind::Any),
-        Kind::Modify(_) => (EventKind::Modify, PathKind::Any),
-        _ => (EventKind::Any, PathKind::Any),
-    };
-    Some(Event {
-        paths: event.paths,
-        kind,
-        path_kind,
-    })
+    super::polling::receive(
+        sender,
+        event,
+        cfg!(any(
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )),
+    );
 }
 
 #[cfg(test)]
