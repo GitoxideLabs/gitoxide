@@ -485,7 +485,7 @@ fn job(metadata: &Value, platform: &str, group: &str, tasks: &[Task]) -> Result<
         ),
         "linux-arm" => (
             "ubuntu-24.04-arm",
-            "arm32v7/debian:stable-slim@sha256:f388bccfe138b76e6f6b8b235bcd00ea9935c8310b40a34592541b4f7a176b39",
+            "arm32v7/debian:stable-slim@sha256:2efbfcdccb4d1082e39e0dc539c296d8b5cbe61eca0ad29652f4c897f4aad61d",
             "armv7-unknown-linux-gnueabihf",
             "arm64",
         ),
