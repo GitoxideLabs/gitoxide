@@ -59,6 +59,7 @@ fn explicit_destination_order_preserves_the_generic_default() -> TestResult {
                     rewrites::tracker::Context {
                         destination_order: &["flat".into(), "dst/name".into()],
                     },
+                    None,
                 )?;
             } else {
                 tracker.emit(
@@ -67,6 +68,7 @@ fn explicit_destination_order_preserves_the_generic_default() -> TestResult {
                     &gix_object::find::Never,
                     |_| Ok::<_, std::io::Error>(()),
                     Default::default(),
+                    None,
                 )?;
             }
             pairs.sort();
@@ -139,6 +141,7 @@ fn optional_ids_require_content_to_match() -> TestResult {
                         &gix_object::find::Never,
                         |_| Ok::<_, std::io::Error>(()),
                         Default::default(),
+                        None,
                     )?;
                     assert_eq!(emitted, if expect_match { 1 } else { 2 });
                 }
@@ -218,6 +221,7 @@ fn unavailable_destination_id_can_match_only_with_available_content() -> TestRes
             &objects,
             |_push| Ok::<_, std::io::Error>(()),
             Default::default(),
+            None,
         )?;
         assert_eq!(
             emitted,
@@ -294,6 +298,7 @@ fn unavailable_empty_ids_respect_track_empty_and_missing_resources() -> TestResu
                     &gix_object::find::Never,
                     |_push| Ok::<_, std::io::Error>(()),
                     Default::default(),
+                    None,
                 )?;
                 assert_eq!(
                     emitted,
@@ -1314,6 +1319,7 @@ mod util {
                     Ok(())
                 },
                 Default::default(),
+                None,
             )
             .expect("emit doesn't fail")
     }
