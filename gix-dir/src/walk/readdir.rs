@@ -434,6 +434,11 @@ impl Mark {
             return Ok(None);
         }
         // Deletion walks treat exclusion-only pathspecs differently, which is a separate issue and not touched here.
+        //
+        // Note that an exclusion which matches a directory is not inherited by that directory's contents, so a
+        // pathspec like `:(exclude,glob)*` under-reports: entries below an excluded directory still count as
+        // selected here. Fixing that belongs in pathspec matching, which has to let a directory exclusion reach
+        // the subtree, and not in the walk.
         let only_excludes = opts.for_deletion.is_none() && classify::pathspec_is_only_excludes(ctx);
         let (mut expendable, mut precious, mut untracked, mut empty_untracked, mut entries, mut matching_entries) =
             (0, 0, 0, 0, 0, 0);

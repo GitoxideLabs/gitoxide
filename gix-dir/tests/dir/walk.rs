@@ -5780,6 +5780,9 @@ fn pathspec_collapse_matches_git() -> TestResult {
     // Each case is (pathspec, status paths, clean paths). The same data is stored verbatim in the
     // fixture's `.git/baseline-*` files and checked first, so drift on either side is caught. A case without
     // clean paths is one where the deletion walk is known to deviate, and the status walk is what is asserted.
+    // The two exclusion shapes below deviate in the deletion walk for the same reason the comment in
+    // `pathspec_covers_directory` gives: an exclusion that matches a directory doesn't reach its contents, so
+    // the walk offers `d/sub2` where Git removes nothing below `d`.
     let cases: &[(&str, &[&str], Option<&[&str]>)] = &[
         (
             "*.log",
@@ -5905,6 +5908,16 @@ fn pathspec_collapse_matches_git() -> TestResult {
             "**/*.log",
             &["d/f.log", "d/sub2/g.log", "only/o.log"],
             Some(&["d/f.log", "d/sub2/g.log", "only/o.log"]),
+        ),
+        (
+            ":(exclude,glob)d/*",
+            &["c.log", "logs.txt", "logs/", "only/"],
+            None,
+        ),
+        (
+            ":(exclude,glob)*/*",
+            &["c.log", "logs.txt"],
+            None,
         ),
         (
             "d/f.log",

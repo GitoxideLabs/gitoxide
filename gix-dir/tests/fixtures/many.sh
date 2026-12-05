@@ -568,7 +568,7 @@ git init pathspec-collapse
   echo "o" > only/o.log
   echo "one" > logs/one.txt
   echo "lt" > logs.txt
-  for spec in "*.log" "d/*" "d/*.log" "only/*.log" ":(glob)d/*.log" "d/s*" ":(exclude)*.log" "d" "d/" "d/**" "d/f*" "d/**/*.log" ":(glob)*.log" ":(glob)**/*.log" ":(icase)D/*.LOG" ":(literal)d/f.log" ":(literal)*.log" "logs*" "logs" "only" "only/*" ":(top)*.log" "*" "*/" "*/*" "**/*.log" "d/f.log"; do
+  for spec in "*.log" ":(exclude,glob)d/*" ":(exclude,glob)*/*" "d/*" "d/*.log" "only/*.log" ":(glob)d/*.log" "d/s*" ":(exclude)*.log" "d" "d/" "d/**" "d/f*" "d/**/*.log" ":(glob)*.log" ":(glob)**/*.log" ":(icase)D/*.LOG" ":(literal)d/f.log" ":(literal)*.log" "logs*" "logs" "only" "only/*" ":(top)*.log" "*" "*/" "*/*" "**/*.log" "d/f.log"; do
     slug=$(printf '%s' "$spec" | tr -c 'a-zA-Z0-9' '_')
     git status --porcelain -unormal -- "$spec" > ".git/baseline-status-$slug"
     git clean -nd -- "$spec" > ".git/baseline-clean-$slug"
