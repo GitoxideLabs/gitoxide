@@ -70,6 +70,7 @@ pub struct Options {
     emit_pruned: bool,
     emit_ignored: Option<EmissionMode>,
     for_deletion: Option<ForDeletionMode>,
+    delete_expendable_ignored: bool,
     emit_tracked: bool,
     emit_untracked: EmissionMode,
     emit_empty_directories: bool,

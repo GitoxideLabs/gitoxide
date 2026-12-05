@@ -12,6 +12,7 @@ impl Options {
             emit_pruned: false,
             emit_ignored: None,
             for_deletion: None,
+            delete_expendable_ignored: false,
             emit_tracked: false,
             emit_untracked: Default::default(),
             emit_empty_directories: false,
@@ -33,6 +34,7 @@ impl From<Options> for gix_dir::walk::Options<'static> {
             emit_pruned: v.emit_pruned,
             emit_ignored: v.emit_ignored,
             for_deletion: v.for_deletion,
+            delete_expendable_ignored: v.delete_expendable_ignored,
             emit_tracked: v.emit_tracked,
             emit_untracked: v.emit_untracked,
             emit_empty_directories: v.emit_empty_directories,
@@ -48,7 +50,7 @@ impl From<Options> for gix_dir::walk::Options<'static> {
 
 impl Options {
     /// If `true`, default `false`, pathspecs and the directory walk itself will be setup to use the [prefix](crate::Repository::prefix)
-    /// if patterns are empty.
+    /// if patterns are empty or consist only of exclusions.
     ///
     /// This means that the directory walk will be limited to only what's inside the [repository prefix](crate::Repository::prefix).
     /// By default, the directory walk will see everything.
@@ -93,10 +95,8 @@ impl Options {
         self.emit_ignored = value;
         self
     }
-    /// When the walk is for deletion, `value` must be `Some(_)` to assure we don't collapse directories that have precious files in
-    /// them, and otherwise assure that no entries are observable that shouldn't be deleted.
-    /// If `None`, precious files are treated like expendable files, which is usually what you want when displaying them
-    /// for addition to the repository, and the collapse of folders can be more generous in relation to ignored files.
+    /// Set this when using entries as deletion candidates. Directory summaries then preserve
+    /// unselected paths and ignored contents that the caller will keep.
     /// Directory-open and iteration errors abort deletion walks. Other walks skip unreadable directories and
     /// report incomplete listings through [`gix_dir::walk::Outcome::read_dir_errors`].
     pub fn for_deletion(mut self, value: Option<ForDeletionMode>) -> Self {
@@ -106,6 +106,12 @@ impl Options {
     /// Like [`for_deletion()`](Self::for_deletion), but only requires a mutably borrowed instance.
     pub fn set_for_deletion(&mut self, value: Option<ForDeletionMode>) -> &mut Self {
         self.for_deletion = value;
+        self
+    }
+    /// Allow deletion walks to combine expendable ignored entries with untracked entries.
+    /// Enable this when the caller intends to delete expendable ignored entries too.
+    pub fn delete_expendable_ignored(mut self, value: bool) -> Self {
+        self.delete_expendable_ignored = value;
         self
     }
     /// If `toggle` is `true`, we will also emit entries for tracked items. Otherwise these will remain 'hidden',

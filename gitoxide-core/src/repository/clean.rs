@@ -66,8 +66,12 @@ pub(crate) mod function {
 
         let index = repo.index_or_empty()?;
         let pathspec_for_dirwalk = !pathspec_matches_result;
-        let has_patterns = !patterns.is_empty();
-        let mut collect = InterruptibleCollect::default();
+        let has_patterns = patterns.iter().any(|pattern| !pattern.is_empty() && pattern != ":");
+        let directories = directories || pathspec_for_dirwalk && has_patterns;
+        let mut collect = InterruptibleCollect {
+            skip_untracked_directories: !directories && !has_patterns,
+            ..Default::default()
+        };
         let collapse_directories = CollapseDirectory;
         let options = repo
             .dirwalk_options()?
@@ -81,6 +85,7 @@ pub(crate) mod function {
             } else {
                 Some(Default::default())
             })
+            .delete_expendable_ignored(ignored)
             .classify_untracked_bare_repositories(matches!(find_untracked_repositories, FindRepository::All))
             .emit_untracked(collapse_directories)
             .emit_ignored(Some(collapse_directories))
@@ -387,9 +392,27 @@ pub(crate) mod function {
     #[derive(Default)]
     struct InterruptibleCollect {
         inner: gix::dir::walk::delegate::Collect,
+        skip_untracked_directories: bool,
     }
 
     impl gix::dir::walk::Delegate for InterruptibleCollect {
+        fn can_recurse(
+            &mut self,
+            entry: EntryRef<'_>,
+            for_deletion: Option<walk::ForDeletionMode>,
+            worktree_root_is_repository: bool,
+        ) -> bool {
+            if self.skip_untracked_directories && !entry.rela_path.is_empty() && entry.status != Status::Tracked {
+                return false;
+            }
+            entry.status.can_recurse(
+                entry.disk_kind,
+                entry.pathspec_match,
+                for_deletion,
+                worktree_root_is_repository,
+            )
+        }
+
         fn should_interrupt(&self) -> bool {
             gix::interrupt::is_triggered()
         }

@@ -192,7 +192,10 @@ pub(super) fn can_recurse(
         return false;
     }
     delegate.can_recurse(
-        EntryRef::from_outcome(Cow::Borrowed(rela_path), info),
+        EntryRef {
+            pathspec_match: info.pathspec_match_for_recursion(),
+            ..EntryRef::from_outcome(Cow::Borrowed(rela_path), info)
+        },
         for_deletion,
         worktree_root_is_repository,
     )

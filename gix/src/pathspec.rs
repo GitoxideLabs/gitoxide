@@ -11,8 +11,8 @@ impl<'repo> Pathspec<'repo> {
     /// be used to control where attributes are coming from.
     /// If `inherit_ignore_case` is `true`, the pathspecs may have their ignore-case default overridden to be case-insensitive by default.
     /// This only works towards turning ignore-case for pathspecs on, but won't ever turn that setting off if.
-    /// If `empty_patterns_match_prefix` is `true`, then even empty patterns will match only what's inside of the prefix. Otherwise
-    /// they will match everything.
+    /// If `empty_patterns_match_prefix` is `true`, the implicit include for empty and exclusion-only pathspecs is
+    /// limited to the repository prefix. Otherwise it covers the whole worktree.
     ///
     /// ### Deviation
     ///
@@ -26,7 +26,7 @@ impl<'repo> Pathspec<'repo> {
         make_attributes: impl FnOnce() -> Result<gix_worktree::Stack>,
     ) -> Result<Self> {
         let defaults = repo.pathspec_defaults_inherit_ignore_case(inherit_ignore_case)?;
-        let patterns = patterns
+        let mut patterns = patterns
             .into_iter()
             .map(move |p| parse(p.as_ref(), defaults))
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -36,6 +36,12 @@ impl<'repo> Pathspec<'repo> {
         } else {
             repo.prefix()?
         };
+        if empty_patterns_match_prefix
+            && prefix.is_some_and(|prefix| !prefix.as_os_str().is_empty())
+            && patterns.iter().all(Pattern::is_excluded)
+        {
+            patterns.push(Pattern::from_literal(&[], MagicSignature::MUST_BE_DIR));
+        }
         let search = Search::from_specs(
             patterns,
             prefix,

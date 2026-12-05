@@ -26,6 +26,7 @@ pub fn options_emit_all() -> walk::Options<'static> {
         ignore_case: false,
         recurse_repositories: false,
         for_deletion: None,
+        delete_expendable_ignored: false,
         classify_untracked_bare_repositories: false,
         emit_pruned: true,
         emit_ignored: Some(walk::EmissionMode::Matching),
