@@ -359,11 +359,10 @@ pub fn init_bare(directory: impl AsRef<std::path::Path>) -> Result<Repository> {
 /// This creates `path/.git` and fetches the repository without populating the working tree.
 ///
 /// See [`clone::PrepareFetch::new()`] for a function to take full control over all options.
-pub fn prepare_clone_bare<Url, E>(url: Url, path: impl AsRef<std::path::Path>) -> Result<clone::PrepareFetch>
-where
-    Url: std::convert::TryInto<gix_url::Url, Error = E>,
-    E: std::error::Error + Send + Sync + 'static,
-{
+pub fn prepare_clone_bare(
+    url: impl gix_utils::AsBStr,
+    path: impl AsRef<std::path::Path>,
+) -> Result<clone::PrepareFetch> {
     clone::PrepareFetch::new(
         url,
         path,
@@ -377,11 +376,7 @@ where
 /// (but amended with using configuration from the git installation to ensure all authentication options are honored).
 ///
 /// See [`clone::PrepareFetch::new()`] for a function to take full control over all options.
-pub fn prepare_clone<Url, E>(url: Url, path: impl AsRef<std::path::Path>) -> Result<clone::PrepareFetch>
-where
-    Url: std::convert::TryInto<gix_url::Url, Error = E>,
-    E: std::error::Error + Send + Sync + 'static,
-{
+pub fn prepare_clone(url: impl gix_utils::AsBStr, path: impl AsRef<std::path::Path>) -> Result<clone::PrepareFetch> {
     clone::PrepareFetch::new(
         url,
         path,

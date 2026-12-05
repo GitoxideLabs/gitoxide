@@ -102,6 +102,90 @@ fn normalize_http_host_case_like_git_url_matching() -> gix_testtools::TestResult
 }
 
 #[test]
+fn match_urls_like_git_config() -> gix_testtools::TestResult {
+    use gix_url::matching::{Pattern, Url};
+
+    let base = gix_testtools::scripted_fixture_read_only("make_baseline.sh")?;
+    let baseline = std::fs::read(base.join("git-baseline.urlmatch"))?;
+    assert!(!baseline.is_empty(), "Git recorded URL matching results");
+    for line in baseline.lines() {
+        let mut fields = line.split(|b| *b == b'\t');
+        let pattern = fields.next().expect("the pattern is recorded").as_bstr();
+        let input = fields.next().expect("the URL is recorded").as_bstr();
+        let outcome = fields.next().expect("Git's result is recorded");
+        assert!(fields.next().is_none(), "exactly three fields were recorded");
+
+        let url = Url::parse(input)?;
+        match outcome {
+            b"matched" | b"no-match" => assert_eq!(
+                Pattern::parse(pattern)?.matches(&url),
+                outcome == b"matched",
+                "matching {pattern:?} against {input:?} should agree with Git"
+            ),
+            b"fallback" => assert!(
+                Pattern::parse(pattern).is_err(),
+                "reject the non-normalizable pattern {pattern:?} so callers can apply their own fallback"
+            ),
+            _ => panic!("unrecognized Git result: {outcome:?}"),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rank_url_matches_like_git_config() -> gix_testtools::TestResult {
+    use gix_url::matching::{Pattern, Url};
+
+    let base = gix_testtools::scripted_fixture_read_only("make_baseline.sh")?;
+    let baseline = std::fs::read(base.join("git-baseline.urlmatch-specificity"))?;
+    assert!(!baseline.is_empty(), "Git recorded URL match winners");
+    for line in baseline.lines() {
+        let mut fields = line.split(|b| *b == b'\t').map(ByteSlice::as_bstr);
+        let case = fields.next().expect("the case name is recorded");
+        let input = fields.next().expect("the URL is recorded");
+        let expected: usize = fields
+            .next()
+            .expect("Git's winning position is recorded")
+            .to_str()?
+            .parse()?;
+        let url = Url::parse(input)?;
+        let mut best = None;
+        for (index, pattern) in fields.enumerate() {
+            let score = if pattern == "-" {
+                None // Unscoped entries apply, but rank below any scoped match.
+            } else {
+                let Some(score) = Pattern::parse(pattern)?.match_score(&url) else {
+                    continue;
+                };
+                Some(score)
+            };
+            if best.is_none_or(|(_, previous)| score >= previous) {
+                best = Some((index, score));
+            }
+        }
+        assert_eq!(
+            best.map(|(index, _)| index),
+            Some(expected),
+            "the best match for {input:?} in {case:?} should agree with Git"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn matching_urls_require_literal_unescaped_hosts() {
+    use gix_url::matching::Url;
+
+    for input in [
+        "https://ex%61mple.test/repo",
+        "https://ex+ample.test/repo",
+        "https://*.test/repo",
+    ] {
+        assert!(Url::parse(input).is_err(), "not a literal host: {input:?}");
+    }
+}
+
+#[test]
 fn parse_and_compare_baseline_urls() {
     let mut passed = 0;
     let mut failed = 0;

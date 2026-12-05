@@ -11,7 +11,7 @@ mod blocking_io {
         util::{hex_to_id, restricted},
     };
     use gix::{
-        bstr::BString,
+        bstr::{BStr, BString},
         config::tree::{Clone, Core, Init, Key},
         refs::transaction::PreviousValue,
         remote::{
@@ -50,7 +50,7 @@ mod blocking_io {
             ..Default::default()
         };
         let mut prepare = gix::clone::PrepareFetch::new(
-            fixture.join("source.git"),
+            gix::path::into_bstr(fixture.join("source.git"))?,
             destination.path().join("clone"),
             gix::create::Kind::WithWorktree,
             gix::create::Options {
@@ -82,7 +82,7 @@ mod blocking_io {
 
         capabilities.symlink = false;
         let mut prepare = gix::clone::PrepareFetch::new(
-            fixture.join("source.git"),
+            gix::path::into_bstr(fixture.join("source.git"))?,
             destination.path().join("probe-disables-symlinks"),
             gix::create::Kind::WithWorktree,
             gix::create::Options {
@@ -111,6 +111,61 @@ mod blocking_io {
         Ok(())
     }
 
+    #[test]
+    fn clone_rewrites_the_spelling_it_saves() -> TestResult {
+        if gix_testtools::run_in_isolated_process()? {
+            return Ok(());
+        }
+        let fixture = gix_testtools::scripted_fixture_read_only("make_remote_repos.sh")?;
+        let _cwd = gix_testtools::set_current_dir(&fixture)?;
+        let cwd = std::env::current_dir()?;
+        let tmp = gix_testtools::tempfile::TempDir::new()?;
+        let replacement = gix::path::to_unix_separators_on_windows(gix::path::into_bstr(cwd.join("base"))?);
+        let expected_url = std::fs::read_to_string(cwd.join("expected-clone-url"))?;
+        let absolute_local_path = gix::path::to_unix_separators_on_windows(gix::path::into_bstr(cwd.join("./clone"))?);
+
+        for (name, source, expected) in [
+            (
+                "url",
+                "https://MiXeD.example:443/repo",
+                BStr::new(expected_url.trim_end()),
+            ),
+            ("path", "./clone", absolute_local_path.as_ref()),
+        ] {
+            let expected_path = replacement.clone();
+            let (repo, _) = gix::clone::PrepareFetch::new(
+                source,
+                tmp.path().join(name),
+                gix::create::Kind::Bare,
+                Default::default(),
+                restricted().config_overrides([
+                    "protocol.https.allow=never".into(),
+                    format!("url.{replacement}.insteadOf={expected}"),
+                ]),
+            )?
+            .configure_remote(move |remote| {
+                assert_eq!(
+                    remote.url(Direction::Fetch).expect("clone has a source").path.as_bstr(),
+                    expected_path.as_ref(),
+                    "clone matches the rewrite before choosing its transport destination"
+                );
+                Ok(remote)
+            })
+            .fetch_only(gix::progress::Discard, &|| false)?;
+            let reopened = gix::open_opts(repo.git_dir(), restricted())?;
+            assert_eq!(
+                reopened
+                    .config_snapshot()
+                    .string("remote.origin.url")
+                    .expect("clone saved its origin URL")
+                    .as_bstr(),
+                expected,
+                "clone saves the spelling used for matching, not the parsed or rewritten URL"
+            );
+        }
+        Ok(())
+    }
+
     fn shallow_ids(repo: &gix::Repository, expected: &'static str) -> Result<Vec<gix::ObjectId>> {
         let commits = repo.shallow_commits()?.expect(expected);
         // `gix_shallow::read` returns these sorted by id; the expected side is sorted via `sorted(...)`.
@@ -136,7 +191,7 @@ mod blocking_io {
         let called_configure_remote = std::sync::Arc::new(AtomicBool::default());
         let remote_name = "special";
         let desired_fetch_tags = gix::remote::fetch::Tags::Included;
-        let mut prepare = gix::prepare_clone(remote::repo("base").path(), tmp.path())?
+        let mut prepare = gix::prepare_clone(gix::path::into_bstr(remote::repo("base").path())?, tmp.path())?
             .with_remote_name(remote_name)?
             .configure_remote({
                 move |r| {
@@ -199,7 +254,7 @@ mod blocking_io {
             return Ok(());
         }
         let tmp = gix_testtools::tempfile::TempDir::new()?;
-        let (repo, _out) = gix::prepare_clone(remote::repo("base").path(), tmp.path())?
+        let (repo, _out) = gix::prepare_clone(gix::path::into_bstr(remote::repo("base").path())?, tmp.path())?
             .with_shallow(Shallow::DepthAtRemote(1.try_into()?))
             .fetch_only(gix::progress::Discard, &|| false)?;
 
@@ -242,7 +297,7 @@ mod blocking_io {
 
         let destination = gix_testtools::tempfile::TempDir::new()?;
         let mut prepare = gix::clone::PrepareFetch::new(
-            remote_repo.path(),
+            gix::path::into_bstr(remote_repo.path())?,
             destination.path(),
             gix::create::Kind::WithWorktree,
             Default::default(),
@@ -299,7 +354,7 @@ mod blocking_io {
         }
         let tmp = gix_testtools::tempfile::TempDir::new()?;
         let err = gix::clone::PrepareFetch::new(
-            remote::repo("base.shallow").path(),
+            gix::path::into_bstr(remote::repo("base.shallow").path())?,
             tmp.path(),
             gix::create::Kind::Bare,
             Default::default(),
@@ -324,9 +379,10 @@ mod blocking_io {
             return Ok(());
         }
         let tmp = gix_testtools::tempfile::TempDir::new()?;
-        let (repo, _change) = gix::prepare_clone(remote::repo("base.shallow").path(), tmp.path())?
-            .with_in_memory_config_overrides(Some("my.marker=1"))
-            .fetch_only(gix::progress::Discard, &|| false)?;
+        let (repo, _change) =
+            gix::prepare_clone(gix::path::into_bstr(remote::repo("base.shallow").path())?, tmp.path())?
+                .with_in_memory_config_overrides(Some("my.marker=1"))
+                .fetch_only(gix::progress::Discard, &|| false)?;
         assert_eq!(
             shallow_ids(&repo, "present")?,
             sorted([
@@ -357,7 +413,7 @@ mod blocking_io {
         }
         let destination = gix_testtools::tempfile::TempDir::new()?;
         let err = gix::clone::PrepareFetch::new(
-            remote::repo("base").path(),
+            gix::path::into_bstr(remote::repo("base").path())?,
             destination.path(),
             gix::create::Kind::WithWorktree,
             Default::default(),
@@ -378,7 +434,7 @@ mod blocking_io {
             return Ok(());
         }
         let tmp = gix_testtools::tempfile::TempDir::new()?;
-        let (repo, _change) = gix::prepare_clone(remote::repo("base").path(), tmp.path())?
+        let (repo, _change) = gix::prepare_clone(gix::path::into_bstr(remote::repo("base").path())?, tmp.path())?
             .with_shallow(Shallow::DepthAtRemote(2.try_into()?))
             .configure_remote(|mut r| {
                 r.replace_refspecs(Some("refs/heads/main:refs/remotes/origin/main"), Direction::Fetch)?;
@@ -446,7 +502,7 @@ mod blocking_io {
         let tmp = gix_testtools::tempfile::TempDir::new()?;
         let excluded_leaf_refs = ["g", "h", "j"];
 
-        let (repo, _change) = gix::prepare_clone(remote::repo("base").path(), tmp.path())?
+        let (repo, _change) = gix::prepare_clone(gix::path::into_bstr(remote::repo("base").path())?, tmp.path())?
             .with_fetch_options(gix::remote::ref_map::Options {
                 extra_refspecs: vec![
                     gix::refspec::parse("refs/heads/*:refs/remotes/origin/*".into(), Operation::Fetch)?.into(),
@@ -492,7 +548,7 @@ mod blocking_io {
         let remote_name = "special";
         let desired_fetch_tags = gix::remote::fetch::Tags::Included;
         let mut prepare = gix::clone::PrepareFetch::new(
-            remote::repo("base").path(),
+            gix::path::into_bstr(remote::repo("base").path())?,
             tmp.path(),
             gix::create::Kind::WithWorktree,
             Default::default(),
@@ -760,7 +816,7 @@ mod blocking_io {
             let git_path = source_path.join(format!("git-{shared}"));
             let destination = destinations.path().join(format!("gix-{shared}"));
             let mut prepare = gix::clone::PrepareFetch::new(
-                source_path.as_path(),
+                gix::path::into_bstr(source_path.as_path())?,
                 &destination,
                 gix::create::Kind::WithWorktree,
                 Default::default(),
@@ -800,7 +856,7 @@ mod blocking_io {
         }
         let tmp = gix_testtools::tempfile::TempDir::new()?;
         let mut prepare = gix::clone::PrepareFetch::new(
-            remote::repo("base").path(),
+            gix::path::into_bstr(remote::repo("base").path())?,
             tmp.path(),
             gix::create::Kind::WithWorktree,
             Default::default(),
@@ -828,7 +884,7 @@ mod blocking_io {
         let remote = gix_testtools::scripted_fixture_read_only("make_sha256_remote.sh")?.join("remote");
         let tmp = gix_testtools::tempfile::TempDir::new()?;
         let mut prepare = gix::clone::PrepareFetch::new(
-            remote,
+            gix::path::into_bstr(remote)?,
             tmp.path(),
             gix::create::Kind::WithWorktree,
             gix::create::Options {
@@ -873,7 +929,7 @@ mod blocking_io {
             let tmp = gix_testtools::tempfile::TempDir::new()?;
             let destination = tmp.path().join("clone");
             let mut prepare = gix::clone::PrepareFetch::new(
-                remote::repo("base").path(),
+                gix::path::into_bstr(remote::repo("base").path())?,
                 &destination,
                 gix::create::Kind::WithWorktree,
                 Default::default(),
@@ -924,7 +980,7 @@ mod blocking_io {
         let tmp = gix_testtools::tempfile::TempDir::new()?;
         let destination = tmp.path().join("clone");
         let mut prepare = gix::clone::PrepareFetch::new(
-            remote::repo("base").path(),
+            gix::path::into_bstr(remote::repo("base").path())?,
             &destination,
             gix::create::Kind::WithWorktree,
             Default::default(),
@@ -955,7 +1011,7 @@ mod blocking_io {
         let fixture = gix_testtools::scripted_fixture_read_only("make_symlink_prefix_reuse_advisory.sh")?;
         let tmp = gix_testtools::tempfile::TempDir::new()?;
         let mut prepare = gix::clone::PrepareFetch::new(
-            fixture.join("malicious.git"),
+            gix::path::into_bstr(fixture.join("malicious.git"))?,
             tmp.path(),
             gix::create::Kind::WithWorktree,
             Default::default(),
@@ -993,7 +1049,7 @@ mod blocking_io {
         let existing_path = destination.join("existing.txt");
 
         let mut prepare = gix::clone::PrepareFetch::new(
-            remote::repo("base").path(),
+            gix::path::into_bstr(remote::repo("base").path())?,
             &destination,
             gix::create::Kind::WithWorktree,
             gix::create::Options {
@@ -1028,7 +1084,7 @@ mod blocking_io {
         );
 
         let mut prepare = gix::clone::PrepareFetch::new(
-            remote::repo("base").path(),
+            gix::path::into_bstr(remote::repo("base").path())?,
             &destination,
             gix::create::Kind::WithWorktree,
             gix::create::Options {
@@ -1066,7 +1122,7 @@ mod blocking_io {
         let head_path = dot_git.join("HEAD");
 
         let err = gix::clone::PrepareFetch::new(
-            remote::repo("base").path(),
+            gix::path::into_bstr(remote::repo("base").path())?,
             &destination,
             gix::create::Kind::WithWorktree,
             gix::create::Options {
@@ -1100,7 +1156,7 @@ mod blocking_io {
         let existing_path = destination.join("existing.txt");
 
         let mut prepare = gix::clone::PrepareFetch::new(
-            remote::repo("base").path(),
+            gix::path::into_bstr(remote::repo("base").path())?,
             &destination,
             gix::create::Kind::WithWorktree,
             gix::create::Options {
@@ -1137,7 +1193,7 @@ mod blocking_io {
         let remote_repo = remote::repo("base");
         let ref_to_checkout = "a";
         let mut prepare = gix::clone::PrepareFetch::new(
-            remote_repo.path(),
+            gix::path::into_bstr(remote_repo.path())?,
             tmp.path(),
             gix::create::Kind::WithWorktree,
             Default::default(),
@@ -1197,7 +1253,7 @@ mod blocking_io {
             ("object-id", branch_id.to_string(), branch_id),
         ] {
             let mut prepare = gix::clone::PrepareFetch::new(
-                remote_repo.path(),
+                gix::path::into_bstr(remote_repo.path())?,
                 tmp.path().join(name),
                 gix::create::Kind::WithWorktree,
                 Default::default(),
@@ -1240,7 +1296,7 @@ mod blocking_io {
         let expected = remote_repo.find_reference(revision)?.peel_to_id()?;
 
         let mut bare = gix::clone::PrepareFetch::new(
-            remote_repo.path(),
+            gix::path::into_bstr(remote_repo.path())?,
             tmp.path().join("bare"),
             gix::create::Kind::Bare,
             Default::default(),
@@ -1256,7 +1312,7 @@ mod blocking_io {
         );
 
         let mut shallow = gix::clone::PrepareFetch::new(
-            remote_repo.path(),
+            gix::path::into_bstr(remote_repo.path())?,
             tmp.path().join("shallow"),
             gix::create::Kind::WithWorktree,
             Default::default(),
@@ -1285,7 +1341,7 @@ mod blocking_io {
         let remote_repo = remote::repo("base");
         for invalid in ["main", "deadbeef", "refs/heads/main^"] {
             let result = gix::clone::PrepareFetch::new(
-                remote_repo.path(),
+                gix::path::into_bstr(remote_repo.path())?,
                 tmp.path().join(invalid.replace('/', "_")),
                 gix::create::Kind::Bare,
                 Default::default(),
@@ -1296,7 +1352,7 @@ mod blocking_io {
         }
 
         let mut missing = gix::clone::PrepareFetch::new(
-            remote_repo.path(),
+            gix::path::into_bstr(remote_repo.path())?,
             tmp.path().join("missing"),
             gix::create::Kind::Bare,
             Default::default(),
@@ -1316,7 +1372,7 @@ mod blocking_io {
             .peel_to_commit()?
             .tree_id()?;
         let mut tree = gix::clone::PrepareFetch::new(
-            remote_repo.path(),
+            gix::path::into_bstr(remote_repo.path())?,
             tmp.path().join("tree"),
             gix::create::Kind::Bare,
             Default::default(),
@@ -1345,7 +1401,7 @@ mod blocking_io {
         let remote_repo = remote::repo("base");
         let ref_to_checkout = "does-not-exist";
         let mut prepare = gix::clone::PrepareFetch::new(
-            remote_repo.path(),
+            gix::path::into_bstr(remote_repo.path())?,
             tmp.path(),
             gix::create::Kind::WithWorktree,
             Default::default(),
@@ -1370,7 +1426,7 @@ mod blocking_io {
         let tmp = gix_testtools::tempfile::TempDir::new()?;
         let remote_repo = remote::repo("head-ref");
         let mut prepare = gix::clone::PrepareFetch::new(
-            remote_repo.path(),
+            gix::path::into_bstr(remote_repo.path())?,
             tmp.path(),
             gix::create::Kind::WithWorktree,
             Default::default(),
@@ -1398,7 +1454,7 @@ mod blocking_io {
         for shallow in [false, true] {
             let destination = tmp.path().join(if shallow { "shallow" } else { "full" });
             let mut prepare = gix::clone::PrepareFetch::new(
-                remote_repo.path(),
+                gix::path::into_bstr(remote_repo.path())?,
                 destination,
                 gix::create::Kind::WithWorktree,
                 Default::default(),
@@ -1466,7 +1522,7 @@ mod blocking_io {
         ] {
             let tmp = gix_testtools::tempfile::TempDir::new()?;
             let mut prepare = gix::clone::PrepareFetch::new(
-                gix_testtools::scripted_fixture_read_only("make_empty_repo.sh")?,
+                gix::path::into_bstr(gix_testtools::scripted_fixture_read_only("make_empty_repo.sh")?)?,
                 tmp.path(),
                 gix::create::Kind::WithWorktree,
                 Default::default(),
@@ -1514,7 +1570,7 @@ mod blocking_io {
         }
         let tmp = gix_testtools::tempfile::TempDir::new()?;
         let (repo, _) = gix::clone::PrepareFetch::new(
-            remote::repo("base").path(),
+            gix::path::into_bstr(remote::repo("base").path())?,
             tmp.path(),
             gix::create::Kind::WithWorktree,
             Default::default(),
@@ -1553,7 +1609,7 @@ mod blocking_io {
         };
         let name = name.as_bstr();
         let qualified = |suffix: &[u8]| [namespace, suffix].concat();
-        let (repo, _) = gix::prepare_clone(remote::repo("base").path(), tmp.path())?
+        let (repo, _) = gix::prepare_clone(gix::path::into_bstr(remote::repo("base").path())?, tmp.path())?
             .with_remote_name(name.to_owned())?
             .fetch_only(gix::progress::Discard, &|| false)?;
         let repo = gix::open_opts(repo.git_dir(), restricted())?;
@@ -1594,7 +1650,7 @@ mod blocking_io {
         for additional_mapping in [false, true] {
             let tmp = gix_testtools::tempfile::TempDir::new()?;
             let (repo, _) = gix::clone::PrepareFetch::new(
-                remote_repo.path(),
+                gix::path::into_bstr(remote_repo.path())?,
                 tmp.path(),
                 gix::create::Kind::WithWorktree,
                 Default::default(),
@@ -1632,7 +1688,7 @@ mod blocking_io {
         }
         let tmp = gix_testtools::tempfile::TempDir::new()?;
         let (repo, out) = gix::clone::PrepareFetch::new(
-            remote::repo("base").path(),
+            gix::path::into_bstr(remote::repo("base").path())?,
             tmp.path(),
             gix::create::Kind::WithWorktree,
             Default::default(),
@@ -1665,7 +1721,7 @@ mod blocking_io {
 
         let tmp = gix_testtools::tempfile::TempDir::new()?;
         let mut prepare = gix::clone::PrepareFetch::new(
-            remote,
+            gix::path::into_bstr(remote)?,
             tmp.path(),
             gix::create::Kind::Bare,
             Default::default(),
@@ -1774,7 +1830,7 @@ fn clone_ignores_repository_paths_and_keeps_preferences() -> TestResult {
 fn clone_and_early_persist_without_receive() -> TestResult {
     let tmp = gix_testtools::tempfile::TempDir::new()?;
     let repo = gix::clone::PrepareFetch::new(
-        remote::repo("base").path(),
+        gix::path::into_bstr(remote::repo("base").path())?,
         tmp.path(),
         gix::create::Kind::Bare,
         Default::default(),
@@ -1790,7 +1846,7 @@ fn clone_and_early_persist_without_receive() -> TestResult {
 fn clone_ignores_default_object_format() -> TestResult {
     let tmp = gix_testtools::tempfile::TempDir::new()?;
     let repo = gix::clone::PrepareFetch::new(
-        remote::repo("base").path(),
+        gix::path::into_bstr(remote::repo("base").path())?,
         tmp.path(),
         gix::create::Kind::Bare,
         Default::default(),
@@ -1811,7 +1867,7 @@ fn clone_and_destination_must_be_empty() -> TestResult {
     let tmp = gix_testtools::tempfile::TempDir::new()?;
     std::fs::write(tmp.path().join("file"), b"hello")?;
     match gix::clone::PrepareFetch::new(
-        remote::repo("base").path(),
+        gix::path::into_bstr(remote::repo("base").path())?,
         tmp.path(),
         gix::create::Kind::Bare,
         Default::default(),
@@ -1848,7 +1904,7 @@ fn clone_with_worktree_and_destination_must_be_empty() -> TestResult {
     let fixture = gix_testtools::scripted_fixture_writable("make_clone_destinations.sh")?;
     let destination = fixture.path().join("non-empty");
     let err = gix::clone::PrepareFetch::new(
-        remote::repo("base").path(),
+        gix::path::into_bstr(remote::repo("base").path())?,
         &destination,
         gix::create::Kind::WithWorktree,
         Default::default(),
@@ -1875,7 +1931,7 @@ fn clone_bare_into_empty_directory_and_early_drop() -> TestResult {
     let tmp = gix_testtools::tempfile::TempDir::new()?;
     // this breaks isolation, but shouldn't be affecting the test. If so, use isolation options for opening the repo.
     let prep = gix::clone::PrepareFetch::new(
-        remote::repo("base").path(),
+        gix::path::into_bstr(remote::repo("base").path())?,
         tmp.path(),
         gix::create::Kind::Bare,
         Default::default(),
@@ -1893,7 +1949,7 @@ fn clone_bare_into_empty_directory_and_early_drop() -> TestResult {
 fn clone_into_empty_directory_and_early_drop() -> TestResult {
     let tmp = gix_testtools::tempfile::TempDir::new()?;
     let prep = gix::clone::PrepareFetch::new(
-        remote::repo("base").path(),
+        gix::path::into_bstr(remote::repo("base").path())?,
         tmp.path(),
         gix::create::Kind::WithWorktree,
         Default::default(),

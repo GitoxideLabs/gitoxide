@@ -1,12 +1,12 @@
-use crate::{Result, config::Snapshot};
+use crate::{Result, bstr::BStr, config::Snapshot};
 
 impl Snapshot<'_> {
     /// Returns the configuration for all git-credential helpers from trusted configuration that apply
     /// to the given `url` along with an action preconfigured to invoke the cascade with.
-    /// For details, please see [this function](function::credential_helpers).
+    /// Pass the original URL bytes for matching. For details, see [`crate::config::credential_helpers()`].
     pub fn credential_helpers(
         &self,
-        url: gix_url::Url,
+        url: &BStr,
     ) -> Result<(
         gix_credentials::helper::Cascade,
         gix_credentials::helper::Action,
@@ -25,11 +25,12 @@ impl Snapshot<'_> {
 }
 
 pub(super) mod function {
+    use gix_credentials::{config::UrlMatcher, protocol::Context};
     use gix_error::ResultExt;
 
     use crate::{
         Result,
-        bstr::{ByteSlice, ByteVec},
+        bstr::{BStr, ByteVec},
         config::{
             cache::util::ApplyLeniency,
             tree::{Core, Credential, credential, gitoxide::Credentials},
@@ -37,11 +38,12 @@ pub(super) mod function {
     };
 
     /// Returns the configuration for all git-credential helpers from trusted configuration that apply
-    /// to the given `url` along with an action preconfigured to invoke the cascade with to retrieve it.
-    /// This includes `url` which may be altered to contain a user-name as configured.
+    /// to the given `original_url` along with an action preconfigured to invoke the cascade with to retrieve it.
+    /// The action includes the URL, which may be altered to contain a user-name as configured.
     ///
-    /// These can be invoked to obtain credentials. Note that the `url` is expected to be the one used
-    /// to connect to a remote, and thus should already have passed the url-rewrite engine.
+    /// Pass the original URL bytes as used to connect to the remote, after URL rewriting. Literal matches
+    /// against partial URL patterns can distinguish host case and port spelling. The URL is still parsed
+    /// for the action and for matching local paths, SCP-like locations, and `helper::address` inputs.
     ///
     /// * `config`
     ///     - the configuration to obtain credential helper configuration from.
@@ -54,22 +56,19 @@ pub(super) mod function {
     ///     - Determines how environment variables can be used.
     ///     - Actually used are `GIT_*` and `SSH_*` environment variables to configure git prompting capabilities.
     /// * `use_http_path`
-    ///     - Typically, this should be false to let the `url` configuration decide if the value should be enabled.
+    ///     - Typically, this should be false to let the URL configuration decide if the value should be enabled.
     ///     - If `false`, credentials are effectively per host.
     ///
     /// # Deviation
     ///
-    /// - Invalid urls can't be used to obtain credential helpers as they are rejected early when creating a valid `url` here.
-    /// - Parsed urls will automatically drop the port if it's the default, i.e. `http://host:80` becomes `http://host` when parsed.
-    ///   This affects the prompt provided to the user, so that git will use the verbatim url, whereas we use `http://host`.
-    /// - Upper-case schemes and upper-case HTTP/HTTPS hosts are lower-cased automatically when parsing into a url, so
-    ///   prompts can differ compared to git. Non-HTTP hosts keep their written case. Credential matching folds host
-    ///   case during URL normalization and compares hosts literally when the configured authority requires fallback.
+    /// - URLs that the transport URL parser rejects can't be used to obtain credential helpers.
+    /// - Credential prompts omit explicit default ports, such as `:80` in `http://host:80`, which Git can retain.
+    /// - The transport URL parser lowercases DNS-like HTTP(S) hosts, and the credential action canonicalizes HTTP(S)
+    ///   scheme names, so prompts can differ from Git.
     /// - A **difference in prompt might affect the matching of getting existing stored credentials**, and it's a question of this being
     ///   a feature or a bug.
-    // TODO: when dealing with `http.*.*` configuration, generalize this algorithm as needed and support precedence.
     pub fn credential_helpers(
-        mut url: gix_url::Url,
+        original_url: &BStr,
         config: &gix_config::File,
         is_lenient_config: bool,
         mut filter: impl FnMut(&gix_config::file::Metadata) -> bool,
@@ -80,42 +79,29 @@ pub(super) mod function {
         gix_credentials::helper::Action,
         gix_prompt::Options,
     )> {
+        let mut url = gix_url::parse(original_url)?;
         let mut programs = Vec::new();
         let mut context_options = gix_credentials::protocol::ContextOptions::default();
         // Git lets configuration override an explicit but empty URL username.
         let url_username_takes_precedence = url.user().is_some_and(|user| !user.is_empty());
-        normalize(&mut url);
 
         if let Some(credential_sections) = config.sections_by_name_and_filter("credential", &mut filter) {
+            // The parser marks non-URL inputs as alternative form, but also uses it for `ext://`.
+            let mut lookup = if url.serialize_alternative_form && !original_url.starts_with(b"ext://") {
+                UrlMatcher::new(&url)?
+            } else {
+                UrlMatcher::from_url(original_url)?
+            };
+            // Git's `select_all` applies each matching section in config order, without ranking.
             for section in credential_sections {
                 let section = match section.header().subsection_name() {
-                    Some(pattern) => parse_pattern(pattern).and_then(|(mut pattern, host_normalizes)| {
-                        normalize(&mut pattern);
-                        let is_http = matches!(pattern.scheme, gix_url::Scheme::Https | gix_url::Scheme::Http);
-                        let scheme = &pattern.scheme;
-                        let host = pattern.host();
-                        let ports = if is_http {
-                            (pattern.port_or_default(), url.port_or_default())
-                        } else {
-                            (pattern.port, url.port)
-                        };
-                        let path = (!(is_http && pattern.path_is_root())).then_some(&pattern.path);
-
-                        if path.is_some_and(|path| path != &url.path) {
-                            return None;
-                        }
-                        if pattern.user().is_some() && pattern.user() != url.user() {
-                            return None;
-                        }
-                        (scheme == &url.scheme && host_matches(host, url.host(), host_normalizes) && ports.0 == ports.1)
-                            .then_some((
-                                section,
-                                &credential::UrlParameter::HELPER,
-                                &credential::UrlParameter::USERNAME,
-                                &credential::UrlParameter::USE_HTTP_PATH,
-                                &credential::UrlParameter::PROTECT_PROTOCOL,
-                            ))
-                    }),
+                    Some(pattern) => lookup.matches(pattern).then_some((
+                        section,
+                        &credential::UrlParameter::HELPER,
+                        &credential::UrlParameter::USERNAME,
+                        &credential::UrlParameter::USE_HTTP_PATH,
+                        &credential::UrlParameter::PROTECT_PROTOCOL,
+                    )),
                     None => Some((
                         section,
                         &Credential::HELPER,
@@ -138,6 +124,7 @@ pub(super) mod function {
                             n.into_string().ok()
                         })
                     }) {
+                        lookup.set_username(user.as_str());
                         url.set_user(Some(user));
                     }
                     if let Some(toggle) = section
@@ -189,7 +176,8 @@ pub(super) mod function {
                 .unwrap_or_default(),
         }
         .apply_environment(allow_git_env, allow_ssh_env, false /* terminal prompt */);
-        let context = gix_credentials::protocol::Context::from_url(url.to_bstring(), context_options);
+        normalize_action_url(&mut url);
+        let context = Context::from_url(url.to_bstring(), context_options);
         let action = gix_credentials::helper::Action::Get(context);
         Ok((
             gix_credentials::helper::Cascade {
@@ -208,36 +196,8 @@ pub(super) mod function {
         ))
     }
 
-    fn host_matches(pattern: Option<&str>, host: Option<&str>, pattern_normalizes: bool) -> bool {
-        if !pattern_normalizes {
-            return pattern == host;
-        }
-        match (pattern, host) {
-            (Some(pattern), Some(host)) => {
-                // Git's credential formatter escapes other host bytes, and `url_normalize_1()` rejects host escapes.
-                if !host.bytes().all(is_unescaped_credential_host_byte) {
-                    return false;
-                }
-                let lfields = pattern.split('.');
-                let rfields = host.split('.');
-                if lfields.clone().count() != rfields.clone().count() {
-                    return false;
-                }
-                lfields.zip(rfields).all(|(pat, value)| {
-                    gix_glob::wildmatch(pat.into(), value.into(), gix_glob::wildmatch::Mode::IGNORE_CASE)
-                })
-            }
-            (None, None) => true,
-            (Some(_), None) | (None, Some(_)) => false,
-        }
-    }
-
-    fn is_unescaped_credential_host_byte(byte: u8) -> bool {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b':' | b'[' | b']')
-    }
-
-    fn normalize(url: &mut gix_url::Url) {
-        // Transport dispatch is case-sensitive, but Git's credential URL matcher follows URL semantics.
+    fn normalize_action_url(url: &mut gix_url::Url) {
+        // Credential actions use HTTP(S) syntax even for an uppercase scheme in the input.
         url.scheme = match &url.scheme {
             gix_url::Scheme::HelperUrl(name) if name.eq_ignore_ascii_case("http") => gix_url::Scheme::Http,
             gix_url::Scheme::HelperUrl(name) if name.eq_ignore_ascii_case("https") => gix_url::Scheme::Https,
@@ -249,28 +209,5 @@ pub(super) mod function {
         if !url.path_is_root() && url.path.ends_with(b"/") {
             url.path.pop();
         }
-    }
-
-    fn parse_pattern(pattern: &crate::bstr::BStr) -> Option<(gix_url::Url, bool)> {
-        let mut pattern = pattern.to_owned();
-        let host_normalizes = if let Some(scheme_end) = pattern.find("://") {
-            let scheme = &mut pattern[..scheme_end];
-            if scheme.eq_ignore_ascii_case(b"http") || scheme.eq_ignore_ascii_case(b"https") {
-                // Transport dispatch is case-sensitive, but Git's credential URL matcher follows URL semantics.
-                scheme.make_ascii_lowercase();
-            }
-            let authority = pattern[scheme_end + 3..]
-                .split(|byte| matches!(byte, b'/' | b'?' | b'#'))
-                .next()
-                .unwrap_or_default();
-            let host_and_port = authority.rsplit(|byte| *byte == b'@').next().unwrap_or_default();
-            // Git checks the configured authority before the fallback parser decodes host escapes.
-            host_and_port
-                .iter()
-                .all(|&byte| is_unescaped_credential_host_byte(byte) || matches!(byte, b'_' | b'*'))
-        } else {
-            false
-        };
-        gix_url::parse(pattern).ok().map(|url| (url, host_normalizes))
     }
 }

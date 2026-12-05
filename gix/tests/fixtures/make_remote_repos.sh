@@ -162,6 +162,24 @@ git clone --shared base branch-dot-remote
   git config branch.main.remote .
 )
 
+# A dot fallback is matched as written, not as the repository's absolute path.
+git init --bare -b main branch-dot-rewrite
+(cd branch-dot-rewrite
+  git config branch.main.remote .
+  git config url.https://fetch.example/repo.insteadOf .
+  git config url.ssh://push.example/repo.pushInsteadOf .
+  git ls-remote --get-url > expected-fetch-url
+  git config remote...fetch refs/heads/main:refs/heads/main
+  git remote get-url --push . > expected-push-url
+  git config --remove-section remote..
+)
+
+# A URL-like clone source retains the spelling that matched `insteadOf`.
+clone_url=https://MiXeD.example:443/repo
+git -c protocol.https.allow=never -c "url.$PWD/base.insteadOf=$clone_url" clone -q --bare "$clone_url" clone-url-rewrite
+git -C clone-url-rewrite config remote.origin.url > expected-clone-url
+rm -r clone-url-rewrite
+
 git init --bare url-rewriting
 (cd url-rewriting
 
@@ -225,6 +243,49 @@ git init --bare multiple-urls
     git remote get-url --push origin
     git remote get-url --push --all origin
   } > baseline.git
+)
+
+git init --bare url-rewrite-matching
+(cd url-rewrite-matching
+  # Rewrites use literal input bytes, even when parsing would change the spelling.
+  # The first base wins ties even when its matching prefix is added in a later section.
+  cat <<'EOF' >> config
+[remote "spelling"]
+  url = ext://host/repo
+  url = https://MiXeD.example:443/repo
+  url = https://mixed.example:443/repo
+[remote "explicit"]
+  url = https://MiXeD.example:443/repo
+  pushUrl = ext://host/repo
+[remote "mixed-push"]
+  url = alias:unmatched-by-push
+  url = ext://host/repo
+[remote "tie"]
+  url = alias:repo/sub
+[url "https://fetch.example/"]
+  insteadOf = ext://host/
+[url "ssh://push.example/"]
+  pushInsteadOf = ext://host/
+[url "https://preserved.example/"]
+  insteadOf = https://MiXeD.example:443/
+[url "https://lowercase.example/"]
+  insteadOf = https://mixed.example:443/
+[url "https://first.example/"]
+  insteadOf = unrelated:
+[url "https://second.example/"]
+  insteadOf = alias:repo
+[url "https://short.example/"]
+  insteadOf = alias:
+[url "https://first.example/"]
+  insteadOf = alias:repo
+[url "https://chained.example/"]
+  insteadOf = https://first.example/
+EOF
+  for name in spelling explicit mixed-push tie
+  do
+    git remote get-url --all "$name" > "$name.fetch"
+    git remote get-url --all --push "$name" > "$name.push"
+  done
 )
 
 git init --bare multiple-bad-url-rewriting
@@ -336,6 +397,12 @@ git clone --shared base credential-helpers
     git config 'credential.HTTPS://example.com.helper' 'HTTPS://example.com'
     git config credential.http://example.com:80.helper http://example.com:80
     git config credential.https://example.com:443.helper https://example.com:443
+    # Scheme-less patterns use literal fallback, retaining host case and exact port spelling.
+    # Less specific normalized matches still contribute even after the path-specific match.
+    git config credential.https://spelling.invalid/repo.helper spelling-path
+    git config credential.Spelling.INVALID:443/repo.helper spelling-case-port
+    git config credential.spelling.invalid:0443/repo.helper spelling-port-text
+    git config credential.https://spelling.invalid.helper spelling-host
     git config credential.http://example.com:8080.helper http://example.com:8080
     git config credential.https://example.com:8080.helper https://example.com:8080
     git config credential.https://example.com:8080/path.helper https://example.com:8080/path
@@ -348,7 +415,15 @@ git clone --shared base credential-helpers
     git config credential.ssh://host/with-user.helper ssh://host/with-user
     git config credential.ssh://host:21/path.helper ssh://host:21/path
     git config credential.ssh://host/path.helper ssh://host/path
+    # SSH URL matching folds the configured scheme and checks path prefixes at slash boundaries.
+    git config credential.SSH://host/scheme.helper SSH://host/scheme
+    git config credential.ssh://host/repo.helper ssh://host/repo
+    # Only a whole host label can be a wildcard, even when both patterns could match the same label.
+    git config 'credential.ssh://*.wildcard.invalid/repo.helper' 'ssh://*.wildcard.invalid/repo'
+    git config 'credential.ssh://build*.wildcard.invalid/repo.helper' 'ssh://build*.wildcard.invalid/repo'
     git config credential.git://host.org.helper git://host.org
+    # The URL-scoped helper only matches ext://, not the equivalent remote-helper spelling.
+    git config credential.ext://host/repo.helper ext-url
 
     git config credential.https://dev.azure.com.usehttppath true
 
@@ -370,6 +445,10 @@ git clone --shared base credential-helpers
     baseline "https://example.com/"
     baseline "https://example.com:443"
     baseline "https://example.com:443/"
+    baseline "https://Spelling.INVALID:443/repo"
+    baseline "https://Spelling.INVALID/repo"
+    baseline "https://spelling.invalid:443/repo"
+    baseline "https://spelling.invalid:0443/repo"
     baseline "http://example.com:8080/other/path"
     baseline "https://example.com:8080/other/path"
     baseline "https://example.com:8080/path"
@@ -382,10 +461,17 @@ git clone --shared base credential-helpers
     baseline "ssh://user@host/with-user"
     baseline "ssh://host/path"
     baseline "ssh://host/PATH"
+    baseline "ssh://host/scheme"
+    baseline "ssh://host/repo"
+    baseline "ssh://host/repo/sub"
+    baseline "ssh://host/repository"
+    baseline "ssh://builder.wildcard.invalid/repo"
     baseline "ssh://host:21/path"
     baseline "ssh://host:21"
     baseline "ssh://host"
     baseline "git://host.org"
+    baseline "ext://host/repo"
+    baseline "ext::ext://host/repo"
 )
 
 git clone --shared base detached-head

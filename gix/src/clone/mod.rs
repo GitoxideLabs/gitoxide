@@ -1,6 +1,11 @@
 use gix_error::ResultExt;
+use gix_utils::AsBStr;
 
-use crate::{Result, bstr::BString, remote};
+use crate::{
+    Result,
+    bstr::{BStr, BString},
+    remote::{self, url::Location},
+};
 
 #[cfg(feature = "async-network-client")]
 use gix_transport::client::async_io::Transport;
@@ -30,9 +35,9 @@ pub struct PrepareFetch {
     /// Options for preparing a fetch operation.
     #[cfg(any(feature = "async-network-client", feature = "blocking-network-client"))]
     fetch_options: remote::ref_map::Options,
-    /// The url to clone from
+    /// The clone source, retaining the spelling used for URL rewrites and config.
     #[cfg_attr(not(feature = "blocking-network-client"), allow(dead_code))]
-    url: gix_url::Url,
+    url: Location,
     /// How to handle shallow clones
     #[cfg_attr(not(feature = "blocking-network-client"), allow(dead_code))]
     shallow: remote::fetch::Shallow,
@@ -89,6 +94,10 @@ impl PrepareFetch {
     /// Create a new repository at `path` with `create_opts` which is ready to clone from `url`, possibly after making additional adjustments to
     /// configuration and settings.
     ///
+    /// Pass the original URL bytes: rewrite rules match this spelling, and clone saves it in the remote's config.
+    /// A bare filesystem path is first made absolute without resolving symlinks for matching and saving.
+    /// Convert native paths with [`crate::path::into_bstr()`].
+    ///
     /// [`Kind::Bare`][crate::create::Kind::Bare] uses Git's bare-clone branch layout and omits the default fetch and upstream
     /// configuration. [`Kind::WithWorktree`][crate::create::Kind::WithWorktree] with `fetch_only()` clones without a checkout.
     /// Explicit refspecs supplied through [`Self::configure_remote()`] are still honored and persisted.
@@ -106,26 +115,23 @@ impl PrepareFetch {
     ///
     /// Similar to `git`, a missing user name and email configuration is not terminal and we will fill it in with dummy values. However,
     /// instead of deriving values from the system, ours are hardcoded to indicate what happened.
-    pub fn new<Url, E>(
-        url: Url,
+    pub fn new(
+        url: impl AsBStr,
         path: impl AsRef<std::path::Path>,
         kind: crate::create::Kind,
         create_opts: crate::create::Options,
         open_opts: crate::open::Options,
-    ) -> Result<Self>
-    where
-        Url: TryInto<gix_url::Url, Error = E>,
-        E: std::error::Error + Send + Sync + 'static,
-    {
-        Self::new_inner(url.try_into().or_error()?, path.as_ref(), kind, create_opts, open_opts)
+    ) -> Result<Self> {
+        Self::new_inner(url.as_bstr(), path.as_ref(), kind, create_opts, open_opts)
     }
     fn new_inner(
-        mut url: gix_url::Url,
+        input: &BStr,
         path: &std::path::Path,
         kind: crate::create::Kind,
         mut create_opts: crate::create::Options,
         open_opts: crate::open::Options,
     ) -> Result<Self> {
+        let mut url = gix_url::parse(input)?;
         // Keep inherited repository paths from redirecting this clone into the caller's repository.
         let mut open_opts = open_opts.without_repository_environment_overrides();
         if create_opts.destination_must_be_empty.is_none() {
@@ -159,7 +165,17 @@ impl PrepareFetch {
         // Clones adopt the remote's object format, so `init.defaultObjectFormat` doesn't apply.
         let mut repo =
             crate::ThreadSafeRepository::create_and_open(path, kind, create_opts, open_opts)?.to_thread_local();
-        url.canonicalize(repo.options.current_dir_or_empty()).or_raise(|| {
+        let current_dir = repo.options.current_dir_or_empty();
+        let original = if url.scheme == gix_url::Scheme::File
+            && url.serialize_alternative_form
+            && !gix_path::is_absolute(gix_path::from_byte_slice(input)?)
+        {
+            let prefix = gix_path::to_unix_separators_on_windows(gix_path::into_bstr(current_dir)?);
+            gix_path::join_bstr_unix_pathsep(prefix, input).into_owned()
+        } else {
+            input.to_owned()
+        };
+        url.canonicalize(current_dir).or_raise(|| {
             gix_error::message!(
                 "Failed to turn the relative file url {:?} into an absolute one",
                 url.to_bstring()
@@ -167,7 +183,7 @@ impl PrepareFetch {
         })?;
         repo.committer_or_set_generic_fallback()?;
         Ok(PrepareFetch {
-            url,
+            url: Location::new(original, url),
             #[cfg(any(feature = "async-network-client", feature = "blocking-network-client"))]
             fetch_options: Default::default(),
             repo: Some(repo),

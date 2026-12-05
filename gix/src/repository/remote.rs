@@ -1,7 +1,13 @@
 use std::borrow::Cow;
 
-use crate::{Remote, Result, bstr::BStr, config, remote};
+use crate::{
+    Remote, Result,
+    bstr::BStr,
+    config,
+    remote::{self, url::Location},
+};
 use gix_error::{ErrorExt, ResultExt};
+use gix_utils::AsBStr;
 
 impl crate::Repository {
     /// Create a new remote available at the given `url`.
@@ -10,7 +16,9 @@ impl crate::Repository {
     /// See [`with_fetch_tags(…)`][Remote::with_fetch_tags()] for a way to change it.
     ///
     /// URL rewrite rules are applied immediately. A malformed `pushInsteadOf` result is ignored when this fetch URL is merely
-    /// used as the push fallback, keeping the original URL usable; malformed `insteadOf` results are reported as errors.
+    /// used as the push fallback, keeping the fetch URL usable; malformed `insteadOf` results are reported as errors.
+    /// Pass the original URL bytes for literal prefix matching. The input must parse as a transport location even when
+    /// a rewrite matches. Convert filesystem paths with [`crate::path::into_bstr()`].
     ///
     /// # Examples
     ///
@@ -30,24 +38,16 @@ impl crate::Repository {
     /// );
     /// # Ok(()) }
     /// ```
-    pub fn remote_at<Url, E>(&self, url: Url) -> Result<Remote<'_>>
-    where
-        Url: TryInto<gix_url::Url, Error = E>,
-        E: std::error::Error + Send + Sync + 'static,
-    {
-        Remote::from_fetch_url(url, true, self)
+    pub fn remote_at(&self, url: impl AsBStr) -> Result<Remote<'_>> {
+        Remote::from_fetch_url(Location::parse(url.as_bstr())?, true, self)
     }
 
     /// Create a new remote available at the given `url` similarly to [`remote_at()`][crate::Repository::remote_at()],
     /// but don't rewrite the url according to rewrite rules.
     /// This eliminates a failure mode in case the rewritten URL is faulty, allowing to selectively [apply rewrite
     /// rules][Remote::rewrite_urls()] later and do so non-destructively.
-    pub fn remote_at_without_url_rewrite<Url, E>(&self, url: Url) -> Result<Remote<'_>>
-    where
-        Url: TryInto<gix_url::Url, Error = E>,
-        E: std::error::Error + Send + Sync + 'static,
-    {
-        Remote::from_fetch_url(url, false, self)
+    pub fn remote_at_without_url_rewrite(&self, url: impl AsBStr) -> Result<Remote<'_>> {
+        Remote::from_fetch_url(Location::parse(url.as_bstr())?, false, self)
     }
 
     /// Find the configured remote with the given `name_or_url` or report an error,
@@ -108,10 +108,10 @@ impl crate::Repository {
     /// interpreted as a URL or path. For `.` the fallback is this repository's Git directory. This applies equally to remotes
     /// whose URL list was cleared by an empty value and remotes configured only with a push URL.
     ///
-    /// URL rewrite rules are applied while constructing the remote. A malformed `pushInsteadOf` result is ignored when a fetch
-    /// URL is used as the push fallback, keeping the original URL usable. Malformed `insteadOf` results for fetch URLs or explicit
-    /// push URLs are reported as errors. Use [`try_find_remote_without_url_rewrite()`](Self::try_find_remote_without_url_rewrite)
-    /// with [`Remote::rewrite_urls()`] to defer rewriting and handle such errors after constructing the remote.
+    /// URL rewrite rules are applied to the original bytes of each valid location while constructing the remote. Malformed
+    /// `pushInsteadOf` results are omitted; malformed `insteadOf` results for fetch or explicit push URLs are reported as errors.
+    /// Use [`try_find_remote_without_url_rewrite()`](Self::try_find_remote_without_url_rewrite) with [`Remote::rewrite_urls()`]
+    /// to defer rewriting and handle such errors after constructing the remote.
     ///
     /// Note that ref-specs are de-duplicated right away, keeping their configured order as the first configured matching spec should win.
     ///
@@ -151,8 +151,10 @@ impl crate::Repository {
         Ok(match name_or_url {
             Some(name) => match self.try_find_remote(name).and_then(std::result::Result::ok) {
                 Some(remote) => remote,
-                None => self.remote_at(
-                    gix_url::parse(name).or_raise(|| gix_error::message("remote name could not be parsed as URL"))?,
+                None => Remote::from_fetch_url(
+                    Location::parse(name).or_raise(|| gix_error::message("remote name could not be parsed as URL"))?,
+                    true,
+                    self,
                 )?,
             },
             None => self
@@ -178,11 +180,12 @@ impl crate::Repository {
         self.try_find_remote_inner(name_or_url.into(), false)
     }
 
-    pub(super) fn self_remote_url(&self) -> Result<gix_url::Url> {
+    /// Match rewrites against the literal `.` but connect to this repository if no rule applies.
+    pub(super) fn self_remote_location(&self) -> Result<Location> {
         let mut url = gix_url::parse(".")?;
         // The Git directory is already a filesystem path, not URL syntax (e.g. a verbatim Windows path).
         url.path = gix_path::into_bstr(self.current_dir().join(self.git_dir()))?.into_owned();
-        Ok(url)
+        Ok(Location::new(".".into(), url))
     }
 
     /// Check whether an exact `[remote "…"]` subsection matches `subsection` and passes the repository's config filter.
@@ -244,11 +247,12 @@ impl crate::Repository {
                     effective_urls
                         .into_iter()
                         .map(|url| {
-                            key.try_into_url(url).or_raise(|| {
+                            let parsed = key.try_into_url(&url).or_raise(|| {
                                 gix_error::message!("The {kind} url under `remote.{subsection}` was invalid")
                                     .validation()
                                     .with_input(subsection.to_owned())
-                            })
+                            })?;
+                            Ok(Location::new(url, parsed))
                         })
                         .collect()
                 })
@@ -344,17 +348,19 @@ impl crate::Repository {
 
     /// Derive a fetch URL from the configured remote's subsection name when no fetch URL is available.
     ///
-    /// `.` points to this repository's Git directory. Names containing `/` or recognized as absolute paths
-    /// must parse as URLs, and parsing errors are reported. Other names only qualify if they parse as non-file
-    /// URLs, so a plain symbolic name doesn't silently become a relative filesystem path.
-    fn configured_remote_url_fallback(&self, name: &remote::ConfiguredName) -> Result<Option<gix_url::Url>> {
+    /// Unless rewritten, `.` points to this repository's Git directory. Names containing `/` or recognized as
+    /// absolute paths must parse as URLs, and parsing errors are reported. Other names only qualify if they parse
+    /// as non-file URLs, so a plain symbolic name doesn't silently become a relative filesystem path.
+    fn configured_remote_url_fallback(&self, name: &remote::ConfiguredName) -> Result<Option<Location>> {
         if matches!(name, remote::ConfiguredName::Dot) {
-            return self.self_remote_url().map(Some);
+            return self.self_remote_location().map(Some);
         }
         let value = name.as_config_key();
         let is_path_or_url = value.contains(&b'/') || gix_path::is_absolute(gix_path::from_bstr(value)?);
         match config::tree::Remote::URL.try_into_url(Cow::Borrowed(value)) {
-            Ok(url) if is_path_or_url || url.scheme != gix_url::Scheme::File => Ok(Some(url)),
+            Ok(url) if is_path_or_url || url.scheme != gix_url::Scheme::File => {
+                Ok(Some(Location::new(value.to_owned(), url)))
+            }
             Err(err) if is_path_or_url => {
                 Err(err.and_raise(gix_error::message!("The fetch url under `remote.{value}` was invalid").validation()))
             }

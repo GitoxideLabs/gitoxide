@@ -121,6 +121,43 @@ mod remote_at {
     }
 
     #[test]
+    fn anonymous_rewrites_and_saving_use_original_url_bytes() -> TestResult {
+        let repo = remote::repo("url-rewrite-matching");
+        let fetch = "https://MiXeD.example:443/repo";
+        let push = "ext://host/repo";
+        let mut deferred = repo
+            .remote_at_without_url_rewrite(fetch)?
+            .with_push_url_without_url_rewrite(push)?;
+        deferred.rewrite_urls()?;
+        for mut remote in [
+            repo.remote_at(fetch)?.with_push_url(push)?,
+            repo.find_fetch_remote(Some(fetch.into()))?.with_push_url(push)?,
+            repo.remote_at("unused")?.with_url(fetch)?.with_push_url(push)?,
+            deferred,
+        ] {
+            for direction in [Direction::Fetch, Direction::Push] {
+                let baseline =
+                    std::fs::read_to_string(repo.git_dir().join(format!("explicit.{}", direction.as_str())))?;
+                assert_eq!(
+                    remote.url(direction).expect("URL is set").to_bstring(),
+                    baseline.trim_end(),
+                    "an anonymous remote rewrites the same bytes as a configured remote"
+                );
+            }
+            let mut config = gix::config::File::default();
+            remote.save_as_to("saved", &mut config)?;
+            for (key, original) in [("remote.saved.url", fetch), ("remote.saved.pushUrl", push)] {
+                assert_eq!(
+                    config.string(key).expect("URL was saved"),
+                    original,
+                    "saving preserves the input needed to match the same rewrite rules after reopening"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn url_rewrites_can_be_skipped() -> TestResult {
         let repo = remote::repo("url-rewriting");
         let remote = repo.remote_at_without_url_rewrite("https://github.com/foobar/gitoxide")?;
@@ -631,6 +668,33 @@ mod find_remote {
             "rewriting can apply pushInsteadOf to every URL"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn url_rewrites_match_git_on_original_spelling_and_rule_order() -> TestResult {
+        let repo = remote::repo("url-rewrite-matching");
+        for name in ["spelling", "explicit", "mixed-push", "tie"] {
+            let remote = repo.find_remote(name)?;
+            let mut deferred = repo
+                .try_find_remote_without_url_rewrite(name)
+                .expect("fixture remote exists")?;
+            deferred.rewrite_urls()?;
+            for direction in [Direction::Fetch, Direction::Push] {
+                let baseline = std::fs::read(repo.git_dir().join(format!("{name}.{}", direction.as_str())))?;
+                let expected = baseline.lines().collect::<std::io::Result<Vec<_>>>()?;
+                assert_eq!(
+                    urls(&remote, direction),
+                    expected,
+                    "{name}: effective {direction:?} URLs agree with Git"
+                );
+                assert_eq!(
+                    urls(&deferred, direction),
+                    expected,
+                    "{name}: deferring {direction:?} rewrites doesn't change the result"
+                );
+            }
+        }
         Ok(())
     }
 

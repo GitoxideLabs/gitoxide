@@ -60,7 +60,7 @@ impl PrepareFetch {
         };
         let remote_name_bytes = remote_name.as_bstr();
 
-        let mut remote = repo.remote_at(self.url.clone())?;
+        let mut remote = crate::Remote::from_fetch_url(self.url.clone(), true, &repo)?;
 
         // For shallow clones without custom configuration, we'll use a single-branch refspec
         // to match git's behavior (matching git's single-branch behavior for shallow clones).
@@ -294,7 +294,7 @@ impl PrepareFetch {
             }
         }
         let reflog_message = {
-            let mut b = self.url.to_bstring();
+            let mut b = self.url.effective().to_bstring();
             b.insert_str(0, "clone: from ");
             b
         };

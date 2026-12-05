@@ -44,6 +44,8 @@ const HTTP_PATH_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::CON
 /// User-home expansion for repository paths.
 pub mod expand_path;
 
+pub mod matching;
+
 mod scheme;
 pub use scheme::Scheme;
 mod impls;

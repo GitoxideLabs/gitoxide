@@ -207,6 +207,10 @@ mod not_a_remote_helper {
         // drive letter on Windows, which is decided after this and is unrelated to remote helpers.
         assert_url("ab:b::c", url_alternate(Scheme::Ssh, None, "ab", None, b"b::c"))?;
         assert_url("host:path", url_alternate(Scheme::Ssh, None, "host", None, b"path"))?;
+        assert_url(
+            "ext:/host/repo",
+            url_alternate(Scheme::Ssh, None, "ext", None, b"/host/repo"),
+        )?;
         Ok(())
     }
 }

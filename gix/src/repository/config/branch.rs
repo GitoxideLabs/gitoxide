@@ -310,9 +310,9 @@ impl crate::Repository {
     /// as a URL or path and used as an anonymous remote. A plain name such as `origin` without a matching
     /// subsection returns `None`, as does an unset remote value.
     ///
-    /// The value `.` without a matching subsection yields an anonymous remote pointing to this repository's
-    /// Git directory, not the current working directory. A `[remote "."]` subsection can supply refspecs and
-    /// override that destination with an explicit URL.
+    /// The value `.` without a matching subsection yields an anonymous remote. A `[remote "."]` subsection can
+    /// supply refspecs and an explicit URL. Without an explicit URL, rewrite rules match the literal `.`;
+    /// if no rule applies, the remote points to this repository's Git directory, not the current working directory.
     ///
     /// Errors in the matching subsection or while parsing a direct URL or path are returned as `Some(Err(_))`.
     /// See also [`Reference::remote()`](crate::Reference::remote()).
@@ -324,9 +324,12 @@ impl crate::Repository {
         let name = self.branch_remote_name(short_branch_name, direction)?;
         self.try_find_remote(name.as_bstr()).or_else(|| {
             if name == "." {
-                Some(self.self_remote_url().and_then(|url| self.remote_at(url)))
+                Some(
+                    self.self_remote_location()
+                        .and_then(|url| crate::Remote::from_fetch_url(url, true, self)),
+                )
             } else if name.contains(&b'/') {
-                Some(gix_url::parse(&name).and_then(|url| self.remote_at(url)))
+                Some(self.remote_at(name))
             } else {
                 None
             }
