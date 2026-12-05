@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use bstr::ByteSlice;
 use gix_error::{OptionExt, Result};
 
 use crate::{
@@ -135,7 +136,7 @@ fn load_one<'a>(
     has_delta_paths: bool,
     prev_path_and_buf: Option<(Range<usize>, &mut Vec<u8>)>,
 ) -> Option<(Entry, &'a [u8])> {
-    let first_byte_of_entry = data.as_ptr() as usize;
+    let input_len = data.len();
     let (ctime_secs, data) = read_u32(data)?;
     let (ctime_nsecs, data) = read_u32(data)?;
     let (mtime_secs, data) = read_u32(data)?;
@@ -176,13 +177,15 @@ fn load_one<'a>(
 
         data
     } else {
-        let (path, data) = if flags.contains(entry::Flags::PATH_LEN) {
-            split_at_byte_exclusive(data, 0)?
+        let path_len = if flags.contains(entry::Flags::PATH_LEN) {
+            data.find_byte(0)?
         } else {
-            let path_len = (flags.bits() & entry::Flags::PATH_LEN.bits()) as usize;
-            let (path, data) = data.split_at_checked(path_len)?;
-            (path, skip_padding(data, first_byte_of_entry)?)
+            (flags.bits() & entry::Flags::PATH_LEN.bits()) as usize
         };
+        let (path, data) = data.split_at_checked(path_len)?;
+        // The terminator counts toward the 1–8 bytes of entry-relative padding.
+        let padding_len = 8 - (input_len - data.len()) % 8;
+        let data = data.get(padding_len..)?;
 
         // TODO(perf): for some reason, this causes tremendous `memmove` time even though the backing
         //             has enough capacity most of the time.
@@ -216,15 +219,6 @@ fn load_one<'a>(
         },
         data,
     ))
-}
-
-#[inline]
-fn skip_padding(data: &[u8], first_byte_of_entry: usize) -> Option<&[u8]> {
-    let current_offset = data.as_ptr() as usize;
-    let c_padding = (current_offset - first_byte_of_entry + 8) & !7;
-    let skip = (first_byte_of_entry + c_padding) - current_offset;
-
-    data.get(skip..)
 }
 
 #[inline]

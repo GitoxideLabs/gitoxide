@@ -618,7 +618,7 @@ impl File {
 
         let mut offsets = HashMap::new();
         let mut entries = Vec::new();
-        for section_id in section_ids.rev() {
+        for section_id in section_ids {
             let mut last_boundary = 0;
             let mut expect_value = false;
             let mut offset_list = Vec::new();
@@ -654,8 +654,6 @@ impl File {
             }
             offsets.insert(section_id, offset_list);
         }
-
-        entries.sort();
 
         if entries.is_empty() {
             Err(lookup::existing::key_missing())

@@ -173,6 +173,7 @@ impl crate::Bundle {
                         },
                         pack_version,
                         object_hash,
+                        should_interrupt,
                     );
                     (Box::new(pack_entries_iter), pack_version)
                 }
@@ -240,7 +241,7 @@ impl crate::Bundle {
                 .or_raise(|| message("Could not create temporary pack file"))?,
         })));
         let should_interrupt = Arc::new(should_interrupt);
-        let interrupt_reading = {
+        let check_interrupt = {
             let should_interrupt = Arc::clone(&should_interrupt);
             move || should_interrupt()
         };
@@ -252,7 +253,7 @@ impl crate::Bundle {
             Some(thin_pack_lookup) => {
                 let pack = interrupt::Read {
                     inner: pack,
-                    should_interrupt: interrupt_reading,
+                    should_interrupt: check_interrupt.clone(),
                 };
                 let buffered_pack = io::BufReader::with_capacity(eight_pages, pack);
                 let pack_entries_iter = data::input::LookupRefDeltaObjectsIter::new(
@@ -267,13 +268,29 @@ impl crate::Bundle {
                     options.compression,
                 );
                 let pack_kind = pack_entries_iter.inner.version();
+                let pack_entries_iter = data::input::EntriesToBytesIter::new(
+                    pack_entries_iter,
+                    LockWriter {
+                        writer: data_file.clone(),
+                    },
+                    pack_kind,
+                    object_hash,
+                    check_interrupt,
+                )
+                .map(|res| {
+                    // Compressed bytes are already written to `data_file`; drop them before `EagerIter` chunks entries.
+                    res.map(|mut entry| {
+                        entry.compressed = None;
+                        entry
+                    })
+                });
                 (Box::new(pack_entries_iter), pack_kind)
             }
             None => {
                 let pack = PassThrough {
                     reader: interrupt::Read {
                         inner: pack,
-                        should_interrupt: interrupt_reading,
+                        should_interrupt: check_interrupt,
                     },
                     writer: Some(data_file.clone()),
                 };

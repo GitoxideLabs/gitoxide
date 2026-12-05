@@ -8,9 +8,9 @@ use std::hint::black_box;
 use arbitrary::{Arbitrary, Unstructured};
 use gix_attributes::{
     Search,
-    search::{MetadataCollection, Outcome},
+    search::{Attributes, MetadataCollection, Outcome},
 };
-use gix_glob::pattern::Case;
+use gix_glob::{pattern::Case, search::pattern::List};
 
 fn arbitrary_case(u: &mut Unstructured) -> arbitrary::Result<Case> {
     Ok(*u.choose(&[Case::Sensitive, Case::Fold])?)
@@ -34,15 +34,14 @@ fn fuzz(Ctx { pattern, case }: Ctx) -> Result<()> {
 
     let mut search = Search::default();
     let mut collection = MetadataCollection::default();
-    search
-        .add_patterns_buffer(
-            format!("{pattern} attr").as_bytes(),
-            Default::default(),
-            None,
-            &mut collection,
-            true,
-        )
-        .or_error()?;
+    let list = List::from_bytes(
+        format!("{pattern} attr").as_bytes(),
+        Default::default(),
+        None,
+        Attributes,
+    )
+    .or_error()?;
+    search.add_pattern_list(list, &mut collection, true);
     let mut out = Outcome::default();
     out.initialize(&collection);
     _ = black_box(search.pattern_matching_relative_path("relative/path".into(), case, None, &mut out));

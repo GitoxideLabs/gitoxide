@@ -170,6 +170,59 @@ fn unreliable_generations_do_not_allow_side_exhaustion() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn redundant_candidates_are_removed_through_any_parent() -> TestResult {
+    for mode in ["equal", "skewed"] {
+        let root = gix_testtools::scripted_fixture_read_only_with_args("make_redundant_merge_base_repo.sh", [mode])?;
+        let odb = odb_at(root.join(".git/objects"))?;
+        let mut graph = gix_revision::Graph::new(&odb, None);
+        let g_commit_id = tag_commit_id(&root, "G")?;
+        let h_commit_id = tag_commit_id(&root, "H")?;
+        let expected = std::fs::read_to_string(root.join("merge-bases"))?;
+        let expected_commit_id = gix_hash::ObjectId::from_hex(expected.trim().as_bytes())?;
+        for (first_commit_id, other_commit_id) in [(g_commit_id, h_commit_id), (h_commit_id, g_commit_id)] {
+            assert_eq!(
+                merge_base(first_commit_id, &[other_commit_id], &mut graph)?,
+                Some(nonempty::NonEmpty::new(expected_commit_id)),
+                "E is reachable from B and is not a merge base despite {mode} timestamps"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn independent_bases_skip_shared_history_without_a_commit_graph() -> TestResult {
+    let root =
+        gix_testtools::scripted_fixture_read_only_with_args("make_redundant_merge_base_repo.sh", ["criss-cross"])?;
+    let odb = odb_at(root.join(".git/objects"))?;
+    let mut graph = gix_revision::Graph::new(&odb, None);
+    let g_commit_id = tag_commit_id(&root, "G")?;
+    let h_commit_id = tag_commit_id(&root, "H")?;
+    let side_root_commit_id = tag_commit_id(&root, "SIDE_ROOT")?;
+    let expected = std::fs::read_to_string(root.join("merge-bases"))?
+        .lines()
+        .map(|line| gix_hash::ObjectId::from_hex(line.as_bytes()))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(
+        expected.len(),
+        2,
+        "the criss-cross history has two independent merge bases"
+    );
+    for (first_commit_id, other_commit_id) in [(g_commit_id, h_commit_id), (h_commit_id, g_commit_id)] {
+        assert_eq!(
+            merge_base(first_commit_id, &[other_commit_id], &mut graph)?.map(Vec::from),
+            Some(expected.clone()),
+            "both bases are returned in Git's order, including when the graph is reused"
+        );
+        assert!(
+            !graph.contains(&side_root_commit_id),
+            "the walk stops after marking the shared parent's parents stale"
+        );
+    }
+    Ok(())
+}
+
 fn tag_commit_id(root: &std::path::Path, name: &str) -> TestResult<gix_hash::ObjectId> {
     Ok(gix_hash::ObjectId::from_hex(
         std::fs::read_to_string(root.join(".git/refs/tags").join(name))?

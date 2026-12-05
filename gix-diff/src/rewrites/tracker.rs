@@ -6,7 +6,7 @@
 //! are not part of this tracker.
 
 use gix_error::{Result, message};
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range};
 
 use bstr::{BStr, ByteSlice};
 use gix_error::ResultExt;
@@ -30,6 +30,20 @@ pub struct Context<'a> {
     /// An empty list preserves path ordering. Merge callers can supply their deferred
     /// three-tree traversal order without changing ordinary diff matching.
     pub destination_order: &'a [&'a BStr],
+}
+
+/// Optional merge information for the basename and similarity phases of rename detection.
+pub trait RenameHints {
+    /// Guess destination directories from the exact `(source, destination)` file pairs.
+    /// A guess can disambiguate a basename shared by multiple sources or destinations.
+    fn basename_destination_dirs<'path>(
+        &self,
+        exact: &[(&'path BStr, &'path BStr)],
+    ) -> HashMap<&'path BStr, &'path BStr>;
+
+    /// Given the `(source, destination)` pairs found by exact and basename matching,
+    /// set `keep` to false in any `(source, keep)` candidate to skip it in the similarity matrix.
+    fn filter_inexact_sources(&self, matched: &[(&BStr, &BStr)], remaining: &mut [(&BStr, bool)]);
 }
 
 /// The kind of a change.
@@ -183,6 +197,9 @@ impl<T: Change> Tracker<T> {
     ///
     /// `context` supplies input traversal information for rename matching. Use [`Context::default()`]
     /// to retain ordinary path ordering.
+    ///
+    /// `hints` lets merge callers disambiguate basenames and filter similarity candidates. Pass `None`
+    /// for ordinary diffs. Filtered sources are emitted as deletions. Copy tracking bypasses the hints.
     pub fn emit<PushSourceTreeFn, E>(
         &mut self,
         mut cb: impl FnMut(visit::Destination<'_, T>, Option<visit::Source<'_, T>>) -> Action,
@@ -190,6 +207,7 @@ impl<T: Change> Tracker<T> {
         objects: &impl gix_object::FindObjectOrHeader,
         mut push_source_tree: PushSourceTreeFn,
         context: Context<'_>,
+        hints: Option<&dyn RenameHints>,
     ) -> Result<Outcome>
     where
         PushSourceTreeFn: FnMut(&mut dyn FnMut(T, &BStr)) -> std::result::Result<(), E>,
@@ -238,7 +256,7 @@ impl<T: Change> Tracker<T> {
                 })?;
             }
             self.sort_items_by_id_and_location();
-            let pairs = self.find_file_renames(&mut out, diff_cache, objects, context)?;
+            let pairs = self.find_file_renames(&mut out, diff_cache, objects, context, hints)?;
             if self.emit_pairs(&pairs, &mut cb).is_break() {
                 self.items.clear();
                 self.path_backing.clear();
@@ -345,6 +363,7 @@ impl<T: Change> Tracker<T> {
         diff_cache: &mut crate::blob::Platform,
         objects: &impl gix_object::FindObjectOrHeader,
         context: Context<'_>,
+        hints: Option<&dyn RenameHints>,
     ) -> Result<Vec<Candidate>> {
         let copies = self.rewrites.copies.is_some();
         let mut sources: Vec<_> = self
@@ -417,17 +436,45 @@ impl<T: Change> Tracker<T> {
             let mut signatures: Vec<_> = (0..self.items.len()).map(|_| SimilarityData::default()).collect();
             if !copies {
                 sources.retain(|&src| !used[src]);
-                // Git reserves unique basename pairs at a stricter threshold before checking the matrix limit.
+                // Git reserves basename pairs at a stricter threshold before checking the matrix limit.
+                let location = |idx: usize| self.items[idx].location(&self.path_backing);
                 let source_names = self.unique_basenames(sources.iter().copied());
                 let destination_names =
                     self.unique_basenames(destinations.iter().copied().filter(|&dst| matches[dst].is_none()));
                 let basename_score = rename_score + (MAX_SCORE - rename_score) / 2;
+                let mut directory_guesses = None;
                 for &src in &sources {
-                    let name = filename(self.items[src].location(&self.path_backing));
-                    if source_names.get(name) != Some(&Some(src)) {
+                    let (parent, name) = split_parent(location(src));
+                    let Some(&destination) = destination_names.get(name) else {
                         continue;
-                    }
-                    if let Some(&Some(dst)) = destination_names.get(name)
+                    };
+                    let dst = match destination {
+                        Some(dst) if source_names.get(name) == Some(&Some(src)) => Some(dst),
+                        _ => hints.and_then(|hints| {
+                            let (guesses, by_path) = directory_guesses.get_or_insert_with(|| {
+                                let exact: Vec<_> = destinations
+                                    .iter()
+                                    .filter_map(|&dst| matches[dst].filter(|pair| pair.exact))
+                                    .map(|pair| (location(pair.src), location(pair.dst)))
+                                    .collect();
+                                let guesses = hints.basename_destination_dirs(&exact);
+                                let by_path: HashMap<_, _> = destinations
+                                    .iter()
+                                    .copied()
+                                    .filter(|&dst| matches[dst].is_none() && !guesses.is_empty())
+                                    .map(|dst| (location(dst), dst))
+                                    .collect();
+                                (guesses, by_path)
+                            });
+                            let &directory = guesses.get(parent)?;
+                            let mut guessed_path = directory.to_owned();
+                            guessed_path.push(b'/');
+                            guessed_path.extend_from_slice(name);
+                            by_path.get(guessed_path.as_bstr()).copied()
+                        }),
+                    };
+                    if let Some(dst) = dst
+                        && matches[dst].is_none()
                         && let Some(score) = self.estimate_similarity(
                             src,
                             dst,
@@ -451,6 +498,17 @@ impl<T: Change> Tracker<T> {
                     }
                 }
                 sources.retain(|&src| !used[src]);
+                if let Some(hints) = hints.filter(|_| !sources.is_empty()) {
+                    let matched: Vec<_> = matches
+                        .iter()
+                        .flatten()
+                        .map(|pair| (location(pair.src), location(pair.dst)))
+                        .collect();
+                    let mut remaining: Vec<_> = sources.iter().map(|&src| (location(src), true)).collect();
+                    hints.filter_inexact_sources(&matched, &mut remaining);
+                    let mut keep = remaining.into_iter().map(|(_, keep)| keep);
+                    sources.retain(|_| keep.next().expect("each remaining source has a keep flag"));
+                }
             }
             sources.retain(|&src| {
                 if used[src] {
@@ -605,7 +663,7 @@ impl<T: Change> Tracker<T> {
         let (Some(source_size), Some(destination_size)) = (signatures[src].size, signatures[dst].size) else {
             return Ok(None);
         };
-        if destination_size == 0 && !self.rewrites.track_empty {
+        if (source_size == 0 || destination_size == 0) && !self.rewrites.track_empty {
             return Ok(None);
         }
         let max_size = source_size.max(destination_size) as u128;
@@ -700,7 +758,13 @@ impl<T: Change> Tracker<T> {
 }
 
 fn filename(path: &BStr) -> &BStr {
-    path.rfind_byte(b'/').map_or(path, |idx| path[idx + 1..].as_bstr())
+    split_parent(path).1
+}
+
+fn split_parent(path: &BStr) -> (&BStr, &BStr) {
+    path.rfind_byte(b'/').map_or((b"".as_bstr(), path), |idx| {
+        (path[..idx].as_bstr(), path[idx + 1..].as_bstr())
+    })
 }
 
 fn limit_is_exceeded(num_src: usize, num_dst: usize, limit: usize) -> bool {

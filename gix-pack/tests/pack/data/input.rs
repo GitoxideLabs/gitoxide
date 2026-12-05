@@ -1,3 +1,61 @@
+mod entries_to_bytes {
+    use std::io::{self, Cursor};
+
+    use gix_pack::data::{self, input};
+
+    #[test]
+    fn eager_write_error_ends_the_batch_without_polling_input_again() -> gix_error::TestResult {
+        let object_hash = crate::object_hash();
+        let entry = input::Entry::from_data_obj(
+            &gix_object::Data {
+                kind: gix_object::Kind::Blob,
+                object_hash,
+                data: b"blob",
+            },
+            data::header::SIZE as u64,
+            gix_zlib::Compression::BEST_SPEED,
+        )?;
+        let input = std::iter::once(Ok(entry)).chain(std::iter::from_fn(|| {
+            panic!("the producer must stop reading after a write error")
+        }));
+        let writer = input::EntriesToBytesIter::new(
+            input,
+            Cursor::new([0; data::header::SIZE]),
+            data::Version::V2,
+            object_hash,
+            || false,
+        );
+        let mut eager = gix_parallel::EagerIter::new(writer, 5_000, 1);
+        let err = eager
+            .next()
+            .expect("the partial batch contains the write error")
+            .expect_err("the pack entry does not fit in the output");
+        assert_eq!(
+            err.downcast_any_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::WriteZero),
+            "the background producer returns the original write failure"
+        );
+        assert!(eager.next().is_none(), "the producer yields the error once");
+        Ok(())
+    }
+
+    #[test]
+    fn empty_pack_finalization_error_is_yielded_once() {
+        let mut writer = input::EntriesToBytesIter::new(
+            std::iter::empty(),
+            Cursor::new([]),
+            data::Version::V2,
+            crate::object_hash(),
+            || false,
+        );
+        assert!(
+            writer.next().is_some_and(|entry| entry.is_err()),
+            "the pack header does not fit in the output"
+        );
+        assert!(writer.next().is_none(), "finalization is terminal even on failure");
+    }
+}
+
 mod lookup_ref_delta_objects {
 
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -278,5 +336,55 @@ mod lookup_ref_delta_objects {
             (usize::MAX, Some(usize::MAX)),
             "doubling the upper bound must saturate"
         );
+    }
+
+    #[test]
+    fn ofs_deltas_are_adjusted_if_size_changes_cancel_each_other_out() -> gix_error::TestResult {
+        let hash_kind = gix_testtools::object_hash();
+        let in_pack_base = entry(base(), D_C);
+        let ref_delta = entry(delta_ref(hash_kind.null()), D_A);
+        let ofs_delta = entry(delta_ofs(ref_delta.bytes_in_pack()), D_B);
+        let mut unchanged_delta = entry(
+            delta_ofs(in_pack_base.bytes_in_pack() + ref_delta.bytes_in_pack() + ofs_delta.bytes_in_pack()),
+            D_D,
+        );
+        unchanged_delta.crc32 = None;
+        let mut input = compute_offsets(vec![in_pack_base, ref_delta, ofs_delta, unchanged_delta]);
+        for entry in &mut input {
+            entry.pack_offset += gix_pack::data::header::SIZE as u64;
+        }
+
+        // Stored uncompressed, this base adds as many bytes as are saved by turning its ref-delta into an offset delta.
+        let base_data = match hash_kind {
+            #[cfg(feature = "sha1")]
+            gix_hash::Kind::Sha1 => b"1234567".as_slice(),
+            #[cfg(feature = "sha256")]
+            gix_hash::Kind::Sha256 => b"123456789012345678".as_slice(),
+            _ => unreachable!("unsupported hash kind: {hash_kind:?}"),
+        };
+        let calls = AtomicUsize::default();
+        let db = FindData::new(base_data, &calls);
+        let actual = LookupRefDeltaObjectsIter::new(into_results_iter(input.clone()), &db, gix_zlib::Compression::NONE)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        assert_eq!(
+            actual.len(),
+            input.len() + 1,
+            "external base was inserted before its delta"
+        );
+        assert_eq!(
+            actual[3].pack_offset, input[2].pack_offset,
+            "the offset delta does not move when the size changes before it cancel out"
+        );
+        assert_eq!(
+            actual[3].pack_offset - extract_delta_offset(actual[3].header),
+            actual[2].pack_offset,
+            "the offset delta must still target the rewritten delta rather than the inserted base"
+        );
+        assert_eq!(
+            actual[4], input[3],
+            "the delta whose base and offset stay put keeps its original header and CRC state"
+        );
+        Ok(())
     }
 }

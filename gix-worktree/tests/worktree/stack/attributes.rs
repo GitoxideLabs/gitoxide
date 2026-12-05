@@ -74,6 +74,71 @@ fn baseline() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn info_attributes_override_per_directory_files() -> TestResult {
+    let base = crate::scripted_fixture_read_only("make_attributes_info_precedence.sh")?;
+    assert_info_attributes_match_git(&base)
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_info_attributes_fall_back_to_other_sources() -> TestResult {
+    let base =
+        gix_testtools::scripted_fixture_read_only_with_args("make_attributes_info_precedence.sh", ["unreadable"])?;
+    let Err(err) = std::fs::File::open(base.join(".git/info/attributes")) else {
+        // Privileged users can bypass the fixture's permissions.
+        return Ok(());
+    };
+    assert_eq!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "the fixture's info/attributes must exist but be unreadable"
+    );
+    assert_info_attributes_match_git(&base)
+}
+
+fn assert_info_attributes_match_git(base: &std::path::Path) -> TestResult {
+    use state::attributes::Source::{IdMapping, IdMappingThenWorktree, WorktreeThenIdMapping};
+
+    let git_dir = base.join(".git");
+    let hash = gix_testtools::object_hash();
+    let index = gix_index::File::at(git_dir.join("index"), hash, false, Default::default())?;
+    let odb = gix_odb::at(git_dir.join("objects"), hash)?;
+    let case = gix_glob::pattern::Case::Sensitive;
+    for source in [WorktreeThenIdMapping, IdMapping, IdMappingThenWorktree] {
+        let mut buf = Vec::new();
+        let mut collection = gix_attributes::search::MetadataCollection::default();
+        let globals = gix_attributes::Search::new_globals([base.join("user.attributes")], &mut buf, &mut collection)?;
+        let state = gix_worktree::stack::State::AttributesStack(state::Attributes::new(
+            globals,
+            Some(git_dir.join("info/attributes")),
+            source,
+            collection,
+        ));
+        let mappings = state.id_mappings_from_index(&index, index.path_backing(), case);
+        let mut stack = gix_worktree::Stack::new(base, state, case, buf, mappings);
+
+        let baseline = if matches!(source, IdMapping) {
+            "baseline.cached"
+        } else {
+            "baseline.worktree"
+        };
+        let input = std::fs::read(base.join(baseline))?;
+        let mut cases = (baseline::Expectations { lines: input.lines() }).peekable();
+        let (_, first) = cases.peek().expect("fixture has Git reference results");
+        let mut out = stack.selected_attribute_matches(first.iter().map(|a| a.name.as_str()));
+
+        // Looking up the root before the first file must not re-install root macros above info macros.
+        let _root = stack.at_entry("", None, &odb)?;
+        for (path, expected) in cases {
+            stack.at_entry(path, None, &odb)?.matching_attributes(&mut out);
+            let actual: Vec<_> = out.iter_selected().map(|m| m.assignment).collect();
+            assert_eq!(actual, expected, "{source:?} must match git check-attr for {path:?}");
+        }
+    }
+    Ok(())
+}
+
 fn assert_references(out: &Outcome) {
     for m in out.iter() {
         if let Some(source) = m.kind.source_id() {

@@ -59,8 +59,8 @@ impl Attributes {
     /// [`AttributeMatchGroup::new_globals()`].
     ///
     /// * `globals` contribute first and consist of all globally available, static files.
-    /// * `info_attributes` is a path that should refer to `.git/info/attributes`, and it's not an error if the file doesn't exist.
-    /// * `case` is used to control case-sensitivity during matching.
+    /// * `info_attributes` is a path that should refer to `.git/info/attributes`. Missing files or permission denials
+    ///   do not prevent attribute matching.
     /// * `source` specifies from where the directory-based attribute files should be loaded from.
     pub fn new(
         globals: AttributeMatchGroup,
@@ -71,12 +71,15 @@ impl Attributes {
         Attributes {
             globals,
             stack: Default::default(),
+            info: Default::default(),
             info_attributes,
             source,
             collection,
         }
     }
 }
+
+type PatternList = gix_glob::search::pattern::List<gix_attributes::search::Attributes>;
 
 impl Attributes {
     pub(crate) fn pop_directory(&mut self) {
@@ -94,95 +97,63 @@ impl Attributes {
         objects: &dyn gix_object::Find,
         stats: &mut Statistics,
     ) -> std::io::Result<()> {
-        let attr_path_relative = gix_path::join_bstr_unix_pathsep(rela_dir, ".gitattributes");
-        let attr_file_in_index = id_mappings.binary_search_by(|t| t.0.as_bstr().cmp(attr_path_relative.as_ref()));
-        // Git does not follow symbolic links as per documentation.
-        let no_follow_symlinks = false;
-        let read_macros_as_dir_is_root = root == dir;
+        use gix_attributes::search::Attributes as Parse;
 
-        let mut added = false;
-        match self.source {
-            Source::IdMapping | Source::IdMappingThenWorktree => {
-                if let Ok(idx) = attr_file_in_index {
-                    let blob = objects
-                        .find_blob(&id_mappings[idx].1, buf)
-                        .map_err(std::io::Error::other)?;
-                    let attr_path =
-                        gix_path::from_bstring(attr_path_relative.into_owned()).map_err(std::io::Error::other)?;
-                    self.stack.add_patterns_buffer(
-                        blob.data,
-                        attr_path,
-                        Some(Path::new("")),
-                        &mut self.collection,
-                        read_macros_as_dir_is_root,
-                    )?;
-                    added = true;
-                    stats.patterns_buffers += 1;
-                }
-                if !added && matches!(self.source, Source::IdMappingThenWorktree) {
-                    added = self.stack.add_patterns_file(
-                        dir.join(".gitattributes"),
-                        no_follow_symlinks,
-                        Some(root),
-                        buf,
-                        &mut self.collection,
-                        read_macros_as_dir_is_root,
-                    )?;
-                    stats.pattern_files += usize::from(added);
-                    stats.tried_pattern_files += 1;
-                }
-            }
-            Source::WorktreeThenIdMapping => {
-                added = self.stack.add_patterns_file(
-                    dir.join(".gitattributes"),
-                    no_follow_symlinks,
-                    Some(root),
-                    buf,
-                    &mut self.collection,
-                    read_macros_as_dir_is_root,
-                )?;
-                stats.pattern_files += usize::from(added);
-                stats.tried_pattern_files += 1;
-                if let Some(idx) = attr_file_in_index.ok().filter(|_| !added) {
-                    let blob = objects
-                        .find_blob(&id_mappings[idx].1, buf)
-                        .map_err(std::io::Error::other)?;
-                    let attr_path =
-                        gix_path::from_bstring(attr_path_relative.into_owned()).map_err(std::io::Error::other)?;
-                    self.stack.add_patterns_buffer(
-                        blob.data,
-                        attr_path,
-                        Some(Path::new("")),
-                        &mut self.collection,
-                        read_macros_as_dir_is_root,
-                    )?;
-                    added = true;
-                    stats.patterns_buffers += 1;
-                }
-            }
-        }
-
-        // Need one stack level per component so push and pop matches, but only if this isn't the root level which is never popped.
-        if !added && self.info_attributes.is_none() {
-            self.stack
-                .add_patterns_buffer(&[], "<empty dummy>".into(), None, &mut self.collection, true)?;
-        }
-
-        // When reading the root, always the first call, we can try to also read the `.git/info/attributes` file which is
-        // by nature never popped, and follows the root, as global.
-        if let Some(info_attr) = self.info_attributes.take() {
-            let added = self.stack.add_patterns_file(
-                info_attr,
-                true,
-                None,
-                buf,
-                &mut self.collection,
-                true, /* read macros */
-            )?;
-            stats.pattern_files += usize::from(added);
+        let is_root = root == dir;
+        let mut from_index = |buf: &mut Vec<u8>| -> std::io::Result<_> {
+            let path = gix_path::join_bstr_unix_pathsep(rela_dir, ".gitattributes");
+            let Ok(idx) = id_mappings.binary_search_by(|t| t.0.as_bstr().cmp(path.as_ref())) else {
+                return Ok(None);
+            };
+            let blob = objects
+                .find_blob(&id_mappings[idx].1, buf)
+                .map_err(std::io::Error::other)?;
+            let path = gix_path::from_bstring(path.into_owned()).map_err(std::io::Error::other)?;
+            let list = PatternList::from_bytes(blob.data, path, Some(Path::new("")), Parse)?;
+            stats.patterns_buffers += 1;
+            Ok(Some(list))
+        };
+        let mut from_file = |buf: &mut Vec<u8>| -> std::io::Result<_> {
+            let list = Parse::from_file(dir.join(".gitattributes"), Some(root), false, buf)?;
+            stats.pattern_files += usize::from(list.is_some());
             stats.tried_pattern_files += 1;
-        }
+            Ok(list)
+        };
+        let patterns = match self.source {
+            Source::IdMapping => from_index(buf)?,
+            Source::IdMappingThenWorktree => match from_index(buf)? {
+                None => from_file(buf)?,
+                list => list,
+            },
+            Source::WorktreeThenIdMapping => match from_file(buf)? {
+                None => from_index(buf)?,
+                list => list,
+            },
+        };
+        // Read both lists before registering either, but register info macros last so they take precedence.
+        let info_patterns = if is_root && let Some(info_attr) = &self.info_attributes {
+            let list = Parse::from_file(info_attr, None, true, buf)?;
+            self.info_attributes = None;
+            stats.pattern_files += usize::from(list.is_some());
+            stats.tried_pattern_files += 1;
+            list
+        } else {
+            None
+        };
 
+        // Even directories without a file need a stack entry for the matching pop.
+        self.stack.add_pattern_list(
+            patterns.unwrap_or(PatternList {
+                patterns: Vec::new(),
+                source: None,
+                base: None,
+            }),
+            &mut self.collection,
+            is_root,
+        );
+        if let Some(list) = info_patterns {
+            self.info.add_pattern_list(list, &mut self.collection, true);
+        }
         Ok(())
     }
 
@@ -193,10 +164,9 @@ impl Attributes {
         is_dir: Option<bool>,
         out: &mut gix_attributes::search::Outcome,
     ) -> bool {
-        // assure `out` is ready to deal with possibly changed collections (append-only)
         out.initialize(&self.collection);
 
-        let groups = [&self.globals, &self.stack];
+        let groups = [&self.globals, &self.stack, &self.info];
         let mut has_match = false;
         groups.iter().rev().any(|group| {
             has_match |= group.pattern_matching_relative_path(relative_path, case, is_dir, out);

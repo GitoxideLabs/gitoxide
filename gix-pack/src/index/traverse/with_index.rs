@@ -218,10 +218,12 @@ fn digest_statistics(traverse::Outcome { roots, children }: traverse::Outcome<En
     }
 
     let num_nodes = roots.len() + children.len();
-    average.decompressed_size /= num_nodes as u64;
-    average.compressed_size /= num_nodes;
-    average.object_size /= num_nodes as u64;
-    average.num_deltas /= num_nodes as u32;
+    if num_nodes != 0 {
+        average.decompressed_size /= num_nodes as u64;
+        average.compressed_size /= num_nodes;
+        average.object_size /= num_nodes as u64;
+        average.num_deltas /= num_nodes as u32;
+    }
 
     res
 }

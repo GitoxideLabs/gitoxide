@@ -588,6 +588,53 @@ mod write_to_directory {
     }
 
     #[test]
+    fn rewriting_a_pack_checks_for_cancellation_while_hashing() -> gix_error::TestResult {
+        use std::{
+            io,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+
+        let object_hash = crate::object_hash();
+        let pack_data = ref_delta_pack(object_hash, &[b"A", b"B"], pack::data::Version::V2)?;
+        for eager in [false, true] {
+            let mut input = Cursor::new(pack_data.clone());
+            let read_started = AtomicBool::new(false);
+            // The small pack fits in one read. Cancel at the first check after that read.
+            let should_interrupt = move || read_started.swap(true, Ordering::Relaxed);
+            let result = if eager {
+                pack::Bundle::write_to_directory_eagerly(
+                    Box::new(input),
+                    None,
+                    None::<&Path>,
+                    &mut progress::Discard,
+                    should_interrupt,
+                    Some(gix_object::find::Never),
+                    object_hash,
+                    Default::default(),
+                )
+            } else {
+                pack::Bundle::write_to_directory(
+                    &mut input,
+                    None,
+                    &mut progress::Discard,
+                    &should_interrupt,
+                    Some(gix_object::find::Never),
+                    object_hash,
+                    Default::default(),
+                )
+            };
+            let err = result.expect_err("cancelling while hashing prevents indexing the pack");
+            assert!(err.is_cancelled(), "cancellation keeps its classification");
+            assert_eq!(
+                err.downcast_any_ref::<io::Error>().map(io::Error::kind),
+                Some(io::ErrorKind::Interrupted),
+                "eager={eager}: cancellation comes from hashing the rewritten pack"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn unresolved_ref_delta_base_is_reported() -> gix_testtools::TestResult {
         let object_hash = gix_hash::Kind::Sha1;
         let base_id = object_hash.null();
@@ -667,6 +714,57 @@ mod write_to_directory {
             assert_eq!(
                 outcome.statistics.num_blobs, num_objects,
                 "both algorithms visit all blobs"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn eager_write_completes_thin_packs() -> gix_testtools::TestResult {
+        use gix_object::Write as _;
+        use pack::data::header;
+
+        let object_hash = crate::object_hash();
+        let fixture = crate::scripted_fixture_read_only("make_thin_pack.sh")?;
+        let input = fs::read(fixture.join("thin.pack"))?;
+        let (_, num_objects) = header::decode(input.first_chunk().expect("the thin pack has a header"))?;
+        assert_eq!(num_objects, 3, "only the tip commit, tree, and delta are sent");
+        let lookup = gix_odb::memory::Proxy::new(gix_object::find::Never, object_hash);
+        lookup.write_buf(gix_object::Kind::Blob, &fs::read(fixture.join("base"))?)?;
+
+        let dir = TempDir::new()?;
+        let outcome = pack::Bundle::write_to_directory_eagerly(
+            Box::new(Cursor::new(input)),
+            None,
+            Some(dir.path()),
+            &mut progress::Discard,
+            || false,
+            Some(lookup),
+            object_hash,
+            Default::default(),
+        )?;
+        assert_eq!(
+            outcome.index.num_objects,
+            num_objects + 1,
+            "the missing base is included"
+        );
+        let bundle = outcome
+            .to_bundle()
+            .expect("the completed pack and index were written")?;
+        bundle.verify_integrity(&mut progress::Discard, &|| false, Default::default())?;
+
+        // Git appends the base; Gitoxide inserts it before the delta, so only the object IDs must match.
+        let git_index = pack::index::File::at(fixture.join("completed.idx"), object_hash)?;
+        assert_eq!(
+            bundle.index.num_objects(),
+            git_index.num_objects(),
+            "both indexes cover the same number of objects"
+        );
+        for i in 0..git_index.num_objects() {
+            assert_eq!(
+                bundle.index.oid_at_index(i),
+                git_index.oid_at_index(i),
+                "both indexes identify the same object at entry {i}"
             );
         }
         Ok(())

@@ -166,6 +166,40 @@ mod to_filter {
     use gix_config::file::Metadata;
 
     #[test]
+    fn filters_once_in_file_order_after_unterminated_frontmatter() -> TestResult {
+        let mut config: gix_config::File = "# prefix".parse()?;
+        config.append(
+            "[skip]
+[keep]
+"
+            .parse()?,
+        )?;
+        let mut calls = 0;
+        let mut out = Vec::new();
+        config.write_to_filter(&mut out, |_| {
+            calls += 1;
+            calls == 2
+        })?;
+        assert_eq!(calls, 2, "each section is visited only once");
+        assert_eq!(
+            out.to_str_lossy(),
+            "# prefix
+[keep]
+",
+            "the second call selects the second section and its separator is written"
+        );
+
+        out.clear();
+        config.write_to_filter(&mut out, |_| false)?;
+        assert_eq!(
+            out.to_str_lossy(),
+            "# prefix",
+            "frontmatter needs no separator when no section is written"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn allows_only_selected_sections() -> TestResult {
         let mut config = gix_config::File::new(Metadata::api());
         config.set_raw_value_by("a", None, "b", "c")?;

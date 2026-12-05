@@ -333,6 +333,7 @@ pub(super) mod function {
                                 Ok::<_, std::io::Error>(())
                             },
                             Default::default(),
+                            None,
                         )
                         .or_raise(|| message("Could not track worktree rewrites"))?;
 

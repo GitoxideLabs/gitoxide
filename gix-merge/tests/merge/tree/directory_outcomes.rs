@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 
-use gix_merge::tree::{DirectoryRenames, TreatAsUnresolved};
+use bstr::ByteSlice;
+use gix_merge::tree::{DirectoryRenames, ResolutionFailure, TreatAsUnresolved};
 use gix_object::Write;
 use gix_testtools::TestResult;
 
@@ -62,13 +63,31 @@ fn directory_destinations_and_diagnostics_match_git() -> TestResult {
         }
         let actual_entries = baseline::debug_entries(&actual_index);
         let expected_entries = baseline::debug_entries(&expected_index);
+        let mut actual_splits: Vec<_> = actual
+            .conflicts
+            .iter()
+            .filter_map(|conflict| match &conflict.resolution {
+                Err(ResolutionFailure::DirectoryRenameSplit { source_location, .. }) => Some(source_location.as_bstr()),
+                _ => None,
+            })
+            .collect();
+        let mut expected_splits: Vec<_> = case
+            .merge_info
+            .information
+            .iter()
+            .filter(|info| matches!(info.kind, baseline::ConflictKind::DirectoryRenameSplit))
+            .flat_map(|info| info.paths.iter().map(|path| path.as_bytes().as_bstr()))
+            .collect();
+        actual_splits.sort_unstable();
+        expected_splits.sort_unstable();
         if actual_tree_id != case.merge_info.merged_tree
             || actual_entries != expected_entries
             || actual.has_unresolved_conflicts(TreatAsUnresolved::git()) != expected_conflicted
+            || actual_splits != expected_splits
         {
             writeln!(
                 failures,
-                "{}: gix conflicted={}, Git conflicted={expected_conflicted}\ngix tree:\n{}\nGit tree:\n{}\ngix index: {actual_entries:#?}\nGit index: {expected_entries:#?}\ngix conflicts: {:#?}",
+                "{}: gix conflicted={}, Git conflicted={expected_conflicted}, gix splits={actual_splits:?}, Git splits={expected_splits:?}\ngix tree:\n{}\nGit tree:\n{}\ngix index: {actual_entries:#?}\nGit index: {expected_entries:#?}\ngix conflicts: {:#?}",
                 case.case_name,
                 actual.has_unresolved_conflicts(TreatAsUnresolved::git()),
                 baseline::visualize_tree(&actual_tree_id, &case.odb, None),
@@ -77,7 +96,7 @@ fn directory_destinations_and_diagnostics_match_git() -> TestResult {
             )?;
         }
     }
-    assert_eq!(count, 36, "all layouts, policies, and merge directions are covered");
+    assert_eq!(count, 114, "all layouts, policies, and merge directions are covered");
     assert!(failures.is_empty(), "directory outcomes differ from Git:\n{failures}");
     Ok(())
 }
