@@ -21,6 +21,54 @@ git init http-config
   git config http.version HTTP/1.1
 )
 
+git init http-url-match
+(cd http-url-match
+  # Git ranks each key separately. A longer host beats a longer path, a longer
+  # path beats a username, and the last occurrence wins at equal specificity.
+  # Headers retain entries already accepted, but a later, worse match cannot reset them.
+  cat <<'EOF' >> .git/config
+[http]
+    userAgent = default
+    extraHeader = "X-Default: cleared"
+    sslVerify = false
+    followRedirects = false
+[http "https://sub.example.test/Area"]
+    extraHeader =
+    extraHeader = "X-Short: retained"
+[http "https://sub.example.test/Area/a%2Fb"]
+    userAgent = earlier-tie
+    proxy = http://path-proxy
+    extraHeader = "X-Path: first"
+    followRedirects
+[http "https://SUB.example.test/Area/a%2fb/"]
+    USERAGENT = later-tie
+    extraHeader = "X-Path: second"
+[http "https://user@*.example.test/Area/a%2Fb/child"]
+    userAgent = wildcard
+    extraHeader =
+[http "https://user@sub.example.test/Area"]
+    userAgent = username-shorter-path
+    lowSpeedLimit = 20
+[http "https://sub.example.test/Area"]
+    lowSpeedLimit = 30
+[http "https://sub.example.test/Area/a/b"]
+    userAgent = different-path
+[http "sub.example.test"]
+    userAgent = not-a-url
+[http]
+    userAgent = later-default
+    extraHeader =
+EOF
+  url='https://user@sub.example.test:443/Area/a%2fb/child'
+  {
+    git config --get-urlmatch http.userAgent "$url"
+    git config --get-urlmatch http.proxy "$url"
+    git config --int --get-urlmatch http.lowSpeedLimit "$url"
+    git config --bool --get-urlmatch http.followRedirects "$url"
+    git config --bool --get-urlmatch http.sslVerify "$url"
+  } > matched-http.git
+)
+
 git clone --shared http-config http-remote-override
 (cd http-remote-override
 

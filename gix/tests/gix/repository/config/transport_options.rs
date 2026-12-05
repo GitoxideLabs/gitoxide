@@ -75,6 +75,61 @@ mod http {
         );
     }
 
+    const SCOPED_URL: &str = "https://user@sub.example.test:443/Area/a%2fb/child";
+
+    #[test]
+    fn url_scoped_configuration_is_ranked_per_key() -> gix_testtools::TestResult {
+        let repo = repo("http-url-match");
+        let opts = http_options(&repo, None, SCOPED_URL);
+        let baseline = std::fs::read_to_string(
+            repo.workdir()
+                .expect("the fixture has a worktree")
+                .join("matched-http.git"),
+        )?;
+        assert_eq!(
+            [
+                opts.user_agent.unwrap_or_default(),
+                opts.proxy.unwrap_or_default(),
+                opts.low_speed_limit_bytes_per_second.to_string(),
+                (opts.follow_redirects == FollowRedirects::All).to_string(),
+                opts.ssl_verify.to_string(),
+            ]
+            .join("\n"),
+            baseline.trim_end(),
+            "scoped values, ties, and unscoped fallbacks agree with Git for each key"
+        );
+        assert_eq!(
+            opts.extra_headers,
+            ["X-Short: retained", "X-Path: first", "X-Path: second"],
+            "headers accumulate from equally or more specific entries in order, with empty values clearing earlier entries"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn environment_and_remote_overrides_keep_precedence_over_url_matches() -> gix_testtools::TestResult {
+        if gix_testtools::run_in_isolated_process()? {
+            return Ok(());
+        }
+        let _env = gix_testtools::Env::new().set("GIT_HTTP_USER_AGENT", "from-env");
+        let repo = repo_opts("http-url-match", |mut opts| {
+            opts.permissions.env.http_transport = gix_sec::Permission::Allow;
+            opts.config_overrides(["remote.origin.proxy=http://remote-proxy"])
+        });
+        let opts = http_options(&repo, Some("origin".into()), SCOPED_URL);
+        assert_eq!(
+            opts.user_agent.as_deref(),
+            Some("from-env"),
+            "the environment overrides the best HTTP URL match"
+        );
+        assert_eq!(
+            opts.proxy.as_deref(),
+            Some("http://remote-proxy"),
+            "the selected remote overrides the URL-scoped HTTP proxy"
+        );
+        Ok(())
+    }
+
     #[test]
     fn simple_configuration() {
         let repo = repo("http-config");

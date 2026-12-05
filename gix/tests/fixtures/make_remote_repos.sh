@@ -336,6 +336,12 @@ git clone --shared base credential-helpers
     git config 'credential.HTTPS://example.com.helper' 'HTTPS://example.com'
     git config credential.http://example.com:80.helper http://example.com:80
     git config credential.https://example.com:443.helper https://example.com:443
+    # Scheme-less patterns use literal fallback, retaining host case and exact port spelling.
+    # Less specific normalized matches still contribute even after the path-specific match.
+    git config credential.https://spelling.invalid/repo.helper spelling-path
+    git config credential.Spelling.INVALID:443/repo.helper spelling-case-port
+    git config credential.spelling.invalid:0443/repo.helper spelling-port-text
+    git config credential.https://spelling.invalid.helper spelling-host
     git config credential.http://example.com:8080.helper http://example.com:8080
     git config credential.https://example.com:8080.helper https://example.com:8080
     git config credential.https://example.com:8080/path.helper https://example.com:8080/path
@@ -355,6 +361,8 @@ git clone --shared base credential-helpers
     git config 'credential.ssh://*.wildcard.invalid/repo.helper' 'ssh://*.wildcard.invalid/repo'
     git config 'credential.ssh://build*.wildcard.invalid/repo.helper' 'ssh://build*.wildcard.invalid/repo'
     git config credential.git://host.org.helper git://host.org
+    # The URL-scoped helper only matches ext://, not the equivalent remote-helper spelling.
+    git config credential.ext://host/repo.helper ext-url
 
     git config credential.https://dev.azure.com.usehttppath true
 
@@ -376,6 +384,10 @@ git clone --shared base credential-helpers
     baseline "https://example.com/"
     baseline "https://example.com:443"
     baseline "https://example.com:443/"
+    baseline "https://Spelling.INVALID:443/repo"
+    baseline "https://Spelling.INVALID/repo"
+    baseline "https://spelling.invalid:443/repo"
+    baseline "https://spelling.invalid:0443/repo"
     baseline "http://example.com:8080/other/path"
     baseline "https://example.com:8080/other/path"
     baseline "https://example.com:8080/path"
@@ -397,6 +409,8 @@ git clone --shared base credential-helpers
     baseline "ssh://host:21"
     baseline "ssh://host"
     baseline "git://host.org"
+    baseline "ext://host/repo"
+    baseline "ext::ext://host/repo"
 )
 
 git clone --shared base detached-head

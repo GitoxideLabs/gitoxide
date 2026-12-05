@@ -1,12 +1,12 @@
-use crate::{Result, config::Snapshot};
+use crate::{Result, bstr::BStr, config::Snapshot};
 
 impl Snapshot<'_> {
     /// Returns the configuration for all git-credential helpers from trusted configuration that apply
     /// to the given `url` along with an action preconfigured to invoke the cascade with.
-    /// For details, please see [this function](function::credential_helpers).
+    /// Pass the original URL bytes for matching. For details, see [`crate::config::credential_helpers()`].
     pub fn credential_helpers(
         &self,
-        url: gix_url::Url,
+        url: &BStr,
     ) -> Result<(
         gix_credentials::helper::Cascade,
         gix_credentials::helper::Action,
@@ -30,7 +30,7 @@ pub(super) mod function {
 
     use crate::{
         Result,
-        bstr::ByteVec,
+        bstr::{BStr, ByteVec},
         config::{
             cache::util::ApplyLeniency,
             tree::{Core, Credential, credential, gitoxide::Credentials},
@@ -38,11 +38,12 @@ pub(super) mod function {
     };
 
     /// Returns the configuration for all git-credential helpers from trusted configuration that apply
-    /// to the given `url` along with an action preconfigured to invoke the cascade with to retrieve it.
-    /// This includes `url` which may be altered to contain a user-name as configured.
+    /// to the given `original_url` along with an action preconfigured to invoke the cascade with to retrieve it.
+    /// The action includes the URL, which may be altered to contain a user-name as configured.
     ///
-    /// These can be invoked to obtain credentials. Note that the `url` is expected to be the one used
-    /// to connect to a remote, and thus should already have passed the url-rewrite engine.
+    /// Pass the original URL bytes as used to connect to the remote, after URL rewriting. Literal matches
+    /// against partial URL patterns can distinguish host case and port spelling. The URL is still parsed
+    /// for the action and for matching local paths, SCP-like locations, and `helper::address` inputs.
     ///
     /// * `config`
     ///     - the configuration to obtain credential helper configuration from.
@@ -55,21 +56,19 @@ pub(super) mod function {
     ///     - Determines how environment variables can be used.
     ///     - Actually used are `GIT_*` and `SSH_*` environment variables to configure git prompting capabilities.
     /// * `use_http_path`
-    ///     - Typically, this should be false to let the `url` configuration decide if the value should be enabled.
+    ///     - Typically, this should be false to let the URL configuration decide if the value should be enabled.
     ///     - If `false`, credentials are effectively per host.
     ///
     /// # Deviation
     ///
-    /// - Invalid urls can't be used to obtain credential helpers as they are rejected early when creating a valid `url` here.
+    /// - URLs that the transport URL parser rejects can't be used to obtain credential helpers.
     /// - Credential prompts omit explicit default ports, such as `:80` in `http://host:80`, which Git can retain.
     /// - The transport URL parser lowercases DNS-like HTTP(S) hosts, and the credential action canonicalizes HTTP(S)
-    ///   scheme names, so prompts can differ from Git. Matching configuration is separate: only patterns that can
-    ///   be normalized for URL matching use case-insensitive scheme and host comparisons. Literal matching
-    ///   cannot recover the spelling already discarded by transport parsing, such as HTTP host case.
+    ///   scheme names, so prompts can differ from Git.
     /// - A **difference in prompt might affect the matching of getting existing stored credentials**, and it's a question of this being
     ///   a feature or a bug.
     pub fn credential_helpers(
-        mut url: gix_url::Url,
+        original_url: &BStr,
         config: &gix_config::File,
         is_lenient_config: bool,
         mut filter: impl FnMut(&gix_config::file::Metadata) -> bool,
@@ -80,13 +79,20 @@ pub(super) mod function {
         gix_credentials::helper::Action,
         gix_prompt::Options,
     )> {
+        let mut url = gix_url::parse(original_url)?;
         let mut programs = Vec::new();
         let mut context_options = gix_credentials::protocol::ContextOptions::default();
         // Git lets configuration override an explicit but empty URL username.
         let url_username_takes_precedence = url.user().is_some_and(|user| !user.is_empty());
 
         if let Some(credential_sections) = config.sections_by_name_and_filter("credential", &mut filter) {
-            let mut lookup = UrlMatcher::new(&url)?;
+            // The parser marks non-URL inputs as alternative form, but also uses it for `ext://`.
+            let mut lookup = if url.serialize_alternative_form && !original_url.starts_with(b"ext://") {
+                UrlMatcher::new(&url)?
+            } else {
+                UrlMatcher::from_url(original_url)?
+            };
+            // Git's `select_all` applies each matching section in config order, without ranking.
             for section in credential_sections {
                 let section = match section.header().subsection_name() {
                     Some(pattern) => lookup.matches(pattern).then_some((

@@ -6,7 +6,7 @@ fn legacy_credential_paths_are_canonical() -> TestResult {
     let path = gix_testtools::scripted_fixture_read_only("make_legacy_config_consumers.sh")?;
     let repo = gix::open_opts(path, gix::open::Options::isolated())?;
     for (url, expected) in [("local", "legacy-helper"), ("LOCAL", "quoted-helper")] {
-        let (cascade, _, _) = repo.config_snapshot().credential_helpers(url.try_into()?)?;
+        let (cascade, _, _) = repo.config_snapshot().credential_helpers(url.into())?;
         assert_eq!(
             cascade.programs.len(),
             1,
@@ -25,6 +25,7 @@ fn legacy_credential_paths_are_canonical() -> TestResult {
 
 mod baseline {
     use crate::Result;
+    use gix_testtools::TestResult;
     use std::collections::HashMap;
 
     use gix_object::bstr::BString;
@@ -77,7 +78,11 @@ mod baseline {
     });
 
     pub fn works_but_we_dont_parse_invalid_url(url: &str) {
-        assert!(gix::url::parse(url).is_err(), "{url} should not be parseable");
+        let repo = remote::repo("credential-helpers");
+        assert!(
+            repo.config_snapshot().credential_helpers(url.into()).is_err(),
+            "{url} is rejected if the transport URL parser cannot parse it"
+        );
         assert!(
             BASELINE.get(url).is_some(),
             "Url {url} must be in baseline, whether it's valid or not"
@@ -88,8 +93,8 @@ mod baseline {
         let repo = remote::repo("credential-helpers");
         let (cascade, mut action, prompt_options) = repo
             .config_snapshot()
-            .credential_helpers(gix::url::parse(url).expect("valid input URL"))
-            .unwrap();
+            .credential_helpers(url.into())
+            .expect("the fixture URL and helper configuration are valid");
 
         assert_ne!(
             prompt_options.mode,
@@ -100,6 +105,30 @@ mod baseline {
             prompt_options.askpass.is_none(),
             "isolation does not allow environment variables to be read"
         );
+        let expected = assert_matching_helpers(url, &cascade);
+        let ctx = action.context_mut().expect("get/fill");
+        ctx.destructure_url_in_place(cascade.use_http_path).unwrap();
+        let expected_prompt = if lowercase_prompt_host {
+            expected.prompt_url.to_ascii_lowercase()
+        } else {
+            expected.prompt_url.to_owned()
+        };
+        if ignore_expected_prompt_port {
+            assert_eq!(
+                ctx.to_url().expect("parts complete"),
+                expected_prompt.trim_end_matches(|b: char| b == ':' || b.is_numeric()),
+                "{url}: the action still drops the explicit default port from the prompt"
+            );
+        } else {
+            assert_eq!(
+                ctx.to_url().expect("parts complete"),
+                expected_prompt,
+                "{url}: the prompt uses the expected transport URL spelling"
+            );
+        }
+    }
+
+    fn assert_matching_helpers(url: &str, cascade: &gix_credentials::helper::Cascade) -> &'static Helpers {
         let actual_helpers: Vec<BString> = cascade
             .programs
             .iter()
@@ -112,23 +141,12 @@ mod baseline {
         let expected = BASELINE
             .get(url)
             .unwrap_or_else(|| panic!("Url {url} must be in baseline."));
-        assert_eq!(actual_helpers, expected.helpers, "{url}");
+        assert_eq!(
+            actual_helpers, expected.helpers,
+            "{url}: all applicable helpers are selected in Git's configuration order"
+        );
 
-        let ctx = action.context_mut().expect("get/fill");
-        ctx.destructure_url_in_place(cascade.use_http_path).unwrap();
-        let expected_prompt = if lowercase_prompt_host {
-            expected.prompt_url.to_ascii_lowercase()
-        } else {
-            expected.prompt_url.to_owned()
-        };
-        if ignore_expected_prompt_port {
-            assert_eq!(
-                ctx.to_url().expect("parts complete"),
-                expected_prompt.trim_end_matches(|b: char| b == ':' || b.is_numeric())
-            );
-        } else {
-            assert_eq!(ctx.to_url().expect("parts complete"), expected_prompt);
-        }
+        expected
     }
 
     pub fn agrees_with(url: &str) {
@@ -141,6 +159,32 @@ mod baseline {
     pub fn agrees_with_but_lowercases_scheme_and_host(url: &str) {
         agrees_with_inner(url, false, true);
     }
+
+    #[test]
+    fn partial_credential_patterns_use_original_url_spelling() {
+        agrees_with_inner("https://Spelling.INVALID:443/repo", true, true);
+        agrees_with_but_lowercases_scheme_and_host("https://Spelling.INVALID/repo");
+        agrees_with_but_drops_default_port_in_prompt("https://spelling.invalid:443/repo");
+        agrees_with_but_drops_default_port_in_prompt("https://spelling.invalid:0443/repo");
+    }
+
+    #[test]
+    fn ext_credential_matching_distinguishes_url_and_helper_spelling() -> TestResult {
+        let repo = remote::repo("credential-helpers");
+        let config = repo.config_snapshot();
+        for (url, expected_helpers) in [
+            ("ext://host/repo", &["global", "ext-url"][..]),
+            ("ext::ext://host/repo", &["global"][..]),
+        ] {
+            let (cascade, _, _) = config.credential_helpers(url.into())?;
+            let expected = assert_matching_helpers(url, &cascade);
+            assert_eq!(
+                expected.helpers, expected_helpers,
+                "{url}: Git selects the scoped helper only for the URL spelling"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[test]
@@ -151,8 +195,8 @@ fn any_url_calls_global() {
 #[test]
 fn protect_protocol_defaults_to_true_and_can_be_overridden_per_url() -> TestResult {
     let mut repo = remote::repo("credential-helpers");
-    let url = "https://example.com";
-    let (cascade, action, _) = repo.config_snapshot().credential_helpers(url.try_into()?)?;
+    let url = "https://example.com".into();
+    let (cascade, action, _) = repo.config_snapshot().credential_helpers(url)?;
     assert!(
         cascade.context_options.protect_protocol,
         "protocol protection is enabled by default"
@@ -161,7 +205,7 @@ fn protect_protocol_defaults_to_true_and_can_be_overridden_per_url() -> TestResu
 
     repo.config_snapshot_mut()
         .set_raw_value("credential.protectProtocol", "false")?;
-    let (cascade, action, _) = repo.config_snapshot().credential_helpers(url.try_into()?)?;
+    let (cascade, action, _) = repo.config_snapshot().credential_helpers(url)?;
     assert!(
         !cascade.context_options.protect_protocol,
         "global configuration is honored"
@@ -170,7 +214,7 @@ fn protect_protocol_defaults_to_true_and_can_be_overridden_per_url() -> TestResu
 
     repo.config_snapshot_mut()
         .set_raw_value("credential.https://example.com.protectProtocol", "true")?;
-    let (cascade, action, _) = repo.config_snapshot().credential_helpers(url.try_into()?)?;
+    let (cascade, action, _) = repo.config_snapshot().credential_helpers(url)?;
     assert!(
         cascade.context_options.protect_protocol,
         "URL-specific configuration wins"
@@ -214,7 +258,7 @@ fn empty_helper_clears_helper_list() -> TestResult {
         )?)?;
     let (cascade, _, _) = repo
         .config_snapshot()
-        .credential_helpers("https://example.invalid".try_into()?)?;
+        .credential_helpers("https://example.invalid".into())?;
     assert_eq!(cascade.programs.len(), 3, "nonempty whitespace does not reset helpers");
     for (program, expected) in cascade.programs.iter().zip(["first", "\u{a0}", " "]) {
         let gix_credentials::program::Kind::ExternalName { name_and_args } = &program.kind else {
@@ -229,7 +273,7 @@ fn empty_helper_clears_helper_list() -> TestResult {
 fn configured_username_preserves_whitespace_and_empty() -> TestResult {
     let mut repo = remote::repo("credential-helpers");
     for (url, expected) in [("https://empty.invalid", None), ("https://@empty.invalid", Some(""))] {
-        let (cascade, mut action, _) = repo.config_snapshot().credential_helpers(url.try_into()?)?;
+        let (cascade, mut action, _) = repo.config_snapshot().credential_helpers(url.into())?;
         let context = action.context_mut().expect("a credential lookup has a context");
         context.destructure_url_in_place(cascade.use_http_path)?;
         assert_eq!(
@@ -261,7 +305,7 @@ fn configured_username_preserves_whitespace_and_empty() -> TestResult {
         ("https://@empty.invalid", ""),
         ("https://url-user@empty.invalid", "url-user"),
     ] {
-        let (cascade, mut action, _) = repo.config_snapshot().credential_helpers(url.try_into()?)?;
+        let (cascade, mut action, _) = repo.config_snapshot().credential_helpers(url.into())?;
         let context = action.context_mut().expect("a credential lookup has a context");
         context.destructure_url_in_place(cascade.use_http_path)?;
         assert_eq!(
@@ -330,7 +374,7 @@ fn ssh_credential_url_host_matching() -> TestResult {
         ("ssh://Build.GLOB.invalid/repo", &["glob-pattern"]),
         ("ssh://build+blue.glob.invalid/repo", &[]),
     ] {
-        let (cascade, _, _) = repo.config_snapshot().credential_helpers(url.try_into()?)?;
+        let (cascade, _, _) = repo.config_snapshot().credential_helpers(url.into())?;
         let helpers: Vec<_> = cascade
             .programs
             .iter()
@@ -362,7 +406,7 @@ fn ssh_credential_url_paths_are_case_sensitive() -> TestResult {
             Default::default(),
         )?)?;
     for url in ["ssh://case-pattern.invalid/path", "ssh://CASE-PATTERN.invalid/path"] {
-        let (cascade, _, _) = repo.config_snapshot().credential_helpers(url.try_into()?)?;
+        let (cascade, _, _) = repo.config_snapshot().credential_helpers(url.into())?;
         assert!(
             cascade.programs.is_empty(),
             "{url}: a credential section with a differently cased path does not match"
@@ -404,6 +448,35 @@ fn user_rules_only_match_urls_with_user() -> TestResult {
 }
 
 #[test]
+fn scp_like_locations_keep_ssh_credential_matching() -> TestResult {
+    let repo = remote::repo("credential-helpers");
+    let config = repo.config_snapshot();
+    let (cascade, action, _) = config.credential_helpers("user@host:/with-user".into())?;
+    let (ssh_cascade, _, _) = config.credential_helpers("ssh://user@host/with-user".into())?;
+    assert!(
+        cascade
+            .programs
+            .iter()
+            .map(|p| &p.kind)
+            .eq(ssh_cascade.programs.iter().map(|p| &p.kind)),
+        "the SCP-like location matches the same helpers as its SSH URL"
+    );
+    assert!(
+        cascade.query_user_only,
+        "an SCP-like location uses the SSH credential policy"
+    );
+    assert_eq!(
+        action
+            .context()
+            .and_then(|ctx| ctx.url.as_ref())
+            .expect("a get action with a URL"),
+        "user@host:/with-user",
+        "the action retains the transport's SCP-like URL"
+    );
+    Ok(())
+}
+
+#[test]
 fn ssh_credential_url_scheme_matching_is_case_insensitive() {
     baseline::agrees_with("ssh://host/scheme");
 }
@@ -441,9 +514,7 @@ fn empty_core_askpass_is_ignored() -> TestResult {
             remote::repo_path("empty-core-askpass"),
             gix::open::Options::isolated().strict_config(strict),
         )?;
-        let (_, _, prompt) = repo
-            .config_snapshot()
-            .credential_helpers("does-not-matter".try_into()?)?;
+        let (_, _, prompt) = repo.config_snapshot().credential_helpers("does-not-matter".into())?;
         assert!(prompt.askpass.is_none(), "an empty askpass path is always ignored");
     }
     Ok(())
@@ -461,7 +532,7 @@ fn core_askpass_interpolation_errors_are_not_ignored() -> TestResult {
         )?;
         let err = repo
             .config_snapshot()
-            .credential_helpers("does-not-matter".try_into()?)
+            .credential_helpers("does-not-matter".into())
             .err()
             .expect("the isolated repository cannot resolve the home directory");
         error_snapshots.push(gix_testtools::redact_debug_snapshot(&(err), &[]));
