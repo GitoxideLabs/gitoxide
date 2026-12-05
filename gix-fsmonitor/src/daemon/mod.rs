@@ -125,28 +125,17 @@ pub fn execute(
         Command::Run {
             idle_timeout,
             ready_file,
-        } => {
-            let handle = server::spawn(
-                context,
-                server::Options {
-                    allow_remote: options.allow_remote,
-                    idle_timeout: (idle_timeout != 0).then(|| Duration::from_secs(idle_timeout)),
-                    ..Default::default()
-                },
-            )?;
-            if let Some(path) = ready_file {
-                std::fs::write(path, format!("{}\n", std::process::id()))
-                    .or_raise(|| message("reporting filesystem monitor startup to the parent"))?;
-            }
-            // Only signal/exit observation is polled; the server's client and event loop is event-driven.
-            while !handle.is_finished() {
-                if should_interrupt() {
-                    return handle.shutdown();
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            handle.wait()
-        }
+        } => serve(
+            context,
+            server::Options {
+                allow_remote: options.allow_remote,
+                idle_timeout: (idle_timeout != 0).then(|| Duration::from_secs(idle_timeout)),
+                ..Default::default()
+            },
+            ready_file.as_deref(),
+            should_interrupt,
+            None,
+        ),
         Command::Start { idle_timeout } => start(
             &context,
             reopen_git_dir,
@@ -203,6 +192,62 @@ pub fn execute(
             out.write_all(&response).or_error()
         }
     }
+}
+
+/// Serve a worktree with application-selected server options until shutdown.
+///
+/// Write the PID to `ready_file` after native watches and IPC registration are ready,
+/// as required by the detached launcher. If `refresh_status` is supplied, the daemon
+/// accepts [status refresh requests][request_status_refresh] for this worktree.
+/// Pending requests coalesce before the callback runs. The callback runs on the
+/// calling thread and should schedule work and return promptly. The embedder
+/// controls the lifetime of that work and deduplicates requests while it is running.
+pub fn serve(
+    context: server::Context,
+    options: server::Options,
+    ready_file: Option<&Path>,
+    mut should_interrupt: impl FnMut() -> bool,
+    mut refresh_status: Option<&mut dyn FnMut()>,
+) -> Result<()> {
+    let handle = server::spawn_with_status_refresh(context, options, refresh_status.is_some())?;
+    if let Some(path) = ready_file {
+        std::fs::write(path, format!("{}\n", std::process::id()))
+            .or_raise(|| message("reporting filesystem monitor startup to the parent"))?;
+    }
+    while !handle.is_finished() {
+        if should_interrupt() {
+            return handle.shutdown();
+        }
+        if let Some(refresh_status) = refresh_status.as_deref_mut()
+            && handle.take_status_refresh_request()
+        {
+            refresh_status();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    handle.wait()
+}
+
+/// Ask a running embedded daemon to refresh its own repository status in the background.
+///
+/// `timeout` bounds the connection attempt and the request/response exchange separately.
+/// Acknowledgment queues the work without waiting for it to finish. A daemon that
+/// does not accept requests returns `false`; this never starts a daemon or changes its journal.
+pub fn request_status_refresh(endpoint: &Path, timeout: Duration) -> Result<bool> {
+    use crate::client::daemon::{Options, query};
+
+    let response = query(
+        endpoint,
+        bstr::BStr::new(ipc::REFRESH_STATUS),
+        || Err(message("no filesystem monitor is listening for status refreshes").raise()),
+        Options {
+            socket_timeout: Some(timeout),
+            connect_retries: 0,
+            max_response_size: 256,
+            ..Default::default()
+        },
+    )?;
+    Ok(response == ipc::STATUS_REFRESH_QUEUED)
 }
 
 fn query(endpoint: &Path, token: &[u8]) -> Result<Vec<u8>> {

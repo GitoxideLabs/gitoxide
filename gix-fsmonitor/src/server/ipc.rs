@@ -4,6 +4,9 @@ use gix_error::{OptionExt, Result, ResultExt, message};
 
 use super::{protocol, transport};
 
+pub(crate) const REFRESH_STATUS: &[u8] = b"gix:refresh-status";
+pub(crate) const STATUS_REFRESH_QUEUED: &[u8] = b"gix:status-refresh-queued";
+
 /// Probe `endpoint` without requesting filesystem changes or starting a server.
 /// The connection has a five-second I/O deadline. Missing endpoints and refused connections return
 /// `false`; other connection errors are reported.

@@ -165,6 +165,7 @@ impl Fixture {
                 ignore_case: false,
             },
             Default::default(),
+            false,
             move |context| {
                 Ok(Source {
                     worktree: context.worktree.clone(),

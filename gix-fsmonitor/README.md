@@ -95,7 +95,9 @@ unique cookie and consumes the complete queued batch; missing cookies,
 notification loss, or changed watch coverage require a full scan.
 
 Reported event loss, incomplete delivery fences, and tokens outside the retained
-journal history require full scans. After watch repair, the server applies the new
+journal history require full scans. History is bounded by entry count and bytes.
+Embedders can also set `server::Options::journal_max_age` to limit event age.
+After watch repair, the server applies the new
 watch generation before issuing a baseline token. Only requests with a retained
 token wait for a fence. Before issuing a reusable full-scan token on Linux, the
 server checks the watched roots and mount table. If coverage cannot be verified
@@ -103,6 +105,13 @@ within the request's fence budget, the token requires another full scan. Native
 root checks and delivery fences do not detect every silent notification gap.
 Applications that need protection against those gaps must arrange independent
 full verification.
+
+### Background status refreshes
+
+An embedded blocking daemon can register a status refresh callback with
+`daemon::serve()`. Clients call `daemon::request_status_refresh()` to queue
+a refresh for the daemon's worktree without waiting for it. Pending requests
+coalesce, and the embedding application controls how the refresh is performed.
 
 ### Explicit shutdown
 

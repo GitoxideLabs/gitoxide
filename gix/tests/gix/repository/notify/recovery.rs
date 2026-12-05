@@ -1,0 +1,239 @@
+use std::time::Instant;
+
+use gix::{
+    error::{ErrorExt, message},
+    notify::{CoverageStatus, Options, WorktreeCoverage},
+};
+use gix_error::TestResult;
+
+#[test]
+fn coverage_status_distinguishes_inactivity_retry_and_verification() -> TestResult {
+    let repo = crate::basic_repo()?;
+    let open = || gix::open_opts(repo.git_dir(), crate::restricted());
+    let mut inactive = repo.monitor(Options {
+        metadata: false,
+        worktree_coverage: None,
+        ..Options::default()
+    })?;
+    assert_eq!(
+        inactive.coverage_status(),
+        CoverageStatus::Inactive,
+        "disabled subscriptions do not need initialization"
+    );
+    assert_eq!(
+        inactive
+            .service(Instant::now(), || panic!("inactive coverage does not reopen"))
+            .coverage,
+        CoverageStatus::Inactive,
+        "the inactive outcome agrees with the monitor"
+    );
+
+    let mut monitor = repo.monitor(Options {
+        worktree_coverage: Some(WorktreeCoverage::All),
+        ..Options::default()
+    })?;
+    assert_eq!(
+        monitor.coverage_status(),
+        CoverageStatus::Updating,
+        "initial installation is not recovery from a failure"
+    );
+    let now = Instant::now();
+    let initial = monitor.service(now, open);
+    assert!(
+        initial.errors.is_empty(),
+        "initial registration succeeds: {:?}",
+        initial.errors
+    );
+    assert_eq!(
+        initial.coverage,
+        CoverageStatus::Updating,
+        "new registrations need verification"
+    );
+    let verified = monitor.service(now, open);
+    assert!(
+        verified.errors.is_empty(),
+        "verification succeeds: {:?}",
+        verified.errors
+    );
+    assert_eq!(
+        verified.coverage,
+        CoverageStatus::Healthy,
+        "verified coverage is healthy"
+    );
+
+    monitor.rescan();
+    let now = Instant::now();
+    let failed = monitor.service(now, || Err(message("deliberate discovery failure").raise()));
+    assert_eq!(failed.errors.len(), 1, "the discovery failure is reported");
+    let retry = now + monitor.options().retry_interval;
+    let recovering = CoverageStatus::Recovering { retry_at: Some(retry) };
+    assert_eq!(failed.coverage, recovering, "failure exposes its retry deadline");
+
+    let quiet = monitor.service(now, || panic!("retry is not due"));
+    assert!(quiet.errors.is_empty(), "backoff does not repeat the error");
+    assert_eq!(quiet.coverage, recovering, "quiet backoff retains recovery status");
+
+    let repaired = monitor.service(retry, open);
+    assert!(repaired.errors.is_empty(), "repair succeeds: {:?}", repaired.errors);
+    assert_eq!(
+        repaired.coverage,
+        CoverageStatus::Updating,
+        "repair still requires verification"
+    );
+
+    let verified = monitor.service(retry, open);
+    assert!(
+        verified.errors.is_empty(),
+        "repair verification succeeds: {:?}",
+        verified.errors
+    );
+    assert_eq!(
+        verified.coverage,
+        CoverageStatus::Healthy,
+        "verification certifies recovery"
+    );
+    assert_eq!(
+        monitor.coverage_status(),
+        verified.coverage,
+        "the getter agrees with the outcome"
+    );
+    Ok(())
+}
+
+#[test]
+fn shared_metadata_does_not_prevent_linked_coverage_from_becoming_healthy() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only("make_notify_worktrees.sh")?;
+    let repo = gix::open_opts(fixture.join("main"), crate::restricted())?;
+    let mut monitor = repo.monitor(Options {
+        all_worktrees: true,
+        worktree_coverage: Some(WorktreeCoverage::All),
+        ..Options::default()
+    })?;
+    let now = Instant::now();
+    let mut coverage = CoverageStatus::Updating;
+    for _ in 0..3 {
+        let outcome = monitor.service(now, || gix::open_opts(repo.git_dir(), crate::restricted()));
+        assert!(
+            outcome.errors.is_empty(),
+            "linked registration succeeds: {:?}",
+            outcome.errors
+        );
+        coverage = outcome.coverage;
+    }
+    assert_eq!(
+        monitor.other_worktrees().count(),
+        2,
+        "both linked checkouts receive coverage"
+    );
+    assert_eq!(
+        coverage,
+        CoverageStatus::Healthy,
+        "child metadata coverage is supplied by the parent"
+    );
+    assert_eq!(
+        monitor.coverage_status(),
+        coverage,
+        "the getter agrees with the outcome for linked coverage"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "status-monitor")]
+#[test]
+fn primary_git_directory_changes_retire_status_handles() -> TestResult {
+    use std::{fs, path::Path, sync::atomic::AtomicBool, time::Duration};
+
+    use gix::{
+        notify::{Outcome, PrimaryChange, RepositoryMonitor},
+        status::WorktreeStatusHandle,
+    };
+
+    fn service_until(
+        monitor: &mut RepositoryMonitor,
+        status: &mut WorktreeStatusHandle,
+        checkout: &Path,
+        done: impl Fn(&Outcome) -> bool,
+    ) -> Outcome {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let outcome = monitor.service_with_status(
+                Instant::now(),
+                || gix::open_opts(checkout, crate::restricted()),
+                [&mut *status],
+            );
+            if done(&outcome) {
+                return outcome;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected a primary repository transition, last error: {:?}",
+                outcome.errors
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    let fixture = gix_testtools::tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    let checkout = root.join("checkout");
+    fs::create_dir(&checkout)?;
+    gix::init(&checkout)?;
+    let open = || gix::open_opts(&checkout, crate::restricted());
+    let repo = open()?;
+    let dot_git = repo.git_dir().to_owned();
+    let relocated = root.join("moved.git");
+    let mut monitor = repo.monitor(Options {
+        all_worktrees: true,
+        retry_interval: Duration::from_millis(75),
+        ..Options::default()
+    })?;
+    let mut status = monitor.worktree_status(&repo, Default::default())?;
+    let interrupt = AtomicBool::new(false);
+    service_until(&mut monitor, &mut status, &checkout, |_| true);
+    status.refresh(&repo, &interrupt)?;
+    assert!(status.snapshot().is_some(), "a live checkout has a baseline");
+
+    fs::rename(&dot_git, &relocated)?;
+    let outcome = service_until(&mut monitor, &mut status, &checkout, |out| {
+        out.primary == Some(PrimaryChange::Missing)
+    });
+    assert!(outcome.changes.layout, "clients can invalidate the old layout");
+    assert!(
+        status.is_closed() && status.snapshot().is_none(),
+        "a missing checkout retires the old baseline"
+    );
+
+    fs::rename(&relocated, &dot_git)?;
+    service_until(&mut monitor, &mut status, &checkout, |out| {
+        out.primary == Some(PrimaryChange::Restored)
+    });
+    let repo = open()?;
+    let mut status = monitor.worktree_status(&repo, Default::default())?;
+    status.refresh(&repo, &interrupt)?;
+    assert!(status.snapshot().is_some(), "a restored checkout gets a fresh baseline");
+
+    fs::rename(&dot_git, &relocated)?;
+    fs::write(&dot_git, format!("gitdir: {}\n", relocated.display()))?;
+    service_until(&mut monitor, &mut status, &checkout, |out| {
+        matches!(out.primary, Some(PrimaryChange::Relocated { .. }))
+    });
+    assert_eq!(
+        monitor.layout().git_dir,
+        relocated,
+        "all-worktree monitoring follows the same checkout"
+    );
+    assert!(
+        status.is_closed(),
+        "a retargeted checkout retires the old status handle"
+    );
+
+    let repo = open()?;
+    let mut status = monitor.worktree_status(&repo, Default::default())?;
+    status.refresh(&repo, &interrupt)?;
+    fs::remove_dir_all(&relocated)?;
+    service_until(&mut monitor, &mut status, &checkout, |out| {
+        out.primary == Some(PrimaryChange::Missing)
+    });
+    assert!(status.is_closed(), "deleting the gitfile target retires status");
+    Ok(())
+}
