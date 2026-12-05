@@ -76,11 +76,13 @@ impl Repository {
         if pathspec.is_none() {
             pathspec_storage = self
                 .pathspec(
-                    true,
                     None::<&str>,
-                    false,
                     &gix_index::State::new(self.object_hash()),
                     gix_worktree::stack::state::attributes::Source::IdMapping,
+                    crate::pathspec::Options {
+                        empty_patterns_match_prefix: true,
+                        ..Default::default()
+                    },
                 )
                 .expect("Impossible for this to fail without patterns")
                 .into();
@@ -100,16 +102,9 @@ impl Repository {
                     rewrites,
                 }),
             &mut pathspec.search,
-            &mut |relative_path, case, is_dir, out| {
+            &mut |relative_path, _, is_dir, out| {
                 let stack = pathspec.stack.as_mut().expect("initialized in advance");
-                stack
-                    .set_case(case)
-                    .at_entry(
-                        relative_path,
-                        Some(crate::pathspec::is_dir_to_mode(is_dir)),
-                        &pathspec.repo.objects,
-                    )
-                    .is_ok_and(|platform| platform.matching_attributes(out))
+                stack.collect_attributes(relative_path, is_dir, &pathspec.repo.objects, out)
             },
         )?;
 

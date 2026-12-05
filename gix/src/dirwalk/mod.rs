@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use gix_dir::walk::{CollapsedEntriesEmissionMode, EmissionMode, ForDeletionMode};
+use gix_dir::walk::{CollapsedEntriesEmissionMode, EmissionMode, ForDeletionMode, IgnoredForDeletion};
 
 #[cfg(feature = "parallel")]
 use crate::Result;
@@ -58,7 +58,7 @@ pub struct Outcome<'repo> {
     pub dirwalk: gix_dir::walk::Outcome,
 }
 
-/// Options for use in the [`Repository::dirwalk()`](crate::Repository::dirwalk()) function.
+/// Traversal options shared by directory walks and status.
 ///
 /// Note that all values start out disabled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
@@ -70,6 +70,7 @@ pub struct Options {
     emit_pruned: bool,
     emit_ignored: Option<EmissionMode>,
     for_deletion: Option<ForDeletionMode>,
+    ignored_for_deletion: IgnoredForDeletion,
     emit_tracked: bool,
     emit_untracked: EmissionMode,
     emit_empty_directories: bool,

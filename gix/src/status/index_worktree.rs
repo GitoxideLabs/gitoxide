@@ -169,13 +169,14 @@ impl Repository {
         index: &gix_index::State,
         options: Option<&crate::dirwalk::Options>,
     ) -> Result<crate::Pathspec<'_>> {
-        let empty_patterns_match_prefix = options.is_some_and(|opts| opts.empty_patterns_match_prefix);
         self.pathspec(
-            empty_patterns_match_prefix,
             patterns,
-            true, /* inherit ignore case */
             index,
             crate::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
+            crate::pathspec::Options {
+                empty_patterns_match_prefix: options.is_some_and(|opts| opts.empty_patterns_match_prefix),
+                inherit_ignore_case: true,
+            },
         )
     }
 }

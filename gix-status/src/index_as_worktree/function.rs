@@ -22,7 +22,6 @@ use crate::{
         traits::{CompareBlobs, SubmoduleStatus, read_data::Stream},
         types::Options,
     },
-    is_dir_to_mode,
 };
 
 /// Calculates the changes that need to be applied to an `index` to match the state of the `worktree` and makes them
@@ -290,18 +289,16 @@ impl<'index> State<'_, 'index> {
             return None;
         }
         let path = entry.path_in(self.path_backing);
-        let is_excluded = pathspec
-            .pattern_matching_relative_path(
-                path,
-                Some(entry.mode.is_submodule()),
-                &mut |relative_path, case, is_dir, out| {
-                    self.attr_stack
-                        .set_case(case)
-                        .at_entry(relative_path, Some(is_dir_to_mode(is_dir)), objects)
-                        .is_ok_and(|platform| platform.matching_attributes(out))
-                },
-            )
-            .is_none_or(|m| m.is_excluded());
+        let is_excluded = match pathspec.pattern_matching_relative_path(
+            path,
+            Some(entry.mode.is_submodule()),
+            &mut |relative_path, _, is_dir, out| {
+                self.attr_stack.collect_attributes(relative_path, is_dir, objects, out)
+            },
+        ) {
+            Ok(matched) => matched.is_none_or(|m| m.is_excluded()),
+            Err(err) => return Some(Err(err)),
+        };
 
         if is_excluded {
             self.skipped_by_pathspec.fetch_add(1, Ordering::Relaxed);

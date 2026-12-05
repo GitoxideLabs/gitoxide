@@ -149,22 +149,12 @@ fn walk_with_directory_change(
             self.collected.emit(entry, dir_status)
         }
 
-        fn can_recurse(
-            &mut self,
-            entry: EntryRef<'_>,
-            for_deletion: Option<walk::ForDeletionMode>,
-            worktree_root_is_repository: bool,
-        ) -> bool {
+        fn can_recurse(&mut self, entry: EntryRef<'_>, default: bool) -> bool {
             if *entry.rela_path == "parent/gone" {
                 (self.change)(&self.root.join("parent/gone")).expect("the observed directory can be changed");
                 self.changed = true;
             }
-            entry.status.can_recurse(
-                entry.disk_kind,
-                entry.pathspec_match,
-                for_deletion,
-                worktree_root_is_repository,
-            )
+            default
         }
     }
 

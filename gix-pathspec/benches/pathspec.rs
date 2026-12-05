@@ -29,6 +29,7 @@ fn count_selected(search: &mut Search, paths: &[BString]) -> usize {
                 .pattern_matching_relative_path(path.as_bstr(), Some(false), &mut |_, _, _, _| {
                     unreachable!("the benchmark patterns have no attribute requirements")
                 })
+                .expect("attribute-free matching cannot fail")
                 .is_some_and(|matched| !matched.is_excluded())
         })
         .count()

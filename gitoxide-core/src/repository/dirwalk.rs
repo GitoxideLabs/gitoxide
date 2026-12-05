@@ -71,6 +71,10 @@ impl walk::Delegate for Count {
         gix::interrupt::is_triggered()
     }
 
+    fn can_recurse(&mut self, _entry: EntryRef<'_>, default: bool) -> bool {
+        default
+    }
+
     fn emit(
         &mut self,
         _entry: EntryRef<'_>,

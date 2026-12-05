@@ -131,7 +131,7 @@ pub(crate) mod function {
             let prefix_len = path.len();
             let mut buf = Vec::new();
             while let Some(entry) = entries.next() {
-                let mut last_match = None;
+                let mut resolved_attributes = false;
                 let attrs = cache
                     .as_mut()
                     .and_then(|(attrs, cache)| {
@@ -141,7 +141,8 @@ pub(crate) mod function {
                                 let is_excluded = entry.is_excluded();
                                 stats.excluded += usize::from(is_excluded);
                                 let attributes: Vec<_> = {
-                                    last_match = Some(entry.matching_attributes(attrs));
+                                    entry.matching_attributes(attrs);
+                                    resolved_attributes = true;
                                     attrs.iter().map(|m| m.assignment.to_owned()).collect()
                                 };
                                 stats.with_attributes += usize::from(!attributes.is_empty());
@@ -167,26 +168,17 @@ pub(crate) mod function {
                         entry.path(&index),
                         Some(false),
                         &mut |rela_path, _case, is_dir, out| {
-                            cache
-                                .as_mut()
-                                .map(|(attrs, cache)| {
-                                    match last_match {
-                                        // The user wants the attributes for display, so the match happened already.
-                                        Some(matched) => {
-                                            attrs.copy_into(cache.attributes_collection(), out);
-                                            matched
-                                        }
-                                        // The user doesn't want attributes, so we set the cache position on demand only
-                                        None => cache
-                                            .at_entry(rela_path, Some(is_dir_to_mode(is_dir)))
-                                            .ok()
-                                            .map(|platform| platform.matching_attributes(out))
-                                            .unwrap_or_default(),
-                                    }
-                                })
-                                .unwrap_or_default()
+                            let (attrs, cache) = cache.as_mut().expect("initialized for attribute pathspecs");
+                            if resolved_attributes {
+                                attrs.copy_into(cache.attributes_collection(), out);
+                            } else {
+                                cache
+                                    .at_entry(rela_path, Some(is_dir_to_mode(is_dir)))?
+                                    .matching_attributes(out);
+                            }
+                            Ok(())
                         },
-                    )
+                    )?
                     .is_none_or(|m| m.is_excluded());
 
                 let entry_is_submodule = entry.mode.is_submodule();
@@ -270,11 +262,13 @@ pub(crate) mod function {
     )> {
         let index = repo.index_or_load_from_head()?;
         let pathspec = repo.pathspec(
-            true,
             pathspecs,
-            false,
             &index,
             gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping.adjust_for_bare(repo.is_bare()),
+            gix::pathspec::Options {
+                empty_patterns_match_prefix: true,
+                ..Default::default()
+            },
         )?;
         let cache = attributes
             .or_else(|| {

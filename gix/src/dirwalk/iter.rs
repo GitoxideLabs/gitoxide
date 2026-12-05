@@ -174,6 +174,10 @@ impl<Interrupt: Fn() -> bool> gix_dir::walk::Delegate for Collect<Interrupt> {
         (self.interrupted)()
     }
 
+    fn can_recurse(&mut self, _entry: gix_dir::EntryRef<'_>, default: bool) -> bool {
+        default
+    }
+
     fn emit(
         &mut self,
         entry: gix_dir::EntryRef<'_>,

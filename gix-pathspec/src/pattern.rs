@@ -17,9 +17,9 @@ impl Pattern {
     /// Return the prefix-portion of the `path` of this spec, which is a *directory*.
     /// It can be empty if there is no prefix.
     ///
-    /// A prefix is effectively the CWD seen as relative to the working tree, and it's assumed to
-    /// match case-sensitively. This makes it useful for skipping over large portions of input by
-    /// directly comparing them.
+    /// A prefix is effectively the CWD seen as relative to the working tree. It is matched
+    /// literally and case-sensitively, even when the rest of the pathspec is a glob. Absolute
+    /// pathspecs supply their own path and have no such prefix.
     pub fn prefix_directory(&self) -> &BStr {
         self.path[..self.prefix_len].as_bstr()
     }
@@ -62,9 +62,7 @@ impl Pattern {
 
         let mut path = gix_path::from_bstr(self.path.as_bstr())?;
         let mut num_prefix_components = 0;
-        let mut was_absolute = false;
         if gix_path::is_absolute(path.as_ref()) {
-            was_absolute = true;
             let rela_path = match path.strip_prefix(root) {
                 Ok(path) => path,
                 Err(_) => {
@@ -93,18 +91,7 @@ impl Pattern {
 
         let assure_path_cannot_break_out_upwards = Path::new("");
         let path = match gix_path::normalize(path.as_ref().into(), assure_path_cannot_break_out_upwards) {
-            Some(path) => {
-                if was_absolute {
-                    num_prefix_components = path.components().count().saturating_sub(
-                        if self.signature.contains(MagicSignature::MUST_BE_DIR) {
-                            0
-                        } else {
-                            1
-                        },
-                    );
-                }
-                path
-            }
+            Some(path) => path,
             None => {
                 bail!(
                     validation("The path leaves the repository")

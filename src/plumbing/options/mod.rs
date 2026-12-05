@@ -1224,22 +1224,6 @@ pub mod clean {
 
     use crate::shared::CheckPathSpec;
 
-    #[derive(Default, Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
-    pub(crate) enum FindRepository {
-        All,
-        #[default]
-        NonBare,
-    }
-
-    impl From<FindRepository> for gitoxide_core::repository::clean::FindRepository {
-        fn from(value: FindRepository) -> Self {
-            match value {
-                FindRepository::All => gitoxide_core::repository::clean::FindRepository::All,
-                FindRepository::NonBare => gitoxide_core::repository::clean::FindRepository::NonBare,
-            }
-        }
-    }
-
     #[derive(Debug, clap::Parser)]
     pub struct Command {
         /// Print additional debug information to help understand decisions it made.
@@ -1257,27 +1241,16 @@ pub mod clean {
         /// Remove precious files.
         #[arg(long, short = 'p')]
         pub precious: bool,
-        /// Remove whole directories.
+        /// Remove whole directories. Implied by an explicit pathspec operand unless `--pathspec-matches-result` is set.
         #[arg(long, short = 'd')]
         pub directories: bool,
         /// Remove nested repositories, even outside ignored directories.
         #[arg(long, short = 'r')]
         pub repositories: bool,
-        /// Pathspec patterns are used to match the result of the dirwalk, not the dirwalk itself.
-        ///
-        /// Use this if there is trouble using wildcard pathspecs, which affect the directory walk
-        /// in reasonable, but often unexpected ways.
+        /// Match positive pathspecs against the directory walk's results after collapsing.
+        /// Exclusions also constrain traversal and directory contents.
         #[arg(long, short = 'm')]
         pub pathspec_matches_result: bool,
-        /// Enter ignored directories to skip repositories contained within.
-        ///
-        /// This identifies and avoids deleting separate repositories that are nested inside
-        /// ignored directories eligible for removal.
-        #[arg(long)]
-        pub skip_hidden_repositories: Option<FindRepository>,
-        /// What kind of repositories to find inside of untracked directories.
-        #[arg(long, default_value = "non-bare")]
-        pub find_untracked_repositories: FindRepository,
         /// The git path specifications to list attributes for, or unset to read from stdin one per line.
         #[clap(value_parser = CheckPathSpec)]
         pub pathspec: Vec<BString>,

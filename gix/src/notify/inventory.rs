@@ -263,18 +263,10 @@ impl gix_dir::walk::Delegate for Directories {
         }
     }
 
-    fn can_recurse(
-        &mut self,
-        entry: gix_dir::EntryRef<'_>,
-        deletion: Option<gix_dir::walk::ForDeletionMode>,
-        root_is_repo: bool,
-    ) -> bool {
+    fn can_recurse(&mut self, entry: gix_dir::EntryRef<'_>, recurse: bool) -> bool {
         if self.error.is_some() {
             return false;
         }
-        let recurse = entry
-            .status
-            .can_recurse(entry.disk_kind, entry.pathspec_match, deletion, root_is_repo);
         let repository_sentinel = !entry.rela_path.is_empty()
             && entry.disk_kind == Some(gix_dir::entry::Kind::Repository)
             && matches!(
@@ -376,7 +368,7 @@ pub(super) fn worktree_directories_reusing(
             index,
             ignore_case_index_lookup: lookup.as_ref(),
             pathspec: &mut pathspec,
-            pathspec_attributes: &mut |_, _, _, _| false,
+            pathspec_attributes: &mut |_, _, _, _| Ok(()),
             excludes: Some(&mut excludes.inner),
             objects: &repo.objects,
             explicit_traversal_root: Some(root),

@@ -13,6 +13,10 @@ impl walk::Delegate for Discard {
         false
     }
 
+    fn can_recurse(&mut self, _entry: EntryRef<'_>, default: bool) -> bool {
+        default
+    }
+
     fn emit(&mut self, _entry: EntryRef<'_>, _collapsed_directory_status: Option<Status>) -> walk::Action {
         ControlFlow::Continue(())
     }

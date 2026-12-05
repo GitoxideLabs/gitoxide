@@ -1,12 +1,5 @@
 use crate::OutputFormat;
 
-#[derive(Default, Copy, Clone)]
-pub enum FindRepository {
-    #[default]
-    NonBare,
-    All,
-}
-
 pub struct Options {
     pub debug: bool,
     pub format: OutputFormat,
@@ -16,28 +9,22 @@ pub struct Options {
     pub directories: bool,
     pub repositories: bool,
     pub pathspec_matches_result: bool,
-    pub skip_hidden_repositories: Option<FindRepository>,
-    pub find_untracked_repositories: FindRepository,
 }
 pub(crate) mod function {
     use std::{borrow::Cow, path::Path};
 
     use gix::{
-        Result,
-        bstr::{BString, ByteSlice},
+        Pathspec, Result,
+        bstr::BString,
         dir::{
             EntryRef,
-            entry::{Kind, Status},
-            walk,
-            walk::{EmissionMode::CollapseDirectory, ForDeletionMode::*},
+            entry::{Kind, PathspecMatch, Status},
+            walk::{self, EmissionMode, ForDeletionMode, IgnoredForDeletion},
         },
         error::{ResultExt, bail, unsupported},
     };
 
-    use crate::{
-        OutputFormat,
-        repository::clean::{FindRepository, Options},
-    };
+    use crate::{OutputFormat, repository::clean::Options};
 
     pub fn clean(
         repo: gix::Repository,
@@ -52,8 +39,6 @@ pub(crate) mod function {
             precious,
             directories,
             repositories,
-            skip_hidden_repositories,
-            find_untracked_repositories,
             pathspec_matches_result,
         }: Options,
     ) -> Result<()> {
@@ -65,50 +50,56 @@ pub(crate) mod function {
         };
 
         let index = repo.index_or_empty()?;
-        let pathspec_for_dirwalk = !pathspec_matches_result;
-        let has_patterns = !patterns.is_empty();
-        let mut collect = InterruptibleCollect::default();
-        let collapse_directories = CollapseDirectory;
+        let directories = directories || !pathspec_matches_result && !patterns.is_empty();
+        let has_pathspec_filter = patterns.iter().any(|pattern| !pattern.is_empty() && pattern != ":");
+        let mut collect = InterruptibleCollect {
+            skip_untracked_directories: !directories && !has_pathspec_filter,
+            ..Default::default()
+        };
+        // Don't let a directory we'll skip hide files matched by a result pathspec.
+        let emission = if directories || !has_pathspec_filter {
+            EmissionMode::CollapseDirectory
+        } else {
+            EmissionMode::Matching
+        };
         let options = repo
             .dirwalk_options()?
             .emit_pruned(true)
-            .for_deletion(if (ignored || precious) && directories {
-                match skip_hidden_repositories {
-                    Some(FindRepository::NonBare) => Some(FindNonBareRepositoriesInIgnoredDirectories),
-                    Some(FindRepository::All) => Some(FindRepositoriesInIgnoredDirectories),
-                    None => Some(Default::default()),
-                }
-            } else {
-                Some(Default::default())
+            .for_deletion(Some(ForDeletionMode::IgnoredDirectoriesCanHideNestedRepositories))
+            .ignored_for_deletion(match (ignored, precious) {
+                (true, true) => IgnoredForDeletion::All,
+                (true, false) => IgnoredForDeletion::Expendable,
+                (false, true) => IgnoredForDeletion::Precious,
+                (false, false) => IgnoredForDeletion::None,
             })
-            .classify_untracked_bare_repositories(matches!(find_untracked_repositories, FindRepository::All))
-            .emit_untracked(collapse_directories)
-            .emit_ignored(Some(collapse_directories))
+            .emit_untracked(emission)
+            .emit_ignored(Some(emission))
             .empty_patterns_match_prefix(true)
             .emit_empty_directories(true);
-        repo.dirwalk(
-            &index,
-            if pathspec_for_dirwalk {
-                patterns.clone()
-            } else {
-                Vec::new()
-            },
-            options,
-            &mut collect,
-        )?;
+        let prefix = repo.prefix()?;
+        if pathspec_matches_result {
+            let pathspec = repo.pathspec(
+                patterns,
+                &index,
+                gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
+                gix::pathspec::Options {
+                    empty_patterns_match_prefix: true,
+                    inherit_ignore_case: true,
+                },
+            )?;
+            // Exclusions must prevent collapse, not just filter out individual results.
+            let search = pathspec.search().exclusions_for_result_traversal(prefix, workdir)?;
+            collect.result_pathspec = Some(pathspec);
+            let walk = repo.dirwalk_with_search(&index, search, options, &mut collect);
+            if let Some(err) = collect.error.take() {
+                return Err(err);
+            }
+            walk?;
+        } else {
+            repo.dirwalk(&index, patterns, options, &mut collect)?;
+        }
 
-        let mut pathspec = pathspec_matches_result
-            .then(|| {
-                repo.pathspec(
-                    true,
-                    patterns,
-                    true,
-                    &index,
-                    gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
-                )
-            })
-            .transpose()?;
-        let prefix = repo.prefix()?.unwrap_or(Path::new(""));
+        let prefix = prefix.unwrap_or(Path::new(""));
         let entries = collect.inner.into_entries_by_path();
         let mut entries_to_clean = 0;
         let mut skipped_directories = 0;
@@ -116,9 +107,7 @@ pub(crate) mod function {
         let mut skipped_precious = 0;
         let mut skipped_repositories = 0;
         let mut pruned_entries = 0;
-        let mut saw_ignored_directory = false;
-        let mut saw_untracked_directory = false;
-        for (mut entry, dir_status) in entries.into_iter() {
+        for (entry, dir_status) in entries.into_iter() {
             if dir_status.is_some() {
                 if debug {
                     writeln!(
@@ -131,14 +120,7 @@ pub(crate) mod function {
                 continue;
             }
 
-            let pathspec_includes_entry = match pathspec.as_mut() {
-                None => entry
-                    .pathspec_match
-                    .is_some_and(|m| m != gix::dir::entry::PathspecMatch::Excluded),
-                Some(pathspec) => pathspec
-                    .pattern_matching_relative_path(entry.rela_path.as_bstr(), entry.disk_kind.map(|k| k.is_dir()))
-                    .is_some_and(|m| !m.is_excluded()),
-            };
+            let pathspec_includes_entry = entry.pathspec_match.is_some_and(|m| m != PathspecMatch::Excluded);
             pruned_entries += usize::from(!pathspec_includes_entry);
             if !pathspec_includes_entry && debug {
                 writeln!(err, "DBG: prune \"{}\"", entry.rela_path).ok();
@@ -164,14 +146,7 @@ pub(crate) mod function {
                 }
                 Status::Untracked => true,
             };
-            if entry.disk_kind.is_none() {
-                entry.disk_kind = workdir
-                    .join(gix::path::from_bstr(entry.rela_path.as_bstr())?)
-                    .symlink_metadata()
-                    .ok()
-                    .map(|e| e.file_type().into());
-            }
-            let Some(mut disk_kind) = entry.disk_kind else {
+            let Some(disk_kind) = entry.disk_kind else {
                 if debug {
                     writeln!(err, "DBG: ignoring unreadable entry at \"{}\" ", entry.rela_path).ok();
                 }
@@ -182,20 +157,6 @@ pub(crate) mod function {
                     writeln!(err, "DBG: prune \"{}\" as -x or -p is missing", entry.rela_path).ok();
                 }
                 continue;
-            }
-
-            if disk_kind == gix::dir::entry::Kind::Directory
-                && gix::discover::is_git(&workdir.join(gix::path::from_bstr(entry.rela_path.as_bstr())?)).is_ok()
-            {
-                if debug {
-                    writeln!(
-                        err,
-                        "DBG: upgraded directory \"{}\" to bare repository",
-                        entry.rela_path
-                    )
-                    .ok();
-                }
-                disk_kind = gix::dir::entry::Kind::Repository;
             }
 
             match disk_kind {
@@ -226,14 +187,8 @@ pub(crate) mod function {
                 }
             }
 
-            let is_ignored = matches!(entry.status, gix::dir::entry::Status::Ignored(_));
             let entry_path = gix::path::from_bstr(entry.rela_path)?;
             let display_path = gix::path::relativize_with_prefix(&entry_path, prefix);
-            if disk_kind == gix::dir::entry::Kind::Directory {
-                saw_ignored_directory |= is_ignored;
-                saw_untracked_directory |= entry.status == gix::dir::entry::Status::Untracked;
-            }
-
             if gix::interrupt::is_triggered() {
                 execute = false;
             }
@@ -327,7 +282,7 @@ pub(crate) mod function {
                     entries = plural("entry", "entries", skipped_precious)
                 )
             }));
-            messages.extend((pruned_entries > 0 && has_patterns).then(|| {
+            messages.extend((pruned_entries > 0 && has_pathspec_filter).then(|| {
                 format!(
                     "try to adjust your pathspec to reveal some of the {pruned_entries} pruned {entries} - show with --debug",
                     entries = plural("entry", "entries", pruned_entries)
@@ -341,34 +296,9 @@ pub(crate) mod function {
             };
             let wrap_in_parens = |msg: String| if msg.is_empty() { msg } else { format!(" ({msg})") };
             if entries_to_clean > 0 {
-                let mut wrote_nl = false;
                 let msg = make_msg();
-                let mut msg = if msg.is_empty() { None } else { Some(msg) };
-                if saw_ignored_directory && skip_hidden_repositories.is_none() {
-                    writeln!(err).ok();
-                    wrote_nl = true;
-                    writeln!(
-                        err,
-                        "WARNING: would remove repositories hidden inside ignored directories - use --skip-hidden-repositories to skip{}",
-                        wrap_in_parens(msg.take().unwrap_or_default())
-                    ).or_error()?;
-                }
-                if saw_untracked_directory && matches!(find_untracked_repositories, FindRepository::NonBare) {
-                    if !wrote_nl {
-                        writeln!(err).ok();
-                        wrote_nl = true;
-                    }
-                    writeln!(
-                        err,
-                        "WARNING: would remove repositories hidden inside untracked directories - use --find-untracked-repositories to find{}",
-                        wrap_in_parens(msg.take().unwrap_or_default())
-                    ).or_error()?;
-                }
-                if let Some(msg) = msg.take() {
-                    if !wrote_nl {
-                        writeln!(err).ok();
-                    }
-                    writeln!(err, "{msg}").ok();
+                if !msg.is_empty() {
+                    writeln!(err, "\n{msg}").ok();
                 }
             } else {
                 writeln!(err, "Nothing to clean{}", wrap_in_parens(make_msg())).or_error()?;
@@ -385,16 +315,43 @@ pub(crate) mod function {
     }
 
     #[derive(Default)]
-    struct InterruptibleCollect {
+    struct InterruptibleCollect<'repo> {
         inner: gix::dir::walk::delegate::Collect,
+        skip_untracked_directories: bool,
+        result_pathspec: Option<Pathspec<'repo>>,
+        error: Option<gix::Error>,
     }
 
-    impl gix::dir::walk::Delegate for InterruptibleCollect {
+    impl gix::dir::walk::Delegate for InterruptibleCollect<'_> {
+        fn can_recurse(&mut self, entry: EntryRef<'_>, default: bool) -> bool {
+            // Without `-d` or a pathspec, `git clean` still looks for untracked files in
+            // tracked directories, but does not descend into untracked or ignored directories.
+            // Exempt the worktree root (empty relative path), which need not be tracked.
+            if self.skip_untracked_directories && !entry.rela_path.is_empty() && entry.status != Status::Tracked {
+                return false;
+            }
+            default
+        }
+
         fn should_interrupt(&self) -> bool {
             gix::interrupt::is_triggered()
         }
 
-        fn emit(&mut self, entry: EntryRef<'_>, collapsed_directory_status: Option<Status>) -> walk::Action {
+        fn emit(&mut self, mut entry: EntryRef<'_>, collapsed_directory_status: Option<Status>) -> walk::Action {
+            if let Some(pathspec) = &mut self.result_pathspec
+                && !entry.status.is_pruned()
+                && entry.pathspec_match.is_some_and(|m| m != PathspecMatch::Excluded)
+            {
+                match pathspec
+                    .pattern_matching_relative_path(entry.rela_path.as_ref(), entry.disk_kind.map(|kind| kind.is_dir()))
+                {
+                    Ok(matched) => entry.pathspec_match = matched.map(Into::into),
+                    Err(err) => {
+                        self.error = Some(err);
+                        return std::ops::ControlFlow::Break(());
+                    }
+                }
+            }
             self.inner.emit(entry, collapsed_directory_status)
         }
     }

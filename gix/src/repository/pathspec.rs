@@ -5,28 +5,25 @@ use crate::{AttributeStack, Pathspec, Repository, Result, bstr::BStr, config::ca
 
 impl Repository {
     /// Create a new pathspec abstraction that allows to conduct searches using `patterns`.
-    /// `inherit_ignore_case` should be `true` if `patterns` will match against files on disk, or `false` otherwise, for more natural matching
-    /// (but also note that `git` does not do that).
-    /// `index` may be needed to load attributes which is required only if `patterns` refer to attributes via `:(attr:…)` syntax.
-    /// In the same vein, `attributes_source` affects where `.gitattributes` files are read from if pathspecs need to match against attributes.
-    /// If `empty_patterns_match_prefix` is `true`, then even empty patterns will match only what's inside of the prefix. Otherwise
-    /// they will match everything.
-    ///
-    /// It will be initialized exactly how it would, and attribute matching will be conducted by reading the worktree first if available.
-    /// If that is not desirable, consider calling [`Pathspec::new()`] directly.
+    /// `index` and `attributes_source` are used to load attributes when `patterns` refer to them via `:(attr:…)` syntax.
+    /// Call [`Pathspec::new()`] for direct control over attribute loading.
     #[doc(alias = "Pathspec", alias = "git2")]
     pub fn pathspec(
         &self,
-        empty_patterns_match_prefix: bool,
         patterns: impl IntoIterator<Item = impl AsRef<BStr>>,
-        inherit_ignore_case: bool,
         index: &gix_index::State,
         attributes_source: gix_worktree::stack::state::attributes::Source,
+        options: crate::pathspec::Options,
     ) -> Result<Pathspec<'_>> {
-        Pathspec::new(self, empty_patterns_match_prefix, patterns, inherit_ignore_case, || {
-            self.attributes_only(index, attributes_source)
-                .map(AttributeStack::detach)
-        })
+        Pathspec::new(
+            self,
+            patterns,
+            || {
+                self.attributes_only(index, attributes_source)
+                    .map(AttributeStack::detach)
+            },
+            options,
+        )
     }
 
     /// Return default settings that are required when [parsing pathspecs](gix_pathspec::parse()) by hand.

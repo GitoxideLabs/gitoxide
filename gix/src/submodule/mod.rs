@@ -13,7 +13,6 @@ pub use gix_submodule::*;
 use crate::{
     Repository, Result, Submodule,
     bstr::{BStr, BString, ByteVec},
-    is_dir_to_mode,
     open::RelatedRepositoryKind,
     worktree::IndexPersistedOrInMemory,
 };
@@ -219,11 +218,8 @@ impl Submodule<'_> {
             platform,
             attributes,
         } = &mut *self.state.active_state_mut()?;
-        let is_active = platform.is_active(config, self.name.as_ref(), &mut |relative_path, case, is_dir, out| {
-            attributes
-                .set_case(case)
-                .at_entry(relative_path, Some(is_dir_to_mode(is_dir)), &self.state.repo().objects)
-                .is_ok_and(|platform| platform.matching_attributes(out))
+        let is_active = platform.is_active(config, self.name.as_ref(), &mut |relative_path, _, is_dir, out| {
+            attributes.collect_attributes(relative_path, is_dir, &self.state.repo().objects, out)
         })?;
         Ok(is_active)
     }

@@ -1,8 +1,8 @@
 use crate::error::{ResultExt, message};
 use crate::{
-    Error, Repository, Result,
+    Error, Pathspec, Repository, Result,
     bstr::{BStr, BString},
-    dirwalk, is_dir_to_mode,
+    dirwalk,
     worktree::IndexPersistedOrInMemory,
 };
 
@@ -36,6 +36,66 @@ impl Repository {
         options: dirwalk::Options,
         delegate: &mut dyn gix_dir::walk::Delegate,
     ) -> Result<dirwalk::Outcome<'_>> {
+        self.dirwalk_inner(
+            index,
+            || {
+                self.pathspec(
+                    patterns,
+                    index,
+                    crate::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
+                    crate::pathspec::Options {
+                        empty_patterns_match_prefix: options.empty_patterns_match_prefix,
+                        inherit_ignore_case: true,
+                    },
+                )
+            },
+            options,
+            delegate,
+        )
+    }
+
+    /// Like [`Self::dirwalk()`], but use an already prepared pathspec search for traversal.
+    /// The caller is responsible for normalizing the search relative to this repository and choosing
+    /// its matching scope. Attribute requirements use the same sources as in [`Self::dirwalk()`].
+    pub fn dirwalk_with_search(
+        &self,
+        index: &gix_index::State,
+        search: gix_pathspec::Search,
+        options: dirwalk::Options,
+        delegate: &mut dyn gix_dir::walk::Delegate,
+    ) -> Result<dirwalk::Outcome<'_>> {
+        self.dirwalk_inner(
+            index,
+            || {
+                let stack = search
+                    .patterns()
+                    .any(|pattern| !pattern.attributes.is_empty())
+                    .then(|| {
+                        self.attributes_only(
+                            index,
+                            crate::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
+                        )
+                        .map(crate::AttributeStack::detach)
+                    })
+                    .transpose()?;
+                Ok(Pathspec {
+                    search,
+                    stack,
+                    repo: self,
+                })
+            },
+            options,
+            delegate,
+        )
+    }
+
+    fn dirwalk_inner<'repo>(
+        &'repo self,
+        index: &gix_index::State,
+        make_pathspec: impl FnOnce() -> Result<Pathspec<'repo>>,
+        options: dirwalk::Options,
+        delegate: &mut dyn gix_dir::walk::Delegate,
+    ) -> Result<dirwalk::Outcome<'repo>> {
         let _span = gix_trace::coarse!("gix::dirwalk");
         let workdir = self
             .workdir()
@@ -45,13 +105,7 @@ impl Repository {
             None,
             crate::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
         )?;
-        let mut pathspec = self.pathspec(
-            options.empty_patterns_match_prefix, /* empty patterns match prefix */
-            patterns,
-            true, /* inherit ignore case */
-            index,
-            crate::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
-        )?;
+        let mut pathspec = make_pathspec()?;
 
         let git_dir_realpath =
             crate::path::realpath_opts(self.git_dir(), self.current_dir(), crate::path::realpath::MAX_SYMLINKS)?;
@@ -88,15 +142,12 @@ impl Repository {
                 index,
                 ignore_case_index_lookup: accelerate_lookup.as_ref(),
                 pathspec: &mut pathspec.search,
-                pathspec_attributes: &mut |relative_path, case, is_dir, out| {
+                pathspec_attributes: &mut |relative_path, _, is_dir, out| {
                     let stack = pathspec
                         .stack
                         .as_mut()
                         .expect("can only be called if attributes are used in patterns");
-                    stack
-                        .set_case(case)
-                        .at_entry(relative_path, Some(is_dir_to_mode(is_dir)), &self.objects)
-                        .is_ok_and(|platform| platform.matching_attributes(out))
+                    stack.collect_attributes(relative_path, is_dir, &self.objects, out)
                 },
                 excludes: Some(&mut excludes.inner),
                 objects: &self.objects,

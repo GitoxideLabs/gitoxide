@@ -236,7 +236,8 @@ pub mod pathspec {
         /// Configure pathspecs `patterns` to be matched against, with pathspec attributes read from the worktree and then from the index
         /// if needed.
         ///
-        /// Note that the `empty_patterns_match_prefix` flag of the [parent method](crate::Repository::pathspec()) defaults to `true`.
+        /// Empty, nil (`:`), and exclusion-only pathspecs implicitly include paths only under the
+        /// [repository prefix](crate::Repository::prefix).
         ///
         /// ### Deviation
         ///
@@ -256,11 +257,13 @@ pub mod pathspec {
                 )?
                 .unwrap_or(gitoxide::Pathspec::INHERIT_IGNORE_CASE_DEFAULT);
             self.parent.pathspec(
-                true, /* empty patterns match prefix */
                 patterns,
-                inherit_ignore_case,
                 &index,
                 gix_worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
+                crate::pathspec::Options {
+                    empty_patterns_match_prefix: true,
+                    inherit_ignore_case,
+                },
             )
         }
     }

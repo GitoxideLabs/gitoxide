@@ -55,7 +55,7 @@ fn empty_to_new_tree_without_rename_tracking() -> TestResult {
             |_change| Err(gix_error::message("custom error").raise()),
             None::<gix_diff::index::RewriteOptions<'_, gix_odb::Handle>>,
             &mut pathspec,
-            &mut |_, _, _, _| true,
+            &mut |_, _, _, _| Ok(()),
         )
         .unwrap_err();
         insta::assert_debug_snapshot!(err, "index diff retains both callback context and the callback's error", @"
@@ -1321,7 +1321,7 @@ fn sparse_indices_are_invalid_diff_input() -> gix_error::TestResult {
             |_| panic!("sparse indices must be rejected before emitting changes"),
             None::<gix_diff::index::RewriteOptions<'_, gix_object::find::Never>>,
             &mut pathspec,
-            &mut |_, _, _, _| false,
+            &mut |_, _, _, _| Ok(()),
         )
         .expect_err("both sides of an index diff must be non-sparse");
         assert!(err.is_validation(), "sparse indices must be expanded before diffing");
@@ -1418,7 +1418,7 @@ fn unmerged_entries_and_intent_to_add() -> TestResult {
         |_| panic!("unmerged left-hand entries must be rejected before emitting changes"),
         None::<gix_diff::index::RewriteOptions<'_, gix_object::find::Never>>,
         &mut pathspec,
-        &mut |_, _, _, _| false,
+        &mut |_, _, _, _| Ok(()),
     )
     .expect_err("unmerged entries are allowed only in the right-hand index");
     assert!(
@@ -1528,7 +1528,7 @@ mod util {
                 find: &odb,
             }),
             &mut pathspecs,
-            &mut |_, _, _, _| false,
+            &mut |_, _, _, _| Ok(()),
         )?;
         Ok((out, rewrites_info))
     }

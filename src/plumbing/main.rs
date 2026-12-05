@@ -337,8 +337,6 @@ pub fn main() -> Result<()> {
             pathspec,
             repositories,
             pathspec_matches_result,
-            skip_hidden_repositories,
-            find_untracked_repositories,
         }) => prepare_and_run("clean", verbose, None, move |_progress, out, err| {
             core::repository::clean(
                 repository(Mode::Lenient)?,
@@ -354,8 +352,6 @@ pub fn main() -> Result<()> {
                     directories,
                     repositories,
                     pathspec_matches_result,
-                    skip_hidden_repositories: skip_hidden_repositories.map(Into::into),
-                    find_untracked_repositories: find_untracked_repositories.into(),
                 },
             )
         }),
