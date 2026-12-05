@@ -186,9 +186,13 @@ pub fn path(
         out.property = entry::Property::DotGit.into();
         return Ok(out);
     }
-    let pathspec_could_match = ctx
-        .pathspec
-        .can_match_relative_path(rela_path.as_bstr(), disk_kind.map(|ft| ft.is_dir()));
+    // A pathspec that consists only of exclusions selects everything it doesn't exclude, so it can't rule out
+    // entries. Deletion walks treat such pathspecs differently, which is a separate issue and not touched here.
+    let only_excludes = for_deletion.is_none() && pathspec_is_only_excludes(ctx);
+    let pathspec_could_match = only_excludes
+        || ctx
+            .pathspec
+            .can_match_relative_path(rela_path.as_bstr(), disk_kind.map(|ft| ft.is_dir()));
     if !pathspec_could_match {
         return Ok(out.with_status(entry::Status::Pruned));
     }
@@ -319,10 +323,17 @@ pub fn path(
 
     if kind.is_some_and(|ft| ft.is_dir()) {
         kind = maybe_upgrade_to_repository(kind, classify_untracked_bare_repositories);
-    } else if out.pathspec_match.is_none() {
+    } else if out.pathspec_match.is_none() && !only_excludes {
         status = entry::Status::Pruned;
     }
     Ok(out.with_status(status).with_kind(kind, index_kind))
+}
+
+/// Return `true` if there are pathspecs, but all of them are exclusions, which then select everything
+/// they don't exclude instead of restricting the walk.
+pub(crate) fn pathspec_is_only_excludes(ctx: &Context<'_>) -> bool {
+    let mut patterns = ctx.pathspec.patterns();
+    patterns.len() != 0 && patterns.all(|p| p.is_excluded())
 }
 
 pub fn maybe_upgrade_to_repository(

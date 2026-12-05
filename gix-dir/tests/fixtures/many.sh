@@ -554,3 +554,23 @@ git init untracked-parent-with-ignored-only-subdir
   echo "q" > d/sub/q.log
   git status --porcelain -unormal > .git/baseline-status
 )
+
+git init pathspec-collapse
+(cd pathspec-collapse
+  echo "a" > a.txt
+  git add a.txt
+  git commit -m "init"
+  mkdir -p d/sub2 only logs
+  echo "c" > c.log
+  echo "f" > d/f.log
+  echo "u" > d/u.txt
+  echo "g" > d/sub2/g.log
+  echo "o" > only/o.log
+  echo "one" > logs/one.txt
+  echo "lt" > logs.txt
+  for spec in "*.log" "d/*" "d/*.log" "only/*.log" ":(glob)d/*.log" "d/s*" ":(exclude)*.log" "d" "d/" "d/**" "d/f*" "d/**/*.log" ":(glob)*.log" ":(glob)**/*.log" ":(icase)D/*.LOG" ":(literal)d/f.log" ":(literal)*.log" "logs*" "logs" "only" "only/*" ":(top)*.log" "*" "*/" "*/*" "**/*.log" "d/f.log"; do
+    slug=$(printf '%s' "$spec" | tr -c 'a-zA-Z0-9' '_')
+    git status --porcelain -unormal -- "$spec" > ".git/baseline-status-$slug"
+    git clean -nd -- "$spec" > ".git/baseline-clean-$slug"
+  done
+)

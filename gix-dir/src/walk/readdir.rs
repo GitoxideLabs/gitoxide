@@ -433,12 +433,18 @@ impl Mark {
         if !self.may_collapse || dir_info.status == Status::Tracked {
             return Ok(None);
         }
+        // Deletion walks treat exclusion-only pathspecs differently, which is a separate issue and not touched here.
+        let only_excludes = opts.for_deletion.is_none() && classify::pathspec_is_only_excludes(ctx);
         let (mut expendable, mut precious, mut untracked, mut empty_untracked, mut entries, mut matching_entries) =
             (0, 0, 0, 0, 0, 0);
         let mut all_empty = true;
         let hide_empty_ignored = opts.hide_empty_ignored_directories();
         for held in &state.on_hold[self.start_index..] {
             let entry = &held.entry;
+            if only_excludes && entry.pathspec_match == Some(PathspecMatch::Excluded) {
+                // Excluded entries aren't selected at all, and thus can't keep the directory from collapsing.
+                continue;
+            }
             entries += 1;
             // Collapsed status can count an ignored repository as a single entry.
             if entry.disk_kind == Some(entry::Kind::Repository)
@@ -512,7 +518,14 @@ impl Mark {
             _ => return Ok(None),
         };
 
-        if !ctx.pathspec.directory_matches_prefix(dir_rela_path, false) {
+        // Git only collapses a directory that the pathspec covers as a whole, and descends into one that merely
+        // contains matching entries to list them instead. Ignored directories are collapsed by their ignore
+        // status, which is a separate decision that this doesn't touch.
+        if dir_status == Status::Untracked && !pathspec_covers_directory(ctx, dir_rela_path) {
+            return Ok(None);
+        }
+
+        if !only_excludes && !ctx.pathspec.directory_matches_prefix(dir_rela_path, false) {
             return Ok(None);
         }
 
@@ -527,6 +540,20 @@ impl Mark {
                 // affects proper folding.
                 filter_dir_pathspec(dir_info.pathspec_match)
             });
+
+        // An exclusion-only pathspec selects everything it doesn't exclude, so a collapsed directory is part of
+        // the result unless it is excluded itself, and must not be dropped for having no positive match.
+        let dir_pathspec_match = if only_excludes {
+            match ctx
+                .pathspec
+                .pattern_matching_relative_path(dir_rela_path, Some(true), ctx.pathspec_attributes)
+            {
+                Some(m) if m.is_excluded() => Some(PathspecMatch::Excluded),
+                _ => Some(PathspecMatch::Always),
+            }
+        } else {
+            dir_pathspec_match
+        };
 
         let collapse_as_empty =
             (dir_status == Status::Untracked && empty_untracked_collapse) || (all_empty && hide_empty_ignored);
@@ -585,6 +612,34 @@ impl Mark {
         );
         Ok(Some(action))
     }
+}
+
+/// Return `true` if `dir_rela_path` is covered as a whole by the pathspec, a precondition for collapsing it
+/// into a single entry.
+///
+/// Git descends into a directory that the pathspec only partially matches and lists the entries that do match,
+/// so a directory that merely *contains* matching entries must not be collapsed. A pathspec consisting only of
+/// exclusions doesn't restrict the directory at all, but selects everything it doesn't exclude.
+fn pathspec_covers_directory(ctx: &mut Context<'_>, dir_rela_path: &BStr) -> bool {
+    if ctx.pathspec.patterns().len() == 0 || classify::pathspec_is_only_excludes(ctx) {
+        return true;
+    }
+
+    if ctx
+        .pathspec
+        .pattern_matching_relative_path(dir_rela_path, Some(true), ctx.pathspec_attributes)
+        .is_some_and(|m| !m.is_excluded())
+    {
+        return true;
+    }
+
+    // A directory is also covered when the pathspec matches it only in its form with a trailing slash,
+    // like `d/*` matching `d/`.
+    let mut as_directory = BString::from(dir_rela_path.as_bytes());
+    as_directory.push(b'/');
+    ctx.pathspec
+        .pattern_matching_relative_path(as_directory.as_bstr(), Some(true), ctx.pathspec_attributes)
+        .is_some_and(|m| !m.is_excluded())
 }
 
 fn filter_dir_pathspec(current: Option<PathspecMatch>) -> Option<PathspecMatch> {

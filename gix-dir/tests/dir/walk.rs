@@ -2351,11 +2351,10 @@ fn nested_ignored_dirs_for_deletion_nonmatching_wildcard_spec() -> TestResult {
             entry_nomatch(".gitignore", Pruned, File),
             entry_nomatch("bare/HEAD", Pruned, File),
             entry_nomatch("bare/info/exclude", Pruned, File),
-            entry_nomatch("bare/objects", Untracked, Directory),
-            entry_nomatch("bare/refs", Untracked, Directory),
             entry_nomatch("dir", Ignored(Expendable), Directory),
         ],
-        "it's possible to observe pruned entries like before"
+        "it's possible to observe pruned entries like before, but a pathspec that matches nothing doesn't fold \
+         the directories inside the bare repository, which nothing in it matches either"
     );
     Ok(())
 }
@@ -5726,5 +5725,274 @@ fn untracked_parent_with_ignored_only_subdir_contents_collapses() -> TestResult 
         [entry("d", Untracked, Directory)],
         "ignored-only contents of a subdirectory don't stop the parent from collapsing"
     );
+    Ok(())
+}
+
+/// An exclusion-only pathspec selects everything it doesn't exclude, so a directory whose untracked entries
+/// are all excluded still has to be found, and the one that contains a selected entry collapses like Git's.
+///
+/// Note that the deletion walk for such a pathspec still deviates: Git removes `d/` and `only/` as a whole,
+/// while the walk lists `d/u.txt` and skips the directory that only contains excluded entries. That is a
+/// different issue in deletion-mode pathspec handling and is not addressed here.
+#[test]
+fn pathspec_exclude_only_collapse_matches_git() -> TestResult {
+    let root = fixture("pathspec-collapse");
+    let spec = ":(exclude)*.log";
+    assert_eq!(
+        std::fs::read_to_string(root.join(".git/baseline-status-__exclude___log"))?,
+        "?? d/\n?? logs.txt\n?? logs/\n",
+        "Git shows the directory that contains a selected entry, and drops the one that only has excluded ones"
+    );
+    let ((_out, _root), entries) = collect_filtered(
+        &root,
+        None,
+        |keep, ctx| {
+            walk(
+                &root,
+                ctx,
+                walk::Options {
+                    emit_untracked: CollapseDirectory,
+                    ..options()
+                },
+                keep,
+            )
+        },
+        Some(spec),
+    );
+    let mut actual: Vec<String> = entries
+        .iter()
+        .map(|(e, _)| e.rela_path.to_string().trim_end_matches('/').to_owned())
+        .collect();
+    actual.sort();
+    assert_eq!(
+        actual,
+        ["d", "logs", "logs.txt"],
+        "excluded entries neither select their directory nor keep a selected one from collapsing"
+    );
+    Ok(())
+}
+
+#[test]
+fn pathspec_collapse_matches_git() -> TestResult {
+    let root = fixture("pathspec-collapse");
+    // Recorded from Git 2.34.1 on this exact fixture, with
+    // `git status --porcelain -unormal -- <spec>` and `git clean -nd -- <spec>`.
+    // Each case is (pathspec, status paths, clean paths). The same data is stored verbatim in the
+    // fixture's `.git/baseline-*` files and checked first, so drift on either side is caught. A case without
+    // clean paths is one where the deletion walk is known to deviate, and the status walk is what is asserted.
+    let cases: &[(&str, &[&str], Option<&[&str]>)] = &[
+        (
+            "*.log",
+            &["c.log", "d/f.log", "d/sub2/g.log", "only/o.log"],
+            Some(&["c.log", "d/f.log", "d/sub2/g.log", "only/o.log"]),
+        ),
+        (
+            "d/*",
+            &["d/"],
+            Some(&["d/"]),
+        ),
+        (
+            "d/*.log",
+            &["d/f.log", "d/sub2/g.log"],
+            Some(&["d/f.log", "d/sub2/g.log"]),
+        ),
+        (
+            "only/*.log",
+            &["only/o.log"],
+            Some(&["only/o.log"]),
+        ),
+        (
+            ":(glob)d/*.log",
+            &["d/f.log"],
+            Some(&["d/f.log"]),
+        ),
+        (
+            "d/s*",
+            &["d/sub2/"],
+            Some(&["d/sub2/"]),
+        ),
+        (
+            "d",
+            &["d/"],
+            Some(&["d/"]),
+        ),
+        (
+            "d/",
+            &["d/"],
+            Some(&["d/"]),
+        ),
+        (
+            "d/**",
+            &["d/"],
+            Some(&["d/"]),
+        ),
+        (
+            "d/f*",
+            &["d/f.log"],
+            Some(&["d/f.log"]),
+        ),
+        (
+            "d/**/*.log",
+            &["d/sub2/g.log"],
+            Some(&["d/sub2/g.log"]),
+        ),
+        (
+            ":(glob)*.log",
+            &["c.log"],
+            Some(&["c.log"]),
+        ),
+        (
+            ":(glob)**/*.log",
+            &["c.log", "d/f.log", "d/sub2/g.log", "only/o.log"],
+            Some(&["c.log", "d/f.log", "d/sub2/g.log", "only/o.log"]),
+        ),
+        (
+            ":(icase)D/*.LOG",
+            &["d/f.log", "d/sub2/g.log"],
+            Some(&["d/f.log", "d/sub2/g.log"]),
+        ),
+        (
+            ":(literal)d/f.log",
+            &["d/f.log"],
+            Some(&["d/f.log"]),
+        ),
+        (
+            ":(literal)*.log",
+            &[],
+            Some(&[]),
+        ),
+        (
+            "logs*",
+            &["logs.txt", "logs/"],
+            Some(&["logs.txt", "logs/"]),
+        ),
+        (
+            "logs",
+            &["logs/"],
+            Some(&["logs/"]),
+        ),
+        (
+            "only",
+            &["only/"],
+            Some(&["only/"]),
+        ),
+        (
+            "only/*",
+            &["only/"],
+            Some(&["only/"]),
+        ),
+        (
+            ":(top)*.log",
+            &["c.log", "d/f.log", "d/sub2/g.log", "only/o.log"],
+            Some(&["c.log", "d/f.log", "d/sub2/g.log", "only/o.log"]),
+        ),
+        (
+            "*",
+            &["c.log", "d/", "logs.txt", "logs/", "only/"],
+            Some(&["c.log", "d/", "logs.txt", "logs/", "only/"]),
+        ),
+        (
+            "*/",
+            &[],
+            None,
+        ),
+        (
+            "*/*",
+            &["d/", "logs/", "only/"],
+            Some(&["d/", "logs/", "only/"]),
+        ),
+        (
+            "**/*.log",
+            &["d/f.log", "d/sub2/g.log", "only/o.log"],
+            Some(&["d/f.log", "d/sub2/g.log", "only/o.log"]),
+        ),
+        (
+            "d/f.log",
+            &["d/f.log"],
+            Some(&["d/f.log"]),
+        ),
+    ];
+
+    for (spec, expected_status, expected_clean) in cases {
+        let expected_clean = *expected_clean;
+        let slug: String = spec
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let status_lines: String = expected_status.iter().map(|p| format!("?? {p}\n")).collect();
+        assert_eq!(
+            std::fs::read_to_string(root.join(format!(".git/baseline-status-{slug}")))?,
+            status_lines,
+            "Git's recorded status output for pathspec {spec}"
+        );
+        if let Some(clean) = expected_clean {
+            let clean_lines: String = clean.iter().map(|p| format!("Would remove {p}\n")).collect();
+            assert_eq!(
+                std::fs::read_to_string(root.join(format!(".git/baseline-clean-{slug}")))?,
+                clean_lines,
+                "Git's recorded clean output for pathspec {spec}"
+            );
+        }
+
+        let ((_out, _root), entries) = collect_filtered(
+            &root,
+            None,
+            |keep, ctx| {
+                walk(
+                    &root,
+                    ctx,
+                    walk::Options {
+                        emit_untracked: CollapseDirectory,
+                        ..options()
+                    },
+                    keep,
+                )
+            },
+            Some(*spec),
+        );
+        let mut actual: Vec<String> = entries
+            .iter()
+            .map(|(e, _)| e.rela_path.to_string().trim_end_matches('/').to_owned())
+            .collect();
+        actual.sort();
+        let mut expected_status: Vec<String> = expected_status.iter().map(|s| s.trim_end_matches('/').to_owned()).collect();
+        expected_status.sort();
+        assert_eq!(
+            actual, expected_status,
+            "the status walk must collapse exactly where Git does, for pathspec {spec}"
+        );
+
+        let Some(expected_clean) = expected_clean else {
+            continue;
+        };
+        let ((_out, _root), deletion_entries) = collect_filtered(
+            &root,
+            None,
+            |keep, ctx| {
+                walk(
+                    &root,
+                    ctx,
+                    walk::Options {
+                        emit_untracked: CollapseDirectory,
+                        for_deletion: Some(Default::default()),
+                        ..options()
+                    },
+                    keep,
+                )
+            },
+            Some(*spec),
+        );
+        let mut actual_deletion: Vec<String> = deletion_entries
+            .iter()
+            .map(|(e, _)| e.rela_path.to_string().trim_end_matches('/').to_owned())
+            .collect();
+        actual_deletion.sort();
+        let mut expected_clean: Vec<String> = expected_clean.iter().map(|s| s.trim_end_matches('/').to_owned()).collect();
+        expected_clean.sort();
+        assert_eq!(
+            actual_deletion, expected_clean,
+            "a deletion walk must remove exactly what `git clean -nd` would, for pathspec {spec}"
+        );
+    }
     Ok(())
 }
