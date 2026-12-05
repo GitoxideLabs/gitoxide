@@ -9,6 +9,7 @@ use crate::{
 impl Search {
     /// Return the first [`Match`] of `relative_path`, or `None`.
     /// `is_dir` is `true` if `relative_path` is a directory, or assumed `false` if `None`.
+    /// For a directory, a trailing slash in `relative_path` participates in wildcard matching.
     /// `attributes` is called as `attributes(relative_path, case, is_dir, outcome) -> has_match` to obtain for attributes for `relative_path`, if
     /// the underlying pathspec defined an attribute filter, to be stored in `outcome`, returning true if there was a match.
     /// All attributes of the pathspec have to be present in the defined value for the pathspec to match.
@@ -46,6 +47,7 @@ impl Search {
         }
 
         let is_dir = is_dir.unwrap_or(false);
+        let directory_with_slash = is_dir && relative_path.ends_with(b"/");
         let patterns_len = self.patterns.len();
         let res = self.patterns.iter_mut().find_map(|mapping| {
             let ignore_case = mapping.value.pattern.signature.contains(MagicSignature::ICASE);
@@ -73,6 +75,11 @@ impl Search {
                     };
                     match wildmatch_mode {
                         Some(wildmatch_mode) => {
+                            let restore_slash = directory_with_slash
+                                && mapping.value.pattern.signature.contains(MagicSignature::MUST_BE_DIR);
+                            if restore_slash {
+                                mapping.pattern.text.push(b'/');
+                            }
                             let is_match = mapping.pattern.matches_repo_relative_path(
                                 relative_path,
                                 basename_not_important,
@@ -80,6 +87,9 @@ impl Search {
                                 case,
                                 wildmatch_mode,
                             );
+                            if restore_slash {
+                                mapping.pattern.text.pop();
+                            }
                             if !is_match {
                                 match_verbatim(mapping, relative_path, is_dir, case, &mut how)
                             } else {

@@ -107,7 +107,9 @@ pub enum EmissionMode {
     #[default]
     Matching,
     /// Emit only a containing directory if all of its entries are of the same type.
+    /// The pathspec must also select the directory with its trailing slash.
     /// Tracked directories remain collapse boundaries even when their tracked entries are missing from disk.
+    /// In deletion walks, paths pruned by the pathspec also prevent collapse.
     ///
     /// Note that doing so is more expensive as it requires us to keep track of all entries in the directory structure
     /// until it's clear what to finally emit.

@@ -204,6 +204,30 @@ fn included_directory_and_excluded_subdir_top_level_with_prefix() -> TestResult 
 }
 
 #[test]
+fn directory_only_globs_match_slash_terminated_paths() -> TestResult {
+    let mut search = gix_pathspec::Search::from_specs(pathspecs(&[":(exclude,glob)dir/*/"]), None, Path::new(""))?;
+    for (path, excluded) in [("dir/", false), ("dir/sub/", true), ("dir/sub", true)] {
+        let matched = search
+            .pattern_matching_relative_path(path.into(), Some(true), &mut no_attrs)
+            .expect("an exclusion-only pathspec produces a match result");
+        assert_eq!(
+            matched.is_excluded(),
+            excluded,
+            "the glob selects direct subdirectories of dir: {path}"
+        );
+    }
+
+    let mut search = gix_pathspec::Search::from_specs(pathspecs(&[":(glob)dir/**/"]), None, Path::new(""))?;
+    assert!(
+        search
+            .pattern_matching_relative_path("dir/".into(), Some(true), &mut no_attrs)
+            .is_some(),
+        "a recursive directory glob can match zero directory components"
+    );
+    Ok(())
+}
+
+#[test]
 fn starts_with() -> TestResult {
     let mut search = gix_pathspec::Search::from_specs(pathspecs(&["a/*"]), None, Path::new(""))?;
     assert!(
