@@ -27,7 +27,7 @@ pub fn root(
     let mut path_buf = worktree_root.to_owned();
     // These initial values kick in if worktree_relative_root.is_empty();
     let file_kind = path_buf.symlink_metadata().ok().map(|m| m.file_type().into());
-    let mut out = path(&mut path_buf, buf, 0, file_kind, || None, options, ctx)?;
+    let mut out = path(&mut path_buf, buf, 0, file_kind, || None, false, options, ctx)?;
     let worktree_root_is_repository = out
         .disk_kind
         .is_some_and(|kind| matches!(kind, entry::Kind::Repository));
@@ -46,6 +46,7 @@ pub fn root(
             last_length.map(|l| l + 1 /* slash */).unwrap_or_default(),
             file_kind,
             || None,
+            out.select_descendants,
             options,
             ctx,
         )?;
@@ -78,6 +79,8 @@ pub struct Outcome {
     pub index_kind: Option<entry::Kind>,
     /// If a pathspec matched, this is how it matched. Maybe `None` if computation didn't see the need to evaluate it.
     pub pathspec_match: Option<PathspecMatch>,
+    /// A directory-only glob selects the subtree during cleanup.
+    pub select_descendants: bool,
     pub(super) recurse_ignored: bool,
 }
 
@@ -108,6 +111,7 @@ impl From<&Entry> for Outcome {
             disk_kind: e.disk_kind,
             index_kind: e.index_kind,
             pathspec_match: e.pathspec_match,
+            select_descendants: false,
             recurse_ignored: false,
         }
     }
@@ -138,12 +142,14 @@ impl<'a> EntryRef<'a> {
 /// and if `file_kind` is not a directory, the way the pathspec matched with `pathspec_matches_how`.
 ///
 /// Note that non-files are pruned by default.
+#[expect(clippy::too_many_arguments)]
 pub fn path(
     path: &mut PathBuf,
     rela_path: &mut BString,
     filename_start_idx: usize,
     disk_kind: Option<entry::Kind>,
     on_demand_disk_kind: impl FnOnce() -> Option<entry::Kind>,
+    parent_selected: bool,
     options: Options<'_>,
     ctx: &mut Context<'_>,
 ) -> Result<Outcome> {
@@ -163,6 +169,7 @@ pub fn path(
         disk_kind,
         index_kind: None,
         pathspec_match: None,
+        select_descendants: false,
         recurse_ignored: false,
     };
     if is_eq(rela_path[filename_start_idx..].as_bstr(), ".git", ignore_case) {
@@ -195,9 +202,10 @@ pub fn path(
         out.property = entry::Property::DotGit.into();
         return Ok(out);
     }
-    let pathspec_could_match = ctx
-        .pathspec
-        .can_match_relative_path(rela_path.as_bstr(), disk_kind.map(|ft| ft.is_dir()));
+    let pathspec_could_match = parent_selected
+        || ctx
+            .pathspec
+            .can_match_relative_path(rela_path.as_bstr(), disk_kind.map(|ft| ft.is_dir()));
     if !pathspec_could_match {
         return Ok(out.with_status(entry::Status::Pruned));
     }
@@ -225,24 +233,32 @@ pub fn path(
     }
 
     // Git uses the slash-terminated name for ordinary directories, including before descent.
-    out.pathspec_match = if kind == Some(entry::Kind::Directory)
-        && index_kind != Some(entry::Kind::Repository)
-        && !rela_path.is_empty()
-    {
-        rela_path.push(b'/');
-        let matched = ctx
-            .pathspec
-            .pattern_matching_relative_path(rela_path.as_bstr(), Some(true), &mut |path, case, is_dir, attrs| {
-                (ctx.pathspec_attributes)(path[..path.len() - 1].as_bstr(), case, is_dir, attrs)
-            })
-            .map(Into::into);
-        rela_path.pop();
-        matched
-    } else {
-        ctx.pathspec
-            .pattern_matching_relative_path(rela_path.as_bstr(), kind.map(|ft| ft.is_dir()), ctx.pathspec_attributes)
-            .map(Into::into)
-    };
+    let (matched, select_descendants) =
+        if kind == Some(entry::Kind::Directory) && index_kind != Some(entry::Kind::Repository) && !rela_path.is_empty()
+        {
+            rela_path.push(b'/');
+            let matched = ctx.pathspec.pattern_matching_relative_path_for_traversal(
+                rela_path.as_bstr(),
+                Some(true),
+                parent_selected,
+                &mut |path, case, is_dir, attrs| {
+                    (ctx.pathspec_attributes)(path[..path.len() - 1].as_bstr(), case, is_dir, attrs)
+                },
+            );
+            rela_path.pop();
+            matched
+        } else {
+            ctx.pathspec.pattern_matching_relative_path_for_traversal(
+                rela_path.as_bstr(),
+                kind.map(|ft| ft.is_dir()),
+                parent_selected,
+                ctx.pathspec_attributes,
+            )
+        };
+    out.pathspec_match = matched.map(Into::into);
+    out.select_descendants = for_deletion.is_some()
+        && (parent_selected || select_descendants)
+        && out.pathspec_match != Some(PathspecMatch::Excluded);
 
     if worktree_relative_worktree_dirs.is_some_and(|worktrees| worktrees.contains(&*rela_path)) {
         return Ok(out

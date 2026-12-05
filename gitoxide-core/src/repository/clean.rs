@@ -67,6 +67,7 @@ pub(crate) mod function {
         let index = repo.index_or_empty()?;
         let pathspec_for_dirwalk = !pathspec_matches_result;
         let has_patterns = patterns.iter().any(|pattern| !pattern.is_empty() && pattern != ":");
+        let directories = directories || pathspec_for_dirwalk && has_patterns;
         let mut collect = InterruptibleCollect {
             skip_untracked_directories: !directories && !has_patterns,
             ..Default::default()

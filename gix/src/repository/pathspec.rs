@@ -9,8 +9,8 @@ impl Repository {
     /// (but also note that `git` does not do that).
     /// `index` may be needed to load attributes which is required only if `patterns` refer to attributes via `:(attr:…)` syntax.
     /// In the same vein, `attributes_source` affects where `.gitattributes` files are read from if pathspecs need to match against attributes.
-    /// If `empty_patterns_match_prefix` is `true`, then even empty patterns will match only what's inside of the prefix. Otherwise
-    /// they will match everything.
+    /// If `empty_patterns_match_prefix` is `true`, limit the implicit include for empty and exclusion-only
+    /// pathspecs to the repository prefix. Otherwise it covers the whole worktree.
     ///
     /// It will be initialized exactly how it would, and attribute matching will be conducted by reading the worktree first if available.
     /// If that is not desirable, consider calling [`Pathspec::new()`] directly.

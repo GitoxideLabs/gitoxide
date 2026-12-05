@@ -107,7 +107,8 @@ pub enum EmissionMode {
     #[default]
     Matching,
     /// Emit only a containing directory if all of its entries are of the same type.
-    /// The pathspec must also select the directory with its trailing slash.
+    /// The pathspec must also select the slash-terminated directory path. For deletion, a directory-only
+    /// glob without attribute requirements also selects its descendants, subject to exclusions.
     /// Tracked directories remain collapse boundaries even when their tracked entries are missing from disk.
     /// In deletion walks, paths pruned by the pathspec also prevent collapse.
     ///

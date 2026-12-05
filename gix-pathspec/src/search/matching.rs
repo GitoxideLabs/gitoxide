@@ -31,25 +31,64 @@ impl Search {
         is_dir: Option<bool>,
         attributes: &mut dyn FnMut(&BStr, Case, bool, &mut gix_attributes::search::Outcome) -> bool,
     ) -> Option<Match<'_>> {
+        self.match_relative_path(relative_path, is_dir, false, false, attributes)
+            .0
+    }
+
+    /// Match a path during traversal, using a trailing slash in `relative_path` for ordinary directories.
+    ///
+    /// Directory exclusions are checked even when the path only leads to a possible positive match.
+    /// If `parent_selected` is true, the path is included by default. An exclusion still takes precedence.
+    ///
+    /// The second return value is true when a directory was selected by a directory-only wildcard
+    /// without attribute requirements. A caller operating on whole directories can pass it on to descendants.
+    /// The `attributes` callback works as in [Self::pattern_matching_relative_path()].
+    pub fn pattern_matching_relative_path_for_traversal(
+        &mut self,
+        relative_path: &BStr,
+        is_dir: Option<bool>,
+        parent_selected: bool,
+        attributes: &mut dyn FnMut(&BStr, Case, bool, &mut gix_attributes::search::Outcome) -> bool,
+    ) -> (Option<Match<'_>>, bool) {
+        self.match_relative_path(relative_path, is_dir, true, parent_selected, attributes)
+    }
+
+    fn match_relative_path(
+        &mut self,
+        relative_path: &BStr,
+        is_dir: Option<bool>,
+        for_traversal: bool,
+        parent_selected: bool,
+        attributes: &mut dyn FnMut(&BStr, Case, bool, &mut gix_attributes::search::Outcome) -> bool,
+    ) -> (Option<Match<'_>>, bool) {
         if relative_path.is_empty() {
-            return Some(Match {
-                pattern: &self.match_all,
-                sequence_number: 0,
-                kind: Always,
-            });
+            return (
+                Some(Match {
+                    pattern: &self.match_all,
+                    sequence_number: 0,
+                    kind: Always,
+                }),
+                false,
+            );
         }
         let basename_not_important = None;
-        if relative_path
-            .get(..self.common_prefix_len)
-            .is_none_or(|rela_path_prefix| rela_path_prefix != self.common_prefix())
-        {
-            return None;
-        }
-
         let is_dir = is_dir.unwrap_or(false);
         let directory_with_slash = is_dir && relative_path.ends_with(b"/");
+        let within_common_prefix = relative_path
+            .get(..self.common_prefix_len)
+            .is_some_and(|rela_path_prefix| rela_path_prefix == self.common_prefix());
+        if !within_common_prefix && !(for_traversal && (directory_with_slash || parent_selected)) {
+            return (None, false);
+        }
+
         let patterns_len = self.patterns.len();
+        let mut first_include = None;
+        let mut select_descendants = false;
         let res = self.patterns.iter_mut().find_map(|mapping| {
+            let excluded = mapping.value.pattern.is_excluded();
+            if !within_common_prefix && !excluded {
+                return None;
+            }
             let ignore_case = mapping.value.pattern.signature.contains(MagicSignature::ICASE);
             let prefix = mapping.value.pattern.prefix_directory();
             if ignore_case && !prefix.is_empty() {
@@ -114,22 +153,34 @@ impl Search {
                 }
             }
 
-            is_match.then_some(Match {
+            let matched = is_match.then_some(Match {
                 pattern: &mapping.value.pattern,
                 sequence_number: mapping.sequence_number,
                 kind: how,
-            })
+            })?;
+            if for_traversal && directory_with_slash && !excluded {
+                select_descendants = how == WildcardMatch
+                    && matched.pattern.signature.contains(MagicSignature::MUST_BE_DIR)
+                    && matched.pattern.attributes.is_empty();
+                if !select_descendants {
+                    first_include.get_or_insert(matched);
+                    return None;
+                }
+            }
+            Some(matched)
         });
+        let res = res.or(first_include);
 
-        if res.is_none() && self.all_patterns_are_excluded {
+        let res = if res.is_none() && (self.all_patterns_are_excluded || parent_selected) {
             Some(Match {
                 pattern: &self.match_all,
                 sequence_number: patterns_len,
-                kind: Always,
+                kind: if parent_selected { Prefix } else { Always },
             })
         } else {
             res
-        }
+        };
+        (res, select_descendants)
     }
 
     /// As opposed to [`Self::pattern_matching_relative_path()`], this method will return `true` for a possibly partial `relative_path`

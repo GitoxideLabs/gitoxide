@@ -1257,7 +1257,7 @@ pub mod clean {
         /// Remove precious files.
         #[arg(long, short = 'p')]
         pub precious: bool,
-        /// Remove whole directories.
+        /// Remove whole directories. Implied by pathspecs used during traversal.
         #[arg(long, short = 'd')]
         pub directories: bool,
         /// Remove nested repositories, even outside ignored directories.

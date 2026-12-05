@@ -50,7 +50,7 @@ impl From<Options> for gix_dir::walk::Options<'static> {
 
 impl Options {
     /// If `true`, default `false`, pathspecs and the directory walk itself will be setup to use the [prefix](crate::Repository::prefix)
-    /// if patterns are empty.
+    /// if patterns are empty or consist only of exclusions.
     ///
     /// This means that the directory walk will be limited to only what's inside the [repository prefix](crate::Repository::prefix).
     /// By default, the directory walk will see everything.

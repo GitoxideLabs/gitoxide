@@ -91,6 +91,7 @@ fn visit(
     let mut num_entries = 0;
     let mut prevent_collapse = false;
     let checking_content = matches!(mode, Mode::CheckForContent);
+    let parent_selected = matches!(&mode, Mode::Entries { info, .. } if info.select_descendants);
     for entry in entries {
         if delegate.should_interrupt() {
             bail!(cancelled("Interrupted"));
@@ -129,6 +130,7 @@ fn visit(
             if prev_len == 0 { 0 } else { prev_len + 1 },
             disk_kind,
             || entry.file_type().ok().map(Into::into),
+            parent_selected,
             opts,
             ctx,
         )?;
@@ -288,7 +290,10 @@ impl State {
     /// Hold the entry with the given `status` if it's a candidate for collapsing the containing directory.
     fn held_for_directory_collapse(&mut self, rela_path: &BStr, info: classify::Outcome, opts: &Options<'_>) -> bool {
         if opts.should_hold(info.status)
-            && (opts.for_deletion.is_some() || opts.emit_pruned || info.pathspec_match != Some(PathspecMatch::Excluded))
+            && (opts.for_deletion.is_some()
+                || opts.emit_pruned
+                || info.status == Status::Tracked
+                || info.pathspec_match.is_some_and(|m| m != PathspecMatch::Excluded))
         {
             self.hold(rela_path, info, info.property == Some(entry::Property::EmptyDirectory));
             true
@@ -384,8 +389,7 @@ impl Mark {
                 },
                 ..dir_info
             };
-            if opts.should_hold(empty_info.status) {
-                state.hold(dir_rela_path, empty_info, true);
+            if state.held_for_directory_collapse(dir_rela_path, empty_info, &opts) {
                 Ok(std::ops::ControlFlow::Continue(()))
             } else {
                 emit_entry(Cow::Borrowed(dir_rela_path), empty_info, None, opts, out, delegate)
@@ -437,8 +441,7 @@ impl Mark {
         if !self.may_collapse || dir_info.status == Status::Tracked {
             return Ok(None);
         }
-        let (mut expendable, mut precious, mut untracked, mut empty_untracked, mut entries, mut matching_entries) =
-            (0, 0, 0, 0, 0, 0);
+        let (mut expendable, mut precious, mut untracked, mut empty_untracked, mut entries) = (0, 0, 0, 0, 0);
         let mut all_empty = true;
         let hide_empty_ignored = opts.hide_empty_ignored_directories();
         for held in &state.on_hold[self.start_index..] {
@@ -450,12 +453,9 @@ impl Mark {
             {
                 return Ok(None);
             }
-            match entry.pathspec_match {
-                Some(PathspecMatch::Verbatim | PathspecMatch::Excluded) => return Ok(None),
-                None if opts.for_deletion.is_some() => return Ok(None),
-                _ => {}
+            if entry.pathspec_match.is_none_or(|m| m == PathspecMatch::Excluded) {
+                return Ok(None);
             }
-            matching_entries += usize::from(entry.pathspec_match.is_some_and(|m| !m.should_ignore()));
             all_empty &= held.subtree_is_empty;
             match entry.status {
                 Status::Pruned => {
@@ -469,10 +469,6 @@ impl Mark {
                     empty_untracked += usize::from(entry.property == Some(entry::Property::EmptyDirectory));
                 }
             }
-        }
-
-        if matching_entries != 0 && matching_entries != entries {
-            return Ok(None);
         }
 
         let collapse_untracked = opts.emit_untracked == CollapseDirectory
@@ -508,18 +504,6 @@ impl Mark {
             // A selected ancestor may still summarize these entries.
             None => return Ok(Some(std::ops::ControlFlow::Continue(()))),
         }
-
-        // Pathspecs affect the collapse of the next level, hence find the highest-value one.
-        let dir_pathspec_match = state.on_hold[self.start_index..]
-            .iter()
-            .filter_map(|held| held.entry.pathspec_match)
-            .max()
-            .or_else(|| {
-                // Only take directory matches as value if they are above the 'guessed' ones.
-                // Otherwise we end up with seemingly matched entries in the parent directory which
-                // affects proper folding.
-                filter_dir_pathspec(dir_info.pathspec_match)
-            });
 
         let collapse_as_empty =
             (dir_status == Status::Untracked && empty_untracked_collapse) || (all_empty && hide_empty_ignored);
@@ -571,22 +555,12 @@ impl Mark {
             classify::Outcome {
                 status: dir_status,
                 property,
-                pathspec_match: dir_pathspec_match,
                 ..dir_info
             },
             all_empty,
         );
         Ok(Some(action))
     }
-}
-
-fn filter_dir_pathspec(current: Option<PathspecMatch>) -> Option<PathspecMatch> {
-    current.filter(|m| {
-        matches!(
-            m,
-            PathspecMatch::Always | PathspecMatch::WildcardMatch | PathspecMatch::Verbatim
-        )
-    })
 }
 
 impl Options<'_> {

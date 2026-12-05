@@ -1048,6 +1048,17 @@ fn untracked_and_ignored_status_lines(entries: &[(gix_dir::Entry, Option<entry::
 fn collapse_respects_pathspec_directory_selection() -> TestResult {
     let root = gix_testtools::scripted_fixture_read_only("collapse-pathspec.sh")?;
     for (case, specs) in [
+        ("hidden-empty-subtree", &[":(glob)open/*"][..]),
+        ("exact-first", &["part/keep.txt", "part/"][..]),
+        ("directory-first", &["part/", "part/keep.txt"][..]),
+        ("directory-only", &["*/"][..]),
+        ("glob-directory-only", &[":(glob)part/*/"][..]),
+        ("directory-glob-union", &[":(glob)part/*", ":(glob)part*/"][..]),
+        ("exclude-leading", &["part/nested/deeper.txt", ":(exclude,glob)*/"][..]),
+        (
+            "exclude-inherited",
+            &[":(glob)part/*/", ":(exclude)part/nested/deeper.txt"][..],
+        ),
         ("exclude-directories", &[":(exclude,glob)*/"][..]),
         ("selected-ancestor", &[":(glob)part/*", ":(glob)part/nested/*.txt"][..]),
         ("extension", &["*.log"][..]),
@@ -1085,11 +1096,15 @@ fn collapse_respects_pathspec_directory_selection() -> TestResult {
                 .into_iter()
                 .map(|line| line.replacen("??", prefix, 1))
                 .collect();
-            if command == "clean" && case == "immediate" {
+            if let Some(expected) = match (command, case) {
+                ("clean", "immediate") => Some(&["Would remove part/keep.txt"][..]),
+                ("clean", "hidden-empty-subtree") => Some(&["Would remove open/root.txt"][..]),
+                ("clean", "exclude-inherited") => Some(&[][..]),
+                _ => None,
+            } {
                 assert_eq!(
-                    actual,
-                    ["Would remove part/keep.txt"],
-                    "a deletion walk preserves descendants that a one-level glob did not select"
+                    actual, expected,
+                    "a deletion walk preserves unselected descendants for {specs:?}"
                 );
             } else {
                 let baseline = std::fs::read_to_string(root.join(format!(".git/{command}-{case}")))?;

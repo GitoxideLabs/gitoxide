@@ -42,3 +42,37 @@ fn defaults_are_taken_from_repo_config() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn an_exclusion_only_pathspec_uses_the_requested_prefix_scope() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let root = gix_testtools::scripted_fixture_read_only("make_basic_repo.sh")?;
+    let _cwd = gix_testtools::set_current_dir(root.join("some"))?;
+    let repo = gix::open_opts(root, crate::restricted())?;
+    let index = repo.index()?;
+    for prefer_cwd in [true, false] {
+        let mut pathspec = repo.pathspec(
+            prefer_cwd,
+            [":(exclude)keep"],
+            false,
+            &index,
+            Source::WorktreeThenIdMapping,
+        )?;
+        assert!(
+            pathspec.is_included("some/remove", Some(false)),
+            "the implicit include covers other paths in the prefix"
+        );
+        assert!(
+            !pathspec.is_included("some/keep", Some(false)),
+            "exclusions take precedence"
+        );
+        assert_eq!(
+            pathspec.is_included("outside", Some(false)),
+            !prefer_cwd,
+            "the caller chooses the scope of the implicit include"
+        );
+    }
+    Ok(())
+}
