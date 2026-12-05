@@ -22,10 +22,7 @@ fn main() -> Result<()> {
     let repo_url = repo_url
         .to_str()
         .ok_or_raise(|| message("The repository URL must be valid UTF-8"))?;
-    let url = gix::url::parse(repo_url)?;
-
-    println!("Url: {:?}", url.to_bstring());
-    let mut prepare_clone = gix::prepare_clone(url, &dst)?;
+    let mut prepare_clone = gix::prepare_clone(repo_url, &dst)?;
 
     println!("Cloning {} into {}...", repo_url, dst.display());
     let (mut prepare_checkout, _) =

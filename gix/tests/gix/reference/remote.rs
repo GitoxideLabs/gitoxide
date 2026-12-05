@@ -114,6 +114,34 @@ fn dot_remote_without_a_section_resolves_to_the_repository_itself() -> TestResul
 }
 
 #[test]
+fn dot_remote_rewrites_match_literal_dot() -> TestResult {
+    use gix::remote::Direction::{Fetch, Push};
+
+    let path = remote::repo_path("branch-dot-rewrite");
+    for configured in [false, true] {
+        let mut options = gix::open::Options::isolated();
+        if configured {
+            options = options.config_overrides(["remote...fetch=refs/heads/main:refs/heads/main"]);
+        }
+        let repo = gix::open_opts(&path, options)?;
+        let remote = repo.branch_remote("main", Fetch).expect("branch remote is set")?;
+        assert_eq!(
+            remote.configured_name().is_some(),
+            configured,
+            "test both fallback paths"
+        );
+        for (direction, baseline) in [(Fetch, "expected-fetch-url"), (Push, "expected-push-url")] {
+            assert_eq!(
+                remote.url(direction).expect("dot provides a fallback URL").to_bstring(),
+                std::fs::read_to_string(path.join(baseline))?.trim_end(),
+                "both the anonymous and configured dot fallback match the literal dot for {direction:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn dot_remote_uses_configured_refspecs_and_explicit_urls() -> TestResult {
     use gix::remote::Direction::{Fetch, Push};
 

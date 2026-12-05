@@ -162,6 +162,24 @@ git clone --shared base branch-dot-remote
   git config branch.main.remote .
 )
 
+# A dot fallback is matched as written, not as the repository's absolute path.
+git init --bare -b main branch-dot-rewrite
+(cd branch-dot-rewrite
+  git config branch.main.remote .
+  git config url.https://fetch.example/repo.insteadOf .
+  git config url.ssh://push.example/repo.pushInsteadOf .
+  git ls-remote --get-url > expected-fetch-url
+  git config remote...fetch refs/heads/main:refs/heads/main
+  git remote get-url --push . > expected-push-url
+  git config --remove-section remote..
+)
+
+# A URL-like clone source retains the spelling that matched `insteadOf`.
+clone_url=https://MiXeD.example:443/repo
+git -c protocol.https.allow=never -c "url.$PWD/base.insteadOf=$clone_url" clone -q --bare "$clone_url" clone-url-rewrite
+git -C clone-url-rewrite config remote.origin.url > expected-clone-url
+rm -r clone-url-rewrite
+
 git init --bare url-rewriting
 (cd url-rewriting
 

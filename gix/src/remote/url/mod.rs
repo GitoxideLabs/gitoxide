@@ -43,9 +43,3 @@ impl Location {
         Ok(())
     }
 }
-
-impl From<gix_url::Url> for Location {
-    fn from(url: gix_url::Url) -> Self {
-        Self::new(url.to_bstring(), url)
-    }
-}

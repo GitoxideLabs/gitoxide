@@ -180,11 +180,12 @@ impl crate::Repository {
         self.try_find_remote_inner(name_or_url.into(), false)
     }
 
-    pub(super) fn self_remote_url(&self) -> Result<gix_url::Url> {
+    /// Match rewrites against the literal `.` but connect to this repository if no rule applies.
+    pub(super) fn self_remote_location(&self) -> Result<Location> {
         let mut url = gix_url::parse(".")?;
         // The Git directory is already a filesystem path, not URL syntax (e.g. a verbatim Windows path).
         url.path = gix_path::into_bstr(self.current_dir().join(self.git_dir()))?.into_owned();
-        Ok(url)
+        Ok(Location::new(".".into(), url))
     }
 
     /// Check whether an exact `[remote "…"]` subsection matches `subsection` and passes the repository's config filter.
@@ -347,12 +348,12 @@ impl crate::Repository {
 
     /// Derive a fetch URL from the configured remote's subsection name when no fetch URL is available.
     ///
-    /// `.` points to this repository's Git directory. Names containing `/` or recognized as absolute paths
-    /// must parse as URLs, and parsing errors are reported. Other names only qualify if they parse as non-file
-    /// URLs, so a plain symbolic name doesn't silently become a relative filesystem path.
+    /// Unless rewritten, `.` points to this repository's Git directory. Names containing `/` or recognized as
+    /// absolute paths must parse as URLs, and parsing errors are reported. Other names only qualify if they parse
+    /// as non-file URLs, so a plain symbolic name doesn't silently become a relative filesystem path.
     fn configured_remote_url_fallback(&self, name: &remote::ConfiguredName) -> Result<Option<Location>> {
         if matches!(name, remote::ConfiguredName::Dot) {
-            return self.self_remote_url().map(|url| Some(url.into()));
+            return self.self_remote_location().map(Some);
         }
         let value = name.as_config_key();
         let is_path_or_url = value.contains(&b'/') || gix_path::is_absolute(gix_path::from_bstr(value)?);

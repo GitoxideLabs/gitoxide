@@ -218,7 +218,7 @@ mod blocking_and_async_io {
 
             let local_dir = tempfile::tempdir()?;
             let (local_repo, _) = gix::clone::PrepareFetch::new(
-                remote_repo.path(),
+                gix::path::into_bstr(remote_repo.path())?,
                 local_dir.path(),
                 gix::create::Kind::WithWorktree,
                 Default::default(),
@@ -329,7 +329,7 @@ mod blocking_and_async_io {
         let tmp = gix_testtools::tempfile::TempDir::new()?;
         let remote_repo = remote::repo("base");
         let (_repo, out) = gix::clone::PrepareFetch::new(
-            remote::repo("multi_round/server").path(),
+            gix::path::into_bstr(remote::repo("multi_round/server").path())?,
             tmp.path(),
             gix::create::Kind::Bare,
             Default::default(),
@@ -500,16 +500,15 @@ mod blocking_and_async_io {
                     let client_repo = remote::repo("multi_round/client");
                     let daemon = spawn_git_daemon_if_async(client_repo.workdir().expect("non-bare"))?;
                     let tmp = TempDir::new()?;
-                    let repo = gix::prepare_clone(
-                        daemon.as_ref().map_or_else(
-                            || client_repo.git_dir().to_owned(),
-                            |d| std::path::PathBuf::from(format!("{}/", d.url)),
-                        ),
-                        tmp.path(),
-                    )?
-                    .fetch_only(gix::progress::Discard, &|| false)
-                    .await?
-                    .0;
+                    let source = if let Some(daemon) = &daemon {
+                        format!("{}/", daemon.url).into()
+                    } else {
+                        gix::path::into_bstr(client_repo.git_dir())?.into_owned()
+                    };
+                    let repo = gix::prepare_clone(source, tmp.path())?
+                        .fetch_only(gix::progress::Discard, &|| false)
+                        .await?
+                        .0;
                     assert_eq!(
                         repo.find_reference("refs/remotes/origin/HEAD")?
                             .target()
@@ -601,7 +600,7 @@ mod blocking_and_async_io {
                     let source = fixture.join(source_name);
                     let git_path = fixture.join(format!("git-{shared}-{source_name}"));
                     let mut prepare = gix::clone::PrepareFetch::new(
-                        source.as_path(),
+                        gix::path::into_bstr(source)?,
                         temp.path().join(format!("gix-{shared}-{source_name}")),
                         gix::create::Kind::Bare,
                         Default::default(),

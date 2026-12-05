@@ -50,10 +50,11 @@ pub(crate) mod function {
             bail!(gix::error::unsupported("JSON output isn't yet supported for fetching."));
         }
 
-        let url: gix::Url = url.as_ref().try_into()?;
+        let url = gix::path::os_str_into_bstr(url.as_ref())?;
         let directory = directory.map_or_else(
             || {
-                let path = gix::path::from_bstr(Cow::Borrowed(url.path.as_ref()))?;
+                let parsed = gix::url::parse(url)?;
+                let path = gix::path::from_bstr(Cow::Borrowed(parsed.path.as_ref()))?;
                 if !bare && path.extension() == Some(OsStr::new("git")) {
                     path.file_stem().map(Into::into)
                 } else {
