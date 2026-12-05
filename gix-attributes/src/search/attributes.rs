@@ -18,7 +18,7 @@ impl Search {
     ///
     /// Note that parsing is lenient and errors are logged.
     ///
-    /// * `buf` is used to read `files` from disk which will be ignored if they do not exist.
+    /// * `buf` is used to read `files` from disk. Missing files and files inaccessible due to permissions are skipped.
     /// * `collection` will be updated with information necessary to perform lookups later.
     pub fn new_globals(
         files: impl IntoIterator<Item = impl Into<PathBuf>>,
@@ -43,11 +43,12 @@ impl Search {
 
 /// Mutation
 impl Search {
-    /// Add the given file at `source` to our patterns if it exists, otherwise do nothing.
+    /// Add the given file at `source` to our patterns. Missing files are skipped, as are files whose read reports
+    /// permission denied, which is logged as a warning.
     /// Update `collection` with newly added attribute names.
     /// If a `root` is provided, it's not considered a global file anymore.
     /// If `allow_macros` is `true`, macros will be processed like normal, otherwise they will be skipped entirely.
-    /// Returns `true` if the file was added, or `false` if it didn't exist.
+    /// Returns `true` if the file was added, or `false` if it was skipped.
     pub fn add_patterns_file(
         &mut self,
         source: PathBuf,
@@ -59,8 +60,20 @@ impl Search {
     ) -> std::io::Result<bool> {
         // TODO: should `Pattern` trait use an instance as first argument to carry this information
         //       (so no `retain` later, it's slower than skipping)
-        let was_added =
-            gix_glob::search::add_patterns_file(&mut self.patterns, source, follow_symlinks, root, buf, Attributes)?;
+        let was_added = match gix_glob::search::add_patterns_file(
+            &mut self.patterns,
+            source.clone(),
+            follow_symlinks,
+            root,
+            buf,
+            Attributes,
+        ) {
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                gix_trace::warn!("unable to access '{}': {err}", source.display());
+                false
+            }
+            result => result?,
+        };
         if was_added {
             let last = self.patterns.last_mut().expect("just added");
             if !allow_macros {

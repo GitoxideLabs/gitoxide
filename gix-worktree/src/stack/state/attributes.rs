@@ -59,7 +59,8 @@ impl Attributes {
     /// [`AttributeMatchGroup::new_globals()`].
     ///
     /// * `globals` contribute first and consist of all globally available, static files.
-    /// * `info_attributes` is a path that should refer to `.git/info/attributes`, and it's not an error if the file doesn't exist.
+    /// * `info_attributes` is a path that should refer to `.git/info/attributes`. Missing files or permission denials
+    ///   do not prevent attribute matching.
     /// * `source` specifies from where the directory-based attribute files should be loaded from.
     pub fn new(
         globals: AttributeMatchGroup,
@@ -97,6 +98,8 @@ impl Attributes {
         let read_macros_as_dir_is_root = root == dir;
         // An empty path or a failed first component can cause another push of the root, which is never popped.
         if read_macros_as_dir_is_root && self.stack.num_pattern_lists() != 0 {
+            // Reloading root macros could override higher-priority macros from `.git/info/attributes`.
+            // Retry only the info file if a non-permission I/O error left it pending.
             return self.load_info_attributes(buf, stats);
         }
         let attr_path_relative = gix_path::join_bstr_unix_pathsep(rela_dir, ".gitattributes");

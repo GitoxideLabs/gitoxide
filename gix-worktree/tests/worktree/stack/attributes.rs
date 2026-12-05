@@ -76,9 +76,30 @@ fn baseline() -> TestResult {
 
 #[test]
 fn info_attributes_override_per_directory_files() -> TestResult {
+    let base = crate::scripted_fixture_read_only("make_attributes_info_precedence.sh")?;
+    assert_info_attributes_match_git(&base)
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_info_attributes_fall_back_to_other_sources() -> TestResult {
+    let base =
+        gix_testtools::scripted_fixture_read_only_with_args("make_attributes_info_precedence.sh", ["unreadable"])?;
+    let Err(err) = std::fs::File::open(base.join(".git/info/attributes")) else {
+        // Privileged users can bypass the fixture's permissions.
+        return Ok(());
+    };
+    assert_eq!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "the fixture's info/attributes must exist but be unreadable"
+    );
+    assert_info_attributes_match_git(&base)
+}
+
+fn assert_info_attributes_match_git(base: &std::path::Path) -> TestResult {
     use state::attributes::Source::{IdMapping, IdMappingThenWorktree, WorktreeThenIdMapping};
 
-    let base = crate::scripted_fixture_read_only("make_attributes_info_precedence.sh")?;
     let git_dir = base.join(".git");
     let hash = gix_testtools::object_hash();
     let index = gix_index::File::at(git_dir.join("index"), hash, false, Default::default())?;
@@ -95,7 +116,7 @@ fn info_attributes_override_per_directory_files() -> TestResult {
             collection,
         ));
         let mappings = state.id_mappings_from_index(&index, index.path_backing(), case);
-        let mut stack = gix_worktree::Stack::new(&base, state, case, buf, mappings);
+        let mut stack = gix_worktree::Stack::new(base, state, case, buf, mappings);
 
         let baseline = if matches!(source, IdMapping) {
             "baseline.cached"

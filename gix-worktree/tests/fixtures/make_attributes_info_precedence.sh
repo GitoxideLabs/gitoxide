@@ -39,5 +39,9 @@ record() {
     echo
   done
 }
+# In the unreadable variant, Git must still report attributes from the remaining sources.
+if test "${1:-}" = unreadable; then
+  chmod 000 .git/info/attributes
+fi
 record >baseline.worktree
 record --cached >baseline.cached
