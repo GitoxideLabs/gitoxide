@@ -5,7 +5,7 @@ use gix_commitgraph::Generation;
 use gix_error::Result;
 use gix_hash::ObjectId;
 use gix_object::FindExt;
-use gix_revwalk::{PriorityQueue, graph::IdMap};
+use gix_revwalk::PriorityQueue;
 use smallvec::SmallVec;
 
 /// A fast iterator over the ancestors of one or more starting commits.
@@ -29,13 +29,19 @@ pub struct Topo<Find, Predicate> {
     commit_graph: Option<gix_commitgraph::Graph>,
     find: Find,
     predicate: Predicate,
-    indegrees: IdMap<i32>,
-    states: IdMap<topo::WalkFlags>,
-    explore_queue: PriorityQueue<topo::iter::GenAndCommitTime, ObjectId>,
-    indegree_queue: PriorityQueue<topo::iter::GenAndCommitTime, ObjectId>,
+    /// All commits seen so far, in order of discovery.
+    commits: Vec<topo::Commit>,
+    /// Maps commit ids to their index in `commits`.
+    commit_idx_by_id: gix_hashtable::hash_table::HashTable<topo::CommitIdx>,
+    /// The parents of all loaded `commits`, with each commit owning one contiguous range.
+    parents_pool: Vec<topo::CommitIdx>,
+    /// With no hidden tips a first-parent walk will never need the other parents of an object.
+    odb_first_parent_only: bool,
+    explore_queue: PriorityQueue<u64, topo::CommitIdx>,
+    indegree_queue: PriorityQueue<u64, topo::CommitIdx>,
     topo_queue: topo::iter::Queue,
     parents: Parents,
-    min_gen: Generation,
+    min_gen: u64,
     buf: Vec<u8>,
 }
 

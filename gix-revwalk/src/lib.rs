@@ -32,6 +32,11 @@ pub struct Graph<'find, 'commit_graph, T> {
     commit_graph: Option<CommitGraph<'commit_graph>>,
     /// The set of cached commits that we have seen once, along with data associated with them.
     map: graph::IdMap<T>,
+    /// The ids of entries in `map` whose data may have changed since it was last reset, unless `all_dirty` is set.
+    /// Ids may be listed more than once, and may not be in `map` at all.
+    dirty_ids: Vec<gix_hash::ObjectId>,
+    /// If `true`, the data of too many entries in `map` may have changed for `dirty_ids` to be worth maintaining.
+    all_dirty: bool,
     /// A buffer for writing commit data into.
     buf: Vec<u8>,
     /// Another buffer we typically use to store parents.

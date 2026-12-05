@@ -18,7 +18,7 @@ pub(crate) mod function {
         Graph, PriorityQueue,
         merge_base::{
             Flags,
-            function::{GenThenTime, insert_input_commits},
+            function::{GenThenTime, GenerationKind, insert_input_commits},
         },
     };
 
@@ -31,6 +31,8 @@ pub(crate) mod function {
     /// Reuse `graph` to retain cached commits between calls. Its flags are automatically cleared.
     /// With nonzero, unsaturated commit-graph generations, traversal stops once only shared history remains.
     /// Otherwise, the walk may visit all available ancestors to account for colors arriving at already visited commits.
+    /// Like in Git, the generation is the corrected commit date if all layers of the commit-graph have it, which limits
+    /// the walk to recent history, or the topological level otherwise.
     /// Exact counts can require substantially more traversal than [`is_ancestor()`](crate::merge_base::is_ancestor()).
     pub fn ahead_behind_counts(
         tip_commit_id: ObjectId,
@@ -43,7 +45,8 @@ pub(crate) mod function {
             return Ok(Outcome::default());
         }
 
-        graph.clear_commit_data(|flags| *flags = Flags::empty());
+        graph.reset_commit_data(drop);
+        let kind = GenerationKind::from_graph(graph);
         let both = Flags::COMMIT1 | Flags::COMMIT2;
         let mut queue = PriorityQueue::new();
         let mut pending_exclusive = 2;
@@ -51,7 +54,7 @@ pub(crate) mod function {
         let mut unreliable_generations = false;
         for (commit_id, color) in [(tip_commit_id, Flags::COMMIT1), (base_commit_id, Flags::COMMIT2)] {
             let commit = graph.get_mut(&commit_id).expect("input commits were inserted");
-            let info = GenThenTime::from(&*commit);
+            let info = GenThenTime::new(commit, kind);
             pending_outside_commit_graph += usize::from(info.is_outside_commit_graph());
             unreliable_generations |= !info.has_reliable_generation() && !info.is_outside_commit_graph();
             commit.data = color | Flags::ENQUEUED;
@@ -74,7 +77,7 @@ pub(crate) mod function {
                         if parent.data.contains(colors) {
                             return;
                         }
-                        let info = GenThenTime::from(&*parent);
+                        let info = GenThenTime::new(parent, kind);
                         unreliable_generations |= !info.has_reliable_generation() && !info.is_outside_commit_graph();
                         if parent.data.contains(Flags::ENQUEUED) {
                             pending_exclusive -= usize::from((parent.data & both) != both);
@@ -92,11 +95,10 @@ pub(crate) mod function {
 
         // Date ordering can revisit commits, so count only after their colors have settled.
         let mut counts = Outcome::default();
-        graph.clear_commit_data(|flags| {
-            let colors = *flags & both;
+        graph.reset_commit_data(|flags| {
+            let colors = flags & both;
             counts.ahead += usize::from(colors == Flags::COMMIT1);
             counts.behind += usize::from(colors == Flags::COMMIT2);
-            *flags = Flags::empty();
         });
         Ok(counts)
     }

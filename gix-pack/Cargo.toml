@@ -91,6 +91,7 @@ maplit = "1.0.2"
 criterion = "0.8.2"
 prodash = { version = "31.0.0", features = ["progress-log"] }
 insta = "1.46.3"
+serde_json = "1.0.150"
 
 [package.metadata.docs.rs]
 all-features = true

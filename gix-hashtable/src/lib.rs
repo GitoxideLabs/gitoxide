@@ -27,7 +27,8 @@ pub use hashbrown::{Equivalent, hash_map, hash_set, hash_table};
 pub mod sync {
     /// A map for associating data with object ids in a thread-safe fashion. It should scale well up to 256 threads.
     pub struct ObjectIdMap<V> {
-        /// Sharing is done by the first byte of the incoming object id.
+        /// Sharding is done by the ninth byte of the incoming object id, the first one [`Hasher`](crate::hash::Hasher)
+        /// doesn't use. Otherwise, a part of the hash would be the same for all ids in a shard, causing collisions.
         shards: [parking_lot::Mutex<super::HashMap<gix_hash::ObjectId, V>>; 256],
     }
 
@@ -44,7 +45,39 @@ pub mod sync {
         /// Insert `value` at `key` and return `None` if it's the first value at that location, or `Some(previous-value)`
         /// if `key` was already set.
         pub fn insert(&self, key: gix_hash::ObjectId, value: V) -> Option<V> {
-            self.shards[key.as_slice()[0] as usize].lock().insert(key, value)
+            self.shards[key.as_slice()[8] as usize].lock().insert(key, value)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::ObjectIdMap;
+
+        /// Return the number of shards used by 256 ids of `kind` that only differ in `bytes`.
+        fn occupied_shards(kind: gix_hash::Kind, bytes: std::ops::Range<usize>) -> usize {
+            let map = ObjectIdMap::default();
+            for value in 0..=u8::MAX {
+                let mut id = kind.null();
+                id.as_mut_slice()[bytes.clone()].fill(value);
+                map.insert(id, ());
+            }
+            map.shards.iter().filter(|shard| !shard.lock().is_empty()).count()
+        }
+
+        #[test]
+        fn shard_is_independent_of_the_hash() {
+            for &kind in gix_hash::Kind::all() {
+                assert_eq!(
+                    occupied_shards(kind, 0..8),
+                    1,
+                    "the bytes that form the hash don't affect the shard, so hashes within it remain well-distributed"
+                );
+                assert_eq!(
+                    occupied_shards(kind, 8..kind.len_in_bytes()),
+                    256,
+                    "the remaining bytes distribute ids across all shards"
+                );
+            }
         }
     }
 }

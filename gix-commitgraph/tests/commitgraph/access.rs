@@ -254,3 +254,162 @@ fn two_parents() {
     assert_eq!(cg.commit_at(refs["parent2"].pos()).generation().get(), 1);
     assert_eq!(cg.commit_at(refs["child"].pos()).generation().get(), 2);
 }
+
+/// Fixture graphs have only a few commits per fan-out bucket, so these graph files are created in memory
+/// to have lookups predict the position of commits in large buckets.
+mod large_buckets {
+    use gix_hash::{Kind, ObjectId};
+
+    /// Return an id of `first_byte`, the four bytes of `key` that positions are predicted from, and `tail`.
+    fn commit_id(object_hash: Kind, first_byte: u8, key: u32, tail: u64) -> ObjectId {
+        let mut bytes = [0; 32];
+        bytes[0] = first_byte;
+        bytes[1..5].copy_from_slice(&key.to_be_bytes());
+        bytes[5..13].copy_from_slice(&tail.to_be_bytes());
+        ObjectId::from_bytes_or_panic(&bytes[..object_hash.len_in_bytes()])
+    }
+
+    /// Return a graph file of commits with `commit_ids` in the given order, which has to be sorted for lookups to work.
+    fn file(commit_ids: &[ObjectId], object_hash: Kind) -> gix_testtools::TestResult<gix_commitgraph::File> {
+        let hash_len = object_hash.len_in_bytes();
+        let chunks = [
+            (*b"OIDF", 256 * 4),
+            (*b"OIDL", commit_ids.len() * hash_len),
+            (*b"CDAT", commit_ids.len() * (hash_len + 16)),
+            // The end of the chunk table is followed by the checksum.
+            ([0; 4], hash_len),
+        ];
+        let mut data = b"CGPH\x01".to_vec();
+        data.extend([object_hash as u8, chunks.len() as u8 - 1, 0 /* base graphs */]);
+        let mut offset = data.len() + chunks.len() * gix_chunk::file::Index::ENTRY_SIZE;
+        for (chunk_id, len) in chunks {
+            data.extend(chunk_id);
+            data.extend((offset as u64).to_be_bytes());
+            offset += len;
+        }
+        data.extend((0..=u8::MAX).flat_map(|first_byte| {
+            let count = commit_ids.iter().filter(|id| id.first_byte() <= first_byte).count();
+            (count as u32).to_be_bytes()
+        }));
+        data.extend(commit_ids.iter().flat_map(ObjectId::as_slice));
+        // Commit data and the checksum aren't looked at.
+        data.resize(offset, 0);
+        Ok(crate::mapped_file(&data, "in-memory.graph")?)
+    }
+
+    /// Return `commit_id` with a last byte, which no id of [`commit_id()`] has.
+    fn absent(mut commit_id: ObjectId) -> ObjectId {
+        *commit_id.as_mut_slice().last_mut().expect("ids aren't empty") = 1;
+        commit_id
+    }
+
+    /// Assert that a graph file finds all of `commit_ids` where they are stored, and nothing else.
+    fn assert_lookups(mut commit_ids: Vec<ObjectId>, object_hash: Kind) -> gix_testtools::TestResult {
+        commit_ids.sort();
+        let file = file(&commit_ids, object_hash)?;
+        for (pos, commit_id) in commit_ids.iter().enumerate() {
+            assert_eq!(
+                file.lookup(commit_id),
+                Some(gix_commitgraph::file::Position(pos as u32)),
+                "{commit_id} is found where it is stored"
+            );
+
+            let mut close = absent(*commit_id);
+            assert_eq!(file.lookup(close), None, "{close} merely follows {commit_id}");
+            close.as_mut_slice()[4] ^= 1;
+            assert_eq!(file.lookup(close), None, "{close} merely has a key like {commit_id}");
+        }
+        for first_byte in 0..=u8::MAX {
+            let absent_commit_id = absent(commit_id(object_hash, first_byte, 1 << 31, 0));
+            assert_eq!(
+                file.lookup(absent_commit_id),
+                None,
+                "{absent_commit_id} isn't found whether its bucket is empty or not"
+            );
+        }
+
+        let other_hash = if object_hash == Kind::Sha1 {
+            Kind::Sha256
+        } else {
+            Kind::Sha1
+        };
+        let mut bytes = [0; 32];
+        bytes[..object_hash.len_in_bytes()].copy_from_slice(commit_ids[0].as_slice());
+        assert_eq!(
+            file.lookup(ObjectId::from_bytes_or_panic(&bytes[..other_hash.len_in_bytes()])),
+            None,
+            "ids of another hash aren't found even if they are a prefix or an extension of one that is"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn uniformly_distributed_ids() -> gix_testtools::TestResult {
+        for object_hash in [Kind::Sha1, Kind::Sha256] {
+            let mut state = 0x9e3779b97f4a7c15_u64;
+            let mut random = || {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                state >> 32
+            };
+            // The last bucket is the large one to see that lookups stay within the file.
+            let mut commit_ids: Vec<_> = (0..2000)
+                .map(|_| commit_id(object_hash, 0xff, random() as u32, random() << 32 | random()))
+                .collect();
+            commit_ids.extend([0, u32::MAX].map(|key| commit_id(object_hash, 0xff, key, 0)));
+            commit_ids
+                .extend([0x01, 0xf0, 0xfe].map(|first_byte| commit_id(object_hash, first_byte, random() as u32, 0)));
+            assert_lookups(commit_ids, object_hash)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn clustered_ids() -> gix_testtools::TestResult {
+        for object_hash in [Kind::Sha1, Kind::Sha256] {
+            // The outlier of the first bucket is at a position smaller than the distance lookups move by to get there.
+            let high_keys_with_outlier = (0..300)
+                .map(|key| commit_id(object_hash, 0x00, u32::MAX - key, 0))
+                .chain([commit_id(object_hash, 0x00, 1 << 28, 0)]);
+            let low_keys_with_outlier = (0..300)
+                .map(|key| commit_id(object_hash, 0x10, key, 0))
+                .chain([commit_id(object_hash, 0x10, u32::MAX, 0)]);
+            let same_key = (0..300).map(|n| commit_id(object_hash, 0x20, 0x1234_5678, n << 40));
+            let same_first_8_bytes = (0..16).map(|nibble| commit_id(object_hash, 0x30, 0x1234_5678, nibble << 36));
+            assert_lookups(
+                high_keys_with_outlier
+                    .chain(low_keys_with_outlier)
+                    .chain(same_key)
+                    .chain(same_first_8_bytes)
+                    .collect(),
+                object_hash,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsorted_ids_do_not_panic_or_loop_forever() -> gix_testtools::TestResult {
+        for object_hash in [Kind::Sha1, Kind::Sha256] {
+            // Buckets hold ids with any of these first bytes, whose keys thus don't match their order either.
+            let commit_ids: Vec<_> = (0..1000u32)
+                .map(|n| {
+                    let first_byte = [0x10, 0x42, 0x90][n as usize % 3];
+                    commit_id(object_hash, first_byte, n.wrapping_mul(0x9e37_79b9), 0)
+                })
+                .collect();
+            let file = file(&commit_ids, object_hash)?;
+            for commit_id in &commit_ids {
+                if let Some(pos) = file.lookup(commit_id) {
+                    assert_eq!(
+                        file.id_at(pos),
+                        *commit_id,
+                        "corrupt files may miss commits, but find no other"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
