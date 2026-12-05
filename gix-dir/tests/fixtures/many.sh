@@ -542,3 +542,15 @@ git clone dir-with-tracked-file in-repo-hidden-worktree
   touch hidden/file
   git worktree add -b worktree-branch hidden/subdir/worktree
 )
+
+git init untracked-parent-with-ignored-only-subdir
+(cd untracked-parent-with-ignored-only-subdir
+  echo "*.log" > .gitignore
+  echo "a" > a.txt
+  git add .gitignore a.txt
+  git commit -m "init"
+  mkdir -p d/sub
+  echo "u" > d/u.txt
+  echo "q" > d/sub/q.log
+  git status --porcelain -unormal > .git/baseline-status
+)

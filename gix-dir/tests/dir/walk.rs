@@ -5700,3 +5700,31 @@ fn in_repo_hidden_worktree() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn untracked_parent_with_ignored_only_subdir_contents_collapses() -> TestResult {
+    let root = fixture("untracked-parent-with-ignored-only-subdir");
+    assert_eq!(
+        std::fs::read_to_string(root.join(".git/baseline-status"))?,
+        "?? d/\n",
+        "Git collapses `d` even though an ignored file lives in a subdirectory of it"
+    );
+    let ((_out, _root), entries) = collect(&root, None, |keep, ctx| {
+        walk(
+            &root,
+            ctx,
+            walk::Options {
+                emit_ignored: None,
+                emit_untracked: CollapseDirectory,
+                ..options()
+            },
+            keep,
+        )
+    });
+    assert_eq!(
+        entries,
+        [entry("d", Untracked, Directory)],
+        "ignored-only contents of a subdirectory don't stop the parent from collapsing"
+    );
+    Ok(())
+}

@@ -421,7 +421,7 @@ impl Mark {
     /// On `None`, the caller emits the entries and prevents ancestor collapse.
     #[expect(clippy::too_many_arguments)]
     fn try_collapse(
-        &self,
+        &mut self,
         dir_rela_path: &BStr,
         dir_info: classify::Outcome,
         state: &mut State,
@@ -470,6 +470,19 @@ impl Mark {
 
         if matching_entries != 0 && matching_entries != entries {
             return Ok(None);
+        }
+
+        if opts.emit_ignored.is_none()
+            && opts.for_deletion.is_none()
+            && untracked == 0
+            && expendable + precious == entries
+        {
+            // A directory whose entries are all ignored has nothing to report when ignored entries aren't
+            // emitted at all, so it must not stop an ancestor from collapsing. Otherwise a parent with
+            // untracked entries is emitted entry-by-entry where Git shows the collapsed directory.
+            // Deletion walks are excluded as they must not lose track of precious files.
+            let action = self.emit_all_held(state, opts, out, delegate)?;
+            return Ok(Some(action));
         }
 
         let collapse_untracked = opts.emit_untracked == CollapseDirectory
