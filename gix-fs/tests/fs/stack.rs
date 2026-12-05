@@ -61,8 +61,20 @@ struct FailOnce {
     popped_directories: Vec<PathBuf>,
 }
 
+impl FailOnce {
+    fn assert_parent_is_active(&self, stack: &Stack) {
+        assert_eq!(
+            self.directories.last().map(PathBuf::as_path),
+            stack.current_relative().parent(),
+            "the active directory stack should end at the parent before processing `{}`",
+            stack.current_relative().display()
+        );
+    }
+}
+
 impl gix_fs::stack::Delegate for FailOnce {
     fn push_directory(&mut self, stack: &Stack) -> std::io::Result<()> {
+        self.assert_parent_is_active(stack);
         if !self.failed && self.directory_to_fail_on.as_deref() == Some(stack.current_relative()) {
             self.failed = true;
             return Err(std::io::Error::other("failed to push directory"));
@@ -72,6 +84,7 @@ impl gix_fs::stack::Delegate for FailOnce {
     }
 
     fn push(&mut self, _is_last_component: bool, stack: &Stack) -> std::io::Result<()> {
+        self.assert_parent_is_active(stack);
         if !self.failed && self.path_to_fail_on.as_deref() == Some(stack.current_relative()) {
             self.failed = true;
             return Err(std::io::Error::other("failed to push"));
@@ -80,6 +93,7 @@ impl gix_fs::stack::Delegate for FailOnce {
     }
 
     fn pop_directory(&mut self) {
+        assert!(self.directories.len() > 1, "the root directory must never be popped");
         self.popped_directories
             .push(self.directories.pop().expect("directory to pop"));
     }
@@ -253,6 +267,34 @@ fn empty_paths_push_the_root_only_once() -> TestResult {
 }
 
 #[test]
+fn failed_root_push_is_retried_before_processing_components() -> TestResult {
+    let root = PathBuf::from(".");
+    let mut s = Stack::new(root.clone());
+    let mut r = FailOnce {
+        directory_to_fail_on: Some(PathBuf::new()),
+        ..Default::default()
+    };
+
+    let err = s
+        .make_relative_path_current("a/file", &mut r)
+        .expect_err("the root must be pushed before processing any component");
+    assert_eq!(
+        err.to_string(),
+        "failed to push directory",
+        "the root error is returned"
+    );
+    assert_eq!(s.current(), root, "a failed root push leaves the stack at the root");
+    assert_eq!(s.current_relative(), p(""), "no relative components were added");
+    assert!(r.directories.is_empty(), "there is no root directory state yet");
+
+    s.make_relative_path_current("a/file", &mut r)?;
+    s.make_relative_path_current("b/file", &mut r)?;
+    assert_eq!(r.directories, [p(""), p("b")], "the retried root is pushed only once");
+    assert_eq!(r.popped_directories, [p("a")], "switching paths never pops the root");
+    Ok(())
+}
+
+#[test]
 fn relative_components_are_invalid() -> TestResult {
     let root = PathBuf::from(".");
     let mut s = Stack::new(root.clone());
@@ -304,6 +346,20 @@ fn relative_components_are_invalid() -> TestResult {
     }
     "#);
     assert!(classify(&err).is_validation(), "peeked errors retain their cause too");
+    assert_eq!(
+        s.current_relative(),
+        p("a/b"),
+        "a component rejected during prefix matching leaves the previous path current"
+    );
+    assert_eq!(
+        r,
+        Record {
+            push_dir_count: 2,
+            dirs: vec![".".into(), "./a".into()],
+            push: 3,
+        },
+        "prefix matching does not change delegate state before accepting a component"
+    );
     Ok(())
 }
 
@@ -662,41 +718,52 @@ fn failed_directory_to_leaf_transition_does_not_keep_directory_state() -> TestRe
 
 #[test]
 fn failed_leaf_to_directory_transition_restores_leaf_state() -> TestResult {
-    let mut s = Stack::new(PathBuf::from("."));
-    let mut r = FailOnce {
-        directory_to_fail_on: Some(PathBuf::from("x/z")),
-        ..Default::default()
-    };
+    for (path_to_fail_on, directory_to_fail_on, expected_error) in [
+        (Some("x/z"), None, "failed to push"),
+        (None, Some("x/z"), "failed to push directory"),
+    ] {
+        let mut s = Stack::new(PathBuf::from("."));
+        let mut r = FailOnce::default();
+        s.make_relative_path_current("x/z", &mut r)?;
+        r.path_to_fail_on = path_to_fail_on.map(PathBuf::from);
+        r.directory_to_fail_on = directory_to_fail_on.map(PathBuf::from);
 
-    s.make_relative_path_current("x/z", &mut r)?;
-    let err = s.make_relative_path_current("x/z/a", &mut r).unwrap_err();
-    insta::assert_debug_snapshot!(err, "failed leaf to directory transition restores leaf state", @r#"
-    Custom {
-        kind: Other,
-        error: "failed to push directory",
+        let err = s
+            .make_relative_path_current("x/z/a", &mut r)
+            .expect_err("reusing a terminal entry as a parent requires both pushes to succeed");
+        assert_eq!(
+            err.to_string(),
+            expected_error,
+            "the failing callback's error is returned"
+        );
+        assert_eq!(
+            s.current_relative(),
+            p("x/z"),
+            "the failed directory transition must preserve the current path"
+        );
+        assert_eq!(r.directories, [p(""), p("x")], "only the ancestors stay active");
+
+        s.make_relative_path_current("x/q", &mut r)?;
+        assert_eq!(
+            s.current_relative(),
+            p("x/q"),
+            "a sibling can be selected after the error"
+        );
+        assert!(
+            r.popped_directories.is_empty(),
+            "the failed directory transition must not leave directory state to pop"
+        );
     }
-    "#);
-    assert_eq!(
-        s.current_relative(),
-        p("x/z"),
-        "the failed directory transition must restore the current path"
-    );
-    let popped_directories = r.popped_directories.len();
-
-    s.make_relative_path_current("x/q", &mut r)?;
-    assert_eq!(s.current_relative(), p("x/q"));
-    assert_eq!(
-        r.popped_directories.len(),
-        popped_directories,
-        "the failed directory transition must not leave directory state to pop"
-    );
     Ok(())
 }
 
 #[test]
 fn failed_child_push_after_leaf_to_directory_transition_restores_directory_state() -> TestResult {
-    let mut error_snapshots = Vec::new();
-    for (path_to_fail_on, directory_to_fail_on) in [(Some("x/z/a"), None), (None, Some("x/z/a"))] {
+    for (requested, path_to_fail_on, directory_to_fail_on, expected_error) in [
+        ("x/z/a", Some("x/z/a"), None, "failed to push"),
+        ("x/z/a/b", Some("x/z/a"), None, "failed to push"),
+        ("x/z/a/b", None, Some("x/z/a"), "failed to push directory"),
+    ] {
         let mut s = Stack::new(PathBuf::from("."));
         let mut r = FailOnce {
             path_to_fail_on: path_to_fail_on.map(PathBuf::from),
@@ -705,34 +772,42 @@ fn failed_child_push_after_leaf_to_directory_transition_restores_directory_state
         };
 
         s.make_relative_path_current("x/z", &mut r)?;
-        let err = s.make_relative_path_current("x/z/a/b", &mut r).unwrap_err();
-        error_snapshots.push(gix_testtools::redact_debug_snapshot(&(err), &[]));
+        let err = s
+            .make_relative_path_current(requested, &mut r)
+            .expect_err("a failed child push must abort the operation");
+        assert_eq!(
+            err.to_string(),
+            expected_error,
+            "the failing callback's error is returned"
+        );
+        assert_eq!(
+            s.current(),
+            s.root().join("x/z"),
+            "the failed child push must also restore the rooted path"
+        );
         assert_eq!(
             s.current_relative(),
             p("x/z"),
             "the failed child push must restore the current relative path"
         );
-        let popped_directories = r.popped_directories.len();
+        assert_eq!(
+            r.directories,
+            [p(""), p("x"), p("x/z")],
+            "the successful parent push is retained"
+        );
+        assert!(r.popped_directories.is_empty(), "a failed child push is not popped");
 
         s.make_relative_path_current("x/q", &mut r)?;
-        assert_eq!(s.current_relative(), p("x/q"));
         assert_eq!(
-            r.popped_directories[popped_directories],
-            PathBuf::from("x/z"),
-            "the successful leaf-to-directory transition remains the next directory state to pop"
+            s.current_relative(),
+            p("x/q"),
+            "a sibling can be selected after the error"
+        );
+        assert_eq!(
+            r.popped_directories,
+            [p("x/z")],
+            "only the successfully promoted directory is popped"
         );
     }
-    insta::assert_debug_snapshot!(error_snapshots, "failed child push after leaf to directory transition restores directory state", @r#"
-    [
-        Custom {
-            kind: Other,
-            error: "failed to push",
-        },
-        Custom {
-            kind: Other,
-            error: "failed to push directory",
-        },
-    ]
-    "#);
     Ok(())
 }

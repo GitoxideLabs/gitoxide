@@ -283,14 +283,14 @@ pub fn set_shared_repository_permissions(
 pub struct Stack {
     /// The prefix/root for all paths we handle.
     root: PathBuf,
-    /// the most recent known cached that we know is valid.
+    /// The path currently represented by the stack, including `root`.
     current: PathBuf,
-    /// The relative portion of `valid` that was added previously.
+    /// The portion of `current` relative to `root`.
     current_relative: PathBuf,
-    /// The amount of path components of 'current' beyond the roots components.
+    /// The number of components in `current_relative`.
     valid_components: usize,
     /// Whether `current` has active delegate directory state.
-    /// Terminal entries leave this `false`, even if they are directories.
+    /// Terminal relative entries leave this `false`, even if they are directories.
     ///
     /// A new stack starts at `root` with this flag `false`. It becomes `true` once
     /// [`stack::Delegate::push_directory()`] succeeds for the root, before any relative components are pushed.

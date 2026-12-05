@@ -48,15 +48,7 @@ impl gix_fs::stack::Delegate for StackDelegate<'_, '_> {
             }
             #[cfg(feature = "attributes")]
             State::AttributesAndIgnoreStack { ignore, attributes } => {
-                attributes.push_directory(
-                    stack.root(),
-                    stack.current(),
-                    &rela_dir,
-                    self.buf,
-                    self.id_mappings,
-                    self.objects,
-                    &mut self.statistics.attributes,
-                )?;
+                // Unlike attributes, ignore state can be rolled back completely by popping it.
                 ignore.push_directory(
                     stack.root(),
                     stack.current(),
@@ -67,6 +59,18 @@ impl gix_fs::stack::Delegate for StackDelegate<'_, '_> {
                     self.case,
                     &mut self.statistics.ignore,
                 )?;
+                if let Err(err) = attributes.push_directory(
+                    stack.root(),
+                    stack.current(),
+                    &rela_dir,
+                    self.buf,
+                    self.id_mappings,
+                    self.objects,
+                    &mut self.statistics.attributes,
+                ) {
+                    ignore.pop_directory();
+                    return Err(err);
+                }
             }
             State::IgnoreStack(ignore) => ignore.push_directory(
                 stack.root(),

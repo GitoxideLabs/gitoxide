@@ -100,13 +100,6 @@ impl Attributes {
         use gix_attributes::search::Attributes as Parse;
 
         let is_root = root == dir;
-        // An empty path or a failed first component can cause another push of the root, which is never popped.
-        if is_root && self.stack.num_pattern_lists() != 0 {
-            // Reloading root macros could override higher-priority macros from `.git/info/attributes`.
-            // Retry only the info file if a non-permission I/O error left it pending.
-            return self.load_info_attributes(buf, stats);
-        }
-
         let mut from_index = |buf: &mut Vec<u8>| -> std::io::Result<_> {
             let path = gix_path::join_bstr_unix_pathsep(rela_dir, ".gitattributes");
             let Ok(idx) = id_mappings.binary_search_by(|t| t.0.as_bstr().cmp(path.as_ref())) else {
@@ -137,6 +130,17 @@ impl Attributes {
                 list => list,
             },
         };
+        // Read both lists before registering either, but register info macros last so they take precedence.
+        let info_patterns = if is_root && let Some(info_attr) = &self.info_attributes {
+            let list = Parse::from_file(info_attr, None, true, buf)?;
+            self.info_attributes = None;
+            stats.pattern_files += usize::from(list.is_some());
+            stats.tried_pattern_files += 1;
+            list
+        } else {
+            None
+        };
+
         // Even directories without a file need a stack entry for the matching pop.
         self.stack.add_pattern_list(
             patterns.unwrap_or(PatternList {
@@ -147,23 +151,9 @@ impl Attributes {
             &mut self.collection,
             is_root,
         );
-        if is_root {
-            self.load_info_attributes(buf, stats)?;
+        if let Some(list) = info_patterns {
+            self.info.add_pattern_list(list, &mut self.collection, true);
         }
-        Ok(())
-    }
-
-    fn load_info_attributes(&mut self, buf: &mut Vec<u8>, stats: &mut Statistics) -> std::io::Result<()> {
-        if let Some(info_attr) = &self.info_attributes {
-            let list = gix_attributes::search::Attributes::from_file(info_attr, None, true, buf)?;
-            self.info_attributes = None;
-            stats.pattern_files += usize::from(list.is_some());
-            stats.tried_pattern_files += 1;
-            if let Some(list) = list {
-                self.info.add_pattern_list(list, &mut self.collection, true);
-            }
-        }
-
         Ok(())
     }
 
