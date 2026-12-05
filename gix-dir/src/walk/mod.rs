@@ -135,8 +135,7 @@ pub enum CollapsedEntriesEmissionMode {
     All,
 }
 
-/// When the walk is for deletion, assure that we don't collapse directories that have precious files in
-/// them, and otherwise assure that no entries are observable that shouldn't be deleted.
+/// How a deletion walk searches for nested repositories in ignored directories.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub enum ForDeletionMode {
     /// We will stop traversing into ignored directories which may save a lot of time, but also may include nested repositories
@@ -173,14 +172,15 @@ pub struct Options<'a> {
     /// If `Some(mode)`, entries that are ignored will be emitted according to the given `mode`.
     /// If `None`, ignored entries will not be emitted at all.
     pub emit_ignored: Option<EmissionMode>,
-    /// When the walk is for deletion, this must be `Some(_)` to assure we don't collapse directories that have precious files in
-    /// them, and otherwise assure that no entries are observable that shouldn't be deleted.
-    /// If `None`, precious files are treated like expendable files, which is usually what you want when displaying them
-    /// for addition to the repository, and the collapse of folders can be more generous in relation to ignored files.
+    /// Set this when using entries as deletion candidates. Directory summaries then preserve
+    /// unselected paths and ignored contents that the caller will keep.
     /// Directory-open and iteration errors abort deletion walks, including errors caused by disappearing paths.
     /// Other walks skip the unreadable directory, report the failure through tracing and
     /// [`Outcome::read_dir_errors`], and prevent its ancestors from collapsing.
     pub for_deletion: Option<ForDeletionMode>,
+    /// The caller will delete expendable ignored entries. In a deletion walk, these can then be
+    /// combined with untracked entries into a directory candidate. Precious entries remain separate.
+    pub delete_expendable_ignored: bool,
     /// If `true`, we will not only find non-bare repositories in untracked directories, but also bare ones.
     ///
     /// Note that this is very costly, but without it, bare repositories will appear like untracked directories when collapsed,

@@ -154,7 +154,9 @@ fn visit(
             action
         } else if let Mode::Entries { state, .. } = &mut mode {
             // A directory offered for deletion would also remove paths skipped by the pathspec.
-            prevent_collapse |= opts.for_deletion.is_some() && info.status.is_pruned() && info.property.is_none();
+            prevent_collapse |= opts.for_deletion.is_some()
+                && (info.status.is_pruned() && info.property.is_none()
+                    || info.pathspec_match == Some(PathspecMatch::Excluded));
             if opts.for_deletion == Some(ForDeletionMode::IgnoredDirectoriesCanHideNestedRepositories)
                 && info.disk_kind == Some(entry::Kind::Directory)
                 && matches!(info.status, Status::Ignored(_))
@@ -196,11 +198,10 @@ fn visit(
             state,
             &mut prevent_collapse,
             current,
-            current_bstr,
+            current_bstr.as_bstr(),
             info,
             opts,
             out,
-            ctx,
             delegate,
         )?
     } else {
@@ -286,7 +287,9 @@ impl State {
 
     /// Hold the entry with the given `status` if it's a candidate for collapsing the containing directory.
     fn held_for_directory_collapse(&mut self, rela_path: &BStr, info: classify::Outcome, opts: &Options<'_>) -> bool {
-        if opts.should_hold(info.status) {
+        if opts.should_hold(info.status)
+            && (opts.for_deletion.is_some() || opts.emit_pruned || info.pathspec_match != Some(PathspecMatch::Excluded))
+        {
             self.hold(rela_path, info, info.property == Some(entry::Property::EmptyDirectory));
             true
         } else {
@@ -356,15 +359,13 @@ impl Mark {
         state: &mut State,
         prevent_collapse: &mut bool,
         dir_path: &Path,
-        dir_rela_path: &mut BString,
+        dir_rela_path: &BStr,
         dir_info: classify::Outcome,
         opts: Options<'_>,
         out: &mut walk::Outcome,
-        ctx: &mut Context<'_>,
         delegate: &mut dyn walk::Delegate,
     ) -> Result<Action> {
         if num_entries == 0 {
-            let dir_rela_path = dir_rela_path.as_bstr();
             let empty_info = classify::Outcome {
                 property: {
                     assert_ne!(
@@ -381,10 +382,6 @@ impl Mark {
                         dir_info.property
                     }
                 },
-                pathspec_match: ctx
-                    .pathspec
-                    .pattern_matching_relative_path(dir_rela_path, Some(true), ctx.pathspec_attributes)
-                    .map(Into::into),
                 ..dir_info
             };
             if opts.should_hold(empty_info.status) {
@@ -401,7 +398,7 @@ impl Mark {
         {
             // A subtree without reported entries doesn't affect its parent's status summary.
             Ok(std::ops::ControlFlow::Continue(()))
-        } else if let Some(action) = self.try_collapse(dir_rela_path, dir_info, state, out, opts, ctx, delegate)? {
+        } else if let Some(action) = self.try_collapse(dir_rela_path, dir_info, state, out, opts, delegate)? {
             Ok(action)
         } else {
             *prevent_collapse = true;
@@ -428,15 +425,13 @@ impl Mark {
 
     /// Collapse the held entries or leave them on hold for the parent's decision.
     /// On `None`, the caller emits the entries and prevents ancestor collapse.
-    #[expect(clippy::too_many_arguments)]
     fn try_collapse(
         &self,
-        dir_rela_path: &mut BString,
+        dir_rela_path: &BStr,
         dir_info: classify::Outcome,
         state: &mut State,
         out: &mut walk::Outcome,
         opts: Options<'_>,
-        ctx: &mut Context<'_>,
         delegate: &mut dyn walk::Delegate,
     ) -> Result<Option<Action>> {
         if !self.may_collapse || dir_info.status == Status::Tracked {
@@ -485,7 +480,7 @@ impl Mark {
             && untracked + expendable + precious == entries
             && (opts.for_deletion.is_none()
                 || (precious == 0 && expendable == 0)
-                || (precious == 0 && opts.emit_ignored.is_some()));
+                || (precious == 0 && opts.delete_expendable_ignored && opts.emit_ignored.is_some()));
         // Status treats a tree of empty directories and ignored files as having no untracked files.
         let empty_untracked_collapse =
             collapse_untracked && opts.for_deletion.is_none() && empty_untracked == untracked;
@@ -507,19 +502,9 @@ impl Mark {
             _ => return Ok(None),
         };
 
-        // Git matches directory summaries with a trailing slash, so a glob selecting
-        // only files inside the directory can't select the summary itself.
-        dir_rela_path.push(b'/');
-        let directory_excluded = ctx
-            .pathspec
-            .pattern_matching_relative_path(dir_rela_path.as_bstr(), Some(true), &mut |path, case, is_dir, attrs| {
-                (ctx.pathspec_attributes)(path[..path.len() - 1].as_bstr(), case, is_dir, attrs)
-            })
-            .map(|m| m.is_excluded());
-        dir_rela_path.pop();
-        match directory_excluded {
-            Some(false) => {}
-            Some(true) => return Ok(None),
+        match dir_info.pathspec_match {
+            Some(PathspecMatch::Excluded) => return Ok(None),
+            Some(_) => {}
             // A selected ancestor may still summarize these entries.
             None => return Ok(Some(std::ops::ControlFlow::Continue(()))),
         }
@@ -582,7 +567,7 @@ impl Mark {
         out.seen_entries += removed_without_emitting as u32;
 
         state.hold(
-            dir_rela_path.as_bstr(),
+            dir_rela_path,
             classify::Outcome {
                 status: dir_status,
                 property,

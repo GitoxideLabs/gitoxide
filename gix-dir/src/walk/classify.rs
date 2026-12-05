@@ -51,7 +51,7 @@ pub fn root(
         )?;
         if !out.status.can_recurse(
             out.disk_kind,
-            out.pathspec_match,
+            out.pathspec_match_for_recursion(),
             options.for_deletion,
             worktree_root_is_repository,
         ) {
@@ -78,9 +78,16 @@ pub struct Outcome {
     pub index_kind: Option<entry::Kind>,
     /// If a pathspec matched, this is how it matched. Maybe `None` if computation didn't see the need to evaluate it.
     pub pathspec_match: Option<PathspecMatch>,
+    pub(super) recurse_ignored: bool,
 }
 
 impl Outcome {
+    pub(super) fn pathspec_match_for_recursion(self) -> Option<PathspecMatch> {
+        self.recurse_ignored
+            .then_some(PathspecMatch::Prefix)
+            .or(self.pathspec_match)
+    }
+
     fn with_status(mut self, status: entry::Status) -> Self {
         self.status = status;
         self
@@ -101,6 +108,7 @@ impl From<&Entry> for Outcome {
             disk_kind: e.disk_kind,
             index_kind: e.index_kind,
             pathspec_match: e.pathspec_match,
+            recurse_ignored: false,
         }
     }
 }
@@ -155,6 +163,7 @@ pub fn path(
         disk_kind,
         index_kind: None,
         pathspec_match: None,
+        recurse_ignored: false,
     };
     if is_eq(rela_path[filename_start_idx..].as_bstr(), ".git", ignore_case) {
         out.pathspec_match = ctx
@@ -215,11 +224,25 @@ pub fn path(
         }
     }
 
-    // We always check the pathspec to have the value filled in reliably.
-    out.pathspec_match = ctx
-        .pathspec
-        .pattern_matching_relative_path(rela_path.as_bstr(), kind.map(|ft| ft.is_dir()), ctx.pathspec_attributes)
-        .map(Into::into);
+    // Git uses the slash-terminated name for ordinary directories, including before descent.
+    out.pathspec_match = if kind == Some(entry::Kind::Directory)
+        && index_kind != Some(entry::Kind::Repository)
+        && !rela_path.is_empty()
+    {
+        rela_path.push(b'/');
+        let matched = ctx
+            .pathspec
+            .pattern_matching_relative_path(rela_path.as_bstr(), Some(true), &mut |path, case, is_dir, attrs| {
+                (ctx.pathspec_attributes)(path[..path.len() - 1].as_bstr(), case, is_dir, attrs)
+            })
+            .map(Into::into);
+        rela_path.pop();
+        matched
+    } else {
+        ctx.pathspec
+            .pattern_matching_relative_path(rela_path.as_bstr(), kind.map(|ft| ft.is_dir()), ctx.pathspec_attributes)
+            .map(Into::into)
+    };
 
     if worktree_relative_worktree_dirs.is_some_and(|worktrees| worktrees.contains(&*rela_path)) {
         return Ok(out
@@ -276,9 +299,12 @@ pub fn path(
         .or_raise(|| message("Failed to update the excludes stack to see if a path is excluded"))?
     {
         if emit_ignored.is_some() {
+            let inspect_ignored_for_pathspec = for_deletion.is_some() && ctx.pathspec.patterns().next().is_some();
             let check_ignored_repository = kind == Some(entry::Kind::Directory)
-                && options.hide_empty_ignored_directories()
-                && (!options.skip_ignored_directory_checks || out.pathspec_match.is_none_or(|m| !m.should_ignore()));
+                && (inspect_ignored_for_pathspec
+                    || options.hide_empty_ignored_directories()
+                        && (!options.skip_ignored_directory_checks
+                            || out.pathspec_match.is_none_or(|m| !m.should_ignore())));
             if matches!(
                 for_deletion,
                 Some(
@@ -295,19 +321,16 @@ pub fn path(
                     ),
                 );
             }
-            if kind.is_some_and(|d| d.is_recursable_dir())
+            out.recurse_ignored = kind.is_some_and(|d| d.is_recursable_dir())
+                && out.pathspec_match != Some(PathspecMatch::Excluded)
                 && (out.pathspec_match.is_none()
-                    || worktree_relative_worktree_dirs.is_some_and(|worktrees| {
-                        for_deletion.is_some()
-                            && worktrees
+                    || inspect_ignored_for_pathspec
+                    || for_deletion.is_some()
+                        && worktree_relative_worktree_dirs.is_some_and(|worktrees| {
+                            worktrees
                                 .iter()
                                 .any(|dir| dir.starts_with_str(&*rela_path) && dir.get(rela_path.len()) == Some(&b'/'))
-                    }))
-            {
-                // We have patterns that didn't match at all, *yet*, or there are contained worktrees.
-                // We want to look inside.
-                out.pathspec_match = Some(PathspecMatch::Prefix);
-            }
+                        }));
         }
         return Ok(out
             .with_status(entry::Status::Ignored(excluded))

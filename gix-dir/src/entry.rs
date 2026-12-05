@@ -199,7 +199,9 @@ impl Status {
                 ft.is_recursable_dir()
             }
         });
-        if !is_dir_on_disk {
+        if !is_dir_on_disk
+            || pathspec_match == Some(PathspecMatch::Excluded) && (*self != Status::Tracked || for_deletion.is_some())
+        {
             return false;
         }
         match self {
