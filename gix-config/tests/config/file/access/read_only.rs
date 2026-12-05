@@ -868,10 +868,17 @@ fn multi_line_value_starting_on_a_continuation_line_is_not_indented() -> gix_tes
         .expect("Git's non-empty baseline must end in NUL");
 
     let mut records = baseline.split(|byte| *byte == 0);
+    // Before v2.45 Git replaced literal HT characters in a continued value with spaces, which is
+    // why its recorded value for a continuation line indented with a tab is not the value Git
+    // reads today. Only that record is unusable there, so the others stay under test.
+    let skip_tab_corruption = *gix_testtools::GIT_BASH_VERSION < (2, 45, 0);
     while let Some(description) = records.next() {
         let description = std::str::from_utf8(description)?;
         let config = records.next().expect("each description must be followed by a config");
         let expected = records.next().expect("each config must be followed by Git's value");
+        if skip_tab_corruption && description == "indentation-after-content" {
+            continue;
+        }
         let expected = BString::from(expected);
         let file = File::try_from(config.as_bstr())?;
         assert_eq!(
