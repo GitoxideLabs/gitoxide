@@ -227,6 +227,49 @@ git init --bare multiple-urls
   } > baseline.git
 )
 
+git init --bare url-rewrite-matching
+(cd url-rewrite-matching
+  # Rewrites use literal input bytes, even when parsing would change the spelling.
+  # The first base wins ties even when its matching prefix is added in a later section.
+  cat <<'EOF' >> config
+[remote "spelling"]
+  url = ext://host/repo
+  url = https://MiXeD.example:443/repo
+  url = https://mixed.example:443/repo
+[remote "explicit"]
+  url = https://MiXeD.example:443/repo
+  pushUrl = ext://host/repo
+[remote "mixed-push"]
+  url = alias:unmatched-by-push
+  url = ext://host/repo
+[remote "tie"]
+  url = alias:repo/sub
+[url "https://fetch.example/"]
+  insteadOf = ext://host/
+[url "ssh://push.example/"]
+  pushInsteadOf = ext://host/
+[url "https://preserved.example/"]
+  insteadOf = https://MiXeD.example:443/
+[url "https://lowercase.example/"]
+  insteadOf = https://mixed.example:443/
+[url "https://first.example/"]
+  insteadOf = unrelated:
+[url "https://second.example/"]
+  insteadOf = alias:repo
+[url "https://short.example/"]
+  insteadOf = alias:
+[url "https://first.example/"]
+  insteadOf = alias:repo
+[url "https://chained.example/"]
+  insteadOf = https://first.example/
+EOF
+  for name in spelling explicit mixed-push tie
+  do
+    git remote get-url --all "$name" > "$name.fetch"
+    git remote get-url --all --push "$name" > "$name.push"
+  done
+)
+
 git init --bare multiple-bad-url-rewriting
 (cd multiple-bad-url-rewriting
 

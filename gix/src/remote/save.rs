@@ -18,8 +18,8 @@ impl Remote<'_> {
                 .urls
                 .first()
                 .or_else(|| self.push_urls.first())
-                .expect("anonymous remotes always have a URL")
-                .to_bstring();
+                .expect("anonymous remotes always have a URL");
+            let url = &url.original;
             return Err(Error::from_error(gix_error::message!(
                 "The remote pointing to {url} is anonymous and can't be saved."
             )));
@@ -84,14 +84,14 @@ impl Remote<'_> {
         }
         if !self.fetch_url_from_subsection {
             for url in &self.urls {
-                section.push("url", url.to_bstring())?;
+                section.push("url", &url.original)?;
             }
         }
         if needs_push_url_reset {
             section.push(config::tree::Remote::PUSH_URL.name, "")?;
         }
         for url in &self.push_urls {
-            section.push("pushurl", url.to_bstring())?;
+            section.push("pushurl", &url.original)?;
         }
         if self.fetch_tags != Default::default() {
             section.push(

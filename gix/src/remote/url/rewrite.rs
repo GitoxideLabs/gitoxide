@@ -1,17 +1,26 @@
-use gix_parallel::OwnShared;
+use gix_error::ResultExt;
 
 use crate::{
-    bstr::{BStr, BString, ByteVec},
+    Result,
+    bstr::{BStr, BString, ByteSlice},
     config,
     remote::Direction,
 };
 
 #[derive(Debug, Clone)]
 struct Replace {
-    find: BString,
-    with: OwnShared<BString>,
+    base: BString,
+    prefixes: Vec<BString>,
 }
 
+/// Git's `url.<base>.insteadOf` and `url.<base>.pushInsteadOf` rewrite rules.
+///
+/// Each rule kind groups prefixes by replacement base in first-seen configuration order.
+/// [`Self::apply()`] replaces the longest literal, case-sensitive prefix once, without URL
+/// normalization. Equal-length matches favor the first registered base for that rule kind.
+///
+/// Callers select `insteadOf` for fetch and explicit push URLs, or `pushInsteadOf` to derive
+/// push URLs when none are configured.
 #[derive(Default, Debug, Clone)]
 pub(crate) struct Rewrite {
     url_rewrite: Vec<Replace>,
@@ -24,25 +33,29 @@ impl Rewrite {
         config
             .sections_by_name_and_filter("url", &mut filter)
             .map(|sections| {
-                let mut url_rewrite = Vec::new();
+                let mut url_rewrite = Vec::<Replace>::new();
                 let mut push_url_rewrite = Vec::new();
                 for section in sections {
-                    let replace = match section.header().subsection_name() {
-                        Some(base) => OwnShared::new(base.to_owned()),
-                        None => continue,
+                    let Some(base) = section.header().subsection_name() else {
+                        continue;
                     };
-
-                    for instead_of in section.values(config::tree::Url::INSTEAD_OF.name) {
-                        url_rewrite.push(Replace {
-                            with: OwnShared::clone(&replace),
-                            find: instead_of,
-                        });
-                    }
-                    for instead_of in section.values(config::tree::Url::PUSH_INSTEAD_OF.name) {
-                        push_url_rewrite.push(Replace {
-                            with: OwnShared::clone(&replace),
-                            find: instead_of,
-                        });
+                    for (rules, key) in [
+                        (&mut url_rewrite, &config::tree::Url::INSTEAD_OF),
+                        (&mut push_url_rewrite, &config::tree::Url::PUSH_INSTEAD_OF),
+                    ] {
+                        let prefixes = section.values(key.name);
+                        if prefixes.is_empty() {
+                            continue;
+                        }
+                        // Like Git, group by replacement base in first-seen order, independently for each rule kind.
+                        if let Some(rule) = rules.iter_mut().find(|rule| rule.base.as_bstr() == base) {
+                            rule.prefixes.extend(prefixes);
+                        } else {
+                            rules.push(Replace {
+                                base: base.to_owned(),
+                                prefixes,
+                            });
+                        }
                     }
                 }
                 Rewrite {
@@ -63,35 +76,26 @@ impl Rewrite {
         }
     }
 
-    pub fn longest(&self, url: &gix_url::Url, direction: Direction) -> Option<BString> {
-        if self.replacements_for(direction).is_empty() {
-            None
-        } else {
-            let mut url = url.to_bstring();
-            self.rewrite_url_in_place(&mut url, direction).then_some(url)
-        }
-    }
-
-    /// Rewrite the given `url` of `direction` and return `true` if a replacement happened.
-    ///
-    /// Note that the result must still be checked for validity, it might not be a valid URL as we do a syntax-unaware replacement.
-    pub fn rewrite_url_in_place(&self, url: &mut BString, direction: Direction) -> bool {
-        self.replacements_for(direction)
-            .iter()
-            .fold(None::<(usize, &BStr)>, |mut acc, replace| {
-                if url.starts_with(replace.find.as_ref()) {
-                    let (bytes_matched, prev_rewrite_with) =
-                        acc.get_or_insert((replace.find.len(), replace.with.as_slice().into()));
-                    if *bytes_matched < replace.find.len() {
-                        *bytes_matched = replace.find.len();
-                        *prev_rewrite_with = replace.with.as_slice().into();
-                    }
+    /// Apply the longest literal prefix once, breaking ties by replacement-base order as Git does.
+    pub fn apply(&self, url: &BStr, direction: Direction, error_kind: Direction) -> Result<Option<gix_url::Url>> {
+        let mut best = None;
+        for rule in self.replacements_for(direction) {
+            for prefix in &rule.prefixes {
+                if best.is_none_or(|(len, _)| prefix.len() > len) && url.starts_with(prefix.as_slice()) {
+                    best = Some((prefix.len(), rule.base.as_bstr()));
                 }
-                acc
+            }
+        }
+        best.map(|(len, base)| {
+            let mut rewritten = Vec::with_capacity(base.len() + url.len() - len);
+            rewritten.extend_from_slice(base);
+            rewritten.extend_from_slice(&url[len..]);
+            gix_url::parse(&rewritten).or_raise(|| {
+                let kind = error_kind.as_str();
+                let url = rewritten.as_bstr();
+                gix_error::message!("The rewritten {kind} url {url:?} failed to parse")
             })
-            .map(|(bytes_matched, replace_with)| {
-                url.replace_range(..bytes_matched, replace_with);
-            })
-            .is_some()
+        })
+        .transpose()
     }
 }

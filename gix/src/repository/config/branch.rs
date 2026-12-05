@@ -324,9 +324,12 @@ impl crate::Repository {
         let name = self.branch_remote_name(short_branch_name, direction)?;
         self.try_find_remote(name.as_bstr()).or_else(|| {
             if name == "." {
-                Some(self.self_remote_url().and_then(|url| self.remote_at(url)))
+                Some(
+                    self.self_remote_url()
+                        .and_then(|url| crate::Remote::from_fetch_url(url.into(), true, self)),
+                )
             } else if name.contains(&b'/') {
-                Some(gix_url::parse(&name).and_then(|url| self.remote_at(url)))
+                Some(self.remote_at(name))
             } else {
                 None
             }

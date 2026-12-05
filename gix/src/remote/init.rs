@@ -1,195 +1,110 @@
-use gix_error::ResultExt;
-
 use gix_refspec::RefSpec;
 
-use crate::{Error, Remote, Repository, Result, config, remote};
-
-type UrlAliases = Vec<Option<gix_url::Url>>;
-type UrlRewriteAliases = (UrlAliases, UrlAliases, UrlAliases);
+use crate::{
+    Remote, Repository, Result,
+    remote::{self, Direction, url::Location},
+};
 
 /// Initialization
 impl<'repo> Remote<'repo> {
+    /// Create a configured remote from already parsed locations and refspecs.
+    ///
+    /// Set `fetch_url_from_subsection` when the fetch URL was inferred from the subsection name,
+    /// so saving the remote does not write it as an explicit `url` entry.
+    ///
+    /// If `should_rewrite_urls` is set, apply the rules to the retained URL spellings. Malformed
+    /// `insteadOf` results for fetch or explicit push URLs are errors; malformed `pushInsteadOf`
+    /// results are ignored.
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn from_preparsed_config(
         name: remote::ConfiguredName,
-        urls: Vec<gix_url::Url>,
+        urls: Vec<Location>,
         fetch_url_from_subsection: bool,
-        push_urls: Vec<gix_url::Url>,
+        push_urls: Vec<Location>,
         fetch_specs: Vec<RefSpec>,
         push_specs: Vec<RefSpec>,
         should_rewrite_urls: bool,
         fetch_tags: remote::fetch::Tags,
         repo: &'repo Repository,
     ) -> Result<Self> {
-        let (url_aliases, url_push_aliases, push_url_aliases) = if should_rewrite_urls {
-            rewrite_urls(&repo.config, &urls, &push_urls)
-        } else {
-            Ok((
-                vec![None; urls.len()],
-                vec![None; urls.len()],
-                vec![None; push_urls.len()],
-            ))
-        }?;
-        Ok(Remote {
+        let mut remote = Remote {
             name: Some(name),
             urls,
             fetch_url_from_subsection,
-            url_aliases,
-            url_push_aliases,
+            url_push_aliases: Vec::new(),
             push_urls,
-            push_url_aliases,
             fetch_specs,
             push_specs,
             fetch_tags,
             repo,
-        })
+        };
+        if should_rewrite_urls {
+            remote.apply_rewrites(false)?;
+        }
+        Ok(remote)
     }
 
-    pub(crate) fn from_fetch_url<Url, E>(url: Url, should_rewrite_urls: bool, repo: &'repo Repository) -> Result<Self>
-    where
-        Url: TryInto<gix_url::Url, Error = E>,
-        E: std::error::Error + Send + Sync + 'static,
-    {
-        Self::from_fetch_url_inner(url.try_into().or_error()?, should_rewrite_urls, repo)
-    }
-
-    fn from_fetch_url_inner(url: gix_url::Url, should_rewrite_urls: bool, repo: &'repo Repository) -> Result<Self> {
-        let urls = vec![url];
-        let (url_aliases, url_push_aliases, _) = if should_rewrite_urls {
-            rewrite_urls(&repo.config, &urls, &[])
-        } else {
-            Ok((vec![None; urls.len()], vec![None; urls.len()], Vec::new()))
-        }?;
-        Ok(Remote {
+    /// Create an anonymous remote with one fetch URL, no explicit push URL, and no refspecs.
+    ///
+    /// If `should_rewrite_urls` is set, match `insteadOf` and `pushInsteadOf` against the spelling
+    /// retained by `url`. A malformed `insteadOf` result is an error. If `pushInsteadOf` does not
+    /// yield a usable URL, use the effective fetch URL for pushing.
+    pub(crate) fn from_fetch_url(url: Location, should_rewrite_urls: bool, repo: &'repo Repository) -> Result<Self> {
+        let mut remote = Remote {
             name: None,
-            urls,
+            urls: vec![url],
             fetch_url_from_subsection: false,
-            url_aliases,
-            url_push_aliases,
+            url_push_aliases: Vec::new(),
             push_urls: Vec::new(),
-            push_url_aliases: Vec::new(),
             fetch_specs: Vec::new(),
             push_specs: Vec::new(),
             fetch_tags: Default::default(),
             repo,
-        })
+        };
+        if should_rewrite_urls {
+            remote.apply_rewrites(false)?;
+        }
+        Ok(remote)
     }
 }
 
-pub(crate) fn rewrite_url(
-    config: &config::Cache,
-    url: &gix_url::Url,
-    direction: remote::Direction,
-    error_kind: remote::Direction,
-) -> Result<Option<gix_url::Url>> {
-    config
-        .url_rewrite()
-        .longest(url, direction)
-        .map(|url| {
-            gix_url::parse(&url).or_raise(|| {
-                let kind = match error_kind {
-                    remote::Direction::Fetch => "fetch",
-                    remote::Direction::Push => "push",
-                };
-                gix_error::message!("The rewritten {kind} url {url:?} failed to parse")
-            })
-        })
-        .transpose()
-}
-
-pub(crate) fn rewrite_url_aliases(
-    config: &config::Cache,
-    urls: &[gix_url::Url],
-    direction: remote::Direction,
-) -> Result<Vec<Option<gix_url::Url>>> {
-    rewrite_url_aliases_with_error_kind(config, urls, direction, direction)
-}
-
-pub(crate) fn rewrite_url_aliases_with_error_kind(
-    config: &config::Cache,
-    urls: &[gix_url::Url],
-    direction: remote::Direction,
-    error_kind: remote::Direction,
-) -> Result<Vec<Option<gix_url::Url>>> {
-    urls.iter()
-        .map(|url| rewrite_url(config, url, direction, error_kind))
-        .collect()
-}
-
-pub(crate) fn rewrite_url_aliases_non_destructive(
-    config: &config::Cache,
-    urls: &[gix_url::Url],
-    direction: remote::Direction,
-) -> (Vec<Option<gix_url::Url>>, Option<Error>) {
-    rewrite_url_aliases_non_destructive_with_error_kind(config, urls, direction, direction)
-}
-
-pub(crate) fn rewrite_url_aliases_non_destructive_with_error_kind(
-    config: &config::Cache,
-    urls: &[gix_url::Url],
-    direction: remote::Direction,
-    error_kind: remote::Direction,
-) -> (Vec<Option<gix_url::Url>>, Option<Error>) {
-    let mut first_error = None;
-    let aliases = urls
-        .iter()
-        .map(|url| match rewrite_url(config, url, direction, error_kind) {
-            Ok(alias) => alias,
-            Err(err) => {
+impl Remote<'_> {
+    pub(crate) fn apply_rewrites(&mut self, report_push_fallback_error: bool) -> Result<()> {
+        let rules = self.repo.config.url_rewrite();
+        let mut first_error = None;
+        for url in &mut self.urls {
+            if let Err(err) = url.rewrite(rules, Direction::Fetch) {
                 first_error.get_or_insert(err);
-                None
             }
-        })
-        .collect();
-    (aliases, first_error)
-}
+        }
+        if let Err(err) = self.update_push_fallbacks()
+            && report_push_fallback_error
+        {
+            first_error.get_or_insert(err);
+        }
+        for url in &mut self.push_urls {
+            if let Err(err) = url.rewrite(rules, Direction::Push) {
+                first_error.get_or_insert(err);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
 
-pub(crate) fn rewrite_url_aliases_with_fallback_non_destructive(
-    config: &config::Cache,
-    urls: &[gix_url::Url],
-    direction: remote::Direction,
-    fallback: remote::Direction,
-) -> (Vec<Option<gix_url::Url>>, Option<Error>) {
-    let mut first_error = None;
-    let aliases = urls
-        .iter()
-        .map(|url| match rewrite_url(config, url, direction, direction) {
-            Ok(Some(alias)) => Some(alias),
-            Ok(None) => match rewrite_url(config, url, fallback, direction) {
-                Ok(alias) => alias,
-                Err(err) => {
-                    first_error.get_or_insert(err);
-                    None
+    pub(crate) fn update_push_fallbacks(&mut self) -> Result<()> {
+        self.url_push_aliases.clear();
+        let mut first_error = None;
+        if self.push_urls.is_empty() {
+            let rules = self.repo.config.url_rewrite();
+            for url in &self.urls {
+                match rules.apply(url.original.as_ref(), Direction::Push, Direction::Push) {
+                    Ok(Some(alias)) => self.url_push_aliases.push(alias),
+                    Ok(None) => {}
+                    Err(err) => {
+                        first_error.get_or_insert(err);
+                    }
                 }
-            },
-            Err(err) => {
-                first_error.get_or_insert(err);
-                None
             }
-        })
-        .collect();
-    (aliases, first_error)
-}
-
-pub(crate) fn rewrite_urls(
-    config: &config::Cache,
-    urls: &[gix_url::Url],
-    push_urls: &[gix_url::Url],
-) -> Result<UrlRewriteAliases> {
-    let url_aliases = rewrite_url_aliases(config, urls, remote::Direction::Fetch)?;
-    let url_push_aliases = if push_urls.is_empty() {
-        rewrite_url_aliases_with_fallback_non_destructive(
-            config,
-            urls,
-            remote::Direction::Push,
-            remote::Direction::Fetch,
-        )
-        .0
-    } else {
-        vec![None; urls.len()]
-    };
-    let push_url_aliases =
-        rewrite_url_aliases_with_error_kind(config, push_urls, remote::Direction::Fetch, remote::Direction::Push)?;
-
-    Ok((url_aliases, url_push_aliases, push_url_aliases))
+        }
+        first_error.map_or(Ok(()), Err)
+    }
 }

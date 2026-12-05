@@ -397,7 +397,7 @@ mod blocking_and_async_io {
         let daemon = spawn_git_daemon_if_async(remote_repo.workdir().expect("non-bare"))?;
         let mut remote = into_daemon_remote_if_async(
             local_repo
-                .remote_at(remote_repo.workdir().expect("non-bare"))?
+                .remote_at(gix::path::into_bstr(remote_repo.workdir().expect("non-bare"))?)?
                 .with_fetch_tags(fetch::Tags::None),
             daemon.as_ref(),
             None,
@@ -455,7 +455,7 @@ mod blocking_and_async_io {
         let daemon = spawn_git_daemon_if_async(remote_repo.workdir().expect("non-bare"))?;
         let mut remote = into_daemon_remote_if_async(
             local_repo
-                .remote_at(remote_repo.workdir().expect("non-bare"))?
+                .remote_at(gix::path::into_bstr(remote_repo.workdir().expect("non-bare"))?)?
                 .with_fetch_tags(fetch::Tags::None),
             daemon.as_ref(),
             None,
@@ -543,7 +543,7 @@ mod blocking_and_async_io {
                 let server_repo = remote::repo("multi_round/server");
                 let daemon = spawn_git_daemon_if_async(server_repo.workdir().expect("non-bare"))?;
                 let remote = into_daemon_remote_if_async(
-                    client_repo.remote_at(server_repo.workdir().expect("non-bare"))?,
+                    client_repo.remote_at(gix::path::into_bstr(server_repo.workdir().expect("non-bare"))?)?,
                     daemon.as_ref(),
                     None,
                 );
@@ -702,7 +702,7 @@ mod blocking_and_async_io {
             repo.config_snapshot_mut().set_value(&Protocol::VERSION, version)?;
             let remote = |name| -> Result<_> {
                 Ok(into_daemon_remote_if_async(
-                    repo.remote_at(fixture.join(name).as_path())?
+                    repo.remote_at(gix::path::into_bstr(fixture.join(name))?)?
                         .with_refspecs(Some("HEAD:refs/remotes/origin/main"), Fetch)?
                         .with_fetch_tags(fetch::Tags::None),
                     daemon.as_ref(),

@@ -1,39 +1,31 @@
-use gix_error::ResultExt;
+use gix_utils::AsBStr;
 
-use crate::{Remote, Result, bstr::BStr, remote};
+use crate::{
+    Remote, Result,
+    bstr::BStr,
+    remote::{self, Direction, url::Location},
+};
 
 /// Builder methods
 impl Remote<'_> {
     /// Override the `url` to be used when fetching data from a remote.
     ///
     /// Note that this URL is typically set during instantiation with [`crate::Repository::remote_at()`].
-    pub fn with_url<Url, E>(self, url: Url) -> Result<Self>
-    where
-        Url: TryInto<gix_url::Url, Error = E>,
-        E: std::error::Error + Send + Sync + 'static,
-    {
-        self.url_inner(url.try_into().or_error()?, true)
+    pub fn with_url(self, url: impl AsBStr) -> Result<Self> {
+        self.url_inner(url.as_bstr(), true)
     }
 
     /// Set the `url` to be used when fetching data from a remote, without applying rewrite rules in case these could be faulty,
     /// eliminating one failure mode.
     ///
     /// Note that this URL is typically set during instantiation with [`crate::Repository::remote_at_without_url_rewrite()`].
-    pub fn with_url_without_url_rewrite<Url, E>(self, url: Url) -> Result<Self>
-    where
-        Url: TryInto<gix_url::Url, Error = E>,
-        E: std::error::Error + Send + Sync + 'static,
-    {
-        self.url_inner(url.try_into().or_error()?, false)
+    pub fn with_url_without_url_rewrite(self, url: impl AsBStr) -> Result<Self> {
+        self.url_inner(url.as_bstr(), false)
     }
 
     /// Set the `url` to be used when pushing data to a remote.
     #[deprecated = "Use `with_push_url()` instead"]
-    pub fn push_url<Url, E>(self, url: Url) -> Result<Self>
-    where
-        Url: TryInto<gix_url::Url, Error = E>,
-        E: std::error::Error + Send + Sync + 'static,
-    {
+    pub fn push_url(self, url: impl AsBStr) -> Result<Self> {
         self.with_push_url(url)
     }
 
@@ -41,33 +33,21 @@ impl Remote<'_> {
     ///
     /// Explicit push URLs are rewritten with `url.<base>.insteadOf`; `pushInsteadOf` only applies when a fetch URL is used
     /// as the push fallback because no explicit push URL is configured.
-    pub fn with_push_url<Url, E>(self, url: Url) -> Result<Self>
-    where
-        Url: TryInto<gix_url::Url, Error = E>,
-        E: std::error::Error + Send + Sync + 'static,
-    {
-        self.push_url_inner(url.try_into().or_error()?, true)
+    pub fn with_push_url(self, url: impl AsBStr) -> Result<Self> {
+        self.push_url_inner(url.as_bstr(), true)
     }
 
     /// Set the `url` to be used when pushing data to a remote, without applying rewrite rules in case these could be faulty,
     /// eliminating one failure mode.
     #[deprecated = "Use `with_push_url_without_rewrite()` instead"]
-    pub fn push_url_without_url_rewrite<Url, E>(self, url: Url) -> Result<Self>
-    where
-        Url: TryInto<gix_url::Url, Error = E>,
-        E: std::error::Error + Send + Sync + 'static,
-    {
+    pub fn push_url_without_url_rewrite(self, url: impl AsBStr) -> Result<Self> {
         self.with_push_url_without_url_rewrite(url)
     }
 
     /// Set the `url` to be used when pushing data to a remote, without applying rewrite rules in case these could be faulty,
     /// eliminating one failure mode.
-    pub fn with_push_url_without_url_rewrite<Url, E>(self, url: Url) -> Result<Self>
-    where
-        Url: TryInto<gix_url::Url, Error = E>,
-        E: std::error::Error + Send + Sync + 'static,
-    {
-        self.push_url_inner(url.try_into().or_error()?, false)
+    pub fn with_push_url_without_url_rewrite(self, url: impl AsBStr) -> Result<Self> {
+        self.push_url_inner(url.as_bstr(), false)
     }
 
     /// Configure how tags should be handled when fetching from the remote.
@@ -76,45 +56,28 @@ impl Remote<'_> {
         self
     }
 
-    fn push_url_inner(mut self, push_url: gix_url::Url, should_rewrite_urls: bool) -> Result<Self> {
-        self.push_urls = vec![push_url];
-
-        self.push_url_aliases = if should_rewrite_urls {
-            remote::init::rewrite_url_aliases_with_error_kind(
-                &self.repo.config,
-                &self.push_urls,
-                remote::Direction::Fetch,
-                remote::Direction::Push,
-            )
-        } else {
-            Ok(vec![None; self.push_urls.len()])
-        }?;
-        self.url_push_aliases = vec![None; self.urls.len()];
-
+    fn push_url_inner(mut self, push_url: &BStr, should_rewrite_urls: bool) -> Result<Self> {
+        let mut location = Location::parse(push_url)?;
+        if should_rewrite_urls {
+            location.rewrite(self.repo.config.url_rewrite(), Direction::Push)?;
+        }
+        self.push_urls = vec![location];
+        self.url_push_aliases.clear();
         Ok(self)
     }
 
-    fn url_inner(mut self, url: gix_url::Url, should_rewrite_urls: bool) -> Result<Self> {
-        self.urls = vec![url];
+    fn url_inner(mut self, url: &BStr, should_rewrite_urls: bool) -> Result<Self> {
+        let mut location = Location::parse(url)?;
+        if should_rewrite_urls {
+            location.rewrite(self.repo.config.url_rewrite(), Direction::Fetch)?;
+        }
+        self.urls = vec![location];
         self.fetch_url_from_subsection = false;
-
-        self.url_aliases = if should_rewrite_urls {
-            remote::init::rewrite_url_aliases(&self.repo.config, &self.urls, remote::Direction::Fetch)
+        if should_rewrite_urls {
+            self.update_push_fallbacks().ok();
         } else {
-            Ok(vec![None; self.urls.len()])
-        }?;
-        self.url_push_aliases = if should_rewrite_urls && self.push_urls.is_empty() {
-            remote::init::rewrite_url_aliases_with_fallback_non_destructive(
-                &self.repo.config,
-                &self.urls,
-                remote::Direction::Push,
-                remote::Direction::Fetch,
-            )
-            .0
-        } else {
-            vec![None; self.urls.len()]
-        };
-
+            self.url_push_aliases.clear();
+        }
         Ok(self)
     }
 
