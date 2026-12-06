@@ -257,6 +257,32 @@ fn progress_and_data_sidebands_with_block_on() -> gix_testtools::TestResult {
     Ok(())
 }
 
+#[cfg(all(feature = "async-io", not(feature = "blocking-io")))]
+#[test]
+fn progress_handler_panic_leaves_reader_reusable_with_block_on() -> gix_testtools::TestResult {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let input = b"0005\x02000a\x01world0000";
+    let mut rd = StreamingPeekableIter::new(&input[..], &[PacketLineRef::Flush], false);
+    let handler: fn(bool, &[u8]) -> ProgressAction = |_, _| panic!("progress handler panic");
+    let mut reader = rd.as_read_with_sidebands(handler);
+    let mut out = Vec::new();
+    let panic = catch_unwind(AssertUnwindSafe(|| {
+        futures_lite::future::block_on(reader.read_to_end(&mut out))
+    }))
+    .expect_err("the progress handler's panic reaches the caller");
+    assert_eq!(
+        panic.downcast_ref::<&str>(),
+        Some(&"progress handler panic"),
+        "the first read unwinds from the progress handler"
+    );
+
+    reader.set_progress_handler(Some(|_, _| ProgressAction::Continue(())));
+    futures_lite::future::block_on(reader.read_to_end(&mut out))?;
+    assert_eq!(out, b"world", "the next read starts at the following packet");
+    Ok(())
+}
+
 #[crate::bisync::bisync]
 #[cfg_attr(feature = "blocking-io", test)]
 #[cfg_attr(all(feature = "async-io", not(feature = "blocking-io")), async_std::test)]

@@ -1,6 +1,8 @@
 use gix_error::Result;
 use std::{
     future::Future,
+    io,
+    ops::Range,
     pin::Pin,
     task::{Context, Poll, ready},
 };
@@ -236,22 +238,19 @@ where
 enum Next {
     /// Make `cap` bytes of the parent's buffer available, starting at `ofs`. Both are zero once the stream ended.
     Fill { ofs: usize, cap: usize },
+    /// Pass the payload in the parent's buffer to the progress handler.
+    Progress { is_err: bool, payload: Range<usize> },
     /// The line held no data, read the next one.
     ReadLine,
 }
 
-/// Handle `line`, passing progress and error bands to `handle_progress`.
-fn next_action<F>(line: ReadLineResult<'_>, handle_progress: Option<&mut F>) -> std::io::Result<Next>
-where
-    F: FnMut(bool, &[u8]) -> ProgressAction,
-{
-    use std::io;
-
+/// Determine what to do with `line` after its borrow of the parent's buffer ends.
+fn next_action(line: ReadLineResult<'_>, decode_sidebands: bool) -> io::Result<Next> {
     let Some(line) = line else {
         return Ok(Next::Fill { ofs: 0, cap: 0 });
     };
     let line = line?.map_err(io::Error::other)?;
-    let Some(handle_progress) = handle_progress else {
+    if !decode_sidebands {
         let data = line
             .as_slice()
             .ok_or_else(|| io::Error::other("encountered non-data line in a data-line only context"))?;
@@ -259,24 +258,24 @@ where
             ofs: U16_HEX_BYTES,
             cap: data.len(),
         });
-    };
+    }
 
-    const ENCODED_BAND: usize = 1;
-    let (is_err, text) = match line.decode_band().map_err(io::Error::other)? {
+    const BAND_PAYLOAD_START: usize = U16_HEX_BYTES + 1 /* encoded band */;
+    let (is_err, data) = match line.decode_band().map_err(io::Error::other)? {
         BandRef::Data([]) => return Ok(Next::ReadLine),
         BandRef::Data(d) => {
             return Ok(Next::Fill {
-                ofs: U16_HEX_BYTES + ENCODED_BAND,
+                ofs: BAND_PAYLOAD_START,
                 cap: d.len(),
             });
         }
-        BandRef::Progress(d) => (false, TextRef::from(d).0),
-        BandRef::Error(d) => (true, TextRef::from(d).0),
+        BandRef::Progress(d) => (false, d),
+        BandRef::Error(d) => (true, d),
     };
-    if handle_progress(is_err, text).is_break() {
-        return Err(io::Error::other("interrupted by user"));
-    }
-    Ok(Next::ReadLine)
+    Ok(Next::Progress {
+        is_err,
+        payload: BAND_PAYLOAD_START..BAND_PAYLOAD_START + data.len(),
+    })
 }
 
 impl<T, F> AsyncBufRead for WithSidebands<'_, T, F>
@@ -312,25 +311,33 @@ where
                             let line = ready!(read_line.poll(cx));
                             // Reduce `line`, which borrows the parent's buffer, to plain offsets
                             // so that the borrow has ended before the parent is recovered below.
-                            let next = next_action(line, this.handle_progress.as_mut());
+                            let next = next_action(line, this.handle_progress.is_some());
 
                             let parent_ptr = parent_inactive.take().expect("parent pointer always set");
-                            // `line` was consumed above. Transition to `Idle { parent: None }` first
-                            // so `read_line` (which still holds its `&mut StreamingPeekableIter<T>`) is
-                            // dropped before we re-borrow `parent_ptr`.
+                            // Drop the future before re-borrowing `parent_ptr`. Restore the parent
+                            // before invoking the handler so the reader stays usable if it panics.
                             this.state = State::Idle { parent: None };
+                            let State::Idle { parent } = &mut this.state else {
+                                unreachable!("state was just set to idle");
+                            };
                             // SAFETY: Both `line` and `read_line` are gone, so no reference derived from
                             // `parent_ptr` is live anymore. `read_line` borrowed through `parent_ptr`, which thus
                             // remained valid, and either the future or the reference in `Idle` is accessible,
                             // never both at the same time.
                             #[expect(unsafe_code)]
-                            let parent = unsafe { &mut *parent_ptr };
-                            this.state = State::Idle { parent: Some(parent) };
+                            let parent = parent.insert(unsafe { &mut *parent_ptr });
 
-                            match next {
-                                Ok(Next::Fill { ofs, cap }) => break (ofs, cap),
-                                Ok(Next::ReadLine) => continue,
-                                Err(err) => return Poll::Ready(Err(err)),
+                            match next? {
+                                Next::Fill { ofs, cap } => break (ofs, cap),
+                                Next::Progress { is_err, payload } => {
+                                    let handle_progress =
+                                        this.handle_progress.as_mut().expect("progress handler is set");
+                                    let text = TextRef::from(&parent.buf[payload]).0;
+                                    if handle_progress(is_err, text).is_break() {
+                                        return Poll::Ready(Err(io::Error::other("interrupted by user")));
+                                    }
+                                }
+                                Next::ReadLine => continue,
                             }
                         }
                     }
