@@ -1,6 +1,8 @@
 use gix_error::Result;
 use std::{
     future::Future,
+    io,
+    ops::Range,
     pin::Pin,
     task::{Context, Poll, ready},
 };
@@ -29,11 +31,8 @@ where
     T: AsyncRead,
 {
     fn drop(&mut self) {
-        if let State::Idle { ref mut parent } = self.state {
-            parent
-                .as_mut()
-                .expect("parent is always available if we are idle")
-                .reset();
+        if let State::Idle { parent: Some(parent) } = &mut self.state {
+            parent.reset();
         }
     }
 }
@@ -235,14 +234,56 @@ where
     }
 }
 
+/// What `poll_fill_buf()` does once a line was read.
+enum Next {
+    /// Make `cap` bytes of the parent's buffer available, starting at `ofs`. Both are zero once the stream ended.
+    Fill { ofs: usize, cap: usize },
+    /// Pass the payload in the parent's buffer to the progress handler.
+    Progress { is_err: bool, payload: Range<usize> },
+    /// The line held no data, read the next one.
+    ReadLine,
+}
+
+/// Determine what to do with `line` after its borrow of the parent's buffer ends.
+fn next_action(line: ReadLineResult<'_>, decode_sidebands: bool) -> io::Result<Next> {
+    let Some(line) = line else {
+        return Ok(Next::Fill { ofs: 0, cap: 0 });
+    };
+    let line = line?.map_err(io::Error::other)?;
+    if !decode_sidebands {
+        let data = line
+            .as_slice()
+            .ok_or_else(|| io::Error::other("encountered non-data line in a data-line only context"))?;
+        return Ok(Next::Fill {
+            ofs: U16_HEX_BYTES,
+            cap: data.len(),
+        });
+    }
+
+    const BAND_PAYLOAD_START: usize = U16_HEX_BYTES + 1 /* encoded band */;
+    let (is_err, data) = match line.decode_band().map_err(io::Error::other)? {
+        BandRef::Data([]) => return Ok(Next::ReadLine),
+        BandRef::Data(d) => {
+            return Ok(Next::Fill {
+                ofs: BAND_PAYLOAD_START,
+                cap: d.len(),
+            });
+        }
+        BandRef::Progress(d) => (false, d),
+        BandRef::Error(d) => (true, d),
+    };
+    Ok(Next::Progress {
+        is_err,
+        payload: BAND_PAYLOAD_START..BAND_PAYLOAD_START + data.len(),
+    })
+}
+
 impl<T, F> AsyncBufRead for WithSidebands<'_, T, F>
 where
     T: AsyncRead + Unpin,
     F: FnMut(bool, &[u8]) -> ProgressAction + Unpin,
 {
     fn poll_fill_buf(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<&[u8]>> {
-        use std::io;
-
         use futures_lite::FutureExt;
         {
             let this = self.as_mut().get_mut();
@@ -252,8 +293,14 @@ where
                         State::Idle { ref mut parent } => {
                             let parent = parent.take().expect("parent to be present here");
                             let inactive = std::ptr::from_mut(parent);
+                            // SAFETY: `inactive` was just created from `parent`, which is not used again.
+                            // Deriving `read_line`'s mutable reference from `inactive` preserves Stacked/Tree
+                            // Borrows provenance so `inactive` remains valid to re-borrow once `read_line`
+                            // is dropped.
+                            #[expect(unsafe_code)]
+                            let read_line = unsafe { &mut *inactive }.read_line().boxed_local();
                             this.state = State::ReadLine {
-                                read_line: parent.read_line().boxed_local(),
+                                read_line,
                                 parent_inactive: Some(inactive),
                             }
                         }
@@ -262,61 +309,35 @@ where
                             ref mut parent_inactive,
                         } => {
                             let line = ready!(read_line.poll(cx));
+                            // Reduce `line`, which borrows the parent's buffer, to plain offsets
+                            // so that the borrow has ended before the parent is recovered below.
+                            let next = next_action(line, this.handle_progress.is_some());
 
-                            this.state = {
-                                let parent = parent_inactive.take().expect("parent pointer always set");
-                                // SAFETY: It's safe to recover the original mutable reference (from which
-                                // the `read_line` future was created as the latter isn't accessible anymore
-                                // once the state is set to Idle. In other words, either one or the other are
-                                // accessible, never both at the same time.
-                                // Also: We keep a pointer around which is protected by borrowcheck since it's created
-                                // from a legal mutable reference which is moved into the read_line future - if it was manually
-                                // implemented we would be able to re-obtain it from there.
-                                #[expect(unsafe_code)]
-                                let parent = unsafe { &mut *parent };
-                                State::Idle { parent: Some(parent) }
+                            let parent_ptr = parent_inactive.take().expect("parent pointer always set");
+                            // Drop the future before re-borrowing `parent_ptr`. Restore the parent
+                            // before invoking the handler so the reader stays usable if it panics.
+                            this.state = State::Idle { parent: None };
+                            let State::Idle { parent } = &mut this.state else {
+                                unreachable!("state was just set to idle");
                             };
+                            // SAFETY: Both `line` and `read_line` are gone, so no reference derived from
+                            // `parent_ptr` is live anymore. `read_line` borrowed through `parent_ptr`, which thus
+                            // remained valid, and either the future or the reference in `Idle` is accessible,
+                            // never both at the same time.
+                            #[expect(unsafe_code)]
+                            let parent = parent.insert(unsafe { &mut *parent_ptr });
 
-                            let line = match line {
-                                Some(line) => line?.map_err(io::Error::other)?,
-                                None => break (0, 0),
-                            };
-
-                            match this.handle_progress.as_mut() {
-                                Some(handle_progress) => {
-                                    let band = line.decode_band().map_err(io::Error::other)?;
-                                    const ENCODED_BAND: usize = 1;
-                                    match band {
-                                        BandRef::Data(d) => {
-                                            if d.is_empty() {
-                                                continue;
-                                            }
-                                            break (U16_HEX_BYTES + ENCODED_BAND, d.len());
-                                        }
-                                        BandRef::Progress(d) => {
-                                            let text = TextRef::from(d).0;
-                                            if handle_progress(false, text).is_break() {
-                                                return Poll::Ready(Err(io::Error::other("interrupted by user")));
-                                            }
-                                        }
-                                        BandRef::Error(d) => {
-                                            let text = TextRef::from(d).0;
-                                            if handle_progress(true, text).is_break() {
-                                                return Poll::Ready(Err(io::Error::other("interrupted by user")));
-                                            }
-                                        }
+                            match next? {
+                                Next::Fill { ofs, cap } => break (ofs, cap),
+                                Next::Progress { is_err, payload } => {
+                                    let handle_progress =
+                                        this.handle_progress.as_mut().expect("progress handler is set");
+                                    let text = TextRef::from(&parent.buf[payload]).0;
+                                    if handle_progress(is_err, text).is_break() {
+                                        return Poll::Ready(Err(io::Error::other("interrupted by user")));
                                     }
                                 }
-                                None => {
-                                    break match line.as_slice() {
-                                        Some(d) => (U16_HEX_BYTES, d.len()),
-                                        None => {
-                                            return Poll::Ready(Err(io::Error::other(
-                                                "encountered non-data line in a data-line only context",
-                                            )));
-                                        }
-                                    };
-                                }
+                                Next::ReadLine => continue,
                             }
                         }
                     }
