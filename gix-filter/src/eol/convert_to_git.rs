@@ -159,6 +159,8 @@ pub(crate) mod function {
         if stats.crlf < src.len() / 16 {
             // Lines are long enough for searching their endings to be faster than looking at each byte.
             src.replace_into("\r\n", "\n", buf);
+        } else if stats.lone_cr == 0 {
+            buf.extend(src.iter().filter(|&&byte| byte != b'\r'));
         } else {
             let mut bytes = src.iter().peekable();
             while let Some(b) = bytes.next() {
