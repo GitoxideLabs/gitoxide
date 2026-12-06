@@ -29,6 +29,7 @@ struct Delta {
     data_offset: data::Offset,
     header_size: usize,
     result_size: usize,
+    compressed_size: usize,
 }
 
 /// Additional information and statistics about a successfully decoded object produced by [`File::decode_entry()`].
@@ -208,15 +209,21 @@ where
         let mut resolved_base = None;
 
         // Find the first full base, either an undeltified object in the pack or a reference to another object.
-        while cursor.header.is_delta() {
+        loop {
             let decompressed_size = self.decode_limits.entry_size(&cursor)?;
             if let Some(cache_id) = self.cache_id
                 && let Some((kind, packed_size)) = cache.get(cache_id, cursor.data_offset, out)
             {
                 if chain.is_empty() {
-                    return Ok(Outcome::from_object_entry(kind, &first_entry, packed_size));
+                    return Ok(Outcome {
+                        object_size: out.len() as u64,
+                        ..Outcome::from_object_entry(kind, &first_entry, packed_size)
+                    });
                 }
                 resolved_base = Some((kind, out.len()));
+                break;
+            }
+            if !cursor.header.is_delta() {
                 break;
             }
             chain
@@ -228,6 +235,7 @@ where
                 data_offset: cursor.data_offset,
                 header_size: 0,
                 result_size: 0,
+                compressed_size: 0,
             });
             use crate::data::entry::Header;
             cursor = match cursor.header {
@@ -264,16 +272,7 @@ where
             }
             None => (cursor.header.as_kind().expect("a non-delta base entry"), Some(&cursor)),
         };
-        let consumed_input = self.apply_deltas(&mut chain, base_entry, inflate, out)?;
-        if let Some(cache_id) = self.cache_id {
-            cache.put(
-                cache_id,
-                first_entry.data_offset,
-                out.as_slice(),
-                object_kind,
-                consumed_input,
-            );
-        }
+        let consumed_input = self.apply_deltas(&mut chain, base_entry, inflate, out, cache, object_kind)?;
         Ok(Outcome {
             kind: object_kind,
             // A cache hit can cut the chain short. Disable the cache to get the full count.
@@ -288,6 +287,13 @@ where
     ///
     /// `chain` is nonempty and ordered from the requested delta back toward its base. If `base_entry`
     /// is `None`, `out` already contains the decoded base from the cache or resolver.
+    /// `kind` is the base object's kind, which all reconstructed objects inherit.
+    ///
+    /// If the pack has a cache ID, write the newly inflated in-pack base and each reconstructed
+    /// delta result (including the requested object) to `cache` as fully decoded object bytes,
+    /// not inflated delta instructions. Each record is keyed by the pack's cache ID and the
+    /// entry's data offset and also stores `kind` and the compressed size of that entry's own
+    /// stream. `resolve_deltas` reads these records to skip decoding cached entries and their bases.
     ///
     /// Stage the inflated deltas to read their result sizes, then move them behind two slots each
     /// sized for the largest object in the chain. Check the workspace limit before each growth step.
@@ -312,6 +318,8 @@ where
         base_entry: Option<&data::Entry>,
         inflate: &mut gix_zlib::Inflate,
         out: &mut Vec<u8>,
+        cache: &mut dyn cache::DecodeEntry,
+        kind: gix_object::Kind,
     ) -> Result<usize> {
         let limits = self.decode_limits;
         let (base_size, staging_start) = match base_entry {
@@ -335,6 +343,7 @@ where
         for delta in chain.iter_mut().rev() {
             let (payload, rest) = staged.split_at_mut(delta.decompressed_size);
             consumed = decompress_into_slice(self.entry_data(delta.data_offset)?, inflate, payload)?;
+            delta.compressed_size = consumed;
             let (result_size, commands) = delta::instructions(payload, expected_base_size)?;
             delta.header_size = payload.len() - commands.len();
             delta.result_size = result_size;
@@ -350,7 +359,11 @@ where
         try_resize(out, workspace_size)?;
         out.copy_within(staging_start..staging_end, slots_end);
         if let Some(entry) = base_entry {
-            decompress_into_slice(self.entry_data(entry.data_offset)?, inflate, &mut out[..base_size])?;
+            let base = &mut out[..base_size];
+            let compressed_size = decompress_into_slice(self.entry_data(entry.data_offset)?, inflate, base)?;
+            if let Some(cache_id) = self.cache_id {
+                cache.put(cache_id, entry.data_offset, base, kind, compressed_size);
+            }
         }
         let (slots, instructions) = out.split_at_mut(slots_end);
         let mut instructions: &[u8] = instructions;
@@ -363,6 +376,15 @@ where
                 &mut dst[..delta.result_size],
                 &payload[delta.header_size..],
             )?;
+            if let Some(cache_id) = self.cache_id {
+                cache.put(
+                    cache_id,
+                    delta.data_offset,
+                    &dst[..delta.result_size],
+                    kind,
+                    delta.compressed_size,
+                );
+            }
             std::mem::swap(&mut src, &mut dst);
             size = delta.result_size;
             instructions = rest;

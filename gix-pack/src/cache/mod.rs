@@ -32,7 +32,7 @@ pub trait DecodeEntry {
     /// It is up to the cache implementation whether that actually happens or not.
     fn put(&mut self, pack_id: Id, offset: u64, data: &[u8], kind: gix_object::Kind, compressed_size: usize);
     /// Attempt to fetch the object at `offset` and store its decoded bytes in `out`, as previously stored with [`DecodeEntry::put()`], and return
-    /// its (object `kind`, `decompressed_size`)
+    /// its object `kind` and compressed entry size.
     fn get(&mut self, pack_id: Id, offset: u64, out: &mut Vec<u8>) -> Option<(gix_object::Kind, usize)>;
 }
 
