@@ -230,6 +230,33 @@ async fn empty_progress_and_error_sidebands_are_forwarded_without_panic() -> gix
     Ok(())
 }
 
+/// Driven by `block_on()` so it can run under Miri, which doesn't support the reactor of `async_std::test`:
+/// `cargo +nightly miri test -p gix-packetline --features async-io --test async-packetline with_block_on`.
+#[cfg(all(feature = "async-io", not(feature = "blocking-io")))]
+#[test]
+fn progress_and_data_sidebands_with_block_on() -> gix_testtools::TestResult {
+    let input = b"000b\x02hello\n000a\x01world0000";
+    let mut rd = StreamingPeekableIter::new(&input[..], &[PacketLineRef::Flush], false);
+    let mut seen = Vec::new();
+    let mut reader = rd.as_read_with_sidebands(|is_err, data| {
+        seen.push((is_err, data.to_owned()));
+        std::ops::ControlFlow::Continue(())
+    });
+
+    let mut out = Vec::new();
+    futures_lite::future::block_on(reader.read_to_end(&mut out))?;
+    drop(reader);
+
+    assert_eq!(out, b"world", "only the data sideband reaches the reader");
+    assert_eq!(
+        seen,
+        [(false, b"hello".to_vec())],
+        "the progress sideband is passed to the handler without its trailing newline"
+    );
+
+    Ok(())
+}
+
 #[crate::bisync::bisync]
 #[cfg_attr(feature = "blocking-io", test)]
 #[cfg_attr(all(feature = "async-io", not(feature = "blocking-io")), async_std::test)]
