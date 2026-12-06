@@ -1471,6 +1471,9 @@ pub mod revision {
     #[clap(visible_alias = "rev", visible_alias = "r")]
     pub enum Subcommands {
         /// List commits or objects reachable from revisions.
+        ///
+        /// Builds with pack caching use a 4 MiB delta cache by default. Set `core.deltaBaseCacheLimit`
+        /// or `gitoxide.core.defaultPackCacheMemoryLimit` to configure it.
         #[clap(visible_alias = "l")]
         List {
             /// Display long hashes, instead of expensively shortened versions for best performance.

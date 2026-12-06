@@ -1115,8 +1115,23 @@ pub fn main() -> Result<()> {
                 auto_verbose && !objects,
                 core::repository::revision::list::PROGRESS_RANGE,
                 move |progress, out, _err| {
+                    use gix::config::tree::{Core, gitoxide};
+
+                    let mut repo = repository(Mode::Lenient)?;
+                    let config = repo.config_snapshot();
+                    if [
+                        Core::DELTA_BASE_CACHE_LIMIT,
+                        gitoxide::Core::DEFAULT_PACK_CACHE_MEMORY_LIMIT,
+                    ]
+                    .into_iter()
+                    .all(|key| config.string_implicit(key).is_none())
+                    {
+                        let mut config = repo.config_snapshot_mut();
+                        config.append_config(["core.deltaBaseCacheLimit=4m"], gix::config::Source::Api)?;
+                        config.commit()?;
+                    }
                     core::repository::revision::list(
-                        repository(Mode::Lenient)?,
+                        repo,
                         progress,
                         out,
                         core::repository::revision::list::Context {
