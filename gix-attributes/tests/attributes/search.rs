@@ -1,21 +1,17 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 use bstr::{BStr, ByteSlice};
 use gix_attributes::{
     AssignmentRef, NameRef, StateRef,
-    search::{AttributeId, Outcome},
+    search::{AttributeId, Attributes, Outcome},
 };
-use gix_glob::pattern::Case;
+use gix_glob::{pattern::Case, search::pattern::List};
 use gix_testtools::size_ok;
 
 mod specials {
-    use std::path::Path;
+    use gix_attributes::{Search, search::MetadataCollection};
 
-    use gix_attributes::{
-        Search,
-        search::{MetadataCollection, Outcome},
-    };
-    use gix_glob::pattern::Case;
+    use super::{Attributes, Case, List, Outcome, Path};
 
     #[test]
     fn dir_slash_never_matches_but_dir_slah_double_star_does() {
@@ -42,15 +38,14 @@ mod specials {
     fn search_case(pattern: &str, path: &str, rela_containing_dir: Option<&str>, case: Case) -> bool {
         let mut search = Search::default();
         let mut collection = MetadataCollection::default();
-        search
-            .add_patterns_buffer(
-                format!("{pattern} test").as_bytes(),
-                rela_containing_dir.map_or_else(|| Path::new("<memory>").into(), |d| Path::new(d).join("filename")),
-                rela_containing_dir.map(|_| Path::new("")),
-                &mut collection,
-                true,
-            )
-            .expect("UTF-8 pattern source has a valid base");
+        let list = List::from_bytes(
+            format!("{pattern} test").as_bytes(),
+            rela_containing_dir.map_or_else(|| Path::new("<memory>").into(), |d| Path::new(d).join("filename")),
+            rela_containing_dir.map(|_| Path::new("")),
+            Attributes,
+        )
+        .expect("UTF-8 pattern source has a valid base");
+        search.add_pattern_list(list, &mut collection, true);
         let mut out = Outcome::default();
         out.initialize(&collection);
         search.pattern_matching_relative_path(path.into(), case, None, &mut out)
@@ -85,15 +80,15 @@ fn baseline() -> gix_testtools::TestResult {
         ("a/.gitattributes", true),
         ("a/b/.gitattributes", true),
     ] {
-        let is_global = !use_base;
-        group.add_patterns_file(
+        let list = List::from_file(
             base.join(file),
-            false,
             use_base.then_some(base.as_path()),
+            false,
             &mut buf,
-            &mut collection,
-            is_global, /* allow macros */
-        )?;
+            Attributes,
+        )?
+        .expect("fixture has all listed attribute files");
+        group.add_pattern_list(list, &mut collection, !use_base);
     }
     assert_eq!(
         group.num_pattern_lists(),
@@ -136,15 +131,7 @@ fn assert_references(out: &Outcome) {
 fn all_attributes_are_listed_in_declaration_order() -> gix_testtools::TestResult {
     let (mut group, mut collection, base, input) = baseline::user_attributes("lookup-order")?;
 
-    let mut buf = Vec::new();
-    group.add_patterns_file(
-        base.join(".gitattributes"),
-        false,
-        None,
-        &mut buf,
-        &mut collection,
-        true, /* use macros */
-    )?;
+    group.add_pattern_list(root_attribute_list(&base)?, &mut collection, true);
 
     let mut out = Outcome::default();
     out.initialize(&collection);
@@ -234,15 +221,7 @@ fn given_attributes_are_made_available_in_given_order() -> gix_testtools::TestRe
     let (mut group, mut collection, base, input) =
         baseline::user_attributes_named_baseline("lookup-order", "baseline.selected")?;
 
-    let mut buf = Vec::new();
-    group.add_patterns_file(
-        base.join(".gitattributes"),
-        false,
-        None,
-        &mut buf,
-        &mut collection,
-        true, /* use macros */
-    )?;
+    group.add_pattern_list(root_attribute_list(&base)?, &mut collection, true);
 
     let mut out = Outcome::default();
     out.initialize_with_selection(&collection, ["my-binary", "recursive", "unspecified"]);
@@ -272,6 +251,35 @@ fn given_attributes_are_made_available_in_given_order() -> gix_testtools::TestRe
 }
 
 #[test]
+fn copied_outcome_can_be_reinitialized_after_collection_grows() -> gix_testtools::TestResult {
+    let (group, mut collection, base, _) = baseline::user_attributes("basics")?;
+    let mut saved = Outcome::default();
+    saved.initialize(&collection);
+    assert!(
+        group.pattern_matching_relative_path("global".into(), Case::Sensitive, None, &mut saved),
+        "the original search result has a match"
+    );
+
+    let group = gix_attributes::Search::new_globals([base.join(".gitattributes")], &mut Vec::new(), &mut collection)?;
+    let mut copied = Outcome::default();
+    saved.copy_into(&collection, &mut copied);
+    assert_eq!(
+        copied.iter().collect::<Vec<_>>(),
+        saved.iter().collect::<Vec<_>>(),
+        "copying preserves the original matches"
+    );
+
+    copied.initialize(&collection);
+    group.pattern_matching_relative_path("recursive".into(), Case::Sensitive, None, &mut copied);
+    assert_eq!(
+        copied.iter().map(|m| m.assignment.to_string()).collect::<Vec<_>>(),
+        ["test-double-star-slash"],
+        "the copied outcome can match an attribute added after the original search"
+    );
+    Ok(())
+}
+
+#[test]
 fn macro_attributes_expand_only_when_macro_is_set() -> gix_testtools::TestResult {
     assert_baseline("macro-expansion")?;
     Ok(())
@@ -286,15 +294,7 @@ fn attribute_tokenisation_matches_git() -> gix_testtools::TestResult {
 fn assert_baseline(name: &str) -> gix_testtools::Result {
     let (mut group, mut collection, base, input) = baseline::user_attributes(name)?;
 
-    let mut buf = Vec::new();
-    group.add_patterns_file(
-        base.join(".gitattributes"),
-        false,
-        None,
-        &mut buf,
-        &mut collection,
-        true, /* use macros */
-    )?;
+    group.add_pattern_list(root_attribute_list(&base)?, &mut collection, true);
 
     let mut out = Outcome::default();
     out.initialize(&collection);
@@ -315,10 +315,76 @@ fn assert_baseline(name: &str) -> gix_testtools::Result {
     Ok(())
 }
 
+fn root_attribute_list(base: &Path) -> std::io::Result<List<Attributes>> {
+    Ok(
+        List::from_file(base.join(".gitattributes"), None, false, &mut Vec::new(), Attributes)?
+            .expect("fixture has a root .gitattributes"),
+    )
+}
+
+#[test]
+fn macro_redefinition_updates_existing_outcome_without_new_attribute_names() -> gix_testtools::TestResult {
+    let mut collection = gix_attributes::search::MetadataCollection::default();
+    let mut group = gix_attributes::Search::default();
+    let mut out = Outcome::default();
+    out.initialize_with_selection(&collection, ["text"]);
+    for (rules, expected) in [
+        (
+            "[attr]m text=global
+          * m",
+            "text=global",
+        ),
+        ("[attr]m -text", "-text"),
+        ("[attr]m", "!text"),
+    ] {
+        let list = List::from_bytes(rules.as_bytes(), "attrs".into(), None, Attributes)?;
+        group.add_pattern_list(list, &mut collection, true);
+        out.initialize(&collection);
+        group.pattern_matching_relative_path("file".into(), Case::Sensitive, None, &mut out);
+        let text = out.iter_selected().next().expect("one selected attribute");
+        assert_eq!(text.assignment.to_string(), expected, "use the latest macro definition");
+    }
+    Ok(())
+}
+
+#[test]
+fn reusing_an_outcome_across_collections_refreshes_macros_and_selected_ids() -> gix_testtools::TestResult {
+    let mut out = Outcome::default();
+    let empty = gix_attributes::search::MetadataCollection::default();
+    out.initialize_with_selection(&empty, ["value"]);
+    for (rules, expected) in [
+        (
+            "[attr]m value=first
+             * m other",
+            "value=first",
+        ),
+        (
+            "* other
+             [attr]m value=second
+             * m",
+            "value=second",
+        ),
+    ] {
+        let mut collection = empty.clone();
+        let mut group = gix_attributes::Search::default();
+        let list = List::from_bytes(rules.as_bytes(), "attrs".into(), None, Attributes)?;
+        group.add_pattern_list(list, &mut collection, true);
+        out.initialize(&collection);
+        group.pattern_matching_relative_path("file".into(), Case::Sensitive, None, &mut out);
+        let value = out.iter_selected().next().expect("one selected attribute");
+        assert_eq!(
+            value.assignment.to_string(),
+            expected,
+            "use this collection's macro and IDs"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn size_of_outcome() {
     let actual = std::mem::size_of::<Outcome>();
-    let expected = 752;
+    let expected = 760;
     assert!(
         size_ok(actual, expected),
         "it's quite big, shouldn't change without us noticing: {actual} <~ {expected}"

@@ -123,6 +123,7 @@ impl Stack {
     /// `objects` maybe used to lookup objects from an [id mapping][crate::stack::State::id_mappings_from_index()], with mappnigs
     ///
     /// Provide access to cached information for that `relative` path via the returned platform.
+    /// If loading a directory's patterns fails, none of that directory's patterns are added to the cache.
     pub fn at_path(
         &mut self,
         relative: impl ToNormalPathComponents,

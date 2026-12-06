@@ -155,6 +155,7 @@ where
                 gix_traverse::tree::breadthfirst(self.src_tree, state, self.objects, &mut delegate)
             },
             Default::default(),
+            None,
         )?;
         if !cancelled {
             let _ = self

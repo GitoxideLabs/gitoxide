@@ -590,6 +590,7 @@ impl Driver {
 
 #[cfg(test)]
 mod tests {
+    use gix_filter::attributes::{glob::search::pattern::List, search::Attributes};
     use gix_object::Write;
 
     use super::{Data, Options, Pipeline, ResourceKind, WorktreeRoots};
@@ -603,7 +604,7 @@ mod tests {
         let blob_id = db.write_buf(gix_object::Kind::Blob, data)?;
         let mut attributes = gix_filter::attributes::Search::default();
         let mut collection = gix_filter::attributes::search::MetadataCollection::default();
-        attributes.add_patterns_buffer(
+        let list = List::from_bytes(
             b"a diff=converted
 b diff=text
 c diff
@@ -611,9 +612,9 @@ unset -diff
 ",
             "<memory>".into(),
             None,
-            &mut collection,
-            true,
+            Attributes,
         )?;
+        attributes.add_pattern_list(list, &mut collection, true);
         let mut pipeline = Pipeline::new(
             WorktreeRoots {
                 old_root: None,

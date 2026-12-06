@@ -14,13 +14,14 @@ use crate::{
 };
 
 /// Internal data structure for [`MutableMultiValue`]
-#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub(crate) struct EntryData {
     pub(crate) section_id: SectionId,
     pub(crate) offset_index: usize,
 }
 
 /// An intermediate representation of a mutable multivar obtained from a [`File`][crate::File].
+/// Values and their indices follow file order.
 #[derive(Debug)]
 pub struct MultiValueMut<'borrow> {
     pub(crate) section: &'borrow mut HashMap<SectionId, SectionData>,

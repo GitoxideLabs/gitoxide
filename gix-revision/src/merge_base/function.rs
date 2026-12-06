@@ -25,6 +25,7 @@ use crate::{Graph, PriorityQueue, merge_base::Flags};
 /// will automatically be cleared.
 /// With a commit-graph providing reliable generations, the walk stops once either side's non-stale
 /// frontier is exhausted and no merge-base candidates remain queued.
+/// When all candidates are outside the commit-graph, redundancy checks stop once only shared ancestry remains queued.
 pub fn merge_base(
     first: ObjectId,
     others: &[ObjectId],
@@ -120,8 +121,12 @@ fn remove_redundant(
     commits: &[(ObjectId, GenThenTime)],
     graph: &mut Graph<'_, '_, graph::Commit<Flags>>,
 ) -> Result<Vec<ObjectId>> {
-    graph.clear_commit_data(|f| *f = Flags::empty());
     let _span = gix_trace::detail!("gix_revision::remove_redundant()", num_commits = %commits.len());
+    if commits.iter().all(|(_, info)| info.is_outside_commit_graph()) {
+        return remove_redundant_without_generations(commits, graph);
+    }
+
+    graph.clear_commit_data(|f| *f = Flags::empty());
     let sorted_commits = {
         let mut v = commits.to_vec();
         v.sort_by_key(|a| a.1);
@@ -157,18 +162,18 @@ fn remove_redundant(
     while let Some((commit_id, commit_info)) = walk_start.pop().filter(|_| count_still_independent > 1) {
         stack.clear();
         graph.get_mut(&commit_id).expect("added").data |= Flags::STALE;
-        stack.push((commit_id, commit_info));
+        stack.push((commit_id, commit_info, 0));
 
-        while let Some((commit_id, commit_info)) = stack.last().copied() {
-            let commit = graph.get_mut(&commit_id).expect("all commits have been added");
-            let commit_parents = commit.parents.clone();
+        while let Some((commit_id, commit_info, next_parent)) = stack.last_mut() {
+            let commit = graph.get_mut(commit_id).expect("all commits have been added");
+            let parent_id = commit.parents.get(*next_parent).copied();
             if commit.data.contains(Flags::RESULT) {
                 commit.data.remove(Flags::RESULT);
                 count_still_independent -= 1;
                 if count_still_independent <= 1 {
                     break;
                 }
-                if *commit_id == *sorted_commits[min_gen_pos].0 {
+                if *commit_id == sorted_commits[min_gen_pos].0 {
                     while min_gen_pos < commits.len() - 1
                         && graph
                             .get(&sorted_commits[min_gen_pos].0)
@@ -187,25 +192,20 @@ fn remove_redundant(
                 continue;
             }
 
-            let previous_len = stack.len();
-            for parent_id in &commit_parents {
-                if graph
-                    .get_or_insert_full_commit(*parent_id, |parent| {
-                        if !parent.data.contains(Flags::STALE) {
-                            parent.data |= Flags::STALE;
-                            stack.push((*parent_id, GenThenTime::from(&*parent)));
-                        }
-                    })
-                    .or_raise(|| message("could not insert parent commit into graph"))?
-                    .is_some()
-                {
-                    break;
-                }
-            }
-
-            if previous_len == stack.len() {
+            let Some(parent_id) = parent_id else {
                 stack.pop();
-            }
+                continue;
+            };
+            // Resume at the following parent after returning from this one.
+            *next_parent += 1;
+            graph
+                .get_or_insert_full_commit(parent_id, |parent| {
+                    if !parent.data.contains(Flags::STALE) {
+                        parent.data |= Flags::STALE;
+                        stack.push((parent_id, GenThenTime::from(&*parent), 0));
+                    }
+                })
+                .or_raise(|| message("could not insert parent commit into graph"))?;
         }
     }
 
@@ -218,6 +218,40 @@ fn remove_redundant(
                 .map(|_| *id)
         })
         .collect())
+}
+
+fn remove_redundant_without_generations(
+    commits: &[(ObjectId, GenThenTime)],
+    graph: &mut Graph<'_, '_, graph::Commit<Flags>>,
+) -> Result<Vec<ObjectId>> {
+    let mut independent: Vec<_> = commits.iter().map(|&(commit_id, _)| commit_id).collect();
+    let mut others = Vec::with_capacity(commits.len() - 1);
+    for &(commit_id, _) in commits {
+        if independent.len() <= 1 {
+            break;
+        }
+        if !independent.contains(&commit_id) {
+            continue;
+        }
+        others.clear();
+        others.extend(independent.iter().copied().filter(|&other_id| other_id != commit_id));
+        graph.clear_commit_data(|flags| *flags = Flags::empty());
+        // Commits in the commit-graph cannot reach candidates that are outside it.
+        paint_down_to_common(commit_id, &others, Some(graph::Generation::INFINITY), false, graph)?;
+        independent.retain(|id| {
+            let opposite_color = if *id == commit_id {
+                Flags::COMMIT2
+            } else {
+                Flags::COMMIT1
+            };
+            !graph
+                .get(id)
+                .expect("candidates were visited")
+                .data
+                .contains(opposite_color)
+        });
+    }
+    Ok(independent)
 }
 
 struct PaintQueue {

@@ -59,6 +59,7 @@ fn explicit_destination_order_preserves_the_generic_default() -> TestResult {
                     rewrites::tracker::Context {
                         destination_order: &["flat".into(), "dst/name".into()],
                     },
+                    None,
                 )?;
             } else {
                 tracker.emit(
@@ -67,6 +68,7 @@ fn explicit_destination_order_preserves_the_generic_default() -> TestResult {
                     &gix_object::find::Never,
                     |_| Ok::<_, std::io::Error>(()),
                     Default::default(),
+                    None,
                 )?;
             }
             pairs.sort();
@@ -139,6 +141,7 @@ fn optional_ids_require_content_to_match() -> TestResult {
                         &gix_object::find::Never,
                         |_| Ok::<_, std::io::Error>(()),
                         Default::default(),
+                        None,
                     )?;
                     assert_eq!(emitted, if expect_match { 1 } else { 2 });
                 }
@@ -218,6 +221,7 @@ fn unavailable_destination_id_can_match_only_with_available_content() -> TestRes
             &objects,
             |_push| Ok::<_, std::io::Error>(()),
             Default::default(),
+            None,
         )?;
         assert_eq!(
             emitted,
@@ -233,11 +237,13 @@ fn unavailable_empty_ids_respect_track_empty_and_missing_resources() -> TestResu
     let root = crate::scripted_fixture_read_only("make_blob_repo.sh")?;
     for track_empty in [false, true] {
         for percentage in [None, Some(0.0), Some(0.5)] {
-            for (old_path, new_path, both_present) in [
-                ("missing-old", "missing-new", false),
-                ("missing-old", "empty-new", false),
-                ("empty-old", "missing-new", false),
-                ("empty-old", "empty-new", true),
+            for (old_path, new_path, score) in [
+                ("missing-old", "missing-new", None),
+                ("missing-old", "empty-new", None),
+                ("empty-old", "missing-new", None),
+                ("empty-old", "empty-new", Some(1.0)),
+                ("empty-old", "a", Some(0.0)),
+                ("a", "empty-new", Some(0.0)),
             ] {
                 let case = format!("{old_path} -> {new_path}, track_empty={track_empty}, percentage={percentage:?}");
                 let mut track = util::new_tracker(Rewrites {
@@ -263,23 +269,26 @@ fn unavailable_empty_ids_respect_track_empty_and_missing_resources() -> TestResu
                 let mut platform = util::new_platform_no_worktree();
                 platform.filter.roots.old_root = Some(root.clone());
                 platform.filter.roots.new_root = Some(root.clone());
-                let expect_match = both_present && track_empty && percentage.is_some();
+                let expected = score.filter(|&s| track_empty && percentage.is_some_and(|min| s >= min));
                 let mut emitted = 0;
                 track.emit(
                     |destination, source| {
                         assert_eq!(
                             source.is_some(),
-                            expect_match,
+                            expected.is_some(),
                             "empty content needs permission to match; missing content and unknown identity never match: {case}"
                         );
                         if let Some(source) = source {
                             assert_eq!(source.kind, SourceKind::Rename, "content establishes a rename: {case}");
-                            assert_eq!(source.location, old_path, "the empty source is matched: {case}");
-                            assert_eq!(destination.location, new_path, "the empty destination is matched: {case}");
+                            assert_eq!(source.location, old_path, "the rename source is the deleted path: {case}");
                             assert_eq!(
-                                source.similarity.expect("unhashed resources can only match by content"),
-                                Similarity::from_score(60_000).expect("perfect similarity is valid"),
-                                "two present empty buffers have finite, perfect similarity: {case}"
+                                destination.location, new_path,
+                                "the rename destination is the added path: {case}"
+                            );
+                            assert_eq!(
+                                source.similarity.map(Similarity::fraction),
+                                expected,
+                                "two empty files match perfectly; an empty and a nonempty file have zero similarity: {case}"
                             );
                         }
                         emitted += 1;
@@ -289,10 +298,11 @@ fn unavailable_empty_ids_respect_track_empty_and_missing_resources() -> TestResu
                     &gix_object::find::Never,
                     |_push| Ok::<_, std::io::Error>(()),
                     Default::default(),
+                    None,
                 )?;
                 assert_eq!(
                     emitted,
-                    if expect_match { 1 } else { 2 },
+                    if expected.is_some() { 1 } else { 2 },
                     "unmatched changes must both be emitted: {case}"
                 );
             }
@@ -1309,6 +1319,7 @@ mod util {
                     Ok(())
                 },
                 Default::default(),
+                None,
             )
             .expect("emit doesn't fail")
     }

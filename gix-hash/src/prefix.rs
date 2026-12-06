@@ -76,17 +76,24 @@ impl Prefix {
 
     /// Provided with candidate id which is a full hash, determine how this prefix compares to it,
     /// only looking at the prefix bytes, ignoring everything behind that.
+    ///
+    /// If the candidate is shorter than this prefix, compare their shared digits and order the
+    /// prefix after the candidate when those digits match.
     pub fn cmp_oid(&self, candidate: &oid) -> Ordering {
-        let common_len = self.hex_len / 2;
+        let self_bytes = self.bytes.as_bytes();
+        let candidate_bytes = candidate.as_bytes();
+        if self.hex_len > self_bytes.len().min(candidate_bytes.len()) * 2 {
+            // Compare all available bytes. A prefix that doesn't fit cannot be an exact match.
+            return self_bytes.cmp(candidate_bytes).then(Ordering::Greater);
+        }
 
-        self.bytes.as_bytes()[..common_len]
-            .cmp(&candidate.as_bytes()[..common_len])
-            .then(if self.hex_len % 2 == 1 {
-                let half_byte_idx = self.hex_len / 2;
-                self.bytes.as_bytes()[half_byte_idx].cmp(&(candidate.as_bytes()[half_byte_idx] & 0xf0))
-            } else {
-                Ordering::Equal
-            })
+        let common_len = self.hex_len / 2;
+        match self_bytes[..common_len].cmp(&candidate_bytes[..common_len]) {
+            Ordering::Equal if self.hex_len % 2 == 1 => {
+                self_bytes[common_len].cmp(&(candidate_bytes[common_len] & 0xf0))
+            }
+            ordering => ordering,
+        }
     }
 
     /// Create an instance from the given hexadecimal prefix `value`, e.g. `35e77c16` would yield a `Prefix` with `hex_len()` = 8.

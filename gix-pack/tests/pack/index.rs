@@ -163,6 +163,24 @@ mod version {
             }
             Ok(())
         }
+
+        #[test]
+        fn lookup_prefix_longer_than_index_hash() -> gix_testtools::TestResult {
+            let file = index::File::at(fixture_path(INDEX_V2), gix_hash::Kind::Sha1)?;
+            let prefix = gix_hash::Prefix::from_hex(&format!("{}0", file.oid_at_index(0)))?;
+            let mut candidates = 1..2;
+            assert_eq!(
+                file.lookup_prefix(prefix, Some(&mut candidates)),
+                None,
+                "a prefix longer than a SHA-1 object ID cannot match, even if it starts with that ID"
+            );
+            assert_eq!(
+                candidates,
+                0..0,
+                "a lookup with no match clears the supplied candidate range"
+            );
+            Ok(())
+        }
     }
 
     #[cfg(feature = "parallel")]
@@ -435,6 +453,31 @@ static MODES: &[index::verify::Mode] = &[
     index::verify::Mode::HashCrc32Decode,
     index::verify::Mode::HashCrc32DecodeEncode,
 ];
+
+#[test]
+fn empty_pack_statistics() -> gix_error::TestResult {
+    for version in ["1", "2"] {
+        let fixture = gix_testtools::scripted_fixture_read_only_with_args("make_empty_pack.sh", [version])?;
+        let path = fixture.join("empty.pack");
+        let bundle = pack::Bundle::at(&path, crate::object_hash())?;
+        let expected = index::traverse::Statistics {
+            pack_size: path.metadata()?.len(),
+            ..Default::default()
+        };
+        for &traversal in ALGORITHMS {
+            let outcome = bundle.verify_integrity(
+                &mut progress::Discard,
+                &|| false,
+                index::verify::integrity::Options {
+                    traversal,
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(outcome.pack_traverse_outcome, expected, "only the pack size is nonzero");
+        }
+    }
+    Ok(())
+}
 
 #[test]
 fn pack_lookup() -> gix_testtools::TestResult {

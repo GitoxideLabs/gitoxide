@@ -98,9 +98,7 @@ pub fn tree<'objects>(
             )?;
         }
     }
-    let [mut ours, mut theirs] = changes;
-    change::retain_relevant_directory_renames(&mut ours, &theirs.entries);
-    change::retain_relevant_directory_renames(&mut theirs, &ours.entries);
+    let [ours, theirs] = changes;
     let directories = [ours.directories, theirs.directories];
     let changes = [ours.entries, theirs.entries];
     let mut paths = State::new(

@@ -18,7 +18,7 @@ impl Search {
     ///
     /// Note that parsing is lenient and errors are logged.
     ///
-    /// * `buf` is used to read `files` from disk which will be ignored if they do not exist.
+    /// * `buf` is used to read `files` from disk. Missing files and files inaccessible due to permissions are skipped.
     /// * `collection` will be updated with information necessary to perform lookups later.
     pub fn new_globals(
         files: impl IntoIterator<Item = impl Into<PathBuf>>,
@@ -26,16 +26,14 @@ impl Search {
         collection: &mut MetadataCollection,
     ) -> std::io::Result<Self> {
         let mut group = Self::default();
-        group.add_patterns_buffer(
-            b"[attr]binary -diff -merge -text",
-            "[builtin]".into(),
-            None,
-            collection,
-            true, /* allow macros */
-        )?;
+        let builtin =
+            pattern::List::from_bytes(b"[attr]binary -diff -merge -text", "[builtin]".into(), None, Attributes)?;
+        group.add_pattern_list(builtin, collection, true);
 
         for path in files.into_iter() {
-            group.add_patterns_file(path.into(), true, None, buf, collection, true /* allow macros */)?;
+            if let Some(list) = Attributes::from_file(path, None, true, buf)? {
+                group.add_pattern_list(list, collection, true);
+            }
         }
         Ok(group)
     }
@@ -43,54 +41,22 @@ impl Search {
 
 /// Mutation
 impl Search {
-    /// Add the given file at `source` to our patterns if it exists, otherwise do nothing.
-    /// Update `collection` with newly added attribute names.
-    /// If a `root` is provided, it's not considered a global file anymore.
-    /// If `allow_macros` is `true`, macros will be processed like normal, otherwise they will be skipped entirely.
-    /// Returns `true` if the file was added, or `false` if it didn't exist.
-    pub fn add_patterns_file(
+    /// Add a list parsed with [`Attributes`] and register its assignments in `collection`.
+    ///
+    /// Parse a list with [`Attributes::from_file()`] or [`pattern::List::from_bytes()`].
+    /// If `allow_macros` is false, discard macro definitions as for a non-root attribute file.
+    pub fn add_pattern_list(
         &mut self,
-        source: PathBuf,
-        follow_symlinks: bool,
-        root: Option<&Path>,
-        buf: &mut Vec<u8>,
+        mut list: pattern::List<Attributes>,
         collection: &mut MetadataCollection,
         allow_macros: bool,
-    ) -> std::io::Result<bool> {
-        // TODO: should `Pattern` trait use an instance as first argument to carry this information
-        //       (so no `retain` later, it's slower than skipping)
-        let was_added =
-            gix_glob::search::add_patterns_file(&mut self.patterns, source, follow_symlinks, root, buf, Attributes)?;
-        if was_added {
-            let last = self.patterns.last_mut().expect("just added");
-            if !allow_macros {
-                last.patterns
-                    .retain(|p| !matches!(p.value, Value::MacroAssignments { .. }));
-            }
-            collection.update_from_list(last);
-        }
-        Ok(was_added)
-    }
-    /// Add patterns as parsed from `bytes`, providing their `source` path and possibly their `root` path, the path they
-    /// are relative to. This also means that `source` is contained within `root` if `root` is provided.
-    /// If `allow_macros` is `true`, macros will be processed like normal, otherwise they will be skipped entirely.
-    pub fn add_patterns_buffer(
-        &mut self,
-        bytes: &[u8],
-        source: PathBuf,
-        root: Option<&Path>,
-        collection: &mut MetadataCollection,
-        allow_macros: bool,
-    ) -> std::io::Result<()> {
-        self.patterns
-            .push(pattern::List::from_bytes(bytes, source, root, Attributes)?);
-        let last = self.patterns.last_mut().expect("just added");
+    ) {
         if !allow_macros {
-            last.patterns
+            list.patterns
                 .retain(|p| !matches!(p.value, Value::MacroAssignments { .. }));
         }
-        collection.update_from_list(last);
-        Ok(())
+        collection.update_from_list(&mut list);
+        self.patterns.push(list);
     }
 
     /// Pop the last attribute patterns list from our queue.
@@ -187,6 +153,23 @@ impl Pattern for Attributes {
 }
 
 impl Attributes {
+    /// Read a list as in [`pattern::List::from_file()`], warning and skipping files that report permission denied.
+    pub fn from_file(
+        source: impl Into<PathBuf>,
+        root: Option<&Path>,
+        follow_symlinks: bool,
+        buf: &mut Vec<u8>,
+    ) -> std::io::Result<Option<pattern::List<Self>>> {
+        let source = source.into();
+        match pattern::List::from_file(&source, root, follow_symlinks, buf, Attributes) {
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                gix_trace::warn!("unable to access '{}': {err}", source.display());
+                Ok(None)
+            }
+            result => result,
+        }
+    }
+
     fn may_use_glob_pattern(pattern: &gix_glob::Pattern) -> bool {
         pattern.mode != macro_mode()
     }
