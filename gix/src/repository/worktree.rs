@@ -92,6 +92,28 @@ impl crate::Repository {
         ))
     }
 
+    /// Return the main checkout (if any) and the registered paths of all linked checkouts.
+    /// Unlike `worktrees_including_main()`, this neither applies linked worktree configuration
+    /// overrides nor discards errors reading a linked checkout's registered path.
+    #[cfg(any(feature = "dirwalk", feature = "worktree-mutation"))]
+    pub(crate) fn checkout_paths_including_main(&self) -> Result<Vec<PathBuf>> {
+        let main = if self.kind() == crate::repository::Kind::LinkedWorkTree {
+            self.main_repo()
+                .or_raise(|| message("Could not open the main repository"))?
+                .workdir()
+                .map(ToOwned::to_owned)
+        } else {
+            self.workdir().map(|path| self.current_dir().join(path))
+        };
+        let mut paths: Vec<_> = main.into_iter().collect();
+        for proxy in self.worktrees()? {
+            paths.push(proxy.base().or_raise(|| {
+                gix_error::message!("Could not determine the linked worktree for {:?}", proxy.git_dir())
+            })?);
+        }
+        Ok(paths)
+    }
+
     /// Return the worktree that [is identified](Worktree::id) by the given `id`, if it exists at
     /// `.git/worktrees/<id>` and its `gitdir` file exists.
     /// Return `Ok(None)` otherwise, or an error if `id` cannot be represented as a native path.

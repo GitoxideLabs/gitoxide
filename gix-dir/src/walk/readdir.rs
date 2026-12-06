@@ -264,6 +264,14 @@ pub(super) fn inspect_opaque_directory(
         return Ok(Some(info));
     }
     if opts.for_deletion.is_some()
+        && info.disk_kind.is_some_and(|kind| kind.is_dir())
+        && matches!(info.status, Status::Ignored(_) | Status::Untracked)
+        && opts.contains_linked_worktree(relative_path.as_bstr())
+    {
+        info.status = Status::Pruned;
+        return Ok(Some(info));
+    }
+    if opts.for_deletion.is_some()
         && info.disk_kind == Some(entry::Kind::Repository)
         && match info.status {
             Status::Untracked => true,
@@ -545,7 +553,13 @@ impl Mark {
             Some(CollapseDirectory) if expendable != 0 && expendable == entries_for_ignored_collapse => {
                 Status::Ignored(gix_ignore::Kind::Expendable)
             }
-            Some(CollapseDirectory) if precious != 0 && precious == entries_for_ignored_collapse => {
+            Some(CollapseDirectory)
+                if precious != 0
+                    && (precious == entries_for_ignored_collapse
+                        || opts.for_deletion.is_some()
+                            && expendable + precious == entries
+                            && ignored_can_collapse_for_deletion) =>
+            {
                 Status::Ignored(gix_ignore::Kind::Precious)
             }
             _ if collapse_untracked => Status::Untracked,
@@ -621,6 +635,29 @@ impl Mark {
 impl Options<'_> {
     fn can_delete_ignored(&self, kind: gix_ignore::Kind) -> bool {
         self.emit_ignored.is_some() && self.ignored_for_deletion.contains(kind)
+    }
+
+    pub(super) fn is_linked_worktree(&self, path: &BStr) -> bool {
+        self.worktree_relative_worktree_dirs.is_some_and(|worktrees| {
+            if self.ignore_case {
+                worktrees.iter().any(|registered| registered.eq_ignore_ascii_case(path))
+            } else {
+                worktrees.contains(path)
+            }
+        })
+    }
+
+    pub(super) fn contains_linked_worktree(&self, directory: &BStr) -> bool {
+        self.worktree_relative_worktree_dirs.is_some_and(|worktrees| {
+            worktrees.iter().any(|path| {
+                path.get(directory.len()) == Some(&b'/')
+                    && if self.ignore_case {
+                        path[..directory.len()].eq_ignore_ascii_case(directory)
+                    } else {
+                        path.starts_with(directory)
+                    }
+            })
+        })
     }
 
     pub(super) fn hide_empty_ignored_directories(&self) -> bool {

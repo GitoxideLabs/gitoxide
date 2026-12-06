@@ -41,6 +41,76 @@ case "$scenario" in
     # A bare repository within the worktree is an opaque cleanup candidate.
     git init -q --bare bare
     ;;
+  cleanup-scope)
+    # Each directory has an untracked file and one or both kinds of ignored files.
+    mkdir -p cleanup-scope/{both,expendable,precious}
+    printf '%s\n' cache '$saved' > cleanup-scope/.gitignore
+    git add cleanup-scope/.gitignore
+    touch cleanup-scope/{both,expendable,precious}/new cleanup-scope/{both,expendable}/cache cleanup-scope/{both,precious}/saved
+    ;;
+  repository-ignored-descendants)
+    # Repository cleanup must respect ignore rules in the outer worktree and inside the candidate.
+    mkdir artifacts
+    git init -q --bare artifacts/artifact
+    git init -q --bare artifacts/cache
+    git init -q --bare artifacts/ignored
+    mkdir -p artifacts/ignored/deep
+    cat > .gitignore <<'IGNORE'
+$/artifacts/artifact/keep.txt
+/artifacts/cache/cache.txt
+/artifacts/ignored/
+IGNORE
+    git add .gitignore
+    printf '$keep.txt\n' > artifacts/ignored/deep/.gitignore
+    touch artifacts/artifact/keep.txt artifacts/cache/cache.txt artifacts/ignored/deep/keep.txt
+    ;;
+  ignored-ancestors)
+    # A nested ignore rule can strengthen protection, but cannot demote a precious subtree.
+    mkdir -p {precious,ignored}-ancestor/child
+    printf '%s\n' '$/precious-ancestor/' /ignored-ancestor/ > .gitignore
+    git add .gitignore
+    printf 'child/\n' > precious-ancestor/.gitignore
+    printf '$child/\n' > ignored-ancestor/.gitignore
+    touch {precious,ignored}-ancestor/child/keep ignored-ancestor/trash
+    ;;
+  ignored-mix)
+    # An opaque ignored directory can contain both kinds of ignored files.
+    mkdir ignored-mix
+    echo /ignored-mix/ > .gitignore
+    git add .gitignore
+    printf '$keep\n' > ignored-mix/.gitignore
+    touch ignored-mix/{keep,trash}
+    ;;
+  linked-worktree)
+    # The outer repository owns a linked checkout inside an otherwise opaque repository.
+    git commit --allow-empty -qm 'Create a branch for the linked checkout'
+    git init -q enclosing-repository
+    git worktree add -qb protected-worktree enclosing-repository/linked
+    ;;
+  linked-worktree-alias)
+    git commit --allow-empty -qm 'Create a branch for the linked checkout'
+    git init -q original
+    git worktree add -qb linked-checkout original/linked
+
+    # Move the enclosing repository while keeping the registered path valid through a symlink.
+    mv original enclosing-repository
+    ln -s enclosing-repository original
+    git -C original/linked rev-parse --is-inside-work-tree > .git/linked-alias-baseline
+    ;;
+  nested-main-worktree)
+    # The linked checkout contains the main checkout, but neither contains the shared Git directory.
+    git commit --allow-empty -qm 'Create a commit for the linked checkout'
+    git worktree add -q --detach linked
+    mkdir linked/main
+    printf 'gitdir: ../../.git\n' > linked/main/.git
+    git config extensions.worktreeConfig true
+    git config --worktree core.worktree ../linked/main
+
+    # Keep the fixture usable if copied or unpacked elsewhere.
+    printf 'gitdir: ../.git/worktrees/linked\n' > linked/.git
+    printf '../../../linked/.git\n' > .git/worktrees/linked/gitdir
+    touch linked/main/keep linked/trash
+    ;;
   attribute-case)
     # Attribute-qualified pathspecs still use the repository's case rules.
     mkdir attribute-case

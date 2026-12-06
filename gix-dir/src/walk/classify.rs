@@ -252,7 +252,6 @@ pub fn path(
         for_deletion,
         classify_untracked_bare_repositories,
         symlinks_to_directories_are_ignored_like_directories,
-        worktree_relative_worktree_dirs,
         ..
     } = options;
     let disk_kind_or_read = || {
@@ -369,7 +368,7 @@ pub fn path(
         return Ok(out.with_kind(kind, index_kind));
     }
 
-    if worktree_relative_worktree_dirs.is_some_and(|worktrees| worktrees.contains(&*rela_path)) {
+    if options.is_linked_worktree(rela_path.as_bstr()) {
         return Ok(out
             .with_kind(Some(entry::Kind::Repository), None)
             .with_status(entry::Status::Tracked));
@@ -444,11 +443,7 @@ pub fn path(
                 && if for_deletion.is_some() {
                     inspect_ignored_for_deletion
                         || find_repositories
-                        || worktree_relative_worktree_dirs.is_some_and(|worktrees| {
-                            worktrees
-                                .iter()
-                                .any(|dir| dir.starts_with_str(&*rela_path) && dir.get(rela_path.len()) == Some(&b'/'))
-                        })
+                        || options.contains_linked_worktree(rela_path.as_bstr())
                 } else {
                     out.pathspec_match.is_none() || inspect_ignored_for_exclusions
                 };

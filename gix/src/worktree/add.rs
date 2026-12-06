@@ -172,19 +172,9 @@ impl crate::Repository {
         };
         ensure!(!should_interrupt(), Error::Interrupted);
 
-        let main_repo = repo
-            .main_repo()
-            .or_raise(|| message("Could not open a worktree repository"))?;
-        let mut registered_destinations = main_repo.workdir().map(Path::to_owned).into_iter().collect::<Vec<_>>();
-        // Read registered paths directly instead of using `worktrees_including_main()`, which can apply
-        // `core.worktree` overrides and suppresses errors reading the registration's `gitdir` file.
-        for worktree in repo.worktrees()? {
-            registered_destinations.push(
-                worktree
-                    .base()
-                    .or_raise(|| message("Failed to read or iterate worktree directories"))?,
-            );
-        }
+        let registered_destinations = repo
+            .checkout_paths_including_main()
+            .or_raise(|| message("Could not determine existing checkout paths"))?;
         let prepared = gix_worktree::add::prepare(
             destination,
             gix_worktree::add::Context {

@@ -1,6 +1,10 @@
 use std::path::Path;
 
-use gix::{bstr::ByteSlice, clean::Platform, dir::entry::Kind};
+use gix::{
+    bstr::ByteSlice,
+    clean::Platform,
+    dir::entry::{Kind, Status},
+};
 use gix_testtools::TestResult;
 
 fn candidates(
@@ -63,6 +67,127 @@ fn default_cleanup_keeps_untracked_directories_outside_its_scope() -> TestResult
             actual,
             git_candidates(&expected),
             "cleanup without -d matches Git from {cwd:?} with {patterns:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cleanup_collapses_directories_only_when_the_selected_ignored_kinds_allow_it() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args("clean.sh", ["cleanup-scope"])?;
+    let _cwd = gix_testtools::set_current_dir(fixture.join("cleanup-scope"))?;
+    for (directories, ignored, precious, expected) in [
+        (true, false, false, &["both/new", "expendable/new", "precious/new"][..]),
+        (
+            true,
+            true,
+            false,
+            &["both/cache", "both/new", "expendable/", "precious/new"][..],
+        ),
+        (
+            true,
+            false,
+            true,
+            &["both/new", "both/saved", "expendable/new", "precious/"][..],
+        ),
+        (true, true, true, &["both/", "expendable/", "precious/"][..]),
+        (
+            false,
+            true,
+            true,
+            &[
+                "both/cache",
+                "both/new",
+                "both/saved",
+                "expendable/cache",
+                "expendable/new",
+                "precious/new",
+                "precious/saved",
+            ][..],
+        ),
+    ] {
+        let repo = gix::open_opts(
+            &fixture,
+            gix::open::Options::isolated().config_overrides(["gitoxide.parsePrecious=true"]),
+        )?;
+        // Match files in the result when directory removal isn't enabled.
+        let patterns: &[_] = if directories { &[] } else { &["*"] };
+        let paths = candidates_in(repo, patterns, |clean| {
+            clean
+                .ignored(ignored)
+                .precious(precious)
+                .directories(directories)
+                .pathspec_matches_result(!directories)
+        })?;
+        assert_eq!(
+            paths, expected,
+            "a directory candidate must not hide protected or individually selected files (-d: {directories}, -x: {ignored}, -p: {precious})"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn precious_protection_survives_nested_ignore_rules() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args("clean.sh", ["ignored-ancestors"])?;
+    let repo = gix::open_opts(
+        &fixture,
+        gix::open::Options::isolated().config_overrides(["gitoxide.parsePrecious=true"]),
+    )?;
+    assert_eq!(
+        candidates_in(repo, &["precious-ancestor/", "ignored-ancestor/"], |clean| clean
+            .ignored(true))?,
+        ["ignored-ancestor/.gitignore", "ignored-ancestor/trash"],
+        "nested rules can add precious protection and cannot take it away"
+    );
+    Ok(())
+}
+
+#[test]
+fn cleanup_collapses_mixed_ignored_directories_when_both_kinds_are_selected() -> TestResult {
+    let expendable = Status::Ignored(gix::ignore::Kind::Expendable);
+    let precious_status = Status::Ignored(gix::ignore::Kind::Precious);
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args("clean.sh", ["ignored-mix"])?;
+    for (ignored, precious, expected) in [
+        (
+            true,
+            false,
+            &[
+                ("ignored-mix/.gitignore", Some(Kind::File), expendable),
+                ("ignored-mix/trash", Some(Kind::File), expendable),
+            ][..],
+        ),
+        (
+            false,
+            true,
+            &[("ignored-mix/keep", Some(Kind::File), precious_status)][..],
+        ),
+        (
+            true,
+            true,
+            &[("ignored-mix", Some(Kind::Directory), precious_status)][..],
+        ),
+    ] {
+        let repo = gix::open_opts(
+            &fixture,
+            gix::open::Options::isolated().config_overrides(["gitoxide.parsePrecious=true"]),
+        )?;
+        let outcome = repo
+            .clean()
+            .directories(true)
+            .ignored(ignored)
+            .precious(precious)
+            .dry_run(["ignored-mix/"])?;
+        let entries = outcome
+            .entries()
+            .map(|entry| Ok((entry.rela_path.to_str()?, entry.disk_kind, entry.status)))
+            .collect::<TestResult<Vec<_>>>()?;
+        assert_eq!(
+            entries, expected,
+            "collapse requires both ignore kinds when expendable is {ignored} and precious is {precious}"
         );
     }
     Ok(())
@@ -303,6 +428,84 @@ fn repository_cleanup_requires_the_whole_repository_to_be_selected() -> TestResu
 }
 
 #[test]
+fn repository_cleanup_respects_ignored_descendants() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args("clean.sh", ["repository-ignored-descendants"])?;
+    for (pattern, ignored, precious, expected) in [
+        ("artifacts/artifact/", false, false, &[][..]),
+        ("artifacts/artifact/", false, true, &["artifacts/artifact/"][..]),
+        ("artifacts/", true, false, &["artifacts/cache/"][..]),
+        ("artifacts/", false, true, &["artifacts/artifact/"][..]),
+        (
+            "artifacts/",
+            true,
+            true,
+            &["artifacts/artifact/", "artifacts/cache/", "artifacts/ignored/"][..],
+        ),
+    ] {
+        let repo = gix::open_opts(
+            &fixture,
+            gix::open::Options::isolated().config_overrides(["gitoxide.parsePrecious=true"]),
+        )?;
+        assert_eq!(
+            candidates_in(repo, &[pattern], |clean| clean
+                .ignored(ignored)
+                .precious(precious)
+                .directories(true)
+                .repositories(true))?,
+            expected,
+            "opaque candidates for {pattern:?} must respect -x ({ignored}) and -p ({precious})"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cleanup_protects_the_active_git_directory() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only("clean-separate-git-dir.sh")?;
+    for repositories in [false, true] {
+        for pathspec in ["container/.metadata/", "container/.metadata/objects/"] {
+            assert!(
+                candidates(&fixture, &[pathspec], |clean| clean
+                    .directories(true)
+                    .repositories(repositories))?
+                .is_empty(),
+                "cleanup must prune the active Git directory when selecting {pathspec}"
+            );
+        }
+        assert_eq!(
+            candidates(&fixture, &["container/"], |clean| clean
+                .directories(true)
+                .repositories(repositories))?,
+            ["container/trash"],
+            "cleanup must keep any ancestor of the Git directory while offering its untracked siblings"
+        );
+        assert!(
+            candidates(&fixture.join("opaque"), &["container/"], |clean| clean
+                .directories(true)
+                .repositories(repositories))?
+            .is_empty(),
+            "cleanup must protect the Git directory when a repository ancestor is opaque"
+        );
+        if fixture.join("container/.METADATA").is_dir() {
+            assert!(
+                candidates(&fixture, &["container/.METADATA/"], |clean| clean
+                    .directories(true)
+                    .repositories(repositories))?
+                .is_empty(),
+                "cleanup must recognize the Git directory under a filesystem alias"
+            );
+        }
+    }
+    let expected = std::fs::read_to_string(fixture.join("meta/clean-worktree"))?;
+    assert_eq!(
+        candidates(&fixture.join("meta/work"), &[], |clean| clean)?,
+        git_candidates(&expected),
+        "cleanup matches Git when the checkout is below its separate Git directory"
+    );
+    Ok(())
+}
+
+#[test]
 fn cleanup_preserves_the_current_directory_inside_an_opaque_repository() -> TestResult {
     if gix_testtools::run_in_isolated_process()? {
         return Ok(());
@@ -343,6 +546,45 @@ fn special_files_prevent_directory_cleanup() -> TestResult {
             .precious(true))?
         .is_empty(),
         "a special file is protected even within an otherwise selected opaque repository"
+    );
+    Ok(())
+}
+
+#[test]
+fn cleanup_protects_linked_worktrees_inside_opaque_repositories() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args("clean.sh", ["linked-worktree"])?;
+    assert!(
+        candidates(&fixture, &["enclosing-repository/"], |clean| clean.repositories(true))?.is_empty(),
+        "a checkout registered by this repository stays protected inside an opaque candidate"
+    );
+    Ok(())
+}
+
+#[test]
+fn cleanup_protects_the_main_worktree_inside_a_linked_checkout() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args("clean.sh", ["nested-main-worktree"])?;
+    assert_eq!(
+        candidates(&fixture.join("linked"), &[], |clean| clean
+            .directories(true)
+            .repositories(true))?,
+        ["trash"],
+        "cleanup protects the main checkout but still finds untracked files in the linked checkout"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_protects_the_resolved_location_of_linked_worktrees() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args("clean.sh", ["linked-worktree-alias"])?;
+    assert_eq!(
+        std::fs::read_to_string(fixture.join(".git/linked-alias-baseline"))?,
+        "true\n",
+        "Git recognizes the linked checkout through the registered symlink"
+    );
+    assert!(
+        candidates(&fixture, &["enclosing-repository/"], |clean| clean.repositories(true))?.is_empty(),
+        "the actual containment of a linked checkout protects its enclosing repository"
     );
     Ok(())
 }
@@ -518,6 +760,35 @@ mod execute {
         assert!(
             root.join("loose/sub/file").is_file(),
             "the newly ignored descendant survives"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn execute_protects_linked_worktrees_created_after_a_preview() -> TestResult {
+        let fixture = writable_fixture()?;
+        let root = fixture.path();
+        let repo = open(root)?;
+        let clean = repo.clean().repositories(true);
+        let preview = clean.dry_run(["loose/"])?;
+        assert!(
+            preview.entries().any(|entry| entry.rela_path == "loose"),
+            "the parent begins as a directory candidate"
+        );
+
+        gix_testtools::git(root, "worktree add -qb cleanup-linked loose/linked")?;
+        let outcome = clean.execute(["loose/"])?;
+        assert!(
+            outcome.entries().all(|entry| entry.rela_path != "loose"),
+            "the new linked worktree protects its parent"
+        );
+        assert!(
+            root.join("loose/linked/.git").is_file(),
+            "the checkout's Git file survives"
+        );
+        assert!(
+            !root.join("loose/sub/file").exists(),
+            "execution can still remove eligible siblings"
         );
         Ok(())
     }

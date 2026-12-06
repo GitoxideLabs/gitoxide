@@ -23,11 +23,18 @@ pub struct Options {
     /// If immediate output of entries in any order is desired, this should be `None`,
     /// along with `rewrites` being `None` as well.
     pub sorting: Option<gix_status::index_as_worktree_with_renames::Sorting>,
-    /// If not `None`, the options to configure the directory walk, determining how its results will look like.
+    /// Options for the walk that reports untracked and, if requested, ignored entries.
     ///
-    /// If `None`, only modification checks are performed.
+    /// If `None`, only tracked-file modification checks are performed. Use [`Repository::dirwalk_options()`]
+    /// to obtain defaults for this repository.
     ///
-    /// Can be instantiated with [Repository::dirwalk_options()].
+    /// Setting [`for_deletion`](crate::dirwalk::Options::for_deletion) changes how status walks the worktree
+    /// and reports entries, but does not remove anything. For example, with directory collapsing enabled,
+    /// ordinary status can report `sample/` for an untracked `sample/remove` alongside an ignored `sample/cache/`.
+    /// In deletion mode, status reports `sample/remove` instead if `sample/cache/` is to be kept. Deletion mode
+    /// also aborts the walk on directory read errors instead of skipping unreadable directories.
+    ///
+    /// For cleanup, use [`Repository::clean()`] rather than treating status output as a list of paths to remove.
     pub dirwalk_options: Option<crate::dirwalk::Options>,
     /// If `Some(_)`, along with `Some(_)` in `dirwalk_options`, rewrite tracking will be performed between the
     /// index and the working tree.

@@ -83,6 +83,11 @@ impl Options {
 
     /// Set this when using entries as deletion candidates. Directory summaries then preserve
     /// unselected paths, repository boundaries, special files, and ignored contents that the caller will keep.
+    ///
+    /// Prefer [`crate::Repository::clean()`] for worktree cleanup. For a custom deletion walk,
+    /// [`crate::Repository::dirwalk()`] supplies the paths needed to protect other checkouts of this
+    /// repository nested within the current worktree.
+    ///
     /// Directory-open and iteration errors abort deletion walks. Other walks skip unreadable directories and
     /// report incomplete listings through [`gix_dir::walk::Outcome::read_dir_errors`].
     pub fn for_deletion(mut self, value: Option<ForDeletionMode>) -> Self {

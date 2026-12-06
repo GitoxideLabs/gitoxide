@@ -2785,7 +2785,7 @@ fn expendable_and_precious_in_ignored_dir_with_pathspec() -> TestResult {
             read_dir_calls: 9,
             read_dir_errors: 0,
             returned_entries: entries.len(),
-            seen_entries: 18,
+            seen_entries: 17,
         },
     );
 
@@ -2805,11 +2805,12 @@ fn expendable_and_precious_in_ignored_dir_with_pathspec() -> TestResult {
                 WildcardMatch
             ),
             entryps("ignored/d/all-precious", Ignored(Precious), Directory, WildcardMatch),
-            entryps("ignored/d/mixed", Ignored(Expendable), Directory, WildcardMatch),
-            entryps("ignored/d/precious", Ignored(Expendable), File, WildcardMatch),
+            entryps("ignored/d/mixed/b.o", Ignored(Expendable), File, WildcardMatch),
+            entryps("ignored/d/mixed/precious", Ignored(Precious), File, WildcardMatch),
+            entryps("ignored/d/precious", Ignored(Precious), File, WildcardMatch),
             entryps("other/ignored", Ignored(Expendable), Directory, WildcardMatch),
         ],
-        "reporting retains the inherited expendable status for individual files"
+        "reporting preserves more specific precious rules below an ignored directory"
     );
     Ok(())
 }
@@ -5884,37 +5885,42 @@ fn in_repo_worktree() -> TestResult {
         "without passing worktree information, they count as untracked repositories, making them vulnerable"
     );
 
-    let ((out, _root), entries) = collect(&root, None, |keep, ctx| {
-        walk(
-            &root,
-            ctx,
-            walk::Options {
-                worktree_relative_worktree_dirs: Some(&BTreeSet::from(["worktree".into(), "dir/worktree".into()])),
-                ..options_emit_all()
-            },
-            keep,
-        )
-    });
-    assert_eq!(
-        out,
-        walk::Outcome {
-            read_dir_calls: 2,
-            read_dir_errors: 0,
-            returned_entries: entries.len(),
-            seen_entries: 4,
-        }
-    );
-    assert_eq!(
-        entries,
-        &[
-            entry_nokind(".git", Pruned).with_property(DotGit).with_match(Always),
-            entry("dir/file", Tracked, File),
-            entry("dir/worktree", Tracked, Repository).no_index_kind(),
-            entry("worktree", Tracked, Repository).no_index_kind(),
-        ],
-        "But when worktree information is passed, it is identified as tracked to look similarly to a submodule.\
-         What gives it away is that the index-kind is None, which is unusual for a tracked file."
-    );
+    for (ignore_case, registered) in [
+        (false, ["worktree", "dir/worktree"]),
+        (true, ["WORKTREE", "DIR/WORKTREE"]),
+    ] {
+        let ((out, _root), entries) = collect(&root, None, |keep, ctx| {
+            walk(
+                &root,
+                ctx,
+                walk::Options {
+                    ignore_case,
+                    worktree_relative_worktree_dirs: Some(&BTreeSet::from(registered.map(Into::into))),
+                    ..options_emit_all()
+                },
+                keep,
+            )
+        });
+        assert_eq!(
+            out,
+            walk::Outcome {
+                read_dir_calls: 2,
+                read_dir_errors: 0,
+                returned_entries: entries.len(),
+                seen_entries: 4,
+            }
+        );
+        assert_eq!(
+            entries,
+            &[
+                entry_nokind(".git", Pruned).with_property(DotGit).with_match(Always),
+                entry("dir/file", Tracked, File),
+                entry("dir/worktree", Tracked, Repository).no_index_kind(),
+                entry("worktree", Tracked, Repository).no_index_kind(),
+            ],
+            "registered checkouts are tracked with ignore_case={ignore_case}"
+        );
+    }
     Ok(())
 }
 

@@ -203,6 +203,9 @@ pub struct Options<'a> {
     /// Set this when using entries as deletion candidates. Directory summaries then preserve
     /// unselected paths, repository boundaries, special files and ignored contents that the caller will keep.
     /// Set [`Self::ignored_for_deletion`] when removing ignored entries.
+    /// Supply [`Self::worktree_relative_worktree_dirs`] to protect other checkouts of the same repository
+    /// nested within the worktree, including those inside opaque repositories.
+    ///
     /// Directory-open and iteration errors abort deletion walks, including errors caused by disappearing paths.
     /// Other walks skip the unreadable directory, report the failure through tracing and
     /// [`Outcome::read_dir_errors`], and prevent its ancestors from collapsing.
@@ -284,10 +287,10 @@ pub struct Options<'a> {
     ///
     /// In other words, for Git compatibility this flag should be `false`, the default, for `git2` compatibility it should be `true`.
     pub symlinks_to_directories_are_ignored_like_directories: bool,
-    /// A set of all git worktree checkouts that are located within the main worktree directory.
+    /// The caller-supplied paths of registered checkouts within the worktree being walked.
     ///
     /// They will automatically be detected as 'tracked', but without providing index information (as there is no actual index entry).
-    /// Note that the unicode composition must match the `precompose_unicode` field so that paths will match verbatim.
+    /// Use resolved relative paths with the unicode composition configured by [`Self::precompose_unicode`].
     pub worktree_relative_worktree_dirs: Option<&'a BTreeSet<BString>>,
 }
 

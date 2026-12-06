@@ -22,11 +22,8 @@ impl Repository {
     /// lookup. Note that items will only count as tracked if they have the [`gix_index::entry::Flags::UPTODATE`]
     /// flag set.
     ///
-    /// Note that dirwalks for the purpose of deletion will be initialized with the worktrees of this repository
-    /// if they fall into the working directory of this repository as well to mark them as `tracked`. That way
-    /// it's hard to accidentally flag them for deletion.
-    /// This is intentionally not the case when deletion is not intended so they look like
-    /// untracked repositories instead.
+    /// Walks for deletion mark other checkouts of this repository that are nested within the walk's worktree
+    /// as `tracked` so they are not offered for removal. Ordinary walks do not give them special treatment.
     ///
     /// See [`gix_dir::walk::delegate::Collect`] for a delegate that collects all seen entries.
     pub fn dirwalk(
@@ -112,27 +109,38 @@ impl Repository {
         let fs_caps = self.config.fs_capabilities(None)?;
         let accelerate_lookup = fs_caps.ignore_case.then(|| index.prepare_icase_backing());
         let mut opts = gix_dir::walk::Options::from(options);
-        let worktree_relative_worktree_dirs_storage;
-        if let Some(workdir) = self.workdir().filter(|_| opts.for_deletion.is_some()) {
-            let linked_worktrees = self
-                .worktrees()
-                .or_raise(|| message("Could not list worktrees to assure they are no candidates for deletion"))?;
-            if !linked_worktrees.is_empty() {
-                let real_workdir = gix_path::realpath_opts(
-                    workdir,
-                    self.options.current_dir_or_empty(),
-                    gix_path::realpath::MAX_SYMLINKS,
-                )?;
-                worktree_relative_worktree_dirs_storage = linked_worktrees
-                    .into_iter()
-                    .filter_map(|proxy| proxy.base().ok())
-                    .filter_map(|base| base.strip_prefix(&real_workdir).map(ToOwned::to_owned).ok())
-                    .map(|rela_path| {
-                        Ok(gix_path::to_unix_separators_on_windows(gix_path::into_bstr(rela_path)?).into_owned())
-                    })
-                    .collect::<Result<_>>()?;
-                opts.worktree_relative_worktree_dirs = Some(&worktree_relative_worktree_dirs_storage);
+        let mut protected_worktrees = std::collections::BTreeSet::new();
+        if opts.for_deletion.is_some() {
+            let checkouts = self
+                .checkout_paths_including_main()
+                .or_raise(|| message("Could not list checkouts to protect them from deletion"))?;
+            let workdir = self.current_dir().join(workdir);
+            let real_workdir = workdir
+                .canonicalize()
+                .or_raise(|| gix_error::message!("Could not resolve the worktree at {workdir:?}"))?;
+            for checkout in checkouts {
+                if checkout == workdir {
+                    continue;
+                }
+                let real_checkout = match checkout.canonicalize() {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    result => {
+                        result.or_raise(|| gix_error::message!("Could not resolve the worktree at {checkout:?}"))?
+                    }
+                };
+                if let Ok(relative) = real_checkout.strip_prefix(&real_workdir)
+                    && !relative.as_os_str().is_empty()
+                {
+                    let relative = if opts.precompose_unicode {
+                        gix_utils::str::precompose_path(relative.into())
+                    } else {
+                        relative.into()
+                    };
+                    protected_worktrees
+                        .insert(gix_path::to_unix_separators_on_windows(gix_path::into_bstr(relative)?).into_owned());
+                }
             }
+            opts.worktree_relative_worktree_dirs = (!protected_worktrees.is_empty()).then_some(&protected_worktrees);
         }
         let (outcome, traversal_root) = gix_dir::walk(
             workdir,
