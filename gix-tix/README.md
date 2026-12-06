@@ -42,6 +42,15 @@ operation at a time without confirmation. `tix op clear` discards this
 worktree's history without reversing its operations. These commands also work
 under `gix tix`.
 
+## Reviewing from the command line
+
+`tix review start --base BASE [TIP]` opens the cumulative changes from `BASE`
+to `TIP` in the worktree. `TIP` defaults to `HEAD`. Inspect the changes, then
+stage them with any corrections and use `tix amend --index` to save the review.
+With a clean index and worktree, `tix review finish` integrates the review and
+returns to the saved checkout. Both commands print the full Git commit ID and
+Tix change ID of the review commit on one line.
+
 ## Saving unfinished work
 
 `tix stash` saves staged, unstaged, and untracked changes for the current change.

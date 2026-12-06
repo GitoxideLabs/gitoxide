@@ -2375,6 +2375,24 @@ views.
   headers and resources. Review stash refs are internal: they are not traversal
   tips or named decorations, but their saved review leaf carries a `🎁` marker.
 
+#### Command-line reviews
+
+- `tix review start --base BASE [TIP]` uses the same preparation and checkout as
+  `a r`. `TIP` defaults to `HEAD`, and `BASE` names a selectable strict ancestor.
+  Accept Git revisions and unambiguous Tix change IDs. If checkout fails after
+  preparation, exit nonzero and report the full prepared review commit ID on
+  stderr. The review remains available for recovery.
+- `tix review finish [REVIEW] [--return-to REV]` uses the same cleanliness checks,
+  rewrite, patch approval, and undo entry as `a r`. With no `REVIEW`, require
+  exactly one active review root in `HEAD`'s ancestry. `REVIEW` accepts a Git
+  revision or Tix change ID. If the saved return target is missing, request
+  `--return-to` before applying the rewrite. That option selects a detached
+  return checkout at the visible reviewed tip or one of its visible non-review
+  descendants. A checkout conflict exits nonzero without materializing it.
+- On success, both commands print only the full Git commit ID and full Tix
+  change ID of the resulting review commit, separated by a space, on stdout.
+  Finishing reports that commit even when `HEAD` returns to a descendant.
+
 ### Delete commits
 
 - `a d` immediately deletes a selected ordinary or AutoMerge commit after history

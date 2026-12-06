@@ -17,6 +17,7 @@ mod enrich;
 mod new;
 mod op;
 mod rebase;
+mod review;
 mod reword;
 mod stash;
 mod travel;
@@ -84,6 +85,9 @@ enum Command {
     Reword(reword::Args),
     /// Create a new commit at HEAD.
     New(new::Args),
+    /// Start or finish a review without opening the terminal UI.
+    #[command(subcommand)]
+    Review(review::Command),
     /// Generate or apply a self-contained history-rebase todo.
     #[command(subcommand)]
     Rebase(rebase::Command),
@@ -484,6 +488,7 @@ impl Platform {
             Command::Travel(args) => return travel::run(repository, args),
             Command::Reword(args) => return reword::run(repository, args),
             Command::New(args) => return new::run(repository, args),
+            Command::Review(command) => return review::run(&repository, command),
             Command::Enrich(command) => return enrich::run(repository, command),
             Command::Rebase(command) => return rebase::run(repository, command),
             Command::Worktrunk { .. } => unreachable!("worktrunk returns before logging"),
