@@ -248,3 +248,100 @@ fn finish_requires_a_selection_when_nested_reviews_reach_head() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn deletes_temporary_commits_after_finishing_a_review() -> TestResult {
+    let fixture = fixture()?;
+    let path = fixture.path().join("repo");
+    let tip = git(&path, "rev-parse HEAD")?;
+    fs::write(path.join("natural"), "keep\n")?;
+    git(&path, "add natural")?;
+    git(&path, "commit -m successor")?;
+
+    let started = success(tix(&path, &["review", "start", "--base", "HEAD^^", "HEAD^"])?)?;
+    let (_, change) = ids(&started)?;
+    fs::write(path.join("file"), "correction\n")?;
+    git(&path, "add file")?;
+    success(tix(&path, &["amend", "--index"])?)?;
+    fs::write(path.join("scratch"), "review notes\n")?;
+    git(&path, "add scratch")?;
+    git(&path, "commit -m 'review notes'")?;
+    success(tix(&path, &["review", "finish"])?)?;
+
+    assert_eq!(
+        git(&path, "show HEAD:scratch")?,
+        "review notes\n",
+        "finish carries the review successor"
+    );
+    success(tix(&path, &["delete", "HEAD^"])?)?;
+    assert!(
+        !path.join("scratch").exists(),
+        "deleting the review successor removes its changes"
+    );
+    success(tix(&path, &["delete", change])?)?;
+    assert_eq!(
+        git(&path, "rev-parse HEAD^")?,
+        tip,
+        "the original reviewed tip remains in history"
+    );
+    assert_eq!(git(&path, "show HEAD:file")?, "tip\n", "the review correction is gone");
+    assert_eq!(
+        git(&path, "show HEAD:natural")?,
+        "keep\n",
+        "the original successor survives replay"
+    );
+    success(tix(&path, &["op", "undo"])?)?;
+    assert_eq!(
+        git(&path, "show HEAD:file")?,
+        "correction\n",
+        "the most recent delete is undoable"
+    );
+    Ok(())
+}
+
+#[test]
+fn deleting_an_active_review_requires_its_current_leaf() -> TestResult {
+    let fixture = fixture()?;
+    let path = fixture.path().join("repo");
+    let tip = git(&path, "rev-parse HEAD")?;
+    let started = success(tix(&path, &["review", "start", "--base", "HEAD^"])?)?;
+    let (original_review, change) = ids(&started)?;
+    fs::write(path.join("file"), "correction\n")?;
+    git(&path, "add file")?;
+    success(tix(&path, &["amend", "--index"])?)?;
+    let current_review = git(&path, "rev-parse HEAD")?;
+    git(&path, "commit --allow-empty -m 'review child'")?;
+
+    let rejected = failure(tix(&path, &["delete", change])?)?;
+    assert!(
+        rejected.contains("descendants"),
+        "a review with descendants cannot be cancelled: {rejected}"
+    );
+    success(tix(&path, &["delete", "HEAD"])?)?;
+    let stale = failure(tix(&path, &["delete", original_review])?)?;
+    assert!(
+        stale.contains("current review root"),
+        "the original commit cannot cancel its amended review: {stale}"
+    );
+    assert_eq!(
+        git(&path, "rev-parse refs/worktree/tix/review/roots/1")?,
+        current_review,
+        "failed deletions preserve the active review"
+    );
+    success(tix(&path, &["delete", change])?)?;
+    assert_eq!(
+        git(&path, "symbolic-ref HEAD")?,
+        "refs/heads/main\n",
+        "cancelling restores the saved branch"
+    );
+    assert_eq!(
+        git(&path, "rev-parse HEAD")?,
+        tip,
+        "cancelling leaves the reviewed commit intact"
+    );
+    assert!(
+        git(&path, "rev-parse --verify --quiet refs/worktree/tix/pins/review/1").is_err(),
+        "cancelling consumes the saved return pin"
+    );
+    Ok(())
+}
