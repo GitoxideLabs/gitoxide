@@ -341,6 +341,10 @@ mod objects {
     }
 
     impl<W: Write> Visit for Visitor<'_, W> {
+        fn should_visit_entry(&mut self, entry: &EntryRef<'_>) -> bool {
+            !entry.mode.is_commit() && (!self.seen.contains(entry.oid) || gix::interrupt::is_triggered())
+        }
+
         fn pop_back_tracked_path_and_set_current(&mut self) {
             self.path.pop_back_tracked_path_and_set_current();
         }
@@ -360,9 +364,6 @@ mod objects {
             self.visit(entry, Kind::Tree)
         }
         fn visit_nontree(&mut self, entry: &EntryRef<'_>) -> Action {
-            if entry.mode.is_commit() {
-                return ControlFlow::Continue(false);
-            }
             self.visit(entry, Kind::Blob)
         }
     }

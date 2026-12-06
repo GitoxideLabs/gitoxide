@@ -104,6 +104,10 @@ mod visit {
         }
     }
     impl gix_traverse::tree::Visit for Tree {
+        fn should_visit_entry(&mut self, _entry: &EntryRef<'_>) -> bool {
+            true
+        }
+
         fn pop_back_tracked_path_and_set_current(&mut self) {}
 
         fn pop_front_tracked_path_and_set_current(&mut self) {}

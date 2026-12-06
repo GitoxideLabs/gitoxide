@@ -71,6 +71,9 @@ pub(super) mod function {
                     delegate.pop_back_tracked_path_and_set_current();
                     while let Some(entry) = iter.next() {
                         let entry = entry.or_raise(|| corruption("A tree could not be decoded during traversal"))?;
+                        if !delegate.should_visit_entry(&entry) {
+                            continue;
+                        }
                         if entry.mode.is_tree() {
                             delegate.push_path_component(entry.filename);
                             let res = delegate.visit_tree(&entry);

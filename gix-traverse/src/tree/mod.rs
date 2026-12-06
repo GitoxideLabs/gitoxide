@@ -5,6 +5,9 @@ use gix_object::bstr::{BStr, BString};
 /// A trait to allow responding to a traversal designed to observe all entries in a tree, recursively while keeping track of
 /// paths if desired.
 pub trait Visit {
+    /// Return `false` to skip an entry and its subtree before tracking its path, or `true` to visit it.
+    fn should_visit_entry(&mut self, entry: &gix_object::tree::EntryRef<'_>) -> bool;
+
     /// Sets the full path in the back of the queue so future calls to push and pop components affect it instead.
     ///
     /// Note that the first call is made without an accompanying call to [`Self::push_back_tracked_path_component()`]
