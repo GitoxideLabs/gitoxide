@@ -8,12 +8,15 @@ tree_id=$(git mktree </dev/null)
 base_commit_id=$(printf 'base\n' | git commit-tree "$tree_id")
 parent_commit_id=$(printf 'parent\n' | git commit-tree "$tree_id" -p "$base_commit_id")
 tip_commit_id=$(printf 'tip\n' | git commit-tree "$tree_id" -p "$parent_commit_id")
+# This merge reaches base directly, but its second parent will be missing.
+merge_commit_id=$(printf 'merge\n' | git commit-tree "$tree_id" -p "$base_commit_id" -p "$parent_commit_id")
 git update-ref refs/tags/base "$base_commit_id"
 git update-ref refs/tags/parent "$parent_commit_id"
 git update-ref refs/tags/tip "$tip_commit_id"
+git update-ref refs/tags/merge "$merge_commit_id"
 rm ".git/objects/${parent_commit_id:0:2}/${parent_commit_id:2}"
 
-for direction in base-tip tip-base; do
+for direction in base-tip tip-base base-merge; do
   ancestor=${direction%-*}
   descendant=${direction#*-}
   status=0

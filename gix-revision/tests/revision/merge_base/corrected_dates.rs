@@ -140,6 +140,22 @@ fn recent_commits_do_not_walk_old_history() -> TestResult {
 
         let mut graph = new_graph();
         assert_eq!(
+            ahead_behind_counts(
+                tag_commit_id(&root, "merge")?,
+                tag_commit_id(&root, "merge-m20")?,
+                &mut graph
+            )?,
+            Outcome { ahead: 1, behind: 2 },
+            "each merge is exclusive and merge-m20 adds m20"
+        );
+        assert_eq!(
+            graph.len(),
+            5,
+            "{graph_name}: the shared s3 has a higher corrected date than m20, but its level is too low to reach m20"
+        );
+
+        let mut graph = new_graph();
+        assert_eq!(
             merge_base(tag_commit_id(&root, "A")?, &[tag_commit_id(&root, "B")?], &mut graph)?,
             Some(nonempty::nonempty![s3_commit_id, m19_commit_id]),
             "A and B merge the same commits in different order"

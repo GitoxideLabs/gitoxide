@@ -65,7 +65,7 @@ pub fn merge_base(
 /// generation of `ancestor_commit_id` stops the walk once only commits with a lower generation remain.
 /// Like in Git, generations are corrected commit dates if all layers of the commit-graph have them, which limits the walk
 /// to recent history, and topological levels otherwise. The latter still rule out commits if the former can't.
-/// In any case, the walk stops once `ancestor_commit_id` is reached.
+/// Once the walk finds `ancestor_commit_id` among a commit's parents, it validates that full parent list before stopping.
 pub fn is_ancestor(
     ancestor_commit_id: ObjectId,
     descendant_commit_id: ObjectId,
@@ -367,9 +367,9 @@ enum PaintMode {
 }
 
 /// Paint the histories of `first` and `others` in their own color and return the merge-base candidates found on the way.
-/// In ancestor mode, only find out if `first` is an ancestor of one of the `others`: all parents must exist,
-/// commits with a lower reliable generation than `first` are skipped as they can't reach it, and the walk stops once
-/// it is reached. The returned candidates are incomplete then.
+/// In ancestor mode, skip commits with a lower reliable generation than `first`. The parents of each processed
+/// commit must exist. If one is `first` and was reached from the `others`, stop after checking the full parent list.
+/// The returned candidates are incomplete then.
 fn paint_down_to_common(
     first: ObjectId,
     others: &[ObjectId],
@@ -431,6 +431,7 @@ fn paint_down_to_common(
             flags_without_result |= Flags::STALE;
         }
 
+        let mut found_ancestor = false;
         for parent_id in commit.parents.clone() {
             let parent = graph
                 .get_or_insert_full_commit(parent_id, |parent| {
@@ -443,10 +444,11 @@ fn paint_down_to_common(
                 parent.ok_or_raise(|| {
                     message!("Parent commit {parent_id} could not be found for ancestry traversal").not_found()
                 })?;
-                if parent_id == first && flags_without_result.contains(Flags::COMMIT2) {
-                    return Ok(out);
-                }
+                found_ancestor |= parent_id == first && flags_without_result.contains(Flags::COMMIT2);
             }
+        }
+        if found_ancestor {
+            break;
         }
     }
 

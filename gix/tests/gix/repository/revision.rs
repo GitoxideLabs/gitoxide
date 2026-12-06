@@ -447,6 +447,91 @@ fn ahead_behind_counts_match_git() -> TestResult {
 }
 
 #[test]
+#[ignore = "commit-graphs with corrected dates truncated by older Git are unsupported"]
+fn nonmonotonic_corrected_dates_fall_back_to_topological_generations() -> TestResult {
+    use gix::revision::walk::Sorting;
+
+    let (path, ()) =
+        gix_testtools::scripted_fixture_read_only_with_post("make_nonmonotonic_commit_graph.sh", 3, |fixture| {
+            if let gix_testtools::FixtureState::Uninitialized(path) = fixture {
+                let repo = gix::open_opts(path, crate::util::restricted())?;
+                let graph = repo.commit_graph()?;
+                let split_dir = repo.objects.store_ref().path().join("info/commit-graphs");
+                let chain_path = split_dir.join("commit-graph-chain");
+                let chain = std::fs::read_to_string(&chain_path)?;
+                let mut layers = chain.lines();
+                let base = layers.next().expect("Git wrote a base layer");
+                let layer = layers.next().expect("Git wrote a layer above the base");
+                let base_graph = gix_commitgraph::Graph::from_file(
+                    &split_dir.join(format!("graph-{base}.graph")),
+                    repo.object_hash(),
+                )?;
+                assert!(
+                    base_graph.corrected_commit_dates_available(),
+                    "a valid layer can use dates above u32::MAX"
+                );
+                let graph_path = split_dir.join(format!("graph-{layer}.graph"));
+                let mut data = std::fs::read(&graph_path)?;
+                let generation_data = data[8..][..usize::from(data[6]) * 12]
+                    .as_chunks::<12>()
+                    .0
+                    .iter()
+                    .find(|entry| &entry[..4] == b"GDA2")
+                    .expect("Git wrote corrected commit dates");
+                let start = usize::try_from(u64::from_be_bytes(generation_data[4..].try_into()?))?;
+                // Force the dates an affected Git writes, even when the fixture runs with fixed Git.
+                for name in ["child", "tip"] {
+                    let commit = graph
+                        .commit_by_id(repo.rev_parse_single(name)?)
+                        .expect("commit is cached");
+                    data[start + commit.position().0 as usize * 4..][..4].fill(0);
+                }
+                let trailer_offset = data.len() - repo.object_hash().len_in_bytes();
+                let (contents, trailer) = data.split_at_mut(trailer_offset);
+                let mut hasher = gix_hash::hasher(repo.object_hash());
+                hasher.update(contents);
+                let checksum = hasher.try_finalize()?;
+                trailer.copy_from_slice(checksum.as_slice());
+                if checksum != layer {
+                    std::fs::write(split_dir.join(format!("graph-{checksum}.graph")), data)?;
+                    let replacement = split_dir.join("new-chain");
+                    std::fs::write(&replacement, format!("{base}\n{checksum}\n"))?;
+                    gix_testtools::rename(replacement, chain_path)?;
+                }
+            }
+            Ok(())
+        })?;
+    let repo = gix::open_opts(path, crate::util::restricted())?;
+    let mut graph = repo.revision_graph()?;
+    assert!(
+        graph.commit_graph().is_some(),
+        "the revision walks use the split commit-graph"
+    );
+    assert_history_queries_match_git(&repo, &mut graph, "history.baseline")?;
+
+    let expected = std::fs::read_to_string(repo.git_dir().join("topo.baseline"))?;
+    for sorting in [Sorting::TopoOrder, Sorting::DateOrder] {
+        let actual = repo
+            .rev_walk([repo.rev_parse_single("future")?, repo.rev_parse_single("tip")?])
+            .sorting(sorting)
+            .all()?
+            .map(|info| {
+                info.map(|info| {
+                    assert!(info.generation.is_some(), "the walk still reads from the commit-graph");
+                    info.id.to_string()
+                })
+            })
+            .collect::<gix::Result<Vec<_>>>()?;
+        assert_eq!(
+            actual,
+            expected.lines().collect::<Vec<_>>(),
+            "{sorting:?} yields children before parents"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn shallow_boundaries_stop_ancestry_and_counting_like_git() -> TestResult {
     let repo = revision_query_repo("shallow")?;
     let tip_commit_id = repo.head_id()?;

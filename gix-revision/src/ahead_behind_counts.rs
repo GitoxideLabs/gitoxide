@@ -22,6 +22,8 @@ pub(crate) mod function {
         },
     };
 
+    const BOTH: Flags = Flags::COMMIT1.union(Flags::COMMIT2);
+
     /// Count commits reachable exclusively from `tip_commit_id` or `base_commit_id`, matching
     /// `git rev-list --left-right --count tip...base`. Equal commits return zero for both counts.
     /// All input commits must exist. Missing parents are treated as the end of the available history.
@@ -31,8 +33,8 @@ pub(crate) mod function {
     /// Reuse `graph` to retain cached commits between calls. Its flags are automatically cleared.
     /// With nonzero, unsaturated commit-graph generations, traversal stops once only shared history remains.
     /// Otherwise, the walk may visit all available ancestors to account for colors arriving at already visited commits.
-    /// Like in Git, the generation is the corrected commit date if all layers of the commit-graph have it, which limits
-    /// the walk to recent history, or the topological level otherwise.
+    /// The walk uses corrected commit dates if every commit-graph layer provides them, and topological levels otherwise.
+    /// When using corrected dates, it can defer shared commits whose topological levels are too low to reach the next exclusive commit.
     /// Exact counts can require substantially more traversal than [`is_ancestor()`](crate::merge_base::is_ancestor()).
     pub fn ahead_behind_counts(
         tip_commit_id: ObjectId,
@@ -47,8 +49,12 @@ pub(crate) mod function {
 
         graph.reset_commit_data(drop);
         let kind = GenerationKind::from_graph(graph);
-        let both = Flags::COMMIT1 | Flags::COMMIT2;
+        let bound_shared_history = matches!(kind, GenerationKind::CorrectedCommitDate)
+            && graph
+                .commit_graph()
+                .is_some_and(gix_commitgraph::Graph::generation_numbers_available);
         let mut queue = PriorityQueue::new();
+        let mut deferred_shared = PriorityQueue::new();
         let mut pending_exclusive = 2;
         let mut pending_outside_commit_graph = 0;
         let mut unreliable_generations = false;
@@ -63,13 +69,18 @@ pub(crate) mod function {
 
         // Commits outside the commit-graph sort first; zero or saturated generations can violate parent ordering.
         while pending_exclusive != 0 || pending_outside_commit_graph != 0 || unreliable_generations {
-            let Some((info, commit_id)) = queue.pop() else {
+            let next = if bound_shared_history {
+                pop_with_topological_bound(&mut queue, &mut deferred_shared, graph)
+            } else {
+                queue.pop_value()
+            };
+            let Some(commit_id) = next else {
                 break;
             };
-            pending_outside_commit_graph -= usize::from(info.is_outside_commit_graph());
             let commit = graph.get_mut(&commit_id).expect("everything queued is in graph");
-            let colors = commit.data & both;
-            pending_exclusive -= usize::from(colors != both);
+            pending_outside_commit_graph -= usize::from(commit.generation.is_none());
+            let colors = commit.data & BOTH;
+            pending_exclusive -= usize::from(colors != BOTH);
             commit.data.remove(Flags::ENQUEUED);
             for parent_commit_id in commit.parents.clone() {
                 graph
@@ -80,14 +91,14 @@ pub(crate) mod function {
                         let info = GenThenTime::new(parent, kind);
                         unreliable_generations |= !info.has_reliable_generation() && !info.is_outside_commit_graph();
                         if parent.data.contains(Flags::ENQUEUED) {
-                            pending_exclusive -= usize::from((parent.data & both) != both);
+                            pending_exclusive -= usize::from(!parent.data.contains(BOTH));
                         } else {
                             pending_outside_commit_graph += usize::from(info.is_outside_commit_graph());
                             queue.insert(info, parent_commit_id);
                             parent.data |= Flags::ENQUEUED;
                         }
                         parent.data |= colors;
-                        pending_exclusive += usize::from((parent.data & both) != both);
+                        pending_exclusive += usize::from(!parent.data.contains(BOTH));
                     })
                     .or_raise(|| message("could not insert parent commit into graph for ahead/behind traversal"))?;
             }
@@ -96,10 +107,38 @@ pub(crate) mod function {
         // Date ordering can revisit commits, so count only after their colors have settled.
         let mut counts = Outcome::default();
         graph.reset_commit_data(|flags| {
-            let colors = flags & both;
+            let colors = flags & BOTH;
             counts.ahead += usize::from(colors == Flags::COMMIT1);
             counts.behind += usize::from(colors == Flags::COMMIT2);
         });
         Ok(counts)
+    }
+
+    fn pop_with_topological_bound(
+        queue: &mut PriorityQueue<GenThenTime, ObjectId>,
+        deferred_shared: &mut PriorityQueue<graph::Generation, ObjectId>,
+        graph: &Graph<'_, '_, graph::Commit<Flags>>,
+    ) -> Option<ObjectId> {
+        while let Some((_, &commit_id)) = queue.peek() {
+            let commit = graph.get(&commit_id).expect("everything queued is in graph");
+            let level = commit.generation.filter(graph::Generation::is_reliable);
+            if commit.data.contains(BOTH)
+                && let Some(level) = level
+            {
+                deferred_shared.insert(level, commit_id);
+                queue.pop_value();
+                continue;
+            }
+            // The date-ordered queue accounts for commits with later corrected dates. A deferred
+            // shared commit can only reach this commit if it has a higher topological level.
+            if deferred_shared
+                .peek()
+                .is_some_and(|(shared_level, _)| level.is_none_or(|level| *shared_level > level))
+            {
+                return deferred_shared.pop_value();
+            }
+            return queue.pop_value();
+        }
+        deferred_shared.pop_value()
     }
 }

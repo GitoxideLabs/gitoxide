@@ -216,5 +216,22 @@ fn missing_parents_are_errors_unless_the_graph_represents_a_shallow_boundary() -
             "callers can represent intentional shallow roots by clearing their parents"
         );
     }
+    let merge_commit_id = tag_commit_id(&root, "merge")?;
+    assert_eq!(
+        std::fs::read_to_string(root.join("base-merge.status"))?.trim(),
+        "128",
+        "Git fails when a later parent is missing"
+    );
+    let mut graph = gix_revision::Graph::new(&odb, None);
+    let err =
+        is_ancestor(base_commit_id, merge_commit_id, &mut graph).expect_err("the merge's second parent is missing");
+    assert!(
+        err.is_not_found(),
+        "the missing parent retains its not-found classification"
+    );
+    assert!(
+        err.to_string().contains(&parent_commit_id.to_string()),
+        "the error identifies the missing parent"
+    );
     Ok(())
 }

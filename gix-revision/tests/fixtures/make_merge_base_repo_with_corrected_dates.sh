@@ -13,7 +13,8 @@ set -eu -o pipefail
 # The topological generations of the side branch are low, so walks that are limited or ordered by them have to
 # go far down the mainline once they see the side branch. Its corrected commit dates are high though, which
 # keeps such walks at the top of the history.
-# `m20` continues the mainline after the side branch was created, without merging it.
+# `m20` continues the old mainline without merging the side branch.
+# `merge-m20` merges it with s3, making `m20` the only difference in ancestry between the two merges.
 # `past` is older than all other commits, but its parent `future` raises its corrected commit date so much
 # that the offset to its own date needs the overflow chunk of the commit-graph.
 # The `uncached*` commits are created after writing the commit-graphs, so they are never part of them.
@@ -41,10 +42,11 @@ commit 1001 s1 s0
 commit 1002 s2 s1
 commit 1003 s3 s2
 commit 1010 alt s1
-commit 1100 m20 m19
+commit 20 m20 m19
 commit 1500 merge1 m19 s1
 commit 2000 merge m19 s3
 commit 2001 top merge
+commit 2002 merge-m20 m20 s3
 commit 2010 A m19 s3
 commit 2011 B s3 m19
 commit 3000000000 future s3
@@ -82,7 +84,7 @@ function baseline () {
   echo
 }
 
-commits="m0 m19 m20 s1 s3 alt merge1 merge top A B past uncached1 uncached2"
+commits="m0 m19 m20 s1 s3 alt merge1 merge merge-m20 top A B past uncached1 uncached2"
 for first in $commits; do
   for second in $commits; do
     baseline "$first" "$second"
