@@ -7,6 +7,55 @@ mod isolation {
     use gix_testtools::{Creation, TestResult, redact_debug_snapshot, redact_display_snapshot};
 
     #[test]
+    fn bash_inherits_only_allowed_environment() -> TestResult {
+        if gix_testtools::run_in_isolated_process()? {
+            return Ok(());
+        }
+        let _env = gix_testtools::Env::new()
+            .set("GIX_TEST_UNLISTED_VARIABLE", "fixture-mode")
+            .set("INSTA_UNLISTED_VARIABLE", "snapshot-mode")
+            .set("GIX_PARSE_PRECIOUS", "1")
+            .set("GIX_TESTTOOLS_CHILD_UMASK", "022")
+            .set("GITHUB_TOKEN", "dummy-secret");
+        let dir = tempfile::tempdir()?;
+        gix_testtools::invoke_bash(
+            dir.path(),
+            r#"printf '%s:%s:%s:%s:%s' \
+                "${GIX_TEST_UNLISTED_VARIABLE-unset}" "${INSTA_UNLISTED_VARIABLE-unset}" \
+                "${GIX_PARSE_PRECIOUS+present}" "${GIX_TESTTOOLS_CHILD_UMASK+present}" \
+                "${GITHUB_TOKEN+present}" > environment"#,
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("environment"))?,
+            "fixture-mode:snapshot-mode:::",
+            "Bash inherits test settings but not Gitoxide configuration, child markers, or credentials"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn git_failure_omits_the_command_environment() -> TestResult {
+        if gix_testtools::run_in_isolated_process()? {
+            return Ok(());
+        }
+        let _env = gix_testtools::Env::new().set("GIX_TEST_IGNORE_ARCHIVES", "diagnostic-test-value");
+        let dir = tempfile::tempdir()?;
+        let error = gix_testtools::git(dir.path(), "gix-testtools-no-such-command")
+            .expect_err("Git rejects an unknown subcommand")
+            .to_string();
+        assert!(
+            error.contains("gix-testtools-no-such-command"),
+            "keep the command arguments in diagnostics"
+        );
+        assert!(error.contains("failed with status"), "report the process status");
+        assert!(
+            !error.contains("GIX_TEST_IGNORE_ARCHIVES") && !error.contains("diagnostic-test-value"),
+            "failure diagnostics must omit the names and values of the command environment"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn script_configuration_adds_to_the_isolation() -> TestResult {
         let dir = gix_testtools::scripted_fixture_writable_with_args(
             "make_config_isolation.sh",

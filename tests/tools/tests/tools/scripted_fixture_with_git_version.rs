@@ -5,10 +5,37 @@ fn version_gate_checks_the_git_used_inside_bash() -> TestResult {
     if gix_testtools::run_in_isolated_process()? {
         return Ok(());
     }
-    // An exported Bash function models Git Bash resolving a different Git than a direct command.
-    let _environment =
-        gix_testtools::Env::new().set("BASH_FUNC_git%%", "() { printf '%s\\n' 'git version 1.2.3.test'; }");
+    #[cfg(unix)]
+    let (_shim, _environment) = {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Model Bash finding a different Git by adding the shim only after Bash is launched.
+        let shim = tempfile::tempdir()?;
+        let bash_bin = shim.path().join("bash-bin");
+        std::fs::create_dir(&bash_bin)?;
+        for (path, script) in [
+            (
+                shim.path().join("bash"),
+                r#"#!/bin/sh
+PATH="${0%/*}/bash-bin:${PATH#*:}" exec bash "$@"
+"#,
+            ),
+            (
+                bash_bin.join("git"),
+                "#!/bin/sh\nprintf '%s\\n' 'git version 1.2.3.test'\n",
+            ),
+        ] {
+            std::fs::write(&path, script)?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+        }
+        let path = std::env::var_os("PATH").ok_or("the test uses PATH to find Bash")?;
+        let path = std::env::join_paths(std::iter::once(shim.path().to_owned()).chain(std::env::split_paths(&path)))?
+            .into_string()
+            .map_err(|_| "the test PATH must be UTF-8")?;
+        (shim, gix_testtools::Env::new().set("PATH", path))
+    };
     let (major, minor, patch) = *gix_testtools::GIT_BASH_VERSION;
+    #[cfg(unix)]
     assert_ne!(
         (major, minor, patch),
         *gix_testtools::GIT_VERSION,

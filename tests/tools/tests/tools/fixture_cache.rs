@@ -7,11 +7,15 @@ use gix_testtools::TestResult;
 
 const SCRIPT: &str = r#"#!/usr/bin/env bash
 set -eu -o pipefail
-printf 'run\n' >> "$FIXTURE_CACHE_RUNS"
+# Keep test bookkeeping outside the fixture and off its cache key.
+crate_dir=${0//\\//}
+crate_dir=${crate_dir%/tests/fixtures/*}
+test_dir=${crate_dir%/*/*}
+printf 'run\n' >> "$test_dir/runs"
 printf 'generated\n' > origin
 pwd -W 2>/dev/null > generation-path || pwd > generation-path
 printf '%s\n' "$@" > arguments
-if test -n "${FIXTURE_CACHE_FAIL:-}"; then exit 1; fi
+if test -f "$test_dir/fail"; then exit 1; fi
 "#;
 
 #[cfg(windows)]
@@ -360,8 +364,10 @@ fn failures_remain_unpublished_and_concurrent_requests_share_the_retry() -> Test
     let fixture = Cache::new()?;
     let first = fixture.snapshot("first", "crate", SCRIPT)?;
     let second = fixture.snapshot("second", "crate", SCRIPT)?;
-    let mut failed = fixture.invocation(&first, "crate", true)?;
-    let output = failed.command.env("FIXTURE_CACHE_FAIL", "1").output()?;
+    let fail = fixture.directory.path().join("fail");
+    std::fs::write(&fail, [])?;
+    let output = fixture.invocation(&first, "crate", true)?.command.output()?;
+    std::fs::remove_file(&fail)?;
     assert!(
         !output.status.success(),
         "a failing script cannot publish a completed fixture"
@@ -564,13 +570,11 @@ impl Cache {
             .env("GIX_TEST_FIXTURE_CACHE", &self.cache)
             .env("GIX_TEST_FIXTURE_SOURCE_ROOT", root)
             .env("GIX_TEST_FIXTURE_HASH", "sha1")
-            .env("FIXTURE_CACHE_RUNS", self.runs.to_string_lossy().replace('\\', "/"))
             .env("GIX_TESTTOOLS_CACHE_REPORT", &report)
             .env("GIX_TESTTOOLS_CACHE_SCRIPT", "make.sh")
             .env("GIX_TESTTOOLS_CACHE_ARG_COUNT", "0")
             .env("GIX_TESTTOOLS_CACHE_OPERATION", "read")
             .env_remove("GIX_TESTTOOLS_CACHE_POST")
-            .env_remove("FIXTURE_CACHE_FAIL")
             .env("CI", "true")
             .env_remove("GIX_TEST_CREATE_ARCHIVES_EVEN_ON_CI");
         if generated {
