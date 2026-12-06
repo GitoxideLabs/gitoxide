@@ -10,7 +10,7 @@ impl File {
     /// to retain all information of this index.
     /// Also returns the checksum written to the trailer, which is null if [`write::Options::skip_hash`] is set.
     /// Unlike [`File::checksum()`], this preserves the on-disk representation of an omitted checksum.
-    /// Writes are buffered; `out` need not be buffered and its `flush()` method is not called.
+    /// Writes are buffered as needed; `out` need not be buffered and its `flush()` method is not called.
     ///
     /// Cache extensions are invalidated by default, without mutating the in-memory caches.
     /// See [`File::write()`] for how to retain valid caches after changing entries.
@@ -21,7 +21,13 @@ impl File {
     ) -> Result<(Version, gix_hash::ObjectId)> {
         let _span = gix_trace::detail!("gix_index::File::write_to()", skip_hash = options.skip_hash);
         let write_body = |out: &mut dyn std::io::Write| -> Result<Version> {
-            let mut buffered = std::io::BufWriter::with_capacity(BUFFER_CAPACITY, out);
+            let capacity =
+                if self.state.entries().is_empty() && self.state.tree().is_none() && self.state.untracked().is_none() {
+                    0
+                } else {
+                    BUFFER_CAPACITY
+                };
+            let mut buffered = std::io::BufWriter::with_capacity(capacity, out);
             let version = self.state.write_to(&mut buffered, options);
             // Take pending bytes even on error: dropping the buffer would try to write them again.
             let (out, tail) = buffered.into_parts();

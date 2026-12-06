@@ -644,7 +644,7 @@ fn partial_writes_are_completed_and_write_errors_are_not_lost() -> TestResult {
         }
 
         fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
+            panic!("writing an index must not flush the destination")
         }
     }
 
@@ -657,7 +657,8 @@ fn partial_writes_are_completed_and_write_errors_are_not_lost() -> TestResult {
         entry::Mode::FILE,
         "p".repeat(70_000).as_str().into(),
     );
-    for skip_hash in [false, true] {
+    let empty = gix_index::File::from_state(State::new(gix_testtools::object_hash()), "unused");
+    for (index, skip_hash) in [(&empty, false), (&empty, true), (&index, false), (&index, true)] {
         let options = Options {
             skip_hash,
             ..Default::default()

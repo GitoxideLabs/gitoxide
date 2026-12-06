@@ -148,7 +148,7 @@ impl State {
         ];
 
         let mut offset_to_previous_ext = offset_to_extensions;
-        let mut out = Vec::with_capacity(5);
+        let mut out = Vec::new();
         for write_ext in extensions {
             if let Some(signature) = write_ext(&mut write).transpose()? {
                 let offset_past_ext = write.count;
@@ -188,9 +188,11 @@ fn header<T: std::io::Write>(
         Version::V4 => 4_u32.to_be_bytes(),
     };
 
-    out.write_all(crate::decode::header::SIGNATURE)?;
-    out.write_all(&version)?;
-    out.write_all(&num_entries.to_be_bytes())?;
+    let mut header = [0; crate::decode::header::SIZE];
+    header[..4].copy_from_slice(crate::decode::header::SIGNATURE);
+    header[4..8].copy_from_slice(&version);
+    header[8..].copy_from_slice(&num_entries.to_be_bytes());
+    out.write_all(&header)?;
 
     Ok(out.count)
 }
