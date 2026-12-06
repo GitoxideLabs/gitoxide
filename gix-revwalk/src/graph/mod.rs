@@ -303,15 +303,6 @@ impl<T> Graph<'_, '_, Commit<T>> {
         }
         Ok(self.map.get_mut(&id))
     }
-
-    /// For each stored commit, call `clear` on its data.
-    ///
-    /// Prefer [`reset_commit_data(drop)`](Self::reset_commit_data()) if `clear` merely assigns the default value
-    /// and changes are made through mutable access to the graph.
-    pub fn clear_commit_data(&mut self, mut clear: impl FnMut(&mut T)) {
-        self.dirty_ids = None;
-        self.map.values_mut().for_each(|c| clear(&mut c.data));
-    }
 }
 
 /// Commit based methods
@@ -321,9 +312,7 @@ impl<T: Default> Graph<'_, '_, Commit<T>> {
     /// uses only a few of the cached commits. Repeated mutable access to the same commit can
     /// cause `consume` to visit it more than once.
     ///
-    /// `consume` may also receive default values. Changes made through shared
-    /// references by means of interior mutability go unnoticed; use [`clear_commit_data()`](Self::clear_commit_data())
-    /// to visit every commit exactly once.
+    /// `consume` may also receive default values. Changes made through shared references go unnoticed.
     pub fn reset_commit_data(&mut self, mut consume: impl FnMut(T)) {
         // If defaulting or consuming data panics, the next reset must revisit every commit.
         let mut reset = |commit: &mut Commit<T>| consume(std::mem::take(&mut commit.data));

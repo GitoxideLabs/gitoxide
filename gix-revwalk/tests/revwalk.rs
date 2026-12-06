@@ -162,18 +162,6 @@ mod graph {
             );
             assert_all_unchanged(&graph, &history);
 
-            graph.clear_commit_data(|data| *data = true);
-            assert!(
-                history.0[1..].iter().all(|commit_id| graph[commit_id].data),
-                "clearing can set any value"
-            );
-            assert_eq!(
-                count_resets(&mut graph),
-                graph.len(),
-                "clearing commit data may have changed each commit"
-            );
-            assert_all_unchanged(&graph, &history);
-
             graph.get_mut(&history.0[50]).expect("the commit is present").data = true;
             graph.clear();
             assert_eq!(count_resets(&mut graph), 0, "an empty graph has nothing to reset");
