@@ -13,6 +13,7 @@ use gix::{
 };
 use ratatui::text::Line;
 
+mod delete;
 mod enrich;
 mod new;
 mod op;
@@ -88,6 +89,8 @@ enum Command {
     /// Start or finish a review without opening the terminal UI.
     #[command(subcommand)]
     Review(review::Command),
+    /// Delete a commit and reparent its descendants.
+    Delete(delete::Args),
     /// Generate or apply a self-contained history-rebase todo.
     #[command(subcommand)]
     Rebase(rebase::Command),
@@ -489,6 +492,7 @@ impl Platform {
             Command::Reword(args) => return reword::run(repository, args),
             Command::New(args) => return new::run(repository, args),
             Command::Review(command) => return review::run(&repository, command),
+            Command::Delete(args) => return delete::run(&repository, args),
             Command::Enrich(command) => return enrich::run(repository, command),
             Command::Rebase(command) => return rebase::run(repository, command),
             Command::Worktrunk { .. } => unreachable!("worktrunk returns before logging"),

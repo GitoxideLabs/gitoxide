@@ -26,6 +26,7 @@ impl Mode {
 pub(crate) struct Outcome {
     pub selected: Option<ObjectId>,
     pub notice: Option<String>,
+    pub cancelled_review: bool,
     pub review_return: Option<gix::refs::FullName>,
     pub ref_changes: Vec<super::undo::RefChange>,
 }
@@ -69,13 +70,35 @@ pub(crate) fn perform_conflict(
     mode: Mode,
     report: impl FnMut(rebase::Progress),
 ) -> Result<Perform> {
+    gix::error::ensure!(
+        graph.is_in_edit_scope(id) && !graph.is_read_only(id),
+        "cannot remove a commit outside editable history"
+    );
     let commit = repo.find_commit(id)?.decode()?.into_owned()?;
-    let deletions = super::review::deletions(&repo, &commit)?;
+    let review = super::review::reference(&commit)?;
+    let deletions = if let Some(name) = &review {
+        gix::error::ensure!(
+            !graph.commits_with_descendants().any(|parent| parent == id),
+            "cannot remove a review commit with descendants"
+        );
+        let deletions = super::review::resources(&repo, name.clone())?;
+        gix::error::ensure!(
+            !deletions.iter().any(
+                |(name, target)| name.as_bstr().starts_with(crate::history::REVIEW_ROOT_PREFIX)
+                    && target.try_id() != Some(id.as_ref())
+            ),
+            "the selected commit is no longer the current review root"
+        );
+        deletions
+    } else {
+        Vec::new()
+    };
     let review_return = if repo.head_id().ok().map(gix::Id::detach) == Some(id) && !deletions.is_empty() {
         match super::review::return_to(&commit)? {
             Some(name) => Some(name),
             None => {
-                let review = super::review::reference(&commit)?
+                let review = review
+                    .as_ref()
                     .ok_or_raise(|| message("the review return anchor is missing"))?;
                 repo.find_reference(review.as_ref())?
                     .target()
@@ -115,6 +138,7 @@ pub(crate) fn perform_conflict(
         rebase::Perform::Complete(outcome) => Perform::Complete(Outcome {
             selected: outcome.selected,
             notice: outcome.notice,
+            cancelled_review: review.is_some(),
             review_return,
             ref_changes: outcome.ref_changes,
         }),

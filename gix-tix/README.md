@@ -51,6 +51,11 @@ With a clean index and worktree, `tix review finish` integrates the review and
 returns to the saved checkout. Both commands print the full Git commit ID and
 Tix change ID of the review commit on one line.
 
+Use `tix delete REV` to remove a commit by Git revision or Tix change ID.
+To discard temporary commits after finishing a review, delete them newest
+first. To cancel directly from a review commit with no descendants, delete
+that commit to return to the saved checkout.
+
 ## Saving unfinished work
 
 `tix stash` saves staged, unstaged, and untracked changes for the current change.
