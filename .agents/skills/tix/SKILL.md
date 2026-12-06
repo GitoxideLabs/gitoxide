@@ -1,6 +1,6 @@
 ---
 name: tix
-description: "Edit Tix-managed commits and repair CI failures while preserving review state. Use for travel, amendments, Git-style fixups, new commits, rewording, and `tix rebase-update [FILE]` in this repository."
+description: "Review and edit Tix-managed commits and repair CI failures while preserving review state. Use for `tix review`, travel, amendments, fixups, new commits, rewording, and `tix rebase-update [FILE]` in this repository."
 ---
 
 # Tix
@@ -26,7 +26,7 @@ Determine the requested operation and target commit from the user's instructions
 
 Conflict resolution is an exception to the fixup rule: after resolving and staging rebase or replay conflicts, you may amend the conflicted commit directly with `tix amend --index`, even if it has `✨`. Keep the amendment limited to the resolution and adaptations needed to preserve both commit intents; do not create a fixup just for conflict resolution.
 
-`✨` is patch review/refactoring approval by the human reviewer within a Tix change (`tix enrich patch refackiewed`). Only the human reviewer may explicitly set or clear this mark. Agents must not invoke this command, including `--clear`; agent review, passing checks, positive feedback, or requests to wrap up do not authorize it.
+`✨` represents human patch approval within a Tix change (`tix enrich patch refackiewed`). Only the human reviewer may set approvals or clear existing human approvals. During an agent-run review, use `--clear` only to remove the automatic mark from the review commit just produced by `tix review finish`.
 
 `✔️` records checks passing for an exact tree. Neither implies the other. Do not fabricate marks after changes or treat a focused test as a complete QA profile. Explicit user instructions override the table; do not squash fixups unless requested.
 
@@ -60,14 +60,13 @@ For a fixup or independent commit, use a complete message file and the responsib
 tix new --index --author "$agent_author" --file "$message_file"
 ```
 
-After creating a fixup, record its new change ID as `fixup_change` and add a Tix note containing only the single-line title this fixup would have if it were a normal commit. Keep the explanation in the commit body and the exact `fixup! <original subject>` as the commit subject. Write only that title to `note_file` outside the checkout, then save it noninteractively through Git's editor:
+After creating a fixup, record its new change ID as `fixup_change` and add a Tix note containing only the single-line title this fixup would have if it were a normal commit. Keep the explanation in the commit body and the exact `fixup! <original subject>` as the commit subject. Write only that title to `note_file` outside the checkout.
 
 ```bash
-TIX_FIXUP_NOTE_FILE="$note_file" GIT_EDITOR='cp "$TIX_FIXUP_NOTE_FILE"' \
-  tix enrich commit note "$fixup_change"
+tix enrich commit note "$fixup_change" --file "$note_file"
 ```
 
-The note command has no `--message` or `--file` flag. Require enrichment to succeed before continuing; if it fails, finish the note on the existing fixup instead of creating another commit.
+Verify the fixup note was saved before continuing. If saving fails, retry on the existing fixup.
 
 For a message-only request, inspect the target commit's diff and prepare the complete replacement message. Always rewrite the title to match the revised message and the commit's contents, even when the request mentions only the commit message. If the body contains `<!-- agent -->`, preserve the marker and all body text above it verbatim, and make body edits below the marker.
 
@@ -84,6 +83,33 @@ GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=commit.gpgSign GIT_CONFIG_VALUE_0=false tix 
 ```
 
 Preserve any existing configuration overrides instead of overwriting them or changing persistent Git configuration.
+
+## `tix review`
+
+Start clean. For a stack, record the change IDs and finish each review oldest first.
+Use `tix review start --base <base> <tip>` with the tip's parent as the base for a single commit.
+Record the review change ID.
+
+Run `codex review --uncommitted` on each exposed patch before making fixes.
+Verify findings against the affected behavior and tests. For performance claims, compare
+equivalent builds on the same workloads, check outputs and resource use, and record the results.
+
+Amend related fixes into the review with `tix amend --index`. Reword a review that changes content
+with `tix reword` so its title and body describe the resulting patch and its motivation.
+Record findings and validation in the commits they motivate.
+
+Use `tix new --index` for changes that deserve their own commits. Place prerequisites such as
+API changes before the review and independent follow-ups after it. Use `tix transplant` when
+a prerequisite needs to move before the review.
+
+Stage and amend the exposed patch even when the review found no fixes. With a clean checkout
+at the review or one of its successors, run `tix review finish <review-change>`. Immediately clear
+the automatic approval with `tix enrich patch refackiewed --clear <finished-review-hash>`
+using the hash printed by finish.
+
+If the finished review is empty, preserve the findings and validation in the reviewed commit's
+existing or new note using `tix enrich commit note --file`, then delete the empty review.
+Restore the requested checkout and verify placement and findings with `tix show`.
 
 ## `tix rebase-update [FILE]`
 
