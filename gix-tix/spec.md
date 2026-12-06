@@ -2412,6 +2412,14 @@ views.
 - Deleting an attached root deletes the branch and leaves symbolic `HEAD`
   unborn. A selected detached root is rejected because it cannot produce a valid
   unborn `HEAD`. Success refreshes history and selects the parent when present.
+- `tix delete REV` resolves a Git revision or Tix change ID and runs the same
+  delete operation without opening the UI. Ordinary deletions follow the usual
+  undo rules. Checkout conflicts exit nonzero without materializing them. Deletes
+  require an existing `HEAD` and an editable target. A reference to an older
+  version of a review commit cannot cancel the current review.
+- Deleting the checked-out review leaf through `tix delete` uses the same
+  cancellation and return checkout as `a d`. After finishing a review, its
+  resulting commits can be deleted newest first like other ordinary commits.
 
 ### Erase commits
 
