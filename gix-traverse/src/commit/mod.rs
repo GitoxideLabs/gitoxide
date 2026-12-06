@@ -27,14 +27,9 @@ pub mod simple;
 /// Instantiate with [`topo::Builder`].
 pub struct Topo<Find, Predicate> {
     commit_graph: Option<gix_commitgraph::Graph>,
-    /// Commit-graph metadata, indexed like `commits`.
-    ///
-    /// Cached graph positions let the walker read parents without looking up commit IDs again.
-    /// Traversal priorities let it limit how much history it explores before yielding commits.
-    /// Keeping this metadata separate keeps `commits` smaller for walks without a commit graph.
+    /// Commit-graph metadata, indexed like `commits` and allocated only for a graph-backed walk.
     graph_commits: Vec<topo::GraphCommit>,
-    /// Tips and ends passed to [`Self::restart_without_graph()`] if a graph edge is unreadable during iteration.
-    /// Consumed on the first restart attempt, even if it fails, so later errors cannot trigger another restart.
+    /// Tips and ends used to restart from objects if a graph edge is unreadable.
     graph_roots: Option<(Vec<topo::CommitIdx>, Vec<topo::CommitIdx>)>,
     find: Find,
     predicate: Predicate,

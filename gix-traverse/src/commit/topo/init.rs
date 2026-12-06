@@ -180,12 +180,9 @@ where
     Find: gix_object::Find,
     Predicate: FnMut(&oid) -> bool,
 {
-    /// Restart the walk from its original `tips` and `ends` using the object database.
-    ///
-    /// Call this after an unreadable parent edge has disabled the commit graph during initialization
-    /// or iteration. Rebuild traversal state, including indegrees and hidden ancestry, but retain
-    /// cached predicate decisions and remember which commits have already been yielded to avoid duplicates.
     pub(super) fn restart_without_graph(&mut self, tips: &[CommitIdx], ends: &[CommitIdx]) -> Result {
+        // Queues, indegrees and hidden flags may have been computed from graph edges.
+        // Keep predicate decisions and suppress commits returned before the fallback.
         for commit in &mut self.commits {
             commit.flags &= WalkFlags::Selected | WalkFlags::Rejected | WalkFlags::Yielded;
             commit.parents_start = 0;

@@ -1107,9 +1107,12 @@ pub fn main() -> Result<()> {
                 svg,
                 limit,
                 long_hashes,
+                all,
+                objects,
             } => prepare_and_run(
                 "revision-list",
-                auto_verbose,
+                // The progress renderer buffers stdout, which can be large in object mode.
+                auto_verbose && !objects,
                 core::repository::revision::list::PROGRESS_RANGE,
                 move |progress, out, _err| {
                     core::repository::revision::list(
@@ -1121,9 +1124,12 @@ pub fn main() -> Result<()> {
                             spec,
                             format,
                             long_hashes,
-                            text: svg.map_or(core::repository::revision::list::Format::Text, |path| {
-                                core::repository::revision::list::Format::Svg { path }
-                            }),
+                            all,
+                            text: match (objects, svg) {
+                                (true, _) => core::repository::revision::list::Format::Objects,
+                                (false, Some(path)) => core::repository::revision::list::Format::Svg { path },
+                                (false, None) => core::repository::revision::list::Format::Text,
+                            },
                         },
                     )
                 },

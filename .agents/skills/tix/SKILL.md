@@ -88,11 +88,18 @@ Preserve any existing configuration overrides instead of overwriting them or cha
 
 Start clean. For a stack, record the change IDs and finish each review oldest first.
 Use `tix review start --base <base> <tip>` with the tip's parent as the base for a single commit.
-Record the review change ID.
+For a range, use its intended strict ancestor as the base. Record the review change ID.
 
 Run `codex review --uncommitted` on each exposed patch before making fixes.
+When supplying a custom prompt, target the exposed staged, unstaged, and untracked
+changes. Name the reference Git checkout when comparing Git behavior.
 Verify findings against the affected behavior and tests. For performance claims, compare
 equivalent builds on the same workloads, check outputs and resource use, and record the results.
+Verify fixes with focused tests and repeat any affected measurements.
+
+Stage the full reviewed patch with its fixes and inspect `git diff --cached <reviewed-tip>`
+before amending. Reviewed additions can appear untracked. Use
+`git add -f -- <path>` when Git ignores a reviewed addition.
 
 Amend related fixes into the review with `tix amend --index`. Reword a review that changes content
 with `tix reword` so its title and body describe the resulting patch and its motivation.
