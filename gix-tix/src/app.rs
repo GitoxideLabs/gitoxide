@@ -4211,7 +4211,7 @@ impl App {
             && self.selected.and_then(|index| self.rows.get(index)).is_some()
     }
 
-    fn can_time_travel(&self) -> bool {
+    pub(crate) fn can_time_travel(&self) -> bool {
         self.state == State::Complete && self.time_travel_shortcut_visible()
     }
 

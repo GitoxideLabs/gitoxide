@@ -38,6 +38,8 @@ pub(crate) enum CommandId {
     History,
     Stash,
     Unstash,
+    TravelWithChanges,
+    StashAndTravel,
     Rebase,
     RebaseUpdate,
     #[cfg(feature = "blocking-network-client")]
@@ -104,6 +106,8 @@ const BINDINGS: &[(CommandId, CommandGroup, &str, Action)] = {
         (Id::Unpin, Actions, "ai", Action::TogglePin),
         (Id::Stash, Actions, "aT", Action::Stash),
         (Id::Unstash, Actions, "aT", Action::Stash),
+        (Id::TravelWithChanges, Actions, "@", Action::TimeTravel { stash: false }),
+        (Id::StashAndTravel, Actions, "2", Action::TimeTravel { stash: true }),
         (Id::Rebase, Actions, "ab", Action::Rebase),
         (Id::RebaseUpdate, Actions, "au", Action::RebaseUpdate),
         #[cfg(feature = "blocking-network-client")]
@@ -170,6 +174,7 @@ pub(crate) fn shortcut_action(group: CommandGroup, key: char) -> Option<Action> 
         .iter()
         .find(|(id, candidate, shortcut, _)| {
             *candidate == group
+                && shortcut.len() == 2
                 && shortcut.ends_with(key)
                 && !matches!(
                     id,
@@ -281,6 +286,8 @@ impl Command {
             CommandId::History => "Return to the history view.",
             CommandId::Stash => "Stash staged changes if present, otherwise stash tracked and untracked changes.",
             CommandId::Unstash => "Restore the local changes saved at HEAD.",
+            CommandId::TravelWithChanges => "Travel to the selected commit with local changes.",
+            CommandId::StashAndTravel => "Save local changes at the departure commit before travelling.",
             CommandId::Rebase => "Edit the commit order and actions above the selected base.",
             CommandId::RebaseUpdate => "Rebase onto the newer tip of the selected hidden branch.",
             #[cfg(feature = "blocking-network-client")]
@@ -487,6 +494,10 @@ pub(crate) fn commands(app: &App, decorations: &Decorations, has_verifiable_sign
             push(CommandId::Stash, 1, "sTash", true);
         } else if app.changes_focus.is_none() && app.can_unstash() {
             push(CommandId::Unstash, 1, "unsTash", true);
+        }
+        if app.can_time_travel() {
+            push(CommandId::TravelWithChanges, 1, "travel with local changes", true);
+            push(CommandId::StashAndTravel, 1, "stash and travel", true);
         }
         if app.changes_focus.is_none() && app.can_rebase() {
             push(CommandId::Rebase, 1, "rebase", true);

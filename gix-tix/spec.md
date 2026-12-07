@@ -1349,6 +1349,9 @@ selection, and submission behavior.
   View, Enrich, Information, and Viewport groups. Each entry retains its exact contextual
   identity, so Stash and Unstash, Review and Finish Review, and Pin and Unpin are
   distinct commands rather than interchangeable labels for one action.
+- When time travel is available, `travel` finds two entries under Actions.
+  **Travel with local changes** (`@`) carries local changes to the selected
+  commit. **Stash and travel** (`2`) saves them at the departure commit first.
 - Results align numbers, group names, action labels, and shortcut sequences in
   separate columns. Column widths use the complete available catalog so filtering
   and scrolling keep shortcuts aligned. Numbers and shortcut keys are bold cyan;
