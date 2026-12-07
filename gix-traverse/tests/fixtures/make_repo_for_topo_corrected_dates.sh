@@ -66,6 +66,8 @@ rm -rf .git/objects/info/commit-graph .git/objects/info/commit-graphs
 commit 2003 uncached skewed
 
 git log --all --format='%H %s' >commit-names.baseline
+# Simple's hidden paint can reach `future` from `past` without expanding the older mainline in v2 order.
+git rev-list past ^future ^m19 >rev-list-past-without-future-m19.baseline
 for order in topo-order date-order; do
   for parents in do-walk first-parent; do
     git rev-list "--$order" "--$parents" uncached >"$order-$parents-uncached.baseline"

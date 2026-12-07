@@ -86,19 +86,42 @@ bitflags::bitflags! {
     }
 }
 
-/// Priority for hidden-frontier painting that prefers newer commits, using generation numbers
-/// when available and falling back to commit time as a tie-breaker.
+/// A paint queue uses the same generation scale throughout the walk.
+#[derive(Clone, Copy)]
+enum PaintOrder {
+    Topological,
+    CorrectedDate,
+}
+
+/// Priority for hidden-frontier painting, with commit time as a tie-breaker.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 struct GenThenTime {
-    generation: Generation,
+    /// `u64::MAX` sorts commits outside the graph first: they may reach any commit in the graph.
+    generation: u64,
     time: SecondsSinceUnixEpoch,
 }
 
-impl<T> From<&gix_revwalk::graph::Commit<T>> for GenThenTime {
-    fn from(commit: &gix_revwalk::graph::Commit<T>) -> Self {
-        GenThenTime {
-            generation: commit.generation.unwrap_or(Generation::INFINITY),
+impl GenThenTime {
+    fn new<T>(commit: &gix_revwalk::graph::Commit<T>, order: PaintOrder) -> Self {
+        let generation = match order {
+            PaintOrder::Topological => commit.generation.map(|level| u64::from(level.get())),
+            PaintOrder::CorrectedDate => commit.corrected_commit_date.map(std::num::NonZeroU64::get),
+        };
+        Self {
+            generation: generation.unwrap_or(u64::MAX),
             time: commit.commit_time,
+        }
+    }
+
+    fn is_uncomputed(self) -> bool {
+        // Corrected dates are nonzero, so only a legacy topological generation can be zero.
+        self.generation == u64::from(Generation::UNCOMPUTED.get())
+    }
+
+    fn has_reliable_generation(self, order: PaintOrder) -> bool {
+        match order {
+            PaintOrder::Topological => !self.is_uncomputed() && self.generation < u64::from(Generation::MAX.get()),
+            PaintOrder::CorrectedDate => self.generation != u64::MAX,
         }
     }
 }
@@ -180,18 +203,23 @@ struct PaintedCommit<'a> {
 }
 
 impl<'a> PaintedCommit<'a> {
-    fn new<T>(commit: &'a gix_revwalk::graph::Commit<T>, flags: PaintFlags) -> Self {
+    fn new<T>(commit: &'a gix_revwalk::graph::Commit<T>, flags: PaintFlags, order: PaintOrder) -> Self {
         PaintedCommit {
             parents: &commit.parents,
-            priority: GenThenTime::from(commit),
+            priority: GenThenTime::new(commit, order),
             flags,
         }
     }
 }
 
 trait Paint {
-    fn get(&self, id: &oid) -> Option<PaintedCommit<'_>>;
-    fn update(&mut self, id: ObjectId, update: impl FnOnce(GenThenTime, &mut PaintFlags)) -> Result<()>;
+    fn get(&self, id: &oid, order: PaintOrder) -> Option<PaintedCommit<'_>>;
+    fn update(
+        &mut self,
+        id: ObjectId,
+        order: PaintOrder,
+        update: impl FnOnce(GenThenTime, &mut PaintFlags),
+    ) -> Result<()>;
     fn mark_hidden(&mut self, id: &oid) -> Option<&crate::commit::ParentIds>;
     fn into_frontier(self) -> Frontier;
 }
@@ -199,12 +227,18 @@ trait Paint {
 /// Paint a single walk without a shared cache. The temporary graph keeps metadata and flags together;
 /// only the frontier IDs survive after painting.
 impl Paint for gix_revwalk::Graph<'_, '_, gix_revwalk::graph::Commit<PaintFlags>> {
-    fn get(&self, id: &oid) -> Option<PaintedCommit<'_>> {
-        self.get(id).map(|commit| PaintedCommit::new(commit, commit.data))
+    fn get(&self, id: &oid, order: PaintOrder) -> Option<PaintedCommit<'_>> {
+        self.get(id)
+            .map(|commit| PaintedCommit::new(commit, commit.data, order))
     }
 
-    fn update(&mut self, id: ObjectId, update: impl FnOnce(GenThenTime, &mut PaintFlags)) -> Result<()> {
-        self.get_or_insert_full_commit(id, |commit| update(GenThenTime::from(&*commit), &mut commit.data))?;
+    fn update(
+        &mut self,
+        id: ObjectId,
+        order: PaintOrder,
+        update: impl FnOnce(GenThenTime, &mut PaintFlags),
+    ) -> Result<()> {
+        self.get_or_insert_full_commit(id, |commit| update(GenThenTime::new(&*commit, order), &mut commit.data))?;
         Ok(())
     }
 
@@ -239,15 +273,21 @@ struct SharedPaint<'a> {
 }
 
 impl Paint for SharedPaint<'_> {
-    fn get(&self, id: &oid) -> Option<PaintedCommit<'_>> {
+    fn get(&self, id: &oid, order: PaintOrder) -> Option<PaintedCommit<'_>> {
         let flags = *self.flags.get(id)?;
         Some(PaintedCommit::new(
             self.metadata.get(id).expect("painted commits have metadata"),
             flags,
+            order,
         ))
     }
 
-    fn update(&mut self, id: ObjectId, update: impl FnOnce(GenThenTime, &mut PaintFlags)) -> Result<()> {
+    fn update(
+        &mut self,
+        id: ObjectId,
+        order: PaintOrder,
+        update: impl FnOnce(GenThenTime, &mut PaintFlags),
+    ) -> Result<()> {
         use gix_hashtable::hash_map::Entry;
         let commit = match self.metadata.entry(id) {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -258,7 +298,7 @@ impl Paint for SharedPaint<'_> {
                 entry.insert(commit.to_owned(|| ())?)
             }
         };
-        update(GenThenTime::from(&*commit), self.flags.entry(id).or_default());
+        update(GenThenTime::new(commit, order), self.flags.entry(id).or_default());
         Ok(())
     }
 
@@ -285,8 +325,9 @@ impl Paint for SharedPaint<'_> {
 ///
 /// The algorithm performs a merge-base-style paint:
 /// visible tips are marked with `VISIBLE`, hidden tips with `HIDDEN`, and these flags are
-/// propagated to parents in generation/time order. Once a commit carries both flags, it is part
-/// of the overlap between the two histories and is marked `STALE`. With generation numbers,
+/// propagated to parents in generation/time order. Use corrected dates if every commit-graph layer
+/// provides them, otherwise use topological generation numbers. Once a commit carries both flags,
+/// it is part of the overlap between the two histories and is marked `STALE`. With generation numbers,
 /// older ancestors no longer need to keep re-propagating the same combined state.
 /// Without them, Git's date-based heuristic stops after five hidden commits when only hidden
 /// commits older than the last visible commit remain queued. Extreme clock skew can put hidden
@@ -314,7 +355,7 @@ pub(super) fn compute_hidden_frontier(
         visible_tips,
         hidden_tips,
         gix_revwalk::Graph::new(objects, commit_graph),
-        commit_graph.is_some_and(|commit_graph| !commit_graph.generation_numbers_available()),
+        commit_graph,
         parents,
         predicate,
     )
@@ -324,10 +365,17 @@ fn paint_frontier(
     visible_tips: &[ObjectId],
     hidden_tips: &[ObjectId],
     mut graph: impl Paint,
-    mut saw_uncomputed_generation: bool,
+    commit_graph: Option<&gix_commitgraph::Graph>,
     parents: Parents,
     mut predicate: impl FnMut(&oid) -> Result<bool>,
 ) -> Result<Frontier> {
+    let order = if commit_graph.is_some_and(gix_commitgraph::Graph::corrected_commit_dates_available) {
+        PaintOrder::CorrectedDate
+    } else {
+        PaintOrder::Topological
+    };
+    let mut saw_uncomputed_generation = matches!(order, PaintOrder::Topological)
+        && commit_graph.is_some_and(|graph| !graph.generation_numbers_available());
     let mut queue = gix_revwalk::PriorityQueue::<GenThenTime, ObjectId>::new();
     let mut unhidden_tips = visible_tips.len();
     let mut last_visible_time = SecondsSinceUnixEpoch::MAX;
@@ -337,20 +385,20 @@ fn paint_frontier(
     let mut visible_only_commit_ids = gix_hashtable::HashSet::default();
 
     for &visible in visible_tips {
-        graph.update(visible, |priority, flags| {
+        graph.update(visible, order, |priority, flags| {
             *flags |= PaintFlags::VISIBLE;
-            saw_uncomputed_generation |= priority.generation == Generation::UNCOMPUTED;
+            saw_uncomputed_generation |= priority.is_uncomputed();
             visible_only_commit_ids.insert(visible);
             queue.insert(priority, visible);
         })?;
     }
     for &hidden in hidden_tips {
-        graph.update(hidden, |priority, flags| {
+        graph.update(hidden, order, |priority, flags| {
             if *flags == PaintFlags::VISIBLE {
                 unhidden_tips -= 1;
                 visible_only_commit_ids.remove(&hidden);
             }
-            saw_uncomputed_generation |= priority.generation == Generation::UNCOMPUTED;
+            saw_uncomputed_generation |= priority.is_uncomputed();
             *flags |= PaintFlags::HIDDEN;
             queue.insert(priority, hidden);
         })?;
@@ -360,12 +408,12 @@ fn paint_frontier(
         // A queued visible-only commit already proves there is non-stale work.
         if visible_only_commit_ids.is_empty() {
             // With zero-generation layers ruled out, a usable queue head means all queued commits have one.
-            if !saw_uncomputed_generation && queue.peek().is_some_and(|(key, _)| key.generation.is_reliable()) {
+            if !saw_uncomputed_generation && queue.peek().is_some_and(|(key, _)| key.has_reliable_generation(order)) {
                 break;
             }
             if queue.iter_unordered().all(|id| {
-                graph.get(id).is_none_or(|commit| {
-                    commit.flags.contains(PaintFlags::STALE) && commit.priority.generation.is_reliable()
+                graph.get(id, order).is_none_or(|commit| {
+                    commit.flags.contains(PaintFlags::STALE) && commit.priority.has_reliable_generation(order)
                 })
             }) {
                 break;
@@ -375,10 +423,10 @@ fn paint_frontier(
             Some(v) => v,
             None => break,
         };
-        let commit = graph.get(&commit_id).expect("queued commits are in the graph");
+        let commit = graph.get(&commit_id, order).expect("queued commits are in the graph");
         let mut flags = commit.flags;
         let parent_ids = commit.parents.clone();
-        let use_date_cutoff = !commit.priority.generation.is_reliable();
+        let use_date_cutoff = !commit.priority.has_reliable_generation(order);
         if !flags.contains(PaintFlags::HIDDEN) {
             last_visible_time = commit.priority.time;
             visible_only_commit_ids.remove(&commit_id);
@@ -396,8 +444,8 @@ fn paint_frontier(
                     continue;
                 }
             }
-            graph.update(parent_id, |priority, paint| {
-                saw_uncomputed_generation |= priority.generation == Generation::UNCOMPUTED;
+            graph.update(parent_id, order, |priority, paint| {
+                saw_uncomputed_generation |= priority.is_uncomputed();
                 if (*paint & flags) != flags {
                     if flags.contains(PaintFlags::HIDDEN) && *paint == PaintFlags::VISIBLE {
                         visible_only_commit_ids.remove(&parent_id);
@@ -417,7 +465,7 @@ fn paint_frontier(
         if use_date_cutoff && flags.contains(PaintFlags::HIDDEN) {
             // Git's limit_list() allows five older hidden commits before stopping without generations.
             if queue.iter_unordered().any(|id| {
-                let commit = graph.get(id).expect("queued commits are in the graph");
+                let commit = graph.get(id, order).expect("queued commits are in the graph");
                 !commit.flags.contains(PaintFlags::HIDDEN) || commit.priority.time >= last_visible_time
             }) {
                 slop = 5;
@@ -629,9 +677,7 @@ mod init {
                             lookup: gix_revwalk::Graph::new(&self.objects, paint_graph),
                             flags: Default::default(),
                         };
-                        let uncomputed =
-                            paint_graph.is_some_and(|commit_graph| !commit_graph.generation_numbers_available());
-                        match paint_frontier(&visible_tips, &hidden_tips, graph, uncomputed, Parents::All, |_| {
+                        match paint_frontier(&visible_tips, &hidden_tips, graph, paint_graph, Parents::All, |_| {
                             Ok(true)
                         }) {
                             Ok(hidden) => {

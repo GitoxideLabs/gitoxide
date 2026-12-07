@@ -173,6 +173,37 @@ fn skewed_hidden_boundaries_match_git() -> gix_testtools::TestResult {
 }
 
 #[test]
+fn corrected_dates_avoid_expanding_older_hidden_history() -> gix_testtools::TestResult {
+    let dir = fixture("make_repo_for_topo_corrected_dates.sh")?;
+    let odb = odb_at(dir.join(".git/objects"))?;
+    let commits = parse_commit_names(&dir)?;
+    let baseline = rev_list_baseline(&dir, "rev-list-past-without-future-m19")?;
+    let visible = [commits["past"]];
+    let hidden = [commits["future"], commits["m19"]];
+    for (name, uses_corrected_dates) in [("v1", false), ("v2", true), ("split-v2", true), ("mixed", false)] {
+        let graph = gix_commitgraph::Graph::from_info_dir(&dir.join(name), gix_testtools::object_hash())?;
+        assert_eq!(
+            graph.corrected_commit_dates_available(),
+            uses_corrected_dates,
+            "{name}: only graphs with v2 data in every layer can use corrected dates"
+        );
+        let mut metadata = Default::default();
+        let actual = Simple::new(visible, &odb)
+            .with_commit_graph(Some(&graph))
+            .hide_with_cache(hidden.to_vec(), &mut metadata)?
+            .map(|item| item.map(|info| info.id))
+            .collect::<gix_error::Result<Vec<_>>>()?;
+        assert_eq!(actual, baseline, "{name}: the visible set matches Git");
+        assert_eq!(
+            metadata.contains_key(&commits["m18"]),
+            !uses_corrected_dates,
+            "{name}: only v1 depth order expands m19 before past reaches its hidden parent"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn hidden_tip_with_longer_path_to_shared_ancestor() -> gix_testtools::TestResult {
     // Graph:
     //   A(tip) --> shared
