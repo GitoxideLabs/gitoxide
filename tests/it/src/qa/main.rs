@@ -47,6 +47,9 @@ enum Action {
         platform: Option<String>,
         #[arg(long)]
         all_platforms: bool,
+        /// Schedule only blocking QA tasks in CI.
+        #[arg(long, requires = "all_platforms")]
+        blocking_only: bool,
         #[arg(long)]
         github_output: Option<PathBuf>,
     },
@@ -146,13 +149,14 @@ fn main() -> Result<()> {
             selection,
             platform,
             all_platforms,
+            blocking_only,
             github_output,
         } => {
             let mut selected = plan::plan(&root, &metadata, &selection.mode, &selection.base)?;
             scope::prune(&root, &metadata, &mut selected)?;
             let platform = platform.unwrap_or_else(catalog::host);
-            let mut plan = catalog::plan(&metadata, &selected, &platform, all_platforms)?;
-            let consumers = if all_platforms {
+            let mut plan = catalog::plan(&metadata, &selected, &platform, all_platforms, blocking_only)?;
+            let consumers = if all_platforms && !blocking_only {
                 downstream::matrix(&metadata, &selected)?
             } else {
                 json!({"include": []})

@@ -511,7 +511,13 @@ fn job(metadata: &Value, platform: &str, group: &str, tasks: &[Task]) -> Result<
     Ok(row)
 }
 
-pub fn plan(metadata: &Value, selection: &Value, platform: &str, all_platforms: bool) -> Result<Value> {
+pub fn plan(
+    metadata: &Value,
+    selection: &Value,
+    platform: &str,
+    all_platforms: bool,
+    blocking_only: bool,
+) -> Result<Value> {
     let mut described = Vec::new();
     let mut jobs = Vec::new();
     for platform in if all_platforms {
@@ -521,7 +527,7 @@ pub fn plan(metadata: &Value, selection: &Value, platform: &str, all_platforms: 
     } {
         let tasks = tasks(metadata, selection, platform)?;
         let mut grouped: BTreeMap<&str, Vec<Task>> = BTreeMap::new();
-        for task in tasks {
+        for task in tasks.into_iter().filter(|task| !blocking_only || task.blocking) {
             if !all_platforms || assigned(&task, platform, selection["mode"] == "exhaustive") {
                 described.push(json!({"platform": platform, "task": task.json(metadata)?}));
                 grouped.entry(task.group).or_default().push(task);
@@ -826,7 +832,7 @@ mod tests {
                 tasks(&metadata, &selection, "freebsd-x86_64")?.is_empty(),
                 "unaffected extra platforms need no work"
             );
-            let plan = plan(&metadata, &selection, "linux-x86_64", true)?;
+            let plan = plan(&metadata, &selection, "linux-x86_64", true, false)?;
             assert!(
                 !plan["jobs"]
                     .as_array()
@@ -860,7 +866,7 @@ mod tests {
                 tasks,
                 "extra platform tests use the ordinary tests stage"
             );
-            let plan = plan(&metadata, &selection, "linux-x86_64", true)?;
+            let plan = plan(&metadata, &selection, "linux-x86_64", true, false)?;
             let row = plan["jobs"]
                 .as_array()
                 .expect("plan jobs")
@@ -911,7 +917,7 @@ mod tests {
             (json!({"mode":"fast", "packages":["gix-odb"]}), true),
             (json!({"mode":"exhaustive", "packages":[]}), true),
         ] {
-            let plan = plan(&metadata, &selection, "linux-x86_64", true)?;
+            let plan = plan(&metadata, &selection, "linux-x86_64", true, false)?;
             let jobs: Vec<_> = plan["jobs"]
                 .as_array()
                 .expect("plan jobs")
@@ -990,6 +996,7 @@ mod tests {
             &json!({"mode":"exhaustive","packages":[]}),
             "linux-x86_64",
             true,
+            false,
         )?;
         let job = plan["jobs"]
             .as_array()
@@ -1035,6 +1042,20 @@ mod tests {
     }
 
     #[test]
+    fn blocking_only_plan_keeps_required_jobs() -> gix_error::TestResult {
+        let mut metadata = metadata();
+        metadata["packages"][0]["metadata"]["qa"]["wasm"] = json!({"targets": ["wasm32-wasip1"]});
+        let selection = json!({"mode":"exhaustive", "packages":[]});
+        let full = plan(&metadata, &selection, "linux-x86_64", true, false)?;
+        let blocking = plan(&metadata, &selection, "linux-x86_64", true, true)?;
+        let full_jobs = full["jobs"].as_array().expect("plan jobs");
+        let required: Vec<_> = full_jobs.iter().filter(|job| job["blocking"] == true).collect();
+        assert!(required.len() < full_jobs.len(), "the full plan includes advisory jobs");
+        assert_eq!(blocking["jobs"], json!(required), "every blocking job is kept");
+        Ok(())
+    }
+
+    #[test]
     fn ci_jobs_partition_the_same_local_tasks() -> gix_error::TestResult {
         let mut metadata = metadata();
         metadata["packages"][0]["metadata"]["qa"]["extra-platforms"] = json!(["freebsd-x86_64"]);
@@ -1049,7 +1070,7 @@ mod tests {
         for mode in ["fast", "exhaustive"] {
             let selection =
                 json!({"mode":mode, "packages":["gix-path","gitoxide","internal-tools","isolated-library"]});
-            let plan = plan(&metadata, &selection, "linux-x86_64", true)?;
+            let plan = plan(&metadata, &selection, "linux-x86_64", true, false)?;
             let jobs = plan["jobs"].as_array().expect("plan jobs");
             let owner = |task| {
                 jobs.iter()

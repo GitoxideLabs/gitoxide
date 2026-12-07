@@ -357,7 +357,8 @@ All PRs request fast mode. Pushes to `main` or `run-ci/**`, and manual workflow 
 request exhaustive mode. Exhaustive checks on landed commits provide feedback for forward
 fixes when fast selection misses an undeclared dependency. CI cancels obsolete PR runs but
 keeps landed-commit runs. The `Tests pass` gate requires the planner and all required jobs.
-Advisory, package-size and WASM failures remain informational, locally and in CI.
+Runs on `main` select only blocking QA jobs. Dependency advisories, package-size and WASM
+checks remain informational in local QA and other CI runs that select them.
 
 ### What runs where
 
@@ -621,9 +622,9 @@ the same binary paths.
 ### Downstream compatibility (CI only)
 
 GitHub Actions separately checks ten major external `gix` consumers from their current default
-branches in twelve package-specific jobs. These jobs are not part of local QA, including exhaustive
-runs. In fast mode they run only when the existing dependency selection includes `gix`;
-exhaustive CI runs select all twelve jobs.
+branches in twelve package-specific jobs. On PRs, these jobs run only when the existing
+dependency selection includes `gix`. Exhaustive CI runs outside `main` select all twelve
+jobs. Local QA omits these jobs.
 This is conservative: changes to any workspace dependency that can affect `gix` select every
 consumer, without downloading and resolving upstream projects in the planner.
 
