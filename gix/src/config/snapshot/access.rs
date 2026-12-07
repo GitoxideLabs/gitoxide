@@ -47,9 +47,48 @@ impl Snapshot<'_> {
 
     /// Return the string at `key`, or `None` if there is no such value.
     ///
+    /// To include values without an `=` separator, use [`string_implicit()`](Self::string_implicit()).
     /// Note that this method takes the most recent value at `key` even if it is from a file with reduced trust.
     pub fn string(&self, key: impl gix_config::AsKey) -> Option<BString> {
         self.repo.config.resolved.string(key)
+    }
+
+    /// Return the last string at `key`, including implicit values without an `=` separator.
+    ///
+    /// Returns `None` if the key is absent or invalid, `Some(None)` if the last occurrence is implicit,
+    /// and `Some(Some(value))` if it is explicit, including an empty string.
+    /// As with [`string()`](Self::string()), values from files with reduced trust are included.
+    /// Use [`string_implicit_filter()`](Self::string_implicit_filter()) to select sections by metadata.
+    pub fn string_implicit(&self, key: impl gix_config::AsKey) -> Option<Option<BString>> {
+        self.repo.config.resolved.string_implicit(key)
+    }
+
+    /// Like [`string_implicit()`](Self::string_implicit()), using only sections that pass `filter`.
+    pub fn string_implicit_filter(
+        &self,
+        key: impl gix_config::AsKey,
+        filter: impl FnMut(&gix_config::file::Metadata) -> bool,
+    ) -> Option<Option<BString>> {
+        self.repo.config.resolved.string_implicit_filter(key, filter)
+    }
+
+    /// Return all strings at `key` in order of occurrence, including implicit values without an `=` separator.
+    ///
+    /// Returns `None` if the key is absent or invalid. In the returned vector, `None` represents an
+    /// implicit value, and `Some(value)` an explicit value, including an empty string.
+    /// As with [`string()`](Self::string()), values from files with reduced trust are included.
+    /// Use [`strings_implicit_filter()`](Self::strings_implicit_filter()) to select sections by metadata.
+    pub fn strings_implicit(&self, key: impl gix_config::AsKey) -> Option<Vec<Option<BString>>> {
+        self.repo.config.resolved.strings_implicit(key)
+    }
+
+    /// Like [`strings_implicit()`](Self::strings_implicit()), using only sections that pass `filter`.
+    pub fn strings_implicit_filter(
+        &self,
+        key: impl gix_config::AsKey,
+        filter: impl FnMut(&gix_config::file::Metadata) -> bool,
+    ) -> Option<Vec<Option<BString>>> {
+        self.repo.config.resolved.strings_implicit_filter(key, filter)
     }
 
     /// Return the trusted and fully interpolated path at `key`, or `None` if there is no such value
