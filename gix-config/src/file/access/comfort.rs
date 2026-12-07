@@ -252,6 +252,48 @@ impl File {
             .ok()
     }
 
+    /// Like [`strings()`](Self::strings()), but distinguishes implicit values without an `=` separator.
+    ///
+    /// Returns `None` if the key is absent or invalid. Otherwise returns all occurrences in order,
+    /// with `None` for an implicit value and `Some(value)` for an explicit, normalized value, including an empty one.
+    pub fn strings_implicit(&self, key: impl AsKey) -> Option<Vec<Option<BString>>> {
+        self.strings_implicit_filter(key, |_| true)
+    }
+
+    /// Like [`strings_implicit()`](Self::strings_implicit()), using only sections that pass `filter`.
+    pub fn strings_implicit_filter(
+        &self,
+        key: impl AsKey,
+        filter: impl FnMut(&Metadata) -> bool,
+    ) -> Option<Vec<Option<BString>>> {
+        let key = key.try_as_key()?;
+        self.strings_implicit_filter_by(key.section_name, key.subsection_name, key.value_name, filter)
+    }
+
+    /// Like [`strings_implicit_filter()`](Self::strings_implicit_filter()), but given individual key components.
+    ///
+    /// If `subsection_name` is `None`, only sections without a subsection match.
+    pub fn strings_implicit_filter_by(
+        &self,
+        section_name: impl AsRef<str>,
+        subsection_name: impl AsBStrOpt,
+        value_name: impl AsRef<str>,
+        mut filter: impl FnMut(&Metadata) -> bool,
+    ) -> Option<Vec<Option<BString>>> {
+        let section_ids = self
+            .section_ids_by_name_and_subname(section_name.as_ref(), subsection_name.as_bstr_opt())
+            .ok()?;
+        let value_name = value_name.as_ref();
+        let mut values = Vec::new();
+        for section_id in section_ids {
+            let section = self.sections.get(&section_id).expect("known section id");
+            if filter(section.meta()) {
+                values.extend(section.body.values_implicit_in(&self.backing, value_name));
+            }
+        }
+        (!values.is_empty()).then_some(values)
+    }
+
     /// Like [`integers()`](File::integers()), but suitable for statically known `key`s like `remote.origin.url`.
     pub fn integers(&self, key: impl AsKey) -> Result<Option<Vec<i64>>> {
         self.integers_filter(key, |_| true)

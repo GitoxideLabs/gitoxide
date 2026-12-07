@@ -109,21 +109,32 @@ impl BodyData {
     }
 
     pub(crate) fn values_in(&self, backing: &[u8], value_name: &str) -> Vec<BString> {
-        let key = &ValueName::from_str_unchecked(value_name);
-        let mut values = Vec::new();
+        self.values_implicit_in(backing, value_name)
+            .map(Option::unwrap_or_default)
+            .collect()
+    }
+
+    pub(crate) fn values_implicit_in<'a>(
+        &'a self,
+        backing: &'a [u8],
+        value_name: &'a str,
+    ) -> impl Iterator<Item = Option<BString>> + 'a {
+        let key = ValueName::from_str_unchecked(value_name);
         let mut expect_value = false;
+        let mut has_separator = false;
         let mut concatenated_value = BString::default();
 
-        for event in &self.0 {
+        self.0.iter().filter_map(move |event| {
             match event {
-                Event::SectionValueName(event_key)
-                    if event_key.as_bstr_in(backing).eq_ignore_ascii_case(key.0.as_slice()) =>
-                {
-                    expect_value = true;
+                Event::SectionValueName(event_key) => {
+                    expect_value = event_key.as_bstr_in(backing).eq_ignore_ascii_case(key.0.as_slice());
+                    has_separator = false;
                 }
+                Event::KeyValueSeparator => has_separator = true,
                 Event::Value(v) if expect_value => {
                     expect_value = false;
-                    values.push(normalize(v.as_slice_in(backing)).into_owned());
+                    // The parser emits an empty value event even when the `=` is absent.
+                    return Some(has_separator.then(|| normalize(v.as_slice_in(backing)).into_owned()));
                 }
                 Event::ValueNotDone(v) if expect_value => {
                     concatenated_value.push_str(v.as_slice_in(backing));
@@ -132,13 +143,12 @@ impl BodyData {
                     expect_value = false;
                     concatenated_value.push_str(v.as_slice_in(backing));
                     let concatenated_value = std::mem::take(&mut concatenated_value);
-                    values.push(normalize(&concatenated_value).into_owned());
+                    return Some(Some(normalize(&concatenated_value).into_owned()));
                 }
                 _ => (),
             }
-        }
-
-        values
+            None
+        })
     }
 
     pub(crate) fn contains_value_name_in(&self, backing: &[u8], value_name: &str) -> bool {
