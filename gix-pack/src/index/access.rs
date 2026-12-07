@@ -311,11 +311,16 @@ fn search<'a>(
         }
         let mid = expected.clamp(lower_bound, upper_bound - 1);
         let mid_id = oid_at_index(mid);
-        let skip = objects_between(key(mid_id));
+        let mid_key = key(mid_id);
+        let skip = objects_between(mid_key);
         match cmp(mid_id) {
             Less => (upper_bound, expected) = (mid, mid.saturating_sub(skip).saturating_sub(1)),
             Equal => return Some(mid),
             Greater => (lower_bound, expected) = (mid + 1, (mid + 1).saturating_add(skip)),
+        }
+        if mid_key == id_key {
+            // The key can't distinguish these IDs, so predicting again would only move one entry.
+            break;
         }
     }
 
@@ -329,4 +334,37 @@ fn search<'a>(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::{FAN_LEN, lookup};
+
+    #[test]
+    fn lookup_bisects_when_the_interpolation_keys_match() {
+        let count = 300u32;
+        let ids: Vec<_> = (0..count)
+            .map(|position| {
+                let mut id = gix_hash::Kind::Sha1.null();
+                id.as_mut_slice()[8..12].copy_from_slice(&position.to_be_bytes());
+                id
+            })
+            .collect();
+        let fan = [count; FAN_LEN];
+
+        for (position, id) in (0..count).zip(&ids) {
+            let probes = Cell::new(0);
+            let found = lookup(id, &fan, |index| {
+                probes.set(probes.get() + 1);
+                &ids[index as usize]
+            });
+            assert_eq!(found, Some(position), "lookup still finds each ID in the cluster");
+            assert!(
+                probes.get() <= 10,
+                "one prediction and at most nine bisection probes suffice"
+            );
+        }
+    }
 }
