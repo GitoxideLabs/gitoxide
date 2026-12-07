@@ -157,14 +157,15 @@ pub(crate) fn draw_command_menu(
             frame.render_widget(Paragraph::new(command.group.label()).style(secondary), group_area);
             frame.render_widget(Paragraph::new(command.label), label_area);
             let mut shortcut = command.shortcut.chars();
-            if let (Some(prefix), Some(key)) = (shortcut.next(), shortcut.next()) {
+            if let Some(first) = shortcut.next() {
+                let keys = match shortcut.next() {
+                    Some(second) => format!("{first} {second}"),
+                    None => first.to_string(),
+                };
                 frame.render_widget(
                     Paragraph::new(Line::from(vec![
                         Span::styled("[", secondary),
-                        Span::styled(
-                            format!("{prefix} {key}"),
-                            Style::default().fg(SHORTCUT_COLOR).add_modifier(Modifier::BOLD),
-                        ),
+                        Span::styled(keys, Style::default().fg(SHORTCUT_COLOR).add_modifier(Modifier::BOLD)),
                         Span::styled("]", secondary),
                     ])),
                     shortcut_area,
@@ -2879,7 +2880,7 @@ fn command_items(commands: &[Command], group: CommandGroup, row: usize) -> Vec<P
     let mut items = Vec::new();
     for command in commands
         .iter()
-        .filter(|command| command.group == group && command.row == row)
+        .filter(|command| command.group == group && command.row == row && command.shortcut.len() != 1)
     {
         let item = command.key().map_or_else(
             || vec![Span::raw(command.label)],
@@ -4814,6 +4815,67 @@ mod tests {
             menu.submit_selected(&items),
             None,
             "an invisible selection cannot execute"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn command_menu_distinguishes_both_travel_modes() -> gix_error::TestResult {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = held_prefix_app();
+        let decorations = Decorations::default();
+        let commands = command_menu::commands(&app, &decorations, false);
+        assert!(
+            command_items(&commands, CommandGroup::Actions, 1)
+                .iter()
+                .all(|item| !matches!(item.id, Some(CommandId::TravelWithChanges | CommandId::StashAndTravel))),
+            "direct travel keys stay outside the Actions popout"
+        );
+        let items = crate::command_picker_items(&commands);
+        let mut menu = Menu::default();
+        menu.open(&items);
+        menu.paste("travel", &items);
+        assert_eq!(menu.visible_indices().len(), 2, "search finds both ways to travel");
+
+        let mut terminal = Terminal::new(TestBackend::new(72, 12))?;
+        terminal.draw(|frame| {
+            draw_command_menu(frame, frame.area(), &mut menu, &commands);
+        })?;
+        let rendered = (0..12)
+            .map(|row| rendered_line(&terminal, row))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let rendered = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+        for (digit, shortcut, label, stash) in [
+            ('1', '@', "travel with local changes", false),
+            ('2', '2', "stash and travel", true),
+        ] {
+            assert!(
+                rendered.contains(&format!("{digit} Actions {label} [{shortcut}]")),
+                "the menu displays each travel policy and its direct key: {rendered}"
+            );
+            menu.open(&items);
+            menu.paste("travel", &items);
+            let event = crate::TerminalEvent::Key(KeyEvent::new(KeyCode::Char(digit), KeyModifiers::NONE));
+            assert_eq!(
+                crate::command_menu_input(&event, &mut menu, &commands),
+                crate::MenuInput::Submit(Action::TimeTravel { stash }),
+                "selecting the result invokes the corresponding travel action"
+            );
+            assert_eq!(
+                command_menu::shortcut_action(CommandGroup::Actions, shortcut),
+                None,
+                "a direct key does not create a new Actions prefix shortcut"
+            );
+        }
+
+        app.set_worktree_conflicted(true);
+        assert!(
+            command_menu::commands(&app, &decorations, false)
+                .iter()
+                .all(|command| !matches!(command.action, Action::TimeTravel { .. })),
+            "travel results disappear when the worktree is conflicted"
         );
         Ok(())
     }
