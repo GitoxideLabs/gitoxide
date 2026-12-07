@@ -1,5 +1,5 @@
 use gix_error::Result;
-use std::num::NonZeroU32;
+use std::{collections::BTreeMap, num::NonZeroU32};
 
 use gix_diff::{blob::TokenSource, tree::Visit};
 use gix_error::{ErrorExt, OptionExt, ResultExt, bail, message};
@@ -13,7 +13,7 @@ use smallvec::SmallVec;
 
 use super::{Change, UnblamedHunk, process_changes};
 use crate::{
-    BlameEntry, Options, Outcome, Statistics,
+    BlameEntry, Options, Outcome, PreviousRevision, Statistics,
     types::{BlamePathEntry, Start},
 };
 
@@ -109,6 +109,7 @@ pub fn file(
             blob: blamed_file_blob,
             statistics: stats,
             blame_path: None,
+            previous_revisions: BTreeMap::new(),
         });
     }
 
@@ -119,7 +120,10 @@ pub fn file(
     }
 
     let mut diff_state = gix_diff::tree::State::default();
-    let mut previous_entry: Option<(ObjectId, ObjectId)> = None;
+    let mut previous_revisions = BTreeMap::new();
+    let mut previous_entry: Option<(ObjectId, Option<BString>, ObjectId)> = None;
+    let mut deferred = Vec::new();
+    let mut paths_may_differ = false;
     let mut blame_path = if options.debug_track_path {
         Some(Vec::new())
     } else {
@@ -128,6 +132,7 @@ pub fn file(
 
     'outer: while let Some(suspect) = queue.pop_value() {
         stats.commits_traversed += 1;
+        hunks_to_blame.append(&mut deferred);
         if hunks_to_blame.is_empty() {
             break;
         }
@@ -139,10 +144,8 @@ pub fn file(
             continue 'outer;
         };
 
-        let current_file_path = first_hunk_for_suspect
-            .source_file_name
-            .clone()
-            .unwrap_or_else(|| file_path.to_owned());
+        let source_file_name = first_hunk_for_suspect.source_file_name.clone();
+        let current_file_path = source_file_name.as_deref().map_or(file_path, BStr::new);
 
         let commit_time = commit_time(graph, &suspect)?;
 
@@ -156,49 +159,49 @@ pub fn file(
             continue;
         }
 
+        // Two sides of a merge can reach the same commit through different files.
+        // Only apply this file's diff to its own hunks, and revisit the others separately.
+        if paths_may_differ {
+            // Once all paths agree, only a rewrite can make them diverge again.
+            paths_may_differ = false;
+            deferred.extend(hunks_to_blame.extract_if(.., |hunk| {
+                let different_path = hunk.source_file_name != source_file_name;
+                paths_may_differ |= different_path;
+                different_path && hunk.has_suspect(&suspect)
+            }));
+            if !deferred.is_empty() {
+                queue.insert(commit_time, suspect);
+            }
+        }
+        let mut entry = previous_entry
+            .take()
+            .filter(|(id, path, _)| *id == suspect && *path == source_file_name)
+            .map(|(_, _, entry)| entry);
         let parent_ids = collect_parents(graph, &suspect)?;
 
         if parent_ids.is_empty() {
-            if queue.is_empty() {
-                // I’m not entirely sure if this is correct yet. `suspect`, at this point, is the
-                // `id` of the last `item` that was yielded by `queue`, so it makes sense to assign
-                // the remaining lines to it, even though we don’t explicitly check whether that is
-                // true here. We could perhaps use diff-tree-to-tree to compare `suspect` against
-                // an empty tree to validate this assumption.
-                if unblamed_to_out_is_done(&mut hunks_to_blame, &mut out, suspect) {
-                    if let Some(ref mut blame_path) = blame_path {
-                        let entry = previous_entry
-                            .take()
-                            .filter(|(id, _)| *id == suspect)
-                            .map(|(_, entry)| entry);
-
-                        let blame_path_entry = BlamePathEntry {
-                            source_file_path: current_file_path.clone(),
-                            previous_source_file_path: None,
-                            commit_id: suspect,
-                            blob_id: entry.unwrap_or(gix_hash::Kind::shortest().null()),
-                            previous_blob_id: gix_hash::Kind::shortest().null(),
-                            parent_index: 0,
-                        };
-                        blame_path.push(blame_path_entry);
-                    }
-
-                    break 'outer;
+            if unblamed_to_out_is_done(&mut hunks_to_blame, &mut out, suspect) && deferred.is_empty() {
+                if let Some(ref mut blame_path) = blame_path {
+                    let blame_path_entry = BlamePathEntry {
+                        source_file_path: current_file_path.to_owned(),
+                        previous_source_file_path: None,
+                        commit_id: suspect,
+                        blob_id: entry.unwrap_or(gix_hash::Kind::shortest().null()),
+                        previous_blob_id: gix_hash::Kind::shortest().null(),
+                        parent_index: 0,
+                    };
+                    blame_path.push(blame_path_entry);
                 }
+
+                break 'outer;
             }
-            // There is more, keep looking.
             continue;
         }
-
-        let mut entry = previous_entry
-            .take()
-            .filter(|(id, _)| *id == suspect)
-            .map(|(_, entry)| entry);
         if entry.is_none() {
             entry = find_path_entry_in_commit(
                 &odb,
                 &suspect,
-                current_file_path.as_ref(),
+                current_file_path,
                 graph,
                 &mut buf,
                 &mut buf2,
@@ -249,30 +252,31 @@ pub fn file(
             if let Some(parent_entry_id) = find_path_entry_in_commit(
                 &odb,
                 parent_id,
-                current_file_path.as_ref(),
+                current_file_path,
                 graph,
                 &mut buf,
                 &mut buf2,
                 &mut stats,
             )? {
-                let no_change_in_entry = entry_id == parent_entry_id;
-                if pid == 0 {
-                    previous_entry = Some((*parent_id, parent_entry_id));
-                }
-                if no_change_in_entry {
+                if entry_id == parent_entry_id {
+                    previous_entry = Some((*parent_id, source_file_name, parent_entry_id));
                     pass_blame_from_to(suspect, *parent_id, &mut hunks_to_blame);
                     queue.insert(*parent_commit_time, *parent_id);
                     continue 'outer;
                 }
+                if pid == 0 {
+                    previous_entry = Some((*parent_id, source_file_name.clone(), parent_entry_id));
+                }
             }
         }
 
+        let mut previous_revision = None;
         let more_than_one_parent = parent_ids.len() > 1;
         for (index, (parent_id, parent_commit_time)) in parent_ids.iter().enumerate() {
             queue.insert(*parent_commit_time, *parent_id);
             let changes_for_file_path = tree_diff_at_file_path(
                 &odb,
-                current_file_path.as_ref(),
+                current_file_path,
                 suspect,
                 *parent_id,
                 graph,
@@ -302,10 +306,10 @@ pub fn file(
                         // Do nothing under the assumption that this always (or almost always)
                         // implies that the file comes from a different parent, compared to which
                         // it was modified, not added.
-                    } else if unblamed_to_out_is_done(&mut hunks_to_blame, &mut out, suspect) {
+                    } else if unblamed_to_out_is_done(&mut hunks_to_blame, &mut out, suspect) && deferred.is_empty() {
                         if let Some(ref mut blame_path) = blame_path {
                             let blame_path_entry = BlamePathEntry {
-                                source_file_path: current_file_path.clone(),
+                                source_file_path: current_file_path.to_owned(),
                                 previous_source_file_path: None,
                                 commit_id: suspect,
                                 blob_id: id,
@@ -322,13 +326,14 @@ pub fn file(
                     unreachable!("We already found file_path in suspect^{{tree}}, so it can't be deleted")
                 }
                 TreeDiffChange::Modification { previous_id, id } => {
+                    previous_revision.get_or_insert((*parent_id, None));
                     let changes = blob_changes(
                         &odb,
                         resource_cache,
                         id,
                         previous_id,
-                        current_file_path.as_ref(),
-                        current_file_path.as_ref(),
+                        current_file_path,
+                        current_file_path,
                         options.diff_algorithm,
                         &mut stats,
                     )?;
@@ -338,8 +343,8 @@ pub fn file(
 
                         if has_blame_been_passed {
                             let blame_path_entry = BlamePathEntry {
-                                source_file_path: current_file_path.clone(),
-                                previous_source_file_path: Some(current_file_path.clone()),
+                                source_file_path: current_file_path.to_owned(),
+                                previous_source_file_path: Some(current_file_path.to_owned()),
                                 commit_id: suspect,
                                 blob_id: id,
                                 previous_blob_id: previous_id,
@@ -359,7 +364,7 @@ pub fn file(
                         resource_cache,
                         id,
                         source_id,
-                        current_file_path.as_ref(),
+                        current_file_path,
                         source_location.as_ref(),
                         options.diff_algorithm,
                         &mut stats,
@@ -376,7 +381,7 @@ pub fn file(
                         && hunks_to_blame.iter().any(|hunk| hunk.has_suspect(parent_id))
                     {
                         let blame_path_entry = BlamePathEntry {
-                            source_file_path: current_file_path.clone(),
+                            source_file_path: current_file_path.to_owned(),
                             previous_source_file_path: Some(source_location.clone()),
                             commit_id: suspect,
                             blob_id: id,
@@ -385,10 +390,13 @@ pub fn file(
                         };
                         blame_path.push(blame_path_entry);
                     }
+                    paths_may_differ = true;
+                    previous_revision.get_or_insert((*parent_id, Some(source_location)));
                 }
             }
         }
 
+        let out_start = out.len();
         hunks_to_blame.retain_mut(|unblamed_hunk| {
             if unblamed_hunk.suspects.len() == 1
                 && let Some(entry) = BlameEntry::from_unblamed_hunk(unblamed_hunk, suspect)
@@ -403,6 +411,12 @@ pub fn file(
             unblamed_hunk.remove_blame(suspect);
             true
         });
+        if out.len() > out_start
+            && let Some((commit_id, path)) = previous_revision
+        {
+            let path = path.unwrap_or_else(|| current_file_path.to_owned());
+            previous_revisions.insert((suspect, source_file_name), PreviousRevision { commit_id, path });
+        }
     }
 
     debug_assert_eq!(
@@ -419,6 +433,7 @@ pub fn file(
         blob: blamed_file_blob,
         statistics: stats,
         blame_path,
+        previous_revisions,
     })
 }
 

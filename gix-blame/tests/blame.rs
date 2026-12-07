@@ -586,6 +586,7 @@ mod rename_tracking {
         let worktree = gix_testtools::scripted_fixture_read_only("make_blame_historical_paths.sh")?;
         for (path, expected_paths) in [
             ("combined", None),
+            ("mixed", None),
             ("final-edit", Some(("edited", "edited"))),
             ("final-rename", Some(("original", "intermediate"))),
         ] {
@@ -606,6 +607,23 @@ mod rename_tracking {
                     .expect("the oldest comparison has two blobs");
                 assert_eq!(before.rela_path, old, "parent path for {path}");
                 assert_eq!(after.rela_path, new, "historical destination for {path}");
+            } else {
+                let expected = std::fs::read_to_string(worktree.join(format!(".git/{path}.previous")))?;
+                let actual: Vec<_> = outcome
+                    .entries
+                    .iter()
+                    .map(|entry| {
+                        outcome
+                            .previous_revision(entry)
+                            .map(|prev| format!("{} {}", prev.commit_id, prev.path))
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                assert_eq!(
+                    actual,
+                    expected.lines().collect::<Vec<_>>(),
+                    "previous revisions for {path}"
+                );
             }
         }
         Ok(())

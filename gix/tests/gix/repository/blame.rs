@@ -10,6 +10,18 @@ fn simple() -> TestResult {
     let outcome = repo.blame_file("simple.txt".into(), suspect, Default::default())?;
 
     assert_eq!(outcome.entries.len(), 4);
+    assert!(
+        outcome.previous_revision(&outcome.entries[0]).is_none(),
+        "the root has no parent"
+    );
+    let previous = outcome
+        .previous_revision(&outcome.entries[3])
+        .expect("line four modified the file");
+    assert_eq!(
+        previous.commit_id, outcome.entries[2].commit_id,
+        "the preceding commit contained line three"
+    );
+    assert_eq!(previous.path, "simple.txt", "the file kept its path");
 
     Ok(())
 }
