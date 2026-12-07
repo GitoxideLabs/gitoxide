@@ -1,7 +1,7 @@
 //! Provide multiple traversal implementations with different performance envelopes.
 //!
 //! Use [`Simple`] for fast walks that maintain minimal state, or [`Topo`] for a more elaborate traversal.
-use gix_commitgraph::Generation;
+use gix_commitgraph::{AncestryGeneration, CorrectedCommitDate, Generation};
 use gix_error::Result;
 use gix_hash::ObjectId;
 use gix_object::FindExt;
@@ -72,17 +72,56 @@ pub enum Parents {
 pub type ParentIds = SmallVec<[gix_hash::ObjectId; 1]>;
 
 /// Information about a commit that we obtained naturally as part of the iteration.
-#[derive(Debug, Clone, PartialEq, Eq, Ord, PartialOrd, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Info {
     /// The id of the commit.
     pub id: gix_hash::ObjectId,
     /// All parent ids we have encountered. Note that these will be at most one if [`Parents::First`] is enabled.
     pub parent_ids: ParentIds,
-    /// The generation number if this commit was read from a commit-graph.
+    /// The stored v1 topological level, including uncomputed or capped values. See [`Self::generation()`].
     pub generation: Option<Generation>,
+    /// The graph's usable ancestry key, if any. See [`Self::ancestry_generation()`].
+    pub ancestry_generation: Option<AncestryGeneration>,
     /// The time at which the commit was created. It will only be `Some(_)` if the chosen traversal was
     /// taking dates into consideration.
     pub commit_time: Option<gix_date::SecondsSinceUnixEpoch>,
+}
+
+impl Info {
+    /// Return the stored v1 topological level if the commit was read from a commit-graph.
+    ///
+    /// This is still the v1 value on a v2 graph and may be uncomputed or capped. Use
+    /// [`Self::ancestry_generation()`] for a comparable ancestry key instead.
+    pub fn generation(&self) -> Option<Generation> {
+        self.generation
+    }
+
+    /// Return whether this entry was read from a commit-graph, even if it has no usable ancestry key.
+    pub fn is_commit_graph_backed(&self) -> bool {
+        self.generation.is_some()
+    }
+
+    /// Return the graph's usable generation for ancestry comparisons, if available.
+    ///
+    /// Unlike [`Self::generation()`], this uses the v2 corrected commit date when all graph layers
+    /// provide it. Otherwise it uses the v1 topological level only if every layer has computed
+    /// levels and this entry's level is computed and unsaturated. Entries read from the object database have neither.
+    /// A corrected date that cannot be decoded is a traversal error, not a fallback to v1.
+    ///
+    /// Use [`AncestryGeneration::compare()`] on keys from the same valid commit-graph context.
+    /// A lower key rules out reaching a higher key through parent edges; a higher key does not prove ancestry.
+    pub fn ancestry_generation(&self) -> Option<AncestryGeneration> {
+        self.ancestry_generation
+    }
+
+    /// Return the corrected commit date (v2), if it is the graph's selected generation measure.
+    ///
+    /// This is not the original committer timestamp in [`Self::commit_time`], and it is available
+    /// independently of the walk's sorting mode.
+    pub fn corrected_commit_date(&self) -> Option<CorrectedCommitDate> {
+        self.ancestry_generation()
+            .and_then(AncestryGeneration::corrected_commit_date)
+    }
 }
 
 /// Information about a commit that can be obtained either from a [`gix_object::CommitRefIter`] or

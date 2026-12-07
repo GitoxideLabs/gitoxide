@@ -264,6 +264,47 @@ pub fn named_fixture(script_name: &str, repo_name: &str) -> Result<(PathBuf, gix
     Ok((repo_dir, odb))
 }
 
+/// The corrected-date fixture's graph variants and whether all layers have corrected commit dates.
+pub const CORRECTED_DATE_GRAPHS: [(&str, bool); 4] =
+    [("v1", false), ("v2", true), ("split-v2", true), ("mixed", false)];
+
+/// Prepare two copies of the v2 graph: one with a broken parent edge and one with invalid date offsets.
+pub fn corrected_dates_fixture() -> gix_testtools::TestResult<PathBuf> {
+    let (dir, ()) =
+        gix_testtools::scripted_fixture_read_only_with_post("make_repo_for_topo_corrected_dates.sh", 3, |fixture| {
+            if let gix_testtools::FixtureState::Uninitialized(dir) = fixture {
+                let mut data = std::fs::read(dir.join("v2/commit-graph"))?;
+                let chunks = data[8..][..usize::from(data[6]) * 12].as_chunks::<12>().0;
+                let offset = |id: &[u8; 4]| -> gix_testtools::Result<usize> {
+                    let chunk = chunks.iter().find(|chunk| &chunk[..4] == id).expect("fixture chunk");
+                    Ok(u64::from_be_bytes(chunk[4..].try_into()?).try_into()?)
+                };
+                let cache = gix_commitgraph::Graph::from_info_dir(&dir.join("v2"), gix_testtools::object_hash())?;
+                let commits = parse_commit_names(dir)?;
+                let top = cache.lookup(commits["top"]).expect("top is cached");
+                let root = cache.lookup(commits["m0"]).expect("m0 is cached");
+                let hash_len = gix_testtools::object_hash().len_in_bytes();
+                let parent_offset = offset(b"CDAT")? + top.0 as usize * (hash_len + 16) + hash_len;
+                let mut bad_parent = data.clone();
+                bad_parent[parent_offset..parent_offset + 4].copy_from_slice(&cache.num_commits().to_be_bytes());
+                std::fs::create_dir(dir.join("bad-parent"))?;
+                std::fs::write(dir.join("bad-parent/commit-graph"), bad_parent)?;
+
+                let dates = offset(b"GDA2")?;
+                let overflow = offset(b"GDO2")?;
+                // One tip points outside the overflow chunk, the other collides with the ODB priority.
+                data[dates + top.0 as usize * 4..][..4].copy_from_slice(&u32::MAX.to_be_bytes());
+                data[dates + root.0 as usize * 4..][..4].copy_from_slice(&0x8000_0000u32.to_be_bytes());
+                let root_offset = u64::MAX - cache.commit_at(root).committer_timestamp();
+                data[overflow..][..8].copy_from_slice(&root_offset.to_be_bytes());
+                std::fs::create_dir(dir.join("corrupt"))?;
+                std::fs::write(dir.join("corrupt/commit-graph"), data)?;
+            }
+            Ok(())
+        })?;
+    Ok(dir)
+}
+
 /// Load a split graph with an unseen, legacy zero-generation middle layer, verifying the patched chain with Git.
 pub fn unseen_generation_fixture(repo_name: &str) -> gix_testtools::TestResult<(PathBuf, gix_odb::Handle)> {
     use std::fmt::Write;
@@ -351,6 +392,40 @@ pub fn unseen_generation_fixture(repo_name: &str) -> gix_testtools::TestResult<(
 /// Load a commit graph if available for the given object store.
 pub fn commit_graph(store: &gix_odb::Store) -> Option<gix_commitgraph::Graph> {
     gix_commitgraph::at(store.path().join("info"), store.object_hash()).ok()
+}
+
+/// Check the traversal's metadata against the graph that supplied the commit, or against an ODB read.
+pub fn assert_commit_graph_metadata(
+    info: &gix_traverse::commit::Info,
+    graph: Option<&gix_commitgraph::Graph>,
+    context: &str,
+) -> gix_testtools::TestResult {
+    use gix_commitgraph::{AncestryGeneration, file::Commit};
+
+    let id = info.id;
+    let commit = graph.and_then(|graph| graph.commit_by_id(id));
+    let key = commit.as_ref().map(Commit::ancestry_generation).transpose()?.flatten();
+    assert_eq!(
+        info.generation(),
+        commit.as_ref().map(Commit::generation),
+        "{context}, {id}: only graph-backed commits expose the stored v1 generation"
+    );
+    assert_eq!(
+        info.is_commit_graph_backed(),
+        commit.is_some(),
+        "{context}, {id}: graph provenance is independent of whether a usable ancestry key exists"
+    );
+    assert_eq!(
+        info.ancestry_generation(),
+        key,
+        "{context}, {id}: the ancestry key uses the owning graph's measure and cutoff eligibility"
+    );
+    assert_eq!(
+        info.corrected_commit_date(),
+        key.and_then(AncestryGeneration::corrected_commit_date),
+        "{context}, {id}: only a v2 ancestry key exposes a corrected date"
+    );
+    Ok(())
 }
 
 /// Execute `git log --oneline --graph --decorate --all` in the given repository

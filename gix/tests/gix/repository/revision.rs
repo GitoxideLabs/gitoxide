@@ -517,7 +517,10 @@ fn nonmonotonic_corrected_dates_fall_back_to_topological_generations() -> TestRe
             .all()?
             .map(|info| {
                 info.map(|info| {
-                    assert!(info.generation.is_some(), "the walk still reads from the commit-graph");
+                    assert!(
+                        info.is_commit_graph_backed(),
+                        "the walk still reads from the commit-graph"
+                    );
                     info.id.to_string()
                 })
             })

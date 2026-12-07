@@ -361,13 +361,24 @@ where
             for parent_idx in &self.parents_pool[commit.parents_range(matches!(self.parents, Parents::First))] {
                 parent_ids.push(self.commits[parent_idx.index()].id);
             }
+            let (generation, ancestry_generation) = match &self.commit_graph {
+                Some(graph) if commit.flags.contains(WalkFlags::InGraph) => {
+                    let cached = &self.graph_commits[idx.index()];
+                    let generation = Some(cached.generation);
+                    (
+                        generation,
+                        graph
+                            .generation_order()
+                            .ancestry_generation(generation, cached.corrected_commit_date),
+                    )
+                }
+                _ => (None, None),
+            };
             return Some(Ok(Info {
                 id: commit.id,
                 parent_ids,
-                generation: commit
-                    .flags
-                    .contains(WalkFlags::InGraph)
-                    .then(|| self.graph_commits[idx.index()].generation),
+                generation,
+                ancestry_generation,
                 commit_time: Some(commit.commit_time),
             }));
         }

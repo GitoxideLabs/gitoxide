@@ -858,18 +858,22 @@ mod init {
                     continue;
                 }
                 let mut parents: ParentIds = Default::default();
-                let generation;
+                let (generation, ancestry_generation);
 
                 let commit_graph = self.commit_graph.as_ref().map(Borrow::borrow);
                 match super::super::find(commit_graph, &self.objects, &oid, &mut state.buf) {
                     Ok(Either::CommitGraph(commit)) => {
-                        generation = Some(commit.generation());
                         if !collect_parents(&mut state.parent_ids, commit_graph, commit.iter_parents()) {
                             // discard the corrupt commit-graph and retry with the object database
                             self.commit_graph = None;
                             next.insert(to_queue_key(commit_time, order), oid);
                             continue;
                         }
+                        generation = Some(commit.generation());
+                        ancestry_generation = match commit.ancestry_generation() {
+                            Ok(generation) => generation,
+                            Err(err) => return Some(Err(err)),
+                        };
                         for (id, parent_commit_time) in state.parent_ids.drain(..) {
                             parents.push(id);
                             insert_into_seen_and_queue(
@@ -885,7 +889,7 @@ mod init {
                         }
                     }
                     Ok(Either::CommitRefIter(commit_iter)) => {
-                        generation = None;
+                        (generation, ancestry_generation) = (None, None);
                         for token in commit_iter {
                             match token {
                                 Ok(gix_object::commit::ref_iter::Token::Tree { .. }) => continue,
@@ -926,6 +930,7 @@ mod init {
                     id: oid,
                     parent_ids: parents,
                     generation,
+                    ancestry_generation,
                     commit_time: Some(commit_time),
                 }));
             }
@@ -949,7 +954,7 @@ mod init {
                     continue;
                 }
                 let mut parents: ParentIds = Default::default();
-                let generation;
+                let (generation, ancestry_generation);
 
                 let commit_graph = self.commit_graph.as_ref().map(Borrow::borrow);
                 if let Some(commit) =
@@ -966,19 +971,25 @@ mod init {
                         id: oid,
                         parent_ids: parents,
                         generation: commit.generation,
+                        ancestry_generation: commit_graph
+                            .and_then(|graph| commit.ancestry_generation(graph.generation_order())),
                         commit_time: None,
                     }));
                 }
 
                 match super::super::find(commit_graph, &self.objects, &oid, &mut state.buf) {
                     Ok(Either::CommitGraph(commit)) => {
-                        generation = Some(commit.generation());
                         if !collect_parents(&mut state.parent_ids, commit_graph, commit.iter_parents()) {
                             // discard the corrupt commit-graph and retry with the object database
                             self.commit_graph = None;
                             next.push_front(oid);
                             continue;
                         }
+                        generation = Some(commit.generation());
+                        ancestry_generation = match commit.ancestry_generation() {
+                            Ok(generation) => generation,
+                            Err(err) => return Some(Err(err)),
+                        };
 
                         for (pid, _commit_time) in state.parent_ids.drain(..) {
                             parents.push(pid);
@@ -989,7 +1000,7 @@ mod init {
                         }
                     }
                     Ok(Either::CommitRefIter(commit_iter)) => {
-                        generation = None;
+                        (generation, ancestry_generation) = (None, None);
                         for token in commit_iter {
                             match token {
                                 Ok(gix_object::commit::ref_iter::Token::Tree { .. }) => continue,
@@ -1022,6 +1033,7 @@ mod init {
                     id: oid,
                     parent_ids: parents,
                     generation,
+                    ancestry_generation,
                     commit_time: None,
                 }));
             }

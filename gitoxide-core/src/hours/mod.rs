@@ -300,7 +300,7 @@ where
                     }
                     match c {
                         Ok(c) => {
-                            let source = if c.generation.is_some() {
+                            let source = if c.is_commit_graph_backed() {
                                 SignatureSource::Object(c.id)
                             } else {
                                 SignatureSource::Decoded(commit_iter.commit_data().to_owned())

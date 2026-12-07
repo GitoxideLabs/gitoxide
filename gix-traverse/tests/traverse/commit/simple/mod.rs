@@ -5,6 +5,7 @@ use gix_hash::ObjectId;
 use gix_traverse::commit::{Parents, Simple, simple::Sorting};
 
 mod adjusted_dates;
+mod corrected_dates;
 mod different_date;
 mod different_date_intermixed;
 mod hide;

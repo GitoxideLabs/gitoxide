@@ -1,6 +1,9 @@
 use super::*;
 use crate::Result;
-use crate::util::{CountingFind, commit_graph, fixture, odb_at, rev_list_baseline, unseen_generation_fixture};
+use crate::util::{
+    CORRECTED_DATE_GRAPHS, CountingFind, assert_commit_graph_metadata, commit_graph, corrected_dates_fixture, fixture,
+    odb_at, rev_list_baseline, unseen_generation_fixture,
+};
 use std::{cell::Cell, rc::Rc};
 
 fn assert_simple_repo_graph(repo_dir: &std::path::Path) -> Result {
@@ -174,13 +177,13 @@ fn skewed_hidden_boundaries_match_git() -> gix_testtools::TestResult {
 
 #[test]
 fn corrected_dates_avoid_expanding_older_hidden_history() -> gix_testtools::TestResult {
-    let dir = fixture("make_repo_for_topo_corrected_dates.sh")?;
+    let dir = corrected_dates_fixture()?;
     let odb = odb_at(dir.join(".git/objects"))?;
     let commits = parse_commit_names(&dir)?;
     let baseline = rev_list_baseline(&dir, "rev-list-past-without-future-m19")?;
     let visible = [commits["past"]];
     let hidden = [commits["future"], commits["m19"]];
-    for (name, uses_corrected_dates) in [("v1", false), ("v2", true), ("split-v2", true), ("mixed", false)] {
+    for (name, uses_corrected_dates) in CORRECTED_DATE_GRAPHS {
         let graph = gix_commitgraph::Graph::from_info_dir(&dir.join(name), gix_testtools::object_hash())?;
         assert_eq!(
             graph.generation_order().uses_corrected_commit_dates(),
@@ -191,9 +194,25 @@ fn corrected_dates_avoid_expanding_older_hidden_history() -> gix_testtools::Test
         let actual = Simple::new(visible, &odb)
             .with_commit_graph(Some(&graph))
             .hide_with_cache(hidden.to_vec(), &mut metadata)?
-            .map(|item| item.map(|info| info.id))
             .collect::<gix_error::Result<Vec<_>>>()?;
-        assert_eq!(actual, baseline, "{name}: the visible set matches Git");
+        assert_eq!(
+            actual.iter().map(|info| info.id).collect::<Vec<_>>(),
+            baseline,
+            "{name}: the visible set matches Git"
+        );
+        for info in &actual {
+            assert!(
+                metadata.contains_key(&info.id),
+                "{name}: the visible tip was cached during painting"
+            );
+            assert_commit_graph_metadata(info, Some(&graph), name)?;
+            assert_eq!(
+                info.corrected_commit_date()
+                    .map(gix_commitgraph::CorrectedCommitDate::get),
+                uses_corrected_dates.then_some(4_000_000_001),
+                "{name}: the cached tip's corrected date is one second after its parent, or absent in v1 order"
+            );
+        }
         assert_eq!(
             metadata.contains_key(&commits["m18"]),
             !uses_corrected_dates,
