@@ -376,7 +376,7 @@ mod large_buckets {
                 .map(|key| commit_id(object_hash, 0x10, key, 0))
                 .chain([commit_id(object_hash, 0x10, u32::MAX, 0)]);
             let same_key = (0..300).map(|n| commit_id(object_hash, 0x20, 0x1234_5678, n << 40));
-            let same_first_8_bytes = (0..16).map(|nibble| commit_id(object_hash, 0x30, 0x1234_5678, nibble << 36));
+            let same_first_8_bytes = (0..4096).map(|tail| commit_id(object_hash, 0x30, 0, tail << 16));
             assert_lookups(
                 high_keys_with_outlier
                     .chain(low_keys_with_outlier)

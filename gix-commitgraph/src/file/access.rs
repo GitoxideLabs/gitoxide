@@ -78,6 +78,8 @@ impl File {
     fn lookup_inner(&self, id: &gix_hash::oid) -> Option<file::Position> {
         use std::cmp::Ordering::*;
 
+        const MAX_EXPONENTIAL_STEPS: usize = 4;
+
         // Comparing the first eight bytes as a big-endian integer preserves their lexicographic order.
         let head = |id: &gix_hash::oid| id.as_bytes().first_chunk().copied().map(u64::from_be_bytes);
         let id_head = head(id)?;
@@ -92,20 +94,27 @@ impl File {
         let predicted = bucket_start + ((u64::from(bucket_end - bucket_start) * key) >> 32) as u32;
 
         let mut expected = predicted;
+        let mut exponential_steps_left = MAX_EXPONENTIAL_STEPS;
         while lower_bound < upper_bound {
             let mid = expected.clamp(lower_bound, upper_bound - 1);
             let mid_commit_id = self.id_at(file::Position(mid));
-            match id_head.cmp(&head(mid_commit_id)?).then_with(|| id.cmp(mid_commit_id)) {
+            let mid_head = head(mid_commit_id)?;
+            match id_head.cmp(&mid_head).then_with(|| id.cmp(mid_commit_id)) {
                 Less => upper_bound = mid,
                 Equal => return Some(file::Position(mid)),
                 Greater => lower_bound = mid + 1,
             }
-            // Probe at offsets 1, 3, 7, ... from the prediction until both bounds have moved, then bisect.
-            expected = if upper_bound == bucket_end {
+            // A tied key gives no distance estimate, and a poor prediction should only cost a few probes.
+            if mid_head >> 24 == id_head >> 24 {
+                exponential_steps_left = 0;
+            }
+            expected = if exponential_steps_left != 0 && upper_bound == bucket_end {
                 // All probes so far sort before `id`.
+                exponential_steps_left -= 1;
                 lower_bound.saturating_add(lower_bound - predicted - 1)
-            } else if lower_bound == bucket_start {
+            } else if exponential_steps_left != 0 && lower_bound == bucket_start {
                 // All probes so far sort after `id`.
+                exponential_steps_left -= 1;
                 upper_bound.saturating_sub(predicted - upper_bound + 1)
             } else {
                 u32::midpoint(lower_bound, upper_bound)
