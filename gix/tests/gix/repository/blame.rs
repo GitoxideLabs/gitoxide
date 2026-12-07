@@ -1,4 +1,4 @@
-use gix::bstr::BString;
+use gix::{blame::Start, bstr::BString};
 use gix_testtools::TestResult;
 use std::num::NonZero;
 
@@ -6,8 +6,8 @@ use std::num::NonZero;
 fn simple() -> TestResult {
     let repo = crate::named_repo("make_blame_repo.sh")?;
 
-    let suspect = repo.head_id()?;
-    let outcome = repo.blame_file("simple.txt".into(), suspect, Default::default())?;
+    let commit_id = repo.head_id()?.detach();
+    let outcome = repo.blame_file("simple.txt".into(), Start::Commit(commit_id), Default::default())?;
 
     assert_eq!(outcome.entries.len(), 4);
     assert!(
@@ -23,6 +23,26 @@ fn simple() -> TestResult {
     );
     assert_eq!(previous.path, "simple.txt", "the file kept its path");
 
+    let edited = repo.blame_file(
+        "simple.txt".into(),
+        Start::Contents {
+            first_suspect: commit_id,
+            contents: b"line 1
+line 2
+line 3
+new line
+"
+            .as_slice()
+            .into(),
+        },
+        Default::default(),
+    )?;
+    assert!(edited.entries[3].commit_id.is_null(), "the replacement is uncommitted");
+    assert!(
+        edited.previous_revision(&edited.entries[3]).is_none(),
+        "an uncommitted line has no previous revision"
+    );
+
     Ok(())
 }
 
@@ -35,8 +55,7 @@ fn with_options() -> TestResult {
         ..Default::default()
     };
 
-    let suspect = repo.head_id()?;
-    let outcome = repo.blame_file("simple.txt".into(), suspect, options)?;
+    let outcome = repo.blame_file("simple.txt".into(), Start::Commit(repo.head_id()?.detach()), options)?;
 
     assert_eq!(outcome.entries.len(), 2);
 
