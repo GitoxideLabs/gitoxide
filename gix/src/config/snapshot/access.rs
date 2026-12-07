@@ -67,7 +67,7 @@ impl Snapshot<'_> {
     pub fn string_implicit_filter(
         &self,
         key: impl gix_config::AsKey,
-        filter: impl FnMut(&gix_config::file::Metadata) -> bool,
+        filter: impl gix_config::file::SectionFilter,
     ) -> Option<Option<BString>> {
         self.repo.config.resolved.string_implicit_filter(key, filter)
     }
@@ -86,7 +86,7 @@ impl Snapshot<'_> {
     pub fn strings_implicit_filter(
         &self,
         key: impl gix_config::AsKey,
-        filter: impl FnMut(&gix_config::file::Metadata) -> bool,
+        filter: impl gix_config::file::SectionFilter,
     ) -> Option<Vec<Option<BString>>> {
         self.repo.config.resolved.strings_implicit_filter(key, filter)
     }
@@ -112,7 +112,7 @@ impl Snapshot<'_> {
             .repo
             .config
             .resolved
-            .string_filter(key, &mut self.repo.config.filter_config_section.clone());
+            .string_filter(key, self.repo.config.filter_config_section);
         value
             .map(|value| Ok(gix_path::from_bstr(value)?.into_owned().into_os_string()))
             .transpose()

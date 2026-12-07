@@ -6,7 +6,7 @@ use smallvec::ToSmallVec;
 
 use crate::{
     AsBStrOpt, AsKey, File,
-    file::{self, Index, Metadata, MultiValueMut, Size, ValueMut, mutable::multi_value::EntryData},
+    file::{self, Index, MultiValueMut, SectionFilter, Size, ValueMut, mutable::multi_value::EntryData},
     lookup,
     parse::{Event, section},
 };
@@ -67,7 +67,7 @@ impl File {
     pub fn raw_value_with_section_filter(
         &self,
         key: impl AsKey,
-        filter: impl FnMut(&Metadata) -> bool,
+        filter: impl SectionFilter,
     ) -> Result<(BString, file::SectionRef<'_>)> {
         let key = key.as_key();
         self.raw_value_with_section_filter_by(key.section_name, key.subsection_name, key.value_name, filter)
@@ -80,7 +80,7 @@ impl File {
         section_name: impl AsRef<str>,
         subsection_name: impl AsBStrOpt,
         value_name: impl AsRef<str>,
-        filter: impl FnMut(&Metadata) -> bool,
+        filter: impl SectionFilter,
     ) -> Result<(BString, file::SectionRef<'_>)> {
         self.raw_value_with_section_filter_inner(
             section_name.as_ref(),
@@ -94,7 +94,7 @@ impl File {
     ///
     /// Consider [`Self::raw_values()`] if you want to get all values of
     /// a multivar instead.
-    pub fn raw_value_filter(&self, key: impl AsKey, filter: impl FnMut(&Metadata) -> bool) -> Result<BString> {
+    pub fn raw_value_filter(&self, key: impl AsKey, filter: impl SectionFilter) -> Result<BString> {
         let key = key.as_key();
         self.raw_value_filter_by(key.section_name, key.subsection_name, key.value_name, filter)
     }
@@ -109,7 +109,7 @@ impl File {
         section_name: impl AsRef<str>,
         subsection_name: impl AsBStrOpt,
         value_name: impl AsRef<str>,
-        filter: impl FnMut(&Metadata) -> bool,
+        filter: impl SectionFilter,
     ) -> Result<BString> {
         self.raw_value_filter_inner(
             section_name.as_ref(),
@@ -124,7 +124,7 @@ impl File {
         section_name: &str,
         subsection_name: Option<&BStr>,
         value_name: &str,
-        filter: impl FnMut(&Metadata) -> bool,
+        filter: impl SectionFilter,
     ) -> Result<BString> {
         self.raw_value_with_section_filter_inner(section_name, subsection_name, value_name, filter)
             .map(|(value, _section)| value)
@@ -135,7 +135,7 @@ impl File {
         section_name: &str,
         subsection_name: Option<&BStr>,
         value_name: &str,
-        mut filter: impl FnMut(&Metadata) -> bool,
+        mut filter: impl SectionFilter,
     ) -> Result<(BString, file::SectionRef<'_>)> {
         let section_ids = self.section_ids_by_name_and_subname(section_name, subsection_name)?;
         for section_id in section_ids.rev() {
@@ -178,11 +178,7 @@ impl File {
     ///
     /// Consider [`Self::raw_values_mut_by`] if you want to get mutable
     /// references to all values of a multivar instead.
-    pub fn raw_value_mut_filter(
-        &mut self,
-        key: impl AsKey,
-        filter: impl FnMut(&Metadata) -> bool,
-    ) -> Result<ValueMut<'_>> {
+    pub fn raw_value_mut_filter(&mut self, key: impl AsKey, filter: impl SectionFilter) -> Result<ValueMut<'_>> {
         let key = key.as_key();
         self.raw_value_mut_filter_inner(key.section_name, key.subsection_name, key.value_name, filter)
     }
@@ -196,7 +192,7 @@ impl File {
         section_name: impl AsRef<str>,
         subsection_name: impl AsBStrOpt,
         value_name: impl AsRef<str>,
-        filter: impl FnMut(&Metadata) -> bool,
+        filter: impl SectionFilter,
     ) -> Result<ValueMut<'_>> {
         self.raw_value_mut_filter_inner(
             section_name.as_ref(),
@@ -211,7 +207,7 @@ impl File {
         section_name: &str,
         subsection_name: Option<&BStr>,
         value_name: &str,
-        mut filter: impl FnMut(&Metadata) -> bool,
+        mut filter: impl SectionFilter,
     ) -> Result<ValueMut<'_>> {
         let mut section_ids = self
             .section_ids_by_name_and_subname(section_name, subsection_name)?
@@ -375,7 +371,7 @@ impl File {
     pub fn raw_values_with_sections_filter(
         &self,
         key: impl AsKey,
-        filter: impl FnMut(&Metadata) -> bool,
+        filter: impl SectionFilter,
     ) -> Result<Vec<(BString, file::SectionRef<'_>)>> {
         let key = key.as_key();
         self.raw_values_with_sections_filter_by(key.section_name, key.subsection_name, key.value_name, filter)
@@ -388,7 +384,7 @@ impl File {
         section_name: impl AsRef<str>,
         subsection_name: impl AsBStrOpt,
         value_name: impl AsRef<str>,
-        filter: impl FnMut(&Metadata) -> bool,
+        filter: impl SectionFilter,
     ) -> Result<Vec<(BString, file::SectionRef<'_>)>> {
         self.raw_values_with_sections_filter_inner(
             section_name.as_ref(),
@@ -402,7 +398,7 @@ impl File {
     ///
     /// The ordering means that the last of the returned values is the one that would be the
     /// value used in the single-value case.
-    pub fn raw_values_filter(&self, key: impl AsKey, filter: impl FnMut(&Metadata) -> bool) -> Result<Vec<BString>> {
+    pub fn raw_values_filter(&self, key: impl AsKey, filter: impl SectionFilter) -> Result<Vec<BString>> {
         let key = key.as_key();
         self.raw_values_filter_by(key.section_name, key.subsection_name, key.value_name, filter)
     }
@@ -417,7 +413,7 @@ impl File {
         section_name: impl AsRef<str>,
         subsection_name: impl AsBStrOpt,
         value_name: impl AsRef<str>,
-        filter: impl FnMut(&Metadata) -> bool,
+        filter: impl SectionFilter,
     ) -> Result<Vec<BString>> {
         self.raw_values_filter_inner(
             section_name.as_ref(),
@@ -432,7 +428,7 @@ impl File {
         section_name: &str,
         subsection_name: Option<&BStr>,
         value_name: &str,
-        filter: impl FnMut(&Metadata) -> bool,
+        filter: impl SectionFilter,
     ) -> Result<Vec<BString>> {
         self.raw_values_with_sections_filter_inner(section_name, subsection_name, value_name, filter)
             .map(|values| values.into_iter().map(|(value, _section)| value).collect())
@@ -443,7 +439,7 @@ impl File {
         section_name: &str,
         subsection_name: Option<&BStr>,
         value_name: &str,
-        mut filter: impl FnMut(&Metadata) -> bool,
+        mut filter: impl SectionFilter,
     ) -> Result<Vec<(BString, file::SectionRef<'_>)>> {
         let mut values = Vec::new();
         let section_ids = self.section_ids_by_name_and_subname(section_name, subsection_name)?;
@@ -580,11 +576,7 @@ impl File {
 
     /// Returns mutable references to all uninterpreted values given a `key`,
     /// if their sections pass `filter`.
-    pub fn raw_values_mut_filter(
-        &mut self,
-        key: impl AsKey,
-        filter: impl FnMut(&Metadata) -> bool,
-    ) -> Result<MultiValueMut<'_>> {
+    pub fn raw_values_mut_filter(&mut self, key: impl AsKey, filter: impl SectionFilter) -> Result<MultiValueMut<'_>> {
         let key = key.as_key();
         self.raw_values_mut_filter_inner(key.section_name, key.subsection_name, key.value_name, filter)
     }
@@ -596,7 +588,7 @@ impl File {
         section_name: impl AsRef<str>,
         subsection_name: impl AsBStrOpt,
         value_name: impl AsRef<str>,
-        filter: impl FnMut(&Metadata) -> bool,
+        filter: impl SectionFilter,
     ) -> Result<MultiValueMut<'_>> {
         self.raw_values_mut_filter_inner(
             section_name.as_ref(),
@@ -611,7 +603,7 @@ impl File {
         section_name: &str,
         subsection_name: Option<&BStr>,
         value_name: &str,
-        mut filter: impl FnMut(&Metadata) -> bool,
+        mut filter: impl SectionFilter,
     ) -> Result<MultiValueMut<'_>> {
         let section_ids = self.section_ids_by_name_and_subname(section_name, subsection_name)?;
         let key = section::ValueName::try_from(value_name)?;
@@ -823,7 +815,7 @@ impl File {
         &mut self,
         key: impl AsKey,
         new_value: impl crate::AsBStr,
-        filter: impl FnMut(&Metadata) -> bool,
+        filter: impl SectionFilter,
     ) -> Result<Option<BString>> {
         let key = key.as_key();
         self.set_raw_value_filter_by_inner(key.section_name, key.subsection_name, key.value_name, new_value, filter)
@@ -837,7 +829,7 @@ impl File {
         subsection_name: impl AsBStrOpt,
         value_name: impl AsRef<str>,
         new_value: impl crate::AsBStr,
-        filter: impl FnMut(&Metadata) -> bool,
+        filter: impl SectionFilter,
     ) -> Result<Option<BString>> {
         self.set_raw_value_filter_by_inner(
             section_name.as_ref(),
@@ -854,7 +846,7 @@ impl File {
         subsection_name: Option<&BStr>,
         value_name: &str,
         new_value: impl crate::AsBStr,
-        filter: impl FnMut(&Metadata) -> bool,
+        filter: impl SectionFilter,
     ) -> Result<Option<BString>> {
         let key = section::ValueName::try_from(value_name)?;
         let mut section = self.section_mut_or_create_new_filter_inner(section_name, subsection_name, filter)?;

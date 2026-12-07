@@ -58,8 +58,8 @@ pub(crate) struct SchemePermission {
 /// Init
 impl SchemePermission {
     /// NOTE: _intentionally without leniency_
-    pub fn from_config(config: &gix_config::File, mut filter: fn(&gix_config::file::Metadata) -> bool) -> Result<Self> {
-        if let Some(allow_protocol) = config.string_filter(gitoxide::Allow::PROTOCOL, &mut filter) {
+    pub fn from_config(config: &gix_config::File, filter: fn(&gix_config::file::Metadata) -> bool) -> Result<Self> {
+        if let Some(allow_protocol) = config.string_filter(gitoxide::Allow::PROTOCOL, filter) {
             return Ok(SchemePermission {
                 user_allowed: None,
                 allow: Some(Allow::Never),
@@ -70,11 +70,11 @@ impl SchemePermission {
             });
         }
         let allow: Option<Allow> = config
-            .string_filter("protocol.allow", &mut filter)
+            .string_filter("protocol.allow", filter)
             .map(|value| Protocol::ALLOW.try_into_allow(value, None))
             .transpose()?;
 
-        let allow_per_scheme = match config.sections_by_name_and_filter("protocol", &mut filter) {
+        let allow_per_scheme = match config.sections_by_name_and_filter("protocol", filter) {
             Some(it) => {
                 let mut map = BTreeMap::default();
                 for (section, scheme) in it.filter_map(|section| {
@@ -97,7 +97,7 @@ impl SchemePermission {
         };
 
         let user_allowed = gitoxide::Allow::PROTOCOL_FROM_USER
-            .enrich_error(config.boolean_filter(gitoxide::Allow::PROTOCOL_FROM_USER, &mut filter))?;
+            .enrich_error(config.boolean_filter(gitoxide::Allow::PROTOCOL_FROM_USER, filter))?;
         Ok(SchemePermission {
             allow,
             allow_per_scheme,

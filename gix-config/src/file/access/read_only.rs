@@ -6,7 +6,7 @@ use smallvec::SmallVec;
 use crate::{
     AsBStrOpt, AsKey, File,
     file::{
-        self, Metadata, SectionId,
+        self, Metadata, SectionFilter, SectionId,
         write::{extract_newline, platform_newline},
     },
     lookup,
@@ -295,7 +295,7 @@ impl File {
         &self,
         name: impl AsRef<str>,
         subsection_name: impl AsBStrOpt,
-        mut filter: impl FnMut(&Metadata) -> bool,
+        mut filter: impl SectionFilter,
     ) -> Result<Option<file::SectionRef<'_>>> {
         Ok(self
             .section_ids_by_name_and_subname(name.as_ref(), subsection_name.as_bstr_opt())?
@@ -313,7 +313,7 @@ impl File {
     pub fn section_filter_by_key(
         &self,
         section_key: impl crate::AsBStr,
-        filter: impl FnMut(&Metadata) -> bool,
+        filter: impl SectionFilter,
     ) -> Result<Option<file::SectionRef<'_>>> {
         let key = crate::parse::section::unvalidated::KeyRef::parse(section_key.as_bstr())
             .ok_or_else(lookup::existing::key_missing)?;
@@ -394,7 +394,7 @@ impl File {
     pub fn sections_by_name_and_filter<'a>(
         &'a self,
         name: impl AsRef<str>,
-        mut filter: impl FnMut(&Metadata) -> bool + 'a,
+        mut filter: impl SectionFilter + 'a,
     ) -> Option<impl Iterator<Item = file::SectionRef<'a>> + 'a> {
         self.section_ids_by_name(name.as_ref()).ok().map(move |ids| {
             ids.filter_map(move |id| {

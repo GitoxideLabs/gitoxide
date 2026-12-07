@@ -137,7 +137,7 @@ where
             .enrich_error(
                 repo.config
                     .resolved
-                    .boolean_filter("clone.rejectShallow", &mut repo.filter_config_section()),
+                    .boolean_filter("clone.rejectShallow", repo.filter_config_section()),
             )
             .or_raise(|| message("Could not obtain configuration to learn if shallow remotes should be rejected"))?
             .unwrap_or(false);

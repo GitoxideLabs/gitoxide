@@ -9,7 +9,7 @@ pub fn index_threads(repo: &Repository) -> Result<Option<usize>> {
         .try_into_usize(
             repo.config
                 .resolved
-                .integer_filter(Pack::THREADS, &mut repo.filter_config_section()),
+                .integer_filter(Pack::THREADS, repo.filter_config_section()),
         )
         .with_leniency(repo.options.lenient_config)
         .or_raise(|| message("The configured pack thread count is invalid"))

@@ -24,13 +24,13 @@ pub(crate) fn signing_options(repo: &crate::Repository) -> Result<Options> {
     let config = repo.config_snapshot();
     let value = config
         .plumbing()
-        .string_filter(Gpg::FORMAT, &mut repo.filter_config_section());
+        .string_filter(Gpg::FORMAT, repo.filter_config_section());
     let format = Gpg::FORMAT.try_into_signature_format(value.as_ref().map(|value| value.as_bstr()))?;
     let program = super::signature_program(&config, format)
         .or_raise(|| message("Could not interpolate the configured signing program path"))?;
     let signing_key = match config
         .plumbing()
-        .string_filter(User::SIGNING_KEY, &mut repo.filter_config_section())
+        .string_filter(User::SIGNING_KEY, repo.filter_config_section())
     {
         Some(key) if !key.is_empty() && format == Format::Ssh && is_literal_ssh_key(&key).is_none() => config
             .trusted_path(User::SIGNING_KEY)

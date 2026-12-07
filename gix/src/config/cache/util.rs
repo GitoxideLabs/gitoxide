@@ -79,11 +79,11 @@ pub(crate) fn query_refupdates(
 pub(crate) fn query_refs_namespace(
     config: &gix_config::File,
     lenient_config: bool,
-    mut filter_config_section: fn(&gix_config::file::Metadata) -> bool,
+    filter_config_section: fn(&gix_config::file::Metadata) -> bool,
 ) -> Result<Option<gix_ref::Namespace>> {
     let key = "gitoxide.core.refsNamespace";
     config
-        .string_filter(key, &mut filter_config_section)
+        .string_filter(key, filter_config_section)
         .map(|ns| gitoxide::Core::REFS_NAMESPACE.try_into_refs_namespace(ns))
         .transpose()
         .with_leniency(lenient_config)
@@ -126,16 +126,16 @@ pub(crate) fn parse_object_refresh_mode(
 pub(crate) fn parse_object_caches(
     config: &gix_config::File,
     lenient: bool,
-    mut filter_config_section: fn(&gix_config::file::Metadata) -> bool,
+    filter_config_section: fn(&gix_config::file::Metadata) -> bool,
 ) -> Result<ObjectCaches> {
     let static_pack_cache_limit = gitoxide::Core::DEFAULT_PACK_CACHE_MEMORY_LIMIT
-        .try_into_usize(config.integer_filter("gitoxide.core.defaultPackCacheMemoryLimit", &mut filter_config_section))
+        .try_into_usize(config.integer_filter("gitoxide.core.defaultPackCacheMemoryLimit", filter_config_section))
         .with_leniency(lenient)?;
     let pack_cache_bytes = Core::DELTA_BASE_CACHE_LIMIT
-        .try_into_usize(config.integer_filter("core.deltaBaseCacheLimit", &mut filter_config_section))
+        .try_into_usize(config.integer_filter("core.deltaBaseCacheLimit", filter_config_section))
         .with_leniency(lenient)?;
     let object_cache_bytes = gitoxide::Objects::CACHE_LIMIT
-        .try_into_usize(config.integer_filter("gitoxide.objects.cacheLimit", &mut filter_config_section))
+        .try_into_usize(config.integer_filter("gitoxide.objects.cacheLimit", filter_config_section))
         .with_leniency(lenient)?
         .unwrap_or_default();
     Ok((static_pack_cache_limit, pack_cache_bytes, object_cache_bytes))

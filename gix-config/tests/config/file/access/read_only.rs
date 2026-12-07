@@ -4,7 +4,7 @@ use std::fs;
 use bstr::{BString, ByteSlice};
 use gix_config::{
     Boolean, Color, File, Integer, color,
-    file::{Metadata, init},
+    file::{Metadata, SectionFilter, init},
     integer, path,
 };
 
@@ -233,6 +233,10 @@ fn string_implicit_respects_precedence_and_subsections() -> TestResult {
 
 #[test]
 fn implicit_strings_filter_section_metadata() -> TestResult {
+    fn lookup(config: &File, filter: impl SectionFilter) -> Option<Option<BString>> {
+        config.string_implicit_filter("core.value", filter)
+    }
+
     let mut config = File::try_from(
         "
         [core]
@@ -255,11 +259,17 @@ fn implicit_strings_filter_section_metadata() -> TestResult {
         Some(None),
         "an accepted implicit value overrides earlier explicit values"
     );
+    let mut rejected = false;
     assert_eq!(
-        config.string_implicit_filter("core.value", |meta| meta.source == gix_config::Source::Api),
+        lookup(&config, |meta| {
+            let accept = meta.source == gix_config::Source::Api;
+            rejected |= !accept;
+            accept
+        }),
         Some(Some(bstring("first"))),
         "a rejected implicit value does not hide an earlier accepted value"
     );
+    assert!(rejected, "the stateful filter observed a rejected section");
     assert_eq!(
         config.string_implicit_filter_by("core", None, "value", |meta| meta.source == gix_config::Source::Api),
         Some(Some(bstring("first"))),

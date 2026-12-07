@@ -43,7 +43,7 @@ impl crate::Repository {
             .enrich_error(
                 self.config
                     .resolved
-                    .boolean_filter(Index::SKIP_HASH, &mut self.filter_config_section()),
+                    .boolean_filter(Index::SKIP_HASH, self.filter_config_section()),
             )
             .with_lenient_default(self.config.lenient_config)?
             .unwrap_or_default();

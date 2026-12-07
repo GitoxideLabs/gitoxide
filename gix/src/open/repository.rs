@@ -529,14 +529,14 @@ impl ThreadSafeRepository {
             .enrich_error(
                 config
                     .resolved
-                    .boolean_filter(gitoxide::Core::PROTECT_WINDOWS, &mut filter_config_section),
+                    .boolean_filter(gitoxide::Core::PROTECT_WINDOWS, filter_config_section),
             )
             .with_lenient_default_value(lenient_config, Some(use_on_windows))?
             .unwrap_or(use_on_windows);
 
         let index_path = match config
             .resolved
-            .raw_value_with_section_filter(gitoxide::Core::INDEX_FILE, &mut filter_config_section)
+            .raw_value_with_section_filter(gitoxide::Core::INDEX_FILE, filter_config_section)
             .ok()
         {
             Some((value, section)) => {
@@ -741,7 +741,7 @@ fn worktree_dir_from_repository_config(git_dir: &Path, wt_path: PathBuf, current
 fn replacement_objects_refs_prefix(
     config: &gix_config::File,
     lenient: bool,
-    mut filter_config_section: fn(&gix_config::file::Metadata) -> bool,
+    filter_config_section: fn(&gix_config::file::Metadata) -> bool,
 ) -> Result<Option<BString>> {
     let is_enabled = config::shared::is_replace_refs_enabled(config, lenient, filter_config_section)?.unwrap_or(true);
 
@@ -753,7 +753,7 @@ fn replacement_objects_refs_prefix(
         let key = "gitoxide.objects.replaceRefBase";
         debug_assert_eq!(gitoxide::Objects::REPLACE_REF_BASE.logical_name(), key);
         config
-            .string_filter(key, &mut filter_config_section)
+            .string_filter(key, filter_config_section)
             .unwrap_or_else(|| gitoxide::Objects::REPLACE_REF_BASE.default_value_or_panic().into())
     };
     Ok(Some(ref_base))

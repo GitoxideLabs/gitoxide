@@ -529,14 +529,14 @@ mod subsections {
         pub(crate) fn decode_limits(
             config: &gix_config::File,
             trust: gix_sec::Trust,
-            mut filter: fn(&gix_config::file::Metadata) -> bool,
+            filter: fn(&gix_config::file::Metadata) -> bool,
             lenient: bool,
         ) -> crate::Result<gix_pack::data::DecodeLimits> {
             use crate::config::cache::util::ApplyLeniency;
 
             let fallback = (trust == gix_sec::Trust::Reduced).then_some(64 * 1024 * 1024);
-            let mut limit = |key: &'static keys::UnsignedInteger| {
-                key.try_into_u64(config.integer_filter(*key, &mut filter))
+            let limit = |key: &'static keys::UnsignedInteger| {
+                key.try_into_u64(config.integer_filter(*key, filter))
                     .with_leniency(lenient)
                     .map(|configured| configured.or(fallback).filter(|size| *size != 0))
             };

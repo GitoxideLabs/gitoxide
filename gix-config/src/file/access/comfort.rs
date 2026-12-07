@@ -1,7 +1,7 @@
 use bstr::BString;
 use gix_error::Result;
 
-use crate::{AsBStrOpt, AsKey, File, file::Metadata};
+use crate::{AsBStrOpt, AsKey, File, file::SectionFilter};
 
 /// Comfortable API for accessing values
 impl File {
@@ -23,7 +23,7 @@ impl File {
     }
 
     /// Like [`string_filter_by()`](File::string_filter_by()), but suitable for statically known `key`s like `remote.origin.url`.
-    pub fn string_filter(&self, key: impl AsKey, filter: impl FnMut(&Metadata) -> bool) -> Option<BString> {
+    pub fn string_filter(&self, key: impl AsKey, filter: impl SectionFilter) -> Option<BString> {
         let key = key.try_as_key()?;
         self.raw_value_filter_by(key.section_name, key.subsection_name, key.value_name, filter)
             .ok()
@@ -35,7 +35,7 @@ impl File {
         section_name: impl AsRef<str>,
         subsection_name: impl AsBStrOpt,
         value_name: impl AsRef<str>,
-        filter: impl FnMut(&Metadata) -> bool,
+        filter: impl SectionFilter,
     ) -> Option<BString> {
         self.raw_value_filter_by(section_name, subsection_name, value_name, filter)
             .ok()
@@ -63,11 +63,7 @@ impl File {
     }
 
     /// Like [`string_implicit()`](Self::string_implicit()), but the section containing the returned value must pass `filter`.
-    pub fn string_implicit_filter(
-        &self,
-        key: impl AsKey,
-        filter: impl FnMut(&Metadata) -> bool,
-    ) -> Option<Option<BString>> {
+    pub fn string_implicit_filter(&self, key: impl AsKey, filter: impl SectionFilter) -> Option<Option<BString>> {
         let key = key.try_as_key()?;
         self.string_implicit_filter_by(key.section_name, key.subsection_name, key.value_name, filter)
     }
@@ -78,7 +74,7 @@ impl File {
         section_name: impl AsRef<str>,
         subsection_name: impl AsBStrOpt,
         value_name: impl AsRef<str>,
-        mut filter: impl FnMut(&Metadata) -> bool,
+        mut filter: impl SectionFilter,
     ) -> Option<Option<BString>> {
         let section_ids = self
             .section_ids_by_name_and_subname(section_name.as_ref(), subsection_name.as_bstr_opt())
@@ -116,7 +112,7 @@ impl File {
     }
 
     /// Like [`path_filter_by()`](File::path_filter_by()), but suitable for statically known `key`s like `remote.origin.url`.
-    pub fn path_filter(&self, key: impl AsKey, filter: impl FnMut(&Metadata) -> bool) -> Option<crate::Path> {
+    pub fn path_filter(&self, key: impl AsKey, filter: impl SectionFilter) -> Option<crate::Path> {
         let key = key.try_as_key()?;
         self.path_filter_by(key.section_name, key.subsection_name, key.value_name, filter)
     }
@@ -132,7 +128,7 @@ impl File {
         section_name: impl AsRef<str>,
         subsection_name: impl AsBStrOpt,
         value_name: impl AsRef<str>,
-        filter: impl FnMut(&Metadata) -> bool,
+        filter: impl SectionFilter,
     ) -> Option<crate::Path> {
         self.raw_value_filter_by(section_name, subsection_name, value_name, filter)
             .ok()
@@ -155,7 +151,7 @@ impl File {
     }
 
     /// Like [`boolean_filter_by()`](File::boolean_filter_by()), but suitable for statically known `key`s like `remote.origin.url`.
-    pub fn boolean_filter(&self, key: impl AsKey, filter: impl FnMut(&Metadata) -> bool) -> Result<Option<bool>> {
+    pub fn boolean_filter(&self, key: impl AsKey, filter: impl SectionFilter) -> Result<Option<bool>> {
         let Some(key) = key.try_as_key() else {
             return Ok(None);
         };
@@ -168,7 +164,7 @@ impl File {
         section_name: impl AsRef<str>,
         subsection_name: impl AsBStrOpt,
         value_name: impl AsRef<str>,
-        filter: impl FnMut(&Metadata) -> bool,
+        filter: impl SectionFilter,
     ) -> Result<Option<bool>> {
         match self.string_implicit_filter_by(section_name, subsection_name, value_name, filter) {
             Some(Some(value)) => crate::Boolean::try_from(value).map(|value| Some(value.into())),
@@ -193,7 +189,7 @@ impl File {
     }
 
     /// Like [`integer_filter_by()`](File::integer_filter_by()), but suitable for statically known `key`s like `remote.origin.url`.
-    pub fn integer_filter(&self, key: impl AsKey, filter: impl FnMut(&Metadata) -> bool) -> Result<Option<i64>> {
+    pub fn integer_filter(&self, key: impl AsKey, filter: impl SectionFilter) -> Result<Option<i64>> {
         let Some(key) = key.try_as_key() else {
             return Ok(None);
         };
@@ -207,7 +203,7 @@ impl File {
         section_name: impl AsRef<str>,
         subsection_name: impl AsBStrOpt,
         value_name: impl AsRef<str>,
-        filter: impl FnMut(&Metadata) -> bool,
+        filter: impl SectionFilter,
     ) -> Result<Option<i64>> {
         let Some(int) = self
             .raw_value_filter_by(section_name, subsection_name, value_name, filter)
@@ -235,7 +231,7 @@ impl File {
     }
 
     /// Like [`strings_filter_by()`](File::strings_filter_by()), but suitable for statically known `key`s like `remote.origin.url`.
-    pub fn strings_filter(&self, key: impl AsKey, filter: impl FnMut(&Metadata) -> bool) -> Option<Vec<BString>> {
+    pub fn strings_filter(&self, key: impl AsKey, filter: impl SectionFilter) -> Option<Vec<BString>> {
         let key = key.try_as_key()?;
         self.strings_filter_by(key.section_name, key.subsection_name, key.value_name, filter)
     }
@@ -246,7 +242,7 @@ impl File {
         section_name: impl AsRef<str>,
         subsection_name: impl AsBStrOpt,
         value_name: impl AsRef<str>,
-        filter: impl FnMut(&Metadata) -> bool,
+        filter: impl SectionFilter,
     ) -> Option<Vec<BString>> {
         self.raw_values_filter_by(section_name, subsection_name, value_name, filter)
             .ok()
@@ -261,11 +257,7 @@ impl File {
     }
 
     /// Like [`strings_implicit()`](Self::strings_implicit()), using only sections that pass `filter`.
-    pub fn strings_implicit_filter(
-        &self,
-        key: impl AsKey,
-        filter: impl FnMut(&Metadata) -> bool,
-    ) -> Option<Vec<Option<BString>>> {
+    pub fn strings_implicit_filter(&self, key: impl AsKey, filter: impl SectionFilter) -> Option<Vec<Option<BString>>> {
         let key = key.try_as_key()?;
         self.strings_implicit_filter_by(key.section_name, key.subsection_name, key.value_name, filter)
     }
@@ -278,7 +270,7 @@ impl File {
         section_name: impl AsRef<str>,
         subsection_name: impl AsBStrOpt,
         value_name: impl AsRef<str>,
-        mut filter: impl FnMut(&Metadata) -> bool,
+        mut filter: impl SectionFilter,
     ) -> Option<Vec<Option<BString>>> {
         let section_ids = self
             .section_ids_by_name_and_subname(section_name.as_ref(), subsection_name.as_bstr_opt())
@@ -311,7 +303,7 @@ impl File {
     }
 
     /// Like [`integers_filter_by()`](File::integers_filter_by()), but suitable for statically known `key`s like `remote.origin.url`.
-    pub fn integers_filter(&self, key: impl AsKey, filter: impl FnMut(&Metadata) -> bool) -> Result<Option<Vec<i64>>> {
+    pub fn integers_filter(&self, key: impl AsKey, filter: impl SectionFilter) -> Result<Option<Vec<i64>>> {
         let Some(key) = key.try_as_key() else {
             return Ok(None);
         };
@@ -326,7 +318,7 @@ impl File {
         section_name: impl AsRef<str>,
         subsection_name: impl AsBStrOpt,
         value_name: impl AsRef<str>,
-        filter: impl FnMut(&Metadata) -> bool,
+        filter: impl SectionFilter,
     ) -> Result<Option<Vec<i64>>> {
         let Some(values) = self
             .raw_values_filter_by(section_name, subsection_name, value_name, filter)

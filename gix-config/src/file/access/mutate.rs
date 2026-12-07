@@ -4,7 +4,7 @@ use gix_parallel::OwnShared;
 
 use crate::{
     AsBStrOpt, File,
-    file::{self, IntoBStringOpt, Metadata, SectionId, SectionMut, write::newlines_needed},
+    file::{self, IntoBStringOpt, Metadata, SectionFilter, SectionId, SectionMut, write::newlines_needed},
     lookup,
     parse::{Event, FrontMatterEvents, Span, section},
 };
@@ -100,7 +100,7 @@ impl File {
         &mut self,
         name: impl AsRef<str>,
         subsection_name: impl AsBStrOpt,
-        filter: impl FnMut(&Metadata) -> bool,
+        filter: impl SectionFilter,
     ) -> Result<SectionMut<'_>> {
         self.section_mut_or_create_new_filter_inner(name.as_ref(), subsection_name.as_bstr_opt(), filter)
     }
@@ -109,7 +109,7 @@ impl File {
         &'a mut self,
         name: &str,
         subsection_name: Option<&BStr>,
-        mut filter: impl FnMut(&Metadata) -> bool,
+        mut filter: impl SectionFilter,
     ) -> Result<SectionMut<'a>> {
         match self
             .section_ids_by_name_and_subname(name, subsection_name)
@@ -140,7 +140,7 @@ impl File {
         &mut self,
         name: impl AsRef<str>,
         subsection_name: impl AsBStrOpt,
-        filter: impl FnMut(&Metadata) -> bool,
+        filter: impl SectionFilter,
     ) -> Result<Option<file::SectionMut<'_>>> {
         self.section_mut_filter_inner(name.as_ref(), subsection_name.as_bstr_opt(), filter)
     }
@@ -149,7 +149,7 @@ impl File {
         &'a mut self,
         name: &str,
         subsection_name: Option<&BStr>,
-        mut filter: impl FnMut(&Metadata) -> bool,
+        mut filter: impl SectionFilter,
     ) -> Result<Option<file::SectionMut<'a>>> {
         let id = self
             .section_ids_by_name_and_subname(name, subsection_name)?
@@ -167,7 +167,7 @@ impl File {
     pub fn section_mut_filter_by_key(
         &mut self,
         key: impl crate::AsBStr,
-        filter: impl FnMut(&Metadata) -> bool,
+        filter: impl SectionFilter,
     ) -> Result<Option<file::SectionMut<'_>>> {
         let key = section::unvalidated::KeyRef::parse(&key).ok_or_else(lookup::existing::key_missing)?;
         self.section_mut_filter_inner(key.section_name, key.subsection_name, filter)
@@ -318,7 +318,7 @@ impl File {
         &mut self,
         name: impl AsRef<str>,
         subsection_name: impl AsBStrOpt,
-        filter: impl FnMut(&Metadata) -> bool,
+        filter: impl SectionFilter,
     ) -> Option<file::Section> {
         self.remove_section_filter_inner(name.as_ref(), subsection_name.as_bstr_opt(), filter)
     }
@@ -327,7 +327,7 @@ impl File {
         &mut self,
         name: &str,
         subsection_name: Option<&BStr>,
-        mut filter: impl FnMut(&Metadata) -> bool,
+        mut filter: impl SectionFilter,
     ) -> Option<file::Section> {
         let id = self
             .section_ids_by_name_and_subname(name, subsection_name)
@@ -375,7 +375,7 @@ impl File {
         subsection_name: impl AsBStrOpt,
         new_name: impl AsRef<str>,
         new_subsection_name: impl IntoBStringOpt,
-        mut filter: impl FnMut(&Metadata) -> bool,
+        mut filter: impl SectionFilter,
     ) -> Result {
         let ids: Vec<_> = self
             .section_ids_by_name_and_subname(name.as_ref(), subsection_name.as_bstr_opt())?

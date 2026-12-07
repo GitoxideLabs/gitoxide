@@ -256,13 +256,13 @@ impl crate::Repository {
         };
 
         let config = &self.config.resolved;
-        let mut trusted = self.filter_config_section();
+        let trusted = self.filter_config_section();
         let mut fallback_active = false;
         let ssh_command = config
-            .string_filter(Core::SSH_COMMAND, &mut trusted)
+            .string_filter(Core::SSH_COMMAND, trusted)
             .or_else(|| {
                 fallback_active = true;
-                config.string_filter(gitoxide::Ssh::COMMAND_WITHOUT_SHELL_FALLBACK, &mut trusted)
+                config.string_filter(gitoxide::Ssh::COMMAND_WITHOUT_SHELL_FALLBACK, trusted)
             })
             .map(|cmd| gix_path::from_bstr(cmd).map(|cmd| cmd.into_owned().into()))
             .transpose()?;
@@ -270,7 +270,7 @@ impl crate::Repository {
             disallow_shell: fallback_active,
             command: ssh_command,
             kind: config
-                .string_filter("ssh.variant", &mut trusted)
+                .string_filter("ssh.variant", trusted)
                 .and_then(|variant| Ssh::VARIANT.try_into_variant(variant).transpose())
                 .transpose()
                 .with_leniency(self.options.lenient_config)?,
@@ -286,12 +286,8 @@ impl crate::Repository {
         use crate::config::{cache::util::ApplyLeniency, tree::gitoxide};
 
         let pathspec_boolean = |key: &'static config::tree::keys::Boolean| {
-            key.enrich_error(
-                self.config
-                    .resolved
-                    .boolean_filter(key, &mut self.filter_config_section()),
-            )
-            .with_leniency(self.config.lenient_config)
+            key.enrich_error(self.config.resolved.boolean_filter(key, self.filter_config_section()))
+                .with_leniency(self.config.lenient_config)
         };
 
         Ok(gix_command::Context {

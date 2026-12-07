@@ -45,6 +45,14 @@ pub struct Metadata {
     pub trust: gix_sec::Trust,
 }
 
+/// A predicate over a configuration section's [`Metadata`].
+///
+/// Return `true` to include the section. Closures and other callables with this signature
+/// implement the trait automatically.
+pub trait SectionFilter: FnMut(&Metadata) -> bool {}
+
+impl<F: FnMut(&Metadata) -> bool + ?Sized> SectionFilter for F {}
+
 #[derive(Clone, Debug)]
 pub(crate) struct SectionData {
     pub(crate) header: crate::parse::section::HeaderData,
