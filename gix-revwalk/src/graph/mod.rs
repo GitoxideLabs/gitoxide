@@ -107,7 +107,7 @@ impl<T> Graph<'_, '_, T> {
     /// Remove all data from the graph to start over.
     pub fn clear(&mut self) {
         self.map.clear();
-        self.dirty_ids.clear();
+        self.dirty_ids.get_or_insert_with(Vec::new).clear();
     }
 
     /// Insert the parents of commit named `id` to the graph and associate new parents with data
@@ -204,14 +204,16 @@ impl<T> Graph<'_, '_, T> {
 
     /// Remember that the data of `id` may change, to be called before inserting it or handing out mutable access to it.
     fn mark_dirty(&mut self, id: &gix_hash::oid) {
-        if self.all_dirty || self.dirty_ids.last().is_some_and(|last| *last == id) {
-            return;
-        }
-        // Visiting all entries in order is as fast as looking up more than an eighth of them individually.
-        if self.dirty_ids.len() < self.map.len() / 8 {
-            self.dirty_ids.push(id.to_owned());
-        } else {
-            self.all_dirty = true;
+        if let Some(ids) = &mut self.dirty_ids {
+            if ids.last().is_some_and(|last| *last == id) {
+                return;
+            }
+            // Visiting all entries in order is as fast as looking up more than an eighth of them individually.
+            if ids.len() < self.map.len() / 8 {
+                ids.push(id.to_owned());
+            } else {
+                self.dirty_ids = None;
+            }
         }
     }
 }
@@ -234,8 +236,7 @@ impl<'find, 'commit_graph, T> Graph<'find, 'commit_graph, T> {
             find: Box::new(objects),
             commit_graph: commit_graph.map(CommitGraph::Borrowed),
             map: gix_hashtable::HashMap::default(),
-            dirty_ids: Vec::new(),
-            all_dirty: false,
+            dirty_ids: Some(Vec::new()),
             buf: Vec::new(),
             parent_buf: Vec::new(),
         }
@@ -256,8 +257,7 @@ impl<'find, 'commit_graph, T> Graph<'find, 'commit_graph, T> {
             find,
             commit_graph: commit_graph.map(CommitGraph::Owned),
             map,
-            dirty_ids: Vec::new(),
-            all_dirty: false,
+            dirty_ids: Some(Vec::new()),
             buf,
             parent_buf,
         }
@@ -309,7 +309,7 @@ impl<T> Graph<'_, '_, Commit<T>> {
     /// Prefer [`reset_commit_data(drop)`](Self::reset_commit_data()) if `clear` merely assigns the default value
     /// and changes are made through mutable access to the graph.
     pub fn clear_commit_data(&mut self, mut clear: impl FnMut(&mut T)) {
-        self.all_dirty = true;
+        self.dirty_ids = None;
         self.map.values_mut().for_each(|c| clear(&mut c.data));
     }
 }
@@ -318,25 +318,26 @@ impl<T> Graph<'_, '_, Commit<T>> {
 impl<T: Default> Graph<'_, '_, Commit<T>> {
     /// Replace the data of commits inserted or mutably accessed since the last reset with `T::default()`,
     /// passing the old values to `consume`. Pass `drop` to discard them. This keeps resets cheap when a traversal
-    /// uses only a few of the cached commits.
+    /// uses only a few of the cached commits. Repeated mutable access to the same commit can
+    /// cause `consume` to visit it more than once.
     ///
-    /// `consume` may also receive default values, even repeatedly for the same commit. Changes made through shared
+    /// `consume` may also receive default values. Changes made through shared
     /// references by means of interior mutability go unnoticed; use [`clear_commit_data()`](Self::clear_commit_data())
     /// to visit every commit exactly once.
     pub fn reset_commit_data(&mut self, mut consume: impl FnMut(T)) {
         // If defaulting or consuming data panics, the next reset must revisit every commit.
         let mut reset = |commit: &mut Commit<T>| consume(std::mem::take(&mut commit.data));
-        if std::mem::replace(&mut self.all_dirty, true) {
-            self.dirty_ids.clear();
-            self.map.values_mut().for_each(reset);
-        } else {
-            for id in self.dirty_ids.drain(..) {
+        let mut dirty_ids = self.dirty_ids.take();
+        if let Some(ids) = &mut dirty_ids {
+            for id in ids.drain(..) {
                 if let Some(commit) = self.map.get_mut(&id) {
                     reset(commit);
                 }
             }
+        } else {
+            self.map.values_mut().for_each(reset);
         }
-        self.all_dirty = false;
+        self.dirty_ids = Some(dirty_ids.unwrap_or_default());
     }
 
     /// Lookup `id` in the graph, but insert it if it's not yet present by looking it up without failing if the commit doesn't exist.

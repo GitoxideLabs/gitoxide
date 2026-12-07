@@ -32,11 +32,8 @@ pub struct Graph<'find, 'commit_graph, T> {
     commit_graph: Option<CommitGraph<'commit_graph>>,
     /// The set of cached commits that we have seen once, along with data associated with them.
     map: graph::IdMap<T>,
-    /// The ids of entries in `map` whose data may have changed since it was last reset, unless `all_dirty` is set.
-    /// Ids may be listed more than once, and may not be in `map` at all.
-    dirty_ids: Vec<gix_hash::ObjectId>,
-    /// If `true`, the data of too many entries in `map` may have changed for `dirty_ids` to be worth maintaining.
-    all_dirty: bool,
+    /// The IDs to revisit during a sparse reset. `None` means the next reset must visit every entry.
+    dirty_ids: Option<Vec<gix_hash::ObjectId>>,
     /// A buffer for writing commit data into.
     buf: Vec<u8>,
     /// Another buffer we typically use to store parents.
@@ -71,3 +68,39 @@ pub mod graph;
 #[derive(Default)]
 pub struct PriorityQueue<K: Ord, T>(std::collections::BinaryHeap<queue::Item<K, T>>);
 mod queue;
+
+#[cfg(test)]
+mod tests {
+    use super::{Graph, graph::Commit};
+
+    #[test]
+    fn full_reset_releases_dirty_id_storage() {
+        let mut graph = Graph::new(gix_object::find::Never, None);
+        let commit_id = gix_hash::Kind::shortest().null();
+        graph.insert(
+            commit_id,
+            Commit {
+                parents: Default::default(),
+                commit_time: 0,
+                generation: None,
+                corrected_commit_date: None,
+                data: (),
+            },
+        );
+        graph.reset_commit_data(drop);
+
+        graph.dirty_ids.as_mut().expect("sparse tracking resumed").reserve(8);
+        assert!(graph.get_mut(&commit_id).is_some(), "the cached commit is present");
+        assert!(
+            graph.dirty_ids.is_none(),
+            "switching to a full reset drops the tracking allocation"
+        );
+
+        graph.reset_commit_data(drop);
+        assert_eq!(
+            graph.dirty_ids.as_ref().map(Vec::capacity),
+            Some(0),
+            "the completed full reset starts tracking again without retaining the old allocation"
+        );
+    }
+}
