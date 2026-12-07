@@ -173,6 +173,21 @@ jobs:
         timeout-minutes: ${{ contains(matrix.tasks, 'odb-threaded-scenarios') && 5 || 360 }}
         # Keep Windows' native shell; the shared runner configures every task's environment.
         run: cargo run --profile qa --locked -p internal-tools --no-default-features --bin qa -- run --from-env
+      - name: Enable ARMv7 emulation when needed
+        if: matrix.platform == 'linux-arm' && matrix.container != ''
+        shell: bash
+        env:
+          QA_CONTAINER: ${{ matrix.container }}
+        run: |
+          if probe=$(docker run --rm --init --platform linux/arm/v7 "$QA_CONTAINER" bash -c true 2>&1); then
+            exit 0
+          else
+            status=$?
+          fi
+          printf '%s\n' "$probe" >&2
+          [[ "$probe" == *'Exec format error'* ]] || exit "$status"
+          # Some ARM64 hosts cannot execute the 32-bit container's userspace.
+          docker run --rm --privileged docker.io/tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 --install arm
       - name: Run the selected checks in 32-bit Debian
         if: matrix.container != ''
         shell: bash

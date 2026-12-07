@@ -146,6 +146,17 @@ impl Machine {
             Opcode::Alternate => self.apply(Action::SetAlternate { enabled: a & 1 != 0 }),
             Opcode::Checkpoint => self.checkpoint(a),
         };
+        if matches!(
+            opcode,
+            Opcode::Publish
+                | Opcode::Remove
+                | Opcode::Corrupt
+                | Opcode::WriteMultiIndex
+                | Opcode::RemoveMultiIndex
+                | Opcode::Alternate
+        ) {
+            self.expire_unreachable_observations();
+        }
         if let Some((store_id, before)) = never_refreshes.flatten() {
             let handle = self.handles[a % NUM_HANDLES]
                 .as_ref()
@@ -609,6 +620,20 @@ impl Machine {
                 expected[&handle.store_id],
                 "store metrics count all live handles"
             );
+        }
+    }
+
+    fn expire_unreachable_observations(&mut self) {
+        let reachable = self.fixture.reachable_ids();
+        for handle in self.handles.iter_mut().flatten() {
+            if handle
+                .observed_packed_object
+                .is_some_and(|id| !reachable.contains(&id))
+            {
+                // Reusing a slot after an object becomes unreachable is allowed. If its pack is published
+                // again later, only a new successful query establishes another preservation requirement.
+                handle.observed_packed_object = None;
+            }
         }
     }
 
