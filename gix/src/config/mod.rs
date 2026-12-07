@@ -263,10 +263,10 @@ pub(crate) mod shared {
     pub fn is_replace_refs_enabled(
         config: &gix_config::File,
         lenient: bool,
-        mut filter_config_section: fn(&gix_config::file::Metadata) -> bool,
+        filter_config_section: fn(&gix_config::file::Metadata) -> bool,
     ) -> Result<Option<bool>> {
         Core::USE_REPLACE_REFS
-            .enrich_error(config.boolean_filter("core.useReplaceRefs", &mut filter_config_section))
+            .enrich_error(config.boolean_filter("core.useReplaceRefs", filter_config_section))
             .with_leniency(lenient)
     }
 }

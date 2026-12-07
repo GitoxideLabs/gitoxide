@@ -1,4 +1,4 @@
-use gix::revision::walk::{Platform, SharedCommitGraph, Sorting};
+use gix::revision::walk::{Info, Platform, SharedCommitGraph, Sorting};
 use gix_testtools::TestResult;
 
 const FIXTURE: &str = "make_revision_walk.sh";
@@ -27,8 +27,8 @@ fn assert_graph_use(walk: Platform<'_, '_>, expected: bool) -> gix::Result<()> {
     let commits = walk.all()?.collect::<gix::Result<Vec<_>>>()?;
     assert!(!commits.is_empty(), "the commit-graph check traverses existing commits");
     assert!(
-        commits.iter().all(|commit| commit.generation.is_some() == expected),
-        "generation numbers reveal whether the optional graph was used"
+        commits.iter().all(|commit| commit.is_commit_graph_backed() == expected),
+        "all commits use the configured source"
     );
     Ok(())
 }
@@ -88,7 +88,7 @@ fn hidden_walk_cache_respects_commit_graph_overrides() -> TestResult {
     let main_commit_id = repo.rev_parse_single("main")?;
     let root_commit_id = repo.rev_parse_single("root")?;
     let mut cache = repo.rev_walk_cache();
-    for (graph_policy, supplied_repo, expected_generations) in [
+    for (graph_policy, supplied_repo, expected_graph_use) in [
         (None, None, (false, false)),
         (Some(true), None, (true, true)),
         (Some(true), Some(&partial_repo), (false, true)),
@@ -110,18 +110,17 @@ fn hidden_walk_cache_respects_commit_graph_overrides() -> TestResult {
             detached(walk()?.all()?)?,
             "warming with another graph does not change results"
         );
-        let has_generation = |commit_id: gix::Id<'_>| {
+        let is_graph_backed = |commit_id: gix::Id<'_>| {
             actual
                 .iter()
                 .find(|info| info.id == commit_id)
                 .expect("the walk yields both tip and main")
-                .generation
-                .is_some()
+                .is_commit_graph_backed()
         };
         assert_eq!(
-            (has_generation(tip_commit_id), has_generation(main_commit_id)),
-            expected_generations,
-            "the walk only uses generations from the graph selected for it"
+            (is_graph_backed(tip_commit_id), is_graph_backed(main_commit_id)),
+            expected_graph_use,
+            "the walk reads commits from the graph only if the selected snapshot contains them"
         );
     }
     Ok(())
@@ -147,7 +146,7 @@ fn shared_commit_graph_keeps_the_snapshot_alive_for_a_walk() -> TestResult {
         .expect("the walk yields the tip");
     assert_eq!(tip.id, tip_commit_id, "the shared snapshot yields the original tip");
     assert!(
-        tip.generation.is_some(),
+        tip.is_commit_graph_backed(),
         "the walk still reads the graph after its original handle drops"
     );
     Ok(())
@@ -257,7 +256,7 @@ fn hidden_walk_cache_preserves_selection_and_can_be_cleared() -> TestResult {
 }
 
 fn detached(walk: gix::revision::Walk<'_>) -> gix::Result<Vec<gix::traverse::commit::Info>> {
-    walk.map(|info| info.map(gix::revision::walk::Info::detach)).collect()
+    walk.map(|info| info.map(Info::detach)).collect()
 }
 
 #[test]
@@ -458,7 +457,7 @@ fn shallow_walks_skip_automatic_graphs_but_use_supplied_ones() -> TestResult {
             "shallow commits expose no traversal parents"
         );
         assert!(
-            infos[0].generation.is_none(),
+            !infos[0].is_commit_graph_backed(),
             "the depth-one walk does not use a commit-graph"
         );
         assert_eq!(

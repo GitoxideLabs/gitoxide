@@ -396,16 +396,25 @@ fn set_value_in_subsection() {
 
 #[test]
 fn apply_cli_overrides() -> TestResult {
+    use gix::{bstr::BString, config::Snapshot};
+    use gix_config::Source;
+
     let mut repo = named_repo("make_config_repo.sh").unwrap();
-    repo.config_snapshot_mut().append_config(
+    let mut overrides = repo.config_snapshot_mut();
+    overrides.append_config(["implicit.repeat = api"], Source::Api)?;
+    overrides.append_config(
         [
             "a.b=c",
             "remote.origin.url = url",
             "implicit.bool-true",
             "implicit.bool-false = ",
+            "implicit.repeat = first",
+            "implicit.repeat = ",
+            "implicit.repeat",
         ],
-        gix_config::Source::Cli,
+        Source::Cli,
     )?;
+    overrides.commit()?;
 
     let config = repo.config_snapshot();
     assert_eq!(config.string("a.b").expect("present"), "c");
@@ -429,6 +438,31 @@ fn apply_cli_overrides() -> TestResult {
         config.boolean("implicit.bool-true"),
         Some(true),
         "values without key-sep are true"
+    );
+    assert_eq!(
+        Snapshot::string_implicit(&config, "implicit.repeat"),
+        Some(None),
+        "the most recent implicit occurrence wins over explicit values"
+    );
+    assert_eq!(
+        config.strings_implicit("implicit.repeat"),
+        Some(vec![
+            Some(BString::from("api")),
+            Some(BString::from("first")),
+            Some(BString::default()),
+            None,
+        ]),
+        "all occurrences are returned in order, distinguishing explicit empty strings from implicit values"
+    );
+    assert_eq!(
+        Snapshot::string_implicit_filter(&config, "implicit.repeat", |meta| meta.source == Source::Api),
+        Some(Some(BString::from("api"))),
+        "the last accepted occurrence wins even when CLI overrides follow it"
+    );
+    assert_eq!(
+        Snapshot::strings_implicit_filter(&config, "implicit.repeat", |meta| meta.source == Source::Cli),
+        Some(vec![Some(BString::from("first")), Some(BString::default()), None]),
+        "plural lookups preserve accepted explicit, empty, and implicit CLI values in order"
     );
     let reparsed = gix_config::File::from_bytes_no_includes(
         &config.plumbing().to_bstring(),

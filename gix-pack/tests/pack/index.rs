@@ -691,3 +691,198 @@ fn iter() -> gix_testtools::TestResult {
     }
     Ok(())
 }
+
+/// Fixture indices have only a few objects per fan-out bucket, so these indices are created in memory
+/// to have lookups predict the position of objects in large buckets.
+mod large_buckets {
+    use std::cmp::Ordering;
+
+    use gix_hash::{Kind, ObjectId, Prefix};
+    use gix_pack::index;
+
+    /// Return an id of `first_byte`, the four bytes of `key` that positions are predicted from, and `tail`.
+    fn id(object_hash: Kind, first_byte: u8, key: u32, tail: u64) -> ObjectId {
+        let mut bytes = [0; 32];
+        bytes[0] = first_byte;
+        bytes[1..5].copy_from_slice(&key.to_be_bytes());
+        bytes[5..13].copy_from_slice(&tail.to_be_bytes());
+        ObjectId::from_bytes_or_panic(&bytes[..object_hash.len_in_bytes()])
+    }
+
+    /// Return a V1 and a V2 index of `ids` in the given order, which has to be sorted for lookups to work.
+    fn indices(ids: &[ObjectId], object_hash: Kind) -> gix_testtools::TestResult<[index::File<Vec<u8>>; 2]> {
+        let fan: Vec<u8> = (0..=u8::MAX)
+            .flat_map(|first_byte| {
+                let count = ids.iter().filter(|id| id.first_byte() <= first_byte).count();
+                (count as u32).to_be_bytes()
+            })
+            .collect();
+        let offsets = || (0..ids.len() as u32).map(u32::to_be_bytes);
+        let checksums = vec![0; 2 * object_hash.len_in_bytes()];
+
+        let mut v1 = fan.clone();
+        for (offset, id) in offsets().zip(ids) {
+            v1.extend(offset);
+            v1.extend_from_slice(id.as_slice());
+        }
+        v1.extend(&checksums);
+
+        let mut v2 = b"\xfftOc\0\0\0\x02".to_vec();
+        v2.extend(fan);
+        v2.extend(ids.iter().flat_map(ObjectId::as_slice));
+        v2.extend(vec![0; 4 * ids.len()]);
+        v2.extend(offsets().flatten());
+        v2.extend(&checksums);
+
+        let open = |data| index::File::from_data(data, "in-memory.idx".into(), object_hash);
+        Ok([open(v1)?, open(v2)?])
+    }
+
+    /// Assert that `file` finds the same objects by `prefix` as a bisection of the sorted `ids` does.
+    fn assert_lookup_prefix(file: &index::File<Vec<u8>>, ids: &[ObjectId], prefix: Prefix) {
+        let start = ids.partition_point(|id| prefix.cmp_oid(id) == Ordering::Greater) as u32;
+        let end = ids.partition_point(|id| prefix.cmp_oid(id) != Ordering::Less) as u32;
+        let (expected, expected_candidates) = match end - start {
+            0 => (None, 0..0),
+            1 => (Some(Ok(start)), start..end),
+            _ => (Some(Err(())), start..end),
+        };
+
+        assert_eq!(
+            file.lookup_prefix(prefix, None),
+            expected,
+            "{prefix} without candidates"
+        );
+        let mut candidates = u32::MAX..u32::MAX;
+        assert_eq!(
+            file.lookup_prefix(prefix, Some(&mut candidates)),
+            expected,
+            "{prefix} with candidates"
+        );
+        assert_eq!(candidates, expected_candidates, "{prefix} matches these objects");
+    }
+
+    /// Assert that V1 and V2 indices find all of `ids`, also by prefix, and nothing else.
+    fn assert_lookups(mut ids: Vec<ObjectId>, object_hash: Kind) -> gix_testtools::TestResult {
+        ids.sort();
+        for file in indices(&ids, object_hash)? {
+            for (idx, id) in ids.iter().enumerate() {
+                assert_eq!(file.lookup(id), Some(idx as u32), "{id} is found where it is stored");
+
+                // It's next to `id`, but has a different key and isn't in the index as only it has a last byte.
+                let mut absent = *id;
+                absent.as_mut_slice()[4] ^= 1;
+                absent.as_mut_slice()[object_hash.len_in_bytes() - 1] = 1;
+                assert_eq!(file.lookup(absent), None, "{absent} isn't in the index");
+
+                for hex_len in [4, 7, 8, 15, 16, 17, 24, 25, object_hash.len_in_hex()] {
+                    assert_lookup_prefix(&file, &ids, Prefix::new(id, hex_len)?);
+                    assert_lookup_prefix(&file, &ids, Prefix::new(&absent, hex_len)?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn uniformly_distributed_ids() -> gix_testtools::TestResult {
+        for object_hash in [Kind::Sha1, Kind::Sha256] {
+            let mut state = 0x9e3779b97f4a7c15_u64;
+            let mut random = || {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                state >> 32
+            };
+            // The last bucket is the large one to see that lookups stay within the index.
+            let mut ids: Vec<_> = (0..2000)
+                .map(|_| id(object_hash, 0xff, random() as u32, random() << 32 | random()))
+                .collect();
+            ids.extend([0, u32::MAX].map(|key| id(object_hash, 0xff, key, 0)));
+            ids.extend([0x00, 0xf0, 0xfe].map(|first_byte| id(object_hash, first_byte, random() as u32, 0)));
+            assert_lookups(ids.clone(), object_hash)?;
+
+            // Prefixes without a complete first byte are only looked up in the bucket they'd have if padded with zero.
+            ids.sort();
+            for file in indices(&ids, object_hash)? {
+                assert_lookup_prefix(&file, &ids, ids[0].to_prefix(0..0));
+                for short_hex in ["f", "ff", "ff8"] {
+                    assert_lookup_prefix(&file, &ids, Prefix::from_hex_nonempty(short_hex)?);
+                }
+
+                let other_hash_id = match object_hash {
+                    Kind::Sha1 => id(Kind::Sha256, 0xff, 0, 0),
+                    _ => id(Kind::Sha1, 0xff, 0, 0),
+                };
+                assert_eq!(
+                    file.lookup(other_hash_id),
+                    None,
+                    "ids of another hash aren't found even if they are a prefix or an extension of one that is"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prefix_lookup_ignores_bytes_beyond_the_prefix() -> gix_testtools::TestResult {
+        let id = id(Kind::Sha1, 0xff, 0x1230_5678, 0);
+        for file in indices(&[id], id.kind())? {
+            for hex_len in [4, 5] {
+                // Deserialized prefixes need not have zeroes in the unused bytes of the object id.
+                let prefix = serde_json::from_value(serde_json::json!({ "bytes": id, "hex_len": hex_len }))?;
+                assert_lookup_prefix(&file, &[id], prefix);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn clustered_ids() -> gix_testtools::TestResult {
+        for object_hash in [Kind::Sha1, Kind::Sha256] {
+            let same_key = (0..300).map(|tail| id(object_hash, 0x10, 0x1234_5678, tail));
+            let same_first_16_hex_chars = (0..16).map(|nibble| id(object_hash, 0x20, 0x1234_5678, nibble << 36));
+            let low_keys_with_outlier =
+                (0..300)
+                    .map(|key| id(object_hash, 0x30, key, 0))
+                    .chain([id(object_hash, 0x30, u32::MAX, 0)]);
+            let high_keys_with_outlier =
+                (0..300)
+                    .map(|key| id(object_hash, 0x40, u32::MAX - key, 0))
+                    .chain([id(object_hash, 0x40, 0, 0)]);
+            assert_lookups(
+                same_key
+                    .chain(same_first_16_hex_chars)
+                    .chain(low_keys_with_outlier)
+                    .chain(high_keys_with_outlier)
+                    .collect(),
+                object_hash,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsorted_ids_do_not_panic_or_loop_forever() -> gix_testtools::TestResult {
+        let object_hash = Kind::Sha1;
+        // Buckets hold ids with any of these first bytes, whose keys thus don't match their order either.
+        let ids: Vec<_> = (0..1000u32)
+            .map(|n| {
+                id(
+                    object_hash,
+                    [0x10, 0x42, 0x90][n as usize % 3],
+                    n.wrapping_mul(0x9e37_79b9),
+                    0,
+                )
+            })
+            .collect();
+        for file in indices(&ids, object_hash)? {
+            for id in &ids {
+                // Corrupt indices may or may not find objects.
+                file.lookup(id);
+                file.lookup_prefix(Prefix::new(id, 7)?, Some(&mut (0..0)));
+            }
+        }
+        Ok(())
+    }
+}

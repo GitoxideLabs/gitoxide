@@ -1107,13 +1107,31 @@ pub fn main() -> Result<()> {
                 svg,
                 limit,
                 long_hashes,
+                all,
+                objects,
             } => prepare_and_run(
                 "revision-list",
-                auto_verbose,
+                // The progress renderer buffers stdout, which can be large in object mode.
+                auto_verbose && !objects,
                 core::repository::revision::list::PROGRESS_RANGE,
                 move |progress, out, _err| {
+                    use gix::config::tree::{Core, gitoxide};
+
+                    let mut repo = repository(Mode::Lenient)?;
+                    let config = repo.config_snapshot();
+                    if [
+                        Core::DELTA_BASE_CACHE_LIMIT,
+                        gitoxide::Core::DEFAULT_PACK_CACHE_MEMORY_LIMIT,
+                    ]
+                    .into_iter()
+                    .all(|key| config.string_implicit(key).is_none())
+                    {
+                        let mut config = repo.config_snapshot_mut();
+                        config.append_config(["core.deltaBaseCacheLimit=4m"], gix::config::Source::Api)?;
+                        config.commit()?;
+                    }
                     core::repository::revision::list(
-                        repository(Mode::Lenient)?,
+                        repo,
                         progress,
                         out,
                         core::repository::revision::list::Context {
@@ -1121,9 +1139,12 @@ pub fn main() -> Result<()> {
                             spec,
                             format,
                             long_hashes,
-                            text: svg.map_or(core::repository::revision::list::Format::Text, |path| {
-                                core::repository::revision::list::Format::Svg { path }
-                            }),
+                            all,
+                            text: match (objects, svg) {
+                                (true, _) => core::repository::revision::list::Format::Objects,
+                                (false, Some(path)) => core::repository::revision::list::Format::Svg { path },
+                                (false, None) => core::repository::revision::list::Format::Text,
+                            },
                         },
                     )
                 },

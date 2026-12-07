@@ -1,5 +1,6 @@
 use std::cmp::{Ordering, Reverse};
 
+use gix_commitgraph::{AncestryGeneration, GenerationOrder};
 use gix_error::{OptionExt, Result, ResultExt, message};
 use gix_hash::ObjectId;
 use gix_revwalk::graph;
@@ -23,8 +24,9 @@ use crate::{Graph, PriorityQueue, merge_base::Flags};
 ///
 /// For repeated calls, be sure to re-use `graph` as its content will be kept and reused for a great speed-up. The contained flags
 /// will automatically be cleared.
-/// With a commit-graph providing reliable generations, the walk stops once either side's non-stale
-/// frontier is exhausted and no merge-base candidates remain queued.
+/// With reliable commit-graph generations, the walk stops once either side's non-stale frontier is exhausted
+/// and no merge-base candidates remain queued. When ordering by topological levels, this requires computed
+/// levels in every commit-graph layer.
 /// When all candidates are outside the commit-graph, redundancy checks stop once only shared ancestry remains queued.
 pub fn merge_base(
     first: ObjectId,
@@ -37,13 +39,14 @@ pub fn merge_base(
         return Ok(Some(nonempty::NonEmpty::new(first)));
     }
 
-    graph.clear_commit_data(|f| *f = Flags::empty());
-    let bases = paint_down_to_common(first, others, None, false, graph)?;
+    graph.reset_commit_data(drop);
+    let order = graph.generation_order();
+    let bases = paint_down_to_common(first, others, PaintMode::MergeBases, graph, order)?;
 
     let mut bases = match bases.as_slice() {
         [] => return Ok(None),
-        [(base_commit_id, _)] => return Ok(Some(nonempty::NonEmpty::new(*base_commit_id))),
-        _ => remove_redundant(&bases, graph)?,
+        [base_commit_id] => return Ok(Some(nonempty::NonEmpty::new(*base_commit_id))),
+        _ => remove_redundant(&bases, graph, order)?,
     };
     bases.sort_by_key(|commit_id| Reverse(graph.get(commit_id).expect("merge bases were traversed").commit_time));
     Ok(nonempty::NonEmpty::from_vec(bases))
@@ -61,8 +64,12 @@ pub fn merge_base(
 /// For repeated calls, be sure to re-use `graph` as its content will be kept and reused for a great speed-up. The contained flags
 /// will automatically be cleared.
 /// With a commit-graph, there is no traversal if `descendant_commit_id` is in it but `ancestor_commit_id` isn't, or if
-/// both have nonzero, unsaturated generations and the one of `ancestor_commit_id` isn't lower. Otherwise, such a
-/// generation of `ancestor_commit_id` stops the walk once only commits with a lower generation remain.
+/// both have reliable generations and the one of `ancestor_commit_id` isn't lower. Otherwise, a reliable generation
+/// of `ancestor_commit_id` stops the walk once only commits with a lower generation remain.
+/// Like in Git, the walk uses corrected commit dates if all commit-graph layers provide them, and topological levels
+/// otherwise. Nonzero, unsaturated topological levels can still rule out commits when corrected dates cannot, but
+/// only if all layers have computed topological levels.
+/// Once the walk finds `ancestor_commit_id` among a commit's parents, it validates that full parent list before stopping.
 pub fn is_ancestor(
     ancestor_commit_id: ObjectId,
     descendant_commit_id: ObjectId,
@@ -78,20 +85,30 @@ pub fn is_ancestor(
     }
     insert_input_commits(ancestor_commit_id, &[descendant_commit_id], graph)?;
 
-    let ancestor = GenThenTime::from(graph.get(&ancestor_commit_id).expect("input commits were inserted"));
-    let descendant = GenThenTime::from(graph.get(&descendant_commit_id).expect("input commits were inserted"));
-    // A commit-graph contains all ancestors of its commits, and parents have lower generations than their children.
-    if (ancestor.is_outside_commit_graph() && !descendant.is_outside_commit_graph())
-        || (ancestor.has_reliable_generation()
-            && descendant.has_reliable_generation()
-            && ancestor.generation >= descendant.generation)
+    let order = graph.generation_order();
+    let ancestor_commit = graph.get(&ancestor_commit_id).expect("input commits were inserted");
+    let descendant_commit = graph.get(&descendant_commit_id).expect("input commits were inserted");
+    // A commit-graph contains all ancestors of its commits regardless of generation availability.
+    if (ancestor_commit.generation.is_none() && descendant_commit.generation.is_some())
+        || [order, order.topological()].into_iter().any(|order| {
+            compare_generations(
+                ancestor_commit.ancestry_generation(order),
+                descendant_commit.ancestry_generation(order),
+            )
+            .is_some_and(Ordering::is_ge)
+        })
     {
         return Ok(false);
     }
 
-    graph.clear_commit_data(|f| *f = Flags::empty());
-    let min_generation = ancestor.has_reliable_generation().then_some(ancestor.generation);
-    paint_down_to_common(ancestor_commit_id, &[descendant_commit_id], min_generation, true, graph)?;
+    graph.reset_commit_data(drop);
+    paint_down_to_common(
+        ancestor_commit_id,
+        &[descendant_commit_id],
+        PaintMode::Ancestor,
+        graph,
+        order,
+    )?;
     Ok(graph
         .get(&ancestor_commit_id)
         .expect("input commits were inserted")
@@ -118,26 +135,30 @@ pub(crate) fn insert_input_commits(
 /// That way, we return only the topologically most recent commits in `commits`.
 /// Called with multiple candidate commits.
 fn remove_redundant(
-    commits: &[(ObjectId, GenThenTime)],
+    commits: &[ObjectId],
     graph: &mut Graph<'_, '_, graph::Commit<Flags>>,
+    order: GenerationOrder,
 ) -> Result<Vec<ObjectId>> {
     let _span = gix_trace::detail!("gix_revision::remove_redundant()", num_commits = %commits.len());
-    if commits.iter().all(|(_, info)| info.is_outside_commit_graph()) {
-        return remove_redundant_without_generations(commits, graph);
+    if commits
+        .iter()
+        .all(|id| graph.get(id).expect("previously added").generation.is_none())
+    {
+        return remove_redundant_without_generations(commits, graph, order);
     }
 
-    graph.clear_commit_data(|f| *f = Flags::empty());
-    let sorted_commits = {
-        let mut v = commits.to_vec();
-        v.sort_by_key(|a| a.1);
-        v
-    };
-    let mut min_gen_pos = 0;
-    let mut min_gen = sorted_commits[min_gen_pos].1.generation;
-
+    graph.reset_commit_data(drop);
+    let mut sorted_bounds = Vec::new();
     let mut walk_start = Vec::with_capacity(commits.len());
-    for (id, _) in commits {
+    let mut can_prune = order.allows_cutoffs();
+    for id in commits {
         let commit = graph.get_mut(id).expect("previously added");
+        if can_prune {
+            let bound = commit.ancestry_generation(order);
+            // Only an outside candidate can safely sort last without a generation bound.
+            can_prune = bound.is_some() || commit.generation.is_none();
+            sorted_bounds.push(((generation_priority(commit, order), commit.commit_time), *id, bound));
+        }
         commit.data |= Flags::RESULT;
         for parent_id in commit.parents.clone() {
             graph
@@ -145,49 +166,59 @@ fn remove_redundant(
                     // prevent double-addition
                     if !parent.data.contains(Flags::STALE) {
                         parent.data |= Flags::STALE;
-                        walk_start.push((parent_id, GenThenTime::from(&*parent)));
+                        walk_start.push(((generation_priority(parent, order), parent.commit_time), parent_id));
                     }
                 })
                 .or_raise(|| message("could not insert parent commit into graph"))?;
         }
     }
-    walk_start.sort_by_key(|a| a.0);
+    if can_prune {
+        sorted_bounds.sort_by_key(|&(priority, _, _)| priority);
+    } else {
+        sorted_bounds.clear();
+    }
+    let mut lower_bounds = sorted_bounds.into_iter().peekable();
+    walk_start.sort_by_key(|&(priority, _)| priority);
     // allow walking everything at first.
     walk_start
-        .iter_mut()
-        .for_each(|(id, _)| graph.get_mut(id).expect("added previously").data.remove(Flags::STALE));
+        .iter()
+        .for_each(|(_, id)| graph.get_mut(id).expect("added previously").data.remove(Flags::STALE));
     let mut count_still_independent = commits.len();
 
     let mut stack = Vec::new();
-    while let Some((commit_id, commit_info)) = walk_start.pop().filter(|_| count_still_independent > 1) {
+    while let Some((_, commit_id)) = walk_start.pop().filter(|_| count_still_independent > 1) {
         stack.clear();
         graph.get_mut(&commit_id).expect("added").data |= Flags::STALE;
-        stack.push((commit_id, commit_info, 0));
+        stack.push((commit_id, 0));
 
-        while let Some((commit_id, commit_info, next_parent)) = stack.last_mut() {
+        while let Some((commit_id, next_parent)) = stack.last_mut() {
             let commit = graph.get_mut(commit_id).expect("all commits have been added");
             let parent_id = commit.parents.get(*next_parent).copied();
+            let in_commit_graph = commit.generation.is_some();
+            let generation = if can_prune {
+                commit.ancestry_generation(order)
+            } else {
+                None
+            };
             if commit.data.contains(Flags::RESULT) {
                 commit.data.remove(Flags::RESULT);
                 count_still_independent -= 1;
                 if count_still_independent <= 1 {
                     break;
                 }
-                if *commit_id == sorted_commits[min_gen_pos].0 {
-                    while min_gen_pos < commits.len() - 1
-                        && graph
-                            .get(&sorted_commits[min_gen_pos].0)
-                            .expect("already added")
-                            .data
-                            .contains(Flags::STALE)
-                    {
-                        min_gen_pos += 1;
-                    }
-                    min_gen = sorted_commits[min_gen_pos].1.generation;
+                while lower_bounds
+                    .peek()
+                    .is_some_and(|(_, id, _)| graph.get(id).expect("already added").data.contains(Flags::STALE))
+                {
+                    lower_bounds.next();
                 }
             }
 
-            if commit_info.generation < min_gen {
+            if lower_bounds.peek().is_some_and(|&(_, _, bound)| match bound {
+                Some(_) => compare_generations(generation, bound).is_some_and(Ordering::is_lt),
+                // If the lowest candidate is outside the graph, all remaining candidates are outside it.
+                None => in_commit_graph,
+            }) {
                 stack.pop();
                 continue;
             }
@@ -202,7 +233,7 @@ fn remove_redundant(
                 .get_or_insert_full_commit(parent_id, |parent| {
                     if !parent.data.contains(Flags::STALE) {
                         parent.data |= Flags::STALE;
-                        stack.push((parent_id, GenThenTime::from(&*parent), 0));
+                        stack.push((parent_id, 0));
                     }
                 })
                 .or_raise(|| message("could not insert parent commit into graph"))?;
@@ -211,7 +242,7 @@ fn remove_redundant(
 
     Ok(commits
         .iter()
-        .filter_map(|(id, _info)| {
+        .filter_map(|id| {
             graph
                 .get(id)
                 .filter(|commit| !commit.data.contains(Flags::STALE))
@@ -221,12 +252,13 @@ fn remove_redundant(
 }
 
 fn remove_redundant_without_generations(
-    commits: &[(ObjectId, GenThenTime)],
+    commits: &[ObjectId],
     graph: &mut Graph<'_, '_, graph::Commit<Flags>>,
+    order: GenerationOrder,
 ) -> Result<Vec<ObjectId>> {
-    let mut independent: Vec<_> = commits.iter().map(|&(commit_id, _)| commit_id).collect();
+    let mut independent = commits.to_vec();
     let mut others = Vec::with_capacity(commits.len() - 1);
-    for &(commit_id, _) in commits {
+    for &commit_id in commits {
         if independent.len() <= 1 {
             break;
         }
@@ -235,9 +267,8 @@ fn remove_redundant_without_generations(
         }
         others.clear();
         others.extend(independent.iter().copied().filter(|&other_id| other_id != commit_id));
-        graph.clear_commit_data(|flags| *flags = Flags::empty());
-        // Commits in the commit-graph cannot reach candidates that are outside it.
-        paint_down_to_common(commit_id, &others, Some(graph::Generation::INFINITY), false, graph)?;
+        graph.reset_commit_data(drop);
+        paint_down_to_common(commit_id, &others, PaintMode::UncachedBases, graph, order)?;
         independent.retain(|id| {
             let opposite_color = if *id == commit_id {
                 Flags::COMMIT2
@@ -255,26 +286,16 @@ fn remove_redundant_without_generations(
 }
 
 struct PaintQueue {
-    queue: PriorityQueue<(PaintPriority, gix_date::SecondsSinceUnixEpoch, Reverse<usize>), ObjectId>,
-    order: PaintOrder,
+    queue: PriorityQueue<(u64, gix_date::SecondsSinceUnixEpoch, Reverse<usize>), ObjectId>,
+    order: GenerationOrder,
     /// Git visits equal-priority commits in insertion order.
     next_sequence: usize,
     /// Non-stale queued commits carrying each color. Candidates count toward both sides, keeping the walk alive
     /// until they have been recorded, even if no exclusively colored commits remain on one side.
     non_stale: [usize; 2],
-}
-
-/// Each queue uses one variant, chosen by its `PaintOrder`, so only priorities of the same kind are compared.
-#[derive(Eq, Ord, PartialEq, PartialOrd)]
-enum PaintPriority {
-    CorrectedCommitDate(u64),
-    TopologicalGeneration(graph::Generation),
-}
-
-enum PaintOrder {
-    CorrectedCommitDate,
-    /// Ancestor queries can stop below a topological generation, so must visit that generation first.
-    TopologicalGeneration,
+    /// True if the graph cannot guarantee generation ordering, or if we have visited a cached commit
+    /// whose generation is unreliable and whose ancestors may have been visited already.
+    is_unordered: bool,
 }
 
 impl PaintQueue {
@@ -297,16 +318,14 @@ impl PaintQueue {
         if commit.data.contains(Flags::ENQUEUED) {
             self.update_counts(commit.data, false);
         } else {
-            let priority = match self.order {
-                PaintOrder::CorrectedCommitDate => PaintPriority::CorrectedCommitDate(
-                    commit.corrected_commit_date.map_or(u64::MAX, std::num::NonZeroU64::get),
+            self.queue.insert(
+                (
+                    generation_priority(commit, self.order),
+                    commit.commit_time,
+                    Reverse(self.next_sequence),
                 ),
-                PaintOrder::TopologicalGeneration => {
-                    PaintPriority::TopologicalGeneration(commit.generation.unwrap_or(graph::Generation::INFINITY))
-                }
-            };
-            self.queue
-                .insert((priority, commit.commit_time, Reverse(self.next_sequence)), commit_id);
+                commit_id,
+            );
             self.next_sequence += 1;
             commit.data |= Flags::ENQUEUED;
         }
@@ -314,51 +333,53 @@ impl PaintQueue {
         self.update_counts(commit.data, true);
     }
 
-    fn pop(&mut self, graph: &mut Graph<'_, '_, graph::Commit<Flags>>) -> Option<(GenThenTime, ObjectId)> {
-        let (_, commit_id) = self.queue.pop()?;
+    fn pop(&mut self, graph: &mut Graph<'_, '_, graph::Commit<Flags>>) -> Option<ObjectId> {
+        let ((priority, _, _), commit_id) = self.queue.pop()?;
         let commit = graph.get_mut(&commit_id).expect("everything queued is in graph");
-        let info = GenThenTime::from(&*commit);
+        let reliable = self.order.is_reliable_priority(priority);
         // Keep this commit counted until after the exit check so the last pending candidate is processed.
         // Side exhaustion is only final when children are visited before parents.
-        let topologically_ordered = match self.order {
-            PaintOrder::CorrectedCommitDate => commit.corrected_commit_date.is_some_and(|date| date.get() < u64::MAX),
-            PaintOrder::TopologicalGeneration => info.has_reliable_generation(),
-        };
-        if self.non_stale == [0, 0] || (topologically_ordered && self.non_stale.contains(&0)) {
+        self.is_unordered |= !reliable && commit.generation.is_some();
+        if self.non_stale == [0, 0] || (!self.is_unordered && reliable && self.non_stale.contains(&0)) {
             return None;
         }
         commit.data.remove(Flags::ENQUEUED);
         self.update_counts(commit.data, false);
-        Some((info, commit_id))
+        Some(commit_id)
     }
 }
 
+enum PaintMode {
+    MergeBases,
+    Ancestor,
+    UncachedBases,
+}
+
 /// Paint the histories of `first` and `others` in their own color and return the merge-base candidates found on the way.
-/// With `min_generation`, stop once only commits with a lower reliable generation remain, as these can't reach a commit
-/// of that generation. The returned candidates are incomplete then.
+/// In ancestor mode, skip commits with a lower reliable generation than `first`. The parents of each processed
+/// commit must exist. If one is `first` and was reached from the `others`, stop after checking the full parent list.
+/// The returned candidates are incomplete then.
 fn paint_down_to_common(
     first: ObjectId,
     others: &[ObjectId],
-    min_generation: Option<graph::Generation>,
-    require_parents: bool,
+    mode: PaintMode,
     graph: &mut Graph<'_, '_, graph::Commit<Flags>>,
-) -> Result<Vec<(ObjectId, GenThenTime)>> {
+    order: GenerationOrder,
+) -> Result<Vec<ObjectId>> {
+    let is_ancestor_query = matches!(mode, PaintMode::Ancestor);
+    let topological_order = order.topological();
     let mut queue = PaintQueue {
         queue: PriorityQueue::new(),
-        order: if min_generation.is_none()
-            && graph
-                .commit_graph()
-                .is_some_and(gix_commitgraph::Graph::corrected_commit_dates_available)
-        {
-            PaintOrder::CorrectedCommitDate
-        } else {
-            PaintOrder::TopologicalGeneration
-        },
+        order,
         next_sequence: 0,
         non_stale: [0; 2],
+        is_unordered: !order.allows_cutoffs(),
     };
+    let mut first_generations = None;
     graph
         .get_or_insert_full_commit(first, |commit| {
+            first_generations =
+                is_ancestor_query.then(|| [order, topological_order].map(|order| commit.ancestry_generation(order)));
             queue.insert(first, commit, Flags::COMMIT1);
         })
         .or_raise(|| message("could not insert commit into graph"))?;
@@ -372,23 +393,35 @@ fn paint_down_to_common(
     }
 
     let mut out = Vec::new();
-    while let Some((info, commit_id)) = queue.pop(graph) {
-        if let Some(min_generation) = min_generation
-            && info.has_reliable_generation()
-            && info.generation < min_generation
-        {
-            break;
-        }
+    while let Some(commit_id) = queue.pop(graph) {
         let commit = graph.get_mut(&commit_id).expect("everything queued is in graph");
+        // Commits in the commit-graph cannot reach candidates that are outside it.
+        if matches!(mode, PaintMode::UncachedBases) && commit.generation.is_some() {
+            continue;
+        }
+        if let Some([first, first_topological]) = first_generations {
+            // The walk is ordered by generation, so no remaining commit can reach `first` either.
+            if compare_generations(commit.ancestry_generation(order), first).is_some_and(Ordering::is_lt) {
+                break;
+            }
+            // The queue isn't sorted by this secondary measure, so skip only this commit.
+            if order.uses_corrected_commit_dates()
+                && compare_generations(commit.ancestry_generation(topological_order), first_topological)
+                    .is_some_and(Ordering::is_lt)
+            {
+                continue;
+            }
+        }
         let mut flags_without_result = commit.data & (Flags::COMMIT1 | Flags::COMMIT2 | Flags::STALE);
         if flags_without_result == (Flags::COMMIT1 | Flags::COMMIT2) {
             if !commit.data.contains(Flags::RESULT) {
                 commit.data |= Flags::RESULT;
-                out.push((commit_id, info));
+                out.push(commit_id);
             }
             flags_without_result |= Flags::STALE;
         }
 
+        let mut found_ancestor = false;
         for parent_id in commit.parents.clone() {
             let parent = graph
                 .get_or_insert_full_commit(parent_id, |parent| {
@@ -397,63 +430,34 @@ fn paint_down_to_common(
                     }
                 })
                 .or_raise(|| message("could not insert parent commit into graph"))?;
-            if require_parents {
+            if is_ancestor_query {
                 parent.ok_or_raise(|| {
                     message!("Parent commit {parent_id} could not be found for ancestry traversal").not_found()
                 })?;
+                found_ancestor |= parent_id == first && flags_without_result.contains(Flags::COMMIT2);
             }
+        }
+        if found_ancestor {
+            break;
         }
     }
 
     Ok(out)
 }
 
-// TODO(ST): Should this type be used for `describe` as well?
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct GenThenTime {
-    /// Uses [`graph::Generation::INFINITY`] for commits outside the commit-graph.
-    generation: graph::Generation,
-    time: gix_date::SecondsSinceUnixEpoch,
+/// Visit commits with missing priorities first, without treating that priority as ancestry evidence.
+pub(crate) fn generation_priority(commit: &graph::Commit<Flags>, order: GenerationOrder) -> u64 {
+    order
+        .priority(commit.generation, commit.corrected_commit_date)
+        .unwrap_or_else(|| {
+            if order.uses_corrected_commit_dates() {
+                u64::MAX
+            } else {
+                u64::from(graph::Generation::INFINITY.get())
+            }
+        })
 }
 
-impl From<&graph::Commit<Flags>> for GenThenTime {
-    fn from(commit: &graph::Commit<Flags>) -> Self {
-        GenThenTime {
-            generation: commit.generation.unwrap_or(graph::Generation::INFINITY),
-            time: commit.commit_time,
-        }
-    }
-}
-
-impl GenThenTime {
-    /// Return `true` if the commit has no generation as it isn't in a commit-graph.
-    pub(crate) fn is_outside_commit_graph(&self) -> bool {
-        self.generation == graph::Generation::INFINITY
-    }
-
-    /// Return `true` if the generation is from a commit-graph and neither zero nor saturated, as only then all parents
-    /// of the commit are known to have a lower generation.
-    pub(crate) fn has_reliable_generation(&self) -> bool {
-        self.generation.is_reliable()
-    }
-}
-
-impl Eq for GenThenTime {}
-
-impl PartialEq<Self> for GenThenTime {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-
-impl PartialOrd<Self> for GenThenTime {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for GenThenTime {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.generation.cmp(&other.generation).then(self.time.cmp(&other.time))
-    }
+fn compare_generations(lhs: Option<AncestryGeneration>, rhs: Option<AncestryGeneration>) -> Option<Ordering> {
+    lhs?.compare(rhs?)
 }

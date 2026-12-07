@@ -95,6 +95,10 @@ impl Recorder {
 }
 
 impl Visit for Recorder {
+    fn should_visit_entry(&mut self, _entry: &tree::EntryRef<'_>) -> bool {
+        true
+    }
+
     fn pop_back_tracked_path_and_set_current(&mut self) {
         if let Some(Location::Path) = self.location {
             self.path = self.path_deque.pop_back().unwrap_or_default();

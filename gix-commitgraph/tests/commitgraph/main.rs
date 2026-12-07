@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     hash::BuildHasher,
     io::{BufRead, Cursor},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use gix_commitgraph::{Graph, Position as GraphPosition};
@@ -118,14 +118,18 @@ pub fn graph_and_expected_named(
     let repo_dir = scripted_fixture_read_only(script_path)
         .expect("script succeeds all the time")
         .join(name);
-    let expected = inspect_refs(&repo_dir, refs);
+    graph_and_expected_at(&repo_dir, refs)
+}
+
+fn graph_and_expected_at(repo_dir: &Path, refs: &[&'static str]) -> (Graph, HashMap<String, RefInfo>) {
+    let expected = inspect_refs(repo_dir, refs);
     let cg = Graph::from_info_dir(
         &repo_dir.join(".git").join("objects").join("info"),
         gix_testtools::object_hash(),
     )
     .expect("graph present and valid");
     assert!(
-        cg.generation_numbers_available(),
+        cg.generation_order().topological().allows_cutoffs(),
         "Git computes generations in every layer of these fixtures"
     );
     let object_hash = cg.object_hash();
@@ -137,6 +141,12 @@ pub fn graph_and_expected_named(
     );
 
     (cg, expected)
+}
+
+fn fixture_with_corrected_dates(script: &str) -> TestResult<Option<PathBuf>> {
+    // Git 2.36 replaced GDAT and GDOV with GDA2 and GDO2.
+    gix_testtools::scripted_fixture_read_only_with_git_version(script, |version| version >= (2, 36, 0))
+        .map_err(Into::into)
 }
 
 pub struct RefInfo {
@@ -699,6 +709,32 @@ fn verification_errors_classify_data_not_uncomputed_generations() -> TestResult 
 }
 
 #[test]
+fn verification_rejects_corrected_dates_that_disagree_with_parents() -> TestResult {
+    let Some(repo) = fixture_with_corrected_dates("single_parent.sh")? else {
+        return Ok(());
+    };
+    let mut data = std::fs::read(repo.join(".git/objects/info/commit-graph"))?;
+    let file = mapped_file(&data, "commit-graph")?;
+    let child = file
+        .iter_commits()
+        .find(|commit| commit.generation().get() == 2)
+        .expect("the fixture has one child");
+    let offset = chunk_range(&data, *b"GDA2")?.start + child.position().0 as usize * 4;
+    let date_offset = u32::from_be_bytes(data[offset..offset + 4].try_into()?);
+    // Keep the date valid and strictly above its parent's, but break the recurrence by one.
+    data[offset..offset + 4].copy_from_slice(&(date_offset + 1).to_be_bytes());
+    update_checksum(&mut data)?;
+    let file = mapped_file(&data, "commit-graph")?;
+    file.verify_checksum()?;
+    let graph = Graph::new(vec![file])?;
+    let err = graph
+        .verify_integrity(|_| Ok::<_, Message>(()))
+        .expect_err("a monotonic date is not necessarily the correct date");
+    assert!(err.is_corrupted(), "an incorrect stored v2 date is corruption: {err}");
+    Ok(())
+}
+
+#[test]
 fn uncomputed_parent_generations_are_not_corruption() -> TestResult {
     let mut data = fixture_commit_graph_bytes("single_parent.sh")?;
     let hash_len = mapped_file(&data, "commit-graph")?.object_hash().len_in_bytes();
@@ -852,8 +888,8 @@ fn processor_errors_keep_their_classes_and_sources() -> TestResult {
 }
 
 fn fixture_commit_graph_bytes(script: &str) -> TestResult<Vec<u8>> {
-    let repo = gix_testtools::scripted_fixture_writable(script)?;
-    Ok(std::fs::read(repo.path().join(".git/objects/info/commit-graph"))?)
+    let repo = scripted_fixture_read_only(script)?;
+    Ok(std::fs::read(repo.join(".git/objects/info/commit-graph"))?)
 }
 
 fn mapped_file(data: &[u8], name: &str) -> Result<gix_commitgraph::File> {

@@ -1,16 +1,14 @@
 use gix_error::Result;
 use std::collections::HashSet;
 
-use gix_commitgraph::Generation;
-use gix_error::OptionExt;
 use gix_hash::{ObjectId, oid};
-use gix_revwalk::{PriorityQueue, graph::IdMap};
+use gix_revwalk::PriorityQueue;
 
 use crate::commit::{
-    Info, Parents, Topo, find,
+    Parents, Topo,
     topo::{
-        Sorting, WalkFlags,
-        iter::{gen_and_commit_time, is_selected},
+        CommitIdx, Sorting, WalkFlags,
+        iter::{intern, is_selected},
     },
 };
 
@@ -116,6 +114,9 @@ where
     }
 
     /// Set or unset the `commit_graph` to use for the iteration.
+    ///
+    /// Like in Git, its corrected commit dates limit how much history is visited before yielding commits
+    /// if all of its layers have them, with topological generations doing so otherwise.
     pub fn with_commit_graph(mut self, commit_graph: Option<gix_commitgraph::Graph>) -> Self {
         self.commit_graph = commit_graph;
         self
@@ -128,123 +129,152 @@ where
     /// extreme clock skew can leave hidden ancestors beyond the stopping point.
     /// With a commit graph containing an uncomputed-generation layer, this explores all reachable
     /// history and computes indegrees before yielding, while still using the graph for lookups.
+    /// An unreadable graph parent edge restarts the walk from the object database and skips commits already yielded.
     pub fn build(self) -> Result<Topo<Find, Predicate>> {
         let mut w = Topo {
+            odb_first_parent_only: matches!(self.parents, Parents::First)
+                && (self.commit_graph.is_none() || self.ends.is_empty()),
             commit_graph: self.commit_graph,
+            graph_commits: Vec::new(),
+            graph_roots: None,
             find: self.find,
             predicate: self.predicate,
-            indegrees: IdMap::default(),
-            states: IdMap::default(),
+            commits: Vec::new(),
+            commit_idx_by_id: Default::default(),
+            parents_pool: Vec::new(),
             explore_queue: PriorityQueue::new(),
             indegree_queue: PriorityQueue::new(),
             topo_queue: super::iter::Queue::new(self.sorting),
             parents: self.parents,
-            min_gen: Generation::INFINITY,
+            min_gen: u64::MAX,
             buf: vec![],
         };
-        let mut tips = self.tips;
-        tips.retain(|id| is_selected(&mut w.states, &mut w.predicate, id));
-
-        // Initial flags for the states of the tips and ends. All of them are
-        // seen and added to the explore and indegree queues. The ends are by
-        // definition (?) uninteresting and bottom.
-        let tip_flags = WalkFlags::Seen | WalkFlags::Explored | WalkFlags::InDegree;
-        let end_flags = tip_flags | WalkFlags::Uninteresting | WalkFlags::Bottom;
-
-        for (id, flags) in tips
-            .iter()
-            .map(|id| (id, tip_flags))
-            .chain(self.ends.iter().map(|id| (id, end_flags)))
-        {
-            *w.indegrees.entry(*id).or_default() = 1;
-            let commit = find(w.commit_graph.as_ref(), &w.find, id, &mut w.buf)?;
-            let (generation, time) = gen_and_commit_time(commit)?;
-
-            if generation < w.min_gen {
-                w.min_gen = generation;
+        let mut tips = Vec::new();
+        for tip_id in &self.tips {
+            let idx = intern(&mut w.commits, &mut w.commit_idx_by_id, tip_id)?;
+            if is_selected(&mut w.commits, &mut w.predicate, idx) {
+                tips.push(idx);
             }
+        }
+        let ends: Vec<_> = self
+            .ends
+            .iter()
+            .map(|end_id| intern(&mut w.commits, &mut w.commit_idx_by_id, end_id))
+            .collect::<Result<_>>()?;
+        let had_graph = w.commit_graph.is_some();
+        if let Err(err) = w.initialize(&tips, &ends) {
+            if !had_graph || w.commit_graph.is_some() {
+                return Err(err);
+            }
+            w.restart_without_graph(&tips, &ends)?;
+        }
+        if w.commit_graph.is_some() {
+            w.graph_roots = Some((tips, ends));
+        }
+        Ok(w)
+    }
+}
 
-            w.states.entry(*id).or_insert(WalkFlags::empty()).insert(flags);
-            w.explore_queue.insert((generation, time), *id);
-            w.indegree_queue.insert((generation, time), *id);
+impl<Find, Predicate> Topo<Find, Predicate>
+where
+    Find: gix_object::Find,
+    Predicate: FnMut(&oid) -> bool,
+{
+    pub(super) fn restart_without_graph(&mut self, tips: &[CommitIdx], ends: &[CommitIdx]) -> Result {
+        // Queues, indegrees and hidden flags may have been computed from graph edges.
+        // Keep predicate decisions and suppress commits returned before the fallback.
+        for commit in &mut self.commits {
+            commit.flags &= WalkFlags::Selected | WalkFlags::Rejected | WalkFlags::Yielded;
+            commit.parents_start = 0;
+            commit.parents_len = 0;
+        }
+        self.graph_commits = Vec::new();
+        self.parents_pool.clear();
+        self.explore_queue.clear();
+        self.indegree_queue.clear();
+        self.topo_queue.clear();
+        self.odb_first_parent_only = matches!(self.parents, Parents::First);
+        self.min_gen = u64::MAX;
+        self.initialize(tips, ends)
+    }
+
+    fn initialize(&mut self, tips: &[CommitIdx], ends: &[CommitIdx]) -> Result {
+        // Both tips and ends start in the explore and indegree queues.
+        let tip_flags = WalkFlags::Explored | WalkFlags::InDegree | WalkFlags::HasIndegree;
+        let end_flags = tip_flags | WalkFlags::Uninteresting;
+
+        for (idx, flags) in tips
+            .iter()
+            .map(|idx| (*idx, tip_flags))
+            .chain(ends.iter().map(|idx| (*idx, end_flags)))
+        {
+            self.load(idx)?;
+            let priority = self.priority(idx);
+            let commit = &mut self.commits[idx.index()];
+            commit.indegree = 1;
+            commit.flags |= flags;
+
+            self.min_gen = self.min_gen.min(priority);
+            self.explore_queue.insert(priority, idx);
+            self.indegree_queue.insert(priority, idx);
         }
 
-        if w.commit_graph.is_none() && !self.ends.is_empty() {
-            let mut sorted_tips = tips.clone();
+        if self.commit_graph.is_none() && !ends.is_empty() {
+            let mut sorted_tips: Vec<_> = tips.iter().map(|idx| self.commits[idx.index()].id).collect();
+            let end_ids: Vec<_> = ends.iter().map(|idx| self.commits[idx.index()].id).collect();
             sorted_tips.sort_unstable();
             let hidden = crate::commit::simple::compute_hidden_frontier(
                 &sorted_tips,
-                &self.ends,
-                &w.find,
+                &end_ids,
+                &self.find,
                 None,
-                w.parents,
-                |id| is_selected(&mut w.states, &mut w.predicate, id),
+                self.parents,
+                |id| {
+                    let idx = intern(&mut self.commits, &mut self.commit_idx_by_id, id)?;
+                    Ok(is_selected(&mut self.commits, &mut self.predicate, idx))
+                },
             )?;
             // Limit the range before computing indegrees, as Git does before sorting a limited walk.
-            for id in hidden.keys().chain(&self.ends) {
-                w.states
-                    .entry(*id)
-                    .or_insert(WalkFlags::Seen)
-                    .insert(WalkFlags::Uninteresting | WalkFlags::Pruned);
+            for id in hidden.keys().chain(&end_ids) {
+                let idx = intern(&mut self.commits, &mut self.commit_idx_by_id, id)?;
+                self.commits[idx.index()].flags |= WalkFlags::Uninteresting | WalkFlags::Pruned;
             }
         } else {
             // NOTE: Parents of the ends must also be marked uninteresting for some
             // reason. See handle_commit()
-            for id in &self.ends {
-                let parents = w.collect_all_parents(id)?;
-                for parent in parents {
-                    w.states
-                        .entry(parent.commit_id)
-                        .and_modify(|s| *s |= WalkFlags::Uninteresting)
-                        .or_insert(WalkFlags::Uninteresting | WalkFlags::Seen);
+            for &end_idx in ends {
+                self.load_parents(end_idx, false)?;
+                for pool_idx in self.commits[end_idx.index()].parents_range(false) {
+                    let parent_idx = self.parents_pool[pool_idx];
+                    self.load(parent_idx)?;
+                    self.commits[parent_idx.index()].flags |= WalkFlags::Uninteresting;
                 }
             }
         }
 
-        if w.commit_graph
+        if self
+            .commit_graph
             .as_ref()
-            .is_some_and(|graph| !graph.generation_numbers_available())
+            .is_some_and(|graph| !graph.generation_order().allows_cutoffs())
         {
             // An unseen zero-generation layer can lead back to higher generations. Settle all
             // hidden marks before counting indegrees, and disable depth limits for the whole walk.
-            w.min_gen = Generation::UNCOMPUTED;
-            w.explore_to_depth(w.min_gen)?;
+            self.min_gen = 0;
+            self.explore_to_depth(self.min_gen)?;
         }
-        w.compute_indegrees_to_depth(w.min_gen)?;
+        self.compute_indegrees_to_depth(self.min_gen)?;
 
         // NOTE: in Git the ends are also added to the topo_queue in addition to
         // the tips, but then in simplify_commit() Git is told to ignore it. For
         // now the tests pass.
-        for id in tips.iter() {
-            let i = w
-                .indegrees
-                .get(id)
-                .ok_or_raise(|| gix_error::corruption("Indegree information is missing"))?;
-
-            if *i != 1
-                || w.states
-                    .get(id)
-                    .is_some_and(|state| state.contains(WalkFlags::Uninteresting))
-            {
-                continue;
+        for &idx in tips {
+            let commit = &self.commits[idx.index()];
+            if commit.indegree == 1 && !commit.flags.contains(WalkFlags::Uninteresting) {
+                self.topo_queue.push(commit.commit_time, idx);
             }
-
-            let commit = find(w.commit_graph.as_ref(), &w.find, id, &mut w.buf)?;
-            let (generation, time) = gen_and_commit_time(commit)?;
-            let parent_ids = w.collect_parent_ids(id)?;
-
-            w.topo_queue.push(
-                time,
-                Info {
-                    id: *id,
-                    parent_ids,
-                    generation: (generation != Generation::INFINITY).then_some(generation),
-                    commit_time: Some(time),
-                },
-            );
         }
 
-        w.topo_queue.initial_sort();
-        Ok(w)
+        self.topo_queue.initial_sort();
+        Ok(())
     }
 }

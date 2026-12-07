@@ -254,6 +254,9 @@ mod breadthfirst {
     fn delegate_cancellation_is_classified() -> gix_testtools::TestResult {
         struct Cancel;
         impl tree::Visit for Cancel {
+            fn should_visit_entry(&mut self, _entry: &gix_object::tree::EntryRef<'_>) -> bool {
+                true
+            }
             fn pop_back_tracked_path_and_set_current(&mut self) {}
             fn pop_front_tracked_path_and_set_current(&mut self) {}
             fn push_back_tracked_path_component(&mut self, _component: &gix_object::bstr::BStr) {}

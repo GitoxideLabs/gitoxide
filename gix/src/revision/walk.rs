@@ -98,12 +98,15 @@ pub struct Info<'repo> {
     /// All parent ids we have encountered. Note that these will be at most one if [`Parents::First`][gix_traverse::commit::Parents::First] is enabled.
     /// Shallow boundary commits have no traversal parents, even though [`Self::object()`] retains their stored parents.
     pub parent_ids: gix_traverse::commit::ParentIds,
-    /// The generation number if this commit was read from a commit-graph.
+    /// The raw v1 topological generation if this commit was read from a commit-graph.
+    ///
+    /// It may be uncomputed or capped. Use [`Self::ancestry_generation()`] for ancestry comparisons.
     pub generation: Option<gix_revwalk::graph::Generation>,
     /// The time at which the commit was created. It will only be `Some(_)` if the chosen traversal was
     /// taking dates into consideration.
     pub commit_time: Option<gix_date::SecondsSinceUnixEpoch>,
 
+    ancestry_generation: Option<gix_commitgraph::AncestryGeneration>,
     repo: &'repo Repository,
 }
 
@@ -135,21 +138,55 @@ impl<'repo> Info<'repo> {
     pub fn commit_time(&self) -> gix_date::SecondsSinceUnixEpoch {
         self.commit_time.expect("traversal involving date caused it to be set")
     }
+
+    /// Return the raw v1 topological generation, including uncomputed and capped values.
+    /// Returns `None` if the commit was read from the object database.
+    pub fn generation(&self) -> Option<gix_revwalk::graph::Generation> {
+        self.generation
+    }
+
+    /// Return the ancestry key selected by the commit-graph used for this walk.
+    ///
+    /// The key uses v2 corrected dates if every graph layer has them. Otherwise, it uses a v1
+    /// topological level only if the graph and the level are eligible for ancestry comparisons.
+    /// Returns `None` for commits read from the object database or graph entries without a usable key.
+    /// When v2 is selected, corrupt corrected dates cause traversal errors rather than a per-entry fallback to v1.
+    ///
+    /// Only [compare](gix_commitgraph::AncestryGeneration::compare) keys from the same valid
+    /// commit-graph context. A commit with a lower key cannot reach one with a higher key, but
+    /// a higher key does not prove ancestry.
+    pub fn ancestry_generation(&self) -> Option<gix_commitgraph::AncestryGeneration> {
+        self.ancestry_generation
+    }
+
+    /// Return the v2 corrected commit date if the ancestry key uses that measure.
+    /// This graph-derived value may differ from the original committer timestamp.
+    pub fn corrected_commit_date(&self) -> Option<gix_commitgraph::CorrectedCommitDate> {
+        self.ancestry_generation()
+            .and_then(gix_commitgraph::AncestryGeneration::corrected_commit_date)
+    }
+
+    /// Return whether the commit was read from a commit-graph, even if it lacks a usable ancestry key.
+    pub fn is_commit_graph_backed(&self) -> bool {
+        self.generation().is_some()
+    }
 }
 
 /// Initialization and detachment
 impl<'repo> Info<'repo> {
     /// Create a new instance that represents `info`, but is attached to `repo` as well.
+    /// The ancestry key retains its original commit-graph context.
     pub fn new(info: gix_traverse::commit::Info, repo: &'repo Repository) -> Self {
         Info {
             id: info.id,
             parent_ids: info.parent_ids,
             generation: info.generation,
             commit_time: info.commit_time,
+            ancestry_generation: info.ancestry_generation,
             repo,
         }
     }
-    /// Consume this instance and remove the reference to the underlying repository.
+    /// Consume this instance and remove the reference to the underlying repository, retaining the commit metadata.
     ///
     /// This is useful for sending instances across threads, for example.
     pub fn detach(self) -> gix_traverse::commit::Info {
@@ -158,6 +195,7 @@ impl<'repo> Info<'repo> {
             parent_ids: self.parent_ids,
             generation: self.generation,
             commit_time: self.commit_time,
+            ancestry_generation: self.ancestry_generation,
         }
     }
 }

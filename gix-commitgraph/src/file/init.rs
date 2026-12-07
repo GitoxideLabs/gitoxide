@@ -201,6 +201,7 @@ impl File {
             path,
             hash_len: object_hash.len_in_bytes(),
             object_hash,
+            generation_order: None,
             parent_position_limit: if base_graph_count == 0 {
                 fan[255]
             } else {

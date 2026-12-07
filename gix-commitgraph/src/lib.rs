@@ -52,6 +52,8 @@ pub struct File {
     /// In a [`Graph`], this counts commits in this file and all preceding base files.
     /// A standalone file uses its commit count if it has no bases, or [`MAX_COMMITS`] otherwise.
     parent_position_limit: u32,
+    /// The chain's order, set when assembling a [`Graph`]; absent when reading a file on its own.
+    generation_order: Option<GenerationOrder>,
 }
 
 /// A complete commit graph.
@@ -61,7 +63,7 @@ pub struct File {
 /// generated via `git commit-graph write ...` commands.
 pub struct Graph {
     files: nonempty::NonEmpty<File>,
-    corrected_commit_dates_available: bool,
+    generation_order: GenerationOrder,
 }
 
 /// Owned parent commit information collected during traversal.
@@ -84,6 +86,8 @@ pub fn at(path: impl AsRef<Path>, object_hash: gix_hash::Kind) -> Result<Graph> 
 
 mod access;
 pub mod file;
+mod generation;
+pub use generation::{AncestryGeneration, CorrectedCommitDate, GenerationOrder};
 ///
 pub mod init;
 pub mod verify;
@@ -119,8 +123,10 @@ impl Generation {
         self.0
     }
 
-    /// Return whether this is a computed, unsaturated generation. In a valid commit-graph,
-    /// the parents of such a commit have strictly lower generations.
+    /// Return whether this is a computed, unsaturated generation.
+    ///
+    /// This checks only this entry. An uncomputed layer can break ancestry ordering even between
+    /// reliable entries. Use [`AncestryGeneration`] to also account for the chain's eligibility.
     #[inline]
     pub const fn is_reliable(&self) -> bool {
         self.0 > Self::UNCOMPUTED.0 && self.0 < Self::MAX.0

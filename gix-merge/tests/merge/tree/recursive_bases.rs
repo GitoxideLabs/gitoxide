@@ -38,7 +38,7 @@ fn recursive_bases_match_git_with_and_without_commit_graph() -> TestResult {
                 let commit_graph = commit_graph.as_ref();
                 if let Some(commit_graph) = commit_graph {
                     assert_eq!(
-                        commit_graph.corrected_commit_dates_available(),
+                        commit_graph.generation_order().uses_corrected_commit_dates(),
                         matches!(commit_graph_mode, "v2" | "partial-v2"),
                         "only graphs with corrected dates in every layer use generation version 2"
                     );

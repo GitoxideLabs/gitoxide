@@ -91,7 +91,7 @@ mod decode_entry {
     use bstr::ByteSlice;
     use gix_error::Result;
     use gix_pack::{
-        cache,
+        cache::{self, DecodeEntry},
         data::{DecodeLimits, File, decode::entry::ResolvedBase},
     };
 
@@ -178,6 +178,59 @@ mod decode_entry {
             buf.as_bstr(),
             content_of("objects/b8aa61be84b78d7fcff788e8d844406cc97132bf.txt").as_bstr()
         );
+    }
+
+    #[test]
+    fn decoding_a_delta_caches_its_full_and_intermediate_bases() -> gix_error::TestResult {
+        #[derive(Default)]
+        struct RecordHits {
+            inner: cache::lru::StaticLinkedList<8>,
+            hits: Vec<u64>,
+        }
+
+        impl DecodeEntry for RecordHits {
+            fn put(&mut self, pack_id: cache::Id, offset: u64, data: &[u8], kind: gix_object::Kind, size: usize) {
+                self.inner.put(pack_id, offset, data, kind, size);
+            }
+
+            fn get(&mut self, pack_id: cache::Id, offset: u64, out: &mut Vec<u8>) -> Option<(gix_object::Kind, usize)> {
+                self.inner.get(pack_id, offset, out).inspect(|_| self.hits.push(offset))
+            }
+        }
+
+        let pack = pack_at(SMALL_PACK);
+        let decode = |offset, cache: &mut dyn DecodeEntry| -> Result<_> {
+            let mut buf = Vec::new();
+            let outcome = pack.decode_entry(
+                pack.entry(offset)?,
+                &mut buf,
+                &mut Default::default(),
+                &|_, _| Ok(None),
+                cache,
+            )?;
+            Ok((buf, outcome))
+        };
+
+        let mut cache = RecordHits::default();
+        let (_, outcome) = decode(3033, &mut cache)?;
+        assert_eq!(outcome.num_deltas, 2, "the first lookup reconstructs the whole chain");
+
+        for (offset, cached_base, deltas) in [(3009, 3009, 0), (BLOB_DELTA_OFFSET, 2392, 1)] {
+            let (expected, mut expected_outcome) = decode(offset, &mut cache::Never)?;
+            expected_outcome.num_deltas = deltas;
+            let (data, outcome) = decode(offset, &mut cache)?;
+            assert_eq!(data, expected, "a cached base preserves the reconstructed bytes");
+            assert_eq!(
+                outcome, expected_outcome,
+                "the cache only changes how many deltas are applied"
+            );
+            assert_eq!(
+                cache.hits.pop(),
+                Some(pack.entry(cached_base)?.data_offset),
+                "the decoded base is reused"
+            );
+        }
+        Ok(())
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use gix_error::TestResult;
 use gix_revision::{ahead_behind_counts, ahead_behind_counts::Outcome, graph::Generation};
 
-use super::{baseline, tag_commit_id};
+use super::{baseline, graph_with_unrelated_commits, tag_commit_id};
 use crate::odb_at;
 
 #[test]
@@ -28,7 +28,7 @@ fn counts_match_git() -> TestResult {
                 )
             })
             .transpose()?;
-        let mut reused_graph = gix_revision::Graph::new(&odb, commit_graph.as_ref());
+        let mut reused_graph = graph_with_unrelated_commits(&odb, commit_graph.as_ref());
         for (tip_commit_id, base_commit_id, expected, input) in &samples {
             let mut new_graph = gix_revision::Graph::new(&odb, commit_graph.as_ref());
             for (graph, graph_kind) in [(&mut new_graph, "new"), (&mut reused_graph, "reused")] {
@@ -59,6 +59,10 @@ fn counts_both_sides_after_one_side_is_exhausted() -> TestResult {
         "PL and its exclusive L chain must all be counted after the common C2 is found"
     );
     assert!(graph.contains(&l0_commit_id), "the entire exclusive L chain is visited");
+    assert!(
+        graph[&l0_commit_id].data.is_empty(),
+        "counting leaves no traversal flags behind on exclusive commits"
+    );
     assert_eq!(
         ahead_behind_counts(c2_commit_id, pl_commit_id, &mut graph)?,
         Outcome { ahead: 0, behind: 4 },

@@ -144,16 +144,16 @@ pub(crate) struct Personas {
 impl Personas {
     pub fn from_config_and_env(
         config: &gix_config::File,
-        mut filter_config_section: fn(&gix_config::file::Metadata) -> bool,
+        filter_config_section: fn(&gix_config::file::Metadata) -> bool,
     ) -> Self {
-        let mut parse_date = |key: &str, date: &keys::Any| -> Option<String> {
+        let parse_date = |key: &str, date: &keys::Any| -> Option<String> {
             debug_assert_eq!(
                 key,
                 date.logical_name(),
                 "BUG: drift of expected name and actual name of the key (we hardcode it to save an allocation)"
             );
             config
-                .string_filter(key, &mut filter_config_section)
+                .string_filter(key, filter_config_section)
                 .and_then(|config_date| {
                     config_date
                         .to_str()
@@ -169,30 +169,30 @@ impl Personas {
 
         Personas {
             user: Entity {
-                name: config.string_filter(User::NAME, &mut filter_config_section),
+                name: config.string_filter(User::NAME, filter_config_section),
                 email: config
-                    .string_filter(User::EMAIL, &mut filter_config_section)
-                    .or_else(|| config.string_filter(gitoxide::User::EMAIL_FALLBACK, &mut filter_config_section)),
+                    .string_filter(User::EMAIL, filter_config_section)
+                    .or_else(|| config.string_filter(gitoxide::User::EMAIL_FALLBACK, filter_config_section)),
                 time: None,
             },
             committer: Entity {
-                name: config.string_filter(Committer::NAME, &mut filter_config_section),
-                email: config.string_filter(Committer::EMAIL, &mut filter_config_section),
+                name: config.string_filter(Committer::NAME, filter_config_section),
+                email: config.string_filter(Committer::EMAIL, filter_config_section),
                 time: committer_date,
             },
             committer_fallback: Entity {
-                name: config.string_filter(gitoxide::Committer::NAME_FALLBACK, &mut filter_config_section),
-                email: config.string_filter(gitoxide::Committer::EMAIL_FALLBACK, &mut filter_config_section),
+                name: config.string_filter(gitoxide::Committer::NAME_FALLBACK, filter_config_section),
+                email: config.string_filter(gitoxide::Committer::EMAIL_FALLBACK, filter_config_section),
                 time: None,
             },
             author: Entity {
-                name: config.string_filter(Author::NAME, &mut filter_config_section),
-                email: config.string_filter(Author::EMAIL, &mut filter_config_section),
+                name: config.string_filter(Author::NAME, filter_config_section),
+                email: config.string_filter(Author::EMAIL, filter_config_section),
                 time: author_date,
             },
             author_fallback: Entity {
-                name: config.string_filter(gitoxide::Author::NAME_FALLBACK, &mut filter_config_section),
-                email: config.string_filter(gitoxide::Author::EMAIL_FALLBACK, &mut filter_config_section),
+                name: config.string_filter(gitoxide::Author::NAME_FALLBACK, filter_config_section),
+                email: config.string_filter(gitoxide::Author::EMAIL_FALLBACK, filter_config_section),
                 time: None,
             },
         }

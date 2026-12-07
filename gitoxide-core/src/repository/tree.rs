@@ -72,6 +72,10 @@ mod entries {
     }
 
     impl gix::traverse::tree::Visit for Traverse<'_, '_> {
+        fn should_visit_entry(&mut self, _entry: &EntryRef<'_>) -> bool {
+            true
+        }
+
         fn pop_back_tracked_path_and_set_current(&mut self) {
             self.path = self.path_deque.pop_back().unwrap_or_default();
         }

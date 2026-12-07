@@ -133,7 +133,7 @@ impl crate::Repository {
 
                         let mut opts = http::Options::default();
                         let config = &self.config.resolved;
-                        let mut trusted_only = self.filter_config_section();
+                        let trusted_only = self.filter_config_section();
                         let lenient = self.config.lenient_config;
                         let http_config = http_config::Config::new(config, url, trusted_only);
                         opts.extra_headers =
@@ -159,7 +159,7 @@ impl crate::Repository {
                             remote_name
                                 .and_then(|name| {
                                     config
-                                        .string_filter_by("remote", Some(name), Remote::PROXY.name, &mut trusted_only)
+                                        .string_filter_by("remote", Some(name), Remote::PROXY.name, trusted_only)
                                         .map(|v| (v, Some(name), &Remote::PROXY))
                                 })
                                 .or_else(|| {
@@ -170,7 +170,7 @@ impl crate::Repository {
                                             let key = "gitoxide.http.proxy";
                                             debug_assert_eq!(key, gitoxide::Http::PROXY.logical_name());
                                             config
-                                                .string_filter(key, &mut trusted_only)
+                                                .string_filter(key, trusted_only)
                                                 .map(|v| (v, None, &gitoxide::Http::PROXY))
                                         });
                                     if transport_url.scheme == Https {
@@ -178,7 +178,7 @@ impl crate::Repository {
                                             let key = "gitoxide.https.proxy";
                                             debug_assert_eq!(key, gitoxide::Https::PROXY.logical_name());
                                             config
-                                                .string_filter(key, &mut trusted_only)
+                                                .string_filter(key, trusted_only)
                                                 .map(|v| (v, None, &gitoxide::Https::PROXY))
                                         })
                                     } else {
@@ -189,7 +189,7 @@ impl crate::Repository {
                                     let key = "gitoxide.http.allProxy";
                                     debug_assert_eq!(key, gitoxide::Http::ALL_PROXY.logical_name());
                                     config
-                                        .string_filter(key, &mut trusted_only)
+                                        .string_filter(key, trusted_only)
                                         .map(|v| (v, None, &gitoxide::Http::ALL_PROXY))
                                 }),
                             lenient,
@@ -198,7 +198,7 @@ impl crate::Repository {
                             let key = "gitoxide.http.noProxy";
                             debug_assert_eq!(key, gitoxide::Http::NO_PROXY.logical_name());
                             opts.no_proxy = config
-                                .string_filter(key, &mut trusted_only)
+                                .string_filter(key, trusted_only)
                                 .and_then(|v| try_to_string(v, lenient, None, &gitoxide::Http::NO_PROXY).transpose())
                                 .transpose()?;
                         }
@@ -206,7 +206,7 @@ impl crate::Repository {
                             let key = "gitoxide.http.proxyAuthMethod";
                             debug_assert_eq!(key, gitoxide::Http::PROXY_AUTH_METHOD.logical_name());
                             config
-                                .string_filter(key, &mut trusted_only)
+                                .string_filter(key, trusted_only)
                                 .map(|v| (v, None, &gitoxide::Http::PROXY_AUTH_METHOD))
                                 .or_else(|| {
                                     remote_name
@@ -216,7 +216,7 @@ impl crate::Repository {
                                                     "remote",
                                                     Some(name),
                                                     Remote::PROXY_AUTH_METHOD.name,
-                                                    &mut trusted_only,
+                                                    trusted_only,
                                                 )
                                                 .map(|v| (v, Some(name), &Remote::PROXY_AUTH_METHOD))
                                         })
@@ -257,7 +257,7 @@ impl crate::Repository {
                             let key = "gitoxide.http.connectTimeout";
                             debug_assert_eq!(key, gitoxide::Http::CONNECT_TIMEOUT.logical_name());
                             gitoxide::Http::CONNECT_TIMEOUT
-                                .try_into_duration(config.integer_filter(key, &mut trusted_only))
+                                .try_into_duration(config.integer_filter(key, trusted_only))
                                 .with_leniency(lenient)?
                         };
                         opts.user_agent = http_config
@@ -273,7 +273,7 @@ impl crate::Repository {
 
                         {
                             opts.verbose = config
-                                .boolean_filter(gitoxide::Http::VERBOSE, &mut trusted_only)
+                                .boolean_filter(gitoxide::Http::VERBOSE, trusted_only)
                                 .ok()
                                 .flatten()
                                 .unwrap_or_default();
@@ -327,7 +327,7 @@ impl crate::Repository {
                         {
                             let key = "gitoxide.http.sslNoVerify";
                             let ssl_no_verify = config::tree::gitoxide::Http::SSL_NO_VERIFY
-                                .enrich_error(config.boolean_filter(key, &mut trusted_only))
+                                .enrich_error(config.boolean_filter(key, trusted_only))
                                 .with_leniency(lenient)?
                                 .unwrap_or_default();
 

@@ -132,6 +132,7 @@ fn compares_with_text() -> TestResult {
 
 mod ancestors {
     use crate::util::hex_to_id;
+    use gix::traverse::commit::Info;
     use gix_testtools::TestResult;
 
     #[test]
@@ -149,13 +150,15 @@ mod ancestors {
             assert_eq!(commits_graph_order.len(), 4, "need a specific amount of commits");
             if use_commit_graph && has_commit_graph {
                 assert!(
-                    commits_graph_order.iter().any(|commit| commit.generation.is_some()),
-                    "generation identifies commit-graph-backed commits"
+                    commits_graph_order.iter().any(Info::is_commit_graph_backed),
+                    "the walk reads some commits from the commit-graph"
                 );
             } else {
                 assert!(
-                    commits_graph_order.iter().all(|commit| commit.generation.is_none()),
-                    "ODB commits have no generation"
+                    commits_graph_order
+                        .iter()
+                        .all(|commit| !commit.is_commit_graph_backed()),
+                    "the walk reads only from the object database"
                 );
             }
 
@@ -173,13 +176,15 @@ mod ancestors {
             );
             if !use_commit_graph && has_commit_graph {
                 assert!(
-                    commits_by_commit_date.iter().any(|commit| commit.generation.is_some()),
-                    "generation is propagated for every sorting"
+                    commits_by_commit_date.iter().any(Info::is_commit_graph_backed),
+                    "date sorting also reads some commits from the commit-graph"
                 );
             } else {
                 assert!(
-                    commits_by_commit_date.iter().all(|commit| commit.generation.is_none()),
-                    "ODB commits have no generation"
+                    commits_by_commit_date
+                        .iter()
+                        .all(|commit| !commit.is_commit_graph_backed()),
+                    "date sorting also reads only from the object database when the graph is off or unavailable"
                 );
             }
             assert_ne!(

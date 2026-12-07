@@ -71,10 +71,12 @@ where
         };
 
         let skip_hash = crate::config::tree::Index::SKIP_HASH
-            .enrich_error(self.repo.config.resolved.boolean_filter(
-                crate::config::tree::Index::SKIP_HASH,
-                &mut self.repo.filter_config_section(),
-            ))
+            .enrich_error(
+                self.repo
+                    .config
+                    .resolved
+                    .boolean_filter(crate::config::tree::Index::SKIP_HASH, self.repo.filter_config_section()),
+            )
             .with_lenient_default(self.repo.config.lenient_config)?
             .unwrap_or_default();
         let should_interrupt = self.should_interrupt;

@@ -170,7 +170,7 @@ impl crate::Repository {
 fn remove_branch_config(
     config: &mut gix_config::File,
     names: &[FullName],
-    mut filter: impl FnMut(&gix_config::file::Metadata) -> bool,
+    mut filter: impl gix_config::file::SectionFilter,
 ) -> bool {
     let section_ids: Vec<_> = config
         .sections_and_ids_by_name("branch")

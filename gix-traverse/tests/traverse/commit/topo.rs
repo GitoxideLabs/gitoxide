@@ -1,8 +1,8 @@
 use crate::Result;
 use crate::hex_to_id;
 use crate::util::{
-    CountingFind, commit_graph, fixture, fixture_odb, named_fixture, parse_commit_names, rev_list_baseline,
-    unseen_generation_fixture,
+    CountingFind, assert_commit_graph_metadata, commit_graph, fixture, fixture_odb, named_fixture, parse_commit_names,
+    rev_list_baseline, unseen_generation_fixture,
 };
 use gix_hash::{ObjectId, oid};
 use gix_object::bstr::ByteSlice;
@@ -100,6 +100,17 @@ fn rejected_tips_and_parents_are_not_looked_up() -> gix_testtools::TestResult {
             }
         }
     }
+    let missing_parent = topo::Builder::from_iters(
+        MissingParent {
+            odb: &odb,
+            missing_commit_id: commits["merge"],
+        },
+        [commits["visible"]],
+        None::<Vec<ObjectId>>,
+    )
+    .build();
+    assert!(missing_parent.is_err(), "parents that aren't rejected must exist");
+
     for sorting in [topo::Sorting::TopoOrder, topo::Sorting::DateOrder] {
         for hidden in [vec![], vec![commits["side3"]]] {
             let mut calls = std::collections::HashMap::new();
@@ -370,7 +381,7 @@ fn assert_unseen_generation_matches_git(
         || gix_commitgraph::Graph::from_info_dir(&repo_dir.join(".git/objects/info"), gix_testtools::object_hash());
     let graph = load_graph()?;
     assert!(
-        !graph.generation_numbers_available(),
+        !graph.generation_order().topological().allows_cutoffs(),
         "the unseen middle layer prevents generation-ordered stopping"
     );
     let a = graph.commit_by_id(commits["A"]).expect("A is in the graph");
@@ -431,7 +442,6 @@ fn assert_unseen_generation_matches_git(
                 .parents(parents)
                 .with_commit_graph(if with_graph { Some(load_graph()?) } else { None })
                 .build()?
-                .map(|item| item.map(|info| info.id))
                 .collect::<gix_error::Result<Vec<_>>>()?;
                 if with_graph {
                     assert_eq!(
@@ -440,13 +450,227 @@ fn assert_unseen_generation_matches_git(
                         "uncomputed generations must not discard the fully populated commit-graph"
                     );
                 }
+                let context = format!("{repo_name}, --{order} --{parent_mode} {revisions}, commit-graph: {with_graph}");
                 assert_eq!(
-                    actual, baseline,
-                    "{repo_name}, --{order} --{parent_mode} {revisions}, commit-graph: {with_graph}: unseen generations must not expose ancestors early"
+                    actual.iter().map(|info| info.id).collect::<Vec<_>>(),
+                    baseline,
+                    "{context}: unseen generations must not expose ancestors early"
                 );
+                for info in &actual {
+                    assert_commit_graph_metadata(info, with_graph.then_some(&graph), &context)?;
+                }
             }
         }
     }
+    Ok(())
+}
+
+/// Return the `repo_name` repository with octopus merges inside and outside of a commit-graph that covers the
+/// older half of the history. In `corrupt`, the octopus merge has an unreadable parent and a different graph timestamp.
+fn octopus_fixture(repo_name: &str) -> gix_testtools::TestResult<(PathBuf, gix_odb::Handle)> {
+    let (fixture_dir, ()) =
+        gix_testtools::scripted_fixture_read_only_with_post("make_repo_for_topo_octopus.sh", 2, |fixture| {
+            if let gix_testtools::FixtureState::Uninitialized(path) = fixture {
+                let repo_dir = path.join("corrupt");
+                let commits = parse_commit_names(&repo_dir)?;
+                let graph_path = repo_dir.join(".git/objects/info/commit-graph");
+                let file = gix_commitgraph::File::at(&graph_path)?;
+                let octopus = file.lookup(commits["octo3"]).expect("the octopus is in the graph");
+                let hash_len = file.object_hash().len_in_bytes();
+                let mut data = std::fs::read(&graph_path)?;
+                let table_end = 8 + usize::from(data[6]) * 12;
+                let chunks = data[8..table_end].as_chunks::<12>().0;
+                let chunk_offset = |name: &[u8; 4]| {
+                    let entry = chunks
+                        .iter()
+                        .find(|entry| &entry[..4] == name)
+                        .expect("the fixture has this chunk");
+                    let offset = u64::from_be_bytes(entry[4..].try_into().expect("eight-byte chunk offset"));
+                    usize::try_from(offset).expect("the fixture offset fits in usize")
+                };
+                let first_edge_offset = chunk_offset(b"EDGE");
+                let date_offset = chunk_offset(b"CDAT") + octopus.0 as usize * (hash_len + 16) + hash_len + 12;
+                // The last edge of a commit, pointing to a commit position that is far out of range.
+                data[first_edge_offset..][..4].copy_from_slice(&0x80ff_ffff_u32.to_be_bytes());
+                data[date_offset..][..4].copy_from_slice(&1_700_000_650_u32.to_be_bytes());
+                // Replace Git's read-only file rather than changing a live mapping.
+                let replacement = graph_path.with_file_name("corrupt-commit-graph");
+                std::fs::write(&replacement, data)?;
+                gix_testtools::rename(replacement, graph_path)?;
+            }
+            Ok(())
+        })?;
+    let repo_dir = fixture_dir.join(repo_name);
+    let odb = crate::util::odb_at(repo_dir.join(".git/objects"))?;
+    Ok((repo_dir, odb))
+}
+
+const SORTINGS: [(topo::Sorting, &str); 2] = [
+    (topo::Sorting::TopoOrder, "topo-order"),
+    (topo::Sorting::DateOrder, "date-order"),
+];
+const PARENTS: [(Parents, &str); 2] = [(Parents::All, "do-walk"), (Parents::First, "first-parent")];
+
+#[test]
+fn octopus_merges_and_partial_commit_graphs_match_git() -> gix_testtools::TestResult {
+    let (repo_dir, odb) = octopus_fixture("partial")?;
+    let commits = parse_commit_names(&repo_dir)?;
+    let names: std::collections::HashMap<_, _> = commits.iter().map(|(name, id)| (*id, name.as_str())).collect();
+    let graph = commit_graph(odb.store_ref()).expect("the fixture has a commit-graph");
+    assert_eq!(
+        graph.num_commits(),
+        8,
+        "the graph covers only the older half of the history"
+    );
+    for (case, tips, ends) in [
+        ("tip1", &["tip1"][..], &[][..]),
+        ("tips", &["tip1", "tip2"], &[]),
+        ("hidden-octo3", &["tip1", "tip2"], &["octo3"]),
+        ("hidden-tip", &["tip1", "top_b"], &["top_b"]),
+        ("dup", &["dup"], &[]),
+    ] {
+        for (sorting, order) in SORTINGS {
+            for (parents, parent_mode) in PARENTS {
+                let expected = rev_list_baseline(&repo_dir, &format!("{order}-{parent_mode}-{case}"))?;
+                let first_only = matches!(parents, Parents::First);
+                for with_graph in [false, true] {
+                    let lookups = Rc::new(Cell::new(0));
+                    let actual = topo::Builder::from_iters(
+                        CountingFind {
+                            inner: &odb,
+                            lookups: Rc::clone(&lookups),
+                        },
+                        tips.iter().map(|name| commits[*name]),
+                        Some(ends.iter().map(|name| commits[*name])),
+                    )
+                    .sorting(sorting)
+                    .parents(parents)
+                    .with_commit_graph(with_graph.then(|| commit_graph(odb.store_ref())).flatten())
+                    .build()?
+                    .collect::<gix_error::Result<Vec<_>>>()?;
+                    let context = format!("--{order} --{parent_mode} {case}, commit-graph: {with_graph}");
+                    assert_eq!(
+                        actual.iter().map(|info| info.id).collect::<Vec<_>>(),
+                        expected,
+                        "{context}: the order matches Git"
+                    );
+                    for info in &actual {
+                        assert_eq!(
+                            info.is_commit_graph_backed(),
+                            with_graph && graph.lookup(info.id).is_some(),
+                            "{context}: only commits read from the graph report graph provenance"
+                        );
+                        let all_parents: &[&str] = match names[&info.id] {
+                            "octo3" => &["a1", "b1", "c1"],
+                            "octo4" => &["top_a", "top_b", "top_c", "top_d"],
+                            "dup" => &["tip1", "tip1"],
+                            _ => continue,
+                        };
+                        assert_eq!(
+                            info.parent_ids.iter().map(|id| names[id]).collect::<Vec<_>>(),
+                            all_parents[..if first_only { 1 } else { all_parents.len() }],
+                            "{context}: parents are complete and in order, no matter where they are read from"
+                        );
+                    }
+                    if ends.is_empty() {
+                        assert_eq!(
+                            lookups.get(),
+                            actual.iter().filter(|info| !info.is_commit_graph_backed()).count(),
+                            "{context}: commits outside of the graph are read once, those inside are never read"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn corrupt_commit_graph_parents_are_read_from_the_odb() -> gix_testtools::TestResult {
+    let (repo_dir, odb) = octopus_fixture("corrupt")?;
+    let commits = parse_commit_names(&repo_dir)?;
+    let graph = commit_graph(odb.store_ref()).expect("the corrupt graph remains readable");
+    let mut graph_parents = graph
+        .commit_by_id(commits["octo3"])
+        .expect("octo3 is in the graph")
+        .iter_parents();
+    assert!(
+        graph_parents.next().is_some_and(|parent| parent.is_ok()) && graph_parents.any(|parent| parent.is_err()),
+        "only a later edge of the merge is corrupt"
+    );
+    for (sorting, order) in SORTINGS {
+        for (parents, parent_mode) in PARENTS {
+            let lookups = Rc::new(Cell::new(0));
+            let actual = topo::Builder::from_iters(
+                CountingFind {
+                    inner: &odb,
+                    lookups: Rc::clone(&lookups),
+                },
+                [commits["octo3"]],
+                None::<Vec<ObjectId>>,
+            )
+            .sorting(sorting)
+            .parents(parents)
+            .with_commit_graph(commit_graph(odb.store_ref()))
+            .build()?
+            .collect::<gix_error::Result<Vec<_>>>()?;
+            assert_eq!(
+                actual.iter().map(|info| info.id).collect::<Vec<_>>(),
+                rev_list_baseline(&repo_dir, &format!("{order}-{parent_mode}-octo3"))?,
+                "--{order} --{parent_mode}: an unreadable side edge does not change the walk"
+            );
+            let all_parents = ["a1", "b1", "c1"].map(|name| commits[name]);
+            let first_only = matches!(parents, Parents::First);
+            assert_eq!(
+                lookups.get() == 0,
+                first_only,
+                "only a walk that needs the unreadable edge must fall back to the object database"
+            );
+            for info in &actual {
+                assert_commit_graph_metadata(
+                    info,
+                    first_only.then_some(&graph),
+                    &format!("--{order} --{parent_mode}"),
+                )?;
+            }
+            assert_eq!(
+                actual[0].commit_time,
+                Some(if first_only { 1_700_000_650 } else { 1_700_000_600 }),
+                "the merge uses its object timestamp once the graph is discarded"
+            );
+            assert_eq!(
+                actual[0].parent_ids.as_slice(),
+                &all_parents[..if first_only { 1 } else { 3 }],
+                "--{order} --{parent_mode}: the merge reports the requested parents in order"
+            );
+        }
+    }
+    let mut selected = std::collections::HashSet::new();
+    let late_fallback = topo::Builder::from_iters(&odb, [commits["left"], commits["right"]], None::<Vec<ObjectId>>)
+        .sorting(topo::Sorting::TopoOrder)
+        .with_commit_graph(Some(graph))
+        .with_predicate(|id| {
+            assert!(selected.insert(id.to_owned()), "fallback reuses the predicate decision");
+            true
+        })
+        .build()?
+        .collect::<gix_error::Result<Vec<_>>>()?;
+    assert_eq!(
+        late_fallback.iter().map(|info| info.id).collect::<Vec<_>>(),
+        rev_list_baseline(&repo_dir, "late-fallback")?,
+        "a fallback on one branch must count outstanding children on the other before emitting their common root"
+    );
+    let octopus = late_fallback
+        .iter()
+        .position(|info| info.id == commits["octo3"])
+        .expect("the octopus merge is reachable");
+    assert!(
+        late_fallback[octopus..]
+            .iter()
+            .all(|info| !info.is_commit_graph_backed()),
+        "a late fallback also discards graph metadata on the remaining commits"
+    );
     Ok(())
 }
 
@@ -812,6 +1036,152 @@ mod date_order {
         let expected_strs: Vec<_> = expected.iter().map(std::string::ToString::to_string).collect();
         assert_eq!(expected_strs, baseline, "Baseline must match the expectation");
 
+        Ok(())
+    }
+}
+
+mod corrected_commit_dates {
+    use super::*;
+    use crate::util::{CORRECTED_DATE_GRAPHS, corrected_dates_fixture, odb_at, parse_commit_names, rev_list_baseline};
+
+    fn graph(dir: &std::path::Path, name: &str) -> gix_testtools::TestResult<gix_commitgraph::Graph> {
+        Ok(gix_commitgraph::Graph::from_info_dir(
+            &dir.join(name),
+            gix_testtools::object_hash(),
+        )?)
+    }
+
+    #[test]
+    fn all_kinds_of_commit_graphs_match_git() -> gix_testtools::TestResult {
+        let dir = corrected_dates_fixture()?;
+        let odb = odb_at(dir.join(".git/objects"))?;
+        let commits = parse_commit_names(&dir)?;
+        for (sorting, order) in [
+            (topo::Sorting::TopoOrder, "topo-order"),
+            (topo::Sorting::DateOrder, "date-order"),
+        ] {
+            for (parents, parent_mode) in [(Parents::All, "do-walk"), (Parents::First, "first-parent")] {
+                for (case, tips, ends) in [
+                    ("uncached", &["uncached"][..], &[][..]),
+                    ("all", &["uncached", "alt"], &[]),
+                    ("top-without-m10", &["top"], &["m10"]),
+                    ("uncached-without-s1", &["uncached"], &["s1"]),
+                    ("skewed-alt-without-merge", &["skewed", "alt"], &["merge"]),
+                ] {
+                    let expected = rev_list_baseline(&dir, &format!("{order}-{parent_mode}-{case}"))?;
+                    for (graph_name, has_corrected_dates) in CORRECTED_DATE_GRAPHS {
+                        let expected_graph = graph(&dir, graph_name)?;
+                        assert_eq!(
+                            expected_graph.generation_order().uses_corrected_commit_dates(),
+                            has_corrected_dates,
+                            "{graph_name}: corrected commit dates are only usable if all layers have them"
+                        );
+                        let actual = topo::Builder::from_iters(
+                            &odb,
+                            tips.iter().map(|name| commits[*name]),
+                            Some(ends.iter().map(|name| commits[*name])),
+                        )
+                        .sorting(sorting)
+                        .parents(parents)
+                        .with_commit_graph(Some(graph(&dir, graph_name)?))
+                        .build()?
+                        .collect::<gix_error::Result<Vec<_>>>()?;
+                        let context = format!("{graph_name}: --{order} --{parent_mode} {case}");
+                        assert_eq!(
+                            actual.iter().map(|info| info.id).collect::<Vec<_>>(),
+                            expected,
+                            "{context}: the order matches Git"
+                        );
+                        for info in &actual {
+                            assert_commit_graph_metadata(info, Some(&expected_graph), &context)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recent_commits_do_not_walk_old_history() -> gix_testtools::TestResult {
+        let dir = corrected_dates_fixture()?;
+        let odb = odb_at(dir.join(".git/objects"))?;
+        let commits = parse_commit_names(&dir)?;
+        for (sorting, order) in [
+            (topo::Sorting::TopoOrder, "topo-order"),
+            (topo::Sorting::DateOrder, "date-order"),
+        ] {
+            let expected = rev_list_baseline(&dir, &format!("{order}-do-walk-uncached"))?;
+            for (graph_name, has_corrected_dates) in CORRECTED_DATE_GRAPHS {
+                let mut seen = std::collections::HashSet::new();
+                let actual = topo::Builder::from_iters(&odb, [commits["uncached"]], None::<Vec<ObjectId>>)
+                    .sorting(sorting)
+                    .with_commit_graph(Some(graph(&dir, graph_name)?))
+                    .with_predicate(|commit_id| {
+                        seen.insert(commit_id.to_owned());
+                        true
+                    })
+                    .build()?
+                    .take(3)
+                    .map(|info| info.map(|info| info.id))
+                    .collect::<gix_error::Result<Vec<_>>>()?;
+                assert_eq!(
+                    actual,
+                    expected[..3],
+                    "{graph_name}: --{order} -n 3 uncached must match Git"
+                );
+                assert_eq!(
+                    seen.contains(&commits["m10"]),
+                    !has_corrected_dates,
+                    "{graph_name}: the side branch has lower topological generations than most of the mainline, \
+                     but only higher corrected commit dates"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_the_graph_mid_walk_preserves_topological_order() -> gix_testtools::TestResult {
+        let dir = corrected_dates_fixture()?;
+        let odb = odb_at(dir.join(".git/objects"))?;
+        let commits = parse_commit_names(&dir)?;
+        let actual = topo::Builder::from_iters(&odb, [commits["uncached"]], None::<Vec<ObjectId>>)
+            .sorting(topo::Sorting::TopoOrder)
+            .with_commit_graph(Some(graph(&dir, "bad-parent")?))
+            .build()?
+            .collect::<gix_error::Result<Vec<_>>>()?;
+        assert_eq!(
+            actual.iter().map(|info| info.id).collect::<Vec<_>>(),
+            rev_list_baseline(&dir, "topo-order-do-walk-uncached")?,
+            "after falling back to the object database, queued corrected dates must no longer limit the walk"
+        );
+        let bad_parent = actual
+            .iter()
+            .position(|info| info.id == commits["top"])
+            .expect("top is the reachable commit with the broken parent edge");
+        for info in &actual[bad_parent..] {
+            assert_commit_graph_metadata(info, None, "after falling back from a v2 graph")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_dates_are_errors() -> gix_testtools::TestResult {
+        let dir = corrected_dates_fixture()?;
+        let odb = odb_at(dir.join(".git/objects"))?;
+        let commits = parse_commit_names(&dir)?;
+        for tip in ["top", "m0"] {
+            let err = topo::Builder::from_iters(&odb, [commits[tip]], None::<Vec<ObjectId>>)
+                .with_commit_graph(Some(graph(&dir, "corrupt")?))
+                .build()
+                .err()
+                .expect("the corrected commit date of the tip is unusable");
+            assert!(
+                err.is_corrupted(),
+                "{tip}: invalid dates must not limit the walk: {err}"
+            );
+        }
         Ok(())
     }
 }

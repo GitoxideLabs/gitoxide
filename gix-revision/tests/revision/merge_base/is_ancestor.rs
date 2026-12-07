@@ -1,7 +1,7 @@
 use gix_error::TestResult;
 use gix_revision::{graph::Generation, merge_base::is_ancestor};
 
-use super::{baseline, tag_commit_id};
+use super::{baseline, graph_with_unrelated_commits, tag_commit_id};
 use crate::odb_at;
 
 #[test]
@@ -18,7 +18,7 @@ fn validate() -> TestResult {
                 )
             })
             .transpose()?;
-        let mut reused_graph = gix_revision::Graph::new(&odb, commit_graph.as_ref());
+        let mut reused_graph = graph_with_unrelated_commits(&odb, commit_graph.as_ref());
         for baseline_path in baseline::expectation_paths(&root)? {
             for expected in baseline::parse_expectations(&baseline_path)? {
                 let &[descendant_commit_id] = expected.others.as_slice() else {
@@ -216,5 +216,22 @@ fn missing_parents_are_errors_unless_the_graph_represents_a_shallow_boundary() -
             "callers can represent intentional shallow roots by clearing their parents"
         );
     }
+    let merge_commit_id = tag_commit_id(&root, "merge")?;
+    assert_eq!(
+        std::fs::read_to_string(root.join("base-merge.status"))?.trim(),
+        "128",
+        "Git fails when a later parent is missing"
+    );
+    let mut graph = gix_revision::Graph::new(&odb, None);
+    let err =
+        is_ancestor(base_commit_id, merge_commit_id, &mut graph).expect_err("the merge's second parent is missing");
+    assert!(
+        err.is_not_found(),
+        "the missing parent retains its not-found classification"
+    );
+    assert!(
+        err.to_string().contains(&parent_commit_id.to_string()),
+        "the error identifies the missing parent"
+    );
     Ok(())
 }

@@ -25,6 +25,8 @@ if [[ $mode == criss-cross ]]; then
   commit B 4 -p SHARED
   commit G 5 -p A -p B
   commit H 6 -p B -p A
+  # Leave both candidates outside the corrected-date commit-graph.
+  git rev-parse SHARED | git -c commitGraph.generationVersion=2 commit-graph write --stdin-commits
   git merge-base --all G H >merge-bases
   exit 0
 fi

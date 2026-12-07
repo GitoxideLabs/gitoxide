@@ -2,11 +2,15 @@ use crate::{File, Version, write};
 use gix_error::Result;
 use gix_fs::SharedPermissions;
 
+/// Collect small writes into chunks before hashing or writing them out.
+const BUFFER_CAPACITY: usize = 64 * 1024;
+
 impl File {
     /// Write the index to `out` with `options`, to be readable by [`File::at()`], returning the version that was actually written
     /// to retain all information of this index.
     /// Also returns the checksum written to the trailer, which is null if [`write::Options::skip_hash`] is set.
     /// Unlike [`File::checksum()`], this preserves the on-disk representation of an omitted checksum.
+    /// Writes are buffered as needed; `out` need not be buffered and its `flush()` method is not called.
     ///
     /// Cache extensions are invalidated by default, without mutating the in-memory caches.
     /// See [`File::write()`] for how to retain valid caches after changing entries.
@@ -16,14 +20,29 @@ impl File {
         options: write::Options,
     ) -> Result<(Version, gix_hash::ObjectId)> {
         let _span = gix_trace::detail!("gix_index::File::write_to()", skip_hash = options.skip_hash);
+        let write_body = |out: &mut dyn std::io::Write| -> Result<Version> {
+            let capacity =
+                if self.state.entries().is_empty() && self.state.tree().is_none() && self.state.untracked().is_none() {
+                    0
+                } else {
+                    BUFFER_CAPACITY
+                };
+            let mut buffered = std::io::BufWriter::with_capacity(capacity, out);
+            let version = self.state.write_to(&mut buffered, options);
+            // Take pending bytes even on error: dropping the buffer would try to write them again.
+            let (out, tail) = buffered.into_parts();
+            let version = version?;
+            let tail = tail.expect("a panicking writer would have unwound the call to write_to()");
+            if !tail.is_empty() {
+                out.write_all(&tail).map_err(gix_hash::io::from_std_io)?;
+            }
+            Ok(version)
+        };
         let (version, hash) = if options.skip_hash {
-            let out: &mut dyn std::io::Write = &mut out;
-            let version = self.state.write_to(out, options)?;
-            (version, self.state.object_hash.null())
+            (write_body(&mut out)?, self.state.object_hash.null())
         } else {
             let mut hasher = gix_hash::io::Write::new(&mut out, self.state.object_hash);
-            let out: &mut dyn std::io::Write = &mut hasher;
-            let version = self.state.write_to(out, options)?;
+            let version = write_body(&mut hasher)?;
             (version, hasher.hash.try_finalize()?)
         };
         out.write_all(hash.as_slice()).map_err(gix_hash::io::from_std_io)?;
@@ -49,34 +68,22 @@ impl File {
     /// with its original state to retain and selectively invalidate both caches before writing with
     /// [`write::Extensions::AllUnconditionally`].
     pub fn write(&mut self, options: write::Options, shared_repository_permissions: SharedPermissions) -> Result {
-        use gix_error::{ErrorExt, ResultExt, bail, message};
+        use gix_error::{ResultExt, message};
 
         let _span = gix_trace::detail!("gix_index::File::write()", path = ?self.path);
-        let mut lock = std::io::BufWriter::with_capacity(
-            64 * 1024,
-            gix_lock::File::acquire(
-                &self.path,
-                gix_lock::acquire::Fail::Immediately,
-                None,
-                shared_repository_permissions,
-                None,
-            )
-            .or_raise(|| message("Could not acquire lock for index file"))?,
-        );
+        let mut lock = gix_lock::File::acquire(
+            &self.path,
+            gix_lock::acquire::Fail::Immediately,
+            None,
+            shared_repository_permissions,
+            None,
+        )
+        .or_raise(|| message("Could not acquire lock for index file"))?;
         let (version, digest) = self
             .write_to(&mut lock, options)
             .or_raise(|| message("Could not write index"))?;
-        match lock.into_inner() {
-            Ok(lock) => lock
-                .commit()
-                .or_raise(|| message("Could not commit lock for index file"))?,
-            Err(err) => {
-                bail!(
-                    err.into_error()
-                        .and_raise(message("Could not flush buffered index data"))
-                );
-            }
-        };
+        lock.commit()
+            .or_raise(|| message("Could not commit lock for index file"))?;
         self.state.version = version;
         self.checksum = (!digest.is_null()).then_some(digest);
         Ok(())

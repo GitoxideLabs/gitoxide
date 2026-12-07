@@ -4,7 +4,7 @@ use std::fs;
 use bstr::{BString, ByteSlice};
 use gix_config::{
     Boolean, Color, File, Integer, color,
-    file::{Metadata, init},
+    file::{Metadata, SectionFilter, init},
     integer, path,
 };
 
@@ -98,6 +98,57 @@ fn string_implicit_distinguishes_missing_implicit_and_explicit_values() -> TestR
 }
 
 #[test]
+fn strings_implicit_preserves_occurrences_in_order() -> TestResult {
+    for lossy in [false, true] {
+        let config = File::from_bytes_no_includes(
+            br#"
+            [core]
+                value = first
+                value
+                unrelated = ignored
+                value =
+            [core "named"]
+                value = ignored
+            [core]
+                VALUE = "hello \
+world"
+                value
+            "#,
+            Metadata::api(),
+            init::Options {
+                lossy,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(
+            config.strings_implicit("CORE.VALUE"),
+            Some(vec![
+                Some(bstring("first")),
+                None,
+                Some(bstring("")),
+                Some(bstring("hello world")),
+                None
+            ]),
+            "matching sections contribute normalized values in order, preserving each implicit occurrence"
+        );
+        assert_eq!(
+            config.strings("core.value"),
+            Some(vec![
+                bstring("first"),
+                bstring(""),
+                bstring(""),
+                bstring("hello world"),
+                bstring("")
+            ]),
+            "the existing plural lookup still represents implicit entries as empty strings"
+        );
+        assert_eq!(config.strings_implicit("core.missing"), None, "no matching occurrences");
+        assert_eq!(config.strings_implicit("invalid"), None, "invalid keys are absent");
+    }
+    Ok(())
+}
+
+#[test]
 fn string_implicit_respects_precedence_and_subsections() -> TestResult {
     for (input, expected) in [
         (
@@ -181,7 +232,11 @@ fn string_implicit_respects_precedence_and_subsections() -> TestResult {
 }
 
 #[test]
-fn string_implicit_filters_section_metadata() -> TestResult {
+fn implicit_strings_filter_section_metadata() -> TestResult {
+    fn lookup(config: &File, filter: impl SectionFilter) -> Option<Option<BString>> {
+        config.string_implicit_filter("core.value", filter)
+    }
+
     let mut config = File::try_from(
         "
         [core]
@@ -191,6 +246,7 @@ fn string_implicit_filters_section_metadata() -> TestResult {
     config.append(File::from_bytes_no_includes(
         b"
         [core]
+            value =
             value
         [core]
             other = ignored
@@ -203,11 +259,17 @@ fn string_implicit_filters_section_metadata() -> TestResult {
         Some(None),
         "an accepted implicit value overrides earlier explicit values"
     );
+    let mut rejected = false;
     assert_eq!(
-        config.string_implicit_filter("core.value", |meta| meta.source == gix_config::Source::Api),
+        lookup(&config, |meta| {
+            let accept = meta.source == gix_config::Source::Api;
+            rejected |= !accept;
+            accept
+        }),
         Some(Some(bstring("first"))),
         "a rejected implicit value does not hide an earlier accepted value"
     );
+    assert!(rejected, "the stateful filter observed a rejected section");
     assert_eq!(
         config.string_implicit_filter_by("core", None, "value", |meta| meta.source == gix_config::Source::Api),
         Some(Some(bstring("first"))),
@@ -227,6 +289,21 @@ fn string_implicit_filters_section_metadata() -> TestResult {
         config.string_implicit_filter("core.missing", |_| true),
         None,
         "accepted sections without the key do not produce a value"
+    );
+    assert_eq!(
+        config.strings_implicit_filter("core.value", |meta| meta.source == gix_config::Source::Api),
+        Some(vec![Some(bstring("first"))]),
+        "plural lookups exclude occurrences in rejected sections"
+    );
+    assert_eq!(
+        config.strings_implicit_filter_by("core", None, "value", |meta| meta.source == gix_config::Source::Local),
+        Some(vec![Some(bstring("")), None]),
+        "component lookups preserve the order of accepted empty and implicit values"
+    );
+    assert_eq!(
+        config.strings_implicit_filter("core.value", |_| false),
+        None,
+        "rejecting all sections makes the plural lookup absent"
     );
     Ok(())
 }

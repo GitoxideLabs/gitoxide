@@ -16,21 +16,13 @@ impl Repository {
         use crate::config::tree::FsMonitor;
 
         let defaults = crate::fsmonitor::daemon::Options::default();
-        let mut trusted = self.filter_config_section();
+        let trusted = self.filter_config_section();
         Ok(crate::fsmonitor::daemon::Options {
             allow_remote: FsMonitor::ALLOW_REMOTE
-                .enrich_error(
-                    self.config
-                        .resolved
-                        .boolean_filter(FsMonitor::ALLOW_REMOTE, &mut trusted),
-                )?
+                .enrich_error(self.config.resolved.boolean_filter(FsMonitor::ALLOW_REMOTE, trusted))?
                 .unwrap_or(defaults.allow_remote),
             start_timeout: FsMonitor::START_TIMEOUT
-                .try_into_u64(
-                    self.config
-                        .resolved
-                        .integer_filter(FsMonitor::START_TIMEOUT, &mut trusted),
-                )?
+                .try_into_u64(self.config.resolved.integer_filter(FsMonitor::START_TIMEOUT, trusted))?
                 .map_or(defaults.start_timeout, std::time::Duration::from_secs),
         })
     }

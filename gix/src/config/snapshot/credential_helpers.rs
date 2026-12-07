@@ -17,7 +17,7 @@ impl Snapshot<'_> {
             url,
             &repo.config.resolved,
             repo.config.lenient_config,
-            &mut repo.filter_config_section(),
+            repo.filter_config_section(),
             repo.config.environment,
             false,
         )
@@ -71,7 +71,7 @@ pub(super) mod function {
         original_url: &BStr,
         config: &gix_config::File,
         is_lenient_config: bool,
-        mut filter: impl FnMut(&gix_config::file::Metadata) -> bool,
+        mut filter: impl gix_config::file::SectionFilter,
         environment: crate::open::permissions::Environment,
         mut use_http_path: bool,
     ) -> Result<(

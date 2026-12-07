@@ -1470,7 +1470,10 @@ pub mod revision {
     #[derive(Debug, clap::Subcommand)]
     #[clap(visible_alias = "rev", visible_alias = "r")]
     pub enum Subcommands {
-        /// List all commits reachable from the given rev-spec.
+        /// List commits or objects reachable from revisions.
+        ///
+        /// Builds with pack caching use a 4 MiB delta cache by default. Set `core.deltaBaseCacheLimit`
+        /// or `gitoxide.core.defaultPackCacheMemoryLimit` to configure it.
         #[clap(visible_alias = "l")]
         List {
             /// Display long hashes, instead of expensively shortened versions for best performance.
@@ -1479,12 +1482,17 @@ pub mod revision {
             /// How many commits to list at most.
             #[clap(long)]
             limit: Option<usize>,
+            /// Start from all refs and worktree HEADs.
+            #[clap(long)]
+            all: bool,
+            /// List commits, tags, trees and blobs with full IDs and object names, like `git rev-list --objects`.
+            #[clap(long, conflicts_with = "svg")]
+            objects: bool,
             /// Write the graph as SVG file to the given path.
             #[clap(long, short = 's')]
             svg: Option<std::path::PathBuf>,
-            /// The rev-spec to list reachable commits from.
-            #[clap(default_value = "@")]
-            spec: std::ffi::OsString,
+            /// An explicit starting revision. Defaults to HEAD when --all is absent.
+            spec: Option<std::ffi::OsString>,
         },
         /// Provide the revision specification like `@~1` to explain.
         #[clap(visible_alias = "e")]

@@ -1,4 +1,4 @@
-use crate::{File, Generation, Graph, Position, file, file::Commit};
+use crate::{File, GenerationOrder, Graph, Position, file, file::Commit};
 
 /// Access
 impl Graph {
@@ -33,24 +33,10 @@ impl Graph {
         r.file.id_at(r.pos)
     }
 
-    /// Return whether all graph layers have computed topological generation numbers.
-    ///
-    /// This checks the first commit in each nonempty file, relying on Git's invariant that a file
-    /// contains either all zero (uncomputed) or all nonzero generations. It does not validate that
-    /// invariant or rule out capped generations at [`Generation::MAX`].
-    pub fn generation_numbers_available(&self) -> bool {
-        self.files.iter().all(|file| {
-            file.iter_commits()
-                .next()
-                .is_none_or(|commit| commit.generation() != Generation::UNCOMPUTED)
-        })
-    }
-
-    /// Return whether every layer contains corrected commit dates (generation numbers version 2).
-    ///
-    /// A mixed chain must treat corrected dates as unavailable throughout, as the two measures are not comparable.
-    pub fn corrected_commit_dates_available(&self) -> bool {
-        self.corrected_commit_dates_available
+    /// Return the generation order selected for the whole chain, preferring v2 only when all
+    /// layers have it. Use [`Commit::ancestry_generation()`] to obtain an individual comparison key.
+    pub fn generation_order(&self) -> GenerationOrder {
+        self.generation_order
     }
 
     /// Iterate over commits in unsorted order.

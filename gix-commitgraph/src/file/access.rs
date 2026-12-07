@@ -71,26 +71,54 @@ impl File {
     }
 
     /// Translate the given object hash to its position within this file, if present.
-    // copied from gix-odb/src/pack/index/ext
     pub fn lookup(&self, id: impl AsRef<gix_hash::oid>) -> Option<file::Position> {
         self.lookup_inner(id.as_ref())
     }
 
     fn lookup_inner(&self, id: &gix_hash::oid) -> Option<file::Position> {
-        let first_byte = usize::from(id.first_byte());
-        let mut upper_bound = self.fan[first_byte];
-        let mut lower_bound = if first_byte != 0 { self.fan[first_byte - 1] } else { 0 };
+        use std::cmp::Ordering::*;
 
+        const MAX_EXPONENTIAL_STEPS: usize = 4;
+
+        // Comparing the first eight bytes as a big-endian integer preserves their lexicographic order.
+        let head = |id: &gix_hash::oid| id.as_bytes().first_chunk().copied().map(u64::from_be_bytes);
+        let id_head = head(id)?;
+        let first_byte = (id_head >> 56) as usize;
+        let bucket_end = self.fan[first_byte];
+        let bucket_start = if first_byte != 0 { self.fan[first_byte - 1] } else { 0 };
+        let (mut lower_bound, mut upper_bound) = (bucket_start, bucket_end);
+
+        // The first byte selected the bucket. Map the next four bytes, as a fraction of 2^32,
+        // onto the bucket's width to estimate the rank of a uniformly distributed commit id.
+        let key = (id_head >> 24) & 0xffff_ffff;
+        let predicted = bucket_start + ((u64::from(bucket_end - bucket_start) * key) >> 32) as u32;
+
+        let mut expected = predicted;
+        let mut exponential_steps_left = MAX_EXPONENTIAL_STEPS;
         while lower_bound < upper_bound {
-            let mid = u32::midpoint(lower_bound, upper_bound);
-            let mid_sha = self.id_at(file::Position(mid));
-
-            use std::cmp::Ordering::*;
-            match id.cmp(mid_sha) {
+            let mid = expected.clamp(lower_bound, upper_bound - 1);
+            let mid_commit_id = self.id_at(file::Position(mid));
+            let mid_head = head(mid_commit_id)?;
+            match id_head.cmp(&mid_head).then_with(|| id.cmp(mid_commit_id)) {
                 Less => upper_bound = mid,
                 Equal => return Some(file::Position(mid)),
                 Greater => lower_bound = mid + 1,
             }
+            // A tied key gives no distance estimate, and a poor prediction should only cost a few probes.
+            if mid_head >> 24 == id_head >> 24 {
+                exponential_steps_left = 0;
+            }
+            expected = if exponential_steps_left != 0 && upper_bound == bucket_end {
+                // All probes so far sort before `id`.
+                exponential_steps_left -= 1;
+                lower_bound.saturating_add(lower_bound - predicted - 1)
+            } else if exponential_steps_left != 0 && lower_bound == bucket_start {
+                // All probes so far sort after `id`.
+                exponential_steps_left -= 1;
+                upper_bound.saturating_sub(predicted - upper_bound + 1)
+            } else {
+                u32::midpoint(lower_bound, upper_bound)
+            };
         }
         None
     }

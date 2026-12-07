@@ -236,6 +236,10 @@ mod tree_to_changes {
     }
 
     impl gix_traverse::tree::Visit for Delegate<'_> {
+        fn should_visit_entry(&mut self, _entry: &EntryRef<'_>) -> bool {
+            true
+        }
+
         fn pop_back_tracked_path_and_set_current(&mut self) {
             self.recorder.pop_back_tracked_path_and_set_current();
         }

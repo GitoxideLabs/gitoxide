@@ -57,6 +57,9 @@ pub(super) mod function {
         loop {
             for entry in tree {
                 let entry = entry.or_raise(|| gix_error::corruption("A tree could not be decoded during traversal"))?;
+                if !delegate.should_visit_entry(&entry) {
+                    continue;
+                }
                 if entry.mode.is_tree() {
                     delegate.push_path_component(entry.filename);
                     let action = delegate.visit_tree(&entry);

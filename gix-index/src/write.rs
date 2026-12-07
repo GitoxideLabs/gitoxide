@@ -1,4 +1,4 @@
-use gix_error::Result;
+use gix_error::{Result, ResultExt, validation};
 use std::io::Write;
 
 use crate::{State, Version, entry, extension, write::util::CountBytes};
@@ -27,7 +27,7 @@ pub enum Extensions {
         tree_cache: bool,
         /// Write the untracked-cache extension, if present.
         untracked_cache: bool,
-        /// Write the end-of-index-entry extension.
+        /// Write the end-of-index-entry extension when the end offset fits in 32 bits.
         end_of_index_entry: bool,
     },
     /// Write no optional extension at all for what should be the smallest possible index
@@ -86,53 +86,29 @@ impl State {
         }: Options,
     ) -> Result<Version> {
         let _span = gix_trace::detail!("gix_index::State::write()");
-        let version = self.detect_required_version();
-
-        let mut write = CountBytes::new(out);
         let num_entries: u32 = self
             .entries()
             .len()
             .try_into()
             .expect("definitely not 4billion entries");
-        let removed_entries: u32 = self
-            .entries()
-            .iter()
-            .filter(|e| e.flags.contains(entry::Flags::REMOVE))
-            .count()
-            .try_into()
-            .expect("definitely not too many entries");
+        let (version, removed_entries) = self.required_version_and_removed_entries();
 
+        let mut write = CountBytes::new(out);
         let offset_to_entries =
             header(&mut write, version, num_entries - removed_entries).map_err(gix_hash::io::from_std_io)?;
-        let offset_to_extensions = entries(&mut write, self, offset_to_entries).map_err(gix_hash::io::from_std_io)?;
-        let (extension_toc, out) = self
-            .write_extensions(write, offset_to_extensions, extensions)
-            .map_err(gix_hash::io::from_std_io)?;
-
-        if num_entries > 0
-            && extensions
-                .should_write(extension::end_of_index_entry::SIGNATURE)
-                .is_some()
-            && !extension_toc.is_empty()
-        {
-            extension::end_of_index_entry::write_to(out, self.object_hash, offset_to_extensions, extension_toc)?;
-        }
+        entries(&mut write, self, offset_to_entries).map_err(gix_hash::io::from_std_io)?;
+        self.write_extensions(write, extensions, num_entries != 0)?;
 
         Ok(version)
     }
 
-    fn write_extensions<T>(
-        &self,
-        mut write: CountBytes<T>,
-        offset_to_extensions: u32,
-        extensions: Extensions,
-    ) -> std::io::Result<(Vec<(extension::Signature, u32)>, T)>
+    fn write_extensions<T>(&self, mut write: CountBytes<T>, extensions: Extensions, has_entries: bool) -> Result
     where
         T: std::io::Write,
     {
         let invalidate = matches!(extensions, Extensions::All);
         type WriteExtFn<'a> = &'a dyn Fn(&mut dyn std::io::Write) -> Option<std::io::Result<extension::Signature>>;
-        let extensions: &[WriteExtFn<'_>] = &[
+        let writers: &[WriteExtFn<'_>] = &[
             &|write| {
                 extensions
                     .should_write(extension::tree::SIGNATURE)
@@ -155,52 +131,68 @@ impl State {
             },
         ];
 
-        let mut offset_to_previous_ext = offset_to_extensions;
-        let mut out = Vec::with_capacity(5);
-        for write_ext in extensions {
-            if let Some(signature) = write_ext(&mut write).transpose()? {
-                let offset_past_ext = write.count;
-                let ext_size = offset_past_ext - offset_to_previous_ext - (extension::MIN_SIZE as u32);
-                offset_to_previous_ext = offset_past_ext;
-                out.push((signature, ext_size));
+        let offset_to_extensions = write.count;
+        let mut extension_toc = Vec::new();
+        for write_ext in writers {
+            let offset = write.count;
+            if let Some(signature) = write_ext(&mut write).transpose().map_err(gix_hash::io::from_std_io)? {
+                let ext_size = u32::try_from(write.count - offset - extension::MIN_SIZE as u64)
+                    .or_raise(|| validation("Index extension size exceeds the 32-bit limit"))?;
+                extension_toc.push((signature, ext_size));
             }
         }
-        Ok((out, write.inner))
+
+        if has_entries
+            && extensions
+                .should_write(extension::end_of_index_entry::SIGNATURE)
+                .is_some()
+            && !extension_toc.is_empty()
+            && let Ok(offset_to_extensions) = u32::try_from(offset_to_extensions)
+        {
+            extension::end_of_index_entry::write_to(
+                write.inner,
+                self.object_hash,
+                offset_to_extensions,
+                extension_toc,
+            )?;
+        }
+        Ok(())
     }
 }
 
 impl State {
-    fn detect_required_version(&self) -> Version {
-        self.entries
-            .iter()
-            .find_map(|e| e.flags.contains(entry::Flags::EXTENDED).then_some(Version::V3))
-            .unwrap_or(Version::V2)
+    /// Return the version needed to store all entries, along with the number of entries that are removed when writing.
+    fn required_version_and_removed_entries(&self) -> (Version, u32) {
+        let (mut version, mut removed_entries) = (Version::V2, 0);
+        for entry in &self.entries {
+            if entry.flags.contains(entry::Flags::EXTENDED) {
+                version = Version::V3;
+            }
+            if entry.flags.contains(entry::Flags::REMOVE) {
+                removed_entries += 1;
+            }
+        }
+        (version, removed_entries)
     }
 }
 
-fn header<T: std::io::Write>(
-    out: &mut CountBytes<T>,
-    version: Version,
-    num_entries: u32,
-) -> std::result::Result<u32, std::io::Error> {
+fn header<T: std::io::Write>(out: &mut CountBytes<T>, version: Version, num_entries: u32) -> std::io::Result<u64> {
     let version = match version {
         Version::V2 => 2_u32.to_be_bytes(),
         Version::V3 => 3_u32.to_be_bytes(),
         Version::V4 => 4_u32.to_be_bytes(),
     };
 
-    out.write_all(crate::decode::header::SIGNATURE)?;
-    out.write_all(&version)?;
-    out.write_all(&num_entries.to_be_bytes())?;
+    let mut header = [0; crate::decode::header::SIZE];
+    header[..4].copy_from_slice(crate::decode::header::SIGNATURE);
+    header[4..8].copy_from_slice(&version);
+    header[8..].copy_from_slice(&num_entries.to_be_bytes());
+    out.write_all(&header)?;
 
     Ok(out.count)
 }
 
-fn entries<T: std::io::Write>(
-    out: &mut CountBytes<T>,
-    state: &State,
-    header_size: u32,
-) -> std::result::Result<u32, std::io::Error> {
+fn entries<T: std::io::Write>(out: &mut CountBytes<T>, state: &State, header_size: u64) -> std::io::Result<()> {
     for entry in state.entries() {
         if entry.flags.contains(entry::Flags::REMOVE) {
             continue;
@@ -215,12 +207,12 @@ fn entries<T: std::io::Write>(
         }
     }
 
-    Ok(out.count)
+    Ok(())
 }
 
 mod util {
     pub struct CountBytes<T> {
-        pub count: u32,
+        pub count: u64,
         pub inner: T,
     }
 
@@ -241,13 +233,70 @@ mod util {
             let written = self.inner.write(buf)?;
             self.count = self
                 .count
-                .checked_add(u32::try_from(written).expect("we don't write 4GB buffers"))
-                .ok_or_else(|| std::io::Error::other("Cannot write indices larger than 4 gigabytes"))?;
+                .checked_add(written as u64)
+                .ok_or_else(|| std::io::Error::other("Index size exceeds the 64-bit byte count"))?;
             Ok(written)
+        }
+
+        fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+            let count = self
+                .count
+                .checked_add(buf.len() as u64)
+                .ok_or_else(|| std::io::Error::other("Index size exceeds the 64-bit byte count"))?;
+            self.inner.write_all(buf)?;
+            self.count = count;
+            Ok(())
         }
 
         fn flush(&mut self) -> std::io::Result<()> {
             self.inner.flush()
         }
+    }
+
+    #[test]
+    fn writes_track_offsets_beyond_u32() -> gix_error::TestResult {
+        use std::io::Write;
+        let mut out = CountBytes {
+            count: u64::from(u32::MAX) - 1,
+            inner: Vec::new(),
+        };
+        out.write_all(b"ab")?;
+        assert_eq!(out.write(b"c")?, 1, "a single write also succeeds past 4 GiB");
+        assert_eq!(out.count, u64::from(u32::MAX) + 2, "the count keeps its high bits");
+        assert_eq!(out.inner, b"abc", "all bytes reach the sink");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eoie_depends_on_the_start_of_extensions() -> gix_error::TestResult {
+        let object_hash = gix_testtools::object_hash();
+        let mut state = State::new(object_hash);
+        state.is_sparse = true;
+
+        let sdir = b"sdir\0\0\0\0";
+        let mut with_eoie = sdir.to_vec();
+        extension::end_of_index_entry::write_to(
+            &mut with_eoie,
+            object_hash,
+            u32::MAX,
+            [(extension::sparse::SIGNATURE, 0)],
+        )?;
+        for (count, expected) in [
+            (u64::from(u32::MAX), with_eoie.as_slice()),
+            (u64::from(u32::MAX) + 1, sdir.as_slice()),
+        ] {
+            let mut out = Vec::new();
+            state.write_extensions(CountBytes { count, inner: &mut out }, Extensions::All, true)?;
+            assert_eq!(
+                out, expected,
+                "only EOIE depends on whether the offset {count} fits in u32, so not fittings just means no EOIE is written"
+            );
+        }
+        Ok(())
     }
 }

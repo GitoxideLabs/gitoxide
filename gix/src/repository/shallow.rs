@@ -48,6 +48,6 @@ impl Repository {
     pub(crate) fn shallow_file_override(&self) -> Option<BString> {
         self.config
             .resolved
-            .string_filter(gitoxide::Core::SHALLOW_FILE, &mut self.filter_config_section())
+            .string_filter(gitoxide::Core::SHALLOW_FILE, self.filter_config_section())
     }
 }
