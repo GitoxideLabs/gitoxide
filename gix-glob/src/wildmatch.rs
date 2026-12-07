@@ -52,7 +52,13 @@ pub(crate) mod function {
     /// Setting this limit to something reasonable means less compute time spent on unnecessarily complex patterns, or malicious ones.
     const RECURSION_LIMIT: usize = 64;
 
-    fn match_recursive(pattern: &BStr, text: &BStr, mode: Mode, depth: usize) -> Result {
+    fn match_recursive(
+        pattern: &BStr,
+        text: &BStr,
+        mode: Mode,
+        depth: usize,
+        literal_suffix_len: &mut Option<usize>,
+    ) -> Result {
         if depth == RECURSION_LIMIT {
             return RecursionLimitReached;
         }
@@ -116,10 +122,12 @@ pub(crate) mod function {
                                         // Without a slash, `rest` has to match the last path component,
                                         // while `**/` matches everything in front of it.
                                         let is_last_component = !rest.contains(&SLASH);
-                                        if is_last_component {
+                                        let rest_matches_slash =
+                                            rest.starts_with(b"**") && rest.iter().all(|&b| b == STAR);
+                                        if is_last_component && !rest_matches_slash {
                                             text = text.rfind_byte(SLASH).map_or(text, |pos| text[pos + 1..].as_bstr());
                                         }
-                                        match match_recursive(rest, text, mode, depth + 1) {
+                                        match match_recursive(rest, text, mode, depth + 1, literal_suffix_len) {
                                             // `rest` may still match once `**/` matches directories.
                                             NoMatch | AbortToStarStar if !is_last_component => {}
                                             NoMatch | AbortToStarStar => return AbortAll,
@@ -186,8 +194,17 @@ pub(crate) mod function {
                     }
 
                     let rest = &pattern[p_idx..];
-                    // Patterns tend to end with a wildcard or a short literal, so look at the end first.
-                    if !rest.iter().rev().any(|b| crate::parse::GLOB_CHARACTERS.contains(b)) {
+                    // All recursive pattern slices share the same end. Find the literal suffix once.
+                    if !crate::parse::GLOB_CHARACTERS.contains(&p_ch)
+                        && rest.len()
+                            <= *literal_suffix_len.get_or_insert_with(|| {
+                                pattern
+                                    .iter()
+                                    .rev()
+                                    .position(|b| crate::parse::GLOB_CHARACTERS.contains(b))
+                                    .unwrap_or(pattern.len())
+                            })
+                    {
                         // The literal `rest` must be the end of the text, with `*` matching everything in front of it.
                         let text = &text[t_idx..];
                         let Some(star_len) = text.len().checked_sub(rest.len()) else {
@@ -236,7 +253,13 @@ pub(crate) mod function {
                                 return if match_slash { AbortAll } else { AbortToStarStar };
                             }
                         }
-                        let res = match_recursive(pattern[p_idx..].as_bstr(), text[t_idx..].as_bstr(), mode, depth + 1);
+                        let res = match_recursive(
+                            pattern[p_idx..].as_bstr(),
+                            text[t_idx..].as_bstr(),
+                            mode,
+                            depth + 1,
+                            literal_suffix_len,
+                        );
                         if res != NoMatch {
                             if !match_slash || res != AbortToStarStar {
                                 return res;
@@ -426,7 +449,7 @@ pub(crate) mod function {
     ///
     /// `mode` can be used to adjust the way the matching is performed.
     pub fn wildmatch(pattern: &BStr, value: &BStr, mode: Mode) -> bool {
-        let res = match_recursive(pattern, value, mode, 0);
+        let res = match_recursive(pattern, value, mode, 0, &mut None);
         if res == Result::RecursionLimitReached {
             gix_trace::error!("Recursion limit of {} reached for pattern '{pattern}'", RECURSION_LIMIT);
         }
