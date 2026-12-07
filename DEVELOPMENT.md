@@ -371,6 +371,10 @@ Windows baseline doctests and MSRV builds. `--all-platforms` shows these exact a
 a local run never attempts another host's native checks. Isolated package tests and Windows binary
 checks have their own CI jobs to run concurrently with native tests, retaining their Cargo feature selections.
 
+The hosted runners launch the 32-bit Linux QA command directly in pinned Debian containers. Checkout,
+cache handling and coverage artifact handling run on the host. Docker logs the QA process's output
+and CI reports the container state on failure.
+
 FreeBSD x86-64 runs baseline Cargo tests for packages that opt in with `qa.extra-platforms`.
 Both fast and exhaustive plans restrict this job to opted-in packages; fast plans also require
 them to be affected. `gix-notify` opts in to exercise its `notify` kqueue backend. The job runs
