@@ -327,12 +327,12 @@ pub fn file(
                         resource_cache,
                         id,
                         previous_id,
-                        file_path,
-                        file_path,
+                        current_file_path.as_ref(),
+                        current_file_path.as_ref(),
                         options.diff_algorithm,
                         &mut stats,
                     )?;
-                    hunks_to_blame = process_changes(hunks_to_blame, changes.clone(), suspect, *parent_id);
+                    hunks_to_blame = process_changes(hunks_to_blame, changes, suspect, *parent_id, None);
                     if let Some(ref mut blame_path) = blame_path {
                         let has_blame_been_passed = hunks_to_blame.iter().any(|hunk| hunk.has_suspect(parent_id));
 
@@ -359,24 +359,22 @@ pub fn file(
                         resource_cache,
                         id,
                         source_id,
-                        file_path,
+                        current_file_path.as_ref(),
                         source_location.as_ref(),
                         options.diff_algorithm,
                         &mut stats,
                     )?;
-                    hunks_to_blame = process_changes(hunks_to_blame, changes, suspect, *parent_id);
+                    hunks_to_blame = process_changes(
+                        hunks_to_blame,
+                        changes,
+                        suspect,
+                        *parent_id,
+                        Some(source_location.as_ref()),
+                    );
 
-                    let mut has_blame_been_passed = false;
-
-                    for hunk in hunks_to_blame.iter_mut() {
-                        if hunk.has_suspect(parent_id) {
-                            hunk.source_file_name = Some(source_location.clone());
-
-                            has_blame_been_passed = true;
-                        }
-                    }
-
-                    if has_blame_been_passed && let Some(ref mut blame_path) = blame_path {
+                    if let Some(ref mut blame_path) = blame_path
+                        && hunks_to_blame.iter().any(|hunk| hunk.has_suspect(parent_id))
+                    {
                         let blame_path_entry = BlamePathEntry {
                             source_file_path: current_file_path.clone(),
                             previous_source_file_path: Some(source_location.clone()),
@@ -474,6 +472,7 @@ fn coalesce_blame_entries(lines_blamed: Vec<BlameEntry>) -> Vec<BlameEntry> {
                 let previous_source_range = previous_entry.range_in_source_file();
                 let current_source_range = entry.range_in_source_file();
                 if previous_entry.commit_id == entry.commit_id
+                    && previous_entry.source_file_name == entry.source_file_name
                     && previous_blamed_range.end == current_blamed_range.start
                     // As of 2024-09-19, the check below only is in `git`, but not in `libgit2`.
                     && previous_source_range.end == current_source_range.start
@@ -1099,7 +1098,7 @@ fn initial_state(
                 .to_vec();
 
             let changes = blob_changes_from_data(&first_suspect_blob, &blamed_file_blob, options.diff_algorithm, stats);
-            hunks_to_blame = process_changes(hunks_to_blame, changes, null_id, first_suspect);
+            hunks_to_blame = process_changes(hunks_to_blame, changes, null_id, first_suspect, None);
 
             unblamed_to_out_is_done(&mut hunks_to_blame, &mut out, null_id);
 

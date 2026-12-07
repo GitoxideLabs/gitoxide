@@ -332,10 +332,18 @@ fn process_changes(
     changes: Vec<Change>,
     suspect: ObjectId,
     parent: ObjectId,
+    rename_source: Option<&gix_object::bstr::BStr>,
 ) -> Vec<UnblamedHunk> {
     let mut new_hunks_to_blame = Vec::new();
 
-    for mut hunk in hunks_to_blame.into_iter().map(Some) {
+    for hunk in hunks_to_blame {
+        // Another side of a merge may already have reached this parent via a different path.
+        if !hunk.has_suspect(&suspect) {
+            new_hunks_to_blame.push(hunk);
+            continue;
+        }
+        let start = new_hunks_to_blame.len();
+        let mut hunk = Some(hunk);
         let mut offset_in_destination = Offset::Added(0);
 
         let mut changes_iter = changes.iter().cloned();
@@ -355,6 +363,13 @@ fn process_changes(
 
             if hunk.is_none() {
                 break;
+            }
+        }
+        if let Some(source) = rename_source {
+            for hunk in &mut new_hunks_to_blame[start..] {
+                if hunk.has_suspect(&parent) {
+                    hunk.source_file_name = Some(source.to_owned());
+                }
             }
         }
     }
