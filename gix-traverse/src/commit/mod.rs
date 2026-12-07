@@ -27,6 +27,15 @@ pub mod simple;
 /// Instantiate with [`topo::Builder`].
 pub struct Topo<Find, Predicate> {
     commit_graph: Option<gix_commitgraph::Graph>,
+    /// Commit-graph metadata, indexed like `commits`.
+    ///
+    /// Cached graph positions let the walker read parents without looking up commit IDs again.
+    /// Traversal priorities let it limit how much history it explores before yielding commits.
+    /// Keeping this metadata separate keeps `commits` smaller for walks without a commit graph.
+    graph_commits: Vec<topo::GraphCommit>,
+    /// Tips and ends passed to [`Self::restart_without_graph()`] if a graph edge is unreadable during iteration.
+    /// Consumed on the first restart attempt, even if it fails, so later errors cannot trigger another restart.
+    graph_roots: Option<(Vec<topo::CommitIdx>, Vec<topo::CommitIdx>)>,
     find: Find,
     predicate: Predicate,
     /// All commits seen so far, in order of discovery.
@@ -35,7 +44,7 @@ pub struct Topo<Find, Predicate> {
     commit_idx_by_id: gix_hashtable::hash_table::HashTable<topo::CommitIdx>,
     /// The parents of all loaded `commits`, with each commit owning one contiguous range.
     parents_pool: Vec<topo::CommitIdx>,
-    /// With no hidden tips a first-parent walk will never need the other parents of an object.
+    /// Graphless first-parent walks handle hidden side ancestry in the separate frontier walk.
     odb_first_parent_only: bool,
     explore_queue: PriorityQueue<u64, topo::CommitIdx>,
     indegree_queue: PriorityQueue<u64, topo::CommitIdx>,

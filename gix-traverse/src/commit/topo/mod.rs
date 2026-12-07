@@ -30,6 +30,8 @@ bitflags! {
         const ParentsLoaded = 0b100000000000;
         /// The position in the commit-graph is known.
         const InGraph = 0b1000000000000;
+        /// An item already returned to the caller before a possible fallback to objects.
+        const Yielded = 0b10000000000000;
     }
 }
 
@@ -43,23 +45,35 @@ impl CommitIdx {
     }
 }
 
-/// Everything known about a commit, kept once per commit for the duration of the walk.
+/// Data used by both object-database and commit-graph walks.
 pub(super) struct Commit {
     id: gix_hash::ObjectId,
     /// Only valid if [`WalkFlags::Loaded`] is set.
     commit_time: gix_date::SecondsSinceUnixEpoch,
     /// Only valid if [`WalkFlags::HasIndegree`] is set.
     indegree: i32,
-    /// Only valid if [`WalkFlags::Loaded`] is set.
-    generation: gix_commitgraph::Generation,
-    /// Generation used for ordering: corrected date on a v2 graph, topological generation on v1, infinity otherwise.
-    priority: u64,
-    /// Only valid if [`WalkFlags::InGraph`] is set.
-    graph_pos: gix_commitgraph::Position,
     /// The cached range in `Topo::parents_pool`. A first-parent walk need not cache the other parents.
     parents_start: u32,
     parents_len: u32,
     flags: WalkFlags,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct GraphCommit {
+    pos: gix_commitgraph::Position,
+    generation: gix_commitgraph::Generation,
+    /// Corrected commit date when available, otherwise the topological generation.
+    priority: u64,
+}
+
+impl Default for GraphCommit {
+    fn default() -> Self {
+        Self {
+            pos: gix_commitgraph::Position(0),
+            generation: gix_commitgraph::Generation::UNCOMPUTED,
+            priority: u64::MAX,
+        }
+    }
 }
 
 impl Commit {

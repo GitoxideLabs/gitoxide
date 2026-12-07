@@ -462,23 +462,33 @@ fn assert_unseen_generation_matches_git(
 }
 
 /// Return the `repo_name` repository with octopus merges inside and outside of a commit-graph that covers the
-/// older half of the history. In `corrupt`, the graph can't provide the second parent of its octopus merge.
+/// older half of the history. In `corrupt`, the octopus merge has an unreadable parent and a different graph timestamp.
 fn octopus_fixture(repo_name: &str) -> gix_testtools::TestResult<(PathBuf, gix_odb::Handle)> {
     let (fixture_dir, ()) =
-        gix_testtools::scripted_fixture_read_only_with_post("make_repo_for_topo_octopus.sh", 1, |fixture| {
+        gix_testtools::scripted_fixture_read_only_with_post("make_repo_for_topo_octopus.sh", 2, |fixture| {
             if let gix_testtools::FixtureState::Uninitialized(path) = fixture {
-                let graph_path = path.join("corrupt/.git/objects/info/commit-graph");
+                let repo_dir = path.join("corrupt");
+                let commits = parse_commit_names(&repo_dir)?;
+                let graph_path = repo_dir.join(".git/objects/info/commit-graph");
+                let file = gix_commitgraph::File::at(&graph_path)?;
+                let octopus = file.lookup(commits["octo3"]).expect("the octopus is in the graph");
+                let hash_len = file.object_hash().len_in_bytes();
                 let mut data = std::fs::read(&graph_path)?;
                 let table_end = 8 + usize::from(data[6]) * 12;
-                let extra_edges = data[8..table_end]
-                    .as_chunks::<12>()
-                    .0
-                    .iter()
-                    .find(|entry| &entry[..4] == b"EDGE")
-                    .expect("Git writes an extra-edge list for octopus merges");
-                let first_edge_offset = usize::try_from(u64::from_be_bytes(extra_edges[4..].try_into()?))?;
+                let chunks = data[8..table_end].as_chunks::<12>().0;
+                let chunk_offset = |name: &[u8; 4]| {
+                    let entry = chunks
+                        .iter()
+                        .find(|entry| &entry[..4] == name)
+                        .expect("the fixture has this chunk");
+                    let offset = u64::from_be_bytes(entry[4..].try_into().expect("eight-byte chunk offset"));
+                    usize::try_from(offset).expect("the fixture offset fits in usize")
+                };
+                let first_edge_offset = chunk_offset(b"EDGE");
+                let date_offset = chunk_offset(b"CDAT") + octopus.0 as usize * (hash_len + 16) + hash_len + 12;
                 // The last edge of a commit, pointing to a commit position that is far out of range.
                 data[first_edge_offset..][..4].copy_from_slice(&0x80ff_ffff_u32.to_be_bytes());
+                data[date_offset..][..4].copy_from_slice(&1_700_000_650_u32.to_be_bytes());
                 // Replace Git's read-only file rather than changing a live mapping.
                 let replacement = graph_path.with_file_name("corrupt-commit-graph");
                 std::fs::write(&replacement, data)?;
@@ -614,22 +624,44 @@ fn corrupt_commit_graph_parents_are_read_from_the_odb() -> gix_testtools::TestRe
                 "only a walk that needs the unreadable edge must fall back to the object database"
             );
             assert_eq!(
+                actual.iter().all(|info| info.generation.is_none()),
+                !first_only,
+                "after fallback, returned metadata comes from the object database"
+            );
+            assert_eq!(
+                actual[0].commit_time,
+                Some(if first_only { 1_700_000_650 } else { 1_700_000_600 }),
+                "the merge uses its object timestamp once the graph is discarded"
+            );
+            assert_eq!(
                 actual[0].parent_ids.as_slice(),
                 &all_parents[..if first_only { 1 } else { 3 }],
                 "--{order} --{parent_mode}: the merge reports the requested parents in order"
             );
         }
     }
+    let mut selected = std::collections::HashSet::new();
     let late_fallback = topo::Builder::from_iters(&odb, [commits["left"], commits["right"]], None::<Vec<ObjectId>>)
         .sorting(topo::Sorting::TopoOrder)
         .with_commit_graph(Some(graph))
+        .with_predicate(|id| {
+            assert!(selected.insert(id.to_owned()), "fallback reuses the predicate decision");
+            true
+        })
         .build()?
-        .map(|info| info.map(|info| info.id))
         .collect::<gix_error::Result<Vec<_>>>()?;
     assert_eq!(
-        late_fallback,
+        late_fallback.iter().map(|info| info.id).collect::<Vec<_>>(),
         rev_list_baseline(&repo_dir, "late-fallback")?,
         "a fallback on one branch must count outstanding children on the other before emitting their common root"
+    );
+    let octopus = late_fallback
+        .iter()
+        .position(|info| info.id == commits["octo3"])
+        .expect("the octopus merge is reachable");
+    assert!(
+        late_fallback[octopus..].iter().all(|info| info.generation.is_none()),
+        "a late fallback also discards graph metadata on the remaining commits"
     );
     Ok(())
 }

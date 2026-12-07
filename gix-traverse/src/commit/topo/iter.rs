@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 
 use crate::commit::{
     Info, ParentIds, Parents, Topo,
-    topo::{Commit, CommitIdx, Sorting, WalkFlags},
+    topo::{Commit, CommitIdx, GraphCommit, Sorting, WalkFlags},
 };
 
 fn missing_indegree() -> Error {
@@ -51,6 +51,13 @@ impl Queue {
             inner_vec.sort_by_key(|a| a.0);
         }
     }
+
+    pub(super) fn clear(&mut self) {
+        match self {
+            Self::Date(q) => q.clear(),
+            Self::Topo(q) => q.clear(),
+        }
+    }
 }
 
 impl<Find, Predicate> Topo<Find, Predicate>
@@ -58,9 +65,16 @@ where
     Find: gix_object::Find,
     Predicate: FnMut(&oid) -> bool,
 {
-    /// Once a corrupt graph is dropped, unknown generations may lead back to any queued commit.
     fn cutoff(&self, generation: u64) -> u64 {
         if self.commit_graph.is_some() { generation } else { 0 }
+    }
+
+    pub(super) fn priority(&self, idx: CommitIdx) -> u64 {
+        if self.commits[idx.index()].flags.contains(WalkFlags::InGraph) {
+            self.graph_commits[idx.index()].priority
+        } else {
+            u64::MAX
+        }
     }
 
     pub(super) fn compute_indegrees_to_depth(&mut self, gen_cutoff: u64) -> Result {
@@ -93,7 +107,7 @@ where
 
                 if !parent.flags.contains(WalkFlags::InDegree) {
                     parent.flags |= WalkFlags::InDegree;
-                    self.indegree_queue.insert(parent.priority, parent_idx);
+                    self.indegree_queue.insert(self.priority(parent_idx), parent_idx);
                 }
             }
         }
@@ -120,7 +134,7 @@ where
                 let parent = &mut self.commits[parent_idx.index()];
                 if !parent.flags.contains(WalkFlags::Explored) {
                     parent.flags |= WalkFlags::Explored;
-                    self.explore_queue.insert(parent.priority, parent_idx);
+                    self.explore_queue.insert(self.priority(parent_idx), parent_idx);
                 }
             }
         }
@@ -137,7 +151,7 @@ where
                 continue;
             }
 
-            let cutoff = self.cutoff(parent.priority);
+            let cutoff = self.cutoff(self.priority(parent_idx));
             if cutoff < self.min_gen {
                 self.min_gen = cutoff;
                 self.compute_indegrees_to_depth(self.min_gen)?;
@@ -188,7 +202,7 @@ where
         if commit.flags.contains(WalkFlags::Added) {
             // A late hidden mark must reach every parent, including ones skipped by first-parent traversal.
             commit.flags.remove(WalkFlags::Added);
-            self.explore_queue.insert(commit.priority, idx);
+            self.explore_queue.insert(self.priority(idx), idx);
         }
     }
 
@@ -226,12 +240,13 @@ where
                 && let Some(pos) = graph.lookup(commit.id)
             {
                 commit.flags |= WalkFlags::InGraph;
-                commit.graph_pos = pos;
+                graph_commit_slot(&mut self.graph_commits, idx).pos = pos;
             }
             if commit.flags.contains(WalkFlags::InGraph) {
-                let graph_commit = graph.commit_at(commit.graph_pos);
-                commit.generation = graph_commit.generation();
-                commit.priority = if graph.corrected_commit_dates_available()
+                let cached = &mut self.graph_commits[idx.index()];
+                let graph_commit = graph.commit_at(cached.pos);
+                cached.generation = graph_commit.generation();
+                cached.priority = if graph.corrected_commit_dates_available()
                     && let Some(date) = graph_commit.corrected_commit_date()?
                 {
                     if date == u64::MAX {
@@ -239,7 +254,7 @@ where
                     }
                     date
                 } else {
-                    u64::from(commit.generation.get())
+                    u64::from(cached.generation.get())
                 };
                 commit.flags |= WalkFlags::Loaded;
                 commit.commit_time = graph_commit.committer_timestamp() as i64;
@@ -263,17 +278,18 @@ where
             "only commits in the graph are loaded without their parents"
         );
         let parents_start = self.parents_pool.len();
-        for parent_pos in graph.commit_at(commit.graph_pos).iter_parents() {
-            let Ok(parent_pos) = parent_pos else {
-                // Discard the incomplete range and use the object database from now on.
-                self.parents_pool.truncate(parents_start);
-                self.commit_graph = None;
-                return self.load_from_odb(idx);
+        for parent_pos in graph.commit_at(self.graph_commits[idx.index()].pos).iter_parents() {
+            let parent_pos = match parent_pos {
+                Ok(pos) => pos,
+                Err(err) => {
+                    self.commit_graph = None;
+                    return Err(err);
+                }
             };
             let parent_idx = intern(&mut self.commits, &mut self.commit_idx_by_id, graph.id_at(parent_pos))?;
             let parent = &mut self.commits[parent_idx.index()];
             parent.flags |= WalkFlags::InGraph;
-            parent.graph_pos = parent_pos;
+            graph_commit_slot(&mut self.graph_commits, parent_idx).pos = parent_pos;
             self.parents_pool.push(parent_idx);
             if first_only {
                 // A late hidden mark can still request all parents. Don't inspect side edges before then.
@@ -283,8 +299,7 @@ where
         self.set_parents(idx, parents_start, true)
     }
 
-    /// Read the parents of the commit at `idx` from the object database, along with its commit time
-    /// unless it's loaded already.
+    /// Read the parents and commit time of the commit at `idx` from the object database.
     fn load_from_odb(&mut self, idx: CommitIdx) -> Result {
         let parents_start = self.parents_pool.len();
         let commit_iter = self
@@ -313,12 +328,8 @@ where
             }
         }
         let commit = &mut self.commits[idx.index()];
-        if !commit.flags.contains(WalkFlags::Loaded) {
-            commit.flags |= WalkFlags::Loaded;
-            commit.generation = gix_commitgraph::Generation::INFINITY;
-            commit.priority = u64::MAX;
-            commit.commit_time = commit_time;
-        }
+        commit.flags |= WalkFlags::Loaded;
+        commit.commit_time = commit_time;
         self.set_parents(idx, parents_start, true)
     }
 
@@ -336,23 +347,33 @@ where
     }
 
     fn pop_commit(&mut self) -> Option<Result<Info>> {
-        let idx = self.topo_queue.pop()?;
-        self.commits[idx.index()].indegree = 0;
-        if let Err(e) = self.expand_topo_walk(idx) {
-            return Some(Err(e));
-        }
+        loop {
+            let idx = self.topo_queue.pop()?;
+            self.commits[idx.index()].indegree = 0;
+            if let Err(e) = self.expand_topo_walk(idx) {
+                return Some(Err(e));
+            }
 
-        let commit = &self.commits[idx.index()];
-        let mut parent_ids = ParentIds::new();
-        for parent_idx in &self.parents_pool[commit.parents_range(matches!(self.parents, Parents::First))] {
-            parent_ids.push(self.commits[parent_idx.index()].id);
+            let commit = &mut self.commits[idx.index()];
+            if commit.flags.contains(WalkFlags::Yielded) {
+                continue;
+            }
+            commit.flags |= WalkFlags::Yielded;
+            let commit = &self.commits[idx.index()];
+            let mut parent_ids = ParentIds::new();
+            for parent_idx in &self.parents_pool[commit.parents_range(matches!(self.parents, Parents::First))] {
+                parent_ids.push(self.commits[parent_idx.index()].id);
+            }
+            return Some(Ok(Info {
+                id: commit.id,
+                parent_ids,
+                generation: commit
+                    .flags
+                    .contains(WalkFlags::InGraph)
+                    .then(|| self.graph_commits[idx.index()].generation),
+                commit_time: Some(commit.commit_time),
+            }));
         }
-        Some(Ok(Info {
-            id: commit.id,
-            parent_ids,
-            generation: (commit.generation != gix_commitgraph::Generation::INFINITY).then_some(commit.generation),
-            commit_time: Some(commit.commit_time),
-        }))
     }
 }
 
@@ -364,8 +385,26 @@ where
     type Item = Result<Info>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.pop_commit()
+        let next = self.pop_commit()?;
+        if next.is_err()
+            && self.commit_graph.is_none()
+            && let Some((tips, ends)) = self.graph_roots.take()
+        {
+            if let Err(err) = self.restart_without_graph(&tips, &ends) {
+                return Some(Err(err));
+            }
+            return self.pop_commit();
+        }
+        Some(next)
     }
+}
+
+fn graph_commit_slot(commits: &mut Vec<GraphCommit>, idx: CommitIdx) -> &mut GraphCommit {
+    let index = idx.index();
+    if index >= commits.len() {
+        commits.resize(index + 1, GraphCommit::default());
+    }
+    &mut commits[index]
 }
 
 /// Return the index of the commit with `id`, which is added to `commits` if it wasn't seen before.
@@ -390,9 +429,6 @@ pub(super) fn intern(
                 id: commit_id.to_owned(),
                 commit_time: 0,
                 indegree: 0,
-                generation: gix_commitgraph::Generation::UNCOMPUTED,
-                priority: 0,
-                graph_pos: gix_commitgraph::Position(0),
                 parents_start: 0,
                 parents_len: 0,
                 flags: WalkFlags::empty(),

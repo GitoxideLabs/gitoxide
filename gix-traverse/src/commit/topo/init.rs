@@ -7,7 +7,7 @@ use gix_revwalk::PriorityQueue;
 use crate::commit::{
     Parents, Topo,
     topo::{
-        Sorting, WalkFlags,
+        CommitIdx, Sorting, WalkFlags,
         iter::{intern, is_selected},
     },
 };
@@ -129,15 +129,19 @@ where
     /// extreme clock skew can leave hidden ancestors beyond the stopping point.
     /// With a commit graph containing an uncomputed-generation layer, this explores all reachable
     /// history and computes indegrees before yielding, while still using the graph for lookups.
+    /// An unreadable graph parent edge restarts the walk from the object database and skips commits already yielded.
     pub fn build(self) -> Result<Topo<Find, Predicate>> {
         let mut w = Topo {
+            odb_first_parent_only: matches!(self.parents, Parents::First)
+                && (self.commit_graph.is_none() || self.ends.is_empty()),
             commit_graph: self.commit_graph,
+            graph_commits: Vec::new(),
+            graph_roots: None,
             find: self.find,
             predicate: self.predicate,
             commits: Vec::new(),
             commit_idx_by_id: Default::default(),
             parents_pool: Vec::new(),
-            odb_first_parent_only: matches!(self.parents, Parents::First) && self.ends.is_empty(),
             explore_queue: PriorityQueue::new(),
             indegree_queue: PriorityQueue::new(),
             topo_queue: super::iter::Queue::new(self.sorting),
@@ -157,7 +161,47 @@ where
             .iter()
             .map(|end_id| intern(&mut w.commits, &mut w.commit_idx_by_id, end_id))
             .collect::<Result<_>>()?;
+        let had_graph = w.commit_graph.is_some();
+        if let Err(err) = w.initialize(&tips, &ends) {
+            if !had_graph || w.commit_graph.is_some() {
+                return Err(err);
+            }
+            w.restart_without_graph(&tips, &ends)?;
+        }
+        if w.commit_graph.is_some() {
+            w.graph_roots = Some((tips, ends));
+        }
+        Ok(w)
+    }
+}
 
+impl<Find, Predicate> Topo<Find, Predicate>
+where
+    Find: gix_object::Find,
+    Predicate: FnMut(&oid) -> bool,
+{
+    /// Restart the walk from its original `tips` and `ends` using the object database.
+    ///
+    /// Call this after an unreadable parent edge has disabled the commit graph during initialization
+    /// or iteration. Rebuild traversal state, including indegrees and hidden ancestry, but retain
+    /// cached predicate decisions and remember which commits have already been yielded to avoid duplicates.
+    pub(super) fn restart_without_graph(&mut self, tips: &[CommitIdx], ends: &[CommitIdx]) -> Result {
+        for commit in &mut self.commits {
+            commit.flags &= WalkFlags::Selected | WalkFlags::Rejected | WalkFlags::Yielded;
+            commit.parents_start = 0;
+            commit.parents_len = 0;
+        }
+        self.graph_commits = Vec::new();
+        self.parents_pool.clear();
+        self.explore_queue.clear();
+        self.indegree_queue.clear();
+        self.topo_queue.clear();
+        self.odb_first_parent_only = matches!(self.parents, Parents::First);
+        self.min_gen = u64::MAX;
+        self.initialize(tips, ends)
+    }
+
+    fn initialize(&mut self, tips: &[CommitIdx], ends: &[CommitIdx]) -> Result {
         // Both tips and ends start in the explore and indegree queues.
         let tip_flags = WalkFlags::Explored | WalkFlags::InDegree | WalkFlags::HasIndegree;
         let end_flags = tip_flags | WalkFlags::Uninteresting;
@@ -167,73 +211,73 @@ where
             .map(|idx| (*idx, tip_flags))
             .chain(ends.iter().map(|idx| (*idx, end_flags)))
         {
-            w.load(idx)?;
-            let commit = &mut w.commits[idx.index()];
+            self.load(idx)?;
+            let priority = self.priority(idx);
+            let commit = &mut self.commits[idx.index()];
             commit.indegree = 1;
             commit.flags |= flags;
 
-            if commit.priority < w.min_gen {
-                w.min_gen = commit.priority;
-            }
-
-            w.explore_queue.insert(commit.priority, idx);
-            w.indegree_queue.insert(commit.priority, idx);
+            self.min_gen = self.min_gen.min(priority);
+            self.explore_queue.insert(priority, idx);
+            self.indegree_queue.insert(priority, idx);
         }
 
-        if w.commit_graph.is_none() && !self.ends.is_empty() {
-            let mut sorted_tips: Vec<_> = tips.iter().map(|idx| w.commits[idx.index()].id).collect();
+        if self.commit_graph.is_none() && !ends.is_empty() {
+            let mut sorted_tips: Vec<_> = tips.iter().map(|idx| self.commits[idx.index()].id).collect();
+            let end_ids: Vec<_> = ends.iter().map(|idx| self.commits[idx.index()].id).collect();
             sorted_tips.sort_unstable();
             let hidden = crate::commit::simple::compute_hidden_frontier(
                 &sorted_tips,
-                &self.ends,
-                &w.find,
+                &end_ids,
+                &self.find,
                 None,
-                w.parents,
+                self.parents,
                 |id| {
-                    let idx = intern(&mut w.commits, &mut w.commit_idx_by_id, id)?;
-                    Ok(is_selected(&mut w.commits, &mut w.predicate, idx))
+                    let idx = intern(&mut self.commits, &mut self.commit_idx_by_id, id)?;
+                    Ok(is_selected(&mut self.commits, &mut self.predicate, idx))
                 },
             )?;
             // Limit the range before computing indegrees, as Git does before sorting a limited walk.
-            for id in hidden.keys().chain(&self.ends) {
-                let idx = intern(&mut w.commits, &mut w.commit_idx_by_id, id)?;
-                w.commits[idx.index()].flags |= WalkFlags::Uninteresting | WalkFlags::Pruned;
+            for id in hidden.keys().chain(&end_ids) {
+                let idx = intern(&mut self.commits, &mut self.commit_idx_by_id, id)?;
+                self.commits[idx.index()].flags |= WalkFlags::Uninteresting | WalkFlags::Pruned;
             }
         } else {
             // NOTE: Parents of the ends must also be marked uninteresting for some
             // reason. See handle_commit()
-            for end_idx in &ends {
-                w.load_parents(*end_idx, false)?;
-                for pool_idx in w.commits[end_idx.index()].parents_range(false) {
-                    let parent_idx = w.parents_pool[pool_idx];
-                    w.load(parent_idx)?;
-                    w.commits[parent_idx.index()].flags |= WalkFlags::Uninteresting;
+            for &end_idx in ends {
+                self.load_parents(end_idx, false)?;
+                for pool_idx in self.commits[end_idx.index()].parents_range(false) {
+                    let parent_idx = self.parents_pool[pool_idx];
+                    self.load(parent_idx)?;
+                    self.commits[parent_idx.index()].flags |= WalkFlags::Uninteresting;
                 }
             }
         }
 
-        if w.commit_graph
+        if self
+            .commit_graph
             .as_ref()
             .is_some_and(|graph| !graph.generation_numbers_available())
         {
             // An unseen zero-generation layer can lead back to higher generations. Settle all
             // hidden marks before counting indegrees, and disable depth limits for the whole walk.
-            w.min_gen = 0;
-            w.explore_to_depth(w.min_gen)?;
+            self.min_gen = 0;
+            self.explore_to_depth(self.min_gen)?;
         }
-        w.compute_indegrees_to_depth(w.min_gen)?;
+        self.compute_indegrees_to_depth(self.min_gen)?;
 
         // NOTE: in Git the ends are also added to the topo_queue in addition to
         // the tips, but then in simplify_commit() Git is told to ignore it. For
         // now the tests pass.
-        for idx in tips {
-            let commit = &w.commits[idx.index()];
+        for &idx in tips {
+            let commit = &self.commits[idx.index()];
             if commit.indegree == 1 && !commit.flags.contains(WalkFlags::Uninteresting) {
-                w.topo_queue.push(commit.commit_time, idx);
+                self.topo_queue.push(commit.commit_time, idx);
             }
         }
 
-        w.topo_queue.initial_sort();
-        Ok(w)
+        self.topo_queue.initial_sort();
+        Ok(())
     }
 }
