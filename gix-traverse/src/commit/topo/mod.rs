@@ -62,8 +62,7 @@ pub(super) struct Commit {
 pub(super) struct GraphCommit {
     pos: gix_commitgraph::Position,
     generation: gix_commitgraph::Generation,
-    /// Corrected commit date when available, otherwise the topological generation.
-    priority: u64,
+    corrected_commit_date: Option<gix_commitgraph::CorrectedCommitDate>,
 }
 
 impl Default for GraphCommit {
@@ -71,7 +70,7 @@ impl Default for GraphCommit {
         Self {
             pos: gix_commitgraph::Position(0),
             generation: gix_commitgraph::Generation::UNCOMPUTED,
-            priority: u64::MAX,
+            corrected_commit_date: None,
         }
     }
 }

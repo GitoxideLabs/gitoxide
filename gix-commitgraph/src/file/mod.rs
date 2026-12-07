@@ -10,6 +10,7 @@ mod init;
 pub mod verify;
 
 const COMMIT_DATA_ENTRY_SIZE_SANS_HASH: usize = 16;
+pub(crate) const COMMIT_TIMESTAMP_MASK: u64 = (1 << 34) - 1;
 pub(crate) const FAN_LEN: usize = 256;
 const HEADER_LEN: usize = 8;
 

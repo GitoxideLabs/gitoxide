@@ -70,8 +70,14 @@ where
     }
 
     pub(super) fn priority(&self, idx: CommitIdx) -> u64 {
-        if self.commits[idx.index()].flags.contains(WalkFlags::InGraph) {
-            self.graph_commits[idx.index()].priority
+        if let Some(graph) = &self.commit_graph
+            && self.commits[idx.index()].flags.contains(WalkFlags::InGraph)
+        {
+            let commit = &self.graph_commits[idx.index()];
+            graph
+                .generation_order()
+                .priority(Some(commit.generation), commit.corrected_commit_date)
+                .unwrap_or(u64::MAX)
         } else {
             u64::MAX
         }
@@ -246,16 +252,7 @@ where
                 let cached = &mut self.graph_commits[idx.index()];
                 let graph_commit = graph.commit_at(cached.pos);
                 cached.generation = graph_commit.generation();
-                cached.priority = if graph.corrected_commit_dates_available()
-                    && let Some(date) = graph_commit.corrected_commit_date()?
-                {
-                    if date == u64::MAX {
-                        return Err(corruption("Commit-graph corrected commit date cannot be infinity").raise());
-                    }
-                    date
-                } else {
-                    u64::from(cached.generation.get())
-                };
+                cached.corrected_commit_date = graph_commit.corrected_commit_date()?;
                 commit.flags |= WalkFlags::Loaded;
                 commit.commit_time = graph_commit.committer_timestamp() as i64;
                 return Ok(());

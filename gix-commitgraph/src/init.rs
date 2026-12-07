@@ -1,4 +1,4 @@
-use crate::{File, Graph, MAX_COMMITS};
+use crate::{File, Generation, GenerationOrder, Graph, MAX_COMMITS};
 use gix_error::Result;
 use gix_error::{OptionExt, ResultExt, bail, corruption, message, validation};
 use std::{
@@ -113,15 +113,24 @@ impl Graph {
             f1 = f2;
         }
 
+        let generation_order = GenerationOrder {
+            corrected_dates: files.iter().all(|file| file.generation_data_offset.is_some()),
+            // Git writes each file with either all zero or all computed v1 levels.
+            topological_generations: files.iter().all(|file| {
+                file.iter_commits()
+                    .next()
+                    .is_none_or(|commit| commit.generation() != Generation::UNCOMPUTED)
+            }),
+        };
         let mut parent_position_limit = 0;
         for file in files.iter_mut() {
             parent_position_limit += file.num_commits();
             file.parent_position_limit = parent_position_limit;
+            file.generation_order = Some(generation_order);
         }
-        let corrected_commit_dates_available = files.iter().all(|file| file.generation_data_offset.is_some());
         Ok(Self {
             files,
-            corrected_commit_dates_available,
+            generation_order,
         })
     }
 }

@@ -183,7 +183,7 @@ fn corrected_dates_avoid_expanding_older_hidden_history() -> gix_testtools::Test
     for (name, uses_corrected_dates) in [("v1", false), ("v2", true), ("split-v2", true), ("mixed", false)] {
         let graph = gix_commitgraph::Graph::from_info_dir(&dir.join(name), gix_testtools::object_hash())?;
         assert_eq!(
-            graph.corrected_commit_dates_available(),
+            graph.generation_order().uses_corrected_commit_dates(),
             uses_corrected_dates,
             "{name}: only graphs with v2 data in every layer can use corrected dates"
         );
@@ -605,7 +605,7 @@ fn unseen_uncomputed_generation_in_a_split_graph_matches_git() -> gix_testtools:
         || gix_commitgraph::Graph::from_info_dir(&repo_dir.join(".git/objects/info"), gix_testtools::object_hash());
     let graph = load_graph()?;
     assert!(
-        !graph.generation_numbers_available(),
+        !graph.generation_order().topological().allows_cutoffs(),
         "an uncomputed intermediate layer prevents generation-ordered stopping"
     );
     let root_generation = graph

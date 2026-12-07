@@ -45,6 +45,13 @@ impl<T> Graph<'_, '_, T> {
         self.commit_graph.as_ref().map(CommitGraph::as_ref)
     }
 
+    /// Return the order of the backing graph, or the default order without ancestry cutoffs.
+    pub fn generation_order(&self) -> gix_commitgraph::GenerationOrder {
+        self.commit_graph()
+            .map(gix_commitgraph::Graph::generation_order)
+            .unwrap_or_default()
+    }
+
     /// Consume this graph and recover its owned commit-graph, if any.
     /// Returns `None` for a borrowed commit-graph, which stays with its original owner.
     pub fn into_commit_graph(self) -> Option<gix_commitgraph::Graph> {
@@ -481,15 +488,22 @@ pub struct Commit<T> {
     pub parents: SmallVec<[gix_hash::ObjectId; 1]>,
     /// The time at which the commit was created.
     pub commit_time: SecondsSinceUnixEpoch,
-    /// The generation of the commit, if read from a commit-graph, including uncomputed or capped values.
+    /// The v1 topological generation if read from a commit-graph, including uncomputed or capped values.
     pub generation: Option<Generation>,
     /// The corrected commit date (generation version 2), if every commit-graph layer provides it.
-    ///
-    /// Unlike the timestamp, this value is strictly greater than the value of each parent.
-    /// Git reserves zero for unavailable generation data.
-    pub corrected_commit_date: Option<std::num::NonZeroU64>,
+    pub corrected_commit_date: Option<gix_commitgraph::CorrectedCommitDate>,
     /// Any kind of data to associate with this commit.
     pub data: T,
+}
+
+impl<T> Commit<T> {
+    /// Select a usable ancestry key for this commit, using the order of the graph it was read from.
+    pub fn ancestry_generation(
+        &self,
+        order: gix_commitgraph::GenerationOrder,
+    ) -> Option<gix_commitgraph::AncestryGeneration> {
+        order.ancestry_generation(self.generation, self.corrected_commit_date)
+    }
 }
 
 impl<T> std::fmt::Debug for Commit<T>

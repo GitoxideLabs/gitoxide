@@ -1,6 +1,6 @@
 //! Low-level operations on individual commits.
 use crate::{
-    File, Generation, Position,
+    AncestryGeneration, CorrectedCommitDate, File, Generation, Position,
     file::{self, EXTENDED_EDGES_MASK, LAST_EXTENDED_EDGE_MASK, NO_PARENT},
 };
 use gix_error::{OptionExt, Result, bail, corruption, message};
@@ -38,7 +38,7 @@ impl<'a> Commit<'a> {
             parent2: ParentEdge::from_raw(read_u32(&bytes[file.hash_len + 4..][..4])),
             generation: Generation::new(read_u32(&bytes[file.hash_len + 8..][..4]) >> 2),
             commit_timestamp: u64::from_be_bytes(bytes[file.hash_len + 8..][..8].try_into().unwrap())
-                & 0x0003_ffff_ffff,
+                & file::COMMIT_TIMESTAMP_MASK,
         }
     }
 
@@ -54,14 +54,19 @@ impl<'a> Commit<'a> {
         self.generation
     }
 
-    /// Return the corrected commit date, if this file contains generation numbers version 2.
+    /// Return the corrected commit date (v2 generation), if available.
     ///
-    /// This is the maximum of one, the commit timestamp, and each parent's corrected date plus one.
-    /// It preserves topological order even when timestamps go backwards. Check
-    /// [`Graph::corrected_commit_dates_available()`][crate::Graph::corrected_commit_dates_available]
-    /// before comparing dates from different files in a split graph.
-    /// Malformed overflow offsets, zero dates, and dates that overflow `u64` are reported as corruption.
-    pub fn corrected_commit_date(&self) -> Result<Option<u64>> {
+    /// Commits obtained through a [`crate::Graph`] only expose this if every layer has v2 data.
+    /// A standalone file exposes its own dates, without accounting for any other layers.
+    /// Invalid offsets, zero, overflow and the reserved infinity value are reported as corruption.
+    pub fn corrected_commit_date(&self) -> Result<Option<CorrectedCommitDate>> {
+        if self
+            .file
+            .generation_order
+            .is_some_and(|order| !order.uses_corrected_commit_dates())
+        {
+            return Ok(None);
+        }
         let Some(start) = self.file.generation_data_offset else {
             return Ok(None);
         };
@@ -85,10 +90,21 @@ impl<'a> Commit<'a> {
             .commit_timestamp
             .checked_add(offset)
             .ok_or_raise(|| corruption("Commit-graph corrected commit date overflows u64"))?;
-        if date == 0 {
-            bail!(corruption("Commit-graph corrected commit date must be positive"));
-        }
+        let date = CorrectedCommitDate::new(date)
+            .ok_or_raise(|| corruption("Commit-graph corrected commit date must be positive and cannot be infinity"))?;
         Ok(Some(date))
+    }
+
+    /// Return a usable generation key from the owning graph, using its measure for the whole chain.
+    ///
+    /// This can be `None` even when [`Self::generation()`] returns a v1 level: standalone files and
+    /// graphs with uncomputed layers cannot provide a v1 ancestry bound, and capped levels cannot
+    /// be used either. If the whole chain has v2 data, use that instead and report decode failures.
+    pub fn ancestry_generation(&self) -> Result<Option<AncestryGeneration>> {
+        let Some(order) = self.file.generation_order else {
+            return Ok(None);
+        };
+        Ok(order.ancestry_generation(Some(self.generation()), self.corrected_commit_date()?))
     }
 
     /// Returns an iterator over the parent positions for lookup in the owning [Graph][crate::Graph].

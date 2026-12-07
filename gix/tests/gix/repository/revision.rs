@@ -467,7 +467,7 @@ fn nonmonotonic_corrected_dates_fall_back_to_topological_generations() -> TestRe
                     repo.object_hash(),
                 )?;
                 assert!(
-                    base_graph.corrected_commit_dates_available(),
+                    base_graph.generation_order().uses_corrected_commit_dates(),
                     "a valid layer can use dates above u32::MAX"
                 );
                 let graph_path = split_dir.join(format!("graph-{layer}.graph"));

@@ -3,7 +3,7 @@ use std::{
     collections::VecDeque,
 };
 
-use gix_commitgraph::Generation;
+use gix_commitgraph::{Generation, GenerationOrder};
 use gix_date::SecondsSinceUnixEpoch;
 use gix_error::Result;
 use gix_hash::{ObjectId, oid};
@@ -86,13 +86,6 @@ bitflags::bitflags! {
     }
 }
 
-/// A paint queue uses the same generation scale throughout the walk.
-#[derive(Clone, Copy)]
-enum PaintOrder {
-    Topological,
-    CorrectedDate,
-}
-
 /// Priority for hidden-frontier painting, with commit time as a tie-breaker.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 struct GenThenTime {
@@ -102,13 +95,11 @@ struct GenThenTime {
 }
 
 impl GenThenTime {
-    fn new<T>(commit: &gix_revwalk::graph::Commit<T>, order: PaintOrder) -> Self {
-        let generation = match order {
-            PaintOrder::Topological => commit.generation.map(|level| u64::from(level.get())),
-            PaintOrder::CorrectedDate => commit.corrected_commit_date.map(std::num::NonZeroU64::get),
-        };
+    fn new<T>(commit: &gix_revwalk::graph::Commit<T>, order: GenerationOrder) -> Self {
         Self {
-            generation: generation.unwrap_or(u64::MAX),
+            generation: order
+                .priority(commit.generation, commit.corrected_commit_date)
+                .unwrap_or(u64::MAX),
             time: commit.commit_time,
         }
     }
@@ -118,11 +109,8 @@ impl GenThenTime {
         self.generation == u64::from(Generation::UNCOMPUTED.get())
     }
 
-    fn has_reliable_generation(self, order: PaintOrder) -> bool {
-        match order {
-            PaintOrder::Topological => !self.is_uncomputed() && self.generation < u64::from(Generation::MAX.get()),
-            PaintOrder::CorrectedDate => self.generation != u64::MAX,
-        }
+    fn has_reliable_generation(self, order: GenerationOrder) -> bool {
+        order.is_reliable_priority(self.generation)
     }
 }
 
@@ -203,7 +191,7 @@ struct PaintedCommit<'a> {
 }
 
 impl<'a> PaintedCommit<'a> {
-    fn new<T>(commit: &'a gix_revwalk::graph::Commit<T>, flags: PaintFlags, order: PaintOrder) -> Self {
+    fn new<T>(commit: &'a gix_revwalk::graph::Commit<T>, flags: PaintFlags, order: GenerationOrder) -> Self {
         PaintedCommit {
             parents: &commit.parents,
             priority: GenThenTime::new(commit, order),
@@ -213,11 +201,11 @@ impl<'a> PaintedCommit<'a> {
 }
 
 trait Paint {
-    fn get(&self, id: &oid, order: PaintOrder) -> Option<PaintedCommit<'_>>;
+    fn get(&self, id: &oid, order: GenerationOrder) -> Option<PaintedCommit<'_>>;
     fn update(
         &mut self,
         id: ObjectId,
-        order: PaintOrder,
+        order: GenerationOrder,
         update: impl FnOnce(GenThenTime, &mut PaintFlags),
     ) -> Result<()>;
     fn mark_hidden(&mut self, id: &oid) -> Option<&crate::commit::ParentIds>;
@@ -227,7 +215,7 @@ trait Paint {
 /// Paint a single walk without a shared cache. The temporary graph keeps metadata and flags together;
 /// only the frontier IDs survive after painting.
 impl Paint for gix_revwalk::Graph<'_, '_, gix_revwalk::graph::Commit<PaintFlags>> {
-    fn get(&self, id: &oid, order: PaintOrder) -> Option<PaintedCommit<'_>> {
+    fn get(&self, id: &oid, order: GenerationOrder) -> Option<PaintedCommit<'_>> {
         self.get(id)
             .map(|commit| PaintedCommit::new(commit, commit.data, order))
     }
@@ -235,7 +223,7 @@ impl Paint for gix_revwalk::Graph<'_, '_, gix_revwalk::graph::Commit<PaintFlags>
     fn update(
         &mut self,
         id: ObjectId,
-        order: PaintOrder,
+        order: GenerationOrder,
         update: impl FnOnce(GenThenTime, &mut PaintFlags),
     ) -> Result<()> {
         self.get_or_insert_full_commit(id, |commit| update(GenThenTime::new(&*commit, order), &mut commit.data))?;
@@ -273,7 +261,7 @@ struct SharedPaint<'a> {
 }
 
 impl Paint for SharedPaint<'_> {
-    fn get(&self, id: &oid, order: PaintOrder) -> Option<PaintedCommit<'_>> {
+    fn get(&self, id: &oid, order: GenerationOrder) -> Option<PaintedCommit<'_>> {
         let flags = *self.flags.get(id)?;
         Some(PaintedCommit::new(
             self.metadata.get(id).expect("painted commits have metadata"),
@@ -285,7 +273,7 @@ impl Paint for SharedPaint<'_> {
     fn update(
         &mut self,
         id: ObjectId,
-        order: PaintOrder,
+        order: GenerationOrder,
         update: impl FnOnce(GenThenTime, &mut PaintFlags),
     ) -> Result<()> {
         use gix_hashtable::hash_map::Entry;
@@ -369,13 +357,10 @@ fn paint_frontier(
     parents: Parents,
     mut predicate: impl FnMut(&oid) -> Result<bool>,
 ) -> Result<Frontier> {
-    let order = if commit_graph.is_some_and(gix_commitgraph::Graph::corrected_commit_dates_available) {
-        PaintOrder::CorrectedDate
-    } else {
-        PaintOrder::Topological
-    };
-    let mut saw_uncomputed_generation = matches!(order, PaintOrder::Topological)
-        && commit_graph.is_some_and(|graph| !graph.generation_numbers_available());
+    let order = commit_graph
+        .map(gix_commitgraph::Graph::generation_order)
+        .unwrap_or_default();
+    let mut saw_uncomputed_generation = commit_graph.is_some() && !order.allows_cutoffs();
     let mut queue = gix_revwalk::PriorityQueue::<GenThenTime, ObjectId>::new();
     let mut unhidden_tips = visible_tips.len();
     let mut last_visible_time = SecondsSinceUnixEpoch::MAX;

@@ -1,9 +1,10 @@
+use gix_commitgraph::{AncestryGeneration, GenerationOrder};
 use gix_error::{OptionExt, Result, ResultExt, bail, message};
 use gix_hash::ObjectId;
 
 use crate::{
     Graph,
-    graph::{Commit, Generation, IdMap},
+    graph::{Commit, IdMap},
 };
 
 /// A containment query for one target commit and any number of candidate tips.
@@ -13,7 +14,8 @@ use crate::{
 pub struct Query<'query, 'find, 'commit_graph, T = ()> {
     /// Caches decoded commits for reuse across queries with different targets.
     graph: &'query mut Graph<'find, 'commit_graph, Commit<T>>,
-    target_generation: Option<Generation>,
+    orders: [GenerationOrder; 2],
+    target_generations: [Option<AncestryGeneration>; 2],
     target_outside_graph: bool,
     /// Traversal state for this target, keyed by commits already in `graph`.
     /// Keeping it separate from `Commit<T>::data` preserves the caller's payload and avoids
@@ -52,8 +54,11 @@ impl<'query, 'find, 'commit_graph, T: Default> Query<'query, 'find, 'commit_grap
         graph: &'query mut Graph<'find, 'commit_graph, Commit<T>>,
     ) -> Result<Self> {
         let target_commit_id = target_commit_id.into();
-        let generation = load_generation(graph, target_commit_id)?;
-        let target_outside_graph = generation.is_none()
+        let order = graph.generation_order();
+        let orders = [order, order.topological()];
+        let commit = load_commit(graph, target_commit_id)?;
+        let target_generations = orders.map(|order| commit.ancestry_generation(order));
+        let target_outside_graph = commit.generation.is_none()
             && graph
                 .commit_graph()
                 .is_some_and(|disk| disk.lookup(target_commit_id).is_none());
@@ -61,7 +66,8 @@ impl<'query, 'find, 'commit_graph, T: Default> Query<'query, 'find, 'commit_grap
         answers.insert(target_commit_id, State::Yes);
         Ok(Query {
             graph,
-            target_generation: generation.filter(Generation::is_reliable),
+            orders,
+            target_generations,
             target_outside_graph,
             answers,
             stack: Vec::new(),
@@ -119,12 +125,19 @@ impl<'query, 'find, 'commit_graph, T: Default> Query<'query, 'find, 'commit_grap
             };
         }
 
-        let generation = load_generation(self.graph, commit_id)?;
-        // A commit-graph holds all ancestors of its commits. Reliable generations strictly decrease along parent links.
-        if generation.is_some_and(|generation| {
-            self.target_outside_graph
-                || (generation.is_reliable() && self.target_generation.is_some_and(|target| generation <= target))
-        }) {
+        let commit = load_commit(self.graph, commit_id)?;
+        // A commit-graph holds all ancestors of its commits. A distinct tip must have a higher key than its target.
+        if (commit.generation.is_some() && self.target_outside_graph)
+            || self
+                .orders
+                .into_iter()
+                .zip(self.target_generations)
+                .any(|(order, target)| {
+                    target
+                        .and_then(|target| commit.ancestry_generation(order)?.compare(target))
+                        .is_some_and(|ordering| !ordering.is_gt())
+                })
+        {
             self.answers.insert(commit_id, State::No);
             return Ok(Some(false));
         }
@@ -138,13 +151,13 @@ impl<'query, 'find, 'commit_graph, T: Default> Query<'query, 'find, 'commit_grap
     }
 }
 
-fn load_generation<T: Default>(
-    graph: &mut Graph<'_, '_, Commit<T>>,
+fn load_commit<'graph, T: Default>(
+    graph: &'graph mut Graph<'_, '_, Commit<T>>,
     commit_id: ObjectId,
-) -> Result<Option<Generation>> {
-    Ok(graph
+) -> Result<&'graph Commit<T>> {
+    let commit = graph
         .get_or_insert_commit(commit_id, |_| {})
         .or_raise(|| message!("Could not load commit {commit_id} for containment"))?
-        .ok_or_raise(|| message!("Commit {commit_id} could not be found for containment").not_found())?
-        .generation)
+        .ok_or_raise(|| message!("Commit {commit_id} could not be found for containment").not_found())?;
+    Ok(commit)
 }

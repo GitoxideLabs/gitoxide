@@ -381,7 +381,7 @@ fn assert_unseen_generation_matches_git(
         || gix_commitgraph::Graph::from_info_dir(&repo_dir.join(".git/objects/info"), gix_testtools::object_hash());
     let graph = load_graph()?;
     assert!(
-        !graph.generation_numbers_available(),
+        !graph.generation_order().topological().allows_cutoffs(),
         "the unseen middle layer prevents generation-ordered stopping"
     );
     let a = graph.commit_by_id(commits["A"]).expect("A is in the graph");
@@ -1107,7 +1107,7 @@ mod corrected_commit_dates {
                     for (graph_name, has_corrected_dates) in GRAPHS {
                         let graph = graph(&dir, graph_name)?;
                         assert_eq!(
-                            graph.corrected_commit_dates_available(),
+                            graph.generation_order().uses_corrected_commit_dates(),
                             has_corrected_dates,
                             "{graph_name}: corrected commit dates are only usable if all layers have them"
                         );

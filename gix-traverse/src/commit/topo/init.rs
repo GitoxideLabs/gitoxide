@@ -258,7 +258,7 @@ where
         if self
             .commit_graph
             .as_ref()
-            .is_some_and(|graph| !graph.generation_numbers_available())
+            .is_some_and(|graph| !graph.generation_order().allows_cutoffs())
         {
             // An unseen zero-generation layer can lead back to higher generations. Settle all
             // hidden marks before counting indegrees, and disable depth limits for the whole walk.

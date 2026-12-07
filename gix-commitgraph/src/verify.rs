@@ -26,7 +26,9 @@ pub struct Outcome {
 }
 
 impl Graph {
-    /// Traverse all commits in the graph and call `processor(&commit) -> Result<(), E>` on it while verifying checksums.
+    /// Traverse all commits in the graph and call `processor(&commit) -> Result<(), E>` on it while verifying checksums and generations.
+    /// When every layer provides corrected commit dates, verify their values against the commit timestamps and parent dates too.
+    /// A corrected date can retain high bits omitted by the packed 34-bit timestamp.
     ///
     /// When `processor` returns an error, the entire verification is stopped and the error returned.
     pub fn verify_integrity<E>(
@@ -78,11 +80,19 @@ impl Graph {
             let file_stats = file.traverse(|commit| {
                 let mut max_parent_generation = Generation::UNCOMPUTED;
                 let mut has_uncomputed_parent_generation = false;
+                let corrected_date = commit.corrected_commit_date()?;
+                let committer_timestamp = commit.committer_timestamp();
+                let mut expected_date = committer_timestamp.max(1);
                 for parent_pos in commit.iter_parents() {
-                    let parent_pos = parent_pos?;
-                    let generation = self.commit_at(parent_pos).generation();
+                    let parent = self.commit_at(parent_pos?);
+                    let generation = parent.generation();
                     max_parent_generation = max(max_parent_generation, generation);
                     has_uncomputed_parent_generation |= generation == Generation::UNCOMPUTED;
+                    if corrected_date.is_some()
+                        && let Some(parent_date) = parent.corrected_commit_date()?
+                    {
+                        expected_date = expected_date.max(parent_date.get() + 1);
+                    }
                 }
 
                 // Zero denotes legacy, uncomputed generations, not corrupt data.
@@ -99,6 +109,17 @@ impl Graph {
                     bail!(
                         "Commit {}'s generation should be {expected_generation} but is {generation}".corrupted(),
                         commit.id()
+                    );
+                }
+
+                if let Some(date) = corrected_date
+                    && date.get() != expected_date
+                    && (date.get() < expected_date || date.get() & file::COMMIT_TIMESTAMP_MASK != committer_timestamp)
+                {
+                    bail!(
+                        "Commit {}'s corrected commit date should be {expected_date} but is {}".corrupted(),
+                        commit.id(),
+                        date.get()
                     );
                 }
 

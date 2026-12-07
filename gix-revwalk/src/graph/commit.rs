@@ -1,3 +1,4 @@
+use gix_commitgraph::CorrectedCommitDate;
 use gix_date::SecondsSinceUnixEpoch;
 use gix_error::{ErrorExt, Result, message};
 use gix_error::{ResultExt, corruption};
@@ -51,13 +52,11 @@ impl<'graph, 'commit_graph> LazyCommit<'graph, 'commit_graph> {
 
     /// Return the corrected commit date if all layers of the backing commit graph provide it.
     ///
-    /// This can fail if an overflow offset in the commit graph is malformed.
-    pub fn corrected_commit_date(&self) -> Result<Option<u64>> {
+    /// Return an error if the date or its offset is malformed.
+    pub fn corrected_commit_date(&self) -> Result<Option<CorrectedCommitDate>> {
         match &self.backing {
-            Either::Right((commit_graph, pos)) if commit_graph.corrected_commit_dates_available() => {
-                commit_graph.commit_at(*pos).corrected_commit_date()
-            }
-            _ => Ok(None),
+            Either::Right((commit_graph, pos)) => commit_graph.commit_at(*pos).corrected_commit_date(),
+            Either::Left(_) => Ok(None),
         }
     }
 
@@ -130,7 +129,7 @@ impl<'graph, 'commit_graph> LazyCommit<'graph, 'commit_graph> {
                         message!("Commit-graph time could not be presented as signed integer: {actual}").corrupted()
                     })?,
                     generation: Some(commit.generation()),
-                    corrected_commit_date: self.corrected_commit_date()?.and_then(std::num::NonZeroU64::new),
+                    corrected_commit_date: commit.corrected_commit_date()?,
                     data,
                 }
             }
