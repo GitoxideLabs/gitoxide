@@ -457,6 +457,7 @@ impl OdbFixture {
                         self.component_path(*database, pack, Component::Pack).is_file()
                             && self.component_path(*database, pack, Component::Index).is_file()
                             && !self.corrupt_packs.contains(&(*database, pack))
+                            && !self.corrupt_indices.contains(&(*database, pack))
                     })
                     .flat_map(move |_| self.manifest.pack(pack).object_ids.iter().copied())
             })
