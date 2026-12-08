@@ -361,7 +361,9 @@ keeps landed-commit runs. The `Tests pass` gate requires the planner and all req
 Runs on `main` select only blocking QA jobs and the dependency advisory check. The advisory
 check runs there because its failures usually come from advisories against dependencies
 already locked on `main`, not from the change under test. Dependency advisories, package-size
-and WASM checks remain informational in local QA and the CI runs that select them.
+and WASM checks remain informational in local QA and the CI runs that select them. As a
+backstop for weeks without other CI runs, the `advisories` workflow also runs the advisory
+check on `main` every Monday, and its failure fails that run.
 
 ### What runs where
 

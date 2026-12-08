@@ -1,0 +1,39 @@
+name: advisories
+
+# A weekly backstop, so new advisories are reported on `main` even when no other CI runs.
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read # Required to check out the repository.
+
+env:
+  CARGO_TERM_COLOR: always
+  CLICOLOR: "1"
+
+jobs:
+  advisories:
+    name: Check dependency advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup update stable && rustup default stable
+      - name: Read the pinned cargo-deny version
+        id: version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.metadata.qa["tool-versions"]["cargo-deny"]')
+          echo "cargo-deny=$version" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-deny@${{ steps.version.outputs.cargo-deny }}
+      - name: Check dependency advisories
+        run: |
+          qa() { cargo run --profile qa --locked -p internal-tools --no-default-features --bin qa -- "$@"; }
+          qa plan --mode exhaustive > "$RUNNER_TEMP/qa-plan.json"
+          # Run it as a CI job: outside one, a nonblocking task's failure doesn't fail `qa`.
+          qa run --plan "$RUNNER_TEMP/qa-plan.json" --job advisories@linux-x86_64
