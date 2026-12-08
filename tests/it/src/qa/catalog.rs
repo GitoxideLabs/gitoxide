@@ -511,12 +511,23 @@ fn job(metadata: &Value, platform: &str, group: &str, tasks: &[Task]) -> Result<
     Ok(row)
 }
 
+/// The selected tasks that a plan schedules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scheduled {
+    All,
+    /// Tasks whose failure blocks a pull request.
+    Blocking,
+    /// Blocking tasks and dependency advisories, for runs on `main`. Advisory failures usually
+    /// come from dependencies already locked on `main`, not from the change under test.
+    MainBranch,
+}
+
 pub fn plan(
     metadata: &Value,
     selection: &Value,
     platform: &str,
     all_platforms: bool,
-    blocking_only: bool,
+    scheduled: Scheduled,
 ) -> Result<Value> {
     let mut described = Vec::new();
     let mut jobs = Vec::new();
@@ -527,7 +538,11 @@ pub fn plan(
     } {
         let tasks = tasks(metadata, selection, platform)?;
         let mut grouped: BTreeMap<&str, Vec<Task>> = BTreeMap::new();
-        for task in tasks.into_iter().filter(|task| !blocking_only || task.blocking) {
+        for task in tasks.into_iter().filter(|task| match scheduled {
+            Scheduled::All => true,
+            Scheduled::Blocking => task.blocking,
+            Scheduled::MainBranch => task.blocking || task.id == "advisories",
+        }) {
             if !all_platforms || assigned(&task, platform, selection["mode"] == "exhaustive") {
                 described.push(json!({"platform": platform, "task": task.json(metadata)?}));
                 grouped.entry(task.group).or_default().push(task);
@@ -832,7 +847,7 @@ mod tests {
                 tasks(&metadata, &selection, "freebsd-x86_64")?.is_empty(),
                 "unaffected extra platforms need no work"
             );
-            let plan = plan(&metadata, &selection, "linux-x86_64", true, false)?;
+            let plan = plan(&metadata, &selection, "linux-x86_64", true, Scheduled::All)?;
             assert!(
                 !plan["jobs"]
                     .as_array()
@@ -866,7 +881,7 @@ mod tests {
                 tasks,
                 "extra platform tests use the ordinary tests stage"
             );
-            let plan = plan(&metadata, &selection, "linux-x86_64", true, false)?;
+            let plan = plan(&metadata, &selection, "linux-x86_64", true, Scheduled::All)?;
             let row = plan["jobs"]
                 .as_array()
                 .expect("plan jobs")
@@ -917,7 +932,7 @@ mod tests {
             (json!({"mode":"fast", "packages":["gix-odb"]}), true),
             (json!({"mode":"exhaustive", "packages":[]}), true),
         ] {
-            let plan = plan(&metadata, &selection, "linux-x86_64", true, false)?;
+            let plan = plan(&metadata, &selection, "linux-x86_64", true, Scheduled::All)?;
             let jobs: Vec<_> = plan["jobs"]
                 .as_array()
                 .expect("plan jobs")
@@ -996,7 +1011,7 @@ mod tests {
             &json!({"mode":"exhaustive","packages":[]}),
             "linux-x86_64",
             true,
-            false,
+            Scheduled::All,
         )?;
         let job = plan["jobs"]
             .as_array()
@@ -1046,12 +1061,41 @@ mod tests {
         let mut metadata = metadata();
         metadata["packages"][0]["metadata"]["qa"]["wasm"] = json!({"targets": ["wasm32-wasip1"]});
         let selection = json!({"mode":"exhaustive", "packages":[]});
-        let full = plan(&metadata, &selection, "linux-x86_64", true, false)?;
-        let blocking = plan(&metadata, &selection, "linux-x86_64", true, true)?;
+        let full = plan(&metadata, &selection, "linux-x86_64", true, Scheduled::All)?;
+        let blocking = plan(&metadata, &selection, "linux-x86_64", true, Scheduled::Blocking)?;
         let full_jobs = full["jobs"].as_array().expect("plan jobs");
         let required: Vec<_> = full_jobs.iter().filter(|job| job["blocking"] == true).collect();
         assert!(required.len() < full_jobs.len(), "the full plan includes advisory jobs");
         assert_eq!(blocking["jobs"], json!(required), "every blocking job is kept");
+        Ok(())
+    }
+
+    #[test]
+    fn main_branch_plan_keeps_required_jobs_and_advisories() -> gix_error::TestResult {
+        let mut metadata = metadata();
+        metadata["packages"][0]["metadata"]["qa"]["wasm"] = json!({"targets": ["wasm32-wasip1"]});
+        let selection = json!({"mode":"exhaustive", "packages":[]});
+        let full = plan(&metadata, &selection, "linux-x86_64", true, Scheduled::All)?;
+        let main_branch = plan(&metadata, &selection, "linux-x86_64", true, Scheduled::MainBranch)?;
+        let full_jobs = full["jobs"].as_array().expect("plan jobs");
+        let advisories = |job: &&Value| job["tasks"] == json!(["advisories"]);
+        assert!(
+            full_jobs.iter().any(|job| advisories(&job) && job["blocking"] == false),
+            "the full plan includes the nonblocking advisories job"
+        );
+        let kept: Vec<_> = full_jobs
+            .iter()
+            .filter(|job| job["blocking"] == true || advisories(job))
+            .collect();
+        assert!(
+            kept.len() < full_jobs.len(),
+            "the full plan includes other nonblocking jobs"
+        );
+        assert_eq!(
+            main_branch["jobs"],
+            json!(kept),
+            "every blocking job and the advisories job are kept"
+        );
         Ok(())
     }
 
@@ -1070,7 +1114,7 @@ mod tests {
         for mode in ["fast", "exhaustive"] {
             let selection =
                 json!({"mode":mode, "packages":["gix-path","gitoxide","internal-tools","isolated-library"]});
-            let plan = plan(&metadata, &selection, "linux-x86_64", true, false)?;
+            let plan = plan(&metadata, &selection, "linux-x86_64", true, Scheduled::All)?;
             let jobs = plan["jobs"].as_array().expect("plan jobs");
             let owner = |task| {
                 jobs.iter()

@@ -56,7 +56,7 @@ jobs:
         run: |
           args=()
           if [[ "$GITHUB_REF" == refs/heads/main ]]; then
-            args+=(--blocking-only)
+            args+=(--main-branch)
           fi
           cargo run --profile qa --locked -p internal-tools --no-default-features --bin qa -- plan --all-platforms "${args[@]}" --mode "$QA_MODE" --base "$QA_BASE" --github-output "$GITHUB_OUTPUT"
 
