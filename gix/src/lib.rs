@@ -221,6 +221,8 @@ pub use types::{
 #[cfg(feature = "attributes")]
 pub use types::{Pathspec, PathspecDetached, Submodule};
 
+#[cfg(feature = "dirwalk")]
+pub mod clean;
 ///
 pub mod clone;
 pub mod commit;

@@ -1229,7 +1229,10 @@ pub mod clean {
         /// Print additional debug information to help understand decisions it made.
         #[arg(long)]
         pub debug: bool,
-        /// A dummy to easy with muscle-memory. This flag is assumed if provided or not, and has no effect.
+        /// Print statistics from the cleanup planning walk to stderr after the cleanup report.
+        #[arg(long)]
+        pub statistics: bool,
+        /// Accepted for Git compatibility. Preview is the default, and --execute takes precedence.
         #[arg(short = 'n', long)]
         pub dry_run: bool,
         /// Actually perform the operation, which deletes files on disk without chance of recovery.
@@ -1251,7 +1254,7 @@ pub mod clean {
         /// Exclusions also constrain traversal and directory contents.
         #[arg(long, short = 'm')]
         pub pathspec_matches_result: bool,
-        /// The git path specifications to list attributes for, or unset to read from stdin one per line.
+        /// Limit cleanup to these Git pathspecs.
         #[clap(value_parser = CheckPathSpec)]
         pub pathspec: Vec<BString>,
     }

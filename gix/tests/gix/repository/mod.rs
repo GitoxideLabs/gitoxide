@@ -11,6 +11,8 @@ mod attributes;
 #[cfg(feature = "blame")]
 mod blame;
 mod branch;
+#[cfg(feature = "dirwalk")]
+mod clean;
 pub(crate) mod config;
 #[cfg(feature = "excludes")]
 mod excludes;

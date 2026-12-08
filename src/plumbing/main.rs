@@ -329,6 +329,7 @@ pub fn main() -> Result<()> {
         #[cfg(feature = "gitoxide-core-tools-clean")]
         Subcommands::Clean(crate::plumbing::options::clean::Command {
             debug,
+            statistics,
             dry_run: _,
             execute,
             ignored,
@@ -345,6 +346,7 @@ pub fn main() -> Result<()> {
                 pathspec,
                 core::repository::clean::Options {
                     debug,
+                    statistics,
                     format,
                     execute,
                     ignored,

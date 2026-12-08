@@ -1,0 +1,690 @@
+use std::path::Path;
+
+use gix::{bstr::ByteSlice, clean::Platform, dir::entry::Kind};
+use gix_testtools::TestResult;
+
+fn candidates(
+    fixture: &Path,
+    patterns: &[&str],
+    configure: impl for<'repo> FnOnce(Platform<'repo>) -> Platform<'repo>,
+) -> TestResult<Vec<String>> {
+    candidates_in(
+        gix::open_opts(fixture, gix::open::Options::isolated())?,
+        patterns,
+        configure,
+    )
+}
+
+fn candidates_in(
+    repo: gix::Repository,
+    patterns: &[&str],
+    configure: impl for<'repo> FnOnce(Platform<'repo>) -> Platform<'repo>,
+) -> TestResult<Vec<String>> {
+    let outcome = configure(repo.clean()).dry_run(patterns.iter().copied())?;
+    let prefix = repo.prefix()?.unwrap_or(Path::new(""));
+    outcome
+        .entries()
+        .map(|entry| {
+            let path = gix::path::from_bstr(entry.rela_path.as_bstr())?;
+            let path = gix::path::relativize_with_prefix(&path, prefix);
+            let path = gix::path::to_unix_separators_on_windows(gix::path::into_bstr(path)?);
+            let mut path = path.to_str()?.to_owned();
+            if entry.disk_kind.is_some_and(|kind| kind.is_dir()) {
+                path.push('/');
+            }
+            Ok(path)
+        })
+        .collect()
+}
+
+fn git_candidates(output: &str) -> Vec<&str> {
+    output
+        .lines()
+        .map(|line| line.strip_prefix("Would remove ").expect("Git dry-run output"))
+        .collect()
+}
+
+#[test]
+fn default_cleanup_keeps_untracked_directories_outside_its_scope() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args("clean.sh", ["directory-scope"])?;
+    for (cwd, patterns, baseline) in [
+        ("", &[][..], "clean"),
+        ("tracked", &[][..], "clean-tracked"),
+        ("untracked", &[][..], "clean-untracked"),
+        ("untracked", &[":"][..], "clean-untracked-colon"),
+    ] {
+        let _cwd = gix_testtools::set_current_dir(fixture.join(cwd))?;
+        let actual = candidates(&fixture, patterns, |clean| clean)?;
+        let expected = std::fs::read_to_string(fixture.join(".git").join(baseline))?;
+        assert_eq!(
+            actual,
+            git_candidates(&expected),
+            "cleanup without -d matches Git from {cwd:?} with {patterns:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cleanup_pathspecs_use_a_shared_traversal_root() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args("clean.sh", ["pathspec-prefix"])?;
+    let worktree = gix::path::to_unix_separators_on_windows(gix::path::into_bstr(gix::path::realpath(&fixture)?)?);
+    let absolute_exclusion = format!(":(exclude){}/build-*/keep.tmp", worktree.to_str()?);
+    for (cwd, patterns, baseline) in [
+        ("", &["foo*/"][..], "clean-glob"),
+        ("tracked", &["local", ":(top)standalone"][..], "clean-from-subdirectory"),
+        ("project[1]", &["*.tmp"][..], "clean-literal-prefix"),
+        (
+            "",
+            &["build-one/", absolute_exclusion.as_str()][..],
+            "clean-absolute-exclusion",
+        ),
+    ] {
+        let _cwd = gix_testtools::set_current_dir(fixture.join(cwd))?;
+        let expected = std::fs::read_to_string(fixture.join(".git").join(baseline))?;
+        assert_eq!(
+            candidates(&fixture, patterns, |clean| clean)?,
+            git_candidates(&expected),
+            "traversal reaches every selected path from {cwd:?} with {patterns:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn directory_globs_do_not_inherit_through_tracked_directories() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args("clean.sh", ["directory-scope"])?;
+    let expected = std::fs::read_to_string(fixture.join(".git/clean-directory-glob"))?;
+    assert_eq!(
+        candidates(&fixture, &[":(glob)tracked*/"], |clean| clean)?,
+        git_candidates(&expected),
+        "the directory-only glob does not independently select files in an indexed directory"
+    );
+    Ok(())
+}
+
+#[test]
+fn cleanup_honors_exclusions_for_unspecified_attributes() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args("clean.sh", ["selected-directory"])?;
+    for pathspec_matches_result in [false, true] {
+        assert!(
+            candidates(
+                &fixture,
+                &["selected/file", ":(exclude,attr:!protect)selected/file"],
+                |clean| clean.pathspec_matches_result(pathspec_matches_result),
+            )?
+            .is_empty(),
+            "an absent attribute is unspecified (matching results: {pathspec_matches_result})"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cleanup_fails_when_a_missing_attribute_lookup_can_change_selection() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args("clean.sh", ["missing-attributes"])?;
+    for pathspec_matches_result in [false, true] {
+        for patterns in [
+            &["candidate", ":(exclude,attr:protect)candidate"][..],
+            &[":(attr:protect)candidate"],
+        ] {
+            let err = candidates(&fixture, patterns, |clean| {
+                clean.pathspec_matches_result(pathspec_matches_result)
+            })
+            .expect_err("cleanup must fail when it cannot evaluate an attribute pathspec");
+            assert!(format!("{err:?}").contains("attributes"), "{err:?}");
+        }
+    }
+    let expected = std::fs::read_to_string(fixture.join(".git/clean-redundant-attributes"))?;
+    for patterns in [[":(glob)dir/*", ":(attr:tag)dir"], [":(attr:tag)dir", ":(glob)dir/*"]] {
+        assert_eq!(
+            candidates(&fixture, &patterns, |clean| clean)?,
+            git_candidates(&expected),
+            "cleanup matches Git when the attribute-qualified inclusion cannot change the selection"
+        );
+    }
+    let err = candidates(
+        &fixture,
+        &[":(glob)summar[y]/", ":(exclude,attr:protect)summary/file"],
+        |clean| clean,
+    )
+    .expect_err("a failed exclusion can veto the enclosing directory summary");
+    assert!(format!("{err:?}").contains("attributes"), "{err:?}");
+    Ok(())
+}
+
+#[test]
+fn cleanup_uses_repository_case_rules_for_attributes() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args("clean.sh", ["attribute-case"])?;
+    let repo = gix::open_opts(
+        &fixture,
+        gix::open::Options::isolated().config_overrides(["core.ignoreCase=true"]),
+    )?;
+    let expected = std::fs::read_to_string(fixture.join(".git/clean-attribute-case"))?;
+    assert_eq!(
+        git_candidates(&expected),
+        ["attribute-case/discarded"],
+        "Git applies the lowercase attribute rule to the uppercase file"
+    );
+    assert_eq!(
+        candidates_in(
+            repo,
+            &[
+                "attribute-case/KEPT",
+                "attribute-case/discarded",
+                ":(exclude,attr:keep)attribute-case/*",
+            ],
+            |clean| clean,
+        )?,
+        git_candidates(&expected),
+        "an attribute-qualified exclusion protects the same path as in Git"
+    );
+    Ok(())
+}
+
+#[test]
+fn filtering_results_preserves_descendant_exclusions() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args("clean.sh", ["selected-directory"])?;
+    assert_eq!(
+        candidates(&fixture, &[":(glob)selected*"], |clean| clean
+            .directories(true)
+            .pathspec_matches_result(true))?,
+        ["selected/"],
+        "positive patterns can match the finished directory summary"
+    );
+    for directories in [false, true] {
+        for exclusion in [
+            ":(exclude)selected/sub/keep",
+            ":(exclude,glob)selected/s*",
+            ":(exclude,glob)selected/s*/",
+        ] {
+            assert_eq!(
+                candidates(&fixture, &["selected/", exclusion], |clean| clean
+                    .directories(directories)
+                    .pathspec_matches_result(true))?,
+                ["selected/file"],
+                "{exclusion} protects its match even when directory removal is {directories}"
+            );
+        }
+    }
+    assert_eq!(
+        candidates(&fixture, &["selected/file"], |clean| clean
+            .pathspec_matches_result(true))?,
+        ["selected/file"],
+        "a directory that cannot be removed must not hide a selected file"
+    );
+    Ok(())
+}
+
+#[test]
+fn repository_cleanup_requires_the_whole_repository_to_be_selected() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args("clean.sh", ["nested-repository"])?;
+    fn repositories(clean: Platform<'_>) -> Platform<'_> {
+        clean.repositories(true)
+    }
+    for (pattern, baseline) in [
+        ("nested*", "clean-nested-shell-glob"),
+        (":(glob)nested/**", "clean-nested-globstar"),
+    ] {
+        let expected = std::fs::read_to_string(fixture.join(".git").join(baseline))?;
+        assert_eq!(
+            candidates(&fixture, &[pattern], repositories)?,
+            git_candidates(&expected),
+            "cleanup matches Git when {pattern:?} selects the whole repository"
+        );
+    }
+    for pattern in ["nested?", ":(glob)nested*", ":(glob)nested*/"] {
+        assert!(
+            candidates(&fixture, &[pattern], repositories)?.is_empty(),
+            "{pattern:?} cannot select the entire subtree"
+        );
+    }
+    for patterns in [
+        [":(glob)nested*/", ":(glob)nested/**"],
+        [":(glob)nested/**", ":(glob)nested*/"],
+    ] {
+        assert_eq!(
+            candidates(&fixture, &patterns, repositories)?,
+            ["nested/"],
+            "a directory-only glob and a recursive glob combine in either order"
+        );
+    }
+    let patterns = ["nested?", "nested/.git", "nested/file", "nested/keep"];
+    assert_eq!(
+        candidates(&fixture, &patterns, repositories)?,
+        ["nested/"],
+        "individual operands can cover all paths in an opaque repository"
+    );
+    assert!(
+        candidates(&fixture, &patterns[..3], repositories)?.is_empty(),
+        "one unselected file protects the whole opaque repository"
+    );
+    for pattern in ["nested/", "nested*"] {
+        for (excluded, expected) in [
+            (":(exclude)nested/keep", &[][..]),
+            (":(exclude,icase)NESTED/KEEP", &[][..]),
+            (":(exclude,glob)nested/**/keep", &[][..]),
+            (":(exclude)nested/absent", &["nested/"][..]),
+            (":(exclude,glob)nested/**/absent", &["nested/"][..]),
+            (":(exclude)nested-sibling/keep", &["nested/"][..]),
+        ] {
+            assert_eq!(
+                candidates(&fixture, &[pattern, excluded], repositories)?,
+                expected,
+                "cleanup treats the repository as one candidate for {pattern:?}, subject to {excluded}"
+            );
+        }
+    }
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args("clean.sh", ["nested-bare"])?;
+    let repo = gix::open_opts(&fixture, gix::open::Options::isolated())?;
+    let outcome = repositories(repo.clean()).dry_run(["bare/"])?;
+    let entry = outcome
+        .entries()
+        .next()
+        .expect("a selected bare repository is a candidate");
+    assert_eq!(entry.rela_path, "bare", "its worktree-relative path is retained");
+    assert_eq!(
+        entry.disk_kind,
+        Some(Kind::Repository),
+        "a bare repository requires repository removal"
+    );
+    assert_eq!(outcome.entries().count(), 1, "the repository is a single candidate");
+    assert!(
+        candidates(&fixture, &["bare/config"], repositories)?.is_empty(),
+        "a pathspec aimed inside a bare repository cannot select its internals"
+    );
+    Ok(())
+}
+
+#[test]
+fn cleanup_preserves_the_current_directory_inside_an_opaque_repository() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args("clean.sh", ["nested-bare"])?;
+    for cwd in ["bare", "bare/objects"] {
+        let _cwd = gix_testtools::set_current_dir(fixture.join(cwd))?;
+        assert!(
+            candidates(&fixture, &[":(top)bare/"], |clean| clean
+                .directories(true)
+                .repositories(true))?
+            .is_empty(),
+            "an opaque cleanup candidate must not contain the current directory {cwd:?}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn special_files_prevent_directory_cleanup() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args("clean.sh", ["special"])?;
+    assert_eq!(
+        candidates(&fixture, &["dir/"], |clean| clean)?,
+        ["dir/file"],
+        "cleanup preserves the FIFO even when its parent is selected"
+    );
+    assert_eq!(
+        candidates(&fixture, &[], |clean| clean.directories(true).ignored(true))?,
+        ["dir/file", "ignored/file"],
+        "ignored directories must also preserve special files without a pathspec"
+    );
+    assert!(
+        candidates(&fixture, &["ignored/repo/"], |clean| clean
+            .directories(true)
+            .repositories(true)
+            .ignored(true)
+            .precious(true))?
+        .is_empty(),
+        "a special file is protected even within an otherwise selected opaque repository"
+    );
+    Ok(())
+}
+
+mod execute {
+    use std::{cell::Cell, fs, path::Path};
+
+    use gix::{
+        Repository,
+        clean::Skip,
+        dir::entry::{Kind, Property, Status},
+        error::ResultExt,
+    };
+    use gix_testtools::{Creation, TestResult, tempfile::TempDir};
+
+    fn writable_fixture() -> TestResult<TempDir> {
+        Ok(gix_testtools::scripted_fixture_writable_with_args(
+            "clean.sh",
+            ["execute"],
+            Creation::CopyFromReadOnly,
+        )?)
+    }
+
+    fn open(path: &Path) -> gix::Result<Repository> {
+        gix::open_opts(
+            path,
+            gix::open::Options::isolated().config_overrides(["gitoxide.parsePrecious=true"]),
+        )
+    }
+
+    #[test]
+    fn reports_the_same_selection_in_preview_and_execution() -> TestResult {
+        let fixture = writable_fixture()?;
+        let root = fixture.path();
+        let repo = open(root)?;
+        let clean = repo.clean().ignored(true);
+        let patterns = [":(exclude)selected/keep"];
+        let preview = clean.dry_run(patterns)?;
+        assert!(!preview.executed(), "a dry run reports its preview status");
+        let entries: Vec<_> = preview
+            .entries()
+            .map(|entry| {
+                (
+                    entry.rela_path.to_string(),
+                    entry.disk_kind,
+                    entry.status,
+                    entry.property,
+                )
+            })
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                ("a-candidate".into(), Some(Kind::File), Status::Untracked, None),
+                (
+                    "empty".into(),
+                    Some(Kind::Directory),
+                    Status::Untracked,
+                    Some(Property::EmptyDirectory)
+                ),
+                (
+                    "ignored".into(),
+                    Some(Kind::File),
+                    Status::Ignored(gix::ignore::Kind::Expendable),
+                    None
+                ),
+                ("loose".into(), Some(Kind::Directory), Status::Untracked, None),
+                ("selected/drop".into(), Some(Kind::File), Status::Untracked, None),
+                ("z-candidate".into(), Some(Kind::File), Status::Untracked, None),
+            ],
+            "cleanup selects files, empty directories, collapsed directories and selected ignored entries"
+        );
+        for (path, _, _, _) in &entries {
+            assert!(root.join(path).exists(), "previewing must leave {path} on disk");
+        }
+        assert!(
+            preview.items().iter().any(|item| item.entry.rela_path == "nested"
+                && item.skip
+                    == Some(Skip::MissingOptions {
+                        ignored: None,
+                        directories: false,
+                        repositories: true,
+                    })),
+            "the outcome explains why a nested repository is kept"
+        );
+
+        let outcome = clean.execute(patterns)?;
+        assert!(outcome.executed(), "successful execution reports its status");
+        assert_eq!(
+            outcome.items(),
+            preview.items(),
+            "both operations report the same selection"
+        );
+        for (path, _, _, _) in &entries {
+            assert!(!root.join(path).exists(), "execution removes {path}");
+        }
+        for path in [
+            ".git/HEAD",
+            "tracked",
+            ".gitignore",
+            "precious",
+            "nested/local",
+            "selected/keep",
+        ] {
+            assert!(root.join(path).is_file(), "execution preserves {path}");
+        }
+
+        let outcome = repo
+            .clean()
+            .precious(true)
+            .repositories(true)
+            .execute(["nested/", "precious"])?;
+        assert_eq!(
+            outcome.entries().map(|entry| entry.disk_kind).collect::<Vec<_>>(),
+            [Some(Kind::Repository), Some(Kind::File)],
+            "explicit options admit nested repositories and precious files"
+        );
+        assert!(
+            !root.join("nested").exists(),
+            "execution removes the nested repository recursively"
+        );
+        assert!(
+            !root.join("precious").exists(),
+            "execution removes the opted-in precious file"
+        );
+
+        let empty = repo.clean().execute(["absent"])?;
+        assert!(
+            empty.entries().next().is_none(),
+            "an unmatched pathspec selects no removals"
+        );
+        assert!(empty.executed(), "execution can succeed with no removals");
+        assert!(
+            root.join("selected/keep").is_file(),
+            "an unmatched pathspec leaves untracked files on disk"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_bare_repositories() -> TestResult {
+        let root = gix_testtools::scripted_fixture_read_only_with_args("clean.sh", ["bare"])?;
+        let repo = open(&root)?;
+        let err = repo
+            .clean()
+            .dry_run(None::<&str>)
+            .expect_err("cleanup needs a worktree");
+        assert!(err.is_unsupported(), "bare cleanup reports an unsupported operation");
+        Ok(())
+    }
+
+    #[test]
+    fn execute_selects_entries_using_the_current_index_and_ignore_rules() -> TestResult {
+        let fixture = writable_fixture()?;
+        let root = fixture.path();
+        let repo = open(root)?;
+        let clean = repo.clean();
+        let patterns = ["a-candidate", "z-candidate", "loose/"];
+        let preview = clean.dry_run(patterns)?;
+        assert_eq!(
+            preview
+                .entries()
+                .map(|entry| entry.rela_path.to_string())
+                .collect::<Vec<_>>(),
+            ["a-candidate", "loose", "z-candidate"],
+            "the preview selects both files and the whole directory"
+        );
+        gix_testtools::git(root, "add z-candidate")?;
+        fs::write(root.join("loose/sub/.gitignore"), "file\n")?;
+        clean.execute(patterns)?;
+        assert!(!root.join("a-candidate").exists(), "the eligible file is removed");
+        assert!(root.join("z-candidate").is_file(), "the newly tracked file survives");
+        assert!(
+            root.join("loose/sub/file").is_file(),
+            "the newly ignored descendant survives"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_and_callback_errors_stop_execution() -> TestResult {
+        let fixture = writable_fixture()?;
+        let root = fixture.path();
+        let repo = open(root)?;
+        let interrupted = Cell::new(true);
+        let check = || interrupted.get();
+        let clean = repo.clean().should_interrupt(&check);
+        let patterns = ["a-candidate", "z-candidate"];
+        let err = clean.dry_run(patterns).expect_err("the walk must stop when cancelled");
+        assert!(err.is_cancelled(), "the walk reports caller cancellation");
+
+        interrupted.set(false);
+        let err = clean
+            .execute_with(patterns, |item| {
+                if item.entry.rela_path == "z-candidate" {
+                    interrupted.set(true);
+                }
+                Ok(())
+            })
+            .expect_err("cancellation must stop execution between removals");
+        assert!(err.is_cancelled(), "execution reports caller cancellation");
+        assert!(
+            !root.join("a-candidate").exists(),
+            "completed removals remain in effect"
+        );
+        assert!(
+            root.join("z-candidate").is_file(),
+            "the next candidate survives cancellation"
+        );
+
+        interrupted.set(false);
+        let err = clean
+            .execute_with(patterns, |_| {
+                Err(gix::Error::from_error(std::io::Error::other("display failed")))
+            })
+            .expect_err("callback failure must stop execution before removal");
+        assert_eq!(err.to_string(), "display failed", "the callback error is propagated");
+        assert!(
+            root.join("z-candidate").is_file(),
+            "a candidate survives if its callback failed"
+        );
+        clean.execute(patterns)?;
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_the_current_directory_during_selection_and_execution() -> TestResult {
+        if gix_testtools::run_in_isolated_process()? {
+            return Ok(());
+        }
+        let fixture = writable_fixture()?;
+        let root = fixture.path();
+        let repo = open(root)?;
+        let mut _cwd = None;
+        let err = repo
+            .clean()
+            .execute_with(["empty/"], |item| {
+                if item.skip.is_none() {
+                    _cwd = Some(gix_testtools::set_current_dir(root.join("empty")).or_error()?);
+                }
+                Ok(())
+            })
+            .expect_err("execution must preserve the new current directory");
+        assert!(
+            err.to_string().contains("contains the current working directory"),
+            "the deletion-time check detects the new current directory"
+        );
+        assert!(root.join("empty").is_dir(), "the current working directory survives");
+
+        let repo = open(root)?;
+        let outcome = repo.clean().execute([":"])?;
+        assert!(
+            outcome.entries().next().is_none(),
+            "the current directory isn't a removal candidate"
+        );
+        assert!(
+            outcome
+                .items()
+                .iter()
+                .any(|item| item.entry.rela_path == "empty" && item.skip == Some(Skip::CurrentDirectory)),
+            "the outcome records that the empty current directory is protected"
+        );
+        assert!(
+            root.join("empty").is_dir(),
+            "cleanup preserves the empty current directory"
+        );
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn removes_symlinks_without_following_links() -> TestResult {
+        #[cfg(unix)]
+        use std::os::unix::fs::{symlink as symlink_dir, symlink as symlink_file};
+        #[cfg(windows)]
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+
+        let fixture = writable_fixture()?;
+        let root = fixture.path();
+        if !gix_fs::Capabilities::probe_symlink(root)? {
+            return Ok(());
+        }
+        let outside = gix_testtools::tempfile::tempdir()?;
+        let repo = open(root)?;
+        fs::write(outside.path().join("file"), "preserved")?;
+        symlink_dir(outside.path(), root.join("link"))?;
+        symlink_file("missing", root.join("dangling"))?;
+        let outcome = repo.clean().execute(["link", "dangling"])?;
+        assert_eq!(
+            outcome.entries().map(|entry| entry.disk_kind).collect::<Vec<_>>(),
+            [Some(Kind::Symlink), Some(Kind::Symlink)],
+            "the outcome records the symlink types"
+        );
+        assert!(!root.join("link").is_symlink(), "the directory link is removed");
+        assert!(!root.join("dangling").is_symlink(), "the dangling link is removed");
+        assert_eq!(
+            fs::read_to_string(outside.path().join("file"))?,
+            "preserved",
+            "the symlink target is untouched"
+        );
+
+        let err = repo
+            .clean()
+            .execute_with(["loose/sub/file"], |item| {
+                if item.skip.is_none() {
+                    fs::rename(root.join("loose/sub"), root.join("loose/moved")).or_error()?;
+                    symlink_dir(outside.path(), root.join("loose/sub")).or_error()?;
+                }
+                Ok(())
+            })
+            .expect_err("execution must stop if an ancestor becomes a symlink");
+        assert!(
+            err.to_string().contains("contains a symbolic link"),
+            "the deletion-time check detects the replacement link"
+        );
+        assert!(
+            outside.path().join("file").is_file(),
+            "execution cannot follow the replacement link"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn preserves_non_utf8_paths_through_execution() -> TestResult {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let fixture = writable_fixture()?;
+        let filename = b"non-utf8-\xff";
+        let path = fixture.path().join(OsStr::from_bytes(filename));
+        fs::write(&path, "untracked")?;
+        let repo = open(fixture.path())?;
+        let outcome = repo.clean().execute([filename.as_slice()])?;
+        assert_eq!(
+            outcome
+                .entries()
+                .map(|entry| entry.rela_path.as_slice())
+                .collect::<Vec<_>>(),
+            [filename.as_slice()],
+            "the outcome preserves the exact path bytes"
+        );
+        assert!(!path.exists(), "execution removes the byte path");
+        Ok(())
+    }
+}

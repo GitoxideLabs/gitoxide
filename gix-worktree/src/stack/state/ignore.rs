@@ -38,7 +38,7 @@ impl Source {
 }
 
 /// Various aggregate numbers related [`Ignore`].
-#[derive(Default, Clone, Copy, Debug)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Statistics {
     /// Amount of patterns buffers read from the index.

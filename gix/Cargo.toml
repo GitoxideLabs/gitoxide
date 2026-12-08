@@ -167,7 +167,7 @@ interrupt = ["dep:signal-hook", "gix-tempfile/signals", "dep:parking_lot"]
 ## Access to `.git/index` files.
 index = ["dep:gix-index"]
 
-## Support directory walks with Git-style annoations.
+## Support directory walks with Git-style annotations and worktree cleanup.
 dirwalk = ["dep:gix-dir", "attributes", "excludes"]
 
 ## Observe repository and worktree changes without retaining a repository handle.
