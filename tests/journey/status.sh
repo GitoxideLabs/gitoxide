@@ -115,6 +115,41 @@ title "gix status"
   }
 )
 
+(with 'explicitly ignored submodules'
+  sandbox
+  git init -q -b main child
+  git -C child commit -q --allow-empty -m initial
+  git init -q -b main repo
+  git -C repo -c protocol.file.allow=always submodule add -q ../child module
+
+  function compare_status() {
+    git -C repo --no-optional-locks status --porcelain=v2 --ignore-submodules=all >expected
+    "$exe_plumbing" -r repo status --no-write --format porcelain-v2 --submodules none >actual
+    expect_run $SUCCESSFULLY diff -u expected actual
+  }
+
+  it 'shows initial gitlinks and hides subsequent staged commit updates' && {
+    compare_status
+    git -C repo commit -qm initial
+    git -C repo/module commit -q --allow-empty -m update
+    git -C repo add module
+    compare_status
+    "$exe_plumbing" -r repo status --no-write --submodules none >actual
+    expect_run $SUCCESSFULLY grep -F 'working tree clean' actual
+  }
+
+  it 'hides gitlink removals and shows a staged replacement by a regular file' && {
+    mv repo/module checked-out-module
+    compare_status
+    git -C repo update-index --force-remove module
+    compare_status
+    printf 'regular file\n' >repo/module
+    git -C repo add module
+    compare_status
+    expect_run $SUCCESSFULLY grep -F '1 T. S... 160000 100644 100644 ' actual
+  }
+)
+
 (with 'branch and stash headers in a SHA-256 repository'
   sandbox
   git init -q -b main --object-format=sha256 repo

@@ -23,7 +23,7 @@ pub enum Submodules {
     RefChange,
     /// See if there are worktree modifications compared to the index, but do not check for untracked files.
     Modifications,
-    /// Ignore all submodule changes.
+    /// Ignore submodule changes, keeping initial additions and staged type changes.
     None,
 }
 
@@ -103,6 +103,7 @@ pub fn show(
     let include_submodule_untracked = submodules
         .as_ref()
         .map_or(show_untracked, |mode| matches!(mode, Submodules::All));
+    let ignore_submodules = matches!(submodules, Some(Submodules::None));
     let index_progress = progress.add_child("traverse index");
     let mut status = repo
         .status(index_progress)?
@@ -158,11 +159,28 @@ pub fn show(
         })
         .into_iter(pathspecs)?;
 
-    let items = iter.by_ref().collect::<Result<Vec<_>>>()?;
+    let mut items = iter.by_ref().collect::<Result<Vec<_>>>()?;
     if gix::interrupt::is_triggered() {
         bail!(gix::error::cancelled("interrupted by user"));
     }
 
+    if ignore_submodules {
+        // Git lists initial index entries directly, before there is a HEAD tree to diff against.
+        let initial = repo.head()?.is_unborn();
+        items.retain(|item| match item {
+            status::Item::TreeIndex(change) if !initial => !change
+                .lhs_fields()
+                .into_iter()
+                .chain(change.rhs_fields())
+                .all(|(_, _, mode, _)| mode.is_submodule()),
+            status::Item::IndexWorktree(index_worktree::Item::Modification {
+                entry,
+                status: EntryStatus::Change(_),
+                ..
+            }) => !entry.mode.is_submodule(),
+            _ => true,
+        });
+    }
     let changes = Changes::collect(&items, include_submodule_untracked);
     let colors = match format {
         Format::Pretty => color::Colors::from_config(&repo, stdout_is_terminal)?,
