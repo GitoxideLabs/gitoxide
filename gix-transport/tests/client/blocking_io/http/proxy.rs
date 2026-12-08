@@ -6,7 +6,7 @@ use std::{
 
 #[cfg(feature = "http-client-reqwest")]
 use gix_error::{ErrorExt, ResultExt};
-use gix_transport::client::blocking_io::http::{self, Http};
+use gix_transport::client::blocking_io::http::{self, Http, options::ProxyFallback};
 
 use super::Remote;
 use crate::http_helpers::read_request_lines;
@@ -146,41 +146,105 @@ fn configured_proxy_is_used_for_get_and_post() -> gix_testtools::Result {
 }
 
 #[test]
-fn configured_proxy_and_empty_bypass_override_environment() -> gix_testtools::Result {
+fn ambient_proxy_environment_is_ignored_by_default() -> gix_testtools::Result {
     if gix_testtools::run_in_isolated_process()? {
         return Ok(());
     }
     let listener = TcpListener::bind("127.0.0.1:0")?;
-    let unused = TcpListener::bind("127.0.0.1:0")?;
-    let _env = proxy_environment()
-        .set("http_proxy", format!("http://{}", unused.local_addr()?))
-        .set("no_proxy", "*");
-    drop(unused);
+    let proxy = format!("http://{}", listener.local_addr()?);
+    let environment = proxy_environment().set("http_proxy", proxy.clone());
+    let url = format!("{proxy}/repo");
+    let lines = request(&mut Remote::default(), &url, listener.try_clone()?, false)?;
+    assert_eq!(
+        lines[0], "GET /repo HTTP/1.1",
+        "the default transport goes directly to the origin despite ambient http_proxy"
+    );
+
+    let _env = environment.set("NO_PROXY", "*");
     let mut remote = Remote::default();
     remote.configure(&http::Options {
-        proxy: Some(format!("http://{}", listener.local_addr()?)),
-        no_proxy: Some(String::new()),
+        proxy: Some(proxy),
         ..Default::default()
     })?;
-    request(&mut remote, "http://git.invalid/repo", listener, false)?;
+    let lines = request(&mut remote, &url, listener, false)?;
+    assert_eq!(
+        lines[0],
+        format!("GET {url} HTTP/1.1"),
+        "ambient NO_PROXY cannot bypass an explicitly configured proxy"
+    );
     Ok(())
 }
 
 #[test]
-fn configured_bypass_applies_to_environment_proxy() -> gix_testtools::Result {
+fn standalone_connector_can_opt_into_the_proxy_environment() -> gix_testtools::Result {
+    use gix_transport::{Service, client::blocking_io::connect};
+
     if gix_testtools::run_in_isolated_process()? {
         return Ok(());
     }
     let listener = TcpListener::bind("127.0.0.1:0")?;
+    let proxy = format!("http://{}", listener.local_addr()?);
+    let url = format!("{proxy}/repo");
+    let environment = proxy_environment().set("http_proxy", proxy);
+    let mut transport = connect::connect(
+        url.as_str(),
+        connect::Options {
+            use_proxy_environment: true,
+            ..Default::default()
+        },
+    )?;
+    let _environment = environment.set("no_proxy", "*");
+    let server = serve(listener, Some(403));
+    assert!(
+        transport.handshake(Service::UploadPack, &[]).is_err(),
+        "the recording proxy stops the handshake"
+    );
+    let lines = server.join().expect("recording server must not panic")?;
+    assert_eq!(
+        lines[0],
+        format!("GET {url}/info/refs?service=git-upload-pack HTTP/1.1"),
+        "standalone connections use the snapshot taken before the bypass was set"
+    );
+    Ok(())
+}
+
+#[test]
+fn configured_proxy_and_empty_bypass_override_environment_snapshot() -> gix_testtools::Result {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fallback = TcpListener::bind("127.0.0.1:0")?;
+    let configured = TcpListener::bind("127.0.0.1:0")?;
     let _env = proxy_environment()
-        .set("http_proxy", format!("http://{}", listener.local_addr()?))
+        .set("http_proxy", format!("http://{}", fallback.local_addr()?))
         .set("no_proxy", "*");
-    let mut remote = Remote::default();
-    remote.configure(&http::Options {
-        no_proxy: Some(String::new()),
+    let mut options = http::Options {
+        proxy_fallback: ProxyFallback::from_environment(),
         ..Default::default()
-    })?;
-    request(&mut remote, "http://git.invalid/repo", listener, false)?;
+    };
+    let mut remote = Remote::default();
+    let url = format!("http://{}/repo", fallback.local_addr()?);
+    remote.configure(&options)?;
+    let lines = request(&mut remote, &url, fallback.try_clone()?, false)?;
+    assert_eq!(lines[0], "GET /repo HTTP/1.1", "the captured bypass applies");
+
+    options.no_proxy = Some(String::new());
+    remote.configure(&options)?;
+    let lines = request(&mut remote, &url, fallback, false)?;
+    assert_eq!(
+        lines[0],
+        format!("GET {url} HTTP/1.1"),
+        "an empty bypass overrides the captured bypass"
+    );
+
+    options.proxy = Some(format!("http://{}", configured.local_addr()?));
+    remote.configure(&options)?;
+    let lines = request(&mut remote, &url, configured, false)?;
+    assert_eq!(
+        lines[0],
+        format!("GET {url} HTTP/1.1"),
+        "the configured proxy overrides the captured proxy"
+    );
     Ok(())
 }
 
@@ -190,14 +254,13 @@ fn bypass_and_empty_proxy_use_direct_connection() -> gix_testtools::Result {
         return Ok(());
     }
     let unused = TcpListener::bind("127.0.0.1:0")?;
-    let proxy = format!("http://{}", unused.local_addr()?);
+    let proxy_url = format!("http://{}", unused.local_addr()?);
     drop(unused);
-    let _env = proxy_environment().set("http_proxy", proxy.clone());
     for (proxy, no_proxy) in [
-        (proxy.clone(), "*"),
+        (proxy_url.clone(), "*"),
         ("htpp://proxy.invalid".into(), "*"),
-        (proxy.clone(), "example.com,127.0.0.1"),
-        (proxy, "127.0.0.0/8"),
+        (proxy_url.clone(), "example.com,127.0.0.1"),
+        (proxy_url.clone(), "127.0.0.0/8"),
         (String::new(), ""),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -206,6 +269,10 @@ fn bypass_and_empty_proxy_use_direct_connection() -> gix_testtools::Result {
         remote.configure(&http::Options {
             proxy: Some(proxy),
             no_proxy: Some(no_proxy.into()),
+            proxy_fallback: ProxyFallback {
+                http: Some(proxy_url.clone()),
+                ..Default::default()
+            },
             ..Default::default()
         })?;
         let lines = request(&mut remote, &url, listener, false)?;
@@ -233,6 +300,35 @@ fn reconfiguration_changes_proxy() -> gix_testtools::Result {
         })?;
         request(&mut remote, "http://git.invalid/repo", listener, false)?;
     }
+
+    // The same listener can act as proxy or origin; the request target identifies the route.
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let proxy_url = format!("http://{}", listener.local_addr()?);
+    let url = format!("{proxy_url}/repo");
+    let mut options = http::Options {
+        proxy: Some(proxy_url),
+        no_proxy: Some("*".into()),
+        ..Default::default()
+    };
+    remote.configure(&options)?;
+    let lines = request(&mut remote, &url, listener.try_clone()?, false)?;
+    assert_eq!(lines[0], "GET /repo HTTP/1.1", "the bypass routes directly");
+
+    options.no_proxy = None;
+    remote.configure(&options)?;
+    let lines = request(&mut remote, &url, listener.try_clone()?, false)?;
+    assert_eq!(
+        lines[0],
+        format!("GET {url} HTTP/1.1"),
+        "removing the bypass restores proxy routing"
+    );
+
+    remote.configure(&http::Options::default())?;
+    let lines = request(&mut remote, &url, listener, false)?;
+    assert_eq!(
+        lines[0], "GET /repo HTTP/1.1",
+        "removing the proxy restores the direct route"
+    );
     Ok(())
 }
 
@@ -241,7 +337,7 @@ fn check_proxy_credentials<H: Http + Default>(
     bypass: bool,
     status: Option<u16>,
     https: bool,
-    environment_proxy: bool,
+    use_fallback: bool,
 ) -> gix_testtools::Result {
     use std::sync::{Arc, Mutex};
 
@@ -288,14 +384,13 @@ fn check_proxy_credentials<H: Http + Default>(
             })),
         ));
     }
-    let _environment = if environment_proxy {
-        Some(gix_testtools::Env::new().set(
-            if https { "https_proxy" } else { "http_proxy" },
-            options.proxy.take().expect("proxy is configured"),
-        ))
-    } else {
-        None
-    };
+    if use_fallback {
+        if https {
+            options.proxy_fallback.https = options.proxy.take();
+        } else {
+            options.proxy_fallback.http = options.proxy.take();
+        }
+    }
     let mut remote = H::default();
     remote.configure(&options)?;
     let url = if bypass {
@@ -667,28 +762,28 @@ fn reqwest_proxy_setup_errors_release_streamed_uploads() -> gix_testtools::Resul
     if gix_testtools::run_in_isolated_process()? {
         return Ok(());
     }
-    let _env = proxy_environment().set("http_proxy", "http://invalid:port");
     for helper_error in [false, true] {
         let (send, receive) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             let mut remote = http::reqwest::Remote::default();
+            let mut options = http::Options {
+                proxy_fallback: ProxyFallback {
+                    http: Some("http://invalid:port".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
             if helper_error {
-                remote
-                    .configure(&http::Options {
-                        proxy: Some("http://user@127.0.0.1:9".into()),
-                        proxy_authenticate: Some((
-                            gix_credentials::helper::Action::get_for_url("http://user@127.0.0.1:9"),
-                            Arc::new(Mutex::new(|_| {
-                                Err(
-                                    gix_error::message("The handler asked to stop trying to obtain credentials")
-                                        .raise(),
-                                )
-                            })),
-                        )),
-                        ..Default::default()
-                    })
-                    .expect("options can be configured");
+                let proxy = "http://user@127.0.0.1:9";
+                options.proxy = Some(proxy.into());
+                options.proxy_authenticate = Some((
+                    gix_credentials::helper::Action::get_for_url(proxy),
+                    Arc::new(Mutex::new(|_| {
+                        Err(gix_error::message("The handler asked to stop trying to obtain credentials").raise())
+                    })),
+                ));
             }
+            remote.configure(&options).expect("options can be configured");
             let mut response = remote
                 .post(
                     "http://git.invalid/repo",
@@ -947,8 +1042,15 @@ fn environment_proxy_fallback_and_precedence() -> gix_testtools::Result {
             .set("HTTP_PROXY", "http://127.0.0.1:9")
             .set("no_proxy", "example.invalid")
             .set("NO_PROXY", "*");
-        let _env = environment;
-        request(&mut Remote::default(), "http://git.invalid/repo", listener, false)?;
+        let proxy_fallback = ProxyFallback::from_environment();
+        drop(environment);
+        let _env = proxy_environment().set("NO_PROXY", "*");
+        let mut remote = Remote::default();
+        remote.configure(&http::Options {
+            proxy_fallback,
+            ..Default::default()
+        })?;
+        request(&mut remote, "http://git.invalid/repo", listener, false)?;
     }
     Ok(())
 }
@@ -1132,38 +1234,81 @@ fn socks_credentials_do_not_become_http_headers_after_redirects() -> gix_testtoo
     feature = "http-client-reqwest-native-tls"
 ))]
 #[test]
-fn redirects_select_environment_proxy_for_new_scheme() -> gix_testtools::Result {
+fn redirects_use_the_backend_proxy_fallback_policy() -> gix_testtools::Result {
     if gix_testtools::run_in_isolated_process()? {
         return Ok(());
     }
+    let _env = proxy_environment();
     for use_http_proxy in [false, true] {
         let http_listener = TcpListener::bind("127.0.0.1:0")?;
         let https_proxy = TcpListener::bind("127.0.0.1:0")?;
         let http_address = http_listener.local_addr()?;
-        let environment = proxy_environment().set("HTTPS_PROXY", format!("http://{}", https_proxy.local_addr()?));
-        let _env = if use_http_proxy {
-            environment.set("http_proxy", format!("http://{http_address}"))
+        let proxy_fallback = ProxyFallback {
+            http: use_http_proxy.then(|| format!("http://{http_address}")),
+            https: Some(format!("http://{}", https_proxy.local_addr()?)),
+            ..Default::default()
+        };
+        let keeps_initial_proxy = cfg!(feature = "http-client-curl");
+        let direct_tls = keeps_initial_proxy && !use_http_proxy;
+        let target_url = if direct_tls {
+            format!("https://{http_address}/repo")
         } else {
-            environment
+            "https://git.invalid/repo".into()
+        };
+        let target = if keeps_initial_proxy {
+            drop(https_proxy);
+            http_listener.try_clone()?
+        } else {
+            https_proxy
         };
         let redirect = std::thread::spawn(move || -> io::Result<Vec<String>> {
             let mut reader = io::BufReader::new(accept(http_listener)?);
             let lines = read_request_lines(&mut reader);
-            reader.get_mut().write_all(
-                b"HTTP/1.1 302 Found\r\nLocation: https://git.invalid/repo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 302 Found\r\nLocation: {target_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             )?;
+            drop(reader);
+
+            let mut stream = accept(target)?;
+            if direct_tls {
+                let mut record_type = [0];
+                stream.read_exact(&mut record_type)?;
+                assert_eq!(
+                    record_type,
+                    [22],
+                    "curl keeps the direct route and starts a TLS handshake"
+                );
+            } else {
+                let mut reader = io::BufReader::new(stream);
+                let lines = read_request_lines(&mut reader);
+                reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+                assert_eq!(
+                    lines[0], "CONNECT git.invalid:443 HTTP/1.1",
+                    "curl tunnels through the initial HTTP proxy; reqwest selects the HTTPS fallback"
+                );
+            }
             Ok(lines)
         });
-        let tunnel = serve(https_proxy, Some(403));
         let url = if use_http_proxy {
             "http://git.invalid/repo".into()
         } else {
             format!("http://{http_address}/repo")
         };
         let mut remote = Remote::default();
+        remote.configure(&http::Options {
+            proxy_fallback,
+            ..Default::default()
+        })?;
         let mut response = remote.get(&url, &url, ["Accept: */*"])?;
-        let error = io::copy(&mut response.headers, &mut io::sink()).expect_err("the proxy rejected the tunnel");
-        let lines = redirect.join().expect("redirect server must not panic")?;
+        let error = io::copy(&mut response.headers, &mut io::sink())
+            .expect_err("the server rejects HTTPS after recording the selected route");
+        let lines = redirect
+            .join()
+            .expect("redirect server must not panic")
+            .map_err(|server_error| format!("redirect route was not used: {server_error}; client error: {error:?}"))?;
         assert_eq!(
             lines[0],
             if use_http_proxy {
@@ -1172,14 +1317,6 @@ fn redirects_select_environment_proxy_for_new_scheme() -> gix_testtools::Result 
                 "GET /repo HTTP/1.1"
             },
             "the initial request uses the HTTP proxy only when configured"
-        );
-        let lines = tunnel
-            .join()
-            .expect("CONNECT server must not panic")
-            .map_err(|server_error| format!("HTTPS proxy was not used: {server_error}; client error: {error:?}"))?;
-        assert_eq!(
-            lines[0], "CONNECT git.invalid:443 HTTP/1.1",
-            "the redirect selects HTTPS_PROXY, independently of the initial HTTP proxy"
         );
     }
     Ok(())
@@ -1213,6 +1350,7 @@ fn https_uses_connect_and_https_proxy_environment() -> gix_testtools::Result {
     remote.configure(&http::Options {
         proxy_auth_method: http::options::ProxyAuthMethod::Basic,
         no_proxy: Some(String::new()),
+        proxy_fallback: ProxyFallback::from_environment(),
         ..Default::default()
     })?;
     let mut response = remote.get("https://git.invalid/repo", "https://git.invalid/repo", ["Accept: */*"])?;
@@ -1246,12 +1384,15 @@ fn reqwest_defers_invalid_https_proxy_until_redirect() -> gix_testtools::Result 
     if gix_testtools::run_in_isolated_process()? {
         return Ok(());
     }
-    let _env = proxy_environment().set("HTTPS_PROXY", "socks5://localhost/proxy.sock");
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let url = format!("http://{}/repo", listener.local_addr()?);
     let mut remote = http::reqwest::Remote::default();
     remote.configure(&http::Options {
         follow_redirects: http::options::FollowRedirects::All,
+        proxy_fallback: ProxyFallback {
+            https: Some("socks5://localhost/proxy.sock".into()),
+            ..Default::default()
+        },
         ..Default::default()
     })?;
     request(&mut remote, &url, listener.try_clone()?, false)?;
@@ -1281,9 +1422,12 @@ fn reqwest_checks_proxy_errors_after_request_url_changes() -> gix_testtools::Res
     if gix_testtools::run_in_isolated_process()? {
         return Ok(());
     }
-    let _env = proxy_environment().set("HTTPS_PROXY", "socks5://localhost/proxy.sock");
     let mut remote = http::reqwest::Remote::default();
     remote.configure(&http::Options {
+        proxy_fallback: ProxyFallback {
+            https: Some("socks5://localhost/proxy.sock".into()),
+            ..Default::default()
+        },
         backend: Some(Arc::new(Mutex::new(http::reqwest::Options {
             configure_request: Some(Box::new(|request| {
                 *request.url_mut() = "https://git.invalid/repo"

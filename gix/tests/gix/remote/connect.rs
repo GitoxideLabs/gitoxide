@@ -125,6 +125,123 @@ mod http_authentication {
     }
 }
 
+#[cfg(any(
+    feature = "blocking-http-transport-curl",
+    feature = "blocking-http-transport-reqwest"
+))]
+mod http_proxy {
+    use std::{
+        io::{self, BufRead, Write},
+        net::{SocketAddr, TcpListener},
+        time::{Duration, Instant},
+    };
+
+    use gix::remote::Direction::Fetch;
+    use gix_testtools::TestResult;
+
+    #[test]
+    fn denied_http_environment_cannot_change_proxy_routing() -> TestResult {
+        if gix_testtools::run_in_isolated_process()? {
+            return Ok(());
+        }
+        let fixture = gix_testtools::scripted_fixture_read_only("make_remote_repos.sh")?.join("base");
+        const DISCOVERY_PATH: &str = "/repo/info/refs?service=git-upload-pack";
+
+        for configured_proxy in [false, true] {
+            let origin = TcpListener::bind("127.0.0.1:0")?;
+            let proxy = TcpListener::bind("127.0.0.1:0")?;
+            let origin_addr = origin.local_addr()?;
+            let proxy_addr = proxy.local_addr()?;
+            let proxy_url = format!("http://{proxy_addr}");
+            let (http_proxy, no_proxy) = if configured_proxy {
+                ("", "*")
+            } else {
+                (proxy_url.as_str(), "")
+            };
+            let _environment = gix_testtools::Env::new()
+                .unset("ALL_PROXY")
+                .unset("all_proxy")
+                .unset("HTTP_PROXY")
+                .set("http_proxy", http_proxy)
+                .set("NO_PROXY", no_proxy)
+                .set("no_proxy", no_proxy);
+            let repo = gix::open_opts(
+                &fixture,
+                gix::open::Options::isolated().config_overrides(
+                    ["gitoxide.http.connectTimeout=5000".to_owned()]
+                        .into_iter()
+                        .chain(configured_proxy.then(|| format!("http.proxy={proxy_url}"))),
+                ),
+            )?;
+            let remote = repo.remote_at(format!("http://{origin_addr}/repo"))?;
+            let connection = remote.connect(Fetch)?;
+            let server = std::thread::spawn(move || serve_first_request([origin, proxy]));
+            let result = connection.ref_map(gix::progress::Discard, Default::default());
+            let (receiver, request) = server.join().expect("the HTTP fixture thread does not panic")?;
+            let (expected_receiver, expected_target, reason) = if configured_proxy {
+                (
+                    proxy_addr,
+                    format!("http://{origin_addr}{DISCOVERY_PATH}"),
+                    "ambient no_proxy cannot bypass a configured proxy",
+                )
+            } else {
+                (
+                    origin_addr,
+                    DISCOVERY_PATH.to_owned(),
+                    "ambient http_proxy cannot reroute an unproxied request",
+                )
+            };
+            assert_eq!(
+                (receiver, request.split_ascii_whitespace().nth(1)),
+                (expected_receiver, Some(expected_target.as_str())),
+                "{reason}: {request:?}"
+            );
+            assert!(result.is_err(), "the fixture's 403 stops the handshake");
+        }
+        Ok(())
+    }
+
+    fn serve_first_request(listeners: [TcpListener; 2]) -> io::Result<(SocketAddr, String)> {
+        let timeout = Duration::from_secs(5);
+        for listener in &listeners {
+            listener.set_nonblocking(true)?;
+        }
+        // Respond on either socket so a misrouted request is reported rather than left waiting.
+        let deadline = Instant::now() + timeout;
+        let stream = 'accept: loop {
+            for listener in &listeners {
+                match listener.accept() {
+                    Ok((stream, _)) => break 'accept stream,
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "no HTTP request reached either listener",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let receiver = stream.local_addr()?;
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        let mut stream = io::BufReader::new(stream);
+        let mut request = String::new();
+        stream.read_line(&mut request)?;
+        let mut header = String::new();
+        while stream.read_line(&mut header)? != 0 && header != "\r\n" {
+            header.clear();
+        }
+        stream
+            .get_mut()
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        Ok((receiver, request))
+    }
+}
+
 #[cfg(feature = "blocking-network-client")]
 mod blocking_io {
     mod protocol_allow {

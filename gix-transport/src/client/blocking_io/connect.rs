@@ -3,9 +3,11 @@ pub use crate::client::non_io_types::connect::Options;
 pub(crate) mod function {
     use crate::client::blocking_io::Transport;
     #[cfg(feature = "http-client-curl")]
-    use crate::client::blocking_io::http::curl::Curl;
+    use crate::client::blocking_io::http::curl::Curl as HttpClient;
     #[cfg(all(feature = "http-client-reqwest", not(feature = "http-client-curl")))]
-    use crate::client::blocking_io::http::reqwest::Remote as Reqwest;
+    use crate::client::blocking_io::http::reqwest::Remote as HttpClient;
+    #[cfg(any(feature = "http-client-curl", feature = "http-client-reqwest"))]
+    use crate::client::{TransportWithoutIO, blocking_io::http};
 
     use gix_error::Result;
     use gix_error::{ResultExt, bail, message};
@@ -74,16 +76,17 @@ pub(crate) mod function {
                     url.scheme
                 );
             }
-            #[cfg(feature = "http-client-curl")]
-            gix_url::Scheme::Https | gix_url::Scheme::Http => Box::new(
-                crate::client::blocking_io::http::connect::<Curl>(url, options.version, options.trace),
-            ),
-            #[cfg(all(feature = "http-client-reqwest", not(feature = "http-client-curl")))]
-            gix_url::Scheme::Https | gix_url::Scheme::Http => Box::new(crate::client::blocking_io::http::connect::<
-                Reqwest,
-            >(
-                url, options.version, options.trace
-            )),
+            #[cfg(any(feature = "http-client-curl", feature = "http-client-reqwest"))]
+            gix_url::Scheme::Https | gix_url::Scheme::Http => {
+                let mut transport = http::connect::<HttpClient>(url, options.version, options.trace);
+                if options.use_proxy_environment {
+                    transport.configure(&http::Options {
+                        proxy_fallback: http::options::ProxyFallback::from_environment(),
+                        ..Default::default()
+                    })?;
+                }
+                Box::new(transport)
+            }
         })
     }
 }

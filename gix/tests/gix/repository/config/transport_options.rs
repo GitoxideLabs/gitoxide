@@ -35,8 +35,11 @@ mod http {
         }
         let _environment = gix_testtools::Env::new()
             .set("http_proxy", "http://http.invalid")
+            .set("https_proxy", "")
             .set("HTTPS_PROXY", "http://https.invalid")
-            .set("ALL_PROXY", "http://all.invalid")
+            .set("ALL_PROXY", "http://unused.invalid")
+            .set("all_proxy", "http://all.invalid")
+            .set("NO_PROXY", "unused.invalid")
             .set("no_proxy", "env.invalid");
         for (fixture, proxy, no_proxy) in [
             ("http-verbose", None, None),
@@ -52,6 +55,11 @@ mod http {
                 repo.config_snapshot().string("gitoxide.http.proxy").is_some(),
                 "the configuration snapshot imports proxy environment variables"
             );
+            let _changed_environment = gix_testtools::Env::new()
+                .set("http_proxy", "http://changed.invalid")
+                .set("https_proxy", "http://changed.invalid")
+                .set("all_proxy", "http://changed.invalid")
+                .set("no_proxy", "changed.invalid");
             for url in ["http://host.local/repo", "https://host.local/repo"] {
                 let opts = http_options(&repo, None, url);
                 assert_eq!(
@@ -62,7 +70,22 @@ mod http {
                 assert_eq!(
                     opts.no_proxy.as_deref(),
                     no_proxy,
-                    "explicit bypass settings override the environment: {fixture}"
+                    "the explicit bypass setting is kept separately: {fixture}"
+                );
+                assert_eq!(
+                    (
+                        opts.proxy_fallback.http.as_deref(),
+                        opts.proxy_fallback.https.as_deref(),
+                        opts.proxy_fallback.all.as_deref(),
+                        opts.proxy_fallback.no_proxy.as_deref(),
+                    ),
+                    (
+                        Some("http://http.invalid"),
+                        Some("http://https.invalid"),
+                        Some("http://all.invalid"),
+                        Some("env.invalid"),
+                    ),
+                    "fallbacks retain the nonempty winners captured at open for every request scheme: {fixture}, {url}"
                 );
             }
         }
@@ -340,6 +363,7 @@ mod http {
             ssl_verify,
             http_version,
             backend,
+            ..
         } = http_options(&repo, None, "https://example.com/does/not/matter");
         assert_eq!(
             extra_headers,

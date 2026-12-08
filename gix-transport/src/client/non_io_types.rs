@@ -41,6 +41,10 @@ pub(crate) mod connect {
         #[cfg(feature = "blocking-client")]
         /// Options to use if the scheme of the URL is `ssh`.
         pub ssh: crate::client::blocking_io::ssh::connect::Options,
+        #[cfg(feature = "blocking-client")]
+        /// If `true`, capture proxy and bypass variables from the environment when connecting over HTTP(S).
+        /// By default, HTTP transports do not consult these variables.
+        pub use_proxy_environment: bool,
         /// If `true`, all packetlines received or sent will be passed to the facilities of the `gix-trace` crate.
         pub trace: bool,
     }

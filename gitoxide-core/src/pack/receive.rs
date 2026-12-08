@@ -53,6 +53,8 @@ where
         url,
         connect::Options {
             version: protocol.unwrap_or_default().into(),
+            #[cfg(feature = "blocking-client")]
+            use_proxy_environment: true,
             ..Default::default()
         },
     )

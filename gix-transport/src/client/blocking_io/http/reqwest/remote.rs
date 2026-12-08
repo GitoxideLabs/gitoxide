@@ -14,7 +14,7 @@ use reqwest::{Method, StatusCode, header};
 
 use crate::client::blocking_io::http::{
     self,
-    options::{FollowRedirects, ProxyAuthMethod},
+    options::{FollowRedirects, ProxyAuthMethod, ProxyFallback},
     redirect::{self, Action as RedirectAction},
     reqwest::Remote,
     traits::PostBodyDataKind,
@@ -61,7 +61,7 @@ struct RedirectState {
     request: ProxyRequest,
 }
 
-/// A per-request snapshot of proxy and bypass settings from configuration and the environment.
+/// A per-request snapshot of the configured proxy and bypass settings, including fallbacks.
 ///
 /// The same snapshot is used to select a route for the initial URL and each redirect.
 /// Before reusing a client for a new request, both this snapshot and the selected proxy URL
@@ -70,10 +70,7 @@ struct RedirectState {
 struct ProxyRouting {
     proxy: Option<String>,
     no_proxy: Option<String>,
-    http_proxy: Option<String>,
-    https_proxy: Option<String>,
-    all_proxy: Option<String>,
-    environment_no_proxy: Option<String>,
+    fallback: ProxyFallback,
 }
 
 impl ProxyRouting {
@@ -81,11 +78,7 @@ impl ProxyRouting {
         Self {
             proxy: config.proxy.clone(),
             no_proxy: config.no_proxy.clone(),
-            // Ignore uppercase HTTP_PROXY, which can originate in a CGI request.
-            http_proxy: std::env::var("http_proxy").ok().filter(|value| !value.is_empty()),
-            https_proxy: proxy_env("https_proxy", "HTTPS_PROXY"),
-            all_proxy: proxy_env("all_proxy", "ALL_PROXY"),
-            environment_no_proxy: proxy_env("no_proxy", "NO_PROXY"),
+            fallback: config.proxy_fallback.clone(),
         }
     }
 }
@@ -109,7 +102,7 @@ impl ProxyRequest {
             .routing
             .no_proxy
             .as_deref()
-            .or(self.routing.environment_no_proxy.as_deref());
+            .or(self.routing.fallback.no_proxy.as_deref());
         let mut proxy = if bypasses_proxy(no_proxy, url) {
             None
         } else {
@@ -586,12 +579,6 @@ impl Remote {
     }
 }
 
-fn proxy_env(lower: &str, upper: &str) -> Option<String> {
-    [lower, upper]
-        .into_iter()
-        .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
-}
-
 fn bypasses_proxy(no_proxy: Option<&str>, url: &reqwest::Url) -> bool {
     let Some(no_proxy) = no_proxy.filter(|value| !value.is_empty()) else {
         return false;
@@ -614,15 +601,8 @@ fn bypasses_proxy(no_proxy: Option<&str>, url: &reqwest::Url) -> bool {
 }
 
 fn proxy_url(config: &http::Options, routing: &ProxyRouting, scheme: &str) -> Result<Option<gix_url::Url>> {
-    let proxy = routing.proxy.clone().or_else(|| {
-        if scheme == "https" {
-            routing.https_proxy.clone()
-        } else {
-            routing.http_proxy.clone()
-        }
-        .or_else(|| routing.all_proxy.clone())
-    });
-    let Some(mut proxy) = proxy.filter(|proxy| !proxy.is_empty()) else {
+    let proxy = routing.proxy.as_deref().or_else(|| routing.fallback.for_scheme(scheme));
+    let Some(mut proxy) = proxy.filter(|proxy| !proxy.is_empty()).map(str::to_owned) else {
         return Ok(None);
     };
     if !proxy.contains("://") {

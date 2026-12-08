@@ -11,6 +11,7 @@ impl crate::Repository {
     /// when looking up transport overrides. Passing `None` skips remote-specific overrides.
     /// For HTTP, pass the original URL bytes to match trusted `[http "<url>"]` subsections. More specific
     /// matches take precedence per key, and later entries win ties for single-valued keys.
+    /// Proxy environment defaults come from the repository's configuration snapshot; the backends do not read them again.
     ///
     /// Note that the caller may cast the instance themselves to modify it before passing it on.
     ///
@@ -155,8 +156,8 @@ impl crate::Repository {
                             .try_into_u32(http_config.integer(Http::LOW_SPEED_LIMIT.name))
                             .with_leniency(lenient)?
                             .unwrap_or_default();
-                        // Reqwest selects environment proxies per destination, including after redirects.
-                        // Keep curl's existing configuration and credential-helper setup.
+                        // Reqwest needs the imported proxy candidates separately for per-URL routing.
+                        // Keep curl's existing selection of one configured proxy for the whole transfer.
                         let explicit_proxy = |meta: &gix_config::file::Metadata| {
                             (cfg!(feature = "blocking-http-transport-curl")
                                 || meta.source != gix_config::Source::EnvOverride)
@@ -264,6 +265,33 @@ impl crate::Repository {
                             feature = "blocking-http-transport-reqwest",
                             not(feature = "blocking-http-transport-curl")
                         ))]
+                        {
+                            use crate::bstr::ByteSlice;
+
+                            // Lowercase aliases are imported last, but an empty alias should not mask a value.
+                            let imported_proxy = |key: &dyn Key| {
+                                config
+                                    .strings_filter(
+                                        key.logical_name().as_str(),
+                                        |meta: &gix_config::file::Metadata| {
+                                            meta.source == gix_config::Source::EnvOverride && trusted_only(meta)
+                                        },
+                                    )?
+                                    .into_iter()
+                                    .rev()
+                                    .find_map(|value| value.to_str().ok().filter(|s| !s.is_empty()).map(str::to_owned))
+                            };
+                            opts.proxy_fallback = http::options::ProxyFallback {
+                                http: imported_proxy(&gitoxide::Http::PROXY),
+                                https: imported_proxy(&gitoxide::Https::PROXY),
+                                all: imported_proxy(&gitoxide::Http::ALL_PROXY),
+                                no_proxy: imported_proxy(&gitoxide::Http::NO_PROXY),
+                            };
+                        }
+                        #[cfg(all(
+                            feature = "blocking-http-transport-reqwest",
+                            not(feature = "blocking-http-transport-curl")
+                        ))]
                         if opts.proxy.is_none() {
                             use crate::bstr::ByteSlice;
                             use gix_credentials::{
@@ -272,42 +300,32 @@ impl crate::Repository {
                             };
                             use gix_error::ErrorExt;
 
-                            // Prepare only the imported proxy candidates: the callback must be Send + Sync,
-                            // whereas the repository/configuration can use Rc in non-parallel builds.
+                            // The callback must be Send + Sync, whereas the repository/configuration can use Rc.
+                            // Prepare helpers from the same snapshot that the transport uses for routing.
                             let mut candidates = Vec::new();
-                            for key in ["gitoxide.http.proxy", "gitoxide.https.proxy", "gitoxide.http.allProxy"] {
-                                for value in config
-                                    .strings_filter(key, |meta: &gix_config::file::Metadata| {
-                                        meta.source == gix_config::Source::EnvOverride && trusted_only(meta)
-                                    })
-                                    .into_iter()
-                                    .flatten()
-                                {
-                                    let Some(value) = value.to_str().ok().filter(|value| !value.is_empty()) else {
-                                        continue;
-                                    };
-                                    let value = if value.contains("://") {
-                                        value.to_owned()
-                                    } else {
-                                        format!("http://{value}")
-                                    };
-                                    let Ok(mut url) = gix_url::parse(value.as_str()) else {
-                                        continue; // The backend reports invalid settings only when selected.
-                                    };
-                                    if url.user().is_none() {
-                                        continue;
-                                    }
-                                    let helpers = self
-                                        .config_snapshot()
-                                        .credential_helpers(value.as_str().into())
-                                        .map_err(Arc::new);
-                                    // Match the backend's routing URL, but preserve the original declaration for
-                                    // URL-specific credential configuration and credential-store lookups.
-                                    if url.scheme == gix_url::Scheme::Http && url.port.is_none() {
-                                        url.port = Some(1080);
-                                    }
-                                    candidates.push((url.to_bstring(), helpers));
+                            let fallback = &opts.proxy_fallback;
+                            for value in [&fallback.http, &fallback.https, &fallback.all].into_iter().flatten() {
+                                let value = if value.contains("://") {
+                                    value.clone()
+                                } else {
+                                    format!("http://{value}")
+                                };
+                                let Ok(mut url) = gix_url::parse(value.as_str()) else {
+                                    continue; // The backend reports invalid settings only when selected.
+                                };
+                                if url.user().is_none() {
+                                    continue;
                                 }
+                                let helpers = self
+                                    .config_snapshot()
+                                    .credential_helpers(value.as_str().into())
+                                    .map_err(Arc::new);
+                                // Match the backend's routing URL, but preserve the original declaration for
+                                // URL-specific credential configuration and credential-store lookups.
+                                if url.scheme == gix_url::Scheme::Http && url.port.is_none() {
+                                    url.port = Some(1080);
+                                }
+                                candidates.push((url.to_bstring(), helpers));
                             }
                             if let Some((first_url, _)) = candidates.first() {
                                 let action = Action::get_for_url(first_url.clone());
