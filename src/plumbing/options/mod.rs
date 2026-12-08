@@ -1250,6 +1250,10 @@ pub mod clean {
         /// Remove nested repositories, even outside ignored directories.
         #[arg(long, short = 'r')]
         pub repositories: bool,
+        /// With directory and repository removal enabled, skip scanning ignored directories wholly selected for removal.
+        /// Their contents are removed together, including nested repositories, precious paths and special files.
+        #[arg(long)]
+        pub whole_ignored_directories: bool,
         /// Match positive pathspecs against the directory walk's results after collapsing.
         /// Exclusions also constrain traversal and directory contents.
         #[arg(long, short = 'm')]

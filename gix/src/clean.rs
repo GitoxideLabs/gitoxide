@@ -24,6 +24,7 @@ struct Options {
     precious: bool,
     directories: bool,
     repositories: bool,
+    whole_ignored_directories: bool,
     pathspec_matches_result: bool,
 }
 
@@ -150,6 +151,15 @@ impl<'repo> Platform<'repo> {
         self
     }
 
+    /// Treat a selected ignored directory as a unit when directory and repository removal are enabled
+    /// and the pathspec covers its entire subtree. Skip inspecting its contents, which can include
+    /// nested repositories, precious paths, and special files. Registered worktrees, tracked paths,
+    /// the active Git directory and the current directory still prevent removal of enclosing directories.
+    pub fn whole_ignored_directories(mut self, enable: bool) -> Self {
+        self.options.whole_ignored_directories = enable;
+        self
+    }
+
     /// Match positive pathspecs against the directory walk's results when enabled.
     ///
     /// By default, positive pathspecs guide the walk and affect which directories can be collapsed
@@ -248,7 +258,8 @@ impl Platform<'_> {
             ignored,
             precious,
             directories,
-            repositories: _,
+            repositories,
+            whole_ignored_directories,
             pathspec_matches_result,
         } = self.options;
         let patterns: Vec<_> = patterns.into_iter().collect();
@@ -274,7 +285,11 @@ impl Platform<'_> {
         let walk = repo
             .dirwalk_options()?
             .emit_pruned(true)
-            .for_deletion(Some(ForDeletionMode::default()))
+            .for_deletion(Some(if whole_ignored_directories && directories && repositories {
+                ForDeletionMode::OpaqueIgnoredDirectories
+            } else {
+                ForDeletionMode::default()
+            }))
             .ignored_for_deletion(match (ignored, precious) {
                 (true, true) => IgnoredForDeletion::All,
                 (true, false) => IgnoredForDeletion::Expendable,

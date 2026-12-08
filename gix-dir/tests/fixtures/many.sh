@@ -64,6 +64,15 @@ cp -R ignored-dir ignored-dir-with-nested-bare-repository
   git init --bare bare
 )
 
+git init ignored-bare-repository
+(cd ignored-bare-repository
+  # The ignored directory is itself a bare repository, with a path cleanup can exclude.
+  echo '/cache/' > .gitignore
+  git add .gitignore
+  git init --bare cache
+  touch cache/keep
+)
+
 cp -R ignored-dir-with-nested-bare-repository ignored-dir-nested-minimal
 (cd ignored-dir-nested-minimal
   (cd bare

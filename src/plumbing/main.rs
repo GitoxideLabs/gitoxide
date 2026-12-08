@@ -337,6 +337,7 @@ pub fn main() -> Result<()> {
             directories,
             pathspec,
             repositories,
+            whole_ignored_directories,
             pathspec_matches_result,
         }) => prepare_and_run("clean", verbose, None, move |_progress, out, err| {
             core::repository::clean(
@@ -353,6 +354,7 @@ pub fn main() -> Result<()> {
                     precious,
                     directories,
                     repositories,
+                    whole_ignored_directories,
                     pathspec_matches_result,
                 },
             )

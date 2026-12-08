@@ -81,7 +81,7 @@ impl Options {
         self
     }
 
-    /// Set this when using entries as deletion candidates. Directory summaries then preserve
+    /// Set this when using entries as deletion candidates. In checked modes, directory summaries preserve
     /// unselected paths, repository boundaries, special files, and ignored contents that the caller will keep.
     ///
     /// Prefer [`crate::Repository::clean()`] for worktree cleanup. For a custom deletion walk,

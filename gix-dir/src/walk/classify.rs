@@ -11,7 +11,7 @@ use gix_pathspec::search::DirectoryMatch;
 use crate::{
     Entry, EntryRef, entry,
     entry::PathspecMatch,
-    walk::{self, Delegate, ForDeletionMode, Options, function::can_recurse},
+    walk::{self, Delegate, EmissionMode, ForDeletionMode, Options, function::can_recurse},
 };
 
 pub(super) struct Context<'a> {
@@ -411,6 +411,19 @@ pub fn path(
     };
     let status = if let Some(excluded) = excluded {
         if emit_ignored.is_some() && kind == Some(entry::Kind::Directory) {
+            if for_deletion == Some(ForDeletionMode::OpaqueIgnoredDirectories)
+                && emit_ignored == Some(EmissionMode::CollapseDirectory)
+                && options.emit_collapsed.is_none()
+                && options.ignored_for_deletion.contains(excluded)
+                && !contains_git_dir
+                && !contains_current_dir
+                && !options.contains_linked_worktree(rela_path.as_bstr())
+                && ctx.pathspec.covers_directory(rela_path.as_bstr())
+            {
+                return Ok(out
+                    .with_status(entry::Status::Ignored(excluded))
+                    .with_kind(kind, index_kind));
+            }
             // Descendants of an expendable directory can still be precious.
             let inspect_ignored_for_deletion = for_deletion.is_some()
                 && (options.ignored_for_deletion.contains(excluded)
@@ -424,8 +437,13 @@ pub fn path(
             );
             let find_bare = inspect_ignored_for_deletion
                 || for_deletion == Some(ForDeletionMode::FindRepositoriesInIgnoredDirectories)
-                || for_deletion == Some(ForDeletionMode::IgnoredDirectoriesCanHideNestedRepositories)
-                    && out.pathspec_match.is_some_and(|m| m != PathspecMatch::Excluded);
+                || matches!(
+                    for_deletion,
+                    Some(
+                        ForDeletionMode::IgnoredDirectoriesCanHideNestedRepositories
+                            | ForDeletionMode::OpaqueIgnoredDirectories
+                    )
+                ) && out.pathspec_match.is_some_and(|m| m != PathspecMatch::Excluded);
             let inspect_ignored_for_exclusions = for_deletion.is_none()
                 && options.preserve_pathspec_exclusions
                 && out.pathspec_match != Some(PathspecMatch::Excluded)

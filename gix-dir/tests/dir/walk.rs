@@ -4906,6 +4906,73 @@ fn nested_bare_repos_in_ignored_directories() -> TestResult {
 }
 
 #[test]
+fn opaque_ignored_directories_only_skip_inspection_when_fully_selected() -> TestResult {
+    let root = fixture("ignored-bare-repository");
+    let cache = root.join("cache");
+    let opaque = walk::Options {
+        emit_ignored: Some(CollapseDirectory),
+        for_deletion: Some(ForDeletionMode::OpaqueIgnoredDirectories),
+        ignored_for_deletion: IgnoredForDeletion::All,
+        ..options()
+    };
+    let collect = |options, patterns: &[&str]| {
+        try_collect_filtered_opts_collect_with_root(
+            &root,
+            None,
+            Some(&cache),
+            |keep, ctx| walk(&root, ctx, options, keep),
+            patterns.iter().copied(),
+            Options::default(),
+        )
+    };
+    let ((out, _), entries) = collect(opaque, &["cache/"])?;
+    assert_eq!(out.read_dir_calls, 0, "an opaque candidate needs no directory reads");
+    assert_eq!(
+        entries,
+        [entryps("cache", Ignored(Expendable), Directory, Prefix)],
+        "a fully selected ignored directory is emitted without detecting its repository kind"
+    );
+
+    for (reason, options) in [
+        (
+            "individual entry emission",
+            walk::Options {
+                emit_ignored: Some(Matching),
+                ..opaque
+            },
+        ),
+        (
+            "collapsed entry diagnostics",
+            walk::Options {
+                emit_collapsed: Some(All),
+                ..opaque
+            },
+        ),
+        (
+            "an ignored directory outside the deletion scope",
+            walk::Options {
+                ignored_for_deletion: IgnoredForDeletion::None,
+                ..opaque
+            },
+        ),
+    ] {
+        let (_, entries) = collect(options, &["cache/"])?;
+        assert_eq!(
+            entries,
+            [entryps("cache", Ignored(Expendable), Repository, Prefix)],
+            "{reason} still detects a bare repository that matches the pathspec"
+        );
+    }
+
+    let (_, entries) = collect(opaque, &["cache/", ":(exclude)cache/keep"])?;
+    assert!(
+        entries.is_empty(),
+        "an excluded descendant protects its enclosing repository: {entries:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn nested_repos_in_untracked_directories() -> TestResult {
     let root = fixture("untracked-hidden-bare");
     let (_out, entries) = collect(&root, None, |keep, ctx| {
@@ -5981,10 +6048,20 @@ fn in_repo_hidden_worktree() -> TestResult {
     );
 
     for ignored_emission_mode in [Matching, CollapseDirectory] {
-        for deletion_mode in [
-            ForDeletionMode::IgnoredDirectoriesCanHideNestedRepositories,
-            ForDeletionMode::FindRepositoriesInIgnoredDirectories,
-            ForDeletionMode::FindNonBareRepositoriesInIgnoredDirectories,
+        for (deletion_mode, ignored_for_deletion) in [
+            (
+                ForDeletionMode::IgnoredDirectoriesCanHideNestedRepositories,
+                IgnoredForDeletion::None,
+            ),
+            (
+                ForDeletionMode::FindRepositoriesInIgnoredDirectories,
+                IgnoredForDeletion::None,
+            ),
+            (
+                ForDeletionMode::FindNonBareRepositoriesInIgnoredDirectories,
+                IgnoredForDeletion::None,
+            ),
+            (ForDeletionMode::OpaqueIgnoredDirectories, IgnoredForDeletion::All),
         ] {
             let ((out, _root), entries) = collect(&root, None, |keep, ctx| {
                 walk(
@@ -5993,6 +6070,7 @@ fn in_repo_hidden_worktree() -> TestResult {
                     walk::Options {
                         emit_ignored: Some(ignored_emission_mode),
                         for_deletion: Some(deletion_mode),
+                        ignored_for_deletion,
                         worktree_relative_worktree_dirs: Some(&BTreeSet::from(["hidden/subdir/worktree".into()])),
                         ..options_emit_all()
                     },

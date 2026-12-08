@@ -81,6 +81,29 @@ IGNORE
     printf '$keep\n' > ignored-mix/.gitignore
     touch ignored-mix/{keep,trash}
     ;;
+  ignored-repositories)
+    cat > .gitignore <<'IGNORE'
+/cache/
+/mixed/
+$/mixed/keep
+/protected/
+/registered/
+IGNORE
+    git add .gitignore
+    git commit -qm initial
+
+    # A directory may contain both kinds of nested repository, and a precious path
+    # in another ignored directory must still prevent that directory from collapsing.
+    mkdir cache mixed protected registered
+    git init -q cache/project
+    git init -q --bare cache/bare
+    git init -q mixed/project
+    touch cache/{file,project/keep} mixed/{file,keep}
+    touch protected/{drop,keep} registered/drop
+    git add -f protected/keep
+    git worktree add -qb other registered/checkout HEAD
+    git clean -ndxff -- cache/ > .git/clean-cache
+    ;;
   linked-worktree)
     # The outer repository owns a linked checkout inside an otherwise opaque repository.
     git commit --allow-empty -qm 'Create a branch for the linked checkout'

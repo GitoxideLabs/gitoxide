@@ -49,6 +49,73 @@ fn git_candidates(output: &str) -> Vec<&str> {
 }
 
 #[test]
+fn whole_ignored_directories_is_opt_in_and_respects_candidate_boundaries() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args("clean.sh", ["ignored-repositories"])?;
+    let open = || {
+        gix::open_opts(
+            &fixture,
+            gix::open::Options::isolated().config_overrides(["gitoxide.parsePrecious=true"]),
+        )
+    };
+    fn configure(clean: Platform<'_>) -> Platform<'_> {
+        clean.ignored(true).directories(true).repositories(true)
+    }
+    let candidates = |patterns: &[&str], repositories| {
+        candidates_in(open()?, patterns, |clean| {
+            configure(clean)
+                .whole_ignored_directories(true)
+                .repositories(repositories)
+        })
+    };
+    let baseline = std::fs::read_to_string(fixture.join(".git/clean-cache"))?;
+    assert_eq!(
+        candidates_in(open()?, &["cache/"], configure)?,
+        ["cache/bare/", "cache/file", "cache/project/"],
+        "the checked default still reports repositories as separate candidates"
+    );
+    assert_eq!(
+        candidates(&["cache/"], true)?,
+        git_candidates(&baseline),
+        "the explicitly selected whole directory includes its nested repositories"
+    );
+    assert_eq!(
+        candidates(&["cache/"], false)?,
+        ["cache/file"],
+        "the shortcut requires repository removal to be enabled"
+    );
+    assert_eq!(
+        candidates(&["cache/", ":(exclude)cache/project/keep"], true)?,
+        ["cache/bare/", "cache/file"],
+        "an excluded path still protects its repository and the enclosing directory"
+    );
+    assert_eq!(
+        candidates_in(open()?, &["mixed/"], configure)?,
+        ["mixed/file", "mixed/project/"],
+        "the checked default preserves a precious file without -p"
+    );
+    assert_eq!(
+        candidates(&["mixed/"], true)?,
+        ["mixed/"],
+        "the opt-in skips checking for precious descendants"
+    );
+    assert_eq!(
+        candidates(&["protected/", "registered/"], true)?,
+        ["protected/drop", "registered/drop"],
+        "indexed descendants and a registered checkout still prevent collapsing"
+    );
+    let _cwd = gix_testtools::set_current_dir(fixture.join("cache"))?;
+    assert_eq!(
+        candidates(&[], true)?,
+        ["bare/", "file", "project/"],
+        "the current directory still prevents collapsing"
+    );
+    Ok(())
+}
+
+#[test]
 fn default_cleanup_keeps_untracked_directories_outside_its_scope() -> TestResult {
     if gix_testtools::run_in_isolated_process()? {
         return Ok(());

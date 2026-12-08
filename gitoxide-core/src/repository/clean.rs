@@ -9,6 +9,7 @@ pub struct Options {
     pub precious: bool,
     pub directories: bool,
     pub repositories: bool,
+    pub whole_ignored_directories: bool,
     pub pathspec_matches_result: bool,
 }
 
@@ -40,6 +41,7 @@ pub(crate) mod function {
             precious,
             directories,
             repositories,
+            whole_ignored_directories,
             pathspec_matches_result,
         }: Options,
     ) -> Result<()> {
@@ -52,6 +54,7 @@ pub(crate) mod function {
             .precious(precious)
             .directories(directories)
             .repositories(repositories)
+            .whole_ignored_directories(whole_ignored_directories)
             .pathspec_matches_result(pathspec_matches_result)
             .should_interrupt(&gix::interrupt::is_triggered);
         let prefix = repo.prefix()?.unwrap_or(Path::new(""));

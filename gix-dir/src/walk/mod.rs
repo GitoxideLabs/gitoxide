@@ -151,6 +151,13 @@ pub enum ForDeletionMode {
     FindNonBareRepositoriesInIgnoredDirectories,
     /// This is a more expensive form of the above variant as it finds all repositories, bare or non-bare.
     FindRepositoriesInIgnoredDirectories,
+    /// Treat selected ignored directories as opaque when the pathspec covers their entire subtree.
+    ///
+    /// The caller must allow removal of everything inside these directories, including nested repositories,
+    /// precious paths and special files. Tracked paths and registered worktrees remain protected, as do the
+    /// active Git directory and the current directory. Only used when collapsing ignored directories and
+    /// no emission of their collapsed entries was requested.
+    OpaqueIgnoredDirectories,
 }
 
 /// Which kinds of ignored entries the caller intends to delete.
@@ -200,7 +207,7 @@ pub struct Options<'a> {
     /// If `Some(mode)`, entries that are ignored will be emitted according to the given `mode`.
     /// If `None`, ignored entries will not be emitted at all.
     pub emit_ignored: Option<EmissionMode>,
-    /// Set this when using entries as deletion candidates. Directory summaries then preserve
+    /// Set this when using entries as deletion candidates. In checked modes, directory summaries preserve
     /// unselected paths, repository boundaries, special files and ignored contents that the caller will keep.
     /// Set [`Self::ignored_for_deletion`] when removing ignored entries.
     /// Supply [`Self::worktree_relative_worktree_dirs`] to protect other checkouts of the same repository
