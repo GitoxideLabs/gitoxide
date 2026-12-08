@@ -4,3 +4,5 @@
 ///
 pub mod checkout;
 pub use checkout::function::checkout;
+mod discard;
+pub use discard::discard;

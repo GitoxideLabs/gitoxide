@@ -14,6 +14,19 @@ use gix_object::FindExt;
 use gix_worktree::Stack;
 use io_close::Close;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Overwrite {
+    No,
+    Files,
+    Any,
+}
+
+impl From<bool> for Overwrite {
+    fn from(overwrite: bool) -> Self {
+        if overwrite { Self::Any } else { Self::No }
+    }
+}
+
 pub struct Context<'a, Find> {
     pub objects: &'a mut Find,
     pub path_cache: &'a mut Stack,
@@ -76,7 +89,7 @@ pub fn checkout<'entry, Find>(
             ..
         },
         destination_is_initially_empty,
-        overwrite_existing,
+        overwrite,
         filter_process_delay,
         delay_symlinks,
         ..
@@ -117,7 +130,7 @@ where
                     let (mut file, flag) = open_file(
                         dest,
                         destination_is_initially_empty,
-                        overwrite_existing,
+                        overwrite,
                         executable_bit,
                         entry.mode,
                     )
@@ -129,7 +142,7 @@ where
                     let (mut file, flag) = open_file(
                         dest,
                         destination_is_initially_empty,
-                        overwrite_existing,
+                        overwrite,
                         executable_bit,
                         entry.mode,
                     )
@@ -172,8 +185,8 @@ where
                     create(dest).map(|()| true)
                 }
                 .or_else(|err| {
-                    if overwrite_existing && gix_fs::symlink::is_collision_error(&err) {
-                        try_op_or_unlink(dest, true, create).map(|()| true)
+                    if overwrite != Overwrite::No && gix_fs::symlink::is_collision_error(&err) {
+                        try_op_or_unlink(dest, overwrite, create).map(|()| true)
                     } else {
                         Err(err)
                     }
@@ -183,14 +196,8 @@ where
                     return Ok(Outcome::DelayedSymlink { entry, entry_path });
                 }
             } else {
-                let (mut file, _) = open_file(
-                    dest,
-                    destination_is_initially_empty,
-                    overwrite_existing,
-                    false,
-                    entry.mode,
-                )
-                .or_error()?;
+                let (mut file, _) =
+                    open_file(dest, destination_is_initially_empty, overwrite, false, entry.mode).or_error()?;
                 file.write_all(obj.data).or_error()?;
                 file.close().or_error()?;
             }
@@ -227,10 +234,10 @@ where
 /// Other platforms rely on no-follow operations and inspect the path only after a collision.
 fn try_op_or_unlink<T>(
     path: &Path,
-    overwrite_existing: bool,
+    overwrite: Overwrite,
     op: impl Fn(&Path) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
-    if !overwrite_existing {
+    if overwrite == Overwrite::No {
         return op(path);
     }
 
@@ -238,7 +245,7 @@ fn try_op_or_unlink<T>(
     {
         match std::fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                try_unlink_path_recursively(path, &meta)?;
+                gix_fs::symlink::remove(path)?;
             }
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -249,7 +256,11 @@ fn try_op_or_unlink<T>(
     match op(path) {
         Ok(res) => Ok(res),
         Err(err) if gix_fs::symlink::is_collision_error(&err) => {
-            try_unlink_path_recursively(path, &std::fs::symlink_metadata(path)?)?;
+            if overwrite == Overwrite::Files {
+                crate::discard::remove_file(path)?;
+            } else {
+                try_unlink_path_recursively(path, &std::fs::symlink_metadata(path)?)?;
+            }
             op(path)
         }
         Err(err) => Err(err),
@@ -281,12 +292,15 @@ fn open_options(destination_is_initially_empty: bool, overwrite_existing: bool) 
 pub(crate) fn open_file(
     path: &Path,
     destination_is_initially_empty: bool,
-    overwrite_existing: bool,
+    overwrite: Overwrite,
     fs_supports_executable_bit: bool,
     entry_mode: gix_index::entry::Mode,
 ) -> std::io::Result<(std::fs::File, ExecutableBitChange)> {
     #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut options = open_options(destination_is_initially_empty, overwrite_existing);
+    let mut options = open_options(
+        destination_is_initially_empty || overwrite == Overwrite::Files,
+        overwrite == Overwrite::Any,
+    );
     #[cfg(unix)]
     let needs_executable_bit = fs_supports_executable_bit && entry_mode == gix_index::entry::Mode::FILE_EXECUTABLE;
     #[cfg(unix)]
@@ -305,10 +319,10 @@ pub(crate) fn open_file(
     };
     #[cfg(not(unix))]
     let executable_bit_change = ExecutableBitChange::NoChange;
-    try_op_or_unlink(path, overwrite_existing, |p| {
+    try_op_or_unlink(path, overwrite, |p| {
         let file = options.open(p)?;
         #[cfg(windows)]
-        if !destination_is_initially_empty || overwrite_existing {
+        if !destination_is_initially_empty || overwrite == Overwrite::Any {
             // Exclusive creation cannot open an existing symlink and needs no truncation.
             // Nonexclusive opens must reject the handle before changing its contents.
             if file.metadata()?.file_type().is_symlink() {
@@ -405,7 +419,7 @@ mod tests {
         let link = dir.path().join("link");
         std::fs::write(&target, b"untouched")?;
         std::os::windows::fs::symlink_file(&target, &link)?;
-        super::try_op_or_unlink(&link, true, |path| {
+        super::try_op_or_unlink(&link, super::Overwrite::Any, |path| {
             match path.symlink_metadata() {
                 Ok(meta) => assert!(
                     !meta.file_type().is_symlink(),
@@ -466,7 +480,7 @@ mod tests {
             let (mut file, _) = super::open_file(
                 &path,
                 destination_is_initially_empty,
-                overwrite_existing,
+                overwrite_existing.into(),
                 false,
                 gix_index::entry::Mode::FILE,
             )?;
@@ -499,13 +513,14 @@ mod tests {
                     std::fs::write(&target, b"untouched")?;
                 }
                 let attempts = AtomicUsize::new(0);
-                let result = super::try_op_or_unlink(&link, overwrite_existing, |path| {
+                let result = super::try_op_or_unlink(&link, overwrite_existing.into(), |path| {
                     // Insert the link just before opening, after Windows' forced-checkout precheck.
                     // Unix has no precheck: O_NOFOLLOW must reject the link during the open itself.
                     if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
                         gix_fs::symlink::create(&target, path)?;
                     }
-                    super::open_file(path, false, false, false, gix_index::entry::Mode::FILE).map(|(file, _)| file)
+                    super::open_file(path, false, super::Overwrite::No, false, gix_index::entry::Mode::FILE)
+                        .map(|(file, _)| file)
                 });
 
                 if overwrite_existing {

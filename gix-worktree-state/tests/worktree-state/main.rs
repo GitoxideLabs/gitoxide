@@ -1,4 +1,5 @@
 mod checkout;
+mod discard;
 
 use std::path::{Path, PathBuf};
 

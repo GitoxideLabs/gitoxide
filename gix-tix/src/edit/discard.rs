@@ -1,12 +1,8 @@
-use gix::Result;
-use gix::error::{OptionExt as _, ResultExt as _, message};
-
-use gix::bstr::{BStr, ByteSlice};
+use gix::{Result, bstr::ByteSlice, discard::Change};
 
 use crate::{ChangeGroup, ChangeKind, PathChange};
 
 pub(crate) fn perform(repo: &gix::Repository, change: &PathChange) -> Result<()> {
-    let workdir = repo.workdir().ok_or_raise(|| message("discard requires a worktree"))?;
     let current = crate::load_worktree_changes_without_lines(repo, gix::status::UntrackedFiles::Collapsed)?;
     gix::error::ensure!(
         change.group != ChangeGroup::Tree
@@ -23,66 +19,31 @@ pub(crate) fn perform(repo: &gix::Repository, change: &PathChange) -> Result<()>
         .as_ref()
         .filter(|_| change.kind == ChangeKind::Renamed)
         .map(|path| path.as_bstr());
-    let paths: Vec<&BStr> = source.into_iter().chain([change.path.as_bstr()]).collect();
-    let index = repo
-        .index_or_empty()
-        .or_raise(|| message("could not read the index before discard"))?;
-    gix::error::ensure!(
-        !index
-            .entries()
-            .iter()
-            .any(|entry| entry.mode.is_submodule() && paths.contains(&entry.path(&index))),
-        "discarding submodule changes is not supported"
-    );
-    let run = |args: &[&str], paths: &[&BStr]| -> Result<()> {
-        let paths = paths
-            .iter()
-            .map(|path| gix::path::from_byte_slice(path.as_bytes()))
-            .collect::<Result<Vec<_>>>()?;
-        let output = crate::git_command(workdir)
-            .arg("--literal-pathspecs")
-            .args(args)
-            .arg("--")
-            .args(paths)
-            .output()
-            .or_raise(|| message("could not launch Git to discard the selected change"))?;
-        gix::error::ensure!(output.status.success(), "{}", output.stderr.trim().to_str_lossy());
-        Ok(())
-    };
-
+    let path = change.path.as_bstr();
+    let mut changes = Vec::with_capacity(2);
     if change.group == ChangeGroup::Staged || change.kind == ChangeKind::Unmerged {
-        let source_tree_id = repo.head_tree_id_or_empty()?;
-        run(
-            &[
-                "restore",
-                "--staged",
-                "--worktree",
-                &format!("--source={source_tree_id}"),
-            ],
-            &paths,
-        )
-    } else if matches!(
-        change.kind,
-        ChangeKind::Added | ChangeKind::Copied | ChangeKind::Renamed
-    ) {
-        if let Some(source) = source {
-            run(&["restore", "--worktree"], &[source])?;
-        }
-        // Intent-to-add files have an index entry which must be removed as well.
-        let command = if index.entry_by_path(change.path.as_bstr()).is_some() {
-            "rm"
-        } else {
-            "clean"
-        };
-        run(&[command, "--force"], &[change.path.as_bstr()])
+        changes.extend(source.into_iter().chain([path]).map(Change::RestoreFromHead));
     } else {
-        run(&["restore", "--worktree"], &paths)
+        changes.extend(source.map(Change::RestoreFromIndex));
+        changes.push(
+            if matches!(
+                change.kind,
+                ChangeKind::Added | ChangeKind::Copied | ChangeKind::Renamed
+            ) {
+                Change::RemoveAddition(path)
+            } else {
+                Change::RestoreFromIndex(path)
+            },
+        );
     }
+    repo.discard(&changes)
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    use gix::error::{OptionExt as _, message};
 
     use super::*;
 
@@ -333,6 +294,8 @@ mod tests {
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn discard_keeps_non_utf8_paths_lossless() -> gix_testtools::Result {
+        use gix::bstr::BStr;
+
         let fixture = gix_testtools::scripted_fixture_writable("create_commit.sh")?;
         let path = fixture.path();
         let selected = BStr::new(b"file-\xff");

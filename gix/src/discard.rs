@@ -1,0 +1,209 @@
+//! Restore or remove selected worktree paths via [`Repository::discard()`].
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use gix_error::{OptionExt, ResultExt, bail, message, unsupported, validation};
+use gix_index::entry::{Flags, Mode};
+use gix_worktree::stack::state::attributes::Source;
+
+use crate::{
+    Repository, Result,
+    bstr::{BStr, ByteSlice},
+};
+
+/// Describe the change to discard at a literal, worktree-relative Git path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change<'a> {
+    /// Restore the worktree file from the stage-zero index entry.
+    RestoreFromIndex(&'a BStr),
+    /// Reset the index and worktree file to HEAD, removing it if absent from HEAD.
+    RestoreFromHead(&'a BStr),
+    /// Remove an untracked file or an intent-to-add entry and its worktree file.
+    /// A trailing slash selects the eligible untracked contents of a directory.
+    RemoveAddition(&'a BStr),
+}
+
+impl Repository {
+    /// Discard the selected changes. An unborn HEAD is treated as an empty tree.
+    /// A rename can be discarded by including both of its paths in `changes`.
+    ///
+    /// Acquire the index lock before resolving the changes and keep it until the operation completes.
+    /// Untracked removals use [`Self::clean()`], which protects ignored files and other checkouts.
+    /// Submodules, sparse entries, and directory obstructions in tracked-file operations are refused.
+    /// The caller must keep the worktree stable. Worktree changes made before a failure remain in effect.
+    pub fn discard(&self, changes: &[Change<'_>]) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let repo = self.with_absolute_paths()?;
+        let workdir = repo
+            .workdir()
+            .ok_or_raise(|| unsupported("Discard requires a worktree"))?;
+        let index_path = repo.index_path();
+        let mut lock = gix_lock::File::acquire_to_update_resource(
+            &index_path,
+            gix_lock::acquire::Fail::Immediately,
+            None,
+            repo.config.shared_repository_permissions,
+        )
+        .or_raise(|| message("Could not acquire the index lock for discard"))?;
+        let (skip_hash, decode) = repo.index_options()?;
+        let mut index = if index_path.try_exists().or_error()? {
+            gix_index::File::at(index_path, repo.object_hash(), skip_hash, decode)?
+        } else {
+            gix_index::File::from_state(gix_index::State::new(repo.object_hash()), index_path)
+        };
+        let head_tree = changes
+            .iter()
+            .any(|change| matches!(change, Change::RestoreFromHead(_)))
+            .then(|| repo.head_tree_id_or_empty()?.object()?.try_into_tree())
+            .transpose()?;
+        let protect = repo.config.protect_options()?;
+        let mut seen = BTreeSet::new();
+        let mut edits = BTreeMap::new();
+        let mut restore = Vec::new();
+        let mut remove = Vec::new();
+        let mut untracked = Vec::new();
+        for &change in changes {
+            let (path, directory) = match change {
+                Change::RestoreFromIndex(path) | Change::RestoreFromHead(path) => (path, false),
+                Change::RemoveAddition(path) => match path.strip_suffix(b"/") {
+                    Some(path) => (path.as_bstr(), true),
+                    None => (path, false),
+                },
+            };
+            for component in path.split_str(b"/") {
+                crate::validate::path::component(component.as_bstr(), None, protect)
+                    .or_raise(|| validation(format!("Invalid discard path {path:?}")))?;
+            }
+            if !seen.insert(path) {
+                bail!(validation(format!("More than one discard change at {path:?}")));
+            }
+            let indexed = index.entry_range(path).map(|range| &index.entries()[range]);
+            if indexed.is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry.mode.is_dir_for_pattern_matching() || entry.flags.contains(Flags::SKIP_WORKTREE))
+            }) {
+                bail!(unsupported(format!(
+                    "Cannot discard a submodule or sparse entry at {path:?}"
+                )));
+            }
+
+            match change {
+                Change::RestoreFromIndex(_) => restore.push(path),
+                Change::RestoreFromHead(_) => {
+                    let tree = head_tree.as_ref().expect("HEAD was resolved for all HEAD restorations");
+                    let target = tree.lookup_entry(path.split_str(b"/"))?;
+                    let target = target.map(|entry| (entry.id().detach(), Mode::from(entry.mode())));
+                    match target {
+                        Some((_, mode)) if mode.is_dir_for_pattern_matching() => {
+                            bail!(unsupported(format!(
+                                "Cannot discard a directory or submodule at {path:?}"
+                            )));
+                        }
+                        Some(_) => restore.push(path),
+                        None if indexed.is_some() => remove.push(path),
+                        None => bail!(validation(format!("Nothing to restore at {path:?}"))),
+                    }
+                    edits.insert(path, target);
+                }
+                Change::RemoveAddition(raw) => match indexed {
+                    Some([entry]) if !directory && entry.flags.contains(Flags::INTENT_TO_ADD) => {
+                        edits.insert(path, None);
+                        remove.push(path);
+                    }
+                    None => untracked.push((raw, path, directory)),
+                    Some(_) => bail!(validation(format!(
+                        "Discard expected an untracked addition at {path:?}"
+                    ))),
+                },
+            }
+        }
+
+        let clean = repo.clean().literal_paths();
+        let patterns = || untracked.iter().map(|&(raw, _, _)| raw);
+        let cleanup = if untracked.is_empty() {
+            None
+        } else {
+            for &(raw, _, directory) in &untracked {
+                if directory && seen.range(raw..).next().is_some_and(|path| path.starts_with(raw)) {
+                    bail!(validation(format!("Overlapping discard changes under {raw:?}")));
+                }
+            }
+            let (workdir, outcome) = clean.scan(patterns(), Some(&index))?;
+            for entry in outcome.entries() {
+                let candidate = entry.rela_path.as_bstr();
+                if !untracked.iter().any(|(raw, path, directory)| {
+                    let is_dir = entry.disk_kind.is_some_and(|kind| kind.is_dir());
+                    (candidate == *path && is_dir == *directory) || (*directory && candidate.starts_with(raw))
+                }) {
+                    bail!(validation(format!(
+                        "Cleanup candidate {candidate:?} exceeds the requested discard scope"
+                    )));
+                }
+            }
+            Some((workdir, outcome))
+        };
+
+        let updated_worktree = !restore.is_empty() || !remove.is_empty();
+        if updated_worktree {
+            if !edits.is_empty() {
+                index.remove_entries(|_, path, _| edits.contains_key(path));
+                for (path, target) in edits {
+                    if let Some((id, mode)) = target {
+                        index.dangerously_push_entry(Default::default(), id, Flags::empty(), mode, path);
+                    }
+                }
+                index.sort_entries();
+            }
+            gix_worktree_state::discard(
+                &mut index,
+                workdir,
+                repo.objects
+                    .clone()
+                    .into_arc()
+                    .or_raise(|| message("Could not reopen the object database for discard"))?,
+                &restore,
+                &remove,
+                repo.checkout_options(Source::IdMappingThenWorktree)?,
+            )?;
+            index
+                .write_to(
+                    &mut lock,
+                    gix_index::write::Options {
+                        skip_hash,
+                        ..Default::default()
+                    },
+                )
+                .or_raise(|| message("Could not write the index after discard"))?;
+        }
+        if let Some((workdir, outcome)) = cleanup {
+            // Restoring tracked files can change the ignore rules for the selected untracked paths.
+            if updated_worktree && outcome.entries().next().is_some() {
+                let (current_workdir, current) = clean.scan(patterns(), Some(&index))?;
+                if current_workdir != workdir {
+                    bail!(validation("The worktree location changed during discard"));
+                }
+                let current = current.items();
+                for entry in outcome.entries() {
+                    if !current
+                        .binary_search_by(|item| item.entry.rela_path.cmp(&entry.rela_path))
+                        .is_ok_and(|pos| current[pos].skip.is_none() && current[pos].entry == *entry)
+                    {
+                        bail!(validation(format!(
+                            "Cleanup candidate {:?} changed during discard",
+                            entry.rela_path
+                        )));
+                    }
+                }
+            }
+            clean.remove_items(&workdir, &outcome, |_| Ok(()))?;
+        }
+        if updated_worktree {
+            lock.commit()
+                .or_raise(|| message("Could not commit the index after discard"))?;
+        }
+        Ok(())
+    }
+}

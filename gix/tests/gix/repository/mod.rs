@@ -14,6 +14,8 @@ mod branch;
 #[cfg(feature = "dirwalk")]
 mod clean;
 pub(crate) mod config;
+#[cfg(feature = "worktree-mutation")]
+mod discard;
 #[cfg(feature = "excludes")]
 mod excludes;
 #[cfg(feature = "attributes")]

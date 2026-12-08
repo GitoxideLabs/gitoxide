@@ -31,7 +31,7 @@ impl crate::Repository {
         gix_index::File::at(self.index_path(), self.object_hash(), skip_hash, options)
     }
 
-    fn index_options(&self) -> Result<(bool, gix_index::decode::Options)> {
+    pub(crate) fn index_options(&self) -> Result<(bool, gix_index::decode::Options)> {
         let thread_limit = self
             .config
             .resolved

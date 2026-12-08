@@ -229,6 +229,8 @@ pub mod commit;
 ///
 #[cfg(feature = "dirwalk")]
 pub mod dirwalk;
+#[cfg(feature = "worktree-mutation")]
+pub mod discard;
 pub mod head;
 pub mod id;
 pub mod object;
