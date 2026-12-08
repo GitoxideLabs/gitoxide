@@ -608,31 +608,180 @@ pub mod status {
 }
 
 pub mod dirwalk {
-    use gix::bstr::BString;
+    use gix::{
+        bstr::BString,
+        dir::walk::{CollapsedEntriesEmissionMode, EmissionMode, ForDeletionMode, IgnoredForDeletion},
+        dirwalk::Options,
+    };
 
     use crate::shared::CheckPathSpec;
 
-    #[derive(Default, Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
-    pub enum Untracked {
-        /// Collapse untracked directories when possible.
-        #[default]
+    #[derive(Debug, Copy, Clone, clap::ValueEnum)]
+    enum Emission {
+        /// Collapse directories when possible.
         Collapsed,
-        /// Emit matching untracked files and directories.
+        /// Emit individual matching entries.
         Matching,
     }
 
+    impl From<Emission> for EmissionMode {
+        fn from(mode: Emission) -> Self {
+            match mode {
+                Emission::Collapsed => Self::CollapseDirectory,
+                Emission::Matching => Self::Matching,
+            }
+        }
+    }
+
+    #[derive(Debug, Copy, Clone, clap::ValueEnum)]
+    enum CollapsedEntries {
+        /// Emit members whose status differs from their enclosing summary.
+        OnStatusMismatch,
+        /// Emit every member of a collapsed directory.
+        All,
+    }
+
+    impl From<CollapsedEntries> for CollapsedEntriesEmissionMode {
+        fn from(mode: CollapsedEntries) -> Self {
+            match mode {
+                CollapsedEntries::OnStatusMismatch => Self::OnStatusMismatch,
+                CollapsedEntries::All => Self::All,
+            }
+        }
+    }
+
+    #[derive(Debug, Copy, Clone, clap::ValueEnum)]
+    enum DeletionMode {
+        /// Check ignored directories selected by the deletion scope.
+        Checked,
+        /// Extend the search to find non-bare repositories in ignored directories.
+        FindNonBareRepositoriesInIgnoredDirectories,
+        /// Extend the search to find both bare and non-bare repositories in ignored directories.
+        FindRepositoriesInIgnoredDirectories,
+        /// Skip inspecting wholly selected ignored directories when eligible for collapse.
+        OpaqueIgnoredDirectories,
+    }
+
+    impl From<DeletionMode> for ForDeletionMode {
+        fn from(mode: DeletionMode) -> Self {
+            match mode {
+                DeletionMode::Checked => Self::default(),
+                DeletionMode::FindNonBareRepositoriesInIgnoredDirectories => {
+                    Self::FindNonBareRepositoriesInIgnoredDirectories
+                }
+                DeletionMode::FindRepositoriesInIgnoredDirectories => Self::FindRepositoriesInIgnoredDirectories,
+                DeletionMode::OpaqueIgnoredDirectories => Self::OpaqueIgnoredDirectories,
+            }
+        }
+    }
+
+    #[derive(Debug, Copy, Clone, clap::ValueEnum)]
+    enum IgnoredDeletionScope {
+        None,
+        Expendable,
+        Precious,
+        All,
+    }
+
+    impl From<IgnoredDeletionScope> for IgnoredForDeletion {
+        fn from(scope: IgnoredDeletionScope) -> Self {
+            match scope {
+                IgnoredDeletionScope::None => Self::None,
+                IgnoredDeletionScope::Expendable => Self::Expendable,
+                IgnoredDeletionScope::Precious => Self::Precious,
+                IgnoredDeletionScope::All => Self::All,
+            }
+        }
+    }
+
     #[derive(Debug, clap::Parser)]
-    #[command(about = "Run only the repository directory walk")]
+    #[command(
+        about = "Inspect a repository directory walk",
+        after_help = "Use -c core.ignoreCase=true and -c core.precomposeUnicode=true to override the repository's filesystem settings."
+    )]
     pub struct Platform {
         /// Print additional statistics to help understanding performance.
         #[clap(long, short = 's')]
         pub statistics: bool,
-        /// How untracked files should be emitted.
-        #[clap(long, default_value = "collapsed")]
-        pub untracked: Untracked,
-        /// The git path specifications to walk.
+        /// List each emitted entry with its metadata and any enclosing directory's collapse status.
+        #[clap(long)]
+        pub entries: bool,
+        /// How to emit untracked entries.
+        #[clap(long, value_enum, default_value = "collapsed")]
+        untracked: Emission,
+        /// Include ignored entries using the specified emission mode.
+        #[clap(long, value_enum, require_equals = true, num_args = 0..=1, default_missing_value = "matching")]
+        ignored: Option<Emission>,
+        /// Include tracked entries.
+        #[clap(long)]
+        emit_tracked: bool,
+        /// Include pruned entries reported by the walker.
+        #[clap(long)]
+        emit_pruned: bool,
+        /// Include empty directories.
+        #[clap(long)]
+        emit_empty_directories: bool,
+        /// Include members of collapsed directories according to the supplied mode.
+        #[clap(long, value_enum)]
+        emit_collapsed: Option<CollapsedEntries>,
+        /// Descend into nested repositories instead of classifying them as repository boundaries.
+        #[clap(long)]
+        recurse_repositories: bool,
+        /// Detect bare repositories in untracked directories during ordinary walks.
+        #[clap(long)]
+        classify_untracked_bare_repositories: bool,
+        /// Assume opaque ignored directories have contents when collapsing them in ordinary walks.
+        #[clap(long)]
+        skip_ignored_directory_checks: bool,
+        /// Probe a deletion walk using the given repository-search mode.
+        #[clap(long, value_enum, require_equals = true, num_args = 0..=1, default_missing_value = "checked")]
+        for_deletion: Option<DeletionMode>,
+        /// Select the ignored entries eligible for deletion when ignored emission is enabled.
+        #[clap(long, value_enum, default_value = "none")]
+        ignored_for_deletion: IgnoredDeletionScope,
+        /// Limit implicit pathspec matches to the current directory within the repository.
+        #[clap(long)]
+        empty_patterns_match_prefix: bool,
+        /// Match positive pathspecs against the results after directory collapsing.
+        #[clap(long)]
+        pathspec_matches_result: bool,
+        /// Apply directory ignore rules to symlinks that point to directories.
+        #[clap(long)]
+        symlinks_to_directories_are_ignored_like_directories: bool,
+        /// The Git pathspecs to walk.
         #[clap(value_parser = CheckPathSpec)]
         pub pathspec: Vec<BString>,
+    }
+
+    impl Platform {
+        pub fn walk_options(
+            &self,
+            defaults: Options,
+            output_format: gitoxide_core::OutputFormat,
+        ) -> gitoxide_core::repository::dirwalk::Options {
+            gitoxide_core::repository::dirwalk::Options {
+                output_format,
+                statistics: self.statistics,
+                entries: self.entries,
+                emit_pruned: self.emit_pruned,
+                empty_patterns_match_prefix: self.empty_patterns_match_prefix,
+                pathspec_matches_result: self.pathspec_matches_result,
+                dirwalk: defaults
+                    .emit_untracked(self.untracked.into())
+                    .emit_ignored(self.ignored.map(Into::into))
+                    .emit_tracked(self.emit_tracked)
+                    .emit_empty_directories(self.emit_empty_directories)
+                    .emit_collapsed(self.emit_collapsed.map(Into::into))
+                    .recurse_repositories(self.recurse_repositories)
+                    .classify_untracked_bare_repositories(self.classify_untracked_bare_repositories)
+                    .skip_ignored_directory_checks(self.skip_ignored_directory_checks)
+                    .for_deletion(self.for_deletion.map(Into::into))
+                    .ignored_for_deletion(self.ignored_for_deletion.into())
+                    .symlinks_to_directories_are_ignored_like_directories(
+                        self.symlinks_to_directories_are_ignored_like_directories,
+                    ),
+            }
+        }
     }
 }
 

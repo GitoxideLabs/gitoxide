@@ -416,29 +416,10 @@ pub fn main() -> Result<()> {
                 },
             )
         }),
-        Subcommands::Dirwalk(crate::plumbing::options::dirwalk::Platform {
-            statistics,
-            untracked,
-            pathspec,
-        }) => prepare_and_run("dirwalk", auto_verbose, None, move |_progress, out, err| {
-            core::repository::dirwalk::walk(
-                repository(Mode::Lenient)?,
-                pathspec,
-                out,
-                err,
-                core::repository::dirwalk::Options {
-                    output_format: format,
-                    statistics,
-                    untracked: match untracked {
-                        crate::plumbing::options::dirwalk::Untracked::Collapsed => {
-                            core::repository::dirwalk::Untracked::Collapsed
-                        }
-                        crate::plumbing::options::dirwalk::Untracked::Matching => {
-                            core::repository::dirwalk::Untracked::Matching
-                        }
-                    },
-                },
-            )
+        Subcommands::Dirwalk(args) => prepare_and_run("dirwalk", auto_verbose, None, move |_progress, out, err| {
+            let repo = repository(Mode::Lenient)?;
+            let options = args.walk_options(repo.dirwalk_options()?, format);
+            core::repository::dirwalk::walk(repo, args.pathspec, out, err, options)
         }),
         Subcommands::Submodule(platform) => match platform
             .cmds

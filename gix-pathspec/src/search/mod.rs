@@ -56,6 +56,11 @@ impl Search {
         self.patterns.iter().map(|m| &m.value.pattern)
     }
 
+    /// Return whether exclusions use the spelling emitted by the directory walk.
+    pub fn matches_exclusions_as_results(&self) -> bool {
+        self.match_exclusions_as_results
+    }
+
     /// Return the portion of the prefix among all of the pathspecs involved in this search, or an empty string if
     /// there is none. It doesn't have to end at a directory boundary though, nor does it denote a directory.
     ///

@@ -109,6 +109,7 @@ impl Repository {
         let fs_caps = self.config.fs_capabilities(None)?;
         let accelerate_lookup = fs_caps.ignore_case.then(|| index.prepare_icase_backing());
         let mut opts = gix_dir::walk::Options::from(options);
+        opts.preserve_pathspec_exclusions = pathspec.search.matches_exclusions_as_results();
         let mut protected_worktrees = std::collections::BTreeSet::new();
         if opts.for_deletion.is_some() {
             let checkouts = self
