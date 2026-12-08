@@ -1664,6 +1664,7 @@ fn event_loop(
         repository_is_bare,
     )?;
     let mut last_draw = Instant::now();
+    let mut previous_changes_mode = app.changes_mode;
     let mut dirty = false;
     let mut urgent = false;
     let mut menu_dirty = false;
@@ -1715,13 +1716,6 @@ fn event_loop(
             worktree_changes = None;
             worktree_status_retry = None;
             line_diff_pool = None;
-            sync_line_diff_pool(
-                &mut line_diff_pool,
-                app.changes_mode.is_some(),
-                &repository_path,
-                true,
-                line_diff_parallelism,
-            );
             tracing::warn!(common_dir = %repository_path.display(), "worktree disappeared; recovered with common repository");
             sync_worktree_monitor(&mut repository_monitor, false, true, || Ok(recovered))?;
             app.leave_attention("worktree removed; using the common repository without worktree changes");
@@ -1818,17 +1812,6 @@ fn event_loop(
                     &mut pending_conflict_resolution,
                 )
             {
-                sync_line_diff_pool(
-                    &mut line_diff_pool,
-                    app.changes_mode.is_some(),
-                    &repository_path,
-                    repository_is_bare,
-                    line_diff_parallelism,
-                );
-                let enabled = worktree_watcher_needed(repository_is_bare, app.changes_mode);
-                sync_worktree_monitor(&mut repository_monitor, enabled, false, || {
-                    open_repository(&repository_path, repository_is_bare, false)
-                })?;
                 worktree_status_retry = None;
                 invalidate_worktree_changes(&mut worktree_changes);
                 dirty = true;
@@ -2062,13 +2045,6 @@ fn event_loop(
                         );
                         app.set_review_roots(decoration_review_roots(&decorations));
                         line_diff_pool = None;
-                        sync_line_diff_pool(
-                            &mut line_diff_pool,
-                            app.changes_mode.is_some(),
-                            &repository_path,
-                            repository_is_bare,
-                            line_diff_parallelism,
-                        );
                         let history = history_graph
                             .as_mut()
                             .expect("worktree activation requires the cached history graph");
@@ -2593,6 +2569,27 @@ fn event_loop(
             app.state = State::Loading;
             filesystem_responses.phase(&response_ids, "history-refresh-started");
             tracing::info!(?response_ids, "started history refresh");
+        }
+        // A conflict discovered on refresh can reopen the changes panes without a key action.
+        sync_line_diff_pool(
+            &mut line_diff_pool,
+            app.changes_mode.is_some(),
+            &repository_path,
+            repository_is_bare,
+            line_diff_parallelism,
+        );
+        if previous_changes_mode != app.changes_mode {
+            let enabled = worktree_watcher_needed(repository_is_bare, app.changes_mode);
+            sync_worktree_monitor(&mut repository_monitor, enabled, false, || {
+                open_repository(&repository_path, repository_is_bare, false)
+            })?;
+            if enabled {
+                worktree_status_retry = None;
+                invalidate_worktree_changes(&mut worktree_changes);
+            } else if previous_changes_mode == Some(ChangesMode::Both) {
+                filesystem_responses.cancel_pending_worktree("watcher-disabled");
+            }
+            previous_changes_mode = app.changes_mode;
         }
         // Menu edits leave the background's draw deadline intact so streaming updates cannot starve.
         if std::mem::take(&mut menu_dirty)
@@ -3928,19 +3925,6 @@ fn event_loop(
                         app.leave_error(format!("conflict checkout: {err:#}"));
                     }
                 }
-                sync_line_diff_pool(
-                    &mut line_diff_pool,
-                    app.changes_mode.is_some(),
-                    &repository_path,
-                    repository_is_bare,
-                    line_diff_parallelism,
-                );
-                sync_worktree_monitor(
-                    &mut repository_monitor,
-                    worktree_watcher_needed(repository_is_bare, app.changes_mode),
-                    false,
-                    || open_repository(&repository_path, repository_is_bare, false),
-                )?;
                 invalidate_worktree_changes(&mut worktree_changes);
                 refresh_pending = true;
                 dirty = true;
@@ -4191,7 +4175,6 @@ fn event_loop(
         let force_quit = action == Action::ForceQuit;
         dirty = true;
         urgent |= !throttles_draw;
-        let previous_changes_mode = app.changes_mode;
         let refreshes_monitor = action == Action::Refresh;
         let refreshes_worktree = refreshes_monitor && app.changes_mode == Some(ChangesMode::Both);
         let selecting_tree = app.tree_selection_active();
@@ -4210,24 +4193,6 @@ fn event_loop(
         if refreshes_worktree {
             worktree_status_retry = None;
             invalidate_worktree_changes(&mut worktree_changes);
-        }
-        if previous_changes_mode != app.changes_mode {
-            sync_line_diff_pool(
-                &mut line_diff_pool,
-                app.changes_mode.is_some(),
-                &repository_path,
-                repository_is_bare,
-                line_diff_parallelism,
-            );
-            let enabled = worktree_watcher_needed(repository_is_bare, app.changes_mode);
-            sync_worktree_monitor(&mut repository_monitor, enabled, false, || {
-                open_repository(&repository_path, repository_is_bare, false)
-            })?;
-            if enabled {
-                invalidate_worktree_changes(&mut worktree_changes);
-            } else if previous_changes_mode == Some(ChangesMode::Both) {
-                filesystem_responses.cancel_pending_worktree("watcher-disabled");
-            }
         }
         for effect in effects {
             if matches!(

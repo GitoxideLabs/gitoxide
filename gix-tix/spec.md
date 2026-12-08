@@ -2152,9 +2152,12 @@ views.
 - A materialized todo conflict keeps a high-contrast `REBASE PAUSED` attention
   notice until its saved continuation completes or is stopped. The TUI loads it
   at startup, worktree activation, and reference/index changes, including pauses
-  initiated in the CLI. The notice identifies the operation and remaining work,
-  updates readiness when the index changes, and explains blocked state. `<enter>`
-  continues and `Esc` stops. History and changes-pane navigation, display toggles,
+  initiated in the CLI. When the filesystem monitor discovers a pause, the TUI
+  reopens the changes panes for resolution and restores their line-diff pool
+  and worktree watching before redraw.
+  The notice identifies the operation and remaining work, updates readiness
+  when the index changes, and explains blocked state. `<enter>` continues and
+  `Esc` stops. History and changes-pane navigation, display toggles,
   copying, diffs, refresh, and conflict-resolution amendments stay available;
   unrelated mutations, including ref-tree edits, are blocked. Pane-local
   `<enter>` and `Esc` retain their inspection and focus behavior; `q` closes
