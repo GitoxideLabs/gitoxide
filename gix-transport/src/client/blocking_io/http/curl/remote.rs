@@ -416,10 +416,6 @@ pub fn new() -> Worker {
     let (res_send, res_recv) = sync_channel(0);
     let handle = std::thread::spawn(gix_trace::in_thread(move || -> Result {
         let mut handle = Easy2::new(Handler::default());
-        // We don't wait for the possibility for pipelining to become clear, and curl tries to reuse connections by default anyway.
-        curl!(handle.pipewait(false));
-        curl!(handle.tcp_keepalive(true));
-
         let mut follow = None;
 
         for Request {
@@ -436,6 +432,7 @@ pub fn new() -> Worker {
                     connect_timeout,
                     proxy,
                     no_proxy,
+                    proxy_fallback,
                     proxy_auth_method,
                     user_agent,
                     proxy_authenticate,
@@ -448,6 +445,11 @@ pub fn new() -> Worker {
                 },
         } in req_recv
         {
+            // Clear options from the previous transfer (including proxy credentials) without dropping live connections.
+            handle.reset();
+            // Don't wait for the possibility of pipelining to become clear; curl still tries to reuse connections.
+            curl!(handle.pipewait(false));
+
             let redirected_base_url = redirected_base_url_shared.lock().clone();
             let effective_url = redirect::swap_tails(redirected_base_url.as_deref(), &base_url, url.clone());
             curl!(handle.url(&effective_url));
@@ -497,7 +499,19 @@ pub fn new() -> Worker {
             }
 
             let mut proxy_auth_action = None;
-            if let Some(proxy) = proxy {
+            if let Some(mut proxy) = proxy {
+                let proxy_authenticate = proxy_authenticate.filter(|_| !proxy.is_empty());
+                if proxy_authenticate.is_some() {
+                    if !proxy.contains("://") {
+                        proxy.insert_str(0, "http://");
+                    }
+                    let mut proxy_url =
+                        gix_url::parse(proxy.as_str()).or_raise(|| message("Could not parse proxy URL"))?;
+                    // Libcurl gives URL credentials precedence over the helper's username/password options.
+                    proxy_url.user = None;
+                    proxy_url.password = None;
+                    proxy = proxy_url.to_bstring().to_string();
+                }
                 curl!(handle.proxy(&proxy));
                 let proxy_type = if proxy.starts_with("socks5h") {
                     curl::easy::ProxyType::Socks5Hostname
@@ -530,10 +544,14 @@ pub fn new() -> Worker {
                     }
                     proxy_auth_action = Some((creds.next, authenticate));
                 }
+            } else {
+                let scheme = effective_url.split_once("://").map_or("", |(scheme, _)| scheme);
+                // Set the proxy even when empty so curl does not consult the environment.
+                curl!(handle.proxy(proxy_fallback.for_scheme(scheme).unwrap_or_default()));
             }
-            if let Some(no_proxy) = no_proxy {
-                curl!(handle.noproxy(&no_proxy));
-            }
+            // Likewise, an empty bypass list must override any environment settings.
+            let no_proxy = no_proxy.or(proxy_fallback.no_proxy).unwrap_or_default();
+            curl!(handle.noproxy(&no_proxy));
             if let Some(user_agent) = user_agent {
                 curl!(handle.useragent(&user_agent));
             }

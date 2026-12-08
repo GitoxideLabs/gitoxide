@@ -53,6 +53,7 @@ where
         url,
         connect::Options {
             version: protocol.unwrap_or_default().into(),
+            use_proxy_environment: true,
             ..Default::default()
         },
     )?;

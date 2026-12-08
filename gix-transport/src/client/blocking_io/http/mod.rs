@@ -30,10 +30,13 @@ use crate::{
 ///
 pub mod curl;
 
-/// The experimental `reqwest` backend.
+/// The experimental backend using [`gix-reqwest`][crate::gix_reqwest], Gitoxide's patched reqwest fork.
+/// Use the re-exported client types when providing configuration hooks.
 ///
-/// It doesn't support any of the shared http options yet, but can be seen as example on how to integrate blocking `http` backends.
-/// There is also nothing that would prevent it from becoming a fully-featured HTTP backend except for demand and time.
+/// Supports extra headers, redirects, HTTP/HTTPS and SOCKS proxies, proxy bypass lists, and proxy credential helpers.
+/// HTTP proxy authentication uses preemptive Basic authentication for both `Basic` and `AnyAuth`; other methods and
+/// Unix socket proxy paths and SOCKS4 user IDs are rejected.
+/// Other shared HTTP options are not supported yet.
 #[cfg(feature = "http-client-reqwest")]
 pub mod reqwest;
 
@@ -56,6 +59,49 @@ pub mod options {
         All,
         /// Follow no redirect request.
         None,
+    }
+
+    /// Fallback proxy settings for HTTP and HTTPS, with no proxy or bypass list by default.
+    #[derive(Clone, Default, Eq, PartialEq)]
+    pub struct ProxyFallback {
+        /// The proxy to use for HTTP URLs.
+        pub http: Option<String>,
+        /// The proxy to use for HTTPS URLs.
+        pub https: Option<String>,
+        /// The proxy to use when no scheme-specific proxy is set.
+        pub all: Option<String>,
+        /// A comma-separated list of hosts to bypass the proxy, or `*` to bypass it for all hosts.
+        pub no_proxy: Option<String>,
+    }
+
+    impl ProxyFallback {
+        /// Capture proxy settings from the current process environment.
+        ///
+        /// Prefer lowercase `http_proxy`, `https_proxy`, `all_proxy`, and `no_proxy`, ignoring empty or non-Unicode
+        /// values. Only the last three have uppercase alternatives: `HTTP_PROXY` is not explicitly read because it
+        /// can originate from a CGI request header.
+        pub fn from_environment() -> Self {
+            fn nonempty_var(name: &str) -> Option<String> {
+                std::env::var(name).ok().filter(|value| !value.is_empty())
+            }
+
+            Self {
+                http: nonempty_var("http_proxy"),
+                https: nonempty_var("https_proxy").or_else(|| nonempty_var("HTTPS_PROXY")),
+                all: nonempty_var("all_proxy").or_else(|| nonempty_var("ALL_PROXY")),
+                no_proxy: nonempty_var("no_proxy").or_else(|| nonempty_var("NO_PROXY")),
+            }
+        }
+
+        #[cfg(any(feature = "http-client-curl", feature = "http-client-reqwest"))]
+        pub(super) fn for_scheme(&self, scheme: &str) -> Option<&str> {
+            if scheme.eq_ignore_ascii_case("https") {
+                self.https.as_deref()
+            } else {
+                self.http.as_deref()
+            }
+            .or(self.all.as_deref())
+        }
     }
 
     /// The way to configure a proxy for authentication if a username is present in the configured proxy.
@@ -144,18 +190,27 @@ pub struct Options {
     pub low_speed_time_seconds: u64,
     /// A curl-style proxy declaration of the form `[protocol://][user[:password]@]proxyhost[:port]`.
     ///
-    /// Note that an empty string means the proxy is disabled entirely.
+    /// An empty string disables proxying. If unset, the backend selects a proxy from [`Self::proxy_fallback`].
     /// Refers to `http.proxy`.
     pub proxy: Option<String>,
-    /// The comma-separated list of hosts to not send through the `proxy`, or `*` to entirely disable all proxying.
+    /// The comma-separated list of hosts to reach directly, or `*` to bypass the proxy for all hosts.
+    /// An empty string disables bypasses. If unset, use the bypass list from [`Self::proxy_fallback`].
     pub no_proxy: Option<String>,
+    /// Fallback settings for [`Self::proxy`] and [`Self::no_proxy`] when they are unset.
+    ///
+    /// Defaults to empty. Use [`options::ProxyFallback::from_environment()`] to explicitly capture environment settings.
+    /// Reqwest selects a proxy for each redirect hop; curl retains the proxy selected for the initial URL of each
+    /// transfer, but re-evaluates bypasses on redirects.
+    pub proxy_fallback: options::ProxyFallback,
     /// The way to authenticate against the proxy if the `proxy` field contains a username.
     ///
     /// Refers to `http.proxyAuthMethod`.
     pub proxy_auth_method: options::ProxyAuthMethod,
     /// If authentication is needed for the proxy as its URL contains a username, this method must be set to provide a password
     /// for it before making the request, and to store it if the connection succeeds.
-    /// The curl backend requires a username and password and rejects pre-encoded credentials.
+    /// The HTTP backends require a username and password and reject pre-encoded proxy credentials.
+    /// When `proxy` is unset, reqwest creates each `Get` action from the selected fallback proxy URL, which can change
+    /// on redirects. The callback must select credentials for that URL.
     pub proxy_authenticate: Option<(gix_credentials::helper::Action, Arc<Mutex<options::AuthenticateFn>>)>,
     /// The `HTTP` `USER_AGENT` string presented to an `HTTP` server, notably not the user agent present to the `git` server.
     ///
@@ -197,6 +252,7 @@ impl Default for Options {
             low_speed_time_seconds: 0,
             proxy: None,
             no_proxy: None,
+            proxy_fallback: Default::default(),
             proxy_auth_method: Default::default(),
             proxy_authenticate: None,
             user_agent: None,

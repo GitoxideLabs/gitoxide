@@ -56,6 +56,8 @@ impl<'repo> Remote<'repo> {
                     .transpose()
                     .or_raise(|| message("Could not obtain options for connecting via ssh"))?
                     .unwrap_or_default(),
+                #[cfg(feature = "blocking-network-client")]
+                use_proxy_environment: false,
                 trace: self.repo.config.trace_packet(),
             },
         )
