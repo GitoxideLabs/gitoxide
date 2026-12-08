@@ -291,6 +291,8 @@ pub struct Options<'a> {
     ///
     /// If `None`, no tracking will occur, which means that all output becomes visible to the delegate immediately.
     pub rewrites: Option<gix_diff::Rewrites>,
+    /// Exclude directory-walk entries from rewrite tracking, leaving intent-to-add files as destinations.
+    pub rewrites_tracked_only: bool,
 }
 
 /// The context for [`index_as_worktree_with_renames()`](crate::index_as_worktree_with_renames()).

@@ -113,6 +113,16 @@ pub fn show(
     if let Some(untracked) = untracked {
         status = status.untracked_files(untracked);
     }
+    status = if let Some(percentage) = index_worktree_renames {
+        status.index_worktree_rewrites(gix::diff::Rewrites {
+            copies: None,
+            percentage: Some(percentage),
+            limit: 0,
+            track_empty: false,
+        })
+    } else {
+        status.index_worktree_intent_to_add_renames()?
+    };
     let mut iter = status
         .index_worktree_options_mut(|opts| {
             if let Some((opts, ignored)) = opts.dirwalk_options.as_mut().zip(ignored) {
@@ -122,13 +132,7 @@ pub fn show(
                     Ignored::Matching => gix::dir::walk::EmissionMode::Matching,
                 }));
             }
-            opts.rewrites = index_worktree_renames.map(|percentage| gix::diff::Rewrites {
-                copies: None,
-                percentage: Some(percentage),
-                limit: 0,
-                track_empty: false,
-            });
-            if opts.rewrites.is_some() {
+            if index_worktree_renames.is_some() {
                 opts.dirwalk_options.iter_mut().for_each(|opts| {
                     opts.set_emit_untracked(gix::dir::walk::EmissionMode::Matching);
                     if ignored.is_some() {
@@ -137,10 +141,6 @@ pub fn show(
                 });
             }
             opts.thread_limit = thread_limit.or(opts.thread_limit);
-            if opts.rewrites.is_some() {
-                opts.sorting =
-                    Some(gix::status::plumbing::index_as_worktree_with_renames::Sorting::ByPathCaseSensitive);
-            }
         })
         .index_worktree_submodules(match submodules {
             Some(mode) => {
