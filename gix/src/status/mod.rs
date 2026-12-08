@@ -1,6 +1,7 @@
 pub use gix_status as plumbing;
 
 mod fsmonitor;
+mod sparse;
 
 use crate::{Repository, Result, config, config::cache::util::ApplyLeniencyDefault};
 

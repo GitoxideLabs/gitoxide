@@ -1,10 +1,10 @@
 ///
 pub mod from_tree {
     use gix_error::Result;
-    use std::collections::VecDeque;
+    use std::{borrow::Cow, collections::VecDeque};
 
     use bstr::{BStr, BString, ByteSlice, ByteVec};
-    use gix_error::{ErrorExt, bail, message};
+    use gix_error::{ErrorExt, ResultExt, bail, message};
     use gix_object::{tree, tree::EntryKind};
     use gix_traverse::tree::{Visit, depthfirst, visit::Action};
 
@@ -80,6 +80,60 @@ pub mod from_tree {
             Find: gix_object::Find,
         {
             Self::from_tree_inner(tree, objects, validate, Some(index))
+        }
+
+        /// Return a full in-memory index for operations that require individual file entries.
+        /// Sparse directory entries are replaced with entries from their trees with `SKIP_WORKTREE` set.
+        /// Existing file entries retain their flags and stat information. The expanded version has no extensions.
+        /// A full index is returned by reference.
+        pub fn expanded_sparse<Find>(
+            &self,
+            objects: Find,
+            validate: gix_validate::path::component::Options,
+        ) -> Result<Cow<'_, Self>>
+        where
+            Find: gix_object::Find,
+        {
+            if !self.is_sparse() {
+                return Ok(Cow::Borrowed(self));
+            }
+
+            let mut expanded = Self::new(self.object_hash());
+            expanded.timestamp = self.timestamp;
+            expanded.version = self.version;
+            let mut full_path = Vec::new();
+            for entry in self.entries() {
+                let path = entry.path(self);
+                if !entry.mode.is_sparse() {
+                    expanded.dangerously_push_entry(entry.stat, entry.id, entry.flags, entry.mode, path);
+                    continue;
+                }
+
+                let directory = path.strip_suffix(b"/").unwrap_or(path);
+                for component in directory.split(|byte| *byte == b'/') {
+                    gix_validate::path::component(component.as_bstr(), None, validate)
+                        .or_raise(|| message!("Invalid sparse index directory {path:?}"))?;
+                }
+                let subtree = Self::from_tree(&entry.id, &objects, validate)
+                    .or_raise(|| message!("Could not expand sparse index directory {path:?}"))?;
+                full_path.clear();
+                full_path.extend_from_slice(directory);
+                full_path.push(b'/');
+                let prefix_len = full_path.len();
+                for child in subtree.entries() {
+                    full_path.truncate(prefix_len);
+                    full_path.extend_from_slice(child.path(&subtree));
+                    expanded.dangerously_push_entry(
+                        child.stat,
+                        child.id,
+                        Flags::SKIP_WORKTREE,
+                        child.mode,
+                        full_path.as_bstr(),
+                    );
+                }
+            }
+            expanded.sort_entries();
+            Ok(Cow::Owned(expanded))
         }
 
         /// Return whether the root cache-tree proves that the index already represents `tree`.
