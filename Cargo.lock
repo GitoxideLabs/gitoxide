@@ -2553,6 +2553,7 @@ version = "0.23.0"
 dependencies = [
  "bitflags 2.13.2",
  "bstr",
+ "criterion",
  "gix-attributes",
  "gix-config-value",
  "gix-error",

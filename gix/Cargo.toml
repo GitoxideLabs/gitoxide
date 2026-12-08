@@ -25,6 +25,11 @@ name = "gix-notes-bench"
 path = "examples/gix-notes-bench.rs"
 required-features = ["notes"]
 
+[[bench]]
+name = "dirwalk"
+harness = false
+required-features = ["dirwalk"]
+
 [features]
 
 default = [
