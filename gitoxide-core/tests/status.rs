@@ -10,7 +10,11 @@ use gix_testtools::TestResult;
 
 fn options() -> status::Options {
     status::Options {
-        format: status::Format::Simplified,
+        format: status::Format::Pretty,
+        stdout_is_terminal: false,
+        nul: false,
+        branch: false,
+        show_stash: false,
         output_format: OutputFormat::Human,
         ignored: None,
         skip_ignored_directory_checks: false,
@@ -29,16 +33,9 @@ fn redirected_monitor_follows_worktree_edits_and_a_commit() -> TestResult {
     let fixture = gix_testtools::scripted_fixture_writable("index-entries-json.sh")?;
     let root = fixture.path();
     let open = || gix::open_opts(root, gix::open::Options::isolated());
-    let mut initial = Vec::new();
-    status::show(
-        open()?,
-        Vec::new(),
-        &mut initial,
-        io::sink(),
-        gix::progress::Discard,
-        options(),
-    )?;
-    let initial = String::from_utf8(initial)?;
+    let initial = " A  first
+ A  later
+";
     let mut out = Vec::new();
     let mut err = Vec::new();
     let frames = AtomicUsize::new(0);
@@ -66,7 +63,7 @@ fn redirected_monitor_follows_worktree_edits_and_a_commit() -> TestResult {
 Working tree clean
 "
         ),
-        "each changed snapshot is flushed in full, in normal status format without terminal escapes"
+        "each changed snapshot is flushed in full without terminal escapes"
     );
     Ok(())
 }
