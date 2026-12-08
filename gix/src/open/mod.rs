@@ -126,6 +126,8 @@ pub struct Options {
     // Status requires these options to be Send even in serial builds.
     configure_related_repository: Option<Arc<ConfigureRelatedRepository>>,
     config_overrides_by_trust: Option<Arc<ConfigOverridesByTrust>>,
+    #[cfg(all(unix, feature = "credentials"))]
+    pub(crate) credential_cache_daemon: Option<Box<gix_credentials::program::cache::DaemonCommand>>,
 }
 
 mod options;
