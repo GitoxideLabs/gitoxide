@@ -210,8 +210,9 @@ title "gix status"
   }
 
   it 'prints the initial branch and full-width null object IDs' && {
-    printf 'tracked\n' >repo/file
-    git -C repo add file
+    seq 30 >repo/file
+    touch repo/empty
+    git -C repo add file empty
     compare_status
     git -C repo commit -qm initial
   }
@@ -231,13 +232,38 @@ title "gix status"
     compare_status
   }
 
+  it 'recognizes an empty file renamed to an intent-to-add path' && {
+    mv repo/empty repo/empty-renamed
+    git -C repo add -N empty-renamed
+    compare_status
+    expect_run $SUCCESSFULLY grep -F 'R100 empty-renamed' actual
+    git -C repo reset -q -- empty-renamed
+    mv repo/empty-renamed repo/empty
+  }
+
   it 'reports a worktree rename with its source mode, object ID, and score' && {
     mv repo/file 'repo/new name'
     # Git detects the worktree rename when the destination is marked intent-to-add.
     git -C repo add -N 'new name'
     git -C repo --no-optional-locks status --porcelain=v2 >expected
     expect_run $SUCCESSFULLY grep -F '2 .R ' expected
+    "$exe_plumbing" -r repo status --no-write --format porcelain-v2 >actual
+    expect_run $SUCCESSFULLY cmp expected actual
+
+    printf 'edited after moving\n' >>'repo/new name'
+    git -C repo --no-optional-locks status --porcelain=v2 -uno >expected
+    expect_run $SUCCESSFULLY grep -E ' R[5-9][0-9] ' expected
+    "$exe_plumbing" -r repo status --no-write --format porcelain-v2 --untracked=no >actual
+    expect_run $SUCCESSFULLY cmp expected actual
+
+    git -C repo -c status.renames=false --no-optional-locks status --porcelain=v2 >expected
+    "$exe_plumbing" -r repo -c status.renames=false status --no-write --format porcelain-v2 >actual
+    expect_run $SUCCESSFULLY cmp expected actual
+
+    git -C repo --no-optional-locks status --porcelain=v2 >expected
     git -C repo reset -q -- 'new name'
+    "$exe_plumbing" -r repo status --no-write --format porcelain-v2 >actual
+    expect_run $SUCCESSFULLY grep -F '? new name' actual
     "$exe_plumbing" --no-verbose -r repo status --no-write --format porcelain-v2 --index-worktree-renames >actual
     expect_run $SUCCESSFULLY cmp expected actual
   }
