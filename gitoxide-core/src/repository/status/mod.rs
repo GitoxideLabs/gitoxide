@@ -1,0 +1,516 @@
+use std::{borrow::Cow, collections::BTreeMap, io, path::Path};
+
+use gix::{
+    Result,
+    bstr::{BStr, BString, ByteSlice},
+    error::{ResultExt, bail, message, unsupported},
+    status::{
+        self, index_worktree,
+        plumbing::index_as_worktree::{Change, EntryStatus},
+    },
+};
+
+use crate::OutputFormat;
+
+mod color;
+mod porcelain;
+mod pretty;
+
+pub enum Submodules {
+    /// display all information about submodules, including ref changes, modifications and untracked files.
+    All,
+    /// Compare only the configuration of the superprojects commit with the actually checked out `HEAD` commit.
+    RefChange,
+    /// See if there are worktree modifications compared to the index, but do not check for untracked files.
+    Modifications,
+    /// Ignore all submodule changes.
+    None,
+}
+
+#[derive(Copy, Clone)]
+pub enum Ignored {
+    Collapsed,
+    Matching,
+}
+
+#[derive(Copy, Clone)]
+pub enum Format {
+    Pretty,
+    PorcelainV2,
+}
+
+pub struct Options {
+    pub ignored: Option<Ignored>,
+    /// Assume skipped ignored directories contain entries when collapsing ignored output.
+    pub skip_ignored_directory_checks: bool,
+    pub format: Format,
+    /// Whether pretty output is destined for a terminal, for automatic color selection.
+    pub stdout_is_terminal: bool,
+    pub nul: bool,
+    pub branch: bool,
+    pub show_stash: bool,
+    pub output_format: OutputFormat,
+    pub submodules: Option<Submodules>,
+    pub thread_limit: Option<usize>,
+    pub statistics: bool,
+    /// Show exact commit counts relative to the current branch's locally available fetch upstream.
+    pub ahead_behind: bool,
+    pub allow_write: bool,
+    pub index_worktree_renames: Option<f32>,
+    pub untracked: Option<gix::status::UntrackedFiles>,
+}
+
+pub fn show(
+    repo: gix::Repository,
+    pathspecs: Vec<BString>,
+    mut out: impl std::io::Write,
+    mut err: impl std::io::Write,
+    mut progress: impl gix::NestedProgress + 'static,
+    Options {
+        ignored,
+        skip_ignored_directory_checks,
+        format,
+        stdout_is_terminal,
+        nul,
+        branch,
+        show_stash,
+        output_format,
+        submodules,
+        thread_limit,
+        allow_write,
+        statistics,
+        ahead_behind,
+        index_worktree_renames,
+        untracked,
+    }: Options,
+) -> Result<()> {
+    if output_format != OutputFormat::Human {
+        bail!(gix::error::unsupported("Only human format is supported right now"));
+    }
+    if nul && matches!(format, Format::Pretty) {
+        bail!(unsupported("NUL termination requires the porcelain-v2 format"));
+    }
+
+    let start = std::time::Instant::now();
+    let show_untracked = untracked.map_or_else(
+        || {
+            repo.config_snapshot()
+                .boolean("status.showUntrackedFiles")
+                .unwrap_or(true)
+        },
+        |mode| mode != status::UntrackedFiles::None,
+    );
+    let include_submodule_untracked = submodules
+        .as_ref()
+        .map_or(show_untracked, |mode| matches!(mode, Submodules::All));
+    let index_progress = progress.add_child("traverse index");
+    let mut status = repo
+        .status(index_progress)?
+        .skip_tree_index_if_unchanged(true)
+        .dirwalk_options(|opts| opts.allow_untyped_untracked(true))
+        .should_interrupt(gix::interrupt::is_triggered);
+    if let Some(untracked) = untracked {
+        status = status.untracked_files(untracked);
+    }
+    let mut iter = status
+        .index_worktree_options_mut(|opts| {
+            if let Some((opts, ignored)) = opts.dirwalk_options.as_mut().zip(ignored) {
+                opts.set_skip_ignored_directory_checks(skip_ignored_directory_checks);
+                opts.set_emit_ignored(Some(match ignored {
+                    Ignored::Collapsed => gix::dir::walk::EmissionMode::CollapseDirectory,
+                    Ignored::Matching => gix::dir::walk::EmissionMode::Matching,
+                }));
+            }
+            opts.rewrites = index_worktree_renames.map(|percentage| gix::diff::Rewrites {
+                copies: None,
+                percentage: Some(percentage),
+                limit: 0,
+                track_empty: false,
+            });
+            if opts.rewrites.is_some() {
+                opts.dirwalk_options.iter_mut().for_each(|opts| {
+                    opts.set_emit_untracked(gix::dir::walk::EmissionMode::Matching);
+                    if ignored.is_some() {
+                        opts.set_emit_ignored(Some(gix::dir::walk::EmissionMode::Matching));
+                    }
+                });
+            }
+            opts.thread_limit = thread_limit.or(opts.thread_limit);
+            if opts.rewrites.is_some() {
+                opts.sorting =
+                    Some(gix::status::plumbing::index_as_worktree_with_renames::Sorting::ByPathCaseSensitive);
+            }
+        })
+        .index_worktree_submodules(match submodules {
+            Some(mode) => {
+                let ignore = match mode {
+                    Submodules::All => gix::submodule::config::Ignore::None,
+                    Submodules::RefChange => gix::submodule::config::Ignore::Dirty,
+                    Submodules::Modifications => gix::submodule::config::Ignore::Untracked,
+                    Submodules::None => gix::submodule::config::Ignore::All,
+                };
+                gix::status::Submodule::Given {
+                    ignore,
+                    check_dirty: false,
+                }
+            }
+            None => gix::status::Submodule::AsConfigured { check_dirty: false },
+        })
+        .into_iter(pathspecs)?;
+
+    let items = iter.by_ref().collect::<Result<Vec<_>>>()?;
+    if gix::interrupt::is_triggered() {
+        bail!(gix::error::cancelled("interrupted by user"));
+    }
+
+    let changes = Changes::collect(&items, include_submodule_untracked);
+    let colors = match format {
+        Format::Pretty => color::Colors::from_config(&repo, stdout_is_terminal)?,
+        Format::PorcelainV2 => color::Colors::default(),
+    };
+    if matches!(format, Format::Pretty) || branch || ahead_behind {
+        print_branch(&repo, &mut out, format, nul, ahead_behind, &colors)?;
+    }
+    if show_stash && let Some(stash) = repo.try_find_reference("refs/stash")? {
+        let mut log = stash.log_iter();
+        if let Some(entries) = log.all().or_error()? {
+            let mut count = 0;
+            for entry in entries {
+                entry.or_error()?;
+                count += 1;
+            }
+            if count != 0 {
+                match format {
+                    Format::Pretty => {
+                        writeln!(out, "{}", colors.header.paint(format_args!("Stash entries: {count}"))).or_error()?;
+                    }
+                    Format::PorcelainV2 => write!(out, "# stash {count}{}", terminator(nul)).or_error()?,
+                }
+            }
+        }
+    }
+    match format {
+        Format::Pretty => pretty::write(&repo, &changes, show_untracked, &colors, &mut out)?,
+        Format::PorcelainV2 => porcelain::write(&repo, &changes, nul, &mut out)?,
+    }
+    if gix::interrupt::is_triggered() {
+        bail!(gix::error::cancelled("interrupted by user"));
+    }
+
+    let outcome = iter.outcome_mut().expect("successful iteration has outcome");
+    if outcome.has_changes() && allow_write {
+        outcome.write_changes().transpose()?;
+    }
+    if statistics {
+        writeln!(err, "{:#?}", outcome.index_worktree).ok();
+    }
+
+    let num_entries = outcome.worktree_index.entries().len();
+    progress.init(Some(num_entries), gix::progress::count("files"));
+    progress.set(num_entries);
+    progress.show_throughput(start);
+    Ok(())
+}
+
+fn print_branch(
+    repo: &gix::Repository,
+    out: &mut dyn io::Write,
+    format: Format,
+    nul: bool,
+    ahead_behind: bool,
+    colors: &color::Colors,
+) -> Result<()> {
+    let head = repo.head()?;
+    let commit_id = head.id();
+    let name = head.referent_name();
+    match format {
+        Format::Pretty => {
+            if let Some(name) = name {
+                writeln!(
+                    out,
+                    "{}{}",
+                    colors.header.paint("On branch "),
+                    colors.on_branch.paint(name.shorten())
+                )
+                .or_error()?;
+            } else if let Some(id) = commit_id {
+                writeln!(
+                    out,
+                    "{}{}",
+                    colors.detached.paint("HEAD detached at "),
+                    colors.on_branch.paint(id.shorten()?)
+                )
+                .or_error()?;
+            }
+            if head.is_unborn() {
+                writeln!(out, "\n{}", colors.header.paint("No commits yet")).or_error()?;
+            }
+        }
+        Format::PorcelainV2 => {
+            let eol = terminator(nul);
+            match commit_id {
+                Some(id) => write!(out, "# branch.oid {id}{eol}"),
+                None => write!(out, "# branch.oid (initial){eol}"),
+            }
+            .or_error()?;
+            out.write_all(b"# branch.head ").or_error()?;
+            out.write_all(name.map_or(b"(detached)".as_slice(), |name| name.shorten().as_ref()))
+                .or_error()?;
+            out.write_all(&[eol as u8]).or_error()?;
+        }
+    }
+
+    let Some(name) = name else { return Ok(()) };
+    let Some(upstream_name) = repo
+        .branch_remote_tracking_ref_name(name, gix::remote::Direction::Fetch)
+        .transpose()
+        .or_raise(|| message("Could not resolve the current branch's upstream"))?
+    else {
+        return Ok(());
+    };
+    let upstream = upstream_name.shorten();
+    let eol = terminator(nul);
+    if matches!(format, Format::PorcelainV2) {
+        out.write_all(b"# branch.upstream ").or_error()?;
+        out.write_all(upstream).or_error()?;
+        out.write_all(&[eol as u8]).or_error()?;
+    }
+    let Some(tip_commit_id) = commit_id else { return Ok(()) };
+    let Some(mut upstream_ref) = repo.try_find_reference(upstream_name.as_ref())? else {
+        if matches!(format, Format::Pretty) {
+            writeln!(
+                out,
+                "{}",
+                colors.header.paint(format_args!(
+                    "Your branch is based on '{upstream}', but the upstream is gone."
+                ))
+            )
+            .or_error()?;
+        }
+        return Ok(());
+    };
+    let base_commit_id = upstream_ref.peel_to_id()?;
+    let counts = if tip_commit_id == base_commit_id {
+        Some((0, 0))
+    } else if ahead_behind || repo.config_snapshot().boolean("status.aheadBehind").unwrap_or(true) {
+        let counts = repo
+            .ahead_behind_counts(tip_commit_id, base_commit_id)
+            .or_raise(|| message("Could not count commits ahead of and behind the current branch's upstream"))?;
+        Some((counts.ahead, counts.behind))
+    } else {
+        None
+    };
+    let pretty_line = |out: &mut dyn io::Write, text| writeln!(out, "{}", colors.header.paint(text));
+    match (format, counts) {
+        (Format::PorcelainV2, Some((ahead, behind))) => write!(out, "# branch.ab +{ahead} -{behind}{eol}"),
+        (Format::PorcelainV2, None) => write!(out, "# branch.ab +? -?{eol}"),
+        (Format::Pretty, Some((0, 0))) => {
+            pretty_line(out, format_args!("Your branch is up to date with '{upstream}'."))
+        }
+        (Format::Pretty, Some((ahead, 0))) => pretty_line(
+            out,
+            format_args!("Your branch is ahead of '{upstream}' by {ahead} commit(s)."),
+        ),
+        (Format::Pretty, Some((0, behind))) => pretty_line(
+            out,
+            format_args!("Your branch is behind '{upstream}' by {behind} commit(s)."),
+        ),
+        (Format::Pretty, Some((ahead, behind))) => pretty_line(
+            out,
+            format_args!("Your branch and '{upstream}' have diverged ({ahead} ahead, {behind} behind)."),
+        ),
+        (Format::Pretty, None) => pretty_line(
+            out,
+            format_args!("Your branch and '{upstream}' point to different commits."),
+        ),
+    }
+    .or_error()
+}
+
+fn terminator(nul: bool) -> char {
+    if nul { '\0' } else { '\n' }
+}
+
+#[derive(Default)]
+struct Changes<'a> {
+    tracked: BTreeMap<&'a BStr, Tracked<'a>>,
+    untracked: BTreeMap<&'a BStr, &'a gix::dir::Entry>,
+    ignored: BTreeMap<&'a BStr, &'a gix::dir::Entry>,
+}
+
+#[derive(Default)]
+struct Tracked<'a> {
+    staged: Option<&'a StagedChange>,
+    worktree: Option<&'a index_worktree::Item>,
+    submodule: SubmoduleChanges,
+}
+
+type StagedChange = gix::diff::index::Change;
+
+impl<'a> Changes<'a> {
+    fn collect(items: &'a [status::Item], include_submodule_untracked: bool) -> Self {
+        use gix::dir::entry::Status::{Ignored, Untracked};
+        use index_worktree::Item as Worktree;
+
+        let mut changes = Self::default();
+        for item in items {
+            let path = item.location();
+            match item {
+                status::Item::TreeIndex(change) => changes.tracked.entry(path).or_default().staged = Some(change),
+                status::Item::IndexWorktree(Worktree::DirectoryContents {
+                    entry,
+                    collapsed_directory_status: None,
+                }) => {
+                    match entry.status {
+                        Untracked => changes.untracked.insert(path, entry),
+                        Ignored(_) => changes.ignored.insert(path, entry),
+                        _ => None,
+                    };
+                }
+                status::Item::IndexWorktree(Worktree::DirectoryContents { .. }) => {}
+                status::Item::IndexWorktree(Worktree::Modification {
+                    status: EntryStatus::NeedsUpdate(_),
+                    ..
+                }) => {}
+                status::Item::IndexWorktree(Worktree::Modification {
+                    entry,
+                    status: EntryStatus::Change(Change::Removed),
+                    ..
+                }) if entry.flags.contains(gix::index::entry::Flags::INTENT_TO_ADD) => {}
+                status::Item::IndexWorktree(worktree) => {
+                    let submodule = match worktree {
+                        Worktree::Modification {
+                            status: EntryStatus::Change(Change::SubmoduleModification(status)),
+                            ..
+                        } => {
+                            let changes = SubmoduleChanges::from_status(status, include_submodule_untracked);
+                            if changes == SubmoduleChanges::default() {
+                                continue;
+                            }
+                            changes
+                        }
+                        _ => SubmoduleChanges::default(),
+                    };
+                    let tracked = changes.tracked.entry(path).or_default();
+                    tracked.worktree = Some(worktree);
+                    tracked.submodule = submodule;
+                }
+            }
+        }
+        changes
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct SubmoduleChanges {
+    commit: bool,
+    staged: usize,
+    unstaged: usize,
+    conflicts: usize,
+    untracked: usize,
+}
+
+impl SubmoduleChanges {
+    fn modified(self) -> bool {
+        self.staged != 0 || self.unstaged != 0 || self.conflicts != 0
+    }
+
+    fn from_status(status: &gix::submodule::Status, include_untracked: bool) -> Self {
+        use index_worktree::Item as Worktree;
+
+        let mut changes = Self {
+            commit: status.checked_out_head_id.is_some() && status.checked_out_head_id != status.index_id,
+            ..Default::default()
+        };
+        for item in status.changes.iter().flatten() {
+            match item {
+                status::Item::TreeIndex(_) => changes.staged += 1,
+                status::Item::IndexWorktree(Worktree::DirectoryContents {
+                    entry,
+                    collapsed_directory_status,
+                }) => {
+                    if include_untracked
+                        && collapsed_directory_status.is_none()
+                        && entry.status == gix::dir::entry::Status::Untracked
+                    {
+                        changes.untracked += 1;
+                    }
+                }
+                status::Item::IndexWorktree(Worktree::Modification {
+                    status: EntryStatus::Change(Change::SubmoduleModification(child)),
+                    ..
+                }) => {
+                    let child = Self::from_status(child, include_untracked);
+                    changes.unstaged += usize::from(child.commit || child.modified());
+                    changes.untracked += child.untracked;
+                }
+                status::Item::IndexWorktree(Worktree::Modification {
+                    status: EntryStatus::Conflict { .. },
+                    ..
+                }) => changes.conflicts += 1,
+                status::Item::IndexWorktree(Worktree::Modification {
+                    status: EntryStatus::NeedsUpdate(_),
+                    ..
+                }) => {}
+                status::Item::IndexWorktree(_) => changes.unstaged += 1,
+            }
+        }
+        changes
+    }
+}
+
+fn staged_code(change: &StagedChange) -> char {
+    match change {
+        StagedChange::Addition { .. } => 'A',
+        StagedChange::Deletion { .. } => 'D',
+        StagedChange::Modification {
+            previous_entry_mode,
+            entry_mode,
+            ..
+        } => {
+            // Git treats an executable-bit change as a modification of the same file type.
+            if previous_entry_mode.bits() & 0o170000 == entry_mode.bits() & 0o170000 {
+                'M'
+            } else {
+                'T'
+            }
+        }
+        StagedChange::Rewrite { copy, .. } => rewrite_code(*copy),
+    }
+}
+
+fn rewrite_code(copy: bool) -> char {
+    if copy { 'C' } else { 'R' }
+}
+
+fn other_path(entry: &gix::dir::Entry) -> Cow<'_, BStr> {
+    if entry.disk_kind.is_some_and(|kind| kind.is_dir()) {
+        let mut path = entry.rela_path.clone();
+        path.push(b'/');
+        Cow::Owned(path)
+    } else {
+        Cow::Borrowed(entry.rela_path.as_bstr())
+    }
+}
+
+fn display_prefix(repo: &gix::Repository) -> Result<&Path> {
+    if repo.config_snapshot().boolean("status.relativePaths") == Some(false) {
+        Ok(Path::new(""))
+    } else {
+        Ok(repo.prefix()?.unwrap_or(Path::new("")))
+    }
+}
+
+fn relative_path<'a>(path: &'a BStr, prefix: &Path) -> Result<Cow<'a, BStr>> {
+    if prefix.as_os_str().is_empty() {
+        return Ok(Cow::Borrowed(path));
+    }
+    let relative = gix::path::from_bstr(path)?;
+    let relative = gix::path::relativize_with_prefix(relative.as_ref(), prefix);
+    let relative = gix::path::into_bstr(relative)?;
+    let mut relative = gix::path::to_unix_separators_on_windows(relative).into_owned();
+    if path.ends_with(b"/") && !relative.ends_with(b"/") {
+        relative.push(b'/');
+    }
+    Ok(Cow::Owned(relative))
+}

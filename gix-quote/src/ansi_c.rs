@@ -10,10 +10,14 @@ use gix_error::{OptionExt, ResultExt, bail, validation};
 /// surrounded by double quotes, common control bytes use their named escape, and all remaining
 /// non-printable or non-ASCII bytes use three-digit octal escapes.
 pub fn quote(input: &BStr) -> Cow<'_, BStr> {
-    if input
-        .iter()
-        .all(|byte| matches!(byte, b' '..=b'~') && !matches!(byte, b'"' | b'\\'))
-    {
+    quote_with_non_ascii(input, true)
+}
+
+/// Like [`quote`], with control over whether bytes above ASCII are escaped, as in `core.quotePath`.
+pub fn quote_with_non_ascii(input: &BStr, escape_non_ascii: bool) -> Cow<'_, BStr> {
+    let literal =
+        |byte| (matches!(byte, b' '..=b'~') && !matches!(byte, b'"' | b'\\')) || (!escape_non_ascii && byte >= 0x80);
+    if input.iter().copied().all(literal) {
         return Cow::Borrowed(input);
     }
 
@@ -30,7 +34,7 @@ pub fn quote(input: &BStr) -> Cow<'_, BStr> {
             b'\r' => out.extend_from_slice(br"\r"),
             b'"' => out.extend_from_slice(br#"\""#),
             b'\\' => out.extend_from_slice(br"\\"),
-            b' '..=b'~' => out.push(byte),
+            byte if literal(byte) => out.push(byte),
             byte => {
                 out.push(b'\\');
                 out.push(b'0' + ((byte >> 6) & 0b11));

@@ -366,13 +366,16 @@ pub fn main() -> Result<()> {
             untracked,
             ahead_behind,
             format: status_format,
+            nul,
+            branch,
+            show_stash,
             statistics,
             submodules,
             no_write,
             pathspec,
             index_worktree_renames,
-        }) => prepare_and_run("status", auto_verbose, None, move |progress, out, err| {
-            use crate::plumbing::options::status::Submodules;
+        }) => prepare_and_run("status", verbose, None, move |progress, out, err| {
+            use crate::plumbing::options::status::{Format, Submodules};
             core::repository::status::show(
                 repository(Mode::Lenient)?,
                 pathspec,
@@ -381,14 +384,14 @@ pub fn main() -> Result<()> {
                 progress,
                 core::repository::status::Options {
                     skip_ignored_directory_checks,
-                    format: match status_format.unwrap_or_default() {
-                        crate::plumbing::options::status::Format::Simplified => {
-                            core::repository::status::Format::Simplified
-                        }
-                        crate::plumbing::options::status::Format::PorcelainV2 => {
-                            core::repository::status::Format::PorcelainV2
-                        }
+                    stdout_is_terminal: std::io::stdout().is_terminal(),
+                    format: match status_format.unwrap_or(if nul { Format::PorcelainV2 } else { Format::Pretty }) {
+                        Format::Pretty => core::repository::status::Format::Pretty,
+                        Format::PorcelainV2 => core::repository::status::Format::PorcelainV2,
                     },
+                    nul,
+                    branch,
+                    show_stash,
                     ignored: ignored.map(|ignored| match ignored.unwrap_or_default() {
                         crate::plumbing::options::status::Ignored::Matching => {
                             core::repository::status::Ignored::Matching
