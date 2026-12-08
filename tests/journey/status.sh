@@ -150,6 +150,55 @@ title "gix status"
   }
 )
 
+(with 'a cone-mode sparse index'
+  sandbox
+  git init -q -b main repo
+  mkdir -p repo/included repo/excluded/nested
+  printf 'original\n' >repo/included/file
+  printf 'outside the cone\n' >repo/excluded/nested/file
+  git -C repo add .
+  git -C repo commit -qm initial
+  git -C repo sparse-checkout set --cone --sparse-index included
+  git -C repo ls-files --sparse >sparse-entries
+  expect_run $SUCCESSFULLY grep -Fx 'excluded/' sparse-entries
+
+  function compare_status() {
+    git -C repo --no-optional-locks status --porcelain=v2 "$@" >expected
+    "$exe_plumbing" -r repo status --no-write --format porcelain-v2 "$@" >actual
+    expect_run $SUCCESSFULLY diff -u expected actual
+  }
+
+  it 'does not report collapsed directory contents as deleted' && {
+    compare_status
+  }
+
+  it 'compares staged and worktree changes with a sparse index' && {
+    printf 'staged\n' >>repo/included/file
+    git -C repo add included/file
+    printf 'unstaged\n' >>repo/included/file
+    touch repo/included/untracked
+    compare_status
+    compare_status -- excluded
+    "$exe_plumbing" -r repo status --format porcelain-v2 >actual
+    git -C repo ls-files --sparse >sparse-entries
+    expect_run $SUCCESSFULLY grep -Fx 'excluded/' sparse-entries
+  }
+
+  it 'distinguishes recreated tracked files from untracked files outside the cone' && {
+    git -C repo config advice.sparseIndexExpanded false
+    mkdir -p repo/excluded/nested
+    touch repo/excluded/nested/untracked
+    compare_status
+    printf 'modified outside the cone\n' >repo/excluded/nested/file
+    compare_status
+    compare_status -- excluded/nested/file
+
+    cp repo/.git/index index-before
+    "$exe_plumbing" -r repo status --format porcelain-v2 >actual
+    expect_run $SUCCESSFULLY cmp index-before repo/.git/index
+  }
+)
+
 (with 'branch and stash headers in a SHA-256 repository'
   sandbox
   git init -q -b main --object-format=sha256 repo

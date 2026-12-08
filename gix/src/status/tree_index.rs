@@ -37,6 +37,7 @@ impl Repository {
     ///
     /// The tree is converted into a complete index before diffing. Matching valid cache-tree nodes
     /// reuse entries from `worktree_index`, avoiding reads of those tree objects.
+    /// If `worktree_index` is sparse, the callback receives a fully expanded in-memory version of it.
     /// Set `pathspec` to `Some(_)` to further reduce the set of files to check.
     ///
     /// ### Notes
@@ -88,7 +89,7 @@ impl Repository {
             worktree_index,
             pathspec,
             renames,
-            |change| {
+            |change, worktree_index| {
                 let tree_index = tree_index.as_ref().expect("the diff has a tree index");
                 cb(change, tree_index, worktree_index)
             },
@@ -102,7 +103,7 @@ impl Repository {
         worktree_index: &gix_index::State,
         pathspec: Option<&mut crate::Pathspec<'repo>>,
         renames: TrackRenames,
-        cb: impl FnMut(gix_diff::index::ChangeRef<'_, '_>) -> Result<gix_diff::index::Action>,
+        mut cb: impl FnMut(gix_diff::index::ChangeRef<'_, '_>, &gix_index::State) -> Result<gix_diff::index::Action>,
     ) -> Result<Option<gix_diff::rewrites::Outcome>> {
         let rewrites = match renames {
             TrackRenames::AsConfigured => {
@@ -146,10 +147,15 @@ impl Repository {
 
         let pathspec =
             pathspec.unwrap_or_else(|| pathspec_storage.as_mut().expect("set if pathspec isn't set by user"));
+        let expanded = worktree_index
+            .is_sparse()
+            .then(|| worktree_index.expanded_sparse(self, self.config.protect_options()?))
+            .transpose()?;
+        let worktree_index = expanded.as_deref().unwrap_or(worktree_index);
         gix_diff::index(
             tree_index,
             worktree_index,
-            cb,
+            |change| cb(change, worktree_index),
             rewrites
                 .zip(resource_cache.as_mut())
                 .map(|(rewrites, resource_cache)| gix_diff::index::RewriteOptions {
