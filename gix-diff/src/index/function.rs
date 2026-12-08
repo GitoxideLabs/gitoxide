@@ -182,6 +182,7 @@ where
                         index: rhs_index,
                         entry_mode: rhs_mode,
                         id: Cow::Owned(rhs_id.into()),
+                        similarity: src.similarity,
                         copy: match src.kind {
                             rewrites::tracker::visit::SourceKind::Rename => false,
                             rewrites::tracker::visit::SourceKind::Copy => true,

@@ -578,10 +578,10 @@ pub mod status {
 
     #[derive(Default, Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
     pub enum Format {
-        /// A basic format that is easy to read, and useful for a first glimpse as flat list.
+        /// Group changes by staging state and show details for dirty submodules (the default).
         #[default]
-        Simplified,
-        /// Output very similar to `git status --porcelain=2`.
+        Pretty,
+        /// Machine-readable output in the format of `git status --porcelain=v2`.
         PorcelainV2,
     }
 
@@ -591,6 +591,15 @@ pub mod status {
         /// The way status data is displayed.
         #[clap(long, short = 'f')]
         pub format: Option<Format>,
+        /// Use NUL terminators and raw paths. Implies `--format=porcelain-v2`.
+        #[clap(long = "null", short = 'z')]
+        pub nul: bool,
+        /// Include branch and upstream headers in porcelain-v2 output.
+        #[clap(long, short = 'b')]
+        pub branch: bool,
+        /// Include the number of stash entries if there are any.
+        #[clap(long)]
+        pub show_stash: bool,
         /// If enabled, show ignored files and directories.
         #[clap(long)]
         pub ignored: Option<Option<Ignored>>,
@@ -600,7 +609,7 @@ pub mod status {
         /// Define how to show untracked files. If set without a value, show all individual untracked files.
         #[clap(long, short = 'u', require_equals = true)]
         pub untracked: Option<Option<Untracked>>,
-        /// Show exact ahead/behind commit counts relative to the current branch's fetch upstream.
+        /// Show branch information with exact ahead/behind counts even if `status.aheadBehind` is off.
         ///
         /// This uses locally available history without fetching, and can be expensive for large histories.
         /// No counts are shown for detached or unborn HEADs, or branches without an upstream.
@@ -618,7 +627,7 @@ pub mod status {
         /// Enable rename tracking between the index and the working tree, preventing the collapse of folders as well.
         #[clap(long, value_parser = ParseRenameFraction)]
         pub index_worktree_renames: Option<Option<f32>>,
-        /// The git path specifications to list attributes for, or unset to read from stdin one per line.
+        /// Limit status to paths matching these Git path specifications.
         #[clap(value_parser = CheckPathSpec)]
         pub pathspec: Vec<BString>,
     }

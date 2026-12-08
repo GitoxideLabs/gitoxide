@@ -91,6 +91,8 @@ pub enum ChangeRef<'lhs, 'rhs> {
         /// The object id of the entry after the rename in `rhs`.
         id: Cow<'rhs, gix_hash::oid>,
 
+        /// The measured content similarity, or `None` for an exact match.
+        similarity: Option<crate::rewrites::Similarity>,
         /// If true, this rewrite is created by copy, and `source_id` is pointing to its source. Otherwise, it's a rename,
         /// and `source_id` points to a deleted object, as renames are tracked as deletions and additions of the same
         /// or similar content.
