@@ -147,16 +147,22 @@ pub fn show(
     if let Some(untracked) = untracked {
         status = status.untracked_files(untracked);
     }
+    status = if let Some(rewrites) = options.rewrites() {
+        status.index_worktree_rewrites(rewrites)
+    } else {
+        status.index_worktree_intent_to_add_renames()?
+    };
     let mut iter = status
         .index_worktree_options_mut(|opts| {
-            opts.rewrites = options.rewrites();
             if let Some(dirwalk) = opts.dirwalk_options.as_mut() {
-                if opts.rewrites.is_some() {
+                if options.index_worktree_renames.is_some() {
                     dirwalk.set_emit_untracked(EmissionMode::Matching);
                 }
                 if let Some(ignored) = ignored {
                     let emission = match ignored {
-                        Ignored::Collapsed if opts.rewrites.is_none() => EmissionMode::CollapseDirectory,
+                        Ignored::Collapsed if options.index_worktree_renames.is_none() => {
+                            EmissionMode::CollapseDirectory
+                        }
                         Ignored::Collapsed | Ignored::Matching => EmissionMode::Matching,
                     };
                     dirwalk
@@ -167,10 +173,6 @@ pub fn show(
                 }
             }
             opts.thread_limit = thread_limit.or(opts.thread_limit);
-            if opts.rewrites.is_some() {
-                opts.sorting =
-                    Some(gix::status::plumbing::index_as_worktree_with_renames::Sorting::ByPathCaseSensitive);
-            }
         })
         .index_worktree_submodules(options.submodules())
         .into_iter(pathspecs)?;
