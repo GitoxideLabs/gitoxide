@@ -2,6 +2,7 @@
 mod types;
 pub use types::{Context, DirwalkContext, Entry, Options, Outcome, RewriteSource, Sorting, Summary, VisitEntry};
 
+pub use function::track_rewrites;
 mod recorder;
 pub use recorder::Recorder;
 
@@ -15,7 +16,7 @@ pub(super) mod function {
     };
 
     use bstr::ByteSlice;
-    use gix_error::{ErrorExt, ResultExt, ThreadResultExt, bail, cancelled, message};
+    use gix_error::{ErrorExt, ResultExt, ThreadResultExt, bail, cancelled, message, validation};
     use gix_worktree::stack::State;
 
     use crate::{
@@ -157,12 +158,6 @@ pub(super) mod function {
                 .prefixed_entries_range(ctx.pathspec.common_prefix())
                 .unwrap_or(0..index.entries().len())];
 
-            let filter = options.rewrites.is_some().then(|| {
-                (
-                    ctx.resource_cache.filter.worktree_filter.clone(),
-                    ctx.resource_cache.attr_stack.clone(),
-                )
-            });
             let tracked_modifications_outcome = gix_parallel::build_thread()
                 .name("gix_status::index_as_worktree".into())
                 .spawn_scoped(
@@ -205,167 +200,29 @@ pub(super) mod function {
                 }
             };
 
-            let tracker = options
-                .rewrites
-                .map(gix_diff::rewrites::Tracker::<ModificationOrDirwalkEntry<'index, T, U>>::new)
-                .zip(filter);
-            let rewrite_outcome: Result<_> = (|| match tracker {
-                Some((mut tracker, (mut filter, mut attrs))) => {
-                    let mut entries_for_sorting = options.sorting.map(|_| Vec::new());
-                    let mut buf = Vec::new();
-                    for event in rx {
-                        if interrupted() {
-                            return Ok(ControlFlow::Break(()));
-                        }
-                        let (change, location) = match event {
-                            Event::IndexEntry(record) => {
-                                let location = Cow::Borrowed(record.relative_path);
-                                (ModificationOrDirwalkEntry::Modification(record), location)
-                            }
-                            Event::DirEntry(entry, collapsed_directory_status) => {
-                                let location = Cow::Owned(entry.rela_path.clone());
-                                (
-                                    ModificationOrDirwalkEntry::DirwalkEntry {
-                                        id: rewrite::calculate_worktree_id(
-                                            index.object_hash(),
-                                            worktree,
-                                            entry.disk_kind,
-                                            entry.rela_path.as_bstr(),
-                                            &mut filter,
-                                            &mut attrs,
-                                            &objects,
-                                            &mut buf,
-                                            interrupted,
-                                        )?,
-                                        entry,
-                                        collapsed_directory_status,
-                                    },
-                                    location,
-                                )
-                            }
-                        };
-                        if let Some(v) = entries_for_sorting.as_mut() {
-                            v.push((change, location));
-                        } else if let Some(change) = tracker.try_push_change(change, location.as_ref())
-                            && visit_entry(rewrite::change_to_entry(change, entries)).is_break()
-                        {
-                            break;
-                        }
-                    }
-
-                    if interrupted() {
-                        return Ok(ControlFlow::Break(()));
-                    }
-
-                    let mut entries_for_sorting = entries_for_sorting.map(|mut v| {
-                        v.sort_by(|a, b| a.1.cmp(&b.1));
-                        let mut remaining = Vec::new();
-                        for (change, location) in v {
-                            if let Some(change) = tracker.try_push_change(change, location.as_ref()) {
-                                remaining.push(rewrite::change_to_entry(change, entries));
-                            }
-                        }
-                        remaining
-                    });
-
-                    let outcome = tracker
-                        .emit(
-                            |dest, src| {
-                                let entry = match src {
-                                    None => rewrite::change_to_entry(dest.change, entries),
-                                    Some(src) => {
-                                        let ModificationOrDirwalkEntry::DirwalkEntry {
-                                            id,
-                                            entry,
-                                            collapsed_directory_status,
-                                        } = dest.change
-                                        else {
-                                            unreachable!(
-                                                "BUG: only possible destinations are dirwalk entries (additions)"
-                                            );
-                                        };
-                                        let source = match src.change {
-                                            ModificationOrDirwalkEntry::Modification(record) => {
-                                                RewriteSource::RewriteFromIndex {
-                                                    index_entries: entries,
-                                                    source_entry: record.entry,
-                                                    source_entry_index: record.entry_index,
-                                                    source_rela_path: record.relative_path,
-                                                    source_status: record.status.clone(),
-                                                }
-                                            }
-                                            ModificationOrDirwalkEntry::DirwalkEntry {
-                                                id,
-                                                entry,
-                                                collapsed_directory_status,
-                                            } => RewriteSource::CopyFromDirectoryEntry {
-                                                source_dirwalk_entry: entry.clone(),
-                                                source_dirwalk_entry_collapsed_directory_status:
-                                                    *collapsed_directory_status,
-                                                source_dirwalk_entry_id: *id,
-                                            },
-                                        };
-
-                                        Entry::Rewrite {
-                                            source,
-                                            dirwalk_entry: entry,
-                                            dirwalk_entry_collapsed_directory_status: collapsed_directory_status,
-                                            dirwalk_entry_id: id,
-                                            similarity: src.similarity,
-                                            copy: src.kind == gix_diff::rewrites::tracker::visit::SourceKind::Copy,
-                                        }
-                                    }
-                                };
-                                if let Some(v) = entries_for_sorting.as_mut() {
-                                    v.push(entry);
-                                    ControlFlow::Continue(())
-                                } else {
-                                    visit_entry(entry)
-                                }
-                            },
-                            &mut ctx.resource_cache,
-                            &objects,
-                            |_cb| {
-                                // NOTE: to make this work, we'd want to wait the index modification check to complete.
-                                //       Then it's possible to efficiently emit the tracked files along with what we already sent,
-                                //       i.e. untracked and ignored files.
-                                gix_trace::debug!("full-tree copy tracking isn't currently supported");
-                                Ok::<_, std::io::Error>(())
-                            },
-                            Default::default(),
-                            None,
-                        )
-                        .or_raise(|| message("Could not track worktree rewrites"))?;
-
-                    Ok(ControlFlow::Continue((Some(outcome), entries_for_sorting)))
-                }
-                None => {
-                    let mut entries_for_sorting = options.sorting.map(|_| Vec::new());
-                    for event in rx {
-                        let entry = match event {
-                            Event::IndexEntry(record) => Entry::Modification {
-                                entries,
-                                entry: record.entry,
-                                entry_index: record.entry_index,
-                                rela_path: record.relative_path,
-                                status: record.status,
-                            },
-                            Event::DirEntry(entry, collapsed_directory_status) => Entry::DirectoryContents {
-                                entry,
-                                collapsed_directory_status,
-                            },
-                        };
-
-                        if let Some(v) = entries_for_sorting.as_mut() {
-                            v.push(entry);
-                        } else if visit_entry(entry).is_break() {
-                            break;
-                        }
-                    }
-
-                    Ok(ControlFlow::Continue((None, entries_for_sorting)))
-                }
-            })();
+            let rewrite_outcome = collect_rewrites(
+                index,
+                worktree,
+                rx.into_iter().map(|event| match event {
+                    Event::IndexEntry(record) => Entry::Modification {
+                        entries,
+                        entry: record.entry,
+                        entry_index: record.entry_index,
+                        rela_path: record.relative_path,
+                        status: record.status,
+                    },
+                    Event::DirEntry(entry, collapsed_directory_status) => Entry::DirectoryContents {
+                        entry,
+                        collapsed_directory_status,
+                    },
+                }),
+                &mut visit_entry,
+                &mut ctx.resource_cache,
+                &objects,
+                || options.rewrites.is_some() && interrupted(),
+                options.rewrites,
+                options.sorting,
+            );
 
             // Join both before returning an error so the scope cannot rethrow an unjoined worker panic.
             let walk_outcome = walk_outcome
@@ -374,7 +231,7 @@ pub(super) mod function {
             let tracked_modifications_outcome = tracked_modifications_outcome
                 .join()
                 .or_panic_error("Tracked-file status worker");
-            let ControlFlow::Continue((rewrites, entries_for_sorting)) = rewrite_outcome? else {
+            let ControlFlow::Continue(rewrite_outcome) = rewrite_outcome? else {
                 let reason = cancelled("Interrupted");
                 return Err(match (walk_outcome.err(), tracked_modifications_outcome.err()) {
                     (None, None) => reason.raise(),
@@ -384,24 +241,267 @@ pub(super) mod function {
                 });
             };
 
-            if collector_stopped.load(Ordering::Relaxed) {
+            if emit_sorted(rewrite_outcome.sorted, visit_entry).is_break() {
                 bail!(cancelled("Interrupted"));
-            }
-            if let Some(mut entries) = entries_for_sorting {
-                entries.sort_by(|a, b| a.destination_rela_path().cmp(b.destination_rela_path()));
-                for entry in entries {
-                    if visit_entry(entry).is_break() {
-                        bail!(cancelled("Interrupted"));
-                    }
-                }
             }
 
             Ok(Outcome {
                 dirwalk: walk_outcome?.map(|t| t.0),
                 tracked_file_modification: tracked_modifications_outcome?,
-                rewrites,
+                rewrites: rewrite_outcome.rewrites,
             })
         })
+    }
+
+    /// Recompute worktree rewrites from already collected underlying status entries.
+    ///
+    /// This performs no directory walk or tracked-file modification checks. Input must contain only
+    /// [`Entry::Modification`] and [`Entry::DirectoryContents`], borrowing the supplied `index`.
+    /// Existing rewrites must first be expanded back to their underlying entries. Supply the complete
+    /// candidate set needed by the rewrite and copy options. Only supplied sources can participate.
+    /// Directory destinations use the same worktree filters, attributes and tracker as streaming status.
+    /// Cancellation or errors may follow earlier visits. Collectors must discard partial results.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "entry recomputation borrows the existing index and diff resources"
+    )]
+    pub fn track_rewrites<'index, T: Clone, U: Clone>(
+        index: &'index gix_index::State,
+        worktree: &Path,
+        entries: impl IntoIterator<Item = Entry<'index, T, U>>,
+        collector: &mut impl VisitEntry<'index, ContentChange = T, SubmoduleStatus = U>,
+        resource_cache: &mut gix_diff::blob::Platform,
+        objects: &(impl gix_object::Find + gix_object::FindHeader),
+        should_interrupt: &AtomicBool,
+        rewrites: Option<gix_diff::Rewrites>,
+        sorting: Option<super::Sorting>,
+    ) -> Result<Option<gix_diff::rewrites::Outcome>> {
+        let interrupted = || should_interrupt.load(Ordering::Relaxed);
+        if interrupted() {
+            bail!(cancelled("Interrupted"));
+        }
+        let state = resource_cache.attr_stack.state_mut();
+        if let State::AttributesAndIgnoreStack { attributes, .. } = state {
+            *state = State::AttributesStack(std::mem::take(attributes));
+        }
+        let mut visit_entry = |entry| {
+            if interrupted() {
+                ControlFlow::Break(())
+            } else {
+                collector.visit_entry(entry)
+            }
+        };
+        let ControlFlow::Continue(outcome) = collect_rewrites(
+            index,
+            worktree,
+            entries,
+            &mut visit_entry,
+            resource_cache,
+            objects,
+            interrupted,
+            rewrites,
+            sorting,
+        )?
+        else {
+            bail!(cancelled("Interrupted"));
+        };
+        if emit_sorted(outcome.sorted, visit_entry).is_break() || interrupted() {
+            bail!(cancelled("Interrupted"));
+        }
+        Ok(outcome.rewrites)
+    }
+
+    struct RewriteOutcome<'index, T, U> {
+        rewrites: Option<gix_diff::rewrites::Outcome>,
+        sorted: Vec<Entry<'index, T, U>>,
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "streaming and cached status share the same rewrite resources"
+    )]
+    fn collect_rewrites<'index, T: Clone, U: Clone>(
+        index: &'index gix_index::State,
+        worktree: &Path,
+        entries: impl IntoIterator<Item = Entry<'index, T, U>>,
+        visit_entry: &mut impl FnMut(Entry<'index, T, U>) -> ControlFlow<()>,
+        resource_cache: &mut gix_diff::blob::Platform,
+        objects: &(impl gix_object::Find + gix_object::FindHeader),
+        interrupted: impl Fn() -> bool,
+        rewrites: Option<gix_diff::Rewrites>,
+        sorting: Option<super::Sorting>,
+    ) -> Result<ControlFlow<(), RewriteOutcome<'index, T, U>>> {
+        let invalid_entry = || validation("rewrite tracking requires underlying entries, not existing rewrites");
+        let mut sorted = Vec::new();
+        let mut deliver = |entry| {
+            if sorting.is_some() {
+                sorted.push(entry);
+                ControlFlow::Continue(())
+            } else {
+                visit_entry(entry)
+            }
+        };
+        let Some(rewrites) = rewrites else {
+            for entry in entries {
+                if interrupted() {
+                    return Ok(ControlFlow::Break(()));
+                }
+                if matches!(entry, Entry::Rewrite { .. }) {
+                    bail!(invalid_entry());
+                }
+                if deliver(entry).is_break() {
+                    return Ok(ControlFlow::Break(()));
+                }
+            }
+            return Ok(ControlFlow::Continue(RewriteOutcome { rewrites: None, sorted }));
+        };
+        let mut tracker = gix_diff::rewrites::Tracker::<ModificationOrDirwalkEntry<'index, T, U>>::new(rewrites);
+        let mut filter = resource_cache.filter.worktree_filter.clone();
+        let mut attrs = resource_cache.attr_stack.clone();
+        let mut buf = Vec::new();
+        let mut candidates = Vec::new();
+        for entry in entries {
+            if interrupted() {
+                return Ok(ControlFlow::Break(()));
+            }
+            let (change, location) = match entry {
+                Entry::Modification {
+                    entries,
+                    entry,
+                    entry_index,
+                    rela_path,
+                    status,
+                } => (
+                    ModificationOrDirwalkEntry::Modification {
+                        entries,
+                        record: crate::index_as_worktree::Record {
+                            entry,
+                            entry_index,
+                            relative_path: rela_path,
+                            status,
+                        },
+                    },
+                    Cow::Borrowed(rela_path),
+                ),
+                Entry::DirectoryContents {
+                    entry,
+                    collapsed_directory_status,
+                } => {
+                    let location = Cow::Owned(entry.rela_path.clone());
+                    (
+                        ModificationOrDirwalkEntry::DirwalkEntry {
+                            id: rewrite::calculate_worktree_id(
+                                index.object_hash(),
+                                worktree,
+                                entry.disk_kind,
+                                entry.rela_path.as_bstr(),
+                                &mut filter,
+                                &mut attrs,
+                                objects,
+                                &mut buf,
+                                &interrupted,
+                            )?,
+                            entry,
+                            collapsed_directory_status,
+                        },
+                        location,
+                    )
+                }
+                Entry::Rewrite { .. } => bail!(invalid_entry()),
+            };
+            if sorting.is_some() {
+                candidates.push((change, location));
+            } else if let Some(change) = tracker.try_push_change(change, location.as_ref())
+                && deliver(rewrite::change_to_entry(change)).is_break()
+            {
+                return Ok(ControlFlow::Break(()));
+            }
+        }
+        if interrupted() {
+            return Ok(ControlFlow::Break(()));
+        }
+        candidates.sort_by(|a, b| a.1.cmp(&b.1));
+        for (change, location) in candidates {
+            if let Some(change) = tracker.try_push_change(change, location.as_ref()) {
+                let _ = deliver(rewrite::change_to_entry(change));
+            }
+        }
+
+        let mut stopped = false;
+        let outcome = tracker
+            .emit(
+                |dest, src| {
+                    let entry = match src {
+                        None => rewrite::change_to_entry(dest.change),
+                        Some(src) => {
+                            let ModificationOrDirwalkEntry::DirwalkEntry {
+                                id,
+                                entry,
+                                collapsed_directory_status,
+                            } = dest.change
+                            else {
+                                unreachable!("BUG: only possible destinations are dirwalk entries (additions)");
+                            };
+                            let source = match src.change {
+                                ModificationOrDirwalkEntry::Modification { record, entries } => {
+                                    RewriteSource::RewriteFromIndex {
+                                        index_entries: entries,
+                                        source_entry: record.entry,
+                                        source_entry_index: record.entry_index,
+                                        source_rela_path: record.relative_path,
+                                        source_status: record.status.clone(),
+                                    }
+                                }
+                                ModificationOrDirwalkEntry::DirwalkEntry {
+                                    id,
+                                    entry,
+                                    collapsed_directory_status,
+                                } => RewriteSource::CopyFromDirectoryEntry {
+                                    source_dirwalk_entry: entry.clone(),
+                                    source_dirwalk_entry_collapsed_directory_status: *collapsed_directory_status,
+                                    source_dirwalk_entry_id: *id,
+                                },
+                            };
+                            Entry::Rewrite {
+                                source,
+                                dirwalk_entry: entry,
+                                dirwalk_entry_collapsed_directory_status: collapsed_directory_status,
+                                dirwalk_entry_id: id,
+                                similarity: src.similarity,
+                                copy: src.kind == gix_diff::rewrites::tracker::visit::SourceKind::Copy,
+                            }
+                        }
+                    };
+                    let action = deliver(entry);
+                    stopped |= action.is_break();
+                    action
+                },
+                resource_cache,
+                objects,
+                |_cb| {
+                    // Full-tree copies would need the tracked files omitted by the status scan.
+                    gix_trace::debug!("full-tree copy tracking isn't currently supported");
+                    Ok::<_, std::io::Error>(())
+                },
+                Default::default(),
+                None,
+            )
+            .or_raise(|| message("Could not track worktree rewrites"))?;
+        if stopped {
+            return Ok(ControlFlow::Break(()));
+        }
+        Ok(ControlFlow::Continue(RewriteOutcome {
+            rewrites: Some(outcome),
+            sorted,
+        }))
+    }
+
+    fn emit_sorted<'index, T, U>(
+        mut entries: Vec<Entry<'index, T, U>>,
+        visit_entry: impl FnMut(Entry<'index, T, U>) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        entries.sort_by(|a, b| a.destination_rela_path().cmp(b.destination_rela_path()));
+        entries.into_iter().try_for_each(visit_entry)
     }
 
     enum Event<'index, T, U> {
@@ -501,7 +601,10 @@ pub(super) mod function {
             T: Clone,
             U: Clone,
         {
-            Modification(crate::index_as_worktree::Record<'index, T, U>),
+            Modification {
+                record: crate::index_as_worktree::Record<'index, T, U>,
+                entries: &'index [gix_index::Entry],
+            },
             DirwalkEntry {
                 id: Option<gix_hash::ObjectId>,
                 entry: gix_dir::Entry,
@@ -516,7 +619,7 @@ pub(super) mod function {
         {
             fn id(&self) -> Option<&oid> {
                 match self {
-                    ModificationOrDirwalkEntry::Modification(m) => {
+                    ModificationOrDirwalkEntry::Modification { record: m, .. } => {
                         (!m.entry.id.is_null()).then_some(m.entry.id.as_ref())
                     }
                     ModificationOrDirwalkEntry::DirwalkEntry { id, .. } => id.as_deref(),
@@ -525,7 +628,7 @@ pub(super) mod function {
 
             fn kind(&self) -> ChangeKind {
                 match self {
-                    ModificationOrDirwalkEntry::Modification(m) => match &m.status {
+                    ModificationOrDirwalkEntry::Modification { record: m, .. } => match &m.status {
                         EntryStatus::Conflict { .. } | EntryStatus::IntentToAdd | EntryStatus::NeedsUpdate(_) => {
                             ChangeKind::Modification
                         }
@@ -542,7 +645,7 @@ pub(super) mod function {
 
             fn entry_mode(&self) -> EntryMode {
                 match self {
-                    ModificationOrDirwalkEntry::Modification(c) => c.entry.mode.to_tree_entry_mode(),
+                    ModificationOrDirwalkEntry::Modification { record: c, .. } => c.entry.mode.to_tree_entry_mode(),
                     ModificationOrDirwalkEntry::DirwalkEntry { entry, .. } => entry.disk_kind.map(|kind| {
                         match kind {
                             Kind::Untrackable => {
@@ -666,16 +769,13 @@ pub(super) mod function {
         }
 
         #[inline]
-        pub(super) fn change_to_entry<'index, T, U>(
-            change: ModificationOrDirwalkEntry<'index, T, U>,
-            entries: &'index [gix_index::Entry],
-        ) -> Entry<'index, T, U>
+        pub(super) fn change_to_entry<T, U>(change: ModificationOrDirwalkEntry<'_, T, U>) -> Entry<'_, T, U>
         where
             T: Clone,
             U: Clone,
         {
             match change {
-                ModificationOrDirwalkEntry::Modification(r) => Entry::Modification {
+                ModificationOrDirwalkEntry::Modification { record: r, entries } => Entry::Modification {
                     entries,
                     entry: r.entry,
                     entry_index: r.entry_index,
