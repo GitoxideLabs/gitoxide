@@ -563,7 +563,7 @@ pub mod status {
         RefChange,
         /// See if there are worktree modifications compared to the index, but do not check for untracked files.
         Modifications,
-        /// Ignore all submodule changes.
+        /// Ignore submodule changes, keeping initial additions and staged type changes.
         None,
     }
 
