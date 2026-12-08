@@ -70,6 +70,7 @@ pub struct Outcome {
     /// or produced with the [`into_index_worktree_iter()`](crate::status::Platform::into_index_worktree_iter()).
     pub tree_index: Option<tree_index::Outcome>,
     /// The worktree index that was used for the operation.
+    /// It can be an in-memory expansion if paths outside the sparse-checkout cone are present on disk.
     pub worktree_index: IndexPersistedOrInMemory,
     pub(super) skip_hash: bool,
     pub(super) stat_options: gix_index::entry::stat::Options,
@@ -87,6 +88,7 @@ impl Outcome {
     /// Filesystem-monitor token changes alone do not request a write unless the reported path count exceeds
     /// `gitoxide.fsmonitor.forceUpdateThreshold` (100 by default, matching Git).
     /// Returns `false` when `gitoxide.core.optionalLocks` disables optional writes.
+    /// An index expanded in memory for sparse worktree status also suppresses writes.
     pub fn has_changes(&self) -> bool {
         self.optional_locks
             && (self.changes.as_ref().is_some_and(|changes| !changes.is_empty())
