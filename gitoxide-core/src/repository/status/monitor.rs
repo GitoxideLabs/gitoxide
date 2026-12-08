@@ -19,10 +19,11 @@ use gix::{
 };
 
 use super::{
-    Options, ahead_behind_header,
+    Format, Options, ahead_behind_header,
     view::{Frame, TerminalSize, View},
     write_item,
 };
+use crate::OutputFormat;
 
 /// Follow one checkout without writing its index. Return the terminal's (columns, rows)
 /// from `terminal_size` to use its alternate screen, or `None` to stream full snapshots.
@@ -34,7 +35,12 @@ pub fn monitor(
     terminal_size: impl Fn() -> Option<TerminalSize>,
     should_interrupt: impl Fn() -> bool + Sync,
 ) -> Result<()> {
-    options.validate_format()?;
+    if options.output_format != OutputFormat::Human || !matches!(options.format, Format::Pretty) || options.nul {
+        bail!(unsupported("Monitored status requires human-readable output"));
+    }
+    if options.branch || options.show_stash {
+        bail!(unsupported("Monitored status does not support branch or stash headers"));
+    }
     if options.ignored.is_some() || options.skip_ignored_directory_checks || options.statistics {
         bail!(unsupported(
             "Monitored status does not support ignored files or scan statistics"

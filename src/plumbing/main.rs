@@ -401,30 +401,36 @@ pub fn main() -> Result<()> {
             untracked,
             ahead_behind,
             format: status_format,
+            nul,
+            branch,
+            show_stash,
             statistics,
             submodules,
             no_write,
             pathspec,
             index_worktree_renames,
         }) => {
-            use crate::plumbing::options::status::Submodules;
+            use crate::plumbing::options::status::{Format, Submodules, Untracked};
             let options = core::repository::status::Options {
                 skip_ignored_directory_checks,
-                format: match status_format.unwrap_or_default() {
-                    crate::plumbing::options::status::Format::Simplified => {
-                        core::repository::status::Format::Simplified
-                    }
-                    crate::plumbing::options::status::Format::PorcelainV2 => {
-                        core::repository::status::Format::PorcelainV2
-                    }
+                stdout_is_terminal: std::io::stdout().is_terminal(),
+                format: match status_format.unwrap_or(if nul { Format::PorcelainV2 } else { Format::Pretty }) {
+                    Format::Pretty => core::repository::status::Format::Pretty,
+                    Format::PorcelainV2 => core::repository::status::Format::PorcelainV2,
                 },
+                nul,
+                branch,
+                show_stash,
                 ignored: ignored.map(|ignored| match ignored.unwrap_or_default() {
                     crate::plumbing::options::status::Ignored::Matching => core::repository::status::Ignored::Matching,
                     crate::plumbing::options::status::Ignored::Collapsed => {
                         core::repository::status::Ignored::Collapsed
                     }
                 }),
-                untracked: untracked.map(|mode| mode.unwrap_or_default().into_untracked_files()),
+                untracked: untracked.map(|mode| {
+                    mode.unwrap_or(if monitor { Untracked::Normal } else { Untracked::All })
+                        .into_untracked_files()
+                }),
                 output_format: format,
                 statistics,
                 color: status_color(),
@@ -450,7 +456,7 @@ pub fn main() -> Result<()> {
                     should_interrupt,
                 )
             } else {
-                prepare_and_run("status", auto_verbose, None, move |progress, out, err| {
+                prepare_and_run("status", verbose, None, move |progress, out, err| {
                     core::repository::status::show(repository(Mode::Lenient)?, pathspec, out, err, progress, options)
                 })
             }
