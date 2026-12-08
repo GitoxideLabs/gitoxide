@@ -56,6 +56,9 @@ where
             None => IndexPersistedOrInMemory::Persisted(self.repo.index_or_empty()?),
             Some(index) => index,
         };
+        let expanded = super::sparse::worktree_index(self.repo, &index)?;
+        let expanded_for_worktree = expanded.is_some();
+        let index = expanded.map_or(index, IndexPersistedOrInMemory::InMemory);
 
         let obtain_tree_id = || -> Result<Option<gix_hash::ObjectId>> {
             Ok(match self.head_tree {
@@ -75,7 +78,8 @@ where
         let optional_locks = key
             .enrich_error(self.repo.config.resolved.boolean(key))
             .with_lenient_default(self.repo.config.lenient_config)?
-            .unwrap_or(true);
+            .unwrap_or(true)
+            && !expanded_for_worktree;
         let skip_hash = crate::config::tree::Index::SKIP_HASH
             .enrich_error(
                 self.repo

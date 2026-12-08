@@ -37,6 +37,7 @@ impl Repository {
     ///
     /// The tree is converted into a complete index before diffing. Matching valid cache-tree nodes
     /// reuse entries from `worktree_index`, avoiding reads of those tree objects.
+    /// If `worktree_index` is sparse, the callback receives a fully expanded in-memory version of it.
     /// Set `pathspec` to `Some(_)` to further reduce the set of files to check.
     ///
     /// ### Notes
@@ -139,6 +140,11 @@ impl Repository {
 
         let pathspec =
             pathspec.unwrap_or_else(|| pathspec_storage.as_mut().expect("set if pathspec isn't set by user"));
+        let expanded = worktree_index
+            .is_sparse()
+            .then(|| worktree_index.expanded_sparse(self, self.config.protect_options()?))
+            .transpose()?;
+        let worktree_index = expanded.as_deref().unwrap_or(worktree_index);
         gix_diff::index(
             tree_index,
             worktree_index,
