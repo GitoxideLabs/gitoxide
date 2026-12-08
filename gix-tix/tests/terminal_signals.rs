@@ -109,6 +109,54 @@ pending merge
 }
 
 #[test]
+fn externally_saved_rebase_reopens_hidden_changes() -> gix_error::TestResult {
+    let repository = fixture()?;
+    let path = repository.path();
+    git(path, "checkout -b onto HEAD^")?;
+    std::fs::write(path.join("tracked.txt"), "different\n")?;
+    git(path, "commit -am onto")?;
+    git(path, "checkout main")?;
+
+    let todo = tix_command(path)
+        .args(["rebase", "todo", "--no-auto-hide", "-x", "HEAD^", "--onto", "onto"])
+        .output()?;
+    assert!(
+        todo.status.success(),
+        "the CLI writes a rebase plan: {}",
+        String::from_utf8_lossy(&todo.stderr)
+    );
+    std::fs::write(path.join(".git/tix-test-todo.md"), todo.stdout)?;
+
+    let (mut terminal, _) = Pty::spawn(path, true)?;
+    terminal.wait_for(|output| contains(output, b"tracked.txt"))?;
+    let hiding = terminal.output.len();
+    terminal.master.write_all(b"C?")?;
+    terminal.wait_for(|output| contains(&output[hiding..], b"show "))?;
+    terminal.master.write_all(b"\x1b")?;
+
+    let reopening = terminal.output.len();
+    let paused = tix_command(path)
+        .args(["rebase", "apply", "--materialize-conflicts", ".git/tix-test-todo.md"])
+        .output()?;
+    let stderr = String::from_utf8_lossy(&paused.stderr);
+    assert!(
+        paused.status.code() == Some(1) && stderr.contains("continuation saved"),
+        "the CLI saves a conflict for continuation: {stderr}"
+    );
+    terminal.wait_for(|output| contains(&output[reopening..], b"REBASE PAUSED"))?;
+    let subsequent_edit = terminal.output.len();
+    // A distinct name makes the partial redraw emit the whole path.
+    std::fs::write(path.join("new-file"), "new worktree path\n")?;
+    terminal.wait_for(|output| contains(&output[subsequent_edit..], b"new-file"))?;
+    terminal.master.write_all(b"qq")?;
+    assert!(
+        terminal.wait_for_exit()?.success(),
+        "the restored panes leave Tix usable"
+    );
+    Ok(())
+}
+
+#[test]
 fn disabled_graphics_keeps_the_text_gutter() -> gix_error::TestResult {
     let repository = fixture()?;
     let (mut terminal, _) = Pty::spawn(repository.path(), true)?;
@@ -619,14 +667,17 @@ fn launch_in_pty() -> gix_error::TestResult {
             maximum: Some(0),
         },
     )?;
+    Err(tix_command(&std::env::current_dir()?).arg("--trace").exec().into())
+}
+
+fn tix_command(repository: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_tix"));
-    let current_dir = std::env::current_dir()?;
-    let home = current_dir.join(".git/tix-test-home");
-    gix_testtools::configure_git_environment(&mut command, &current_dir)
+    let home = repository.join(".git/tix-test-home");
+    gix_testtools::configure_git_environment(&mut command, repository)
+        .current_dir(repository)
         .env("HOME", &home)
-        .env("XDG_STATE_HOME", home.join("state"))
-        .arg("--trace");
-    Err(command.exec().into())
+        .env("XDG_STATE_HOME", home.join("state"));
+    command
 }
 
 enum View {
