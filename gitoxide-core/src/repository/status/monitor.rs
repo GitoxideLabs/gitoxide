@@ -6,14 +6,19 @@ use std::{
 
 use gix::{
     Repository, Result,
-    bstr::ByteSlice,
-    error::{ResultExt, bail, unsupported},
+    bstr::{BStr, ByteSlice},
+    error::{ResultExt, bail, message, unsupported},
     notify::{Changes, RepositoryMonitor},
-    status::{UntrackedFiles, WorktreeStatusHandle, monitor::Snapshot},
+    status::{
+        self, UntrackedFiles, WorktreeStatusHandle, index_worktree,
+        monitor::Snapshot,
+        plumbing::index_as_worktree::{Change, EntryStatus},
+    },
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::{Options, print_ahead_behind, print_item};
+use super::{Format, Options};
+use crate::OutputFormat;
 
 /// Follow one checkout without writing its index. Return the terminal's (columns, rows)
 /// from `terminal_size`, or `None` to stream full, blank-line-separated snapshots.
@@ -25,7 +30,12 @@ pub fn monitor(
     terminal_size: impl Fn() -> Option<(usize, usize)>,
     should_interrupt: impl Fn() -> bool + Sync,
 ) -> Result<()> {
-    options.validate_format()?;
+    if options.output_format != OutputFormat::Human || !matches!(options.format, Format::Pretty) || options.nul {
+        bail!(unsupported("Monitored status requires human-readable output"));
+    }
+    if options.branch || options.show_stash {
+        bail!(unsupported("Monitored status does not support branch or stash headers"));
+    }
     if options.ignored.is_some() || options.skip_ignored_directory_checks || options.statistics {
         bail!(unsupported(
             "Monitored status does not support ignored files or scan statistics"
@@ -191,7 +201,7 @@ fn render(repo: &Repository, snapshot: &Snapshot, header: &[u8]) -> Result<Strin
     let mut quote_buf = Vec::new();
     let prefix = repo.prefix()?.unwrap_or(Path::new(""));
     for item in snapshot.iter().flatten() {
-        print_item(&mut out, prefix, item, Some(&mut quote_buf))?;
+        print_item(&mut out, prefix, item, &mut quote_buf)?;
     }
     for error in snapshot.entry_errors() {
         let warning = format!("{}: {}", error.error(), error.probable_cause());
@@ -278,6 +288,122 @@ fn fit(line: &str, width: usize) -> std::borrow::Cow<'_, str> {
         remaining = rest;
     }
     line.into()
+}
+
+fn print_ahead_behind(repo: &gix::Repository, out: &mut dyn io::Write) -> Result<()> {
+    let Some(mut branch) = repo.head()?.try_into_referent() else {
+        return Ok(());
+    };
+    let Some(upstream_name) = branch
+        .remote_tracking_ref_name(gix::remote::Direction::Fetch)
+        .transpose()
+        .or_raise(|| message("Could not resolve the current branch's upstream"))?
+    else {
+        return Ok(());
+    };
+    let Some(mut upstream) = repo.try_find_reference(upstream_name.as_ref())? else {
+        writeln!(
+            out,
+            "## {}...{} [gone]",
+            branch.name().shorten(),
+            upstream_name.shorten()
+        )
+        .or_error()?;
+        return Ok(());
+    };
+    let tip_commit_id = branch.peel_to_id()?;
+    let base_commit_id = upstream.peel_to_id()?;
+    let counts = repo
+        .ahead_behind_counts(tip_commit_id, base_commit_id)
+        .or_raise(|| message("Could not count commits ahead of and behind the current branch's upstream"))?;
+    writeln!(
+        out,
+        "## {}...{} [ahead {}, behind {}]",
+        branch.name().shorten(),
+        upstream_name.shorten(),
+        counts.ahead,
+        counts.behind
+    )
+    .or_error()
+}
+
+fn print_item(out: &mut dyn io::Write, prefix: &Path, item: &status::Item, quote_buf: &mut Vec<u8>) -> Result<()> {
+    use gix::diff::index::Change as Staged;
+    use index_worktree::Item as Unstaged;
+
+    let mut source = None;
+    let mut slash = "";
+    match item {
+        status::Item::TreeIndex(change) => {
+            let code = match change {
+                Staged::Addition { .. } => "A",
+                Staged::Deletion { .. } => "D",
+                Staged::Modification { .. } => "M",
+                Staged::Rewrite { source_location, .. } => {
+                    source = Some(source_location.as_bstr());
+                    "R"
+                }
+            };
+            write!(out, "{code:>2}  ").or_error()?;
+        }
+        status::Item::IndexWorktree(change) => {
+            let code = match change {
+                Unstaged::Modification { status, .. } => match status {
+                    EntryStatus::Conflict { summary, .. } => summary.as_str(),
+                    EntryStatus::Change(change) => change_code(change),
+                    EntryStatus::NeedsUpdate(_) => return Ok(()),
+                    EntryStatus::IntentToAdd => "A",
+                },
+                Unstaged::DirectoryContents {
+                    entry,
+                    collapsed_directory_status,
+                } => {
+                    if collapsed_directory_status.is_some() {
+                        return Ok(());
+                    }
+                    if entry.disk_kind.is_some_and(|kind| kind.is_dir()) {
+                        slash = "/";
+                    }
+                    "?"
+                }
+                Unstaged::Rewrite { source: origin, .. } => {
+                    source = Some(origin.rela_path());
+                    "R"
+                }
+            };
+            write!(out, "{code:>3} ").or_error()?;
+        }
+    }
+    let mut write_path = |out: &mut dyn io::Write, path: &BStr| -> Result<()> {
+        let path = gix::path::from_bstr(path)?;
+        let path = gix::path::relativize_with_prefix(&path, prefix);
+        let bytes = path.as_os_str().as_encoded_bytes().as_bstr();
+        write!(out, "{}", gix::quote::for_display(bytes, quote_buf)).or_error()
+    };
+    if let Some(source) = source {
+        write_path(out, source)?;
+        write!(out, " → ").or_error()?;
+    }
+    write_path(out, item.location())?;
+    writeln!(out, "{slash}").or_error()
+}
+
+fn change_code(change: &Change<(), gix::submodule::Status>) -> &'static str {
+    // Known status letters: https://github.com/git/git/blob/6807fcfedab84bc8cd0fbf721bc13c4e68cda9ae/diff.h#L613
+    match change {
+        Change::Removed => "D",
+        Change::Type { .. } => "T",
+        Change::SubmoduleModification(_) => "M",
+        Change::Modification {
+            executable_bit_changed, ..
+        } => {
+            if *executable_bit_changed {
+                "X"
+            } else {
+                "M"
+            }
+        }
+    }
 }
 
 #[cfg(test)]
