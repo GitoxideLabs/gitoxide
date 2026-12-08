@@ -80,20 +80,34 @@ where
 
     /// Configure the index-to-worktree rename tracking with `rewrites`, which is `None` by default.
     ///
-    /// Note that Git does not have configuration related to rename tracking of changes between the index
-    /// and the worktree. The closest there is can be obtained using [`crate::diff::new_rewrites()`], which refers
-    /// to rename tracking between trees.
+    /// Untracked files from the directory walk may participate. See [`Self::index_worktree_intent_to_add_renames()`]
+    /// for Git-style tracking limited to indexed paths.
     ///
     /// Also note that if `rewrites` are `Some()`, [`sorting`](index_worktree::Options::sorting) will automatically be
     /// configured to assure deterministic outcomes for rewrite solutions.
     pub fn index_worktree_rewrites(mut self, rewrites: impl Into<Option<gix_diff::Rewrites>>) -> Self {
         let rewrites = rewrites.into();
         self.index_worktree_options.rewrites = rewrites;
+        self.index_worktree_options.rewrites_tracked_only = false;
         if rewrites.is_some() && self.index_worktree_options.sorting.is_none() {
             self.index_worktree_options.sorting =
                 Some(gix_status::index_as_worktree_with_renames::Sorting::ByPathCaseSensitive);
         }
         self
+    }
+
+    /// Track worktree rewrites with intent-to-add destinations according to `status.renames` and `status.renameLimit`,
+    /// falling back to their `diff` counterparts. Ordinary untracked files are excluded from rewrite matching.
+    pub fn index_worktree_intent_to_add_renames(mut self) -> crate::Result<Self> {
+        self.index_worktree_options.rewrites =
+            self.repo
+                .configured_status_rewrites()?
+                .map(|rewrites| gix_diff::Rewrites {
+                    track_empty: true,
+                    ..rewrites
+                });
+        self.index_worktree_options.rewrites_tracked_only = true;
+        Ok(self)
     }
 
     /// Adjust all options related to the index-worktree status.

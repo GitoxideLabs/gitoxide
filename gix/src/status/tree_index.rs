@@ -101,18 +101,7 @@ impl Repository {
         ) -> Result<gix_diff::index::Action>,
     ) -> Result<Option<gix_diff::rewrites::Outcome>> {
         let rewrites = match renames {
-            TrackRenames::AsConfigured => {
-                let (mut rewrites, is_configured) = crate::diff::utils::new_rewrites_inner(
-                    &self.config.resolved,
-                    self.config.lenient_config,
-                    &tree::Status::RENAMES,
-                    &tree::Status::RENAME_LIMIT,
-                )?;
-                if !is_configured {
-                    rewrites = Some(Default::default());
-                }
-                rewrites
-            }
+            TrackRenames::AsConfigured => self.configured_status_rewrites()?,
             TrackRenames::Given(rewrites) => Some(rewrites),
             TrackRenames::Disabled => None,
         };
@@ -169,5 +158,19 @@ impl Repository {
                     .is_ok_and(|platform| platform.matching_attributes(out))
             },
         )
+    }
+
+    pub(super) fn configured_status_rewrites(&self) -> Result<Option<gix_diff::Rewrites>> {
+        let (rewrites, is_configured) = crate::diff::utils::new_rewrites_inner(
+            &self.config.resolved,
+            self.config.lenient_config,
+            &tree::Status::RENAMES,
+            &tree::Status::RENAME_LIMIT,
+        )?;
+        Ok(if is_configured {
+            rewrites
+        } else {
+            Some(Default::default())
+        })
     }
 }

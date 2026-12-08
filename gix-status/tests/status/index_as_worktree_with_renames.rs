@@ -759,6 +759,7 @@ fn with_sorted_fixture<T>(
         dirwalk,
         sorting: Some(Sorting::ByPathCaseSensitive),
         rewrites,
+        rewrites_tracked_only: false,
     };
 
     run(

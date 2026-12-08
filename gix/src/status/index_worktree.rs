@@ -29,11 +29,11 @@ pub struct Options {
     ///
     /// Can be instantiated with [Repository::dirwalk_options()].
     pub dirwalk_options: Option<crate::dirwalk::Options>,
-    /// If `Some(_)`, along with `Some(_)` in `dirwalk_options`, rewrite tracking will be performed between the
-    /// index and the working tree.
-    /// Note that there is no git-configuration specific to index-worktree rename tracking.
+    /// If set, track rewrites from index entries to intent-to-add files and optionally untracked files.
     /// When rewrite tracking is enabled, there will be a delay for some entries as they partake in the rename-analysis.
     pub rewrites: Option<gix_diff::Rewrites>,
+    /// Exclude untracked paths from rewrite tracking, as Git status does.
+    pub rewrites_tracked_only: bool,
     /// The maximum number of threads for the tracked modification check. `None` and `Some(0)` use
     /// the available logical cores.
     ///
@@ -49,6 +49,7 @@ impl Default for Options {
             sorting: None,
             dirwalk_options: None,
             rewrites: None,
+            rewrites_tracked_only: false,
             thread_limit: gix_status::index_as_worktree::Options::default().thread_limit,
         }
     }
@@ -137,6 +138,20 @@ impl Repository {
         U: Send + Clone,
     {
         let _span = gix_trace::coarse!("gix::index_worktree_status");
+        let mut options = options;
+        if options.rewrites_tracked_only && options.rewrites.is_some() {
+            if index
+                .entries()
+                .iter()
+                .any(|entry| entry.flags.contains(gix_index::entry::Flags::INTENT_TO_ADD))
+            {
+                options
+                    .sorting
+                    .get_or_insert(gix_status::index_as_worktree_with_renames::Sorting::ByPathCaseSensitive);
+            } else {
+                options.rewrites = None;
+            }
+        }
         let workdir = self
             .workdir()
             .ok_or_else(|| Error::from_error(message("A working tree is required to perform a directory walk")))?;
@@ -212,6 +227,7 @@ impl Repository {
                 fscache,
                 dirwalk: options.dirwalk_options.map(Into::into),
                 rewrites: options.rewrites,
+                rewrites_tracked_only: options.rewrites_tracked_only,
             },
         )?;
         if let Some(_walk) = &out.dirwalk {

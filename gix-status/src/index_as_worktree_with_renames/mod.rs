@@ -106,7 +106,8 @@ pub(super) mod function {
             let walk_outcome = options
                 .dirwalk
                 .map(|mut dirwalk_options| {
-                    dirwalk_options.allow_untyped_untracked &= options.rewrites.is_none();
+                    dirwalk_options.allow_untyped_untracked &=
+                        options.rewrites.is_none() || options.rewrites_tracked_only;
                     gix_parallel::build_thread()
                         .name("gix_status::dirwalk".into())
                         .spawn_scoped(
@@ -224,6 +225,7 @@ pub(super) mod function {
                 &objects,
                 || options.rewrites.is_some() && interrupted(),
                 options.rewrites,
+                options.rewrites_tracked_only,
                 options.sorting,
             );
 
@@ -303,6 +305,7 @@ pub(super) mod function {
             objects,
             interrupted,
             rewrites,
+            false,
             sorting,
         )?
         else {
@@ -332,6 +335,7 @@ pub(super) mod function {
         objects: &(impl gix_object::Find + gix_object::FindHeader),
         interrupted: impl Fn() -> bool,
         rewrites: Option<gix_diff::Rewrites>,
+        rewrites_tracked_only: bool,
         sorting: Option<super::Sorting>,
     ) -> Result<ControlFlow<(), RewriteOutcome<'index, T, U>>> {
         let invalid_entry = || validation("rewrite tracking requires underlying entries, not existing rewrites");
@@ -361,6 +365,7 @@ pub(super) mod function {
         let mut tracker = gix_diff::rewrites::Tracker::<ModificationOrDirwalkEntry<'index, T, U>>::new(rewrites);
         let mut filter = resource_cache.filter.worktree_filter.clone();
         let mut attrs = resource_cache.attr_stack.clone();
+        let mut checked_paths = crate::SymlinkCheck::new(worktree.to_owned());
         let mut buf = Vec::new();
         let mut candidates = Vec::new();
         for entry in entries {
@@ -374,18 +379,65 @@ pub(super) mod function {
                     entry_index,
                     rela_path,
                     status,
-                } => (
-                    ModificationOrDirwalkEntry::Modification {
-                        entries,
-                        record: crate::index_as_worktree::Record {
-                            entry,
-                            entry_index,
-                            relative_path: rela_path,
-                            status,
-                        },
-                    },
-                    Cow::Borrowed(rela_path),
-                ),
+                } => {
+                    let record = crate::index_as_worktree::Record {
+                        entry,
+                        entry_index,
+                        relative_path: rela_path,
+                        status,
+                    };
+                    let change = if entry.flags.contains(gix_index::entry::Flags::INTENT_TO_ADD) {
+                        use crate::index_as_worktree::EntryStatus;
+                        let kind = if matches!(record.status, EntryStatus::IntentToAdd) {
+                            rewrite::intent_to_add_disk_kind(&mut checked_paths, rela_path)?
+                        } else {
+                            None
+                        };
+                        let Some(kind) = kind else {
+                            if deliver(rewrite::change_to_entry(ModificationOrDirwalkEntry::Modification {
+                                entries,
+                                record,
+                            }))
+                            .is_break()
+                            {
+                                return Ok(ControlFlow::Break(()));
+                            }
+                            continue;
+                        };
+                        ModificationOrDirwalkEntry::DirwalkEntry {
+                            id: rewrite::calculate_worktree_id(
+                                index.object_hash(),
+                                worktree,
+                                Some(kind),
+                                rela_path,
+                                &mut filter,
+                                &mut attrs,
+                                objects,
+                                &mut buf,
+                                &interrupted,
+                            )?,
+                            entry: gix_dir::Entry {
+                                rela_path: rela_path.into(),
+                                status: gix_dir::entry::Status::Untracked,
+                                property: None,
+                                disk_kind: Some(kind),
+                                index_kind: None,
+                                pathspec_match: None,
+                            },
+                            collapsed_directory_status: None,
+                            intent_to_add: Some((entries, record)),
+                        }
+                    } else {
+                        ModificationOrDirwalkEntry::Modification { entries, record }
+                    };
+                    (change, Cow::Borrowed(rela_path))
+                }
+                entry @ Entry::DirectoryContents { .. } if rewrites_tracked_only => {
+                    if deliver(entry).is_break() {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    continue;
+                }
                 Entry::DirectoryContents {
                     entry,
                     collapsed_directory_status,
@@ -406,6 +458,7 @@ pub(super) mod function {
                             )?,
                             entry,
                             collapsed_directory_status,
+                            intent_to_add: None,
                         },
                         location,
                     )
@@ -441,6 +494,7 @@ pub(super) mod function {
                                 id,
                                 entry,
                                 collapsed_directory_status,
+                                ..
                             } = dest.change
                             else {
                                 unreachable!("BUG: only possible destinations are dirwalk entries (additions)");
@@ -459,6 +513,7 @@ pub(super) mod function {
                                     id,
                                     entry,
                                     collapsed_directory_status,
+                                    ..
                                 } => RewriteSource::CopyFromDirectoryEntry {
                                     source_dirwalk_entry: entry.clone(),
                                     source_dirwalk_entry_collapsed_directory_status: *collapsed_directory_status,
@@ -620,7 +675,29 @@ pub(super) mod function {
                 id: Option<gix_hash::ObjectId>,
                 entry: gix_dir::Entry,
                 collapsed_directory_status: Option<gix_dir::entry::Status>,
+                intent_to_add: Option<(
+                    &'index [gix_index::Entry],
+                    crate::index_as_worktree::Record<'index, T, U>,
+                )>,
             },
+        }
+
+        pub(super) fn intent_to_add_disk_kind(check: &mut crate::SymlinkCheck, path: &BStr) -> Result<Option<Kind>> {
+            match check
+                .verified_path(gix_path::from_bstr(path)?.as_ref())
+                .and_then(std::fs::symlink_metadata)
+            {
+                Ok(metadata) if metadata.is_symlink() => Ok(Some(Kind::Symlink)),
+                Ok(metadata) if metadata.is_file() => Ok(Some(Kind::File)),
+                Ok(_) => Ok(None),
+                Err(err)
+                    if crate::stack::is_symlink_step_error(&err)
+                        || gix_fs::io_err::is_not_found(err.kind(), err.raw_os_error()) =>
+                {
+                    Ok(None)
+                }
+                Err(err) => Err(err).or_raise(|| message!("Could not inspect intent-to-add path {path:?}")),
+            }
         }
 
         impl<T, U> gix_diff::rewrites::tracker::Change for ModificationOrDirwalkEntry<'_, T, U>
@@ -786,7 +863,11 @@ pub(super) mod function {
             U: Clone,
         {
             match change {
-                ModificationOrDirwalkEntry::Modification { record: r, entries } => Entry::Modification {
+                ModificationOrDirwalkEntry::Modification { record: r, entries }
+                | ModificationOrDirwalkEntry::DirwalkEntry {
+                    intent_to_add: Some((entries, r)),
+                    ..
+                } => Entry::Modification {
                     entries,
                     entry: r.entry,
                     entry_index: r.entry_index,
@@ -797,6 +878,7 @@ pub(super) mod function {
                     id: _,
                     entry,
                     collapsed_directory_status,
+                    intent_to_add: None,
                 } => Entry::DirectoryContents {
                     entry,
                     collapsed_directory_status,
