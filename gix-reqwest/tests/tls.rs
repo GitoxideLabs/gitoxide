@@ -1,0 +1,134 @@
+#![cfg(all(
+    not(target_arch = "wasm32"),
+    not(feature = "rustls-no-provider"),
+    any(feature = "__rustls-aws-lc-rs", feature = "__native-tls")
+))]
+
+use std::{convert::Infallible, io, sync::Arc, time::Duration};
+
+use gix_reqwest::{Certificate, Client, ClientBuilder};
+use hyper_util::rt::TokioIo;
+use tokio::net::TcpListener;
+use tokio_rustls::{rustls, TlsAcceptor};
+
+// Test-only identity for localhost, signed by a CA that clients must trust explicitly.
+// The leaf starts in 2019 before macOS's validity-length limit and expires in 2046.
+const CERT: &[u8] = include_bytes!("support/loopback-cert.pem");
+const KEY: &[u8] = include_bytes!("support/loopback-key.pem");
+const RESPONSE: &str = "loopback TLS";
+
+fn test_ca() -> Certificate {
+    Certificate::from_pem(include_bytes!("support/loopback-ca.pem")).expect("test CA parses")
+}
+
+#[tokio::test]
+async fn tls_certs_only_requires_a_trusted_root() {
+    let body = get("localhost", Client::builder().tls_certs_only([test_ca()]))
+        .await
+        .expect("the supplied CA verifies the server certificate");
+    assert_eq!(body, RESPONSE, "the trusted TLS server responds");
+
+    let err = get("localhost", Client::builder().tls_certs_only([]))
+        .await
+        .expect_err("an empty trust store rejects the server certificate");
+    assert!(
+        err.is_connect(),
+        "expected a TLS handshake error, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn accepting_invalid_certs_allows_an_untrusted_server() {
+    let body = get(
+        "localhost",
+        Client::builder().tls_danger_accept_invalid_certs(true),
+    )
+    .await
+    .expect("the client accepts the server without trusting its CA");
+    assert_eq!(body, RESPONSE, "the untrusted TLS server responds");
+}
+
+#[cfg(feature = "__native-tls")]
+#[tokio::test]
+async fn accepting_invalid_hostnames_still_checks_certificate_trust() {
+    let client = || Client::builder().tls_backend_native();
+    let err = get("wrong-host.invalid", client().tls_certs_only([test_ca()]))
+        .await
+        .expect_err("a trusted certificate for localhost cannot verify a different hostname");
+    assert!(
+        err.is_connect(),
+        "expected a TLS handshake error, got {err:?}"
+    );
+
+    let client = || client().tls_danger_accept_invalid_hostnames(true);
+    let body = get("wrong-host.invalid", client().tls_certs_only([test_ca()]))
+        .await
+        .expect("turning off hostname verification accepts the trusted certificate");
+    assert_eq!(
+        body, RESPONSE,
+        "the TLS server responds through the mismatched hostname"
+    );
+
+    let err = get("wrong-host.invalid", client().tls_certs_only([]))
+        .await
+        .expect_err("turning off hostname verification still requires a trusted certificate");
+    assert!(
+        err.is_connect(),
+        "expected a TLS handshake error, got {err:?}"
+    );
+}
+
+async fn get(host: &str, client: ClientBuilder) -> Result<String, gix_reqwest::Error> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback TLS server");
+    let addr = listener.local_addr().expect("bound loopback address");
+    let timeout = Duration::from_secs(5);
+    let serve = async {
+        let (tcp, _) = listener.accept().await?;
+        let tls = tls_acceptor().accept(tcp).await.map_err(io::Error::other)?;
+        let service = hyper::service::service_fn(|_| async {
+            Ok::<_, Infallible>(http::Response::new(gix_reqwest::Body::from(RESPONSE)))
+        });
+        hyper::server::conn::http1::Builder::new()
+            .keep_alive(false)
+            .serve_connection(TokioIo::new(tls), service)
+            .await
+            .map_err(io::Error::other)
+    };
+    let read = async {
+        client
+            .no_proxy()
+            .resolve(host, addr)
+            .timeout(timeout)
+            .build()
+            .expect("build TLS client")
+            .get(format!("https://{host}:{}", addr.port()))
+            .send()
+            .await?
+            .text()
+            .await
+    };
+    let (text, served) = tokio::join!(read, tokio::time::timeout(timeout, serve));
+    let served = served.expect("the client reaches the loopback TLS server");
+    if text.is_ok() {
+        served.expect("the TLS server responds successfully");
+    }
+    text
+}
+
+fn tls_acceptor() -> TlsAcceptor {
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+
+    let cert = CertificateDer::from_pem_slice(CERT).expect("test certificate parses");
+    let key = PrivateKeyDer::from_pem_slice(KEY).expect("test key parses");
+    // Schannel's PKCS#8 import uses key containers shared by parallel test processes.
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions supported")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .expect("test identity is valid");
+    TlsAcceptor::from(Arc::new(config))
+}

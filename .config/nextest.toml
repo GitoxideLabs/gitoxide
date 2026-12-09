@@ -82,11 +82,6 @@ test-group = 'pack-fixtures'
 filter = 'package(gix-fsmonitor) | package(gix-fsmonitor-daemon)'
 slow-timeout = { period = '30s', terminate-after = 4 }
 
-[[profile.default.overrides]]
-# Live BadSSL endpoints can reset or time out during a CI run.
-filter = 'package(=gix-reqwest) & binary(=badssl)'
-retries = { backoff = 'fixed', count = 2, delay = '1s' }
-
 # `cargo nextest run --profile with-xml` inherits defaults and adds a JUnit report.
 [profile.with-xml.junit]
 path = "junit.xml"
