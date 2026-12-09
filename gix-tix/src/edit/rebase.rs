@@ -1158,6 +1158,7 @@ fn perform_inner(
     }
     if !inserted && !below && !repeat && !checkout_path.is_empty() {
         let checkout = checkout.expect("a non-empty checkout path has a checkout");
+        let metadata_edit_scope = metadata_only.then(|| affected.iter().copied().collect::<HashSet<_>>());
         let review_boundary =
             (root == Some(checkout) && replacement.as_ref().is_some_and(super::review::is_review)).then_some(checkout);
         let scan_from = if pending_checkout == PendingCheckout::FinalizeEditedHead
@@ -1170,7 +1171,9 @@ fn perform_inner(
         };
         for id in scan_from {
             reject_pending_checkout_path(&repo, id, review_boundary, |id| {
-                graph.is_in_edit_scope(id) && !frozen_parents.contains(&id)
+                graph.is_in_edit_scope(id)
+                    && !frozen_parents.contains(&id)
+                    && metadata_edit_scope.as_ref().is_none_or(|scope| scope.contains(&id))
             })?;
         }
     }

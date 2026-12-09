@@ -1436,7 +1436,7 @@ mod tests {
     }
 
     #[test]
-    fn head_edits_ignore_pending_history_below_the_hidden_base() -> gix_testtools::Result {
+    fn head_edits_ignore_pending_history_outside_their_scope() -> gix_error::TestResult {
         let fixture = gix_testtools::scripted_fixture_writable("rebase_edit.sh")?;
         let repository = crate::test_repository::open(fixture.path())?;
         let old_tip = repository.head_id()?.detach();
@@ -1516,9 +1516,36 @@ mod tests {
             Some(boundary),
             "the index amend keeps the hidden base"
         );
+
+        let change_id = crate::change_id::for_commit(&repository, amended)?;
+        let (graph, target_commit_id) = relocate_after_editor(&repository, &[], &[], change_id)?;
+        assert!(
+            graph.is_in_edit_scope(pending),
+            "the full history shows the pending ancestor"
+        );
+        let (_, document) = document(&repository, target_commit_id)?;
+        let edited = document.replacen(b"\nreworded head\n", b"\nreworded in the full view\n", 1);
+        let outcome = apply(repository.clone(), &graph, target_commit_id, &edited)?;
+        let rewritten_commit_id = outcome.commit.expect("the full history view allows rewording HEAD");
+        let rewritten = repository.find_commit(rewritten_commit_id)?.decode()?.into_owned()?;
+        assert_eq!(
+            rewritten.message, "reworded in the full view\n",
+            "HEAD has the edited message"
+        );
+        assert_eq!(
+            rewritten.parents.as_slice(),
+            [boundary],
+            "reword keeps the original ancestry"
+        );
+        assert_eq!(
+            rewritten.tree,
+            repository.find_commit(amended)?.tree_id()?,
+            "reword keeps the tree"
+        );
+        assert!(!rebase::is_pending(&rewritten), "HEAD remains final");
         assert!(
             rebase::is_pending(&repository.find_commit(pending)?.decode()?.into_owned()?),
-            "pending history below the hidden base is unrelated"
+            "the older pending commit was never replayed"
         );
         Ok(())
     }
