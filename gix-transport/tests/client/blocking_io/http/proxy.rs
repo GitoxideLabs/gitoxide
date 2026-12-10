@@ -538,6 +538,30 @@ fn curl_proxy_auth_method_missing_from_libcurl_is_tolerated() -> gix_testtools::
     Ok(())
 }
 
+/// Like Git, map `negotiate` to `CURLAUTH_GSSNEGOTIATE`, so it never answers a Digest-only proxy challenge.
+#[cfg(feature = "http-client-curl")]
+#[test]
+fn curl_negotiate_proxy_auth_does_not_answer_digest() -> gix_testtools::TestResult {
+    use http::options::ProxyAuthMethod;
+
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let _env = proxy_environment();
+    for (method, expect_digest) in [(ProxyAuthMethod::Digest, true), (ProxyAuthMethod::Negotiate, false)] {
+        let headers =
+            curl_proxy_authorization_headers(method, "Digest realm=\"proxy\", nonce=\"nonce\", qop=\"auth\"")?;
+        assert_eq!(
+            headers
+                .iter()
+                .any(|line| line.to_ascii_lowercase().starts_with("proxy-authorization: digest")),
+            expect_digest,
+            "`digest` answers a Digest challenge and `negotiate` does not: method={method:?}, headers={headers:?}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn proxy_authentication_survives_http_redirects_without_leaking_to_bypassed_origins() -> gix_testtools::Result {
     if gix_testtools::run_in_isolated_process()? {

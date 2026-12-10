@@ -571,7 +571,7 @@ pub fn new() -> Worker {
                         .aws_sigv4(true),
                     ProxyAuthMethod::Basic => auth.basic(true),
                     ProxyAuthMethod::Digest => auth.digest(true),
-                    ProxyAuthMethod::Negotiate => auth.digest_ie(true),
+                    ProxyAuthMethod::Negotiate => auth.gssnegotiate(true),
                     ProxyAuthMethod::Ntlm => auth.ntlm(true),
                 };
                 // This can fail if `libcurl` lacks the method. Then allow none, so requests that use no proxy
