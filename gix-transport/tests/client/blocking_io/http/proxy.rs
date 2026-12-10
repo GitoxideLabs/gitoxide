@@ -499,6 +499,11 @@ fn curl_proxy_authorization_headers(
     }
     std::net::TcpStream::connect(address)?.write_all(b"DONE\r\n\r\n")?;
     let lines = proxy.join().expect("recording proxy must not panic")?;
+    assert_eq!(
+        lines.first(),
+        Some(&format!("GET {url} HTTP/1.1")),
+        "the recording proxy must see the GET for {method:?}"
+    );
     Ok(lines
         .into_iter()
         .filter(|line| line.to_ascii_lowercase().starts_with("proxy-authorization:"))
