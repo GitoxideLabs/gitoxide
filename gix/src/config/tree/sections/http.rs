@@ -54,8 +54,8 @@ impl Http {
     /// The `http.schannelCheckRevoke` key.
     pub const SCHANNEL_CHECK_REVOKE: keys::Boolean =
         keys::Boolean::new_boolean("schannelCheckRevoke", &config::Tree::HTTP).with_deviation(
-            "applies regardless of `http.sslBackend`, whereas `git` uses it only with \
-             `http.sslBackend=schannel`. This keeps `cargo`'s `http.check-revoke` working",
+            "the curl transport forwards this setting regardless of `http.sslBackend`. \
+             `git` uses it only with `http.sslBackend=schannel`. This keeps `cargo`'s `http.check-revoke` working",
         );
 }
 
