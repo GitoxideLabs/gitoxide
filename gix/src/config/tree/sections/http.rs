@@ -44,7 +44,7 @@ impl Http {
     /// The `http.schannelUseSSLCAInfo` key.
     pub const SCHANNEL_USE_SSL_CA_INFO: keys::Boolean =
         keys::Boolean::new_boolean("schannelUseSSLCAInfo", &config::Tree::HTTP).with_deviation(
-            "only `false` has an effect, dropping `http.sslCAInfo` whatever `http.sslBackend` says; \
+            "only `false` has an effect, dropping `http.sslCAInfo` regardless of `http.sslBackend`; \
              `git` uses it only with `http.sslBackend=schannel`, where it defaults to false. \
              This keeps a CA bundle set by an embedder like `cargo` in effect",
         );
@@ -54,7 +54,7 @@ impl Http {
     /// The `http.schannelCheckRevoke` key.
     pub const SCHANNEL_CHECK_REVOKE: keys::Boolean =
         keys::Boolean::new_boolean("schannelCheckRevoke", &config::Tree::HTTP).with_deviation(
-            "used whatever `http.sslBackend` says, whereas `git` uses it only with \
+            "applies regardless of `http.sslBackend`, whereas `git` uses it only with \
              `http.sslBackend=schannel`. This keeps `cargo`'s `http.check-revoke` working",
         );
 }
