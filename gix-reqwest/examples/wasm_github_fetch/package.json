@@ -4,11 +4,11 @@
         "serve": "webpack-dev-server"
     },
     "devDependencies": {
-        "@wasm-tool/wasm-pack-plugin": "1.0.1",
+        "@wasm-tool/wasm-pack-plugin": "1.7.0",
         "text-encoding": "^0.7.0",
         "html-webpack-plugin": "^5.6.8",
         "webpack": "^5.113.0",
-        "webpack-cli": "^3.3.12",
+        "webpack-cli": "^7.3.3",
         "webpack-dev-server": "^6.2.1"
     }
 }
