@@ -255,8 +255,7 @@ jobs:
           RUSTFLAGS: --cfg reqwest_unstable
         run: |
           task_dir=$(mktemp -d "$RUNNER_TEMP/gix-reqwest-minimum.XXXXXX")
-          # Packaging replaces `{ version, path }` dependencies with their registry versions,
-          # so the versions they require must already be on crates.io.
+          # Packaging omits the path-only gix-error dev-dependency used by the workspace test.
           cargo +nightly package --no-verify -p gix-reqwest --target-dir "$task_dir"
           tar -xzf "$task_dir"/package/gix-reqwest-*.crate -C "$task_dir"
           cd "$task_dir"/gix-reqwest-*/
@@ -280,8 +279,7 @@ jobs:
           CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
         run: |
           task_dir=$(mktemp -d "$RUNNER_TEMP/gix-reqwest-msrv.XXXXXX")
-          # Packaging replaces `{ version, path }` dependencies with their registry versions,
-          # so the versions they require must already be on crates.io.
+          # Packaging omits the path-only gix-error dev-dependency used by the workspace test.
           cargo +stable package --no-verify -p gix-reqwest --target-dir "$task_dir"
           tar -xzf "$task_dir"/package/gix-reqwest-*.crate -C "$task_dir"
           cd "$task_dir"/gix-reqwest-*/
