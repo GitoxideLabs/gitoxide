@@ -141,7 +141,7 @@ pub mod create_or_update {
         /// Append a reflog entry. Filesystem failures include [metadata](gix_error::Error::metadata()) `path` (native
         /// path), the affected file or directory.
         /// A missing identity is reported as [`MissingCommitter`] only when a log entry must actually be written.
-        pub(crate) fn reflog_create_or_append(
+        pub fn reflog_create_or_append(
             &self,
             name: &FullNameRef,
             previous_oid: Option<ObjectId>,

@@ -44,8 +44,9 @@ today's code and goals.
     * [x] blob and tree diffing - mainly `gix-diff` and `gix`
     * [x] `merge-base`, revision parsing and commit description
     * [x] worktree streaming, archive creation and low-level checkout
+    * [x] `reset` (soft/mixed/hard) - `Repository::reset()` in `gix`, without pathspec support and ignoring sparse checkout
 * **common workflows that still need plumbing across crates**
-    * [ ] `checkout`, `switch`, `restore` and `reset` - mainly `gix`, `gix-worktree-state`, `gix-index`, `gix-filter`, `gix-hook`
+    * [ ] `checkout`, `switch` and `restore` - mainly `gix`, `gix-worktree-state`, `gix-index`, `gix-filter`, `gix-hook`
     * [ ] `merge`, `cherry-pick` and `revert` - mainly `gix`, `gix-merge`, `gix-cherry-pick`, `gix-sequencer`, `gix-rerere`, `gix-hook`
     * [ ] `rebase` - mainly `gix-rebase`, `gix-sequencer`, `gix-merge`, `gix-apply`, `gix-rerere`, `gix-hook`, `gix`
     * [ ] `bisect` - mainly `gix-bisect`, `gix-sequencer`, `gix-revision`, `gix-revwalk`, `gix-traverse`, `gix`
@@ -68,7 +69,8 @@ The top-level crate that acts as hub to all functionality provided by the `gix-*
 * [ ] strict object creation (validate objects referenced by newly created objects exist)
 * [ ] strict hash verification (validate that objects actually have the hashes they claim to have)
 * **workflow composition**
-    * [ ] checkout, switch, restore and reset orchestration over refs, index and worktree mutation
+    * [x] reset orchestration (soft/mixed/hard) over refs, index and worktree mutation
+    * [ ] checkout, switch and restore orchestration over refs, index and worktree mutation
     * [ ] merge workflow orchestration
         * [ ] persist and resume conflicted merges with [`MERGE_HEAD`](https://git-scm.com/docs/gitrepository-layout), [`MERGE_MSG`](https://git-scm.com/docs/git-merge) and [`MERGE_MODE`](https://github.com/git/git/blob/ce74208c2fa13943fffa58f168ac27a76d0eb789/path.c#L1585) compatible state
     * [ ] rebase workflow orchestration

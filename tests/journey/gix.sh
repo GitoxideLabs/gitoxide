@@ -278,6 +278,67 @@ title "gix (with repository)"
     )
   )
 
+  title "gix reset"
+  (with "a repository with commits and changes"
+    snapshot="$snapshot/reset"
+    (sandbox
+      git init -q
+      git config user.email author@example.com
+      git config user.name author
+      echo one >file
+      git add file
+      git commit -q -m "first commit"
+      echo two >file
+      git add file
+      git commit -q -m "second commit"
+      echo three >file
+      git add file
+      echo four >file
+      touch untracked
+
+      it "resets the index to the target commit without touching the worktree (mixed)" && {
+        expect_run $SUCCESSFULLY "$exe_plumbing" --no-verbose reset HEAD~1
+        expect_equals "$(cat file)" "four"
+        expect_run $SUCCESSFULLY "$exe_plumbing" --no-verbose is-changed
+        expect_exists .git/ORIG_HEAD
+      }
+      it "resets index and worktree to the target commit (hard)" && {
+        expect_run $SUCCESSFULLY "$exe_plumbing" --no-verbose reset --mode hard HEAD
+        expect_equals "$(cat file)" "one"
+        expect_run $SUCCESSFULLY "$exe_plumbing" --no-verbose is-clean
+        expect_run $SUCCESSFULLY test -e untracked
+      }
+      it "moves HEAD only, keeping index and worktree (soft)" && {
+        echo three >file
+        git add file
+        git commit -q -m "third commit"
+        echo four >file
+        git add file
+        expect_run $SUCCESSFULLY "$exe_plumbing" --no-verbose reset --mode soft HEAD~1
+        expect_run $SUCCESSFULLY "$exe_plumbing" --no-verbose is-changed
+        expect_equals "$(cat file)" "four"
+      }
+      it "refuses a soft reset in the middle of a merge" && {
+        git commit -q -am "third commit" || true
+        git checkout -q -b side HEAD~1
+        echo other >file
+        git commit -q -am "side commit"
+        git checkout -q -
+        echo main >file
+        git commit -q -am "main commit"
+        git merge side >/dev/null 2>&1 || true
+        expect_run $WITH_FAILURE "$exe_plumbing" --no-verbose reset --mode soft HEAD
+      }
+      it "clears merge state with a hard reset" && {
+        expect_run $SUCCESSFULLY "$exe_plumbing" --no-verbose reset --mode hard HEAD
+        expect_run $WITH_FAILURE test -e .git/MERGE_HEAD
+        expect_run $WITH_FAILURE test -e .git/MERGE_MSG
+        expect_run $WITH_FAILURE test -e .git/AUTO_MERGE
+        expect_run $SUCCESSFULLY "$exe_plumbing" --no-verbose is-clean
+      }
+    )
+  )
+
   title "gix exclude"
   (with "the 'query' sub-command"
     snapshot="$snapshot/exclude/query"

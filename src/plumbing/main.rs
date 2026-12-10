@@ -249,6 +249,23 @@ pub fn main() -> Result<()> {
                 core::repository::merge_base(repository(Mode::Lenient)?, first, others, out, format)
             })
         }
+        Subcommands::Reset(crate::plumbing::options::reset::Platform { revspec, mode }) => {
+            prepare_and_run("reset", verbose, None, move |_progress, _out, err| {
+                core::repository::reset(
+                    repository(Mode::Lenient)?,
+                    err,
+                    core::repository::reset::Options {
+                        revspec,
+                        mode: match mode {
+                            crate::plumbing::options::reset::Mode::Soft => gix::repository::reset::Mode::Soft,
+                            crate::plumbing::options::reset::Mode::Mixed => gix::repository::reset::Mode::Mixed,
+                            crate::plumbing::options::reset::Mode::Hard => gix::repository::reset::Mode::Hard,
+                        },
+                    },
+                )
+            })
+        }
+
         Subcommands::Diff(crate::plumbing::options::diff::Platform { cmd }) => match cmd {
             crate::plumbing::options::diff::SubCommands::Tree {
                 old_treeish,

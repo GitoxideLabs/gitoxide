@@ -31,6 +31,11 @@ This file is for tracking features that are less well implemented or less powerf
 ### gix
 
 * Object replacements are read once upon opening the repository from their refs and changes to these won't be picked up.
+* **`Repository::reset()` in `Hard` mode checks out the entire target tree, not only changed files**
+    * This is correct, but needlessly slow on large worktrees. A remedy is to compute the set of changed entries
+      relative to the previous index and to only check those out.
+* **`Repository::reset()` doesn't support pathspecs and ignores sparse checkout patterns**
+    * The whole tree is always reset, which restores files that a sparse checkout would omit.
 
 ### gix-url
 
