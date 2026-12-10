@@ -103,7 +103,7 @@ fn ca_bundle_verifies_the_server_and_key_exchange_is_post_quantum() -> TestResul
 }
 
 #[test]
-fn without_ca_bundle_the_platform_store_verifies_the_server() -> TestResult {
+fn without_ca_bundle_the_platform_store_rejects_an_untrusted_server() -> TestResult {
     let (url, server) = serve_once()?;
     let mut client = http::connect::<http::curl::Curl>(url.as_str().try_into()?, Protocol::V2, false);
 
@@ -121,7 +121,7 @@ fn without_ca_bundle_the_platform_store_verifies_the_server() -> TestResult {
 }
 
 #[test]
-fn the_platform_store_verifies_https_proxies_even_with_ca_bundle() -> TestResult {
+fn the_platform_store_rejects_an_untrusted_https_proxy_even_with_a_ca_bundle() -> TestResult {
     let (proxy_url, proxy) = serve_once()?;
     let mut client = http::connect::<http::curl::Curl>("http://example.invalid/repo".try_into()?, Protocol::V2, false);
     client.configure(&http::Options {
