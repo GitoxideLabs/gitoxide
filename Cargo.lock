@@ -2682,6 +2682,7 @@ dependencies = [
  "futures-channel",
  "futures-core",
  "futures-util",
+ "gix-error",
  "h2",
  "h3",
  "h3-quinn",
