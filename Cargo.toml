@@ -56,9 +56,12 @@ max = [
     "http-client-curl-openssl",
 ]
 
+# For maintainers: `max-pure` exists to build without other languages' toolchains or libraries, so don't add dependencies
+# that compile code in other languages, and remove `aws-lc-sys` when that becomes possible. `tests/it/qa/pure-rust.sh` checks for such dependencies.
 ## Like `max`, but only Rust is allowed.
 ##
-## This is the most compatible build as it won't need a C compiler or C toolchains to build. Thanks to zlib-rs, you don't have to trade off between compatibility and performance.
+## This is meant to be the most compatible build, needing no toolchain or libraries for other languages. Thanks to zlib-rs, you don't have to trade off between compatibility and performance.
+## Currently, `aws-lc-sys`, which `rustls` uses for cryptography, compiles C, so building `max-pure` also needs a C compiler.
 ##
 ## This uses Rust's HTTP implementation, which supports only Basic authentication with HTTP and HTTPS proxies.
 ## Its TLS library, `rustls`, offers hybrid post-quantum key exchange (`X25519MLKEM768`) first.
