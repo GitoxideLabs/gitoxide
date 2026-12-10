@@ -254,9 +254,12 @@ jobs:
         env:
           RUSTFLAGS: --cfg reqwest_unstable
         run: |
-          task_source=$(mktemp -d "$RUNNER_TEMP/gix-reqwest-minimum.XXXXXX")
-          cp -R gix-reqwest/. "$task_source/"
-          cd "$task_source"
+          task_dir=$(mktemp -d "$RUNNER_TEMP/gix-reqwest-minimum.XXXXXX")
+          # Packaging replaces `{ version, path }` dependencies with their registry versions,
+          # so the versions they require must already be on crates.io.
+          cargo +nightly package --no-verify -p gix-reqwest --target-dir "$task_dir"
+          tar -xzf "$task_dir"/package/gix-reqwest-*.crate -C "$task_dir"
+          cd "$task_dir"/gix-reqwest-*/
           cargo +nightly update -Z minimal-versions
           # Upstream's hickory-proto dependency needs this prefix-trie minimum.
           cargo +nightly update -p prefix-trie --precise 0.8.4
@@ -276,9 +279,12 @@ jobs:
         env:
           CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
         run: |
-          task_source=$(mktemp -d "$RUNNER_TEMP/gix-reqwest-msrv.XXXXXX")
-          cp -R gix-reqwest/. "$task_source/"
-          cd "$task_source"
+          task_dir=$(mktemp -d "$RUNNER_TEMP/gix-reqwest-msrv.XXXXXX")
+          # Packaging replaces `{ version, path }` dependencies with their registry versions,
+          # so the versions they require must already be on crates.io.
+          cargo +stable package --no-verify -p gix-reqwest --target-dir "$task_dir"
+          tar -xzf "$task_dir"/package/gix-reqwest-*.crate -C "$task_dir"
+          cd "$task_dir"/gix-reqwest-*/
           cargo +stable update
           rust_version=$(cargo +stable metadata --no-deps --format-version 1 | jq -r '.packages[0].rust_version')
           rustup toolchain install "$rust_version" --profile minimal
