@@ -459,6 +459,85 @@ fn basic_proxy_credentials_do_not_authenticate_the_origin() -> gix_testtools::Re
     Ok(())
 }
 
+/// Request with proxy credentials through a proxy that answers every request with `407` and `challenge`,
+/// and return the `Proxy-Authorization` headers it received.
+#[cfg(feature = "http-client-curl")]
+fn curl_proxy_authorization_headers(
+    method: http::options::ProxyAuthMethod,
+    challenge: &'static str,
+) -> gix_testtools::TestResult<Vec<String>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let proxy = std::thread::spawn(move || -> io::Result<Vec<String>> {
+        let mut lines = Vec::new();
+        loop {
+            let mut reader = io::BufReader::new(accept(listener.try_clone()?)?);
+            let request = read_request_lines(&mut reader);
+            if request.first().is_some_and(|line| line == "DONE") {
+                return Ok(lines);
+            }
+            lines.extend(request);
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: {challenge}\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            )?;
+        }
+    });
+    let mut remote = http::curl::Curl::default();
+    remote.configure(&http::Options {
+        proxy: Some(format!("http://user:secret@{address}")),
+        proxy_auth_method: method,
+        ..Default::default()
+    })?;
+    let url = "http://git.invalid/repo";
+    // Errors are expected, as the proxy rejects every request.
+    // Each 407 queues an error in `response.headers`, so read it to EOF to let curl finish all attempts.
+    if let Ok(mut response) = remote.get(url, url, ["Accept: */*"]) {
+        while !matches!(response.headers.read(&mut [0; 64]), Ok(0)) {}
+        io::copy(&mut response.body, &mut io::sink()).ok();
+    }
+    std::net::TcpStream::connect(address)?.write_all(b"DONE\r\n\r\n")?;
+    let lines = proxy.join().expect("recording proxy must not panic")?;
+    Ok(lines
+        .into_iter()
+        .filter(|line| line.to_ascii_lowercase().starts_with("proxy-authorization:"))
+        .collect())
+}
+
+/// Keep direct requests working when `libcurl` rejects the configured
+/// proxy auth method. Avoid a Basic fallback because it could send a
+/// password using a method the user did not select.
+#[cfg(feature = "http-client-curl")]
+#[test]
+fn curl_proxy_auth_method_missing_from_libcurl_is_tolerated() -> gix_testtools::TestResult {
+    use http::options::ProxyAuthMethod;
+
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let _env = proxy_environment();
+    for method in [ProxyAuthMethod::Negotiate, ProxyAuthMethod::Ntlm] {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}/repo", listener.local_addr()?);
+        let mut remote = http::curl::Curl::default();
+        remote.configure(&http::Options {
+            proxy_auth_method: method,
+            ..Default::default()
+        })?;
+        request(&mut remote, &url, listener, false)?;
+
+        let headers = curl_proxy_authorization_headers(method, "Basic realm=\"proxy\"")?;
+        assert!(
+            !headers
+                .iter()
+                .any(|line| line.to_ascii_lowercase().starts_with("proxy-authorization: basic")),
+            "a Basic challenge must not get Basic credentials: method={method:?}, headers={headers:?}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn proxy_authentication_survives_http_redirects_without_leaking_to_bypassed_origins() -> gix_testtools::Result {
     if gix_testtools::run_in_isolated_process()? {

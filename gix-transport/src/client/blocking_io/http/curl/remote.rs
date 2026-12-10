@@ -574,7 +574,11 @@ pub fn new() -> Worker {
                     ProxyAuthMethod::Negotiate => auth.digest_ie(true),
                     ProxyAuthMethod::Ntlm => auth.ntlm(true),
                 };
-                curl!(handle.proxy_auth(&auth));
+                // This can fail if `libcurl` lacks the method. Then allow none, so requests that use no proxy
+                // still work. Git ignores the failure and keeps `libcurl`'s default, Basic.
+                if handle.proxy_auth(&auth).is_err() {
+                    curl!(handle.proxy_auth(&Auth::new()));
+                }
             }
             curl!(handle.tcp_keepalive(true));
 
