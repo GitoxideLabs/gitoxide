@@ -21,6 +21,21 @@ pub(super) struct Snapshot {
 /// Keep complete records, including mount IDs, so replacement by another mount of the same
 /// filesystem still invalidates a fence. Unknown filesystems cannot certify native delivery.
 pub(super) fn snapshot(watches: &BTreeMap<PathBuf, bool>) -> Result<Snapshot> {
+    let data = read()?;
+    from_bytes(&data, watches).or_raise(|| message("could not parse mount table for filesystem notification coverage"))
+}
+
+pub(in crate::backend) fn is_virtiofs(path: &Path) -> bool {
+    let Ok(path) = path.canonicalize() else { return false };
+    let Ok(data) = read() else { return false };
+    data.split(|byte| *byte == b'\n')
+        .filter_map(|record| parse_record(record).ok())
+        .filter(|(mount, _)| path.starts_with(mount))
+        .max_by_key(|(mount, _)| mount.as_os_str().len())
+        .is_some_and(|(_, filesystem)| matches!(filesystem, b"virtiofs" | b"fuse.virtiofs"))
+}
+
+fn read() -> Result<Vec<u8>> {
     let mut data = Vec::new();
     const MAX_BYTES: u64 = 8 * 1024 * 1024;
     std::fs::File::open("/proc/self/mountinfo")
@@ -29,7 +44,7 @@ pub(super) fn snapshot(watches: &BTreeMap<PathBuf, bool>) -> Result<Snapshot> {
     if data.len() as u64 > MAX_BYTES {
         return Err(allocation_limit("mount table exceeds the certification budget").raise());
     }
-    from_bytes(&data, watches).or_raise(|| message("could not parse mount table for filesystem notification coverage"))
+    Ok(data)
 }
 
 fn from_bytes(data: &[u8], watches: &BTreeMap<PathBuf, bool>) -> io::Result<Snapshot> {

@@ -113,8 +113,9 @@ against each client's own index and configuration. Administrative files are
 excluded from replies. Pathnames retain native Unix bytes and follow the
 repository's Unicode composition configuration.
 
-The journal is bounded to 16,384 changes, 16 MiB, and five minutes. Overflow,
-expired or malformed tokens, daemon restarts, reported event loss, unknown paths,
+The journal retains changes for the daemon's lifetime within a 16,384-change
+and 16 MiB budget. Overflow, tokens outside retained history, malformed tokens,
+daemon restarts, reported event loss, unknown paths,
 and incomplete synchronization require full verification. Native synchronization
 has a one-second deadline; each IPC exchange has a five-second deadline. Failed
 registration is retried while idle. Removing or replacing a repository root or

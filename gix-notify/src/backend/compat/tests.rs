@@ -1,6 +1,8 @@
 use super::*;
 use notify::event::{AccessKind, AccessMode, ModifyKind, RenameMode};
 
+use crate::{Event, PathKind};
+
 #[cfg(any(
     target_os = "freebsd",
     target_os = "openbsd",

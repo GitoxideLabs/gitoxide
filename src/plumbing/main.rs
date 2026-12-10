@@ -126,6 +126,7 @@ pub fn main() -> Result<()> {
                 max_bytes: command.max_bytes.get(),
                 root_check_interval: (command.root_check_ms != 0)
                     .then(|| std::time::Duration::from_millis(command.root_check_ms)),
+                ..Default::default()
             },
             gix::notify::plumbing::Budget {
                 max_events: command.batch_events.get(),
@@ -365,13 +366,16 @@ pub fn main() -> Result<()> {
             untracked,
             ahead_behind,
             format: status_format,
+            nul,
+            branch,
+            show_stash,
             statistics,
             submodules,
             no_write,
             pathspec,
             index_worktree_renames,
-        }) => prepare_and_run("status", auto_verbose, None, move |progress, out, err| {
-            use crate::plumbing::options::status::Submodules;
+        }) => prepare_and_run("status", verbose, None, move |progress, out, err| {
+            use crate::plumbing::options::status::{Format, Submodules};
             core::repository::status::show(
                 repository(Mode::Lenient)?,
                 pathspec,
@@ -380,14 +384,14 @@ pub fn main() -> Result<()> {
                 progress,
                 core::repository::status::Options {
                     skip_ignored_directory_checks,
-                    format: match status_format.unwrap_or_default() {
-                        crate::plumbing::options::status::Format::Simplified => {
-                            core::repository::status::Format::Simplified
-                        }
-                        crate::plumbing::options::status::Format::PorcelainV2 => {
-                            core::repository::status::Format::PorcelainV2
-                        }
+                    stdout_is_terminal: std::io::stdout().is_terminal(),
+                    format: match status_format.unwrap_or(if nul { Format::PorcelainV2 } else { Format::Pretty }) {
+                        Format::Pretty => core::repository::status::Format::Pretty,
+                        Format::PorcelainV2 => core::repository::status::Format::PorcelainV2,
                     },
+                    nul,
+                    branch,
+                    show_stash,
                     ignored: ignored.map(|ignored| match ignored.unwrap_or_default() {
                         crate::plumbing::options::status::Ignored::Matching => {
                             core::repository::status::Ignored::Matching
@@ -1496,6 +1500,7 @@ mod tests {
 
         for arguments in [
             vec!["gix", "notify"],
+            vec!["gix", "watch", "--worktree-coverage", "exclude-ignored-files"],
             vec![
                 "gix",
                 "notify",
@@ -1558,6 +1563,10 @@ mod tests {
             "repo/.git/worktrees/one",
             "--worktree-filter",
             "repo/.git/worktrees/two",
+            "--checkout-filter",
+            "repo/.git",
+            "--checkout-filter",
+            "repo/.git/worktrees/two",
             "--additional-path",
             "application/state",
             "--additional-path",
@@ -1570,7 +1579,12 @@ mod tests {
         assert_eq!(
             options.worktree_filter,
             Some(vec!["repo/.git/worktrees/one".into(), "repo/.git/worktrees/two".into()]),
-            "private Git directories filter native coverage"
+            "the worktree filter limits subscriptions to additional worktrees"
+        );
+        assert_eq!(
+            options.checkout_filter,
+            Some(vec!["repo/.git".into(), "repo/.git/worktrees/two".into()]),
+            "the checkout filter selects native file watches independently of subscriptions"
         );
         assert_eq!(
             options
@@ -1603,6 +1617,49 @@ mod tests {
         assert!(
             Args::try_parse_from(["gix", "watch", "--worktree-filter", "repo/.git/worktrees/one"]).is_err(),
             "worktree filtering requires linked-worktree coverage"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn watch_checkout_filter_works_without_all_worktrees_but_requires_coverage() -> gix::error::TestResult {
+        use clap::Parser;
+
+        for (arguments, expected) in [
+            (vec!["gix", "watch"], None),
+            (
+                vec!["gix", "watch", "--checkout-filter", ".git"],
+                Some(vec![".git".into()]),
+            ),
+        ] {
+            let Subcommands::Watch(platform) = Args::try_parse_from(arguments)?.cmd else {
+                panic!("watch arguments select the repository monitor")
+            };
+            let (options, _) = platform.into_options()?;
+            assert_eq!(
+                options.checkout_filter, expected,
+                "checkout filtering is opt-in and can select the primary checkout alone"
+            );
+        }
+
+        let Subcommands::Watch(platform) = Args::try_parse_from([
+            "gix",
+            "watch",
+            "--checkout-filter",
+            ".git",
+            "--worktree-coverage",
+            "none",
+        ])?
+        .cmd
+        else {
+            panic!("watch arguments select the repository monitor")
+        };
+        let err = platform
+            .into_options()
+            .expect_err("checkout filtering cannot be used when coverage is disabled");
+        assert!(
+            err.to_string().contains("--checkout-filter requires worktree coverage"),
+            "the error explains why the filter cannot be applied: {err}"
         );
         Ok(())
     }
