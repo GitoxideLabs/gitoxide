@@ -172,7 +172,11 @@ mod object;
 mod pathspec;
 mod reference;
 mod remote;
+/// Reset operations, moving `HEAD` and optionally updating index and worktree.
+#[cfg(feature = "worktree-mutation")]
+pub mod reset;
 mod revision;
+
 mod shallow;
 mod state;
 #[cfg(feature = "attributes")]

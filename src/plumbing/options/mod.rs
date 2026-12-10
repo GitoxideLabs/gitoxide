@@ -186,6 +186,9 @@ pub enum Subcommands {
     Corpus(corpus::Platform),
     MergeBase(merge_base::Command),
     Merge(merge::Platform),
+    /// Reset `HEAD` to a revision, optionally updating index and worktree.
+    Reset(reset::Platform),
+
     /// Print Git installation paths and the selected repository's trust level, when available.
     Env,
     /// Open paths in the editor selected by Git's precedence rules.
@@ -1079,6 +1082,31 @@ pub mod fetch {
                 Shallow::default()
             }
         }
+    }
+}
+
+///
+pub mod reset {
+    #[derive(Debug, Clone, clap::Parser)]
+    pub struct Platform {
+        /// The revision to reset to, defaulting to `HEAD`.
+        #[clap(default_value = "HEAD")]
+        pub revspec: String,
+
+        /// How to treat the index and the worktree during the reset, defaulting to 'mixed'.
+        #[clap(long, value_enum, default_value_t = Mode::default())]
+        pub mode: Mode,
+    }
+
+    #[derive(Debug, Copy, Clone, Default, PartialEq, Eq, clap::ValueEnum)]
+    pub enum Mode {
+        /// Only move `HEAD`, leaving index and worktree untouched.
+        Soft,
+        /// Move `HEAD` and rebuild the index from the target tree.
+        #[default]
+        Mixed,
+        /// Move `HEAD`, rebuild the index and update the worktree to match.
+        Hard,
     }
 }
 
