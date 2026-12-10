@@ -499,7 +499,7 @@ pub fn new() -> Worker {
             }
 
             let mut proxy_auth_action = None;
-            if let Some(mut proxy) = proxy {
+            let proxy_type = if let Some(mut proxy) = proxy {
                 let proxy_authenticate = proxy_authenticate.filter(|_| !proxy.is_empty());
                 if proxy_authenticate.is_some() {
                     if !proxy.contains("://") {
@@ -544,11 +544,13 @@ pub fn new() -> Worker {
                     }
                     proxy_auth_action = Some((creds.next, authenticate));
                 }
+                Some(proxy_type)
             } else {
                 let scheme = effective_url.split_once("://").map_or("", |(scheme, _)| scheme);
                 // Set the proxy even when empty so curl does not consult the environment.
                 curl!(handle.proxy(proxy_fallback.for_scheme(scheme).unwrap_or_default()));
-            }
+                None
+            };
             // Likewise, an empty bypass list must override any environment settings.
             let no_proxy = no_proxy.or(proxy_fallback.no_proxy).unwrap_or_default();
             curl!(handle.noproxy(&no_proxy));
@@ -578,6 +580,10 @@ pub fn new() -> Worker {
                 // still work. Git ignores the failure and keeps `libcurl`'s default, Basic.
                 if handle.proxy_auth(&auth).is_err() {
                     curl!(handle.proxy_auth(&Auth::new()));
+                    if matches!(proxy_type, Some(curl::easy::ProxyType::Http)) {
+                        // No HTTP proxy credentials will be used. SOCKS authentication is separate.
+                        proxy_auth_action = None;
+                    }
                 }
             }
             curl!(handle.tcp_keepalive(true));

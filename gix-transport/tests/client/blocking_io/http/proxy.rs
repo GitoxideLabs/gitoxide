@@ -538,6 +538,69 @@ fn curl_proxy_auth_method_missing_from_libcurl_is_tolerated() -> gix_testtools::
     Ok(())
 }
 
+#[cfg(feature = "http-client-curl")]
+#[test]
+fn curl_unavailable_http_proxy_auth_does_not_update_credentials() -> gix_testtools::TestResult {
+    use std::sync::{Arc, Mutex};
+
+    use gix_credentials::{helper::Action, protocol::Context};
+
+    if curl::Version::get().feature_ntlm() || gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let _env = proxy_environment();
+    for status in [407, 200] {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let proxy = format!("http://user@{}", listener.local_addr()?);
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&actions);
+        let mut remote = http::curl::Curl::default();
+        remote.configure(&http::Options {
+            proxy_authenticate: Some((
+                Action::get_for_url(proxy.as_str()),
+                Arc::new(Mutex::new(move |action: Action| {
+                    record.lock().expect("no panics").push(action.as_arg(true).to_owned());
+                    Ok(
+                        matches!(action, Action::Get(_)).then(|| gix_credentials::protocol::Outcome {
+                            credentials: gix_sec::identity::Credentials::UsernamePassword {
+                                username: "user".into(),
+                                password: "secret".into(),
+                                oauth_refresh_token: None,
+                            },
+                            next: Context::default().into(),
+                        }),
+                    )
+                })),
+            )),
+            proxy: Some(proxy),
+            proxy_auth_method: http::options::ProxyAuthMethod::Ntlm,
+            ..Default::default()
+        })?;
+        let server = serve(listener, Some(status));
+        let url = "http://git.invalid/repo";
+        let mut response = remote.get(url, url, ["Accept: */*"])?;
+        let headers = io::copy(&mut response.headers, &mut io::sink());
+        assert_eq!(headers.is_ok(), status == 200, "the request reports the proxy's status");
+        // After a 407 error, drain the rest of the headers so the worker can finish.
+        while !matches!(response.headers.read(&mut [0; 64]), Ok(0)) {}
+        io::copy(&mut response.body, &mut io::sink())?;
+        let lines = server.join().expect("recording proxy must not panic")?;
+        assert_eq!(lines[0], format!("GET {url} HTTP/1.1"), "the proxy received the GET");
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.to_ascii_lowercase().starts_with("proxy-authorization:")),
+            "the unavailable method must not send credentials"
+        );
+        assert_eq!(
+            *actions.lock().expect("no panics"),
+            ["get"],
+            "HTTP {status} must not update credentials that were never used"
+        );
+    }
+    Ok(())
+}
+
 /// Like Git, map `negotiate` to `CURLAUTH_GSSNEGOTIATE`, so it never answers a Digest-only proxy challenge.
 #[cfg(feature = "http-client-curl")]
 #[test]
