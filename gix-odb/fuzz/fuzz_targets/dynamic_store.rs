@@ -168,7 +168,9 @@ impl Machine {
                 "a never-refresh handle does not scan after successful initialization: before={before}, after={after}"
             );
         }
-        if outcome == Outcome::Query(Query::Found) && matches!(opcode, Opcode::Find | Opcode::Exists | Opcode::Header) {
+        // Presence checks can succeed from an index without opening its pack, so only actual object
+        // reads establish the readability guarantee checked after failed operations.
+        if outcome == Outcome::Query(Query::Found) && matches!(opcode, Opcode::Find | Opcode::Header) {
             let ids = self.fixture.manifest.object_ids().collect::<Vec<_>>();
             if let Some(handle) = self.handles[a % NUM_HANDLES].as_mut() {
                 handle.observed_packed_object = Some(ids[b % ids.len()]);
