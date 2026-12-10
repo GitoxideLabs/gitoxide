@@ -567,6 +567,69 @@ fn use_preconfigured_rustls_default() {
         .expect("preconfigured rustls tls");
 }
 
+#[cfg(feature = "__rustls-aws-lc-rs")]
+#[tokio::test]
+async fn rustls_prefers_post_quantum_key_exchange(
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::sync::Arc;
+    use tokio::io::AsyncReadExt;
+
+    let certificate =
+        rustls::pki_types::CertificateDer::from(include_bytes!("support/server.cert").to_vec());
+    let key =
+        rustls::pki_types::PrivateKeyDer::try_from(include_bytes!("support/server.key").to_vec())?;
+    // A rustls server picks the first group in the client's preference order that it supports.
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(vec![certificate], key)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await?;
+        let mut tls = tokio_rustls::TlsAcceptor::from(Arc::new(config))
+            .accept(socket)
+            .await?;
+        let group = tls
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|group| group.name());
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(tls.read_u8().await?);
+        }
+        tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await?;
+        tls.shutdown().await?;
+        Ok::<_, std::io::Error>(group)
+    });
+
+    let response = gix_reqwest::Client::builder()
+        .tls_backend_rustls()
+        .tls_danger_accept_invalid_certs(true)
+        .http1_only()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()?
+        .get(format!("https://localhost:{port}/"))
+        .send()
+        .await?;
+    assert_eq!(
+        response.status(),
+        gix_reqwest::StatusCode::OK,
+        "the loopback server answers the request"
+    );
+    assert_eq!(
+        server.await??,
+        Some(rustls::NamedGroup::X25519MLKEM768),
+        "the client should prefer hybrid post-quantum key exchange over classical groups"
+    );
+    Ok(())
+}
+
 #[cfg(all(feature = "__tls", not(any(feature = "http2", feature = "http3")),))]
 #[tokio::test]
 async fn http1_only() {
