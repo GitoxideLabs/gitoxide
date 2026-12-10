@@ -1,7 +1,7 @@
 use gix_error::Result;
 use std::path::Path;
 
-use crate::{MagicSignature, Pattern, Search, search::Spec};
+use crate::{MagicSignature, Pattern, Search, SearchMode, search::Spec};
 
 /// Create a new specification to support matches from `pathspec`, [normalizing](Pattern::normalize()) it with `prefix` and `root`.
 fn mapping_from_pattern(
@@ -11,16 +11,13 @@ fn mapping_from_pattern(
     sequence_number: usize,
 ) -> Result<gix_glob::search::pattern::Mapping<Spec>> {
     pathspec.normalize(prefix, root)?;
-    let mut match_all = pathspec.is_nil();
+    let suffix = &pathspec.path[pathspec.prefix_len..];
+    let suffix = suffix.strip_prefix(b"/").unwrap_or(suffix);
     let glob = {
-        let mut g = gix_glob::Pattern::from_bytes_without_negation(&pathspec.path).unwrap_or_else(|| {
-            match_all = true;
-            // This pattern is setup to match literally as all-whitespace.
-            gix_glob::Pattern {
-                text: pathspec.path.clone(),
-                mode: gix_glob::pattern::Mode::empty(),
-                first_wildcard_pos: None,
-            }
+        let mut g = gix_glob::Pattern::from_bytes_without_negation(suffix).unwrap_or_else(|| gix_glob::Pattern {
+            text: suffix.into(),
+            mode: gix_glob::pattern::Mode::empty(),
+            first_wildcard_pos: None,
         });
         g.mode |= gix_glob::pattern::Mode::ABSOLUTE;
         if pathspec.signature.contains(MagicSignature::MUST_BE_DIR) {
@@ -29,9 +26,21 @@ fn mapping_from_pattern(
         g
     };
 
+    let wildcard_pos = glob
+        .first_wildcard_pos
+        .filter(|_| pathspec.search_mode != SearchMode::Literal)
+        .map(|pos| pathspec.path.len() - suffix.len() + pos);
+    let slash_terminated_glob = (wildcard_pos.is_some() && pathspec.signature.contains(MagicSignature::MUST_BE_DIR))
+        .then(|| {
+            let mut glob = glob.clone();
+            glob.text.push(b'/');
+            glob
+        });
     Ok(gix_glob::search::pattern::Mapping {
         pattern: glob,
         value: Spec {
+            wildcard_pos,
+            slash_terminated_glob,
             attrs_match: {
                 (!pathspec.attributes.is_empty()).then(|| {
                     let mut out = gix_attributes::search::Outcome::default();
@@ -55,11 +64,7 @@ fn common_prefix_len(patterns: &[gix_glob::search::pattern::Mapping<Spec>]) -> u
         .filter(|p| !p.value.pattern.is_excluded())
         .map(|p| {
             count += 1;
-            if p.value.pattern.signature.contains(MagicSignature::ICASE) {
-                p.value.pattern.prefix_len
-            } else {
-                p.pattern.first_wildcard_pos.unwrap_or(p.pattern.text.len())
-            }
+            p.value.case_sensitive_prefix_len()
         })
         .min()
         .unwrap_or_default();
@@ -139,9 +144,28 @@ impl Search {
                 },
                 source: None,
                 common_prefix_len,
+                match_exclusions_as_results: false,
+                traversal_path: Default::default(),
             })
         }
         inner(&mut pathspecs.into_iter(), prefix, root)
+    }
+
+    /// Use an implicit include under `prefix` within `root` while positive patterns are applied to walk results.
+    /// If no prefix is given, the implicit include covers all of `root`. `root` is the absolute path to
+    /// the worktree root, or the Git directory for a bare repository.
+    /// Retain the original exclusions and match them against directory names as they appear in results.
+    pub fn exclusions_for_result_traversal(&self, prefix: Option<&Path>, root: &Path) -> Result<Self> {
+        let mut scope = Self::from_specs([], prefix, root)?;
+        scope.match_exclusions_as_results = true;
+        scope.patterns.splice(
+            ..0,
+            self.patterns
+                .iter()
+                .take_while(|mapping| mapping.value.pattern.is_excluded())
+                .cloned(),
+        );
+        Ok(scope)
     }
 
     /// Obtain ownership of the normalized pathspec patterns that were used for the search.

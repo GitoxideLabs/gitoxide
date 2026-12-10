@@ -99,6 +99,77 @@ title "gix tracing"
 )
 fi
 
+if test "$kind" != "small"; then
+title "worktree cleanup"
+(with "gix clean"
+  sandbox
+  git init -q repo
+  git init -q repo/nested
+  printf '/ignored\n/ignored-tree/\n' >repo/.gitignore
+  touch repo/{tracked,untracked,ignored,nested/local}
+  git -C repo add .gitignore tracked
+  mkdir -p repo/{build,ignored-tree}
+  touch repo/build/{drop,keep} repo/ignored-tree/drop
+
+  it "previews cleanup and explains which paths are skipped" && {
+    (cd repo && "$exe_plumbing" --no-verbose clean --debug) >preview 2>diagnostics
+    expect_run $SUCCESSFULLY grep -Eq '^WOULD remove untracked[[:space:]]*$' preview
+    expect_run $SUCCESSFULLY grep -Fq 'DBG: skipped repository at "nested"' diagnostics
+    expect_run $SUCCESSFULLY grep -Fq 'Skipped 1 directory - show with -d' diagnostics
+    expect_run $SUCCESSFULLY grep -Fq 'Skipped 1 repository - show with -r' diagnostics
+    expect_run $SUCCESSFULLY grep -Fq 'Skipped 1 expendable entry - show with -x' diagnostics
+    expect_run $SUCCESSFULLY grep -Fq 'Skipped 1 expendable directory - show with -x -d' diagnostics
+    expect_exists repo/untracked
+    expect_exists repo/build/drop
+  }
+
+  it "lists the remaining directory flag after ignored files are enabled" && {
+    (cd repo && "$exe_plumbing" --no-verbose clean -x) >preview 2>diagnostics
+    expect_run $SUCCESSFULLY grep -Eq '^WOULD remove ignored[[:space:]]' preview
+    expect_run $SUCCESSFULLY grep -Fq 'Skipped 2 directories - show with -d' diagnostics
+    expect_exists repo/ignored-tree/drop
+  }
+
+  it "prints cleanup walk statistics last on stderr and keeps the preview on stdout" && {
+    (cd repo && "$exe_plumbing" --no-verbose clean) >preview 2>diagnostics
+    (cd repo && "$exe_plumbing" --no-verbose clean --statistics) >preview-with-stats 2>statistics
+    expect_run $SUCCESSFULLY cmp preview preview-with-stats
+    expect_run $SUCCESSFULLY grep -Fq 'Planned 1 removal in' statistics
+    expect_run $SUCCESSFULLY grep -Eq 'read_dir_calls: [1-9]' statistics
+    expect_run $SUCCESSFULLY grep -Fq 'traversal_root:' statistics
+    expect_run $SUCCESSFULLY grep -Fq 'tried_pattern_files:' statistics
+    (cd repo && "$exe_plumbing" --no-verbose clean --statistics) >combined 2>&1
+    expect_run $SUCCESSFULLY awk '
+      /^WOULD remove / { preview = NR }
+      /^Skipped / { summary = NR }
+      /^Planned / { stats = NR }
+      END { exit !(preview && summary && preview < stats && summary < stats) }
+    ' combined
+  }
+
+  it "executes the selected cleanup and preserves tracked and excluded paths" && {
+    "$exe_plumbing" --no-verbose -r repo clean --execute -- untracked build/ ':(exclude)build/keep' >removed
+    expect_run $SUCCESSFULLY grep -Eq '^removing build[/\\]drop[[:space:]]*$' removed
+    expect_run $SUCCESSFULLY grep -Eq '^removing untracked[[:space:]]*$' removed
+    expect_run $SUCCESSFULLY test ! -e repo/build/drop
+    expect_run $SUCCESSFULLY test ! -e repo/untracked
+    expect_exists repo/build/keep
+    expect_exists repo/tracked
+    expect_exists repo/ignored
+    expect_exists repo/nested/local
+  }
+
+  it "reports flags for retained entries after execution" && {
+    (cd repo && "$exe_plumbing" --no-verbose clean --execute) >removed 2>diagnostics
+    expect_run $SUCCESSFULLY test ! -s removed
+    expect_run $SUCCESSFULLY grep -Fq 'Skipped 1 directory - show with -d' diagnostics
+    expect_run $SUCCESSFULLY grep -Fq 'Skipped 1 expendable directory - show with -x -d' diagnostics
+    expect_exists repo/build/keep
+    expect_exists repo/ignored-tree/drop
+  }
+)
+fi
+
 title "gix-tempfile crate"
 (when "testing 'gix-tempfile'"
   snapshot="$snapshot/gix-tempfile"

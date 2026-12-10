@@ -58,7 +58,7 @@ impl File {
             gix_pathspec::attributes::glob::pattern::Case,
             bool,
             &mut gix_pathspec::attributes::search::Outcome,
-        ) -> bool
+        ) -> Result<()>
                         + 'a
                 ),
     ) -> Result<impl Iterator<Item = (&'a BStr, Result<bool>)> + 'a> {

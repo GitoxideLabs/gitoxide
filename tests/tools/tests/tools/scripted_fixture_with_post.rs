@@ -14,18 +14,16 @@ fn post_processed_archives_do_not_collide() -> TestResult {
         .unset("GIX_TEST_IGNORE_ARCHIVES")
         .unset("GIX_TEST_FIXTURE_CACHE")
         .unset("GIX_TEST_FIXTURE_SOURCE_ROOT")
-        .set("GIX_TEST_CREATE_ARCHIVES_EVEN_ON_CI", "1")
-        .set(
-            "GIX_TESTTOOLS_ARCHIVE_RUNS",
-            source.path().join("runs").display().to_string(),
-        );
+        .set("GIX_TEST_CREATE_ARCHIVES_EVEN_ON_CI", "1");
+    let runs = source.path().join("runs");
+    let args = [runs.to_str().ok_or("test run counter path must be UTF-8")?];
     std::fs::create_dir_all("tests/fixtures")?;
     for (script, single_archive) in [("separate.sh", false), ("single.sh", true)] {
         // Record executions outside the cached payload to distinguish extraction from regeneration.
         std::fs::write(
             gix_testtools::fixture_path(script),
             "printf plain > payload
-printf run >> \"$GIX_TESTTOOLS_ARCHIVE_RUNS\"
+printf run >> \"$1\"
 ",
         )?;
         let mut generated_paths = Vec::new();
@@ -45,25 +43,14 @@ printf run >> \"$GIX_TESTTOOLS_ARCHIVE_RUNS\"
                     Ok(())
                 };
                 let path = match (version, single_archive) {
-                    (None, false) => gix_testtools::scripted_fixture_read_only_with_args(script, ["argument"])?,
-                    (None, true) => {
-                        gix_testtools::scripted_fixture_read_only_with_args_single_archive(script, ["argument"])?
-                    }
+                    (None, false) => gix_testtools::scripted_fixture_read_only_with_args(script, args)?,
+                    (None, true) => gix_testtools::scripted_fixture_read_only_with_args_single_archive(script, args)?,
                     (Some(version), false) => {
-                        gix_testtools::scripted_fixture_read_only_with_args_with_post(
-                            script,
-                            ["argument"],
-                            version,
-                            post,
-                        )?
-                        .0
+                        gix_testtools::scripted_fixture_read_only_with_args_with_post(script, args, version, post)?.0
                     }
                     (Some(version), true) => {
                         gix_testtools::scripted_fixture_read_only_with_args_single_archive_with_post(
-                            script,
-                            ["argument"],
-                            version,
-                            post,
+                            script, args, version, post,
                         )?
                         .0
                     }

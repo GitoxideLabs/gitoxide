@@ -25,6 +25,11 @@ name = "gix-notes-bench"
 path = "examples/gix-notes-bench.rs"
 required-features = ["notes"]
 
+[[bench]]
+name = "dirwalk"
+harness = false
+required-features = ["dirwalk"]
+
 [features]
 
 default = [
@@ -162,7 +167,7 @@ interrupt = ["dep:signal-hook", "gix-tempfile/signals", "dep:parking_lot"]
 ## Access to `.git/index` files.
 index = ["dep:gix-index"]
 
-## Support directory walks with Git-style annoations.
+## Support directory walks with Git-style annotations and worktree cleanup.
 dirwalk = ["dep:gix-dir", "attributes", "excludes"]
 
 ## Observe repository and worktree changes without retaining a repository handle.

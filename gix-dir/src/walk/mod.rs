@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use bstr::{BStr, BString};
+use gix_error::Result;
 
 use crate::{EntryRef, entry};
 
@@ -38,6 +39,10 @@ pub mod delegate {
             false
         }
 
+        fn can_recurse(&mut self, _entry: EntryRef<'_>, default: bool) -> bool {
+            default
+        }
+
         fn emit(&mut self, entry: EntryRef<'_>, dir_status: Option<entry::Status>) -> Action {
             self.unorded_entries.push((entry.to_owned(), dir_status));
             std::ops::ControlFlow::Continue(())
@@ -68,32 +73,15 @@ pub trait Delegate {
     /// was [CollapsedEntriesEmissionMode::All].
     fn emit(&mut self, entry: EntryRef<'_>, collapsed_directory_status: Option<entry::Status>) -> Action;
 
-    /// Return `true` if the given entry can be recursed into. Will only be called if the entry is a physical directory.
-    /// The base implementation will act like Git does by default in `git status` or `git clean`.
+    /// Return whether to descend into a physical directory. `default` is the walker's decision
+    /// based on the entry and walk options. `entry` carries its actual pathspec match.
     ///
-    /// Use `for_deletion` to specify if the seen entries should ultimately be deleted, which may affect the decision
-    /// of whether to resource or not.
-    ///
-    /// If `worktree_root_is_repository` is `true`, then this status is part of the root of an iteration, and the corresponding
-    /// worktree root is a repository itself. This typically happens for submodules. In this case, recursion rules are relaxed
-    /// to allow traversing submodule worktrees.
-    ///
-    /// Note that this method will see all directories, even though not all of them may end up being [emitted](Self::emit()).
-    /// A `false` result leaves `entry` eligible for emission as a single directory entry.
-    /// A content check for a collapsed ignored directory uses this callback only at the directory itself.
-    fn can_recurse(
-        &mut self,
-        entry: EntryRef<'_>,
-        for_deletion: Option<ForDeletionMode>,
-        worktree_root_is_repository: bool,
-    ) -> bool {
-        entry.status.can_recurse(
-            entry.disk_kind,
-            entry.pathspec_match,
-            for_deletion,
-            worktree_root_is_repository,
-        )
-    }
+    /// In deletion walks, a delegate can veto descent. A veto prunes the directory and prevents
+    /// ancestor collapse. This also applies to ancestors of the traversal root.
+    /// For other walks, a delegate can also request descent and a skipped
+    /// directory remains eligible for emission. Content checks in opaque directories call this
+    /// only at the directory being checked.
+    fn can_recurse(&mut self, entry: EntryRef<'_>, default: bool) -> bool;
 }
 
 /// The way entries are emitted using the [Delegate].
@@ -107,7 +95,11 @@ pub enum EmissionMode {
     #[default]
     Matching,
     /// Emit only a containing directory if all of its entries are of the same type.
+    /// The pathspec must also select the slash-terminated directory path. For deletion, a directory-only
+    /// glob without attribute requirements can collapse a directory over its immediate files, subject to exclusions.
+    /// Check each subdirectory independently. Individually emitted paths still need their own matches.
     /// Tracked directories remain collapse boundaries even when their tracked entries are missing from disk.
+    /// In deletion walks, paths pruned by the pathspec also prevent collapse.
     ///
     /// Note that doing so is more expensive as it requires us to keep track of all entries in the directory structure
     /// until it's clear what to finally emit.
@@ -133,20 +125,64 @@ pub enum CollapsedEntriesEmissionMode {
     All,
 }
 
-/// When the walk is for deletion, assure that we don't collapse directories that have precious files in
-/// them, and otherwise assure that no entries are observable that shouldn't be deleted.
+/// How a deletion walk searches for nested repositories in ignored directories.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub enum ForDeletionMode {
-    /// We will stop traversing into ignored directories which may save a lot of time, but also may include nested repositories
-    /// which might end up being deleted.
+    /// Use the [`IgnoredForDeletion`] scope to decide which ignored directories to search for nested repositories.
+    ///
+    /// With [`Options::emit_ignored`] enabled, the walker can descend into ignored directories of the kinds
+    /// selected by [`Options::ignored_for_deletion`]. When precious entries are selected, it also looks inside
+    /// expendable directories because they can contain precious descendants. Pathspec exclusions still prevent
+    /// descent into ignored directories.
+    ///
+    /// Unless [`Options::recurse_repositories`] is enabled, the walker checks for both bare and non-bare
+    /// repositories before descending. A nested repository prevents its enclosing directories from collapsing into
+    /// a single deletion candidate: for example, a repository at `cache/project/` prevents collapse of `cache/`.
+    ///
+    /// Ignored directories outside the deletion scope are otherwise normally left unexpanded. A non-excluded
+    /// pathspec match can still trigger a repository check on the directory itself, but does not by itself trigger
+    /// a search of its contents. The explicit search modes broaden the search without changing the deletion scope.
     #[default]
     IgnoredDirectoriesCanHideNestedRepositories,
     /// Instead of skipping over ignored directories entirely, we will dive in and find ignored non-bare repositories
-    /// so these are emitted separately and prevent collapsing. These are assumed to be a directory with `.git` inside.
+    /// so these are emitted separately and prevent collapsing. Directories selected for deletion are also checked for
+    /// bare repositories.
     /// Only relevant when ignored entries are emitted.
     FindNonBareRepositoriesInIgnoredDirectories,
     /// This is a more expensive form of the above variant as it finds all repositories, bare or non-bare.
     FindRepositoriesInIgnoredDirectories,
+    /// Treat selected ignored directories as opaque when the pathspec covers their entire subtree.
+    ///
+    /// The caller must allow removal of everything inside these directories, including nested repositories,
+    /// precious paths and special files. Tracked paths and registered worktrees remain protected, as do the
+    /// active Git directory and the current directory. Only used when collapsing ignored directories and
+    /// no emission of their collapsed entries was requested.
+    OpaqueIgnoredDirectories,
+}
+
+/// Which kinds of ignored entries the caller intends to delete.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
+pub enum IgnoredForDeletion {
+    /// Neither kind is selected for deletion.
+    #[default]
+    None,
+    /// Include only expendable ignored entries.
+    Expendable,
+    /// Include only precious ignored entries.
+    Precious,
+    /// Include both kinds of ignored entries.
+    All,
+}
+
+impl IgnoredForDeletion {
+    fn contains(self, kind: gix_ignore::Kind) -> bool {
+        matches!(
+            (self, kind),
+            (Self::All, _)
+                | (Self::Expendable, gix_ignore::Kind::Expendable)
+                | (Self::Precious, gix_ignore::Kind::Precious)
+        )
+    }
 }
 
 /// Options for use in [`walk()`](function::walk()) function.
@@ -166,23 +202,58 @@ pub struct Options<'a> {
     /// If `true`, we will stop figuring out if any directory that is a candidate for recursion is also a nested repository,
     /// which saves time but leads to recurse into it. If `false`, nested repositories will not be traversed.
     pub recurse_repositories: bool,
-    /// If `true`, entries that are pruned and whose [Kind](crate::entry::Kind) is known will be emitted.
+    /// Also emit pruned entries and paths without a positive pathspec match for diagnostics.
     pub emit_pruned: bool,
     /// If `Some(mode)`, entries that are ignored will be emitted according to the given `mode`.
     /// If `None`, ignored entries will not be emitted at all.
     pub emit_ignored: Option<EmissionMode>,
-    /// When the walk is for deletion, this must be `Some(_)` to assure we don't collapse directories that have precious files in
-    /// them, and otherwise assure that no entries are observable that shouldn't be deleted.
-    /// If `None`, precious files are treated like expendable files, which is usually what you want when displaying them
-    /// for addition to the repository, and the collapse of folders can be more generous in relation to ignored files.
+    /// Set this when using entries as deletion candidates. In checked modes, directory summaries preserve
+    /// unselected paths, repository boundaries, special files and ignored contents that the caller will keep.
+    /// Set [`Self::ignored_for_deletion`] when removing ignored entries.
+    /// Supply [`Self::worktree_relative_worktree_dirs`] to protect other checkouts of the same repository
+    /// nested within the worktree, including those inside opaque repositories.
+    ///
     /// Directory-open and iteration errors abort deletion walks, including errors caused by disappearing paths.
     /// Other walks skip the unreadable directory, report the failure through tracing and
     /// [`Outcome::read_dir_errors`], and prevent its ancestors from collapsing.
     pub for_deletion: Option<ForDeletionMode>,
-    /// If `true`, we will not only find non-bare repositories in untracked directories, but also bare ones.
+    /// Keep paths excluded by the pathspec out of collapsed directory summaries.
+    /// In ordinary walks, inspect ignored directories with possible exclusions when ignored entries
+    /// are requested. Opaque ignored directories with possible exclusions are omitted and prevent ancestor collapse.
+    /// Deletion walks always preserve exclusions.
     ///
-    /// Note that this is very costly, but without it, bare repositories will appear like untracked directories when collapsed,
-    /// and they will be recursed into.
+    /// # Example
+    ///
+    /// Suppose `keepme/` contains two untracked files, `remove` and `save`, and
+    /// [`Self::emit_untracked`] is [`EmissionMode::CollapseDirectory`]. With pathspecs `keepme`
+    /// and `:(exclude)keepme/save`, an ordinary walk may summarize the result as `keepme/`.
+    /// Enabling this option makes it report `keepme/remove` instead. A deletion walk offers
+    /// `keepme/remove` even with this option disabled, since removing `keepme/` would also
+    /// remove the excluded file.
+    pub preserve_pathspec_exclusions: bool,
+    /// Inspect ignored directories of the selected kinds before offering them for deletion, and
+    /// allow entries of those kinds to be combined with untracked entries into a directory candidate.
+    /// A repository offered for deletion as a single entry must also honor this scope for its contents.
+    /// In deletion walks without [`Self::emit_ignored`], all ignored entries are protected.
+    ///
+    /// # Examples
+    ///
+    /// Suppose `build/` contains only the files listed in each column: `new` is untracked,
+    /// `cache` is ignored and expendable, and `saved` is ignored and precious. If all paths
+    /// are selected and [`Self::emit_untracked`] is [`EmissionMode::CollapseDirectory`],
+    /// can the walker return `build/` as one untracked candidate?
+    ///
+    /// | Setting | `new` only | `new` + `cache` | `new` + `saved` | All three |
+    /// | --- | --- | --- | --- | --- |
+    /// | [`IgnoredForDeletion::None`] | Yes | No | No | No |
+    /// | [`IgnoredForDeletion::Expendable`] | Yes | Yes | No | No |
+    /// | [`IgnoredForDeletion::Precious`] | Yes | No | Yes | No |
+    /// | [`IgnoredForDeletion::All`] | Yes | Yes | Yes | Yes |
+    ///
+    /// This setting does not filter individually emitted entries. The caller still decides
+    /// which of those entries to delete.
+    pub ignored_for_deletion: IgnoredForDeletion,
+    /// Find bare repositories in untracked directories during ordinary walks. Deletion walks do this automatically.
     pub classify_untracked_bare_repositories: bool,
     /// If `true`, we will also emit entries for tracked items. Otherwise these will remain 'hidden', even if a pathspec directly
     /// refers to it.
@@ -223,10 +294,10 @@ pub struct Options<'a> {
     ///
     /// In other words, for Git compatibility this flag should be `false`, the default, for `git2` compatibility it should be `true`.
     pub symlinks_to_directories_are_ignored_like_directories: bool,
-    /// A set of all git worktree checkouts that are located within the main worktree directory.
+    /// The caller-supplied paths of registered checkouts within the worktree being walked.
     ///
     /// They will automatically be detected as 'tracked', but without providing index information (as there is no actual index entry).
-    /// Note that the unicode composition must match the `precompose_unicode` field so that paths will match verbatim.
+    /// Use resolved relative paths with the unicode composition configured by [`Self::precompose_unicode`].
     pub worktree_relative_worktree_dirs: Option<&'a BTreeSet<BString>>,
 }
 
@@ -236,6 +307,7 @@ pub struct Context<'a> {
     ///
     /// It's used to help us differentiate our own `.git` directory from nested unrelated repositories,
     /// which is needed if `core.worktree` is used to nest the `.git` directory deeper within.
+    /// A deletion walk also prunes this directory when it is inside the working tree.
     pub git_dir_realpath: &'a std::path::Path,
     /// The current working directory as returned by `gix_fs::current_dir()` to assure it respects `core.precomposeUnicode`.
     /// It's used to produce the realpath of the git-dir of a repository candidate to assure it's not our own repository.
@@ -273,7 +345,7 @@ pub struct Context<'a> {
         gix_pathspec::attributes::glob::pattern::Case,
         bool,
         &mut gix_pathspec::attributes::search::Outcome,
-    ) -> bool,
+    ) -> Result<()>,
     /// A way to query the `.gitignore` files to see if a directory or file is ignored.
     /// Set to `None` to not perform any work on checking for ignored, which turns previously ignored files into untracked ones, a useful
     /// operation when trying to add ignored files to a repository.

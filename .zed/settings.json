@@ -4,6 +4,7 @@
       "initialization_options": {
         "cargo": {
           "features": [
+            "gix/unstable",
             "gix/anyhow",
             "gix/async-fsmonitor-server",
             "gix/async-notify",

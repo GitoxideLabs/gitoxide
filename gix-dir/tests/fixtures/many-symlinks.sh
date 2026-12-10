@@ -66,3 +66,13 @@ git init -q submodule-symlink
   rm -Rf sub
   ln -s ../module sub
 )
+
+# A directory inferred from the index can become a symlink on disk.
+git init -q cached-directory-symlink
+(cd cached-directory-symlink
+  mkdir cached
+  touch cached/tracked
+  git add cached/tracked
+  mv cached target
+  ln -s target cached
+)

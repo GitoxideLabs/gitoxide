@@ -221,6 +221,8 @@ pub use types::{
 #[cfg(feature = "attributes")]
 pub use types::{Pathspec, PathspecDetached, Submodule};
 
+#[cfg(feature = "dirwalk")]
+pub mod clean;
 ///
 pub mod clone;
 pub mod commit;
@@ -574,12 +576,3 @@ pub mod shallow;
 pub mod discover;
 
 pub mod env;
-
-#[cfg(feature = "attributes")]
-fn is_dir_to_mode(is_dir: bool) -> gix_index::entry::Mode {
-    if is_dir {
-        gix_index::entry::Mode::DIR
-    } else {
-        gix_index::entry::Mode::FILE
-    }
-}

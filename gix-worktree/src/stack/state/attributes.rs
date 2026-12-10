@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use bstr::{BStr, ByteSlice};
+use gix_error::{Result, ResultExt, message};
 use gix_glob::pattern::Case;
 use gix_object::FindExt;
 
@@ -178,6 +179,31 @@ impl Attributes {
 
 /// Attribute matching specific methods
 impl Stack {
+    /// Fill `out` with the attributes for the repository-relative `relative_path`, using the stack's
+    /// case rules and treating the path as a directory if `is_dir` is `true`.
+    /// Any unmatched attributes in the selection are unspecified.
+    /// Use `objects` to load rules from the object database as needed, and return any rule-loading errors.
+    ///
+    /// # Panics
+    /// If attributes aren't configured.
+    pub fn collect_attributes(
+        &mut self,
+        relative_path: &BStr,
+        is_dir: bool,
+        objects: &dyn gix_object::Find,
+        out: &mut gix_attributes::search::Outcome,
+    ) -> Result<()> {
+        let mode = if is_dir {
+            gix_index::entry::Mode::DIR
+        } else {
+            gix_index::entry::Mode::FILE
+        };
+        self.at_entry(relative_path, Some(mode), objects)
+            .or_raise(|| message!("Could not load attributes for {relative_path:?}"))?
+            .matching_attributes(out);
+        Ok(())
+    }
+
     /// Creates a new container to store match outcomes for all attribute matches.
     ///
     /// ### Panics

@@ -59,21 +59,25 @@ fn single_dot_is_special_and_directory_is_implied_without_trailing_slash() -> Te
 
 #[test]
 fn absolute_path_made_relative() -> TestResult {
-    for (input_path, expected, prefix_dir) in [
-        ("/repo/a", "a", ""),
-        ("/repo/a/..//.///b", "b", ""),
-        ("/repo/a/", "a", "a"),
-        ("/repo/*/", "*", "*"),
-        ("/repo/a/b", "a/b", "a"),
-        ("/repo/*/b", "*/b", "*"), // we assume literal paths if specs are absolute
-        ("/repo/a/*/", "a/*", "a/*"),
-        ("/repo/a/b/", "a/b", "a/b"),
-        ("/repo/a/b/*", "a/b/*", "a/b"),
-        ("/repo/a/b/c/..", "a/b", "a"),
+    for (input_path, expected) in [
+        ("/repo/a", "a"),
+        ("/repo/a/..//.///b", "b"),
+        ("/repo/a/", "a"),
+        ("/repo/*/", "*"),
+        ("/repo/a/b", "a/b"),
+        ("/repo/*/b", "*/b"),
+        ("/repo/a/*/", "a/*"),
+        ("/repo/a/b/", "a/b"),
+        ("/repo/a/b/*", "a/b/*"),
+        ("/repo/a/b/c/..", "a/b"),
     ] {
-        let spec = normalized_spec(input_path, "", "/repo")?;
+        let spec = normalized_spec(input_path, "cwd", "/repo")?;
         assert_eq!(spec.path(), expected);
-        assert_eq!(spec.prefix_directory(), prefix_dir, "{input_path}");
+        assert_eq!(
+            spec.prefix_directory(),
+            "",
+            "absolute paths ignore the CWD: {input_path}"
+        );
     }
     Ok(())
 }

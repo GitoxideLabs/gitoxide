@@ -44,6 +44,26 @@ mod into_iter {
 
     use crate::status::{repo, submodule_repo};
 
+    #[test]
+    fn status_respects_deletion_mode() -> TestResult {
+        let repo = crate::named_repo("status-deletion-mode.sh")?;
+        for (mode, expected) in [(None, "sample"), (Some(Default::default()), "sample/remove")] {
+            let mut paths = repo
+                .status(gix::progress::Discard)?
+                .dirwalk_options(|opts| opts.for_deletion(mode))
+                .into_index_worktree_iter(None)?
+                .map(|item| item.map(|item| item.rela_path().to_owned()))
+                .collect::<gix::Result<Vec<_>>>()?;
+            paths.sort();
+            assert_eq!(
+                paths,
+                ["keepme", expected],
+                "status forwards {mode:?}, which controls whether to collapse over ignored siblings"
+            );
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn status_does_not_write_to_the_worktree() -> TestResult {

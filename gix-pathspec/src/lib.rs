@@ -12,8 +12,8 @@
 //!     _case: gix_pathspec::attributes::glob::pattern::Case,
 //!     _is_dir: bool,
 //!     _out: &mut gix_pathspec::attributes::search::Outcome,
-//! ) -> bool {
-//!     false
+//! ) -> gix_error::Result<()> {
+//!     Ok(())
 //! }
 //!
 //! let specs = ["src/**", ":!src/generated/**"]
@@ -24,13 +24,13 @@
 //! assert!(search.can_match_relative_path("src".into(), Some(true)));
 //!
 //! let matched = search
-//!     .pattern_matching_relative_path("src/lib.rs".into(), Some(false), &mut no_attrs)
+//!     .pattern_matching_relative_path("src/lib.rs".into(), Some(false), &mut no_attrs)?
 //!     .unwrap();
 //! assert_eq!(matched.pattern.path(), "src/**");
 //! assert!(!matched.pattern.is_excluded());
 //!
 //! let excluded = search
-//!     .pattern_matching_relative_path("src/generated/lib.rs".into(), Some(false), &mut no_attrs)
+//!     .pattern_matching_relative_path("src/generated/lib.rs".into(), Some(false), &mut no_attrs)?
 //!     .unwrap();
 //! assert_eq!(excluded.pattern.to_bstring(), ":(exclude)src/generated/**");
 //! assert!(excluded.pattern.is_excluded());
@@ -80,10 +80,7 @@ pub mod defaults;
 /// Pathspecs are generally relative to the root of the repository.
 #[derive(Debug, Clone)]
 pub struct Search {
-    /// Patterns and their associated data in the order they were loaded in or specified,
-    /// the line number in its source file or its sequence number (_`(pattern, value, line_number)`_).
-    ///
-    /// During matching, this order is reversed.
+    /// Compiled patterns, with exclusions first. Each group keeps its input order.
     patterns: Vec<gix_glob::search::pattern::Mapping<search::Spec>>,
 
     /// The synthetic pattern returned when an empty search matches everything.
@@ -94,11 +91,19 @@ pub struct Search {
     /// don't originate in a file on disk.
     pub source: Option<PathBuf>,
 
-    /// If `true`, this means all `patterns` are exclude patterns. This means that if there is no match
-    /// (which would exclude an item), we would actually match it for lack of exclusion.
+    /// An empty or exclusion-only search includes paths implicitly unless an exclusion matches.
     all_patterns_are_excluded: bool,
     /// The amount of bytes that are in common among all `patterns` and that aren't matched case-insensitively
     common_prefix_len: usize,
+    /// When `true`, check directory exclusions against the result path without a trailing `/`.
+    /// [`Self::exclusions_for_result_traversal()`] enables this so the walk can honor result exclusions before collapsing directories.
+    /// When `false` (the default), check exclusions against the same slash-terminated path as inclusions.
+    ///
+    /// For example, `:(exclude,glob)dir/*` excludes `dir/sub` when enabled. When disabled, the exclusion
+    /// sees `dir/sub/` instead and doesn't match, since `*` cannot match `/` in `:(glob)` mode.
+    match_exclusions_as_results: bool,
+    /// Reusable buffer for the slash-terminated spelling of an ordinary directory.
+    traversal_path: BString,
 }
 
 /// The output of a pathspec [parsing][parse()] operation. It can be used to match against a one or more paths.

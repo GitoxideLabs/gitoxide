@@ -126,7 +126,7 @@ mod is_active_platform {
             gix_pathspec::attributes::glob::pattern::Case,
             bool,
             &mut gix_pathspec::attributes::search::Outcome,
-        ) -> bool
+        ) -> gix_error::Result<()>
         + 'a,
     ) -> Result<Vec<(&'a str, bool)>> {
         let mut platform = module.is_active_platform(config, defaults)?;
@@ -794,7 +794,7 @@ url = ../override
     )?;
     let mut active = file.is_active_platform(&config, Default::default())?;
     assert!(
-        active.is_active(&config, name, &mut |_, _, _, _| false)?,
+        active.is_active(&config, name, &mut |_, _, _, _| Ok(()))?,
         "explicit activity uses the literal submodule name"
     );
     Ok(())

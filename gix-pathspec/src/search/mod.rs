@@ -5,7 +5,7 @@ use gix_error::Result;
 
 use crate::{MagicSignature, Pattern, Search};
 
-/// Describes a matching pattern within a search for ignored paths.
+/// Describes a matching pathspec.
 #[derive(PartialEq, Eq, Debug, Hash, Ord, PartialOrd, Clone)]
 pub struct Match<'a> {
     /// The matching search specification, which contains the pathspec as well.
@@ -30,6 +30,16 @@ pub enum MatchKind {
     Verbatim,
 }
 
+/// The pathspec's decision for an ordinary directory.
+#[derive(Debug, Default)]
+pub struct DirectoryMatch<'a> {
+    /// The first matching exclusion, or the first matching inclusion, for the slash-terminated path.
+    pub matched: Option<Match<'a>>,
+    /// An attribute-free, slash-terminated wildcard selects this directory. A walk can use
+    /// this to summarize its immediate files, subject to any exclusions on those files.
+    pub matched_directory_glob: bool,
+}
+
 mod init;
 
 impl Match<'_> {
@@ -46,6 +56,11 @@ impl Search {
         self.patterns.iter().map(|m| &m.value.pattern)
     }
 
+    /// Return whether exclusions use the spelling emitted by the directory walk.
+    pub fn matches_exclusions_as_results(&self) -> bool {
+        self.match_exclusions_as_results
+    }
+
     /// Return the portion of the prefix among all of the pathspecs involved in this search, or an empty string if
     /// there is none. It doesn't have to end at a directory boundary though, nor does it denote a directory.
     ///
@@ -60,14 +75,10 @@ impl Search {
             .map_or("".into(), |m| m.value.pattern.path[..self.common_prefix_len].as_bstr())
     }
 
-    /// Returns a guaranteed-to-be-directory that is shared across all pathspecs, in its repository-relative form.
-    /// Thus to be valid, it must be joined with the worktree root.
-    /// The prefix is the CWD within a worktree passed when [normalizing](crate::Pattern::normalize) the pathspecs.
+    /// Returns the repository-relative working directory prefix of the first inclusive pathspec.
+    /// The prefix comes from [normalization](crate::Pattern::normalize) and may differ between pathspecs.
     ///
-    /// Note that it may well be that the directory isn't available even though there is a [`common_prefix()`](Self::common_prefix),
-    /// as they are not quire the same.
-    ///
-    /// See also: [`maybe_prefix_directory()`](Self::longest_common_directory).
+    /// See also: [`longest_common_directory()`](Self::longest_common_directory).
     /// Returns an error if the directory cannot be represented as a platform path.
     pub fn prefix_directory(&self) -> Result<Cow<'_, Path>> {
         gix_path::from_bstr(
@@ -80,36 +91,60 @@ impl Search {
 
     /// Return the longest possible common directory that is shared across all non-exclusive pathspecs.
     /// It must be tested for existence by joining it with a suitable root before being able to use it.
-    /// Note that if it is returned, it's guaranteed to be longer than the [prefix-directory](Self::prefix_directory).
     ///
     /// Returns `None` if the returned directory would be empty, or if all pathspecs are exclusive.
     /// Returns an error if the directory cannot be represented as a platform path.
     pub fn longest_common_directory(&self) -> Result<Option<Cow<'_, Path>>> {
-        let Some(first_non_excluded) = self.patterns.iter().find(|p| !p.value.pattern.is_excluded()) else {
+        let prefix = self.common_prefix();
+        if prefix.is_empty() {
             return Ok(None);
-        };
-        let common_prefix = first_non_excluded.value.pattern.path[..self.common_prefix_len].as_bstr();
-        let stripped_prefix = if first_non_excluded
-            .value
-            .pattern
-            .signature
-            .contains(MagicSignature::MUST_BE_DIR)
+        }
+        if !prefix.ends_with(b"/")
+            && self
+                .patterns
+                .iter()
+                .filter(|m| !m.value.pattern.is_excluded())
+                .all(|m| {
+                    let pattern = &m.value.pattern;
+                    match pattern.path.get(prefix.len()) {
+                        Some(b'/') => true,
+                        None => pattern.signature.contains(MagicSignature::MUST_BE_DIR),
+                        _ => false,
+                    }
+                })
         {
-            common_prefix
-        } else {
-            let Some(last_slash) = common_prefix.rfind_byte(b'/') else {
-                return Ok(None);
-            };
-            common_prefix[..last_slash].as_bstr()
-        };
-        gix_path::from_bstr(stripped_prefix).map(Some)
+            return gix_path::from_bstr(prefix).map(Some);
+        }
+        prefix
+            .rfind_byte(b'/')
+            .map(|slash| gix_path::from_bstr(prefix[..=slash].as_bstr()))
+            .transpose()
     }
 }
 
 #[derive(Default, Clone, Debug)]
 pub(crate) struct Spec {
     pub pattern: Pattern,
+    /// Byte offset of the first wildcard in the normalized path, counting the literal working-directory prefix.
+    /// For example, `*.tmp` from `project[1]/` normalizes to `project[1]/*.tmp`. The `*` is at byte `11`;
+    /// the `[` in the prefix is literal.
+    pub wildcard_pos: Option<usize>,
     pub attrs_match: Option<gix_attributes::search::Outcome>,
+    /// A copy of the compiled glob with a trailing `/` appended, stored only for directory-only wildcard pathspecs.
+    /// Used when the directory path also ends in `/`, so `:(glob)dir/*/` can match `dir/sub/`.
+    pub slash_terminated_glob: Option<gix_glob::Pattern>,
+}
+
+impl Spec {
+    fn case_sensitive_prefix_len(&self) -> usize {
+        if self.pattern.always_matches() {
+            0
+        } else if self.pattern.signature.contains(MagicSignature::ICASE) {
+            self.pattern.prefix_len
+        } else {
+            self.wildcard_pos.unwrap_or(self.pattern.path.len())
+        }
+    }
 }
 
 mod matching;

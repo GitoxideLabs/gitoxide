@@ -10,56 +10,6 @@ fn directories() -> TestResult {
 }
 
 #[test]
-fn directory_matches_prefix() -> TestResult {
-    for spec in ["dir", "dir/", "di*", "dir/*", "dir/*.o"] {
-        for specs in [&[spec] as &[_], &[spec, "other"]] {
-            let search = gix_pathspec::Search::from_specs(pathspecs(specs), None, Path::new(""))?;
-            assert!(
-                search.directory_matches_prefix("dir".into(), false),
-                "{spec}: must match"
-            );
-            assert!(
-                !search.directory_matches_prefix("d".into(), false),
-                "{spec}: must not match"
-            );
-        }
-    }
-
-    for spec in ["dir/d", "dir/d/", "dir/*/*", "dir/d/*.o"] {
-        for specs in [&[spec] as &[_], &[spec, "other"]] {
-            let search = gix_pathspec::Search::from_specs(pathspecs(specs), None, Path::new(""))?;
-            assert!(
-                search.directory_matches_prefix("dir/d".into(), false),
-                "{spec}: must match"
-            );
-            assert!(
-                search.directory_matches_prefix("dir/d".into(), true),
-                "{spec}: must match"
-            );
-            for leading in [false, true] {
-                assert!(
-                    !search.directory_matches_prefix("d".into(), leading),
-                    "{spec}: must not match"
-                );
-                assert!(
-                    !search.directory_matches_prefix("di".into(), leading),
-                    "{spec}: must not match"
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn directory_matches_prefix_starting_wildcards_always_match() -> TestResult {
-    let search = gix_pathspec::Search::from_specs(pathspecs(&["*ir"]), None, Path::new(""))?;
-    assert!(search.directory_matches_prefix("dir".into(), false));
-    assert!(search.directory_matches_prefix("d".into(), false));
-    Ok(())
-}
-
-#[test]
 fn empty_dir_always_matches() -> TestResult {
     for specs in [
         &["*ir"] as &[_],
@@ -70,75 +20,13 @@ fn empty_dir_always_matches() -> TestResult {
         let mut search = gix_pathspec::Search::from_specs(pathspecs(specs), None, Path::new(""))?;
         assert_eq!(
             search
-                .pattern_matching_relative_path("".into(), None, &mut no_attrs)
+                .pattern_matching_relative_path("".into(), None, &mut no_attrs)?
                 .map(|m| m.kind),
             Some(Always),
             "{specs:?}"
         );
-        assert!(search.directory_matches_prefix("".into(), false));
-        assert!(search.directory_matches_prefix("".into(), false));
         for is_dir in [Some(true), Some(false), None] {
             assert!(search.can_match_relative_path("".into(), is_dir));
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn directory_matches_prefix_leading() -> TestResult {
-    let search = gix_pathspec::Search::from_specs(pathspecs(&["d/d/generated/b"]), None, Path::new(""))?;
-    assert!(!search.directory_matches_prefix("di".into(), false));
-    assert!(!search.directory_matches_prefix("di".into(), true));
-    assert!(search.directory_matches_prefix("d".into(), true));
-    assert!(!search.directory_matches_prefix("d".into(), false));
-    assert!(search.directory_matches_prefix("d/d".into(), true));
-    assert!(!search.directory_matches_prefix("d/d".into(), false));
-    assert!(search.directory_matches_prefix("d/d/generated".into(), true));
-    assert!(!search.directory_matches_prefix("d/d/generated".into(), false));
-    assert!(!search.directory_matches_prefix("d/d/generatedfoo".into(), false));
-    assert!(!search.directory_matches_prefix("d/d/generatedfoo".into(), true));
-
-    let search = gix_pathspec::Search::from_specs(pathspecs(&[":(icase)d/d/GENERATED/b"]), None, Path::new(""))?;
-    assert!(
-        search.directory_matches_prefix("d/d/generated".into(), true),
-        "icase is respected as well"
-    );
-    assert!(!search.directory_matches_prefix("d/d/generated".into(), false));
-    Ok(())
-}
-
-#[test]
-fn directory_matches_prefix_negative_wildcard() -> TestResult {
-    let search = gix_pathspec::Search::from_specs(pathspecs(&[":!*generated*"]), None, Path::new(""))?;
-    assert!(
-        search.directory_matches_prefix("di".into(), false),
-        "it's always considered matching, we can't really tell anyway"
-    );
-    assert!(search.directory_matches_prefix("di".into(), true));
-    assert!(search.directory_matches_prefix("d".into(), true));
-    assert!(search.directory_matches_prefix("d".into(), false));
-    assert!(search.directory_matches_prefix("d/d".into(), true));
-    assert!(search.directory_matches_prefix("d/d".into(), false));
-    assert!(search.directory_matches_prefix("d/d/generated".into(), true));
-    assert!(search.directory_matches_prefix("d/d/generated".into(), false));
-    assert!(search.directory_matches_prefix("d/d/generatedfoo".into(), false));
-    assert!(search.directory_matches_prefix("d/d/generatedfoo".into(), true));
-
-    let search = gix_pathspec::Search::from_specs(pathspecs(&[":(exclude,icase)*GENERATED*"]), None, Path::new(""))?;
-    assert!(search.directory_matches_prefix("d/d/generated".into(), true));
-    assert!(search.directory_matches_prefix("d/d/generated".into(), false));
-    Ok(())
-}
-
-#[test]
-fn directory_matches_prefix_all_excluded() -> TestResult {
-    for spec in ["!dir", "!dir/", "!d*", "!di*", "!dir/*", "!dir/*.o", "!*ir"] {
-        for specs in [&[spec] as &[_], &[spec, "other"]] {
-            let search = gix_pathspec::Search::from_specs(pathspecs(specs), None, Path::new(""))?;
-            assert!(
-                !search.directory_matches_prefix("dir".into(), false),
-                "{spec}: must not match, it's excluded"
-            );
         }
     }
     Ok(())
@@ -149,7 +37,7 @@ fn no_pathspecs_match_everything() -> TestResult {
     let mut search = gix_pathspec::Search::from_specs([], None, Path::new(""))?;
     assert_eq!(search.patterns().count(), 0, "nothing artificial is added");
     let m = search
-        .pattern_matching_relative_path("hello".into(), None, &mut no_attrs)
+        .pattern_matching_relative_path("hello".into(), None, &mut no_attrs)?
         .expect("matches");
     assert_eq!(m.pattern.prefix_directory(), "", "there is no prefix as none was given");
     assert_eq!(m.kind, Always, "no pathspec always matches");
@@ -158,7 +46,6 @@ fn no_pathspecs_match_everything() -> TestResult {
         "this is actually a fake pattern, as we have to match even though there isn't anything"
     );
     assert!(search.can_match_relative_path("anything".into(), None));
-    assert!(search.directory_matches_prefix("anything".into(), false));
     Ok(())
 }
 
@@ -166,36 +53,32 @@ fn no_pathspecs_match_everything() -> TestResult {
 fn included_directory_and_excluded_subdir_top_level_with_prefix() -> TestResult {
     let mut search = gix_pathspec::Search::from_specs(pathspecs(&[":/foo", ":!/foo/target/"]), None, Path::new("foo"))?;
     let m = search
-        .pattern_matching_relative_path("foo".into(), Some(true), &mut no_attrs)
+        .pattern_matching_relative_path("foo".into(), Some(true), &mut no_attrs)?
         .expect("matches");
     assert_eq!(m.kind, Verbatim);
 
     let m = search
-        .pattern_matching_relative_path("foo/bar".into(), Some(false), &mut no_attrs)
+        .pattern_matching_relative_path("foo/bar".into(), Some(false), &mut no_attrs)?
         .expect("matches");
     assert_eq!(m.kind, Prefix);
 
     let m = search
-        .pattern_matching_relative_path("foo/target".into(), Some(false), &mut no_attrs)
+        .pattern_matching_relative_path("foo/target".into(), Some(false), &mut no_attrs)?
         .expect("matches");
     assert_eq!(m.kind, Prefix, "files named `target` are allowed");
 
     let m = search
-        .pattern_matching_relative_path("foo/target".into(), Some(true), &mut no_attrs)
+        .pattern_matching_relative_path("foo/target".into(), Some(true), &mut no_attrs)?
         .expect("matches");
     assert!(m.is_excluded(), "directories named `target` are excluded");
     assert_eq!(m.kind, Verbatim);
 
     let m = search
-        .pattern_matching_relative_path("foo/target/file".into(), Some(false), &mut no_attrs)
+        .pattern_matching_relative_path("foo/target/file".into(), Some(false), &mut no_attrs)?
         .expect("matches");
     assert!(m.is_excluded(), "everything below `target/` is also excluded");
     assert_eq!(m.kind, Prefix);
 
-    assert!(search.directory_matches_prefix("foo/bar".into(), false));
-    assert!(search.directory_matches_prefix("foo/bar".into(), true));
-    assert!(search.directory_matches_prefix("foo".into(), false));
-    assert!(search.directory_matches_prefix("foo".into(), true));
     assert!(search.can_match_relative_path("foo".into(), Some(true)));
     assert!(search.can_match_relative_path("foo".into(), Some(false)));
     assert!(search.can_match_relative_path("foo/hi".into(), Some(true)));
@@ -204,17 +87,155 @@ fn included_directory_and_excluded_subdir_top_level_with_prefix() -> TestResult 
 }
 
 #[test]
+fn directory_only_globs_match_slash_terminated_paths() -> TestResult {
+    let mut search = gix_pathspec::Search::from_specs(pathspecs(&[":(exclude,glob)dir/*/"]), None, Path::new(""))?;
+    for (path, excluded) in [("dir/", false), ("dir/sub/", true), ("dir/sub", true)] {
+        let matched = search
+            .pattern_matching_relative_path(path.into(), Some(true), &mut no_attrs)?
+            .expect("an exclusion-only pathspec produces a match result");
+        assert_eq!(
+            matched.is_excluded(),
+            excluded,
+            "the glob selects direct subdirectories of dir: {path}"
+        );
+    }
+
+    let mut search = gix_pathspec::Search::from_specs(pathspecs(&[":(glob)dir/**/"]), None, Path::new(""))?;
+    assert!(
+        search
+            .pattern_matching_relative_path("dir/".into(), Some(true), &mut no_attrs)?
+            .is_some(),
+        "a recursive directory glob can match zero directory components"
+    );
+    Ok(())
+}
+
+#[test]
+fn directory_matching_uses_a_trailing_slash() -> TestResult {
+    for (spec, directory, repository, other) in [
+        (
+            "dir/s?b*",
+            (Some(WildcardMatch), false),
+            Some(WildcardMatch),
+            Some(WildcardMatch),
+        ),
+        ("dir/sub?", (Some(WildcardMatch), false), None, None),
+        (":(glob)dir/sub/**", (Some(WildcardMatch), false), None, None),
+        (
+            ":(glob)dir/s**",
+            (None, false),
+            Some(WildcardMatch),
+            Some(WildcardMatch),
+        ),
+        (":(glob)dir/*", (None, false), Some(WildcardMatch), Some(WildcardMatch)),
+        (":(glob)dir/*/", (Some(WildcardMatch), true), Some(WildcardMatch), None),
+    ] {
+        let mut search = gix_pathspec::Search::from_specs(pathspecs(&[spec]), None, Path::new(""))?;
+        let matched = search.match_directory("dir/sub".into(), &mut no_attrs)?;
+        assert_eq!(
+            (matched.matched.map(|m| m.kind), matched.matched_directory_glob),
+            directory,
+            "the slash-terminated directory and summary scope for {spec}"
+        );
+        for (is_dir, expected) in [(true, repository), (false, other)] {
+            assert_eq!(
+                search
+                    .pattern_matching_relative_path("dir/sub".into(), Some(is_dir), &mut no_attrs)?
+                    .map(|m| m.kind),
+                expected,
+                "matching an entry given without the trailing slash (directory={is_dir}) for {spec}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn traversal_attributes_receive_the_path_without_a_slash() -> TestResult {
+    let mut search = gix_pathspec::Search::from_specs(pathspecs(&[":(glob,attr:marker)dir/*/"]), None, Path::new(""))?;
+    let mut called = false;
+    let matched = search.match_directory("dir/sub".into(), &mut |path, _, is_dir, _| {
+        assert_eq!(path, "dir/sub", "attribute lookup uses the repository-relative path");
+        assert!(is_dir, "the path's type still reaches attribute lookup");
+        called = true;
+        Ok(())
+    })?;
+    assert!(called, "the attribute filter is evaluated for matching directories");
+    assert!(
+        matched.matched.is_none() && !matched.matched_directory_glob,
+        "attributes can reject the match"
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_attribute_lookups_only_abort_undecided_matches() -> TestResult {
+    use gix_error::{ErrorExt, message};
+
+    let mut search = gix_pathspec::Search::from_specs(
+        pathspecs(&["*", ":(exclude,attr:protect)candidate"]),
+        None,
+        Path::new(""),
+    )?;
+    let mut attributes =
+        |_: &BStr, _, _, _: &mut gix_attributes::search::Outcome| Err(message("attribute lookup failed").raise());
+    let matched = search
+        .pattern_matching_relative_path("unrelated".into(), Some(false), &mut attributes)?
+        .expect("matches the positive pathspec without resolving attributes");
+    assert!(!matched.is_excluded());
+    let err = search
+        .pattern_matching_relative_path("candidate".into(), Some(false), &mut attributes)
+        .expect_err("a relevant lookup error prevents a match decision");
+    assert!(err.to_string().contains("attribute lookup failed"), "{err}");
+
+    for (patterns, expected_exclusion) in [
+        (&["cand*.log", ":(exclude,attr:protect)candidate"][..], None),
+        (&[":(attr:tag)candidate", "candidate"][..], Some(false)),
+        (
+            &["candidate", ":(exclude,attr:protect)candidate", ":(exclude)candidate"][..],
+            Some(true),
+        ),
+    ] {
+        let mut search = gix_pathspec::Search::from_specs(pathspecs(patterns), None, Path::new(""))?;
+        assert_eq!(
+            search
+                .pattern_matching_relative_path("candidate".into(), Some(false), &mut attributes)?
+                .map(|m| m.is_excluded()),
+            expected_exclusion,
+            "a failed lookup is irrelevant when the other operands decide selection for {patterns:?}"
+        );
+    }
+
+    let mut search = gix_pathspec::Search::from_specs(
+        pathspecs(&[":(glob)dir/*", ":(attr:tag)dir", ":(glob)di[r]/"]),
+        None,
+        Path::new(""),
+    )?;
+    let matched = search.match_directory("dir".into(), &mut attributes)?;
+    assert_eq!(
+        matched.matched.map(|m| m.sequence_number),
+        Some(0),
+        "the first inclusion already decides directory membership"
+    );
+    assert!(
+        matched.matched_directory_glob,
+        "a later operand can still authorize a directory summary"
+    );
+    Ok(())
+}
+
+#[test]
 fn starts_with() -> TestResult {
     let mut search = gix_pathspec::Search::from_specs(pathspecs(&["a/*"]), None, Path::new(""))?;
     assert!(
         search
-            .pattern_matching_relative_path("a".into(), Some(false), &mut no_attrs)
+            .pattern_matching_relative_path("a".into(), Some(false), &mut no_attrs)?
             .is_none(),
         "this can only match if it's a directory"
     );
     assert!(
         search
-            .pattern_matching_relative_path("a".into(), Some(true), &mut no_attrs)
+            .pattern_matching_relative_path("a".into(), Some(true), &mut no_attrs)?
             .is_none(),
         "can't match as the '*' part is missing in value"
     );
@@ -223,18 +244,16 @@ fn starts_with() -> TestResult {
         "prefix-matches work though"
     );
     assert!(
-        search.can_match_relative_path("a".into(), Some(false)),
+        !search.can_match_relative_path("a".into(), Some(false)),
         "but not if it's a file"
     );
     assert!(
         search.can_match_relative_path("a".into(), None),
         "if unspecified, we match for good measure"
     );
-    assert!(search.directory_matches_prefix("a".into(), false));
-    assert!(!search.directory_matches_prefix("ab".into(), false));
     assert_eq!(
         search
-            .pattern_matching_relative_path("a/file".into(), None, &mut no_attrs)
+            .pattern_matching_relative_path("a/file".into(), None, &mut no_attrs)?
             .expect("matches")
             .kind,
         WildcardMatch,
@@ -248,7 +267,7 @@ fn simplified_search_respects_must_be_dir() -> TestResult {
     let mut search = gix_pathspec::Search::from_specs(pathspecs(&["a/be/"]), None, Path::new(""))?;
     assert_eq!(
         search
-            .pattern_matching_relative_path("a/be/file".into(), Some(false), &mut no_attrs)
+            .pattern_matching_relative_path("a/be/file".into(), Some(false), &mut no_attrs)?
             .expect("matches as this is a prefix match")
             .kind,
         Prefix,
@@ -300,7 +319,7 @@ fn simplified_search_respects_must_be_dir() -> TestResult {
     );
     assert!(
         search
-            .pattern_matching_relative_path("a/b".into(), None, &mut no_attrs)
+            .pattern_matching_relative_path("a/b".into(), None, &mut no_attrs)?
             .is_none(),
         "no match if it's not the whole pattern that matches"
     );
@@ -371,9 +390,10 @@ fn simplified_search_wildcards_simple() -> TestResult {
             !search.can_match_relative_path("di".into(), is_dir),
             "prefix is not enough"
         );
-        assert!(
+        assert_eq!(
             search.can_match_relative_path("dir".into(), is_dir),
-            "directories can match"
+            is_dir != Some(false),
+            "only directories can contain a matching descendant"
         );
         assert!(
             search.can_match_relative_path("dir/file".into(), is_dir),
@@ -401,6 +421,62 @@ fn simplified_search_handles_nil() -> TestResult {
     assert!(!search.can_match_relative_path("a".into(), Some(true)));
     assert!(!search.can_match_relative_path("a/b".into(), Some(true)));
 
+    Ok(())
+}
+
+#[test]
+fn traversal_prefixes_end_at_shared_directory_boundaries() -> TestResult {
+    for patterns in [&["foo*/"][..], &["foo/", "foobar/"], &["foo/", "foobar*/"]] {
+        let search = gix_pathspec::Search::from_specs(pathspecs(patterns), None, Path::new(""))?;
+        assert_eq!(search.common_prefix(), "foo", "{patterns:?}");
+        assert!(search.longest_common_directory()?.is_none(), "{patterns:?}");
+        assert!(
+            search.can_match_relative_path("foobar".into(), Some(true)),
+            "{patterns:?}"
+        );
+    }
+
+    let search = gix_pathspec::Search::from_specs(
+        pathspecs(&[":(literal)nested*/file", ":(exclude,attr:keep)"]),
+        None,
+        Path::new(""),
+    )?;
+    assert_eq!(search.longest_common_directory()?, Some(Path::new("nested*").into()));
+    assert!(search.can_match_relative_path("nested*".into(), Some(true)));
+    assert!(search.could_exclude_in_directory("nested*".into()));
+    Ok(())
+}
+
+#[test]
+fn working_directory_prefixes_are_literal_in_globs() -> TestResult {
+    for spec in ["*.tmp", ":(glob)*.tmp", ":(icase)*.TMP"] {
+        let mut search = gix_pathspec::Search::from_specs(
+            pathspecs(&[spec, ":(top)elsewhere"]),
+            Some(Path::new("project[1]")),
+            Path::new(""),
+        )?;
+        assert!(
+            search.can_match_relative_path("project[1]".into(), Some(true)),
+            "{spec} can match below the working directory"
+        );
+        assert!(
+            !search.can_match_relative_path("project1".into(), Some(true)),
+            "{spec} cannot match below the sibling directory"
+        );
+        for (path, expected) in [
+            ("project[1]/local.tmp", Some(WildcardMatch)),
+            ("project1/local.tmp", None),
+            ("project[1]other/local.tmp", None),
+        ] {
+            assert_eq!(
+                search
+                    .pattern_matching_relative_path(path.into(), Some(false), &mut no_attrs)?
+                    .map(|m| m.kind),
+                expected,
+                "{spec} on {path}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -479,13 +555,13 @@ fn no_pathspecs_respect_prefix() -> TestResult {
     );
     assert!(
         search
-            .pattern_matching_relative_path("hello".into(), None, &mut no_attrs)
+            .pattern_matching_relative_path("hello".into(), None, &mut no_attrs)?
             .is_none(),
         "not the right prefix"
     );
     assert!(!search.can_match_relative_path("hello".into(), None));
     let m = search
-        .pattern_matching_relative_path("a/b".into(), None, &mut no_attrs)
+        .pattern_matching_relative_path("a/b".into(), None, &mut no_attrs)?
         .expect("match");
     assert_eq!(
         m.pattern.prefix_directory(),
@@ -554,6 +630,7 @@ fn prefixes_are_always_case_sensitive() -> TestResult {
             .filter(|relative_path| {
                 search
                     .pattern_matching_relative_path(relative_path.as_str().into(), Some(false), &mut no_attrs)
+                    .expect("no attributes to load")
                     .is_some()
             })
             .collect();
@@ -644,9 +721,11 @@ mod baseline {
                             Some(items_are_dirs),
                             &mut |rela_path, case, is_dir, out| {
                                 out.initialize(&collection);
-                                attrs.pattern_matching_relative_path(rela_path, case, Some(is_dir), out)
+                                attrs.pattern_matching_relative_path(rela_path, case, Some(is_dir), out);
+                                Ok(())
                             },
                         )
+                        .expect("attributes are already loaded from the fixture")
                         .is_some_and(|m| !m.is_excluded())
                 })
                 .cloned()
@@ -753,6 +832,11 @@ mod baseline {
     }
 }
 
-fn no_attrs(_: &BStr, _: gix_glob::pattern::Case, _: bool, _: &mut gix_attributes::search::Outcome) -> bool {
+fn no_attrs(
+    _: &BStr,
+    _: gix_glob::pattern::Case,
+    _: bool,
+    _: &mut gix_attributes::search::Outcome,
+) -> gix_error::Result<()> {
     unreachable!("must not be called")
 }

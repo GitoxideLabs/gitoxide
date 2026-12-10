@@ -89,15 +89,18 @@ pub(super) mod function {
     ) -> Result<()> {
         let mut blob_buf = Vec::new();
         let mut specs = repo.pathspec(
-            true,
             // TODO: ideally this could accept patterns already.
             patterns.clone().into_iter().map(|p| p.to_bstring()),
-            true,
             index,
             gix::worktree::stack::state::attributes::Source::IdMapping,
+            gix::pathspec::Options {
+                empty_patterns_match_prefix: true,
+                inherit_ignore_case: true,
+            },
         )?;
 
-        for (rela_path, entry) in specs.index_entries_with_paths(index).into_iter().flatten() {
+        for item in specs.index_entries_with_paths(index).into_iter().flatten() {
+            let (rela_path, entry) = item?;
             if rela_path.contains(&b'\n') {
                 bail!(
                     "Entry at \"{rela_path}\" contained a newline, which currently can't be encoded. Preferred newlines over NULL separation."

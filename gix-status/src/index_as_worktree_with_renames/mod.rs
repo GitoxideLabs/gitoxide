@@ -23,7 +23,6 @@ pub(super) mod function {
         index_as_worktree_with_renames::{
             Context, Entry, Options, Outcome, RewriteSource, VisitEntry, function::rewrite::ModificationOrDirwalkEntry,
         },
-        is_dir_to_mode,
     };
 
     /// Similar to [`index_as_worktree(…)`](crate::index_as_worktree()), except that it will automatically
@@ -130,14 +129,11 @@ pub(super) mod function {
                                             index,
                                             ignore_case_index_lookup: dirwalk_ctx.ignore_case_index_lookup,
                                             pathspec: &mut pathspec,
-                                            pathspec_attributes: &mut |relative_path, case, is_dir, out| {
+                                            pathspec_attributes: &mut |relative_path, _, is_dir, out| {
                                                 let stack = pathspec_attr_stack
                                                     .as_mut()
                                                     .expect("can only be called if attributes are used in patterns");
-                                                stack
-                                                    .set_case(case)
-                                                    .at_entry(relative_path, Some(is_dir_to_mode(is_dir)), &objects)
-                                                    .is_ok_and(|platform| platform.matching_attributes(out))
+                                                stack.collect_attributes(relative_path, is_dir, &objects, out)
                                             },
                                             excludes: excludes.as_mut(),
                                             objects: &objects,
@@ -459,6 +455,10 @@ pub(super) mod function {
         impl<T, U, Interrupt: Fn() -> bool> gix_dir::walk::Delegate for Delegate<'_, T, U, Interrupt> {
             fn should_interrupt(&self) -> bool {
                 (self.interrupted)()
+            }
+
+            fn can_recurse(&mut self, _entry: EntryRef<'_>, default: bool) -> bool {
+                default
             }
 
             fn emit(&mut self, entry: EntryRef<'_>, collapsed_directory_status: Option<Status>) -> Action {

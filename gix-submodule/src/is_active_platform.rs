@@ -23,17 +23,14 @@ impl IsActivePlatform {
             gix_pathspec::attributes::glob::pattern::Case,
             bool,
             &mut gix_pathspec::attributes::search::Outcome,
-        ) -> bool,
+        ) -> Result<()>,
     ) -> Result<bool> {
         if let Some(val) = config.boolean_by("submodule", Some(name), "active")? {
             return Ok(val);
         }
-        if let Some(val) = self.search.as_mut().map(|search| {
-            search
-                .pattern_matching_relative_path(name, Some(true), attributes)
-                .is_some_and(|m| !m.is_excluded())
-        }) {
-            return Ok(val);
+        if let Some(search) = self.search.as_mut() {
+            let matched = search.pattern_matching_relative_path(name, Some(true), attributes)?;
+            return Ok(matched.is_some_and(|m| !m.is_excluded()));
         }
         Ok(config.string_by("submodule", Some(name), "url").is_some())
     }

@@ -54,17 +54,21 @@ pub(crate) mod function {
                 }
             }
             PathsOrPatterns::Patterns(patterns) => {
+                let options = gix::pathspec::Options {
+                    empty_patterns_match_prefix: true,
+                    inherit_ignore_case: true,
+                };
                 let mut pathspec = repo.pathspec(
-                    true,
                     patterns.iter(),
-                    true,
                     &index,
                     gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping
                         .adjust_for_bare(repo.is_bare()),
+                    options,
                 )?;
                 let mut pathspec_matched_entry = false;
                 if let Some(it) = pathspec.index_entries_with_paths(&index) {
-                    for (path, entry) in it {
+                    for item in it {
+                        let (path, entry) = item?;
                         pathspec_matched_entry = true;
                         let entry = cache.at_entry(path, entry.mode.into())?;
                         if !entry.matching_attributes(&mut matches) {
@@ -78,12 +82,11 @@ pub(crate) mod function {
                     // TODO(borrowchk): this shouldn't be necessary at all, but `pathspec` stays borrowed mutably for some reason.
                     //                  It's probably due to the strange lifetimes of `index_entries_with_paths()`.
                     let pathspec = repo.pathspec(
-                        true,
                         patterns.iter(),
-                        true,
                         &index,
                         gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping
                             .adjust_for_bare(repo.is_bare()),
+                        options,
                     )?;
                     let workdir = repo.workdir();
                     for pattern in pathspec.search().patterns() {

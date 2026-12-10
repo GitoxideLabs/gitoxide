@@ -18,19 +18,22 @@ pub(super) mod function {
         let repo = gix::open(worktree_dir)?;
         let index = repo.index()?;
         let mut specs = repo.pathspec(
-            true,
             // TODO: ideally this could accept patterns already.
             patterns.into_iter().map(|p| p.to_bstring()),
-            true,
             &index,
             gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
+            gix::pathspec::Options {
+                empty_patterns_match_prefix: true,
+                inherit_ignore_case: true,
+            },
         )?;
         let mut create_dir = CreateDir { dry_run };
         let mut stack = gix::fs::Stack::new(destination_dir);
-        for (rela_path, _entry) in specs
+        for item in specs
             .index_entries_with_paths(&index)
             .ok_or_raise(|| message("Didn't find a single entry to copy"))?
         {
+            let (rela_path, _entry) = item?;
             let rela_path = gix::path::from_bstr(rela_path)?;
             let src = worktree_dir.join(&rela_path);
             stack

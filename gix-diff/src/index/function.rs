@@ -35,7 +35,7 @@ pub fn diff<'rhs, 'lhs: 'rhs, Find>(
     mut cb: impl FnMut(ChangeRef<'lhs, 'rhs>) -> Result<Action>,
     rewrite_options: Option<RewriteOptions<'_, Find>>,
     pathspec: &mut gix_pathspec::Search,
-    pathspec_attributes: &mut dyn FnMut(&BStr, Case, bool, &mut gix_attributes::search::Outcome) -> bool,
+    pathspec_attributes: &mut dyn FnMut(&BStr, Case, bool, &mut gix_attributes::search::Outcome) -> Result<()>,
 ) -> Result<Option<rewrites::Outcome>>
 where
     Find: gix_object::FindObjectOrHeader,
@@ -63,7 +63,7 @@ where
     let pattern_matches = RefCell::new(|relative_path, entry: &gix_index::Entry| {
         pathspec
             .pattern_matching_relative_path(relative_path, Some(entry.mode.is_submodule()), pathspec_attributes)
-            .is_some_and(|m| !m.is_excluded())
+            .map(|matched| matched.is_some_and(|m| !m.is_excluded()))
     });
 
     let (mut lhs_iter, mut rhs_iter) = (
@@ -71,13 +71,21 @@ where
             .iter()
             .enumerate()
             .map(|(idx, e)| (idx + lhs_range.start, e.path(lhs), e))
-            .filter(|(_, path, e)| pattern_matches.borrow_mut()(path, e)),
+            .filter_map(|item| {
+                pattern_matches.borrow_mut()(item.1, item.2)
+                    .map(|matched| matched.then_some(item))
+                    .transpose()
+            }),
         rhs.entries()[rhs_range.clone()]
             .iter()
             .enumerate()
             .filter(|(_, entry)| !entry.flags.contains(gix_index::entry::Flags::INTENT_TO_ADD))
             .map(|(idx, e)| (idx + rhs_range.start, e.path(rhs), e))
-            .filter(|(_, path, e)| pattern_matches.borrow_mut()(path, e)),
+            .filter_map(|item| {
+                pattern_matches.borrow_mut()(item.1, item.2)
+                    .map(|matched| matched.then_some(item))
+                    .transpose()
+            }),
     );
 
     let mut resource_cache_storage = None;
@@ -92,7 +100,7 @@ where
         },
     );
 
-    let (mut lhs_storage, mut rhs_storage) = (lhs_iter.next(), rhs_iter.next());
+    let (mut lhs_storage, mut rhs_storage) = (lhs_iter.next().transpose()?, rhs_iter.next().transpose()?);
     loop {
         match (lhs_storage, rhs_storage) {
             (Some(lhs), Some(rhs)) => {
@@ -101,14 +109,14 @@ where
                 match lhs_path.cmp(rhs_path) {
                     Ordering::Less => match emit_deletion(lhs, &mut cb, tracker.as_mut())? {
                         std::ops::ControlFlow::Continue(()) => {
-                            lhs_storage = lhs_iter.next();
+                            lhs_storage = lhs_iter.next().transpose()?;
                         }
                         std::ops::ControlFlow::Break(()) => return Ok(None),
                     },
                     Ordering::Equal => {
                         if rhs_entry.stage() != gix_index::entry::Stage::Unconflicted {
-                            rhs_storage = rhs_iter.next();
-                            lhs_storage = lhs_iter.next();
+                            rhs_storage = rhs_iter.next().transpose()?;
+                            lhs_storage = lhs_iter.next().transpose()?;
                             continue;
                         }
                         if lhs_entry.id != rhs_entry.id || lhs_entry.mode != rhs_entry.mode {
@@ -133,12 +141,12 @@ where
                                 }
                             }
                         }
-                        lhs_storage = lhs_iter.next();
-                        rhs_storage = rhs_iter.next();
+                        lhs_storage = lhs_iter.next().transpose()?;
+                        rhs_storage = rhs_iter.next().transpose()?;
                     }
                     Ordering::Greater => match emit_addition(rhs, &mut cb, tracker.as_mut())? {
                         std::ops::ControlFlow::Continue(()) => {
-                            rhs_storage = rhs_iter.next();
+                            rhs_storage = rhs_iter.next().transpose()?;
                         }
                         std::ops::ControlFlow::Break(()) => return Ok(None),
                     },
@@ -147,13 +155,13 @@ where
             (Some(lhs), None) => match emit_deletion(lhs, &mut cb, tracker.as_mut())? {
                 std::ops::ControlFlow::Break(()) => return Ok(None),
                 std::ops::ControlFlow::Continue(()) => {
-                    lhs_storage = lhs_iter.next();
+                    lhs_storage = lhs_iter.next().transpose()?;
                 }
             },
             (None, Some(rhs)) => match emit_addition(rhs, &mut cb, tracker.as_mut())? {
                 std::ops::ControlFlow::Break(()) => return Ok(None),
                 std::ops::ControlFlow::Continue(()) => {
-                    rhs_storage = rhs_iter.next();
+                    rhs_storage = rhs_iter.next().transpose()?;
                 }
             },
             (None, None) => break,

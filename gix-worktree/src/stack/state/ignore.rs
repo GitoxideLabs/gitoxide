@@ -38,7 +38,7 @@ impl Source {
 }
 
 /// Various aggregate numbers related [`Ignore`].
-#[derive(Default, Clone, Copy, Debug)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Statistics {
     /// Amount of patterns buffers read from the index.
@@ -94,16 +94,16 @@ impl Ignore {
         case: Case,
     ) -> Option<gix_ignore::search::Match<'_>> {
         let groups = self.match_groups();
-        let mut dir_match = None;
-        for (source, mapping) in self
-            .matched_directory_patterns_stack
-            .iter()
-            .rev()
-            .filter_map(|v| *v)
-            .map(|(gidx, plidx, pidx)| {
-                let list = &groups[gidx].patterns[plidx];
-                (list.source.as_deref(), &list.patterns[pidx])
-            })
+        let mut inherited_exclude = None;
+        let mut inherited_negation = None;
+        for (source, mapping) in
+            self.matched_directory_patterns_stack
+                .iter()
+                .filter_map(|v| *v)
+                .map(|(gidx, plidx, pidx)| {
+                    let list = &groups[gidx].patterns[plidx];
+                    (list.source.as_deref(), &list.patterns[pidx])
+                })
         {
             let match_ = gix_ignore::search::Match {
                 pattern: &mapping.pattern,
@@ -112,20 +112,26 @@ impl Ignore {
                 source,
             };
             if mapping.pattern.is_negative() {
-                dir_match.get_or_insert(match_);
+                inherited_negation = Some(match_);
+            } else if mapping.value == gix_ignore::Kind::Precious {
+                return Some(match_);
             } else {
-                // An excluded ancestor excludes all descendants, even if a nearer directory matches a negation.
-                // For example, `tld/` in the root `.gitignore` still excludes `tld/sd/file` when
-                // `tld/.gitignore` contains `!sd/`. Our stack records that negation for `tld/sd`,
-                // but Git doesn't consult ignore files inside the excluded `tld` directory.
-                return match_.into();
+                // An excluded ancestor decides ordinary ignore status for its subtree.
+                inherited_exclude.get_or_insert(match_);
             }
         }
-        groups
+        let path_match = groups
             .iter()
             .rev()
-            .find_map(|group| group.pattern_matching_relative_path(relative_path, is_dir, case))
-            .or(dir_match)
+            .find_map(|group| group.pattern_matching_relative_path(relative_path, is_dir, case));
+        if path_match
+            .as_ref()
+            .is_some_and(|m| m.kind == gix_ignore::Kind::Precious && !m.pattern.is_negative())
+        {
+            return path_match;
+        }
+        // A more specific rule may add precious protection, but cannot weaken an ancestor's.
+        inherited_exclude.or(path_match).or(inherited_negation)
     }
 
     /// Like `matching_exclude_pattern()` but without checking if the current directory is excluded.

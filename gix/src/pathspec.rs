@@ -4,15 +4,24 @@ pub use gix_pathspec::*;
 use crate::{AttributeStack, Pathspec, PathspecDetached, Repository, Result, bstr::BStr};
 use gix_error::ResultExt;
 
+/// Settings for creating a repository-backed [`Pathspec`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Options {
+    /// Limit the implicit inclusion from empty, nil (`:`), and exclusion-only pathspecs to the
+    /// [repository prefix](Repository::prefix). By default, implicit inclusion covers the whole repository,
+    /// from the top.
+    pub empty_patterns_match_prefix: bool,
+    /// Also enable case-insensitive matching by default if `core.ignoreCase` is `true`.
+    /// Leave this disabled (the default) when matching index or tree entries.
+    /// Either way, explicit case-insensitive patterns and pathspec configuration are respected.
+    pub inherit_ignore_case: bool,
+}
+
 /// Lifecycle
 impl<'repo> Pathspec<'repo> {
-    /// Create a new instance by parsing `patterns` into [`Pathspecs`](Pattern) to make them usable for searches.
-    /// `make_attribute` may be called if one of the patterns has a `(attr:a)` element which requires attribute matching. It should
-    /// be used to control where attributes are coming from.
-    /// If `inherit_ignore_case` is `true`, the pathspecs may have their ignore-case default overridden to be case-insensitive by default.
-    /// This only works towards turning ignore-case for pathspecs on, but won't ever turn that setting off if.
-    /// If `empty_patterns_match_prefix` is `true`, then even empty patterns will match only what's inside of the prefix. Otherwise
-    /// they will match everything.
+    /// Parse `patterns` into a pathspec search attached to `repo`.
+    /// `make_attributes` is called only if one of the patterns requires attribute matching, such as `:(attr:a)`.
+    /// Use it to control where attributes are loaded from.
     ///
     /// ### Deviation
     ///
@@ -20,22 +29,35 @@ impl<'repo> Pathspec<'repo> {
     /// queries as well.
     pub fn new(
         repo: &'repo Repository,
-        empty_patterns_match_prefix: bool,
         patterns: impl IntoIterator<Item = impl AsRef<BStr>>,
-        inherit_ignore_case: bool,
         make_attributes: impl FnOnce() -> Result<gix_worktree::Stack>,
+        options: Options,
     ) -> Result<Self> {
+        let Options {
+            empty_patterns_match_prefix,
+            inherit_ignore_case,
+        } = options;
         let defaults = repo.pathspec_defaults_inherit_ignore_case(inherit_ignore_case)?;
-        let patterns = patterns
+        let mut patterns = patterns
             .into_iter()
             .map(move |p| parse(p.as_ref(), defaults))
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        patterns.retain(|pattern| !pattern.is_nil());
         let needs_cache = patterns.iter().any(|p| !p.attributes.is_empty());
         let prefix = if patterns.is_empty() && !empty_patterns_match_prefix {
             None
         } else {
             repo.prefix()?
         };
+        // An exclusion-only search defaults to the whole worktree. Add the same prefix include
+        // as for an empty pathspec: the empty directory pattern normalizes to the prefix,
+        // so a command like `clean` run from a subdirectory stays scoped to it.
+        if empty_patterns_match_prefix
+            && prefix.is_some_and(|prefix| !prefix.as_os_str().is_empty())
+            && patterns.iter().all(Pattern::is_excluded)
+        {
+            patterns.push(Pattern::from_literal(&[], MagicSignature::MUST_BE_DIR));
+        }
         let search = Search::from_specs(
             patterns,
             prefix,
@@ -103,6 +125,7 @@ impl<'repo> Pathspec<'repo> {
     /// Return the first [`Match`](search::Match) of `relative_path`, or `None`.
     /// Note that the match might [be excluded](search::Match::is_excluded()).
     /// `is_dir` is true if `relative_path` is a directory.
+    /// Returns an error if the attributes needed to evaluate a pathspec could not be loaded.
     #[doc(
         alias = "match_diff",
         alias = "match_tree",
@@ -115,38 +138,39 @@ impl<'repo> Pathspec<'repo> {
         &mut self,
         relative_path: impl Into<&'a BStr>,
         is_dir: Option<bool>,
-    ) -> Option<gix_pathspec::search::Match<'_>> {
+    ) -> Result<Option<gix_pathspec::search::Match<'_>>> {
         self.search.pattern_matching_relative_path(
             relative_path.into(),
             is_dir,
-            &mut |relative_path, case, is_dir, out| {
+            &mut |relative_path, _, is_dir, out| {
                 let stack = self.stack.as_mut().expect("initialized in advance");
-                stack
-                    .set_case(case)
-                    .at_entry(relative_path, Some(is_dir_to_mode(is_dir)), &self.repo.objects)
-                    .is_ok_and(|platform| platform.matching_attributes(out))
+                stack.collect_attributes(relative_path, is_dir, &self.repo.objects, out)
             },
         )
     }
 
     /// The simplified version of [`pattern_matching_relative_path()`](Self::pattern_matching_relative_path()) which returns
     /// `true` if `relative_path` is included in the set of positive pathspecs, while not being excluded.
-    pub fn is_included<'a>(&mut self, relative_path: impl Into<&'a BStr>, is_dir: Option<bool>) -> bool {
-        self.pattern_matching_relative_path(relative_path, is_dir)
-            .is_some_and(|m| !m.is_excluded())
+    pub fn is_included<'a>(&mut self, relative_path: impl Into<&'a BStr>, is_dir: Option<bool>) -> Result<bool> {
+        Ok(self
+            .pattern_matching_relative_path(relative_path, is_dir)?
+            .is_some_and(|m| !m.is_excluded()))
     }
 
     /// Return an iterator over all entries along with their path if the path matches the pathspec, or `None` if the pathspec is
     /// known to match no entry.
+    /// An item can be an error if attributes for that entry could not be loaded.
     // TODO: tests
     pub fn index_entries_with_paths<'s: 'repo, 'a: 'repo>(
         &'s mut self,
         index: &'a gix_index::State,
-    ) -> Option<impl Iterator<Item = (&'a BStr, &'a gix_index::Entry)> + 'repo + 's> {
+    ) -> Option<impl Iterator<Item = Result<(&'a BStr, &'a gix_index::Entry)>> + 'repo + 's> {
         index.prefixed_entries(self.search.common_prefix()).map(|entries| {
             entries.iter().filter_map(move |entry| {
                 let path = entry.path(index);
-                self.is_included(path, Some(false)).then_some((path, entry))
+                self.is_included(path, Some(false))
+                    .map(|included| included.then_some((path, entry)))
+                    .transpose()
             })
         })
     }
@@ -157,6 +181,7 @@ impl PathspecDetached {
     /// Return the first [`Match`](search::Match) of `relative_path`, or `None`.
     /// Note that the match might [be excluded](search::Match::is_excluded()).
     /// `is_dir` is true if `relative_path` is a directory.
+    /// Returns an error if the attributes needed to evaluate a pathspec could not be loaded.
     #[doc(
         alias = "match_diff",
         alias = "match_tree",
@@ -169,32 +194,22 @@ impl PathspecDetached {
         &mut self,
         relative_path: impl Into<&'a BStr>,
         is_dir: Option<bool>,
-    ) -> Option<gix_pathspec::search::Match<'_>> {
+    ) -> Result<Option<gix_pathspec::search::Match<'_>>> {
         self.search.pattern_matching_relative_path(
             relative_path.into(),
             is_dir,
-            &mut |relative_path, case, is_dir, out| {
+            &mut |relative_path, _, is_dir, out| {
                 let stack = self.stack.as_mut().expect("initialized in advance");
-                stack
-                    .set_case(case)
-                    .at_entry(relative_path, Some(is_dir_to_mode(is_dir)), &self.odb)
-                    .is_ok_and(|platform| platform.matching_attributes(out))
+                stack.collect_attributes(relative_path, is_dir, &self.odb, out)
             },
         )
     }
 
     /// The simplified version of [`pattern_matching_relative_path()`](Self::pattern_matching_relative_path()) which returns
     /// `true` if `relative_path` is included in the set of positive pathspecs, while not being excluded.
-    pub fn is_included<'a>(&mut self, relative_path: impl Into<&'a BStr>, is_dir: Option<bool>) -> bool {
-        self.pattern_matching_relative_path(relative_path, is_dir)
-            .is_some_and(|m| !m.is_excluded())
-    }
-}
-
-pub(crate) fn is_dir_to_mode(is_dir: bool) -> gix_index::entry::Mode {
-    if is_dir {
-        gix_index::entry::Mode::DIR
-    } else {
-        gix_index::entry::Mode::FILE
+    pub fn is_included<'a>(&mut self, relative_path: impl Into<&'a BStr>, is_dir: Option<bool>) -> Result<bool> {
+        Ok(self
+            .pattern_matching_relative_path(relative_path, is_dir)?
+            .is_some_and(|m| !m.is_excluded()))
     }
 }

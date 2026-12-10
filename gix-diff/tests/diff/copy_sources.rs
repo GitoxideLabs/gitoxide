@@ -83,7 +83,7 @@ fn tree_and_index_copies_use_the_original_source() -> TestResult {
                 find: &objects,
             }),
             &mut gix_pathspec::Search::from_specs([], None, &root)?,
-            &mut |_, _, _, _| false,
+            &mut |_, _, _, _| Ok(()),
         )?;
         index_changes.sort();
         assert_eq!(index_changes, expected, "index copies match Git for {case}");
@@ -656,7 +656,7 @@ fn directory_rewrites_match_git(
             find: &objects,
         }),
         &mut gix_pathspec::Search::from_specs([], None, &root)?,
-        &mut |_, _, _, _| false,
+        &mut |_, _, _, _| Ok(()),
     )?;
     actual.sort();
     assert_eq!(

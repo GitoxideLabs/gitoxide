@@ -1,274 +1,338 @@
 use bstr::{BStr, ByteSlice};
-use gix_glob::pattern::Case;
+use gix_error::Result;
+use gix_glob::{pattern::Case, wildmatch::Mode};
 
 use crate::{
     MagicSignature, Search, SearchMode,
-    search::{Match, MatchKind, MatchKind::*, Spec},
+    search::{DirectoryMatch, Match, MatchKind, MatchKind::*, Spec},
 };
+
+enum Subject {
+    /// An ordinary entry that has passed the common-prefix check.
+    Entry { is_dir: bool },
+    /// An ordinary directory encountered during a walk. Match with a trailing `/` except for
+    /// result-style exclusions, and record whether a directory glob allows summarizing its immediate files.
+    Directory,
+    /// A file or symlink directly inside a directory being considered for collapse. Check exclusions
+    /// even without a matching inclusion, so an excluded entry can veto the directory summary.
+    FileForCollapse,
+}
 
 impl Search {
     /// Return the first [`Match`] of `relative_path`, or `None`.
     /// `is_dir` is `true` if `relative_path` is a directory, or assumed `false` if `None`.
-    /// `attributes` is called as `attributes(relative_path, case, is_dir, outcome) -> has_match` to obtain for attributes for `relative_path`, if
-    /// the underlying pathspec defined an attribute filter, to be stored in `outcome`, returning true if there was a match.
-    /// All attributes of the pathspec have to be present in the defined value for the pathspec to match.
+    /// For a directory, a trailing slash in `relative_path` participates in wildcard matching.
+    /// When a path matches a pattern with an attribute filter, `attributes(relative_path, case, is_dir, outcome)`
+    /// must initialize `outcome` with the attributes for that path and return any lookup error.
+    /// A missing attribute satisfies an unspecified (`!name`) requirement. A lookup failure is
+    /// returned when the remaining operands leave selection undecided.
     ///
     /// Note that `relative_path` is expected to be starting at the same root as is assumed for this pattern, see
     /// [`crate::Pattern::normalize()`].
     /// Further, empty searches match everything, as if `:` was provided.
-    ///
-    /// ### Deviation
-    ///
-    /// The case-sensitivity of the attribute match is controlled by the sensitivity of the pathspec, instead of being based on the
-    /// case folding settings of the repository. That way we assure that the matching is consistent.
-    /// Higher-level crates should control this default case folding of pathspecs when instantiating them, which is when they can
-    /// set it to match the repository setting for more natural behaviour when, for instance, adding files to a repository:
-    /// as it stands, on a case-insensitive file system, `touch File && git add file` will not add the file, but also not error.
     pub fn pattern_matching_relative_path(
         &mut self,
         relative_path: &BStr,
         is_dir: Option<bool>,
-        attributes: &mut dyn FnMut(&BStr, Case, bool, &mut gix_attributes::search::Outcome) -> bool,
-    ) -> Option<Match<'_>> {
-        if relative_path.is_empty() {
-            return Some(Match {
+        attributes: &mut dyn FnMut(&BStr, Case, bool, &mut gix_attributes::search::Outcome) -> Result<()>,
+    ) -> Result<Option<Match<'_>>> {
+        if relative_path.is_empty() || self.patterns.is_empty() {
+            return Ok(Some(Match {
                 pattern: &self.match_all,
                 sequence_number: 0,
                 kind: Always,
+            }));
+        }
+        if self.common_prefix_len != 0 && !relative_path.starts_with(self.common_prefix()) {
+            return Ok(None);
+        }
+        self.match_path(
+            relative_path,
+            Subject::Entry {
+                is_dir: is_dir.unwrap_or(false),
+            },
+            attributes,
+        )
+        .map(|result| result.matched)
+    }
+
+    /// Match an ordinary directory with a trailing slash. Pass `relative_path` without the slash,
+    /// as it is also the path used for attribute lookups.
+    /// A search from [Self::exclusions_for_result_traversal()] uses the original path for exclusions.
+    ///
+    /// A match applies to the directory itself. Match its descendants independently, and use
+    /// [Self::can_match_relative_path()] to decide whether an unmatched directory may lead to a match.
+    pub fn match_directory(
+        &mut self,
+        relative_path: &BStr,
+        attributes: &mut dyn FnMut(&BStr, Case, bool, &mut gix_attributes::search::Outcome) -> Result<()>,
+    ) -> Result<DirectoryMatch<'_>> {
+        debug_assert!(
+            !relative_path.ends_with(b"/"),
+            "directory paths must not end with a slash"
+        );
+        self.match_path(relative_path, Subject::Directory, attributes)
+    }
+
+    /// Match a direct file or symlink in a directory selected for collapse. An exclusion can
+    /// veto the directory summary even if the file has no positive match of its own.
+    pub fn match_file_for_collapse(
+        &mut self,
+        relative_path: &BStr,
+        attributes: &mut dyn FnMut(&BStr, Case, bool, &mut gix_attributes::search::Outcome) -> Result<()>,
+    ) -> Result<Option<Match<'_>>> {
+        self.match_path(relative_path, Subject::FileForCollapse, attributes)
+            .map(|result| result.matched)
+    }
+
+    // Each caller supplies a known subject, so the compiler can specialize the matching loop.
+    #[inline(always)]
+    fn match_path(
+        &mut self,
+        relative_path: &BStr,
+        subject: Subject,
+        attributes: &mut dyn FnMut(&BStr, Case, bool, &mut gix_attributes::search::Outcome) -> Result<()>,
+    ) -> Result<DirectoryMatch<'_>> {
+        if relative_path.is_empty() || self.patterns.is_empty() {
+            return Ok(DirectoryMatch {
+                matched: Some(Match {
+                    pattern: &self.match_all,
+                    sequence_number: 0,
+                    kind: Always,
+                }),
+                ..Default::default()
             });
         }
-        let basename_not_important = None;
-        if relative_path
-            .get(..self.common_prefix_len)
-            .is_none_or(|rela_path_prefix| rela_path_prefix != self.common_prefix())
-        {
-            return None;
+        let directory = matches!(subject, Subject::Directory);
+        let exclusion_applies_independently = !matches!(subject, Subject::Entry { .. });
+        let is_dir = matches!(subject, Subject::Directory | Subject::Entry { is_dir: true });
+        let spelled_path = if directory {
+            self.traversal_path.clear();
+            self.traversal_path.extend_from_slice(relative_path);
+            self.traversal_path.push(b'/');
+            self.traversal_path.as_bstr()
+        } else {
+            relative_path
+        };
+
+        let within_common_prefix = !exclusion_applies_independently
+            || self.common_prefix_len == 0
+            || spelled_path.starts_with(self.common_prefix());
+
+        let patterns_len = self.patterns.len();
+        let mut result = DirectoryMatch::default();
+        let mut exclusion_error = None;
+        let mut inclusion_error = None;
+        for mapping in &mut self.patterns {
+            let spec = &mut mapping.value;
+            let excluded = spec.pattern.is_excluded();
+            let directory_glob = directory
+                && spec.attrs_match.is_none()
+                && spec.wildcard_pos.is_some()
+                && spec.pattern.signature.contains(MagicSignature::MUST_BE_DIR);
+            // Once the directory matches, only another operand that can cover its files matters.
+            if !excluded && (!within_common_prefix || result.matched.is_some() && !directory_glob) {
+                continue;
+            }
+            let match_path = if excluded && self.match_exclusions_as_results {
+                relative_path
+            } else {
+                spelled_path
+            };
+            let Some(kind) = spec.match_lexically(&mapping.pattern, match_path, is_dir) else {
+                continue;
+            };
+            if let Some(attrs) = spec.attrs_match.as_mut() {
+                if let Err(err) = attributes(relative_path, Case::Sensitive, is_dir, attrs) {
+                    // A later match on this side can settle the decision.
+                    if excluded {
+                        exclusion_error.get_or_insert(err);
+                    } else {
+                        inclusion_error.get_or_insert(err);
+                    }
+                    continue;
+                }
+                if !attrs.iter_selected().map(|actual| actual.assignment).eq(spec
+                    .pattern
+                    .attributes
+                    .iter()
+                    .map(gix_attributes::Assignment::as_ref))
+                {
+                    continue;
+                }
+            }
+            let matched = Match {
+                pattern: &spec.pattern,
+                sequence_number: mapping.sequence_number,
+                kind,
+            };
+            if excluded {
+                result.matched = Some(matched);
+                return Ok(result);
+            }
+            result.matched.get_or_insert(matched);
+            result.matched_directory_glob = kind == WildcardMatch && directory_glob;
+            if !directory || result.matched_directory_glob {
+                break;
+            }
         }
 
-        let is_dir = is_dir.unwrap_or(false);
-        let patterns_len = self.patterns.len();
-        let res = self.patterns.iter_mut().find_map(|mapping| {
-            let ignore_case = mapping.value.pattern.signature.contains(MagicSignature::ICASE);
-            let prefix = mapping.value.pattern.prefix_directory();
-            if ignore_case && !prefix.is_empty() {
-                let pattern_requirement_is_met = relative_path.get(prefix.len()).map_or_else(|| is_dir, |b| *b == b'/');
-                if !pattern_requirement_is_met
-                    || relative_path.get(..prefix.len()).map(ByteSlice::as_bstr) != Some(prefix)
-                {
-                    return None;
-                }
-            }
-
-            let case = if ignore_case { Case::Fold } else { Case::Sensitive };
-            let mut is_match = mapping.value.pattern.always_matches();
-            let mut how = Always;
-            if !is_match {
-                is_match = if mapping.pattern.first_wildcard_pos.is_none() {
-                    match_verbatim(mapping, relative_path, is_dir, case, &mut how)
-                } else {
-                    let wildmatch_mode = match mapping.value.pattern.search_mode {
-                        SearchMode::ShellGlob => Some(gix_glob::wildmatch::Mode::empty()),
-                        SearchMode::Literal => None,
-                        SearchMode::PathAwareGlob => Some(gix_glob::wildmatch::Mode::NO_MATCH_SLASH_LITERAL),
-                    };
-                    match wildmatch_mode {
-                        Some(wildmatch_mode) => {
-                            let is_match = mapping.pattern.matches_repo_relative_path(
-                                relative_path,
-                                basename_not_important,
-                                Some(is_dir),
-                                case,
-                                wildmatch_mode,
-                            );
-                            if !is_match {
-                                match_verbatim(mapping, relative_path, is_dir, case, &mut how)
-                            } else {
-                                how = mapping.pattern.first_wildcard_pos.map_or(Verbatim, |_| WildcardMatch);
-                                true
-                            }
-                        }
-                        None => match_verbatim(mapping, relative_path, is_dir, case, &mut how),
-                    }
-                }
-            }
-
-            if let Some(attrs) = mapping.value.attrs_match.as_mut() {
-                if !attributes(relative_path, Case::Sensitive, is_dir, attrs) {
-                    // we have attrs, but it didn't match any
-                    return None;
-                }
-                for (actual, expected) in attrs.iter_selected().zip(mapping.value.pattern.attributes.iter()) {
-                    if actual.assignment != expected.as_ref() {
-                        return None;
-                    }
-                }
-            }
-
-            is_match.then_some(Match {
-                pattern: &mapping.value.pattern,
-                sequence_number: mapping.sequence_number,
-                kind: how,
-            })
-        });
-
-        if res.is_none() && self.all_patterns_are_excluded {
-            Some(Match {
+        if result.matched.is_none() && self.all_patterns_are_excluded {
+            result.matched = Some(Match {
                 pattern: &self.match_all,
                 sequence_number: patterns_len,
                 kind: Always,
-            })
-        } else {
-            res
+            });
         }
+        if (exclusion_applies_independently || result.matched.is_some() || inclusion_error.is_some())
+            && let Some(err) = exclusion_error
+        {
+            return Err(err);
+        }
+        if result.matched.is_none()
+            && let Some(err) = inclusion_error
+        {
+            return Err(err);
+        }
+        Ok(result)
+    }
+
+    /// Prove that every path at or below `directory` is selected. A literal prefix with
+    /// no attribute requirements and no overlapping exclusions suffices.
+    ///
+    /// `directory` is repository-relative and has no trailing slash. A `false` result is
+    /// inconclusive. Callers can check the actual contents to decide whether to select a whole subtree.
+    pub fn covers_directory(&self, directory: &BStr) -> bool {
+        !self.could_exclude_in_directory(directory)
+            && (self.all_patterns_are_excluded
+                || self.patterns.iter().any(|mapping| {
+                    let spec = &mapping.value;
+                    !spec.pattern.is_excluded()
+                        && spec.attrs_match.is_none()
+                        && spec.wildcard_pos.is_none()
+                        && spec.match_lexically(&mapping.pattern, directory, true).is_some()
+                }))
+    }
+
+    /// Consider whether any exclusion could affect `directory` or a path below it.
+    /// `directory` is repository-relative and has no trailing slash. Wildcards and attributes
+    /// are treated conservatively once the literal portion of a pattern intersects the directory.
+    pub fn could_exclude_in_directory(&self, directory: &BStr) -> bool {
+        self.patterns
+            .iter()
+            .take_while(|mapping| mapping.value.pattern.is_excluded())
+            .any(|mapping| mapping.value.could_match_path(directory, Some(true)))
     }
 
     /// As opposed to [`Self::pattern_matching_relative_path()`], this method will return `true` for a possibly partial `relative_path`
-    /// if this pathspec *could* match by looking at the shortest shared prefix only.
+    /// if any inclusive pattern could match it or a path below it.
     ///
-    /// This is useful if `relative_path` is a directory leading up to the item that is going to be matched in full later.
-    /// Note that it should not end with `/` to indicate it's a directory, rather, use `is_dir` to indicate this.
-    /// `is_dir` is `true` if `relative_path` is a directory. If `None`, the fact that a pathspec might demand a directory match
-    /// is ignored.
-    /// Returns `false` if this pathspec has no chance of ever matching `relative_path`.
+    /// Pass `relative_path` without a trailing slash, and use `is_dir` to distinguish known files from
+    /// possible directories. Wildcards and attributes are treated conservatively.
     pub fn can_match_relative_path(&self, relative_path: &BStr, is_dir: Option<bool>) -> bool {
-        if self.patterns.is_empty() || relative_path.is_empty() {
+        if relative_path.is_empty() || self.patterns.is_empty() {
             return true;
         }
-        let common_prefix_len = self.common_prefix_len.min(relative_path.len());
-        if relative_path
-            .get(..common_prefix_len)
-            .is_none_or(|rela_path_prefix| rela_path_prefix != self.common_prefix()[..common_prefix_len])
+        let (exclusions, inclusions) = self
+            .patterns
+            .split_at(self.patterns.partition_point(|m| m.value.pattern.is_excluded()));
+        if let Some(first) = inclusions.first() {
+            let len = self.common_prefix_len.min(relative_path.len());
+            if relative_path[..len] != first.value.pattern.path[..len] {
+                return false;
+            }
+        }
+        if exclusions
+            .iter()
+            .any(|m| m.value.pattern.always_matches() && m.value.pattern.attributes.is_empty())
         {
             return false;
         }
-        for mapping in &self.patterns {
-            let pattern = &mapping.value.pattern;
-            if mapping.pattern.first_wildcard_pos == Some(0) && !pattern.is_excluded() {
-                return true;
-            }
-            let max_usable_pattern_len = mapping.pattern.first_wildcard_pos.unwrap_or_else(|| pattern.path.len());
-            let common_len = max_usable_pattern_len.min(relative_path.len());
-
-            let ignore_case = pattern.signature.contains(MagicSignature::ICASE);
-            let mut is_match = pattern.always_matches();
-            if !is_match && common_len != 0 {
-                let pattern_path = pattern.path[..common_len].as_bstr();
-                let longest_possible_relative_path = &relative_path[..common_len];
-                is_match = if ignore_case {
-                    pattern_path.eq_ignore_ascii_case(longest_possible_relative_path)
-                } else {
-                    pattern_path == longest_possible_relative_path
-                };
-
-                if is_match {
-                    is_match = if common_len < max_usable_pattern_len {
-                        pattern.path.get(common_len) == Some(&b'/')
-                    } else if relative_path.len() > max_usable_pattern_len
-                        && mapping.pattern.first_wildcard_pos.is_none()
-                    {
-                        relative_path.get(common_len) == Some(&b'/')
-                    } else {
-                        is_match
-                    };
-                    if let Some(is_dir) = is_dir.filter(|_| pattern.signature.contains(MagicSignature::MUST_BE_DIR)) {
-                        is_match = if is_dir {
-                            matches!(pattern.path.get(common_len), None | Some(&b'/'))
-                        } else {
-                            relative_path.get(common_len) == Some(&b'/')
-                        };
-                    }
-                }
-            }
-            if is_match && (!pattern.is_excluded() || pattern.always_matches()) {
-                return !pattern.is_excluded();
-            }
-        }
-
-        self.all_patterns_are_excluded
-    }
-
-    /// Returns `true` if `relative_path` matches the prefix of this pathspec.
-    ///
-    /// For example, the relative path `d` matches `d/`, `d*/`, `d/` and `d/*`, but not `d/d/*` or `dir`.
-    /// When `leading` is `true`, then `d` matches `d/d` as well. Thus, `relative_path` must may be
-    /// partially included in `pathspec`, otherwise it has to be fully included.
-    pub fn directory_matches_prefix(&self, relative_path: &BStr, leading: bool) -> bool {
-        if self.patterns.is_empty() || relative_path.is_empty() {
-            return true;
-        }
-        let common_prefix_len = self.common_prefix_len.min(relative_path.len());
-        if relative_path
-            .get(..common_prefix_len)
-            .is_none_or(|rela_path_prefix| rela_path_prefix != self.common_prefix()[..common_prefix_len])
-        {
-            return false;
-        }
-        for mapping in &self.patterns {
-            let pattern = &mapping.value.pattern;
-            if mapping.pattern.first_wildcard_pos.is_some() && pattern.is_excluded() {
-                return true;
-            }
-            let mut rightmost_idx = mapping.pattern.first_wildcard_pos.map_or_else(
-                || pattern.path.len(),
-                |idx| pattern.path[..idx].rfind_byte(b'/').unwrap_or(idx),
-            );
-            let ignore_case = pattern.signature.contains(MagicSignature::ICASE);
-            let mut is_match = pattern.always_matches();
-            if !is_match {
-                let plen = relative_path.len();
-                if leading
-                    && rightmost_idx > plen
-                    && let Some(idx) = pattern.path[..plen]
-                        .rfind_byte(b'/')
-                        .or_else(|| pattern.path[plen..].find_byte(b'/').map(|idx| idx + plen))
-                {
-                    rightmost_idx = idx;
-                }
-                if let Some(relative_path) = relative_path.get(..rightmost_idx) {
-                    let pattern_path = pattern.path[..rightmost_idx].as_bstr();
-                    is_match = if ignore_case {
-                        pattern_path.eq_ignore_ascii_case(relative_path)
-                    } else {
-                        pattern_path == relative_path
-                    };
-                }
-            }
-            if is_match && (!pattern.is_excluded() || pattern.always_matches()) {
-                return !pattern.is_excluded();
-            }
-        }
-
-        self.all_patterns_are_excluded
+        inclusions.is_empty()
+            || inclusions
+                .iter()
+                .any(|m| m.value.could_match_path(relative_path, is_dir))
     }
 }
 
-fn match_verbatim(
-    mapping: &gix_glob::search::pattern::Mapping<Spec>,
-    relative_path: &BStr,
-    is_dir: bool,
-    case: Case,
-    how: &mut MatchKind,
-) -> bool {
-    let pattern_len = mapping.value.pattern.path.len();
-    let mut relative_path_ends_with_slash_at_pattern_len = false;
-    let (match_is_allowed, probably_how) = relative_path.get(pattern_len).map_or_else(
-        || (relative_path.len() == pattern_len, Verbatim),
-        |b| {
-            relative_path_ends_with_slash_at_pattern_len = *b == b'/';
-            (relative_path_ends_with_slash_at_pattern_len, Prefix)
-        },
-    );
-    *how = probably_how;
-    let pattern_requirement_is_met = !mapping.pattern.mode.contains(gix_glob::pattern::Mode::MUST_BE_DIR)
-        || (relative_path_ends_with_slash_at_pattern_len || is_dir);
-
-    if match_is_allowed && pattern_requirement_is_met {
-        let dir_or_file = &relative_path[..mapping.value.pattern.path.len()];
-        match case {
-            Case::Sensitive => mapping.value.pattern.path == dir_or_file,
-            Case::Fold => mapping.value.pattern.path.eq_ignore_ascii_case(dir_or_file),
+impl Spec {
+    fn match_lexically(&self, glob: &gix_glob::Pattern, path: &BStr, is_dir: bool) -> Option<MatchKind> {
+        let ignore_case = self.pattern.signature.contains(MagicSignature::ICASE);
+        let prefix = self.pattern.prefix_directory();
+        let always = self.pattern.always_matches();
+        if (ignore_case || !always) && !prefix.is_empty() {
+            let at_boundary = path.get(prefix.len()).map_or(is_dir, |b| *b == b'/');
+            if !at_boundary || !path.starts_with(prefix) {
+                return None;
+            }
         }
-    } else {
-        false
+        if always {
+            return Some(Always);
+        }
+
+        let case = if ignore_case { Case::Fold } else { Case::Sensitive };
+        let glob_mode = match self.pattern.search_mode {
+            SearchMode::ShellGlob => Some(Mode::empty()),
+            SearchMode::Literal => None,
+            SearchMode::PathAwareGlob => Some(Mode::NO_MATCH_SLASH_LITERAL),
+        };
+        if let Some(mode) = glob_mode.filter(|_| self.wildcard_pos.is_some()) {
+            let glob = if is_dir && path.ends_with(b"/") {
+                self.slash_terminated_glob.as_ref().unwrap_or(glob)
+            } else {
+                glob
+            };
+            let start = prefix.len() + usize::from(!prefix.is_empty());
+            if path
+                .get(start..)
+                .is_some_and(|suffix| glob.matches_repo_relative_path(suffix.as_bstr(), None, Some(is_dir), case, mode))
+            {
+                return Some(WildcardMatch);
+            }
+        }
+
+        let (head, rest) = path.split_at_checked(self.pattern.path.len())?;
+        let matched = match case {
+            Case::Sensitive => self.pattern.path == head,
+            Case::Fold => self.pattern.path.eq_ignore_ascii_case(head),
+        };
+        if !matched {
+            return None;
+        }
+        match rest.first() {
+            Some(b'/') => Some(Prefix),
+            None if is_dir || !self.pattern.signature.contains(MagicSignature::MUST_BE_DIR) => Some(Verbatim),
+            _ => None,
+        }
+    }
+
+    fn could_match_path(&self, path: &BStr, is_dir: Option<bool>) -> bool {
+        if path.is_empty() || self.pattern.always_matches() {
+            return true;
+        }
+        let pattern = &self.pattern;
+        let prefix_len = self.wildcard_pos.unwrap_or(pattern.path.len());
+        let len = prefix_len.min(path.len());
+        let same_prefix = if pattern.signature.contains(MagicSignature::ICASE) {
+            let fixed_len = len.min(pattern.prefix_len);
+            path[..fixed_len] == pattern.path[..fixed_len]
+                && path[fixed_len..len].eq_ignore_ascii_case(&pattern.path[fixed_len..len])
+        } else {
+            path[..len] == pattern.path[..len]
+        };
+        if !same_prefix {
+            return false;
+        }
+        if len < prefix_len {
+            return is_dir != Some(false) && pattern.path[len] == b'/';
+        }
+        if self.wildcard_pos.is_some() {
+            return true;
+        }
+        match path.get(len) {
+            Some(b'/') => true,
+            None => is_dir != Some(false) || !pattern.signature.contains(MagicSignature::MUST_BE_DIR),
+            _ => false,
+        }
     }
 }

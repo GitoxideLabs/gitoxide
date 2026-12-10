@@ -329,6 +329,7 @@ pub fn main() -> Result<()> {
         #[cfg(feature = "gitoxide-core-tools-clean")]
         Subcommands::Clean(crate::plumbing::options::clean::Command {
             debug,
+            statistics,
             dry_run: _,
             execute,
             ignored,
@@ -336,9 +337,8 @@ pub fn main() -> Result<()> {
             directories,
             pathspec,
             repositories,
+            whole_ignored_directories,
             pathspec_matches_result,
-            skip_hidden_repositories,
-            find_untracked_repositories,
         }) => prepare_and_run("clean", verbose, None, move |_progress, out, err| {
             core::repository::clean(
                 repository(Mode::Lenient)?,
@@ -347,15 +347,15 @@ pub fn main() -> Result<()> {
                 pathspec,
                 core::repository::clean::Options {
                     debug,
+                    statistics,
                     format,
                     execute,
                     ignored,
                     precious,
                     directories,
                     repositories,
+                    whole_ignored_directories,
                     pathspec_matches_result,
-                    skip_hidden_repositories: skip_hidden_repositories.map(Into::into),
-                    find_untracked_repositories: find_untracked_repositories.into(),
                 },
             )
         }),
@@ -416,29 +416,10 @@ pub fn main() -> Result<()> {
                 },
             )
         }),
-        Subcommands::Dirwalk(crate::plumbing::options::dirwalk::Platform {
-            statistics,
-            untracked,
-            pathspec,
-        }) => prepare_and_run("dirwalk", auto_verbose, None, move |_progress, out, err| {
-            core::repository::dirwalk::walk(
-                repository(Mode::Lenient)?,
-                pathspec,
-                out,
-                err,
-                core::repository::dirwalk::Options {
-                    output_format: format,
-                    statistics,
-                    untracked: match untracked {
-                        crate::plumbing::options::dirwalk::Untracked::Collapsed => {
-                            core::repository::dirwalk::Untracked::Collapsed
-                        }
-                        crate::plumbing::options::dirwalk::Untracked::Matching => {
-                            core::repository::dirwalk::Untracked::Matching
-                        }
-                    },
-                },
-            )
+        Subcommands::Dirwalk(args) => prepare_and_run("dirwalk", auto_verbose, None, move |_progress, out, err| {
+            let repo = repository(Mode::Lenient)?;
+            let options = args.walk_options(repo.dirwalk_options()?, format);
+            core::repository::dirwalk::walk(repo, args.pathspec, out, err, options)
         }),
         Subcommands::Submodule(platform) => match platform
             .cmds

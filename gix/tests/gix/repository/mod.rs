@@ -11,6 +11,8 @@ mod attributes;
 #[cfg(feature = "blame")]
 mod blame;
 mod branch;
+#[cfg(feature = "dirwalk")]
+mod clean;
 pub(crate) mod config;
 #[cfg(feature = "excludes")]
 mod excludes;
@@ -319,6 +321,20 @@ mod dirwalk {
             expected.len(),
             "just a minor sanity check, assuming everything else works as well"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn dirwalk_iter_does_not_collapse_a_file_glob_match() -> TestResult {
+        let repo = crate::named_repo("make_basic_repo.sh")?;
+        let walk = repo.dirwalk_options()?.emit_untracked(EmissionMode::CollapseDirectory);
+        let mut iter = repo.dirwalk_iter(repo.index()?, ["*empty-file"], || false, walk)?;
+        let item = iter.next().transpose()?.expect("the file glob matches one file");
+        assert_eq!(
+            item.entry.rela_path, "some-with-file/very/deeply/nested/subdir/empty-file",
+            "the emitted directory name would not match a pathspec for the file inside it"
+        );
+        assert!(iter.next().transpose()?.is_none(), "there is only one matching file");
         Ok(())
     }
 

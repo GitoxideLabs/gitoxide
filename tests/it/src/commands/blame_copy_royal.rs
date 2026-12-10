@@ -49,11 +49,13 @@ pub(super) mod function {
         // `gitoxide_core::repository::blame`.
         let file = gix::path::os_str_into_bstr(file)?;
         let specs = repo.pathspec(
-            false,
             [file],
-            true,
             &index,
             gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping.adjust_for_bare(repo.is_bare()),
+            gix::pathspec::Options {
+                inherit_ignore_case: true,
+                ..Default::default()
+            },
         )?;
         // TODO: there should be a way to normalize paths without going through patterns, at least in this case maybe?
         //       `Search` actually sorts patterns by excluding or not, all that can lead to strange results.

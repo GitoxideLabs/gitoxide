@@ -66,7 +66,7 @@ fn shared_reflogs_can_be_appended_by_another_owner() -> TestResult {
         process::Command,
     };
 
-    const CHILD_FIXTURE: &str = "GIX_TEST_SHARED_REF_CHILD";
+    const CHILD_FIXTURE: &str = "GIX_REF_TEST_CHILD_FIXTURE";
     const SECOND_USER_ID: u32 = 65534;
     if let Some(path) = std::env::var_os(CHILD_FIXTURE) {
         let path = std::path::PathBuf::from(path);

@@ -10,6 +10,7 @@ where
     /// The directory walk is used to find untracked files or ignored files.
     ///
     /// `cb` will be able to run builder-methods on the passed dirwalk options.
+    /// See [`index_worktree::Options::dirwalk_options`] for how deletion mode is used.
     pub fn dirwalk_options(mut self, cb: impl FnOnce(crate::dirwalk::Options) -> crate::dirwalk::Options) -> Self {
         if let Some(opts) = self.index_worktree_options.dirwalk_options.take() {
             self.index_worktree_options.dirwalk_options = Some(cb(opts));

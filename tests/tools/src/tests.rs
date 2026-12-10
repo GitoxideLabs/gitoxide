@@ -173,7 +173,7 @@ fn isolated_process_waits_for_serial_environment_changes() -> TestResult {
     fn launch_while_locked() -> Result<std::thread::JoinHandle<Result<bool>>> {
         let name = "tests::isolated_process_runs_the_test_with_fixture_defaults";
         // An unsynchronized reader would mistake this temporary marker for its own child process.
-        let _environment = Env::new().set("GIX_TESTTOOLS_ISOLATED_TEST_NAME", name);
+        let _environment = Env::new().set(ISOLATED_TEST_NAME, name);
         let (started, receiver) = std::sync::mpsc::sync_channel(0);
         let child = std::thread::Builder::new().name(name.into()).spawn(move || {
             started.send(())?;

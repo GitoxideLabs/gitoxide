@@ -8291,11 +8291,10 @@ fn load_staged_changes_without_lines(repository: &gix::Repository) -> Result<Cha
         .or_raise(|| message("could not open index for staged status"))?;
     let mut pathspec = repository
         .pathspec(
-            false,
             None::<&str>,
-            false,
             &index,
             gix::worktree::stack::state::attributes::Source::IdMapping,
+            Default::default(),
         )
         .or_raise(|| message("could not initialize staged status pathspec"))?;
     let mut raw = Vec::new();
