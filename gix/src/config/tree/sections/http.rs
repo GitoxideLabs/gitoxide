@@ -46,7 +46,7 @@ impl Http {
         keys::Boolean::new_boolean("schannelUseSSLCAInfo", &config::Tree::HTTP).with_deviation(
             "only `false` has an effect, dropping `http.sslCAInfo` regardless of `http.sslBackend`; \
              `git` uses it only with `http.sslBackend=schannel`, where it defaults to false. \
-             This keeps a CA bundle set by an embedder like `cargo` in effect",
+             Ignoring `http.sslBackend` keeps a CA bundle set by an embedder like `cargo` in effect",
         );
     /// The `http.sslCAInfo` key.
     pub const SSL_CA_INFO: keys::Path =
