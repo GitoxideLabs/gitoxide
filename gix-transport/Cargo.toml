@@ -33,7 +33,13 @@ http-client = [
 http-client-curl = ["curl", "http-client"]
 ## Implies `http-client-curl` and enables `rustls` for creating `https://` connections.
 ## If used in conjunction with `http-client-curl-openssl`, this feature will take precedence.
-http-client-curl-rust-tls = ["http-client-curl", "curl/rustls"]
+##
+## `libcurl` is built from source and linked statically, because a system `libcurl` would use its own TLS library instead of `rustls`.
+## Servers are verified with the platform's certificate store unless a CA bundle is configured.
+## HTTPS proxies are always verified with that store.
+## This feature doesn't enable HTTP/2 in `libcurl`.
+## `rustls` by default offers hybrid post-quantum key exchange (`X25519MLKEM768`) first.
+http-client-curl-rust-tls = ["http-client-curl", "curl/rustls", "curl/static-curl"]
 ## Implies `http-client-curl` and enables `ssl` for creating `https://` connections.
 ## If used in conjunction with `http-client-curl-rust-tls`, the `rust-tls` feature will take precedence.
 ##
@@ -94,6 +100,11 @@ path = "tests/blocking-transport-http-reqwest.rs"
 required-features = ["http-client-reqwest"]
 
 [[test]]
+name = "blocking-transport-http-curl-rust-tls"
+path = "tests/blocking-transport-http-curl-rust-tls.rs"
+required-features = ["http-client-curl-rust-tls"]
+
+[[test]]
 name = "async-transport"
 path = "tests/async-transport.rs"
 required-features = ["async-client"]
@@ -130,7 +141,7 @@ pin-project-lite = { version = "0.2.6", optional = true }
 base64 = { version = "0.23.1", optional = true }
 
 # for http-client-curl. Additional configuration should be performed on higher levels of the dependency tree.
-curl = { version = "0.4", optional = true, default-features = false }
+curl = { version = "0.4.49", optional = true, default-features = false }
 
 # for http-client-reqwest
 # Git HTTP bodies are byte streams and don't need response charset decoding.
@@ -156,6 +167,8 @@ gix-hash = { path = "../gix-hash", features = ["sha1", "sha256"] }
 async-std = { version = "1.9.0", features = ["attributes"] }
 gix-macros = { path = "../gix-macros" }
 blocking = "1.6.2"
+# A local HTTPS server for `http-client-curl-rust-tls` tests.
+rustls = { version = "0.23.22", default-features = false, features = ["std", "aws_lc_rs"] }
 
 [package.metadata.docs.rs]
 features = ["http-client-curl", "document-features", "serde"]
@@ -173,6 +186,7 @@ checks = [
 tests = [
     { args = ["--features", "http-client-curl"] },
     { args = ["--features", "http-client-curl,http-client-insecure-credentials", "--test", "blocking-transport-http-only"] },
+    { args = ["--features", "http-client-curl-rust-tls", "--test", "blocking-transport-http-curl-rust-tls"] },
     { args = ["--features", "http-client-reqwest"] },
     { args = ["--no-default-features", "--features", "blocking-client,http-client-reqwest,http-client-insecure-credentials", "--test", "blocking-transport"] },
     { args = ["--features", "async-client"] },
