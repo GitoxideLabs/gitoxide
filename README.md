@@ -352,7 +352,7 @@ Project non-goals can change over time as we learn more, and they can be challen
 
 ## Contributions
 
-If what you have seen so far sparked your interest to contribute, then let us say: We are happy to have you and help you to get started. What's paricularly welcome is the discovery of deviations from Git, or the prodding 
+If what you have seen so far sparked your interest to contribute, then let us say: We are happy to have you and help you to get started. What's particularly welcome is the discovery of deviations from Git, or the prodding 
 and probing to find bugs and other forms of undesirable behaviour.
 
 Please read the [contribution guide] before starting. It covers when prior discussion is required and how to prepare a submission.

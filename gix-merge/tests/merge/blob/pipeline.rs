@@ -448,7 +448,7 @@ fn worktree_filter() -> TestResult {
         buf.as_bstr(),
         "b-content\n",
         "we see what would have been stored if the file was checked out and checked in again.\
-        It explicitly ignores what's in Git already (or it wouldn't do anyting)"
+                    It explicitly ignores what's in Git already (or it wouldn't do anything)"
     );
 
     Ok(())

@@ -7,7 +7,7 @@ use std::sync::Arc;
 /// It's meant to be the target of a conversion of any [Exn](crate::Exn) error tree.
 ///
 /// It's useful for inter-op with other error handling crates like `anyhow` which offer simplified access to the error chain,
-/// and thus is expected to be wrapped in one of their types intead of being used directly.
+/// and thus is expected to be wrapped in one of their types instead of being used directly.
 /// Standard [`source()`](std::error::Error::source) traversal skips classification markers and marker-only nested
 /// [`crate::Error`] boundaries, which remain stored for classification and tree recovery.
 pub struct ChainedError {

@@ -278,7 +278,7 @@ mod section_headers {
     }
 
     #[test]
-    fn null_byt_in_sub_section() {
+    fn null_byte_in_sub_section() {
         assert_eq!(
             section_header.parse_peek(b"[hello \"hello\0\"]").unwrap(),
             fully_consumed(parsed_section_header("hello", (" ", "hello\0"))),

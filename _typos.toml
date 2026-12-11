@@ -7,6 +7,18 @@ extend-exclude = [
     "gix-config/tests/fixtures/clusterfuzz-testcase-minimized-gix-config-parse-6431708583690240",
     "gix-glob/tests/wildmatch/mod.rs",
     "gix-path/tests/fixtures/fuzzed/54k-path-components.path",
+    # Historical records and generated or transcribed artifacts.
+    "etc/reports/**",
+    "etc/speak/**",
+    "etc/gix-asciicast.svg",
+    # Test fixture data and fixture scripts whose contents must not change.
+    "gix/tests/fixtures/assets/**",
+    "gix/tests/fixtures/make_rev_parse_repo.sh",
+    "gix-ref/tests/fixtures/make_repo_for_reflog.sh",
+    "gix-merge/tests/fixtures/clusterfuzz-testcase-minimized-gix-merge-blob-5577413097750528",
+    "gix-merge/tests/fixtures/text-baseline.sh",
+    "gix-merge/tests/fixtures/tree-baseline.sh",
+    ".git/**",
 ]
 ignore-hidden = false
 
@@ -20,6 +32,30 @@ extend-ignore-re = [
     '"FO", "FO", &\[\], "FO"',
     '"(BarFoO|BarFoOo|FoO|FoOo)"',
     "\\|pn: &BStr\\| pn !=",
+    # Percent-encoded or Latin-1 "café" in URL and encoding tests.
+    "caf%C3%A9",
+    "caf\\\\xe9",
+    # Crate names that contain a dictionary-word prefix.
+    "flate2",
+    "libflate",
+    # Hyphenated compound split into a misleading token.
+    "mis-configuration",
+    # Public field name; renaming it would be a breaking API change.
+    "reject_temrinal_symlinks",
+    # Test-data markers and truncated glob patterns.
+    "fpr::+",
+    '"onfig"',
+    "\\*\\*/onfig",
+    '"\\*ba\\*"',
+    '"fo"',
+    '"firt',
+    # Intentional spellings in tests and scripts.
+    '"TrUe"',
+    "FulLRefName",
+    "-Fwe",
+    # Glob character-class test patterns.
+    "singl\\[e\\]",
+    "summar\\[y\\]",
 ]
 extend-ignore-identifiers-re = [
     # Git commit hash
@@ -30,3 +66,13 @@ extend-ignore-identifiers-re = [
 [default.extend-identifiers]
 _pn = "_pn"
 ein = "ein"
+# Algorithm and ordinal notation, hex digest bytes, and test-only names.
+ND = "ND"
+nd = "nd"
+BA = "BA"
+cpy = "cpy"
+ba = "ba"
+firt = "firt"
+sortings = "sortings"
+SORTINGS = "SORTINGS"
+Ratatui = "Ratatui"

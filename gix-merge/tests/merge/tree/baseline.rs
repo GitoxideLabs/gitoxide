@@ -327,7 +327,7 @@ fn parse_info<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<ConflictIn
         "CONFLICT (submodule history not available)" => ConflictKind::SubmoduleHistoryUnavailable,
         "CONFLICT (submodule may have rewinds)" => ConflictKind::SubmoduleMayHaveRewinds,
         "CONFLICT (submodule lacks merge base)" => ConflictKind::SubmoduleLacksMergeBase,
-        conflict_type => panic!("Unkonwn conflict type: {conflict_type}"),
+        conflict_type => panic!("Unknown conflict type: {conflict_type}"),
     };
     let message = lines.next()?.to_owned();
     Some(ConflictInfo { paths, kind, message })

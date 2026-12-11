@@ -398,7 +398,7 @@ pub enum ResolutionFailure {
         /// where the entry is coming from.
         their_unique_location: BString,
     },
-    /// *ours* was modified, and they renamed the same file, but there is also a non-mergable type-change.
+    /// *ours* was modified, and they renamed the same file, but there is also a non-mergeable type-change.
     /// Here we keep both versions of the file.
     OursModifiedTheirsRenamedTypeMismatch,
     /// *ours* was deleted, but *theirs* was renamed.

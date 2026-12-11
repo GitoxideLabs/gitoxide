@@ -1332,7 +1332,7 @@ mod open {
                     "We still spawn a thread in non-parallel mode, \
                     but then ThreadSafe repository isn't actually threadsafe.\
                     This is why we open a new repo, and can't see in-memory overrides.\
-                    Maybe ThreadSafeRepository should be changed to always use thred-safe primitives."
+                    Maybe ThreadSafeRepository should be changed to always use thread-safe primitives."
                 );
             }
 

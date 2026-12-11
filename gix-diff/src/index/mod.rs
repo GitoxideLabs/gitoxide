@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use bstr::BStr;
 
-/// What to do after a [ChangeRef] was passed ot the callback of [`index()`](crate::index()).
+/// What to do after a [ChangeRef] was passed to the callback of [`index()`](crate::index()).
 ///
 /// Use [`std::ops::ControlFlow::Continue`] to continue the operation.
 /// Use [`std::ops::ControlFlow::Break`] to stop the operation immediately.

@@ -394,7 +394,7 @@ pub mod one_round {
     #[derive(Clone, Debug)]
     pub struct State {
         /// The amount of haves to send the next round.
-        /// It's initialized with the standard window size for negotations.
+        /// It's initialized with the standard window size for negotiations.
         pub haves_to_send: usize,
         /// Is turned `true` if the remote as confirmed any common commit so far.
         pub(super) seen_ack: bool,

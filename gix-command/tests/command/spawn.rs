@@ -73,7 +73,7 @@ mod with_shell {
 
     #[test]
     fn command_in_path_with_args() -> TestResult {
-        // `ls` is occasionaly a builtin, as in busybox ash, but it is usually external.
+        // `ls` is occasionally a builtin, as in busybox ash, but it is usually external.
         assert!(
             gix_command::prepare(if cfg!(unix) { "ls -l" } else { "attrib.exe /d" })
                 .command_may_be_shell_script()

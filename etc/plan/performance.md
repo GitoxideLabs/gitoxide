@@ -2,7 +2,7 @@
 
 Imported on: 2026-04-30
 
-Fully generated as overview, intiial motivation is to keep track of `gix-index` performance and possible improvements.
+Fully generated as overview, initial motivation is to keep track of `gix-index` performance and possible improvements.
 
 Source basis:
 

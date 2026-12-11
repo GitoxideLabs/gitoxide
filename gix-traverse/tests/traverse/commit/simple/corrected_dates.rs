@@ -1,4 +1,4 @@
-use super::{all_sortings, parse_commit_names};
+use super::{parse_commit_names, sorting_variants};
 use crate::util::{CORRECTED_DATE_GRAPHS, assert_commit_graph_metadata, corrected_dates_fixture, odb_at};
 use gix_commitgraph::Graph;
 use gix_traverse::commit::{Info, Simple};
@@ -10,7 +10,7 @@ fn direct_walks_report_graph_metadata_without_changing_order() -> gix_testtools:
     let commits = parse_commit_names(&dir)?;
     let tips = [commits["uncached"]];
     let ids_and_times = |info: &Info| (info.id, info.commit_time);
-    for sorting in all_sortings() {
+    for sorting in sorting_variants() {
         let without_graph = Simple::new(tips, &odb)
             .sorting(sorting)?
             .collect::<gix_error::Result<Vec<_>>>()?;
@@ -45,7 +45,7 @@ fn corrupt_corrected_dates_are_errors() -> gix_testtools::TestResult {
     let commits = parse_commit_names(&dir)?;
     let graph = Graph::from_info_dir(&dir.join("corrupt"), gix_testtools::object_hash())?;
     for tip in ["top", "m0"] {
-        for sorting in all_sortings() {
+        for sorting in sorting_variants() {
             let err = Simple::new([commits[tip]], &odb)
                 .sorting(sorting)?
                 .with_commit_graph(Some(&graph))
