@@ -318,7 +318,7 @@ mod blocking_and_async_io {
 
     #[test]
     #[cfg(feature = "blocking-network-client")]
-    fn fetch_with_alternates_adds_tips_from_alternates() -> TestResult {
+    fn fetch_uses_alternate_tips_only_for_canonical_objects_directories() -> TestResult {
         use gix::error::ResultExt;
 
         // Isolated repository options don't sanitize the ambient Git config inherited by local `upload-pack`.
@@ -326,49 +326,49 @@ mod blocking_and_async_io {
         if gix_testtools::run_in_isolated_process()? {
             return Ok(());
         }
-        let tmp = gix_testtools::tempfile::TempDir::new()?;
-        let remote_repo = remote::repo("base");
-        let (_repo, out) = gix::clone::PrepareFetch::new(
-            gix::path::into_bstr(remote::repo("multi_round/server").path())?,
-            tmp.path(),
+        let fixture = gix_testtools::scripted_fixture_writable_with_args(
+            "make_fetch_alternates.sh",
+            None::<String>,
+            gix_testtools::Creation::Execute,
+        )?;
+        let root = fixture.path();
+        if !gix_testtools::fixture_has_symlinks(root)? {
+            return Ok(());
+        }
+        assert!(
+            std::fs::symlink_metadata(root.join("links/objects"))?.is_symlink(),
+            "the entry named objects must be a symlink to the pool"
+        );
+        let alternates = root.join("git-client.git/objects/info/alternates");
+        let (repo, out) = gix::clone::PrepareFetch::new(
+            gix::path::into_bstr(root.join("server"))?,
+            root.join("gix-client.git"),
             gix::create::Kind::Bare,
             Default::default(),
             gix::open::Options::isolated(),
         )?
-        .configure_remote({
-            move |r| {
-                std::fs::write(
-                    r.repo().objects.store_ref().path().join("info").join("alternates"),
-                    format!(
-                        "{}\n",
-                        gix::path::realpath(remote_repo.objects.store_ref().path())?.display()
-                    )
-                    .as_bytes(),
-                )
-                .or_erased()?;
-                Ok(r)
-            }
+        .configure_remote(move |r| {
+            std::fs::copy(&alternates, r.repo().common_dir().join("objects/info/alternates")).or_erased()?;
+            Ok(r)
         })
         .fetch_only(gix::progress::Discard, &|| false)?;
 
-        match out.status {
-            Status::Change {
-                negotiate,
-                write_pack_bundle,
-                ..
-            } => {
-                assert_eq!(
-                    negotiate.rounds.len(),
-                    1,
-                    "we don't really have a way to see that tips from alternates were added, I think"
-                );
-                assert_eq!(
-                    write_pack_bundle.index.num_objects, 66,
-                    "this test just exercises code for adding alternate-repo tips to the negotiator"
-                );
-            }
-            _ => unreachable!("we get a pack as alternates are unrelated"),
-        }
+        assert_eq!(
+            repo.head_id()?,
+            gix::ObjectId::from_hex(std::fs::read(root.join("fetched-tip.git"))?.trim_ascii())?,
+            "the malformed ref beside the object pool does not prevent fetching the same tip as Git"
+        );
+        let Status::Change { negotiate, .. } = out.status else {
+            panic!("the remote has a new commit that requires receiving a pack");
+        };
+        let alternate_commit_id = gix::ObjectId::from_hex(std::fs::read(root.join("alternate-tip"))?.trim_ascii())?;
+        assert!(
+            negotiate
+                .graph
+                .get(&alternate_commit_id)
+                .is_some_and(|commit| commit.data.flags.contains(gix::negotiate::Flags::COMPLETE)),
+            "the parent repository of the canonical objects directory supplied its tip to negotiation"
+        );
         Ok(())
     }
 
