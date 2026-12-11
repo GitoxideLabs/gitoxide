@@ -120,6 +120,28 @@ url=here
     Ok(())
 }
 
+#[cfg(windows)]
+#[test]
+fn rooted_include_uses_the_current_drive_without_an_including_file() -> TestResult {
+    let included = crate::scripted_fixture_read_only("make_include_case.sh")?.join("included");
+    let rooted: std::path::PathBuf = included.components().skip(1).collect();
+    let input = format!(
+        "
+[include]
+  path = \"{}\"
+",
+        escape_backslashes(&rooted)
+    );
+    let mut config = File::try_from(input.as_bytes().as_bstr())?;
+    config.resolve_includes(follow_options())?;
+    assert_eq!(
+        config.raw_value("test.marker")?,
+        "found",
+        "a rooted include opens on the current drive without requiring a source config path"
+    );
+    Ok(())
+}
+
 #[test]
 fn eof_continuations_end_before_the_next_include() -> TestResult {
     let dir = crate::scripted_fixture_read_only("include-eof-continuations.sh")?;
