@@ -569,8 +569,7 @@ fn use_preconfigured_rustls_default() {
 
 #[cfg(feature = "__rustls-aws-lc-rs")]
 #[tokio::test]
-async fn rustls_prefers_post_quantum_key_exchange(
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn rustls_prefers_post_quantum_key_exchange() -> gix_error::TestResult {
     use std::sync::Arc;
     use tokio::io::AsyncReadExt;
 
