@@ -49,6 +49,7 @@ impl std::error::Error for Cycle {
 /// Resolve the alternate object directories listed in `objects_directory/info/alternates` and any
 /// nested alternates into canonical paths. Resolve relative entries from the canonical object directory
 /// that lists them. Use `current_dir` to make a relative `objects_directory` absolute.
+/// Skip alternate entries that cannot be resolved to an existing directory.
 /// If no alternate object database was resolved, the resulting `Vec` is empty (it is not an error
 /// if there are no alternates).
 /// An object directory that was resolved before is skipped, and it is an error if an alternate points back
@@ -56,10 +57,10 @@ impl std::error::Error for Cycle {
 /// Read and parse failures include [metadata](gix_error::Error::metadata()) `path` (native path), the alternates file.
 /// Cycles retain their canonical directory chain in [`Cycle`].
 pub fn resolve(objects_directory: PathBuf, current_dir: &std::path::Path) -> Result<Vec<PathBuf>> {
+    let objects_directory = gix_path::realpath_opts(&objects_directory, current_dir, MAX_SYMLINKS)?;
     let mut dirs = vec![(None, objects_directory)];
     let mut seen = Vec::new();
     while let Some((parent_idx, dir)) = dirs.pop() {
-        let dir = gix_path::realpath_opts(&dir, current_dir, MAX_SYMLINKS)?;
         if let Some(seen_idx) = seen.iter().position(|(seen_dir, _)| *seen_dir == dir) {
             if let Some(parent_idx) = parent_idx
                 && chain(&seen, parent_idx).any(|ancestor| ancestor == seen_idx)
@@ -83,7 +84,11 @@ pub fn resolve(objects_directory: PathBuf, current_dir: &std::path::Path) -> Res
                     .into_iter()
                     .rev()
                 {
-                    dirs.push((Some(idx), dir.join(path)));
+                    if let Ok(path) = gix_path::realpath_strict(&path, &dir, MAX_SYMLINKS)
+                        && path.is_dir()
+                    {
+                        dirs.push((Some(idx), path));
+                    }
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
