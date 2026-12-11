@@ -209,10 +209,14 @@ mod v1 {
     async fn haves_and_wants_for_clone() {
         let mut out = Vec::new();
         let mut t = transport(&mut out, true);
-        let mut arguments = arguments_v1(["feature-a", "feature-b", "shallow"].iter().copied());
+        let mut arguments = arguments_v1(["feature-a", "feature-b", "shallow", "deepen-relative"]);
         assert!(
             !arguments.can_use_include_tag(),
             "needs to be enabled by features in V1"
+        );
+        assert!(
+            arguments.can_use_deepen_relative(),
+            "the server supports relative depth"
         );
 
         arguments.deepen(1);
@@ -227,7 +231,7 @@ mod v1 {
 00000009done
 "
             .as_bstr(),
-            "all wants come first even if `deepen` was added before them"
+            "all wants precede `deepen`, and advertised relative depth stays disabled for an absolute depth request"
         );
     }
 

@@ -17,6 +17,10 @@ pub struct Arguments {
     deepen_since: bool,
     deepen_not: bool,
     deepen_relative: bool,
+    /// Whether `deepen-relative` still needs to be appended to the first `want` in protocol v0/v1.
+    /// Unlike `deepen_relative`, this tracks a request, not server support.
+    #[cfg(any(feature = "async-client", feature = "blocking-client"))]
+    v1_deepen_relative: bool,
     ref_in_want: bool,
     supports_include_tag: bool,
 
@@ -65,9 +69,9 @@ impl Arguments {
     pub fn can_use_deepen_not(&self) -> bool {
         self.deepen_not
     }
-    /// Return true if the '`deepen_relative`' capability is supported.
+    /// Return true if the `deepen-relative` capability is supported.
     ///
-    /// This is relevant for partial clones when using `--depth X`.
+    /// This is relevant for shallow fetches when using `--deepen X`.
     pub fn can_use_deepen_relative(&self) -> bool {
         self.deepen_relative
     }
@@ -139,10 +143,17 @@ impl Arguments {
             self.prefixed("deepen-since ", seconds);
         }
     }
-    /// Deepen the commit history in a relative instead of absolute fashion.
+    /// Make the requested depth relative to the current shallow boundary.
+    /// V0 and V1 send this capability on the first `want`.
+    /// Call before sending the initial request.
     pub fn deepen_relative(&mut self) {
         debug_assert!(self.deepen_relative, "'deepen-relative' feature required");
         if self.deepen_relative {
+            #[cfg(any(feature = "async-client", feature = "blocking-client"))]
+            if self.version != gix_transport::Protocol::V2 {
+                self.v1_deepen_relative = true;
+                return;
+            }
             self.args.push("deepen-relative".into());
         }
     }
@@ -219,9 +230,7 @@ impl Arguments {
                 supports_include_tag = has("include-tag");
                 let baked_features = features
                     .iter()
-                    .filter(
-                        |(f, _)| *f != "include-tag", /* not a capability in that sense, needs to be turned on by caller later */
-                    )
+                    .filter(|(name, _)| !matches!(*name, "include-tag" | "deepen-relative"))
                     .map(|(n, v)| match v {
                         Some(v) => format!("{n}={v}"),
                         None => n.to_string(),
@@ -245,6 +254,7 @@ impl Arguments {
             supports_include_tag,
             deepen_not,
             deepen_relative,
+            v1_deepen_relative: false,
             ref_in_want,
             deepen_since,
             features_for_first_want,
@@ -287,6 +297,12 @@ mod shared {
                     2
                 }
             });
+            if self.v1_deepen_relative
+                && let Some(want) = self.args.first_mut().filter(|arg| arg.starts_with_str("want "))
+            {
+                want.extend_from_slice(b" deepen-relative");
+                self.v1_deepen_relative = false;
+            }
             let retained_state = if transport_is_stateful {
                 None
             } else {
