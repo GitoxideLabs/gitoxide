@@ -49,6 +49,7 @@ pub(crate) mod function {
     /// `cwd` supplies the base for relative paths and should be absolute. On Windows, a drive-relative path uses
     /// `cwd` if its drive matches; otherwise Windows supplies that drive's current directory which queries
     /// the CWD from the operating system independently.
+    /// A drive-less rooted path such as `\repo` uses the root of `cwd` on Windows.
     /// Virtual drive prefixes created with `subst`, such as `1:` or `ä:`, are recognized too.
     ///
     /// On Windows with [`MAX_SYMLINKS`], try native whole-path resolution first, as Git for Windows does.
