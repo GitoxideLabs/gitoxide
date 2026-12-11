@@ -53,7 +53,7 @@ fn from_git_dir() -> TestResult {
             worktree_dir.join("c.config").display().to_string(),
         );
 
-    let config = gix_config::File::from_git_dir(git_dir)?;
+    let config = gix_config::File::from_git_dir(git_dir, None)?;
     assert_eq!(
         config.string_by("a", None, "local").expect("present"),
         "value",
@@ -98,10 +98,14 @@ fn from_git_dir() -> TestResult {
 #[serial]
 fn from_git_dir_with_worktree_extension() -> TestResult {
     let _environment = gix_testtools::isolate_git_environment()?;
-    let git_dir = crate::scripted_fixture_read_only("config_with_worktree_extension.sh")?
-        .join("main-worktree")
-        .join(".git");
-    let config = gix_config::File::from_git_dir(git_dir)?;
+    let fixture = crate::scripted_fixture_read_only("config_with_worktree_extension.sh")?;
+    let cwd = gix_path::realpath(fixture)?;
+    let git_dir = std::path::PathBuf::from("main-worktree/.git");
+    let err = gix_config::File::from_git_dir(git_dir.clone(), None)
+        .expect_err("a relative Git directory cannot be read without an explicit working directory");
+    assert!(err.is_validation(), "missing working-directory context: {err:?}");
+
+    let config = gix_config::File::from_git_dir(git_dir, Some(&cwd))?;
 
     assert_eq!(
         config

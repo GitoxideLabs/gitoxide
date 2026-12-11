@@ -13,7 +13,9 @@ use crate::{
 impl File {
     /// Traverse all `include` and `includeIf` directives found in this instance and follow them, loading the
     /// referenced files from their location and adding their content right past the value that included them.
-    /// On Windows, drive-less rooted include paths use the current drive.
+    /// `gitdir` and `gitdir/i` conditions match the strictly resolved Git directory first, then its absolute spelling
+    /// without resolving symlinks. A relative Git directory requires a working directory in
+    /// [`conditional::Context`]. On Windows, drive-less rooted include paths use the current drive.
     ///
     /// # Limitations
     ///
@@ -261,10 +263,13 @@ fn gitdir_matches(
     condition_path: &BStr,
     target_config_path: Option<&Path>,
     Options {
-        conditional: conditional::Context { git_dir, .. },
+        conditional: conditional::Context {
+            git_dir, current_dir, ..
+        },
         interpolate: context,
         err_on_interpolation_failure,
         err_on_missing_config_path,
+        allow_missing_git_dir_parents,
         ..
     }: Options<'_>,
     wildmatch_mode: gix_glob::wildmatch::Mode,
@@ -272,10 +277,24 @@ fn gitdir_matches(
     if !err_on_interpolation_failure && git_dir.is_none() {
         return Ok(false);
     }
-    let git_dir =
-        gix_path::to_unix_separators_on_windows(gix_path::into_bstr(git_dir.ok_or_raise(|| {
-            not_found("The git directory must be provided to support `gitdir:` conditional includes")
-        })?)?);
+    let git_dir = git_dir
+        .ok_or_raise(|| not_found("The git directory must be provided to support `gitdir:` conditional includes"))?;
+    let cwd = if git_dir.is_relative() {
+        current_dir.filter(|cwd| cwd.is_absolute()).ok_or_raise(|| {
+            gix_error::validation("An absolute current directory must be provided for a relative git directory")
+        })?
+    } else {
+        Path::new("")
+    };
+    let resolve = if allow_missing_git_dir_parents {
+        gix_path::realpath_opts
+    } else {
+        gix_path::realpath_strict
+    };
+    let expanded_git_dir = gix_path::to_unix_separators_on_windows(gix_path::into_bstr(
+        resolve(git_dir, cwd, gix_path::realpath::MAX_SYMLINKS)
+            .or_raise(|| message("Could not resolve the git directory to its real path"))?,
+    )?);
 
     let mut pattern_path = match check_interpolation_result(
         err_on_interpolation_failure,
@@ -319,18 +338,22 @@ fn gitdir_matches(
     }
 
     let match_mode = gix_glob::wildmatch::Mode::NO_MATCH_SLASH_LITERAL | wildmatch_mode;
-    let is_match = gix_glob::wildmatch(pattern_path.as_bstr(), git_dir.as_bstr(), match_mode);
-    if is_match {
+    if gix_glob::wildmatch(pattern_path.as_bstr(), expanded_git_dir.as_ref(), match_mode) {
         return Ok(true);
     }
 
-    let expanded_git_dir = gix_path::to_unix_separators_on_windows(gix_path::into_bstr(
-        gix_path::realpath(gix_path::from_byte_slice(&git_dir)?)
-            .or_raise(|| message("Could not resolve the git directory to its real path"))?,
-    )?);
+    let git_dir_spelling = gix_path::into_bstr(git_dir)?;
+    // Git also leaves drive-qualified Windows spellings as-is during the fallback.
+    let absolute_git_dir = gix_path::to_unix_separators_on_windows(
+        if git_dir.is_absolute() || cfg!(windows) && gix_path::windows_drive_prefix(&git_dir_spelling).is_some() {
+            git_dir_spelling
+        } else {
+            gix_path::into_bstr(cwd.join(git_dir))?
+        },
+    );
     Ok(gix_glob::wildmatch(
         pattern_path.as_bstr(),
-        expanded_git_dir.as_ref(),
+        absolute_git_dir.as_ref(),
         match_mode,
     ))
 }

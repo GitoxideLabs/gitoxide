@@ -235,6 +235,61 @@ fn globbing_and_wildcards() -> TestResult {
 }
 
 #[test]
+fn resolves_relative_gitdir_against_the_supplied_current_dir() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only("make_include_case.sh")?;
+    let cwd = gix_path::realpath(fixture.join(".git"))?;
+    let physical = gix_path::to_unix_separators_on_windows(gix_path::into_bstr(&cwd)?);
+    let include = escape_backslashes(fixture.join("included"));
+    let mut options = super::options_with_git_dir(std::path::Path::new("../.git"));
+    let mut config: gix_config::File = format!(
+        r#"
+        [includeIf "gitdir:{physical}"]
+            path = "{include}"
+        [includeIf "gitdir/i:**/.GIT/../.GIT"]
+            path = "{include}"
+        "#
+    )
+    .parse()?;
+    let err = config
+        .resolve_includes(options)
+        .expect_err("a relative Git directory requires an explicit working directory");
+    assert!(err.is_validation(), "missing working-directory context: {err:?}");
+
+    options.includes.conditional.current_dir = Some(&cwd);
+    config.resolve_includes(options)?;
+    assert_eq!(
+        config.raw_values("test.marker")?,
+        [crate::file::bstring("found"), crate::file::bstring("found")],
+        "both the physical path and the fallback spelling use the supplied working directory"
+    );
+    Ok(())
+}
+
+#[test]
+fn resolves_gitdir_before_trying_the_supplied_spelling() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only("make_include_case.sh")?;
+    let git_dir = fixture.join("missing/child");
+    let include = escape_backslashes(fixture.join("included"));
+    for (condition, pattern) in [("gitdir", "**/missing/child"), ("gitdir/i", "**/MISSING/CHILD")] {
+        let mut config: gix_config::File = format!(
+            r#"
+            [includeIf "{condition}:{pattern}"]
+                path = "{include}"
+            "#
+        )
+        .parse()?;
+        let err = config
+            .resolve_includes(super::options_with_git_dir(&git_dir))
+            .expect_err("cannot match the supplied spelling when strict resolution fails");
+        assert!(
+            err.is_not_found(),
+            "{condition} reports the missing path component: {err:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn case_insensitive_matches_any_case() -> TestResult {
     assert_section_value(Condition::new("gitdir/i:WORKTREE/"), GitEnv::repo_name("worktree")?)?;
     Ok(assert_section_value(

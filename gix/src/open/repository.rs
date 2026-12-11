@@ -351,8 +351,11 @@ impl ThreadSafeRepository {
 
         let mut resolved = repo_config
             .resolve(
-                common_dir_ref,
-                head.as_ref().and_then(|head| head.target.try_name()),
+                gix_config::file::includes::conditional::Context {
+                    git_dir: Some(common_dir_ref),
+                    current_dir: Some(current_dir),
+                    branch_name: head.as_ref().and_then(|head| head.target.try_name()),
+                },
                 git_install_dir.as_deref(),
                 home.as_deref(),
                 git_installation_config_path.as_deref(),
