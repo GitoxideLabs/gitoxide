@@ -187,9 +187,8 @@ impl crate::Repository {
             },
         )
         .or_raise(|| message("Could not prepare the linked worktree"))?;
-        // `prepare()` already applied `gix_path::realpath()`, but that preserves component spelling.
-        // Canonicalize the existing destination to also match Windows casing and short-name aliases.
-        // The `realpath()` comparison below still handles registered paths whose directories are missing.
+        // Compare canonical paths for existing directories, including Windows short-name aliases.
+        // The `realpath()` comparison also handles registered directories that are missing.
         let canonical_destination =
             std::fs::canonicalize(prepared.work_dir()).or_raise(|| message("Could not prepare the linked worktree"))?;
         for registered_destination in registered_destinations {

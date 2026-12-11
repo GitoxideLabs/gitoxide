@@ -1541,11 +1541,11 @@ mod add {
 
         let listing = gix_testtools::git(repo.workdir().expect("non-bare fixture"), "worktree list --porcelain")?;
         assert!(
-            listing.contains(to_unix_separators_on_windows(into_bstr(&attached_path)?).to_str()?),
+            listing.contains(to_unix_separators_on_windows(into_bstr(gix_path::realpath(&attached_path)?)?).to_str()?),
             "Git recognizes the attached worktree"
         );
         assert!(
-            listing.contains(to_unix_separators_on_windows(into_bstr(&detached_path)?).to_str()?),
+            listing.contains(to_unix_separators_on_windows(into_bstr(gix_path::realpath(&detached_path)?)?).to_str()?),
             "Git recognizes the detached worktree"
         );
         Ok(())
@@ -2248,8 +2248,8 @@ mod remove {
             for target in [first_path.as_path(), std::path::Path::new("shared")] {
                 let target = repo.prepare_remove_worktree(target)?;
                 assert_eq!(
-                    gix_path::realpath(target.base())?,
-                    first_path,
+                    target.base().canonicalize()?,
+                    first_path.canonicalize()?,
                     "absolute paths and ambiguous suffixes select the registered checkout after changing CWD"
                 );
                 assert_eq!(
@@ -2303,7 +2303,7 @@ mod remove {
             .set_value(&gix::config::tree::Core::IGNORE_CASE, "true")?;
 
         let target = repo.prepare_remove_worktree("TOPIC-CHECKOUT")?;
-        assert_eq!(target.base(), gix_path::realpath(&destination)?);
+        assert_eq!(target.base().canonicalize()?, destination.canonicalize()?);
         assert_eq!(
             target.repository()?.head_name()?,
             Some(topic.clone()),
@@ -2670,6 +2670,12 @@ mod remove {
             target.base().canonicalize()?,
             canonical,
             "canonical, verbatim, and short Windows names identify the same registered worktree"
+        );
+        let detour = destinations.path().join("missing/../topic");
+        assert_eq!(
+            repo.prepare_remove_worktree(&detour)?.base().canonicalize()?,
+            canonical,
+            "Windows exact lookup resolves a detour through a missing component"
         );
         target.remove(Force::Never, gix::progress::Discard)?;
         assert!(

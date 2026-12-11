@@ -143,8 +143,7 @@ impl crate::Repository {
 
     /// Return the current working directory as present during the instantiation of this repository.
     ///
-    /// Note that this should be preferred over manually obtaining it as this may have been adjusted to
-    /// deal with `core.precomposeUnicode`.
+    /// This may reflect `core.precomposeUnicode` and, on Windows, the spelling of the directory on disk.
     pub fn current_dir(&self) -> &Path {
         self.options
             .current_dir

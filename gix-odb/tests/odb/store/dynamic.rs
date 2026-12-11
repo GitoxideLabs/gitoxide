@@ -725,17 +725,22 @@ fn alternate_dbs_query() -> gix_testtools::TestResult {
         "the blob reachable only through the nested alternate matches Git's lookup"
     );
     let unreachable_blob_id = ObjectId::from_hex(std::fs::read(dir.join("unreachable-blob-id"))?.trim_ascii())?;
+    let git_accepts_missing_detour = std::fs::read_to_string(dir.join("unreachable-blob.git-status"))?.trim() == "0";
     assert_eq!(
         gix_object::Find::try_find(&handle, &unreachable_blob_id, &mut Vec::new())?.is_some(),
-        std::fs::read_to_string(dir.join("unreachable-blob.git-status"))?.trim() == "0",
-        "a missing intermediate directory prevents lookup through the broken alternate, as in Git"
+        git_accepts_missing_detour,
+        "lookup through the alternate containing a missing detour agrees with Git"
     );
+    let mut expected = vec![gix_path::realpath(dir.join("object_source/.git/objects"))?];
+    if git_accepts_missing_detour {
+        expected.push(gix_path::realpath(
+            dir.join("object_source/unreachable_source/objects"),
+        )?);
+    }
+    expected.push(gix_path::realpath(dir.join("object_source/nested_source/objects"))?);
     assert_eq!(
         handle.store_ref().alternate_db_paths()?,
-        [
-            gix_path::realpath(dir.join("object_source/.git/objects"))?,
-            gix_path::realpath(dir.join("object_source/nested_source/objects"))?,
-        ],
+        expected,
         "each relative alternate is resolved from the objects directory that lists it and returned canonicalized"
     );
     Ok(())

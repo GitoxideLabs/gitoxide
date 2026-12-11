@@ -311,6 +311,11 @@ impl ThreadSafeRepository {
 
         let current_dir = {
             let current_dir_ref = current_dir.as_mut().expect("BUG: current_dir must be set by caller");
+            #[cfg(windows)]
+            if let Ok(resolved) = gix_path::realpath(&*current_dir_ref) {
+                // Prefix lookup compares the captured CWD with a resolved worktree root.
+                *current_dir_ref = resolved;
+            }
             if repo_config.precompose_unicode
                 && let Cow::Owned(precomposed) = gix_utils::str::precompose_path((&*current_dir_ref).into())
             {
