@@ -5,7 +5,7 @@ use gix::{
     clean::Platform,
     dir::entry::{Kind, Status},
 };
-use gix_testtools::TestResult;
+use gix_testtools::{Creation, TestResult, scripted_fixture_writable_with_args};
 
 fn candidates(
     fixture: &Path,
@@ -46,6 +46,30 @@ fn git_candidates(output: &str) -> Vec<&str> {
         .lines()
         .map(|line| line.strip_prefix("Would remove ").expect("Git dry-run output"))
         .collect()
+}
+
+#[test]
+fn rejects_sparse_indexes_before_previewing_or_removing_files() -> TestResult {
+    let fixture = scripted_fixture_writable_with_args("discard.sh", ["sparse-index"], Creation::CopyFromReadOnly)?;
+    let root = fixture.path();
+    let repo = gix::open_opts(root, gix::open::Options::isolated())?;
+    assert!(repo.index()?.is_sparse(), "the fixture must use a sparse index");
+
+    let clean = repo.clean();
+    let path = ["outside/omitted/file"];
+    for result in [clean.dry_run(path), clean.execute(path)] {
+        let err = result.expect_err("cleanup requires a full index");
+        assert!(
+            err.classify().is_unsupported() && err.to_string().contains("sparse index"),
+            "expected a sparse index error, got {err}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(root.join("outside/omitted/file"))?,
+        b"local data",
+        "the recreated file stays"
+    );
+    Ok(())
 }
 
 #[test]

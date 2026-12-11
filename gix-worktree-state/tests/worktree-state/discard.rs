@@ -1,11 +1,11 @@
 use std::fs;
 
-use gix_testtools::{TestResult, tempfile::TempDir};
+use gix_testtools::{Creation, TestResult, scripted_fixture_writable_with_args, tempfile::TempDir};
 use gix_worktree_state::{checkout::Options, discard};
 
 #[test]
 fn restores_and_removes_only_selected_paths() -> TestResult {
-    let (fixture, mut index, objects, options) = fixture()?;
+    let (fixture, mut index, objects, options) = fixture("full-index")?;
     let workdir = fixture.path();
     let kept_entry = index
         .entry_by_path("keep".into())
@@ -67,7 +67,7 @@ fn restores_and_removes_only_selected_paths() -> TestResult {
 
 #[test]
 fn invalid_selections_fail_before_restoring_or_removing_files() -> TestResult {
-    let (fixture, mut index, objects, options) = fixture()?;
+    let (fixture, mut index, objects, options) = fixture("full-index")?;
     let workdir = fixture.path();
     let original_entries = index.entries().to_vec();
     let restore_path = "restore".into();
@@ -126,8 +126,59 @@ fn invalid_selections_fail_before_restoring_or_removing_files() -> TestResult {
     Ok(())
 }
 
-fn fixture() -> TestResult<(TempDir, gix_index::File, gix_odb::HandleArc, Options)> {
-    let fixture = gix_testtools::scripted_fixture_writable("discard.sh")?;
+#[test]
+fn sparse_index_paths_are_checked_before_discarding() -> TestResult {
+    let (fixture, mut index, objects, options) = fixture("sparse-index")?;
+    assert!(index.is_sparse(), "the fixture must use a sparse index");
+
+    let workdir = fixture.path();
+    let restore = ["included/file".into()];
+    let err = discard(
+        &mut index,
+        workdir,
+        objects.clone(),
+        &restore,
+        &["omitted/file".into()],
+        options.clone(),
+    )
+    .expect_err("the removal overlaps a collapsed sparse directory");
+    assert!(
+        err.classify().is_unsupported(),
+        "expected a sparse index error, got {err}"
+    );
+    assert_eq!(
+        fs::read(workdir.join("omitted/file"))?,
+        b"local data",
+        "the recreated file stays"
+    );
+    assert_eq!(
+        fs::read(workdir.join("included/file"))?,
+        b"edited",
+        "preflight precedes restoration"
+    );
+
+    discard(
+        &mut index,
+        workdir,
+        objects,
+        &restore,
+        &["included/untracked".into()],
+        options,
+    )?;
+    assert_eq!(
+        fs::read(workdir.join("included/file"))?,
+        b"indexed",
+        "disjoint file is restored"
+    );
+    assert!(
+        !workdir.join("included/untracked").try_exists()?,
+        "disjoint file is removed"
+    );
+    Ok(())
+}
+
+fn fixture(layout: &str) -> TestResult<(TempDir, gix_index::File, gix_odb::HandleArc, Options)> {
+    let fixture = scripted_fixture_writable_with_args("discard.sh", [layout], Creation::CopyFromReadOnly)?;
     let git_dir = fixture.path().join(".git");
     let object_hash = gix_testtools::object_hash();
     let index = gix_index::File::at(git_dir.join("index"), object_hash, false, Default::default())?;

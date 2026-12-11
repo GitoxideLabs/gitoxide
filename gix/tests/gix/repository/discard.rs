@@ -1,7 +1,107 @@
 use std::fs;
 
-use gix::discard::Change::{RemoveAddition, RestoreFromIndex};
+use gix::discard::Change::{RemoveAddition, RestoreFromHead, RestoreFromIndex};
 use gix_testtools::{Creation, TestResult, scripted_fixture_writable_with_args};
+
+#[test]
+fn rejects_overlapping_sparse_paths_before_discarding_any_path() -> TestResult {
+    let fixture = scripted_fixture_writable_with_args("discard.sh", ["sparse-index"], Creation::CopyFromReadOnly)?;
+    let root = fixture.path();
+    let repo = gix::open_opts(
+        root,
+        gix::open::Options::isolated().config_overrides(["core.ignoreCase=true", "core.precomposeUnicode=true"]),
+    )?;
+    let index = repo.open_index()?;
+    let omitted = "outside/omitted/file".into();
+    assert!(index.is_sparse(), "the fixture must use a sparse index");
+    assert!(
+        index.entry_range(omitted).is_none(),
+        "the tracked file is folded into outside/omitted/"
+    );
+    let original_index = fs::read(repo.index_path())?;
+
+    for change in [
+        RestoreFromHead(omitted),
+        RemoveAddition(omitted),
+        RemoveAddition("outside/omitted/".into()),
+        RemoveAddition("outside/".into()),
+        RemoveAddition("OUTSIDE/OMITTED/file".into()),
+        RemoveAddition("outside/cafe\u{301}/file".into()),
+    ] {
+        let err = repo
+            .discard(&[RestoreFromIndex("included/file".into()), change])
+            .expect_err("the batch overlaps a collapsed sparse directory");
+        assert!(
+            err.classify().is_unsupported() && err.to_string().contains("sparse index"),
+            "expected a sparse index error for {change:?}, got {err}"
+        );
+    }
+    assert_eq!(
+        fs::read(repo.index_path())?,
+        original_index,
+        "the sparse index is unchanged"
+    );
+    assert_eq!(
+        fs::read(root.join("outside/omitted/file"))?,
+        b"local data",
+        "the recreated file stays"
+    );
+    assert_eq!(
+        fs::read(root.join("included/file"))?,
+        b"included edit",
+        "the included file stays"
+    );
+    Ok(())
+}
+
+#[test]
+fn discards_paths_outside_collapsed_directories_and_writes_the_expected_tree() -> TestResult {
+    let fixture = scripted_fixture_writable_with_args("discard.sh", ["sparse-index"], Creation::CopyFromReadOnly)?;
+    let root = fixture.path();
+    let repo = gix::open_opts(root, gix::open::Options::isolated())?;
+    let before = repo.open_index()?;
+    let sparse_path = "outside/omitted/".into();
+    let sparse = before
+        .entry_by_path(sparse_path)
+        .expect("fixture has a collapsed directory");
+
+    repo.discard(&[
+        RestoreFromIndex("included/from-index".into()),
+        RestoreFromHead("included/file".into()),
+        RestoreFromHead("included/deleted".into()),
+        RestoreFromHead("included/added".into()),
+        RemoveAddition("included/loose/".into()),
+        RemoveAddition("outside/omitted-sibling".into()),
+    ])?;
+
+    let after = repo.open_index()?;
+    assert!(after.is_sparse(), "the written index is still sparse");
+    let preserved = after
+        .entry_by_path(sparse_path)
+        .expect("omitted directory stays collapsed");
+    assert_eq!(
+        (preserved.id, preserved.mode, preserved.flags, preserved.stat),
+        (sparse.id, sparse.mode, sparse.flags, sparse.stat),
+        "the collapsed directory entry is preserved"
+    );
+    assert_eq!(
+        gix_testtools::git(root, "write-tree")?.trim(),
+        fs::read_to_string(repo.git_dir().join("discard-tree"))?.trim(),
+        "Git writes the same tree after either implementation restores the selected index entries"
+    );
+    for (path, contents) in [
+        ("included/from-index", "restore from index"),
+        ("included/file", "included"),
+        ("included/deleted", "restore deleted file"),
+        ("outside/omitted/file", "local data"),
+    ] {
+        assert_eq!(fs::read_to_string(root.join(path))?, contents, "contents of {path}");
+    }
+    for path in ["included/added", "included/loose/file", "outside/omitted-sibling"] {
+        assert!(!root.join(path).try_exists()?, "{path} was discarded");
+    }
+    Ok(())
+}
 
 #[test]
 fn validates_every_restore_before_replacing_files() -> TestResult {

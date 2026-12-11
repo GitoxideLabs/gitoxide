@@ -18,7 +18,8 @@ use gix_utils::progress::Discard;
 /// `workdir` is the root of the worktree. The paths in `restore` and `remove` are literal Git paths
 /// relative to that root. `objects` supplies the blobs needed to restore entries and resolve attributes.
 ///
-/// Each path in `restore` must have a stage-zero entry for a regular file or symlink in `index`.
+/// Selected paths must be disjoint from every collapsed sparse directory. Each path in `restore`
+/// must have a stage-zero entry for a regular file or symlink in `index`.
 /// Each path in `remove` must be absent from `index`. Missing worktree files are ignored during
 /// removal, and the caller is responsible for determining which paths are safe to remove.
 ///
@@ -39,6 +40,15 @@ pub fn discard<Find>(
 where
     Find: gix_object::Find + Send + Clone,
 {
+    if let Some(path) = index.path_overlapping_sparse_directory(
+        restore.iter().chain(remove).copied(),
+        options.fs.ignore_case,
+        options.fs.precompose_unicode,
+    ) {
+        bail!(unsupported(format!(
+            "Cannot discard {path:?} because it overlaps a collapsed directory in the sparse index"
+        )));
+    }
     for &path in restore {
         let entry = index
             .entry_by_path_and_stage(path, Stage::Unconflicted)

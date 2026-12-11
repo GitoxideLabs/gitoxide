@@ -34,6 +34,39 @@ case "$layout" in
     : > .gitignore
     printf 'local data' > untracked
     ;;
+  sparse-index)
+    mkdir -p included outside/{visible,omitted,café}
+    printf 'included' > included/file
+    printf 'restore from index' > included/from-index
+    printf 'restore deleted file' > included/deleted
+    printf 'original' > included/keep
+    printf 'visible' > outside/visible/file
+    printf 'committed' > outside/omitted/file
+    printf 'committed' > outside/café/file
+    git add -- included outside
+    git commit -qm initial
+    git sparse-checkout set --cone --sparse-index included outside/visible
+
+    # Build Git's expected tree from a copy of the staged index. Keep the unrelated staged edit.
+    printf 'staged edit' > included/file
+    printf 'unrelated staged edit' > included/keep
+    printf 'staged addition' > included/added
+    rm included/deleted
+    git add -A -- included
+    git write-tree > /dev/null
+    cp .git/index .git/expected-index
+    GIT_INDEX_FILE=.git/expected-index git restore --staged --source=HEAD -- included/file included/added included/deleted
+    GIT_INDEX_FILE=.git/expected-index git write-tree > .git/discard-tree
+    rm .git/expected-index
+
+    # Recreate a tracked file after its index entry has been folded into outside/omitted/.
+    mkdir outside/omitted included/loose
+    printf 'local data' > outside/omitted/file
+    printf 'included edit' > included/file
+    printf 'unstaged edit' > included/from-index
+    printf 'untracked' > included/loose/file
+    printf 'similar prefix' > outside/omitted-sibling
+    ;;
   *)
     printf 'Unknown discard fixture layout: %s\n' "$layout" >&2
     exit 1

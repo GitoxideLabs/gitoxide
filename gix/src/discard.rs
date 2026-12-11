@@ -28,8 +28,9 @@ impl Repository {
     /// A rename can be discarded by including both of its paths in `changes`.
     ///
     /// Acquire the index lock before resolving the changes and keep it until the operation completes.
-    /// Untracked removals use [`Self::clean()`], which protects ignored files and other checkouts.
-    /// Submodules, sparse entries, and directory obstructions in tracked-file operations are refused.
+    /// Paths that overlap a collapsed sparse directory are refused before discarding any change.
+    /// Untracked removals follow the cleanup rules that protect ignored files and other checkouts.
+    /// Tracked-file operations refuse submodules, skip-worktree entries, and directory obstructions.
     /// The caller must keep the worktree stable. Worktree changes made before a failure remain in effect.
     pub fn discard(&self, changes: &[Change<'_>]) -> Result<()> {
         if changes.is_empty() {
@@ -53,6 +54,17 @@ impl Repository {
         } else {
             gix_index::File::from_state(gix_index::State::new(repo.object_hash()), index_path)
         };
+        if index.is_sparse() {
+            let fs = repo.config.fs_capabilities(None)?;
+            let paths = changes.iter().map(|&change| match change {
+                Change::RestoreFromIndex(path) | Change::RestoreFromHead(path) | Change::RemoveAddition(path) => path,
+            });
+            if let Some(path) = index.path_overlapping_sparse_directory(paths, fs.ignore_case, fs.precompose_unicode) {
+                bail!(unsupported(format!(
+                    "Cannot discard {path:?} because it overlaps a collapsed directory in the sparse index"
+                )));
+            }
+        }
         let head_tree = changes
             .iter()
             .any(|change| matches!(change, Change::RestoreFromHead(_)))
@@ -83,10 +95,10 @@ impl Repository {
             if indexed.is_some_and(|entries| {
                 entries
                     .iter()
-                    .any(|entry| entry.mode.is_dir_for_pattern_matching() || entry.flags.contains(Flags::SKIP_WORKTREE))
+                    .any(|entry| entry.mode.is_submodule() || entry.flags.contains(Flags::SKIP_WORKTREE))
             }) {
                 bail!(unsupported(format!(
-                    "Cannot discard a submodule or sparse entry at {path:?}"
+                    "Cannot discard a submodule or skip-worktree entry at {path:?}"
                 )));
             }
 

@@ -100,7 +100,7 @@ impl Repository {
     /// Set up cleanup of this repository's worktree.
     ///
     /// See [`Platform::dry_run()`] for the selection rules and [`Platform::execute()`] to remove
-    /// matching entries.
+    /// matching entries. Both reject sparse indexes.
     ///
     /// ```no_run
     /// # fn example(repo: &gix::Repository) -> gix::Result<()> {
@@ -277,9 +277,13 @@ impl Platform<'_> {
             .or_raise(|| message!("Could not resolve the worktree at {workdir:?}"))?;
         let persisted;
         let index = match index {
+            // Discard supplies the locked index after checking its literal paths for sparse directory overlaps.
             Some(index) => index,
             None => {
                 persisted = repo.index_or_empty()?;
+                if persisted.is_sparse() {
+                    bail!(unsupported("Cannot clean a worktree with a sparse index"));
+                }
                 &persisted
             }
         };
