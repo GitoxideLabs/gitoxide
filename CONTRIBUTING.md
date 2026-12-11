@@ -21,6 +21,10 @@ We recommend running `just test` during development to assure CI is green before
 We encourage differential checks against Git for behavior that the `gix` library crate
 and plumbing crates are intended to share with it. 
 
+`gix-date` is exempt from Git differential checks because it defines its own date parsing
+semantics. For reproducible results, use a well-known format with an explicit offset, such as
+ISO 8601 (`2024-02-29T12:00:00+00:00`).
+
 The `gix` CLI and Git serve different purposes. Do not run differential checks of `gix`
 CLI behavior against Git, including comparisons of command output and exit status. Do not
 submit PRs that add such checks or change `gix` CLI behavior solely to match Git. Test each

@@ -2,7 +2,10 @@ use std::io;
 use std::str::FromStr;
 
 use gix_error::{OptionExt, Result};
-use jiff::{ZonedDateTime, civil::Date, tz::TimeZone};
+use jiff::{
+    civil::DateTime,
+    tz::{AmbiguousOffset, Offset, TimeZone},
+};
 
 use crate::Time;
 
@@ -76,19 +79,14 @@ impl FromStr for Time {
     }
 }
 
-fn resolve_date_only(date: Date, now: Option<&ZonedDateTime>) -> std::result::Result<Time, jiff::Error> {
-    let zoned = if let Some(now) = now {
-        let clock = now.time();
-        // Drop fractions before conversion: timestamp seconds truncate toward zero before the epoch.
-        date.at(clock.hour(), clock.minute(), clock.second(), 0)
-            .to_zoned_datetime(now.time_zone().clone())
-    } else {
-        date.to_zoned_datetime(TimeZone::UTC)
-    }?;
-    Ok(Time::new(zoned.timestamp().as_second(), zoned.offset().seconds()))
+fn explicit_clock_offset(datetime: DateTime, zone: &TimeZone) -> Offset {
+    match zone.to_ambiguous_timestamp(datetime).offset() {
+        AmbiguousOffset::Unambiguous { offset } => offset,
+        AmbiguousOffset::Gap { before, .. } | AmbiguousOffset::Fold { before, .. } => before,
+    }
 }
 
+mod absolute;
 pub(crate) mod function;
-mod git;
-mod raw;
 mod relative;
+mod scan;

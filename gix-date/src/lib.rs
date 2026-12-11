@@ -1,17 +1,36 @@
-//! Date and time parsing similar to what git can do.
+//! Parse Git-style date expressions and represent timestamps with an offset.
 //!
-//! Note that this is not a general purpose time library.
+//! ## How dates are resolved
 //!
-//! Git is the compatibility reference, but correctness takes precedence over reproducing its bugs.
-//! Calendar arithmetic and timezone conversion use Jiff's checked civil dates and timezone rules:
-//! March 31 minus one month stays in February, rather than rolling back into March as Git does,
-//! and `last Thursday` selects an actual Thursday after a month adjustment. Local clocks use the
-//! target date's DST rules, so `today` remains midnight instead of becoming 23:00 on the previous
-//! day at a spring transition. Explicit offsets remain authoritative: Jiff preserves the seconds
-//! in `+01:02:03`, and `-0001` means minus one minute instead of Git's unset-zone sentinel.
-//! Invalid calendar dates are rejected instead of silently normalized into a different month.
-//! These intentional differences are documented and tested against Git alongside compatible cases;
-//! [`parse()`] describes the supported syntax and its limitations.
+//! [`parse()`] reads user input. It recognizes epoch timestamps and RFC 2822 dates first.
+//! The absolute scan then collects calendar, clock, and offset fields. A complete date with
+//! a clock and offset identifies an instant independently of the reference time. A short
+//! numeric date such as `2024-02-29` fills its clock from the supplied reference or uses
+//! midnight UTC if there is no reference.
+//!
+//! If the absolute scan defers, the relative scan needs a supplied reference. It reads
+//! incomplete dates and applies operations such as `1 month ago` and `last Thursday at noon`
+//! in input order. Both scans share the field readers. Jiff supplies civil time, durations,
+//! offsets, and timezone data.
+//!
+//! [`parse_header()`] reads stored commit and tag signatures. It reads the timestamp and the
+//! first offset field, with a zero offset as the default for historical malformed signatures.
+//!
+//! ## Calendar and compatibility rules
+//!
+//! A civil date with a missing offset uses the reference timezone at the target date, or
+//! UTC without a reference. Explicit civil offsets can include seconds. Invalid calendar
+//! fields, clocks, and offsets produce errors to avoid silently returning another instant.
+//! A malformed raw timestamp also keeps its error when a reference is supplied.
+//!
+//! Days through weeks in relative counts are elapsed durations. Months and years clamp
+//! the day to the target month. Weekday operations use the current local calendar and
+//! preserve the clock across DST. See [`parse()`] for the syntax and gap and fold rules.
+//!
+//! Git's `date.c` and `t0006-date.sh` are the reference for familiar date expressions.
+//! The Git baseline records observed outputs and explains intentional differences.
+//! The Rust integration tests assert the public results, including both the timestamp
+//! and offset for the key calendar and timezone rules.
 //!
 //! ## Examples
 //!
@@ -30,6 +49,13 @@
 //!
 //! let from_header = parse_header("1660797906 +0800").expect("a valid raw Git timestamp");
 //! assert_eq!(from_header, time);
+//!
+//! let now = "2024-03-31T10:00:00[America/New_York]".parse()?;
+//! let month_ago = parse("1 month ago", Some(now))?;
+//! assert_eq!(
+//!     month_ago.format(Format::Custom(format::ISO8601))?,
+//!     "2024-02-29 10:00:00 -0500"
+//! );
 //! # Ok(())
 //! # }
 //! ```
@@ -54,18 +80,11 @@ pub use parse::function::{parse, parse_header};
 pub struct Time {
     /// The seconds that have passed since UNIX epoch. This makes it UTC, or `<seconds>+0000`.
     pub seconds: SecondsSinceUnixEpoch,
-    /// The time's offset in seconds, which may be negative to match the `sign` field.
+    /// The offset from UTC in seconds, negative to the west of UTC.
     pub offset: OffsetInSeconds,
 }
 
-/// The number of seconds since unix epoch.
-///
-/// Note that negative dates represent times before the unix epoch.
-///
-/// ### Deviation
-///
-/// `git` only supports dates *from* the UNIX epoch, whereas we chose to be more flexible at the expense of stopping time
-/// a few million years before the heat-death of the universe.
+/// The number of seconds since the Unix epoch. Negative values represent earlier times.
 pub type SecondsSinceUnixEpoch = i64;
 /// time offset in seconds.
 pub type OffsetInSeconds = i32;
