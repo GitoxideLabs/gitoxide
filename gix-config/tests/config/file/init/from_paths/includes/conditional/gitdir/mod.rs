@@ -290,6 +290,30 @@ fn resolves_gitdir_before_trying_the_supplied_spelling() -> TestResult {
 }
 
 #[test]
+#[cfg(windows)]
+fn resolves_gitdir_through_a_missing_detour() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only("make_include_case.sh")?;
+    let git_dir = fixture.join("missing/../.GIT");
+    let include = escape_backslashes(fixture.join("included"));
+    let mut config: gix_config::File = format!(
+        r#"
+        [includeIf "gitdir:**/.git"]
+            path = "{include}"
+        [includeIf "gitdir:**/missing/../.GIT"]
+            path = "{include}"
+        "#
+    )
+    .parse()?;
+    config.resolve_includes(super::options_with_git_dir(&git_dir))?;
+    assert_eq!(
+        config.raw_values("test.marker")?,
+        [crate::file::bstring("found"), crate::file::bstring("found")],
+        "Windows recovers the on-disk casing and Git can still match the supplied spelling"
+    );
+    Ok(())
+}
+
+#[test]
 fn case_insensitive_matches_any_case() -> TestResult {
     assert_section_value(Condition::new("gitdir/i:WORKTREE/"), GitEnv::repo_name("worktree")?)?;
     Ok(assert_section_value(
