@@ -718,17 +718,19 @@ fn alternate_dbs_query() -> gix_testtools::TestResult {
     let dir = crate::scripted_fixture_read_only("make_alternates_odb.sh")?;
     let handle = crate::odb_at(dir.join(".git/objects"))?;
 
-    let alternates = handle.store_ref().alternate_db_paths()?;
-    assert_eq!(alternates.len(), 1, "exactly one alternate");
+    let blob_id = ObjectId::from_hex(std::fs::read(dir.join("nested-blob-id"))?.trim_ascii())?;
     assert_eq!(
-        alternates[0]
-            .ancestors()
-            .nth(2)
-            .expect("alternate repo work-dir")
-            .file_name()
-            .expect("present"),
-        "object_source",
-        "the alternate object location is well-known"
+        handle.find_blob(&blob_id, &mut Vec::new())?.data,
+        std::fs::read(dir.join("nested-blob.git"))?,
+        "the blob reachable only through the nested alternate matches Git's lookup"
+    );
+    assert_eq!(
+        handle.store_ref().alternate_db_paths()?,
+        [
+            gix_path::realpath(dir.join("object_source/.git/objects"))?,
+            gix_path::realpath(dir.join("object_source/nested_source/objects"))?,
+        ],
+        "each relative alternate is resolved from the objects directory that lists it and returned canonicalized"
     );
     Ok(())
 }

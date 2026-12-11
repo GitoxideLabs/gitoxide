@@ -138,7 +138,11 @@ fn alternates_reachable_on_multiple_paths_are_not_a_cycle() -> gix_testtools::Te
     alternates.sort();
     assert_eq!(
         alternates,
-        vec![a, b, shared],
+        [
+            gix_path::realpath(a)?,
+            gix_path::realpath(b)?,
+            gix_path::realpath(shared)?
+        ],
         "each object directory is listed once, even though 'shared' is reachable via both 'a' and 'b'"
     );
     Ok(())
@@ -182,7 +186,11 @@ fn single_link_with_comment_before_path_and_ansi_c_escape() -> gix_testtools::Te
     let (from, to) = alternate_with(tmp.path().join("a"), non_alternate, Some("# comment\n"))?;
     let alternates = alternate::resolve(from, &std::env::current_dir()?)?;
     assert_eq!(alternates.len(), 1);
-    assert_eq!(alternates[0], to);
+    assert_eq!(
+        alternates[0],
+        gix_path::realpath(to)?,
+        "the alternate path is canonical"
+    );
     Ok(())
 }
 
@@ -190,35 +198,5 @@ fn single_link_with_comment_before_path_and_ansi_c_escape() -> gix_testtools::Te
 fn no_alternate_in_first_objects_dir() -> gix_testtools::TestResult {
     let tmp = gix_testtools::tempfile::TempDir::new()?;
     assert!(alternate::resolve(tmp.path().to_owned(), &std::env::current_dir()?)?.is_empty());
-    Ok(())
-}
-
-#[test]
-fn nested_relative_alternates_resolve_from_their_own_objects_directory() -> gix_testtools::TestResult {
-    let tmp = gix_testtools::tempfile::TempDir::new()?;
-    let base = tmp.path();
-    let root = base.join("root/objects");
-    let a = base.join("chain/a/objects");
-    let b = base.join("chain/b/objects");
-    fs::create_dir_all(root.join("info"))?;
-    fs::create_dir_all(a.join("info"))?;
-    fs::create_dir_all(&b)?;
-    fs::write(root.join("info/alternates"), b"../../chain/a/objects\n")?;
-    fs::write(a.join("info/alternates"), b"../../b/objects\n")?;
-    let found = alternate::resolve(root, Path::new("/"))?;
-    let a_real = gix_path::realpath(&a)?;
-    let b_real = gix_path::realpath(&b)?;
-    assert!(
-        found
-            .iter()
-            .any(|path| gix_path::realpath(path).ok().as_ref() == Some(&a_real)),
-        "first alternate missing: {found:?}"
-    );
-    assert!(
-        found
-            .iter()
-            .any(|path| gix_path::realpath(path).ok().as_ref() == Some(&b_real)),
-        "nested alternate missing: expected {b_real:?}, got {found:?}"
-    );
     Ok(())
 }
