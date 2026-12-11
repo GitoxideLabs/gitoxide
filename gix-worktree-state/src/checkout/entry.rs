@@ -304,19 +304,21 @@ pub(crate) fn open_file(
     #[cfg(unix)]
     let needs_executable_bit = fs_supports_executable_bit && entry_mode == gix_index::entry::Mode::FILE_EXECUTABLE;
     #[cfg(unix)]
-    let executable_bit_change = if needs_executable_bit && destination_is_initially_empty {
-        use std::os::unix::fs::OpenOptionsExt;
-        // Note that these only work if the file was newly created, but won't if it's already
-        // existing, possibly without the executable bit set. Thus we do this only if the file is new.
-        options.mode(0o777);
-        ExecutableBitChange::NoChange
-    } else if !fs_supports_executable_bit || destination_is_initially_empty {
-        ExecutableBitChange::NoChange
-    } else if needs_executable_bit {
-        ExecutableBitChange::Set
-    } else {
-        ExecutableBitChange::Remove
-    };
+    let executable_bit_change =
+        if overwrite == Overwrite::Files || needs_executable_bit && destination_is_initially_empty {
+            use std::os::unix::fs::OpenOptionsExt;
+            if entry_mode == gix_index::entry::Mode::FILE_EXECUTABLE {
+                // Apply the umask when creating the file exclusively.
+                options.mode(0o777);
+            }
+            ExecutableBitChange::NoChange
+        } else if !fs_supports_executable_bit || destination_is_initially_empty {
+            ExecutableBitChange::NoChange
+        } else if needs_executable_bit {
+            ExecutableBitChange::Set
+        } else {
+            ExecutableBitChange::Remove
+        };
     #[cfg(not(unix))]
     let executable_bit_change = ExecutableBitChange::NoChange;
     try_op_or_unlink(path, overwrite, |p| {

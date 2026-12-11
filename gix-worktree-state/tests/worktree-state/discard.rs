@@ -3,6 +3,33 @@ use std::fs;
 use gix_testtools::{Creation, TestResult, scripted_fixture_writable_with_args, tempfile::TempDir};
 use gix_worktree_state::{checkout::Options, discard};
 
+#[cfg(unix)]
+#[test]
+fn replacement_uses_the_indexed_executable_mode_and_umask() -> TestResult {
+    use gix_index::entry::{Mode, Stage};
+    use std::os::unix::fs::PermissionsExt;
+
+    for executable_bit in [false, true] {
+        let (fixture, mut index, objects, mut options) = fixture("full-index")?;
+        options.fs.executable_bit = executable_bit;
+        let path = "restore".into();
+        index
+            .entry_mut_by_path_and_stage(path, Stage::Unconflicted)
+            .expect("fixture stages restore")
+            .mode = Mode::FILE_EXECUTABLE;
+
+        discard(&mut index, fixture.path(), objects, &[path], &[], options)?;
+
+        let mode = fixture.path().join("restore").metadata()?.permissions().mode() & 0o777;
+        assert_eq!(
+            mode,
+            0o777 & !gix_testtools::umask(),
+            "exclusive creation honors indexed mode with core.fileMode={executable_bit}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn restores_and_removes_only_selected_paths() -> TestResult {
     let (fixture, mut index, objects, options) = fixture("full-index")?;
