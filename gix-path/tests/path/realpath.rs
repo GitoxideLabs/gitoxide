@@ -1,11 +1,12 @@
 use gix_error::Result;
 use std::{
+    io,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use bstr::ByteVec;
-use gix_path::realpath_opts;
+use gix_path::{realpath_opts, realpath_strict};
 
 fn assert_validation<T>(result: Result<T>) -> gix_error::Error {
     let err = result.err().expect("input should be invalid");
@@ -18,18 +19,20 @@ fn fuzzed_timeout() -> gix_testtools::TestResult {
     let path = PathBuf::from(std::fs::read("tests/fixtures/fuzzed/54k-path-components.path")?.into_string()?);
     assert_eq!(path.components().count(), 54862);
     let start = std::time::Instant::now();
-    let err = assert_validation(gix_path::realpath_opts(
-        &path,
-        Path::new("/cwd"),
-        gix_path::realpath::MAX_SYMLINKS,
-    ));
+    assert!(
+        realpath_opts(&path, Path::new("/cwd"), gix_path::realpath::MAX_SYMLINKS).is_err(),
+        "reject the fuzzed path even if a filesystem lookup fails before the work limit is reached"
+    );
     assert!(
         start.elapsed() < Duration::from_millis(if cfg!(windows) { 2000 } else { 1000 }),
         "took too long: {:.02} , we can't take too much time for this, and should keep the amount of work reasonable\
         as paths can be part of URls which sometimes are canonicalized",
         start.elapsed().as_secs_f32()
     );
-    insta::assert_debug_snapshot!(err, "excessive path components fail before expensive symlink resolution", @"Cannot resolve symlinks in path with more than 2048 components (takes too long)");
+    let cwd = gix_testtools::fixture_path("fuzzed");
+    let detours = "missing/../".repeat(2049);
+    let err = assert_validation(realpath_opts(Path::new(&detours), &cwd, 0));
+    insta::assert_debug_snapshot!(err, "the work limit also applies when each individual lookup uses a short path", @"Cannot resolve symlinks in path with more than 2048 components (takes too long)");
     Ok(())
 }
 
@@ -83,6 +86,57 @@ fn assorted() -> gix_testtools::TestResult {
         );
     }
 
+    Ok(())
+}
+
+#[test]
+fn missing_components() -> gix_testtools::TestResult {
+    let cwd = gix_path::realpath(gix_testtools::fixture_path("fuzzed"))?;
+    assert_eq!(
+        realpath_strict(Path::new("../fuzzed/missing"), &cwd, 0)?,
+        cwd.join("missing"),
+        "strict resolution permits a missing final component"
+    );
+    for (path, resolved) in [
+        ("missing/leaf", "missing/leaf"),
+        ("missing/../leaf", "leaf"),
+        ("missing/", "missing"),
+        ("missing/.", "missing"),
+    ] {
+        let err = realpath_strict(Path::new(path), &cwd, 0).expect_err("the missing component isn't final");
+        assert_eq!(
+            err.downcast_any_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::NotFound),
+            "strict resolution reports the missing component in {path}"
+        );
+        assert_eq!(
+            realpath_opts(Path::new(path), &cwd, 0)?,
+            cwd.join(resolved),
+            "forgiving resolution tolerates missing components in {path}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn non_directory_components() -> gix_testtools::TestResult {
+    let cwd = gix_path::realpath(gix_testtools::fixture_path("fuzzed"))?;
+    let file = "54k-path-components.path";
+    for resolve in [realpath_opts, realpath_strict] {
+        for (path, resolved) in [(format!("{file}/../leaf"), "leaf"), (format!("{file}/."), file)] {
+            assert_eq!(
+                resolve(Path::new(&path), &cwd, 0)?,
+                cwd.join(resolved),
+                "like Git, handle `.` and `..` without requiring {file} to be a directory"
+            );
+        }
+    }
+    let err = gix_path::realpath(cwd.join(file).join("leaf")).expect_err("don't ignore non-missing lookup errors");
+    assert_eq!(
+        err.downcast_any_ref::<io::Error>().map(io::Error::kind),
+        Some(io::ErrorKind::NotADirectory),
+        "even forgiving resolution reports that a file cannot contain a child"
+    );
     Ok(())
 }
 
@@ -176,10 +230,21 @@ fn parent_components_are_resolved_after_symlinks() -> gix_testtools::TestResult 
     std::fs::create_dir_all(&target)?;
     let link = tmp.path().join("link");
     create_symlink(&link, &target)?;
+    let path = link.join("../file");
+    let expected = tmp.path().join("target/file");
     assert_eq!(
-        gix_path::realpath(link.join("../file"))?,
-        tmp.path().join("target/file"),
+        gix_path::realpath(&path)?,
+        expected,
         "making paths absolute must not normalize away a parent component before resolving its preceding symlink"
+    );
+    assert_eq!(
+        realpath_strict(&path, tmp.path(), 1)?,
+        expected,
+        "strict resolution also follows the symlink before handling the parent component"
+    );
+    assert!(
+        realpath_strict(&link.join("missing/../file"), tmp.path(), 1).is_err(),
+        "a symlink does not relax validation of the remaining path"
     );
     Ok(())
 }
@@ -220,10 +285,17 @@ fn symlink_to_relative_path_gets_expanded_into_absolute_path() -> gix_testtools:
     let dir = cwd.path();
     let link_name = "pq_link";
     create_symlink(dir.join("r").join(link_name), Path::new("p").join("q"))?;
+    let path = Path::new(link_name).join(".git");
     assert_eq!(
-        realpath_opts(&Path::new(link_name).join(".git"), &dir.join("r"), 8)?,
+        realpath_opts(&path, &dir.join("r"), 8)?,
         dir.join("r").join("p").join("q").join(".git"),
         "symlink to relative path gets expanded into absolute path"
+    );
+    let err = realpath_strict(&path, &dir.join("r"), 8).expect_err("the missing target components aren't final");
+    assert_eq!(
+        err.downcast_any_ref::<io::Error>().map(io::Error::kind),
+        Some(io::ErrorKind::NotFound),
+        "strict resolution applies the same rule to components from a symlink target"
     );
     Ok(())
 }

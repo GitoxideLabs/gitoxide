@@ -5,6 +5,7 @@ pub(crate) mod function {
     #[cfg(windows)]
     use bstr::ByteSlice;
     use gix_error::{Result, ResultExt, bail, validation};
+    use std::io;
     #[cfg(windows)]
     use std::path::Prefix as PathPrefix;
     use std::path::{
@@ -20,7 +21,9 @@ pub(crate) mod function {
     use crate::realpath::MAX_SYMLINKS;
 
     /// Check each component of `path` and see if it is a symlink. If so, resolve it.
-    /// Do not fail for non-existing components, but assume these are as is.
+    /// Like Git's `strbuf_realpath_forgiving()`, allow missing components anywhere in the path,
+    /// but propagate lookup errors other than [`io::ErrorKind::NotFound`].
+    /// Windows invalid-name errors for virtual drive paths are treated as missing components.
     ///
     /// If `path` is relative, the current working directory is used to make it absolute. On Windows, drive-relative
     /// paths such as `C:repo` use the current directory on the specified drive.
@@ -44,6 +47,28 @@ pub(crate) mod function {
     /// the CWD from the operating system independently.
     /// Virtual drive prefixes created with `subst`, such as `1:` or `ä:`, are recognized too.
     pub fn realpath_opts(path: &Path, cwd: &Path, max_symlinks: u8) -> Result<PathBuf> {
+        resolve(path, cwd, max_symlinks, true)
+    }
+
+    /// Like [`realpath_opts()`], but allow only the final component to be missing, as in Git's `strbuf_realpath()`.
+    /// A component followed by a separator, `.` or `..` is not final. As in Git, `.` and `..` themselves
+    /// are handled lexically and don't require the preceding component to be a directory.
+    /// For paths relative to a directory, `cwd` must be an existing, canonical directory.
+    pub fn realpath_strict(path: &Path, cwd: &Path, max_symlinks: u8) -> Result<PathBuf> {
+        resolve(path, cwd, max_symlinks, false)
+    }
+
+    fn resolve(path: &Path, cwd: &Path, max_symlinks: u8, allow_missing_parents: bool) -> Result<PathBuf> {
+        fn has_trailing_separator_or_dot(path: &Path) -> bool {
+            // Components drops trailing separators and non-leading `.` components.
+            matches!(
+                path.as_os_str()
+                    .as_encoded_bytes()
+                    .rsplit(|&byte| std::path::is_separator(char::from(byte)))
+                    .next(),
+                Some(b"" | b".")
+            )
+        }
         if path.as_os_str().is_empty() {
             bail!(validation("Empty is not a valid path"));
         }
@@ -56,6 +81,11 @@ pub(crate) mod function {
         let mut num_symlinks = 0;
         let mut path_backing: PathBuf;
         let mut components = path.components();
+        let mut trailing_separator_or_dot = !allow_missing_parents && has_trailing_separator_or_dot(path);
+        #[cfg(windows)]
+        let mut parent_is_file = false;
+        #[cfg(windows)]
+        const ERROR_INVALID_NAME: i32 = 123;
         #[cfg(windows)]
         let virtual_drive_root = {
             let path_bytes = path.as_os_str().as_encoded_bytes().as_bstr();
@@ -113,11 +143,50 @@ pub(crate) mod function {
                             "Ran out of path components while following parent component '..'",
                         ));
                     }
+                    #[cfg(windows)]
+                    {
+                        parent_is_file = false;
+                    }
                 }
                 Normal(part) => {
                     real_path.push(part);
                     symlink_checks += 1;
-                    if real_path.is_symlink() {
+                    let missing_allowed =
+                        allow_missing_parents || (!trailing_separator_or_dot && components.clone().next().is_none());
+                    let is_symlink = match std::fs::symlink_metadata(&real_path) {
+                        Ok(metadata) => {
+                            let is_symlink = metadata.is_symlink();
+                            #[cfg(windows)]
+                            {
+                                parent_is_file = !is_symlink && !metadata.is_dir();
+                            }
+                            is_symlink
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            // Windows can report a child of a regular file as missing. Git
+                            // distinguishes this from a genuinely missing path in its lstat shim.
+                            #[cfg(windows)]
+                            if parent_is_file {
+                                bail!(io::Error::from(io::ErrorKind::NotADirectory));
+                            }
+                            if !missing_allowed {
+                                bail!(err);
+                            }
+                            false
+                        }
+                        #[cfg(windows)]
+                        Err(err)
+                            if missing_allowed
+                                && !parent_is_file
+                                && virtual_drive_root.is_some()
+                                && err.raw_os_error() == Some(ERROR_INVALID_NAME) =>
+                        {
+                            // Git's Windows lstat shim reports this as ENOENT.
+                            false
+                        }
+                        Err(err) => bail!(err),
+                    };
+                    if is_symlink {
                         num_symlinks += 1;
                         if num_symlinks > max_symlinks {
                             bail!(validation(format!(
@@ -129,6 +198,18 @@ pub(crate) mod function {
                             // pushing absolute path to real_path resets it to the pushed absolute path
                         } else {
                             assert!(real_path.pop(), "we just pushed a component");
+                        }
+                        if !allow_missing_parents && missing_allowed {
+                            trailing_separator_or_dot = has_trailing_separator_or_dot(&link_destination);
+                        }
+                        #[cfg(windows)]
+                        if matches!(link_destination.components().next(), Some(Prefix(p)) if p.kind().is_verbatim()) {
+                            // PathBuf::push normalizes verbatim paths, which could cancel a component
+                            // followed by `..` before we have looked it up.
+                            for component in components.by_ref() {
+                                link_destination.as_mut_os_string().push(r"\");
+                                link_destination.as_mut_os_string().push(component.as_os_str());
+                            }
                         }
                         link_destination.extend(components);
                         path_backing = link_destination;

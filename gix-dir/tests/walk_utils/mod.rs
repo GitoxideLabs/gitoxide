@@ -282,7 +282,14 @@ pub fn try_collect_filtered_opts(
     delegate: &mut dyn gix_dir::walk::Delegate,
     Options { fresh_index, git_dir }: Options<'_>,
 ) -> Result<(walk::Outcome, PathBuf)> {
-    let git_dir = worktree_root.join(git_dir.unwrap_or(".git"));
+    let git_dir = match git_dir {
+        Some(git_dir) => worktree_root.join(git_dir),
+        // A file or FIFO fixture needs a sibling Git directory path to reach the walker.
+        None if worktree_root.metadata().is_ok_and(|metadata| !metadata.is_dir()) => {
+            worktree_root.with_extension("git")
+        }
+        None => worktree_root.join(".git"),
+    };
     let mut index = std::fs::read(git_dir.join("index")).ok().map_or_else(
         || gix_index::State::new(gix_testtools::object_hash()),
         |bytes| {
@@ -341,7 +348,7 @@ pub fn try_collect_filtered_opts(
         );
         cwd.push(suffix);
     }
-    let git_dir_realpath = gix_path::realpath_opts(&git_dir, &cwd, gix_path::realpath::MAX_SYMLINKS).unwrap();
+    let git_dir_realpath = gix_path::realpath_opts(&git_dir, &cwd, gix_path::realpath::MAX_SYMLINKS)?;
     let lookup = index.prepare_icase_backing();
     cb(
         delegate,
