@@ -6,8 +6,9 @@ impl Worktree<'_> {
     /// Perform the initial checkout of a persisted linked worktree's current `HEAD`.
     ///
     /// Unlike an unpersisted worktree preparation, failure never removes the registration or
-    /// partial checkout. The destination must be absent or contain only its correct `.git` link,
-    /// and no index may exist. This prevents overwriting user data or a previous checkout.
+    /// partial checkout. The destination must be absent or contain only its `.git` link to the
+    /// valid private Git directory, and no index may exist. This prevents overwriting user data
+    /// or a previous checkout.
     /// Missing directories and links are recreated, including relative registrations.
     /// Relative repository paths use the current directory captured when the repository was opened.
     /// Main worktrees are rejected. Callers must prevent concurrent changes to the destination.
@@ -65,11 +66,10 @@ impl Worktree<'_> {
                     meta.is_file() && !meta.file_type().is_symlink(),
                     validation("The worktree link must be a regular file")
                 );
-                let target = gix_discover::path::from_gitdir_file(&dot_git).or_error()?;
-                ensure!(
-                    gix_path::realpath(&target).or_error()? == gix_path::realpath(&git_dir).or_error()?,
-                    validation("The worktree link points to another repository")
-                );
+                super::gitfile::validate(repo, &dot_git, &git_dir, |_, _| {
+                    validation("The worktree link points to another repository").raise()
+                })
+                .or_raise(|| message("Could not validate the worktree link"))?;
                 false
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
