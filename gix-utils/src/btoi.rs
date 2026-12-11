@@ -278,7 +278,7 @@ pub trait MinNumTraits: Sized + Copy + TryFrom<u32> {
     }
     /// the checked multiplication operation for this type
     fn checked_mul(self, rhs: Self) -> Option<Self>;
-    /// the chekced addition operation for this type
+    /// the checked addition operation for this type
     fn checked_add(self, rhs: Self) -> Option<Self>;
     /// the checked subtraction operation for this type
     fn checked_sub(self, v: Self) -> Option<Self>;

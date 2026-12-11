@@ -462,7 +462,7 @@ impl crate::Repository {
         self.new_commit_as(committer, author, message, tree, parents)
     }
 
-    /// Create a nwe commit object with `message` referring to `tree` with `parents`, using the specified
+    /// Create a new commit object with `message` referring to `tree` with `parents`, using the specified
     /// `committer` and `author`, and write it to the object database. Do not, however, update any references.
     ///
     /// This forces setting the commit time and author time by hand. Note that typically, committer and author are the same.

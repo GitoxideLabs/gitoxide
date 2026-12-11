@@ -72,8 +72,8 @@ mod partialname {
 
     #[test]
     fn join() -> gix_testtools::TestResult {
-        let pn = PartialName::try_from("no-trailing-slash")?;
-        assert_eq!(pn.join("name".into())?, "no-trailing-slash/name");
+        let partial_name = PartialName::try_from("no-trailing-slash")?;
+        assert_eq!(partial_name.join("name".into())?, "no-trailing-slash/name");
 
         let err = PartialName::try_from("trailing-slash/").unwrap_err();
         assert!(
@@ -81,8 +81,8 @@ mod partialname {
             "thanks to this there is no worry about dealing with this case"
         );
 
-        let pn = PartialName::try_from("prefix")?;
-        let err = pn.join("/slash-in-name".into()).unwrap_err();
+        let partial_name = PartialName::try_from("prefix")?;
+        let err = partial_name.join("/slash-in-name".into()).unwrap_err();
         assert!(
             matches!(err, gix_validate::reference::name::Error::RepeatedSlash),
             "validation post-join assures the returned type is valid"

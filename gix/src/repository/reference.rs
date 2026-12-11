@@ -129,7 +129,7 @@ impl crate::Repository {
     }
 
     /// A way to apply reference `edits` similar to [edit_references(…)](Self::edit_references()), but set a specific
-    /// `commiter` for use in the reflog. It can be `None` if it's the purpose `edits` are configured to not update the
+    /// `committer` for use in the reflog. It can be `None` if it's the purpose `edits` are configured to not update the
     /// reference log, or cause a failure otherwise.
     pub fn edit_references_as(
         &self,

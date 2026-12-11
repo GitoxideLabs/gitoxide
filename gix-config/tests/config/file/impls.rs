@@ -36,7 +36,7 @@ fn can_reconstruct_non_empty_config() {
 }
 
 #[test]
-fn can_reconstruct_configs_with_implicits() {
+fn can_reconstruct_configs_with_implicit_values() {
     let config = r#"
         [user]
             email

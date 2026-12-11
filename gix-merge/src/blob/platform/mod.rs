@@ -10,7 +10,7 @@ pub(super) struct Resource {
     id: Option<gix_hash::ObjectId>,
     /// The repository-relative path where the resource lives in the tree.
     rela_path: BString,
-    /// The outcome of converting a resource into a mergable format using [Pipeline::convert_to_mergeable()].
+    /// The outcome of converting a resource into a mergeable format using [Pipeline::convert_to_mergeable()].
     data: Option<pipeline::Data>,
     /// The kind of the resource we are looking at. Only possible values are `Blob` and `BlobExecutable`.
     mode: gix_object::tree::EntryKind,

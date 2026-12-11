@@ -24,7 +24,7 @@ pub(crate) struct StackDelegate<'a, 'find> {
     pub id_mappings: &'a Vec<PathIdMapping>,
     pub objects: &'find dyn gix_object::Find,
     pub case: gix_glob::pattern::Case,
-    pub reject_temrinal_symlinks: bool,
+    pub reject_terminal_symlinks: bool,
     pub statistics: &'a mut super::Statistics,
 }
 
@@ -103,7 +103,7 @@ impl gix_fs::stack::Delegate for StackDelegate<'_, '_> {
                     self.mode,
                     &mut self.statistics.delegate.num_mkdir_calls,
                     *unlink_on_collision,
-                    self.reject_temrinal_symlinks,
+                    self.reject_terminal_symlinks,
                 )?;
             }
             #[cfg(feature = "attributes")]

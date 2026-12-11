@@ -337,7 +337,7 @@ mod tests {
         }
 
         #[test]
-        fn rehashes_on_the_52nd_insertion() -> TestResult {
+        fn rehashes_on_the_fifty_second_insertion() -> TestResult {
             // All keys share bucket 62 initially. After growing to 256 buckets, `!`
             // stays in 62, the `a` keys move to 126, and `kb` moves to 254.
             let colliding: Vec<_> = (0..51).map(|n| format!("a{}", "$".repeat(n))).collect();

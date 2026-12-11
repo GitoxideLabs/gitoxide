@@ -233,7 +233,7 @@ impl ConsumeBinaryHunkDelegate for Vec<u8> {
     }
 }
 
-/// An implementation that writes hunks into a hunman-readable byte buffer.
+/// An implementation that writes hunks into a human-readable byte buffer.
 impl ConsumeBinaryHunkDelegate for BString {
     fn consume_binary_hunk(&mut self, _header: HunkHeader, header_str: &str, hunk: &[u8]) -> std::io::Result<()> {
         self.push_str(header_str);

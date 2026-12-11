@@ -230,7 +230,7 @@ impl crate::Repository {
     /// components.
     pub fn workdir_path(&self, rela_path: impl AsRef<BStr>) -> Option<PathBuf> {
         self.workdir()
-            .and_then(|wd| gix_path::from_bstr(rela_path.as_ref()).ok().map(|rela| wd.join(rela)))
+            .and_then(|wd| gix_path::from_bstr(rela_path.as_ref()).ok().map(|path| wd.join(path)))
     }
 
     /// Normalize `path` into a repository-relative Git path with slash separators.

@@ -687,7 +687,7 @@ A mechanism to associate metadata with any object, and keep revisions of it usin
 
 ### gix-error
 
-A basic crate for comon error types and utilities, changed as needed to replace `thiserror`.
+A basic crate for common error types and utilities, changed as needed to replace `thiserror`.
 
 ### gix-credentials
 * [x] launch git credentials helpers with a given action
@@ -1044,7 +1044,7 @@ See its [README.md](https://github.com/GitoxideLabs/gitoxide/blob/main/gix-lock/
     - [ ] tags
     - [ ] tree-cache in the `index` or any entry within
 * [ ] validate object hashes during connectivity traversal
-* [ ] progress reporting and interruptability
+* [ ] progress reporting and interruptibility
 * [ ] skipList to exclude objects which are known to be broken
 * [ ] validate blob hashes (connectivity check
 * [ ] identify objects that exist but are not reachable (i.e. what remains after a full graph traversal from all valid starting points)

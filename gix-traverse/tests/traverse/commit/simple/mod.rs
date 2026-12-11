@@ -62,7 +62,7 @@ fn traverse_both(
     Ok(with_graph)
 }
 
-fn all_sortings() -> impl Iterator<Item = Sorting> {
+fn sorting_variants() -> impl Iterator<Item = Sorting> {
     use gix_traverse::commit::simple::CommitTimeOrder;
     [
         Sorting::BreadthFirst,

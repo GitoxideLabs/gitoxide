@@ -55,7 +55,7 @@ pub enum BuiltinDriver {
     /// Also see [`builtin_driver::text::ConflictStyle`].
     #[default]
     Text,
-    /// Merge 'unmergable' content by choosing *ours* or *theirs*, without performing
+    /// Merge 'unmergeable' content by choosing *ours* or *theirs*, without performing
     /// an actual merge.
     ///
     /// Note that if the merge operation is for virtual ancestor (a merge for merge-bases),

@@ -7,7 +7,7 @@ pub enum TrackRenames {
     /// `diff.renameLimit` when unset. Default to performing rewrites if nothing is set.
     #[default]
     AsConfigured,
-    /// Track renames according ot the given configuration.
+    /// Track renames according to the given configuration.
     Given(gix_diff::Rewrites),
     /// Do not track renames.
     Disabled,

@@ -52,7 +52,7 @@ pub enum Sorting {
     ///
     /// In the *sample history* and a cut-off date of 4, the returned list of commits would be `8, 7, 6, 4`
     ByCommitTimeCutoff {
-        /// The order in wich to prioritize lookups
+        /// The order in which to prioritize lookups
         order: CommitTimeOrder,
         /// The amount of seconds since unix epoch to use as cut-off time.
         seconds: gix_date::SecondsSinceUnixEpoch,

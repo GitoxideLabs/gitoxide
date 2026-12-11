@@ -38,7 +38,7 @@ fn disjoint_hidden_and_interesting() -> gix_testtools::TestResult {
     let hidden = [hex_to_id("b5665181bf4c338ab16b10da0524d81b96aff209")]; // a3
     let baseline = rev_list_baseline(&repo_dir, "rev-list")?;
 
-    for sorting in all_sortings() {
+    for sorting in sorting_variants() {
         let result = traverse_both([tip], &odb, sorting, Parents::All, hidden)?;
         assert_eq!(
             result, baseline,
@@ -58,7 +58,7 @@ fn all_hidden() -> gix_testtools::TestResult {
     // The start positions are also declared hidden, so nothing should be visible.
     let hidden = tips;
 
-    for sorting in all_sortings() {
+    for sorting in sorting_variants() {
         let result = traverse_both(tips, &odb, sorting, Parents::All, hidden)?;
         assert!(result.is_empty(), "sorting = {sorting:?}");
     }
@@ -75,7 +75,7 @@ fn some_hidden_and_all_hidden() -> gix_testtools::TestResult {
     let tip_c2 = hex_to_id("ad33ff2d0c4fc77d56b5fbff6f86f332fe792d83");
     let hidden_c5 = hex_to_id("0edb95c0c0d9933d88f532ec08fcd405d0eee882");
 
-    for sorting in all_sortings() {
+    for sorting in sorting_variants() {
         let result = traverse_both([tip_c2], &odb, sorting, Parents::All, [hidden_c5])?;
         assert!(
             result.is_empty(),
@@ -94,7 +94,7 @@ fn some_hidden_and_all_hidden() -> gix_testtools::TestResult {
         hex_to_id("0edb95c0c0d9933d88f532ec08fcd405d0eee882"), // c5
     ];
 
-    for sorting in all_sortings() {
+    for sorting in sorting_variants() {
         let result = traverse_both([tip_merge], &odb, sorting, Parents::All, hidden_branches)?;
         assert_eq!(result, expected, "sorting = {sorting:?}");
     }
@@ -133,7 +133,7 @@ fn skewed_dates_do_not_expose_hidden_ancestors() -> gix_testtools::TestResult {
         ),
     ] {
         let baseline = rev_list_baseline(&repo_dir, baseline_name)?;
-        for sorting in all_sortings() {
+        for sorting in sorting_variants() {
             for parents in [Parents::All, Parents::First] {
                 assert_eq!(
                     traverse_both(visible.clone(), &odb, sorting, parents, hidden.clone())?,
@@ -162,7 +162,7 @@ fn skewed_hidden_boundaries_match_git() -> gix_testtools::TestResult {
         let baseline = rev_list_baseline(&repo_dir, "rev-list")?;
         let visible = visible.into_iter().map(|name| commits[name]).collect::<Vec<_>>();
         let hidden = hidden.into_iter().map(|name| commits[name]).collect::<Vec<_>>();
-        for sorting in all_sortings() {
+        for sorting in sorting_variants() {
             for parents in [Parents::All, Parents::First] {
                 assert_eq!(
                     traverse_both(visible.clone(), &odb, sorting, parents, hidden.clone())?,
@@ -249,7 +249,7 @@ fn hidden_tip_with_longer_path_to_shared_ancestor() -> gix_testtools::TestResult
 
     let baseline = rev_list_baseline(&repo_path, "rev-list")?;
 
-    for sorting in all_sortings() {
+    for sorting in sorting_variants() {
         let result = traverse([tip_a], &odb, sorting, Parents::All, [hidden_h])?;
         assert_eq!(
             result, baseline,
@@ -287,7 +287,7 @@ fn interesting_tip_with_longer_path_to_shared_ancestor() -> gix_testtools::TestR
 
     let baseline = rev_list_baseline(&repo_path, "rev-list")?;
 
-    for sorting in all_sortings() {
+    for sorting in sorting_variants() {
         let result = traverse([tip_a], &odb, sorting, Parents::All, [hidden_h])?;
         assert_eq!(
             result, baseline,
@@ -436,7 +436,7 @@ fn merged_visible_range_stops_near_hidden_boundaries() -> gix_testtools::TestRes
             let baseline_name = format!("{baseline_prefix}{suffix}");
             let mut baseline = rev_list_baseline(&repo_dir, &baseline_name)?;
             baseline.sort();
-            for sorting in all_sortings() {
+            for sorting in sorting_variants() {
                 for graph in [None, commit_graph(odb.store_ref())] {
                     let lookups = Rc::new(Cell::new(0));
                     let mut actual = Simple::new(
@@ -507,7 +507,7 @@ fn assert_hidden_ranges_match_git(repo_name: &str, ranges: &[(&[&str], &[&str], 
             let baseline_name = format!("rev-list-{baseline_prefix}{mode}");
             let mut baseline = rev_list_baseline(&repo_dir, &baseline_name)?;
             baseline.sort();
-            for sorting in all_sortings() {
+            for sorting in sorting_variants() {
                 let mut actual = traverse_both(
                     tip_commit_ids.clone(),
                     &odb,
@@ -590,7 +590,7 @@ fn uncomputed_generations_in_the_commit_graph_match_git() -> gix_testtools::Test
     // The legacy generation is seen on the hidden tip itself, or on the parent of one.
     for hidden in ["hidden", "hidden-child"] {
         let baseline = rev_list_baseline(&repo_dir, &format!("rev-list-{hidden}"))?;
-        for sorting in all_sortings() {
+        for sorting in sorting_variants() {
             for graph in [None, Some(load_graph()?)] {
                 let with_graph = graph.is_some();
                 let actual = Simple::new([commits["visible"]], &odb)
@@ -657,7 +657,7 @@ fn unseen_uncomputed_generation_in_a_split_graph_matches_git() -> gix_testtools:
     );
 
     for with_graph in [false, true] {
-        for sorting in all_sortings() {
+        for sorting in sorting_variants() {
             for (parents, mode) in [(Parents::All, "all"), (Parents::First, "first")] {
                 let actual = Simple::new([commits["A"]], &odb)
                     .sorting(sorting)?

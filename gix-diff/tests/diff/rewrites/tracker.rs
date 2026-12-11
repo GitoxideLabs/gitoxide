@@ -1236,7 +1236,7 @@ fn copy_source_selection_is_order_independent() -> TestResult {
     Ok(())
 }
 
-/// Inefficient but small implemenation, for use with small inputs only.
+/// Inefficient but small implementation, for use with small inputs only.
 fn permutations<T: Clone>(items: Vec<T>) -> Vec<Vec<T>> {
     if items.len() <= 1 {
         return vec![items];

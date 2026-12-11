@@ -184,10 +184,10 @@ mod blocking_and_async_io {
                     .expect("object should be present after fetching, triggering pack refreshes works");
                 repo.head_ref()?.unwrap().set_target_id(r.id(), "post fetch")?;
             }
-            check_odb_accessability(repo, expected_count)?;
+            check_odb_accessibility(repo, expected_count)?;
             Ok(())
         }
-        fn check_odb_accessability(repo: &gix::Repository, expected_count: usize) -> gix_testtools::Result {
+        fn check_odb_accessibility(repo: &gix::Repository, expected_count: usize) -> gix_testtools::Result {
             let mut count_unique = 0;
             // TODO: somehow there is a lot of duplication when receiving objects.
             let mut seen = gix_hashtable::HashSet::default();
@@ -284,7 +284,7 @@ mod blocking_and_async_io {
                             local_repo.path(),
                             gix::open::Options::isolated().object_store_slots(slots),
                         )?;
-                        check_odb_accessability(&local_repo, expected_object_count)?;
+                        check_odb_accessibility(&local_repo, expected_object_count)?;
                     }
                 }
             }

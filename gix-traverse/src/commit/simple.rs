@@ -151,7 +151,7 @@ pub(super) struct State {
     hidden: gix_revwalk::graph::IdMap<()>,
     /// Hidden input tips from which the hidden frontier is derived.
     ///
-    /// These are consumed on the first call ot `next` to compute the hidden frontier once.
+    /// These are consumed on the first call to `next` to compute the hidden frontier once.
     hidden_tips: Vec<ObjectId>,
     /// Scratch buffer for parent commit lookups when commit times are loaded from the object database.
     parents_buf: Vec<u8>,

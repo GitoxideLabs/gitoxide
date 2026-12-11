@@ -276,7 +276,7 @@ fn is_racy() {
                 ..Default::default()
             },
         ),
-        "entry with mtime identical (seconds and nanseconds) to timestamp is racy (use_nsec=true)"
+        "entry with mtime identical (seconds and nanoseconds) to timestamp is racy (use_nsec=true)"
     );
     assert!(
         stat1.is_racy(FileTime::from_unix_time(1, 20), Options::default()),

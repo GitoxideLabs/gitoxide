@@ -42,7 +42,7 @@ pub enum Mode {
     ///
     /// Sources that are located in a worktree are merely converted to what *would* be stored in Git.
     ///
-    /// This is useful to prevent merge conflicts due to inconcistent whitespace.
+    /// This is useful to prevent merge conflicts due to inconsistent whitespace.
     Renormalize,
 }
 

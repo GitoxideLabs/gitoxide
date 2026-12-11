@@ -15,7 +15,7 @@ use crate::{Graph, PriorityQueue, merge_base::Flags};
 /// All input commits must exist. After validating them, if `first` is contained in `others`, it is returned as the
 /// only merge-base without traversing their parents. This is even the case if some commits of `others` are disjoint.
 ///
-/// Additionally, this function isn't stable and results may differ dependeing on the order in which `first` and `others` are
+/// Additionally, this function isn't stable and results may differ depending on the order in which `first` and `others` are
 /// provided due to its special rules.
 ///
 /// If a stable result is needed, use [`merge_base::octopus()`](crate::merge_base::octopus()).

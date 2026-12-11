@@ -8,7 +8,7 @@ use gix_error::Result;
 
 use crate::{Program, helper};
 
-/// Correctly quotes `git_progarm`, while assuming `name_and_args` are good to be put into a script.
+/// Correctly quotes `git_program`, while assuming `name_and_args` are good to be put into a script.
 fn external_name_command(
     git_program: &Path,
     name_and_args: &bstr::BStr,

@@ -138,7 +138,7 @@ impl Stack {
             id_mappings: &self.id_mappings,
             objects,
             case: self.case,
-            reject_temrinal_symlinks: self.reject_terminal_symlinks,
+            reject_terminal_symlinks: self.reject_terminal_symlinks,
             statistics: &mut self.statistics,
         };
         self.stack.make_relative_path_current(relative, &mut delegate)?;
