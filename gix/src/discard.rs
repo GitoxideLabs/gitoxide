@@ -34,6 +34,11 @@ impl Repository {
     /// Paths that overlap a collapsed sparse directory are refused before discarding any change.
     /// Untracked removals follow the cleanup rules that protect ignored files and other checkouts.
     /// Tracked-file operations refuse submodules, skip-worktree entries, and directory obstructions.
+    ///
+    /// Distinct paths selected for restoration can refer to the same destination if the filesystem
+    /// folds case or normalizes Unicode. One restore can overwrite another, and which one remains
+    /// is unspecified. A file/directory conflict caused by an alias can make restoration fail.
+    ///
     /// The caller must keep the worktree stable. Worktree changes made before a failure remain in effect.
     pub fn discard(&self, changes: &[Change<'_>]) -> Result<()> {
         if changes.is_empty() {

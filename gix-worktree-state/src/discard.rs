@@ -23,6 +23,10 @@ use gix_utils::progress::Discard;
 /// Each path in `remove` must be absent from `index`. Missing worktree files are ignored during
 /// removal, and the caller is responsible for determining which paths are safe to remove.
 ///
+/// Distinct restore paths can refer to the same destination if the filesystem folds case or
+/// normalizes Unicode. One restore can overwrite the other, with no guarantee which remains.
+/// A file/directory conflict caused by an alias can make discard fail after earlier worktree changes.
+///
 /// `options` configures path validation and checkout behavior, including filesystem capabilities,
 /// attributes, and filters. This function sets `destination_is_initially_empty`, `overwrite_existing`,
 /// and `keep_going` to `false`, but can still replace existing files or symlinks at `restore` paths.
