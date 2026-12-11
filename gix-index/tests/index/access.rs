@@ -394,6 +394,71 @@ fn check_prefix(index: &gix_index::State, prefix: &str, expected: &[&str]) {
 }
 
 #[test]
+fn path_overlapping_sparse_directory_matches_at_component_boundaries() {
+    let file = Fixture::Generated("v3_sparse_index").open();
+    for (path, overlaps) in [
+        ("c1/c3", true),
+        ("c1/c3/", true),
+        ("c1/c3/a", true),
+        ("c1", true),
+        ("c1/", true),
+        ("c1/c", false),
+        ("c1/c30/a", false),
+        ("c1/c2/a", false),
+    ] {
+        let path = path.as_bytes().as_bstr();
+        assert_eq!(
+            file.path_overlapping_sparse_directory([path], false, false),
+            overlaps.then_some(path),
+            "{path:?} overlaps only if it is at, above, or below a collapsed directory"
+        );
+    }
+
+    assert_eq!(
+        file.path_overlapping_sparse_directory(["c1/c2/a".into(), "d/a".into(), "c1/c3".into()], false, false),
+        Some("d/a".into()),
+        "the first overlap in input order wins, not the first in index order"
+    );
+}
+
+#[test]
+fn path_overlapping_sparse_directory_requires_a_collapsed_entry() {
+    for (fixture, path) in [("v3_skip_worktree", "c1/c3/a"), ("v2_sparse_index_no_dirs", "a")] {
+        let file = Fixture::Generated(fixture).open();
+        assert_eq!(
+            file.path_overlapping_sparse_directory([path.into()], false, false),
+            None,
+            "a regular file in {fixture} is not a collapsed directory"
+        );
+    }
+}
+
+#[test]
+fn path_overlapping_sparse_directory_can_normalize_case_and_unicode() {
+    let file = Fixture::Generated("sparse_index_path_aliases").open();
+    let decomposed = "outside/Cafe\u{301}/file";
+    let alias = "outside/CAFé/file";
+    for (path, ignore_case, precompose_unicode, overlaps) in [
+        (decomposed, false, false, true),
+        (decomposed, false, true, true),
+        ("outside/CAFE\u{301}/file", true, false, true),
+        ("outside/Café/file", false, true, true),
+        (alias, false, false, false),
+        (alias, true, false, false),
+        (alias, false, true, false),
+        (alias, true, true, true),
+        ("outside/CAFÉ/file", true, true, false),
+    ] {
+        let path = path.as_bytes().as_bstr();
+        assert_eq!(
+            file.path_overlapping_sparse_directory([path], ignore_case, precompose_unicode),
+            overlaps.then_some(path),
+            "{path:?} must retain its original spelling when matched (ignore_case: {ignore_case}, precompose_unicode: {precompose_unicode})"
+        );
+    }
+}
+
+#[test]
 fn path_is_directory_with_submodule() {
     let file = Fixture::Generated("v2_all_file_kinds").open();
 

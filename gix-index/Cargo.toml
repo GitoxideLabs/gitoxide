@@ -42,6 +42,7 @@ gix-lock = { version = "^27.0.0", path = "../gix-lock" }
 gix-fs = { version = "^1.0.0", path = "../gix-fs", features = ["unstable"] }
 gix-utils = { version = "^0.5.3", path = "../gix-utils", features = [
     "progress",
+    "bstr",
 ] }
 
 hashbrown = "0.17.1"
