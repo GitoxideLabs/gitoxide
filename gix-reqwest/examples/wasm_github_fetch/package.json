@@ -10,5 +10,10 @@
         "webpack": "^5.113.0",
         "webpack-cli": "^7.3.3",
         "webpack-dev-server": "^6.2.1"
+    },
+    "overrides": {
+        "css-select@4": {
+            "css-what": "^8.1.0"
+        }
     }
 }
