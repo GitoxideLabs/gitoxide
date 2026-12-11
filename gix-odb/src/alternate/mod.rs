@@ -86,7 +86,7 @@ pub fn resolve(objects_directory: PathBuf, current_dir: &std::path::Path) -> Res
                     .into_iter()
                     .rev()
                 {
-                    dirs.push((Some(idx), objects_directory.join(path)));
+                    dirs.push((Some(idx), dir.join(path)));
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
