@@ -41,19 +41,16 @@ impl Repository {
             .workdir()
             .ok_or_raise(|| unsupported("Discard requires a worktree"))?;
         let index_path = repo.index_path();
-        let mut lock = gix_lock::File::acquire_to_update_resource(
+        let mut lock = gix_lock::File::acquire(
             &index_path,
             gix_lock::acquire::Fail::Immediately,
             None,
             repo.config.shared_repository_permissions,
+            Some(&gix_lock::acquire::resolve_symlink),
         )
         .or_raise(|| message("Could not acquire the index lock for discard"))?;
         let (skip_hash, decode) = repo.index_options()?;
-        let mut index = if index_path.try_exists().or_error()? {
-            gix_index::File::at(index_path, repo.object_hash(), skip_hash, decode)?
-        } else {
-            gix_index::File::from_state(gix_index::State::new(repo.object_hash()), index_path)
-        };
+        let mut index = gix_index::File::at_or_default(lock.resource_path(), repo.object_hash(), skip_hash, decode)?;
         if index.is_sparse() {
             let fs = repo.config.fs_capabilities(None)?;
             let paths = changes.iter().map(|&change| match change {

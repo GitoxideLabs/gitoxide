@@ -22,6 +22,52 @@ fn discarding_another_path_preserves_resolve_undo() -> TestResult {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn discard_uses_the_lock_and_target_of_a_symlinked_index() -> TestResult {
+    let fixture = scripted_fixture_writable_with_args("discard.sh", ["alternate-index"], Creation::CopyFromReadOnly)?;
+    let root = fixture.path();
+    let target = root.join("scratch/metadata/alternate.index");
+    let alias = root.join("scratch/index-link");
+    std::os::unix::fs::symlink("metadata/alternate.index", &alias)?;
+    let repo = gix::open_opts(
+        root,
+        gix::open::Options::isolated().config_overrides(["gitoxide.core.indexFile=../scratch/index-link"]),
+    )?;
+    let hold = gix::lock::Marker::acquire_to_hold_resource(
+        &target,
+        gix::lock::acquire::Fail::Immediately,
+        None,
+        Default::default(),
+    )?;
+    let changes = [RestoreFromHead("tracked".into()), RemoveAddition("scratch/".into())];
+    let err = repo.discard(&changes).expect_err("the target's lock excludes discard");
+    assert!(err.classify().is_retryable(), "the target is already locked: {err}");
+    assert_eq!(
+        fs::read(root.join("tracked"))?,
+        b"edited",
+        "a lock conflict precedes worktree changes"
+    );
+    drop(hold);
+
+    repo.discard(&changes)?;
+
+    assert!(
+        alias.symlink_metadata()?.is_symlink(),
+        "discard keeps the configured link"
+    );
+    let disk = gix::index::File::at(&target, repo.object_hash(), false, Default::default())?;
+    assert!(
+        disk.entry_by_path("tracked".into()).is_none(),
+        "discard committed the edit to the target"
+    );
+    assert!(
+        !root.join("scratch/metadata/drop").try_exists()?,
+        "cleanup removed the untracked sibling"
+    );
+    Ok(())
+}
+
 #[test]
 fn keeps_racy_unselected_edits_visible_after_rewriting_the_index() -> TestResult {
     // Copying the fixture can change the file and index timestamps set by the script.
