@@ -51,6 +51,11 @@ enum StreamOrBuffer {
 /// update the transport-visible base URL before `perform()` returns.
 type SharedRedirectedBaseUrl = Arc<Mutex<Option<String>>>;
 
+struct ProxyAuthFailure {
+    error: io::Error,
+    rewind_allowed: bool,
+}
+
 #[derive(Default)]
 struct Handler {
     /// Sends response headers to the consumer until the request finishes or an error is reported.
@@ -73,10 +78,12 @@ struct Handler {
     /// Last non-success status reported to the caller, or `200` for a successful transfer.
     last_status: usize,
     /// The error for the current 407 response, which curl may still answer by retrying with proxy credentials.
-    proxy_auth_failure: Option<io::Error>,
+    proxy_auth_failure: Option<ProxyAuthFailure>,
     /// After a 407, candidate headers stay here until curl delivers their body or succeeds.
     /// This keeps successful CONNECT headers out of the origin response following them.
     retried_headers: Option<Vec<u8>>,
+    /// Rewinding can never authorize an upload after a redirect, even if its trailers resemble another response.
+    saw_redirect: bool,
     /// Redirect policy configured for the current request sequence.
     follow: FollowRedirects,
     /// Per-request redirect behavior.
@@ -98,6 +105,7 @@ impl Handler {
         self.last_status = 0;
         self.proxy_auth_failure = None;
         self.retried_headers = None;
+        self.saw_redirect = false;
         self.follow = FollowRedirects::default();
         self.redirect_action = RedirectAction::Stop;
     }
@@ -118,8 +126,8 @@ impl Handler {
 
     /// Report a pending 407 once curl delivers its body or finishes, as curl skips the body of a response it retries.
     fn report_proxy_auth_failure(&mut self) {
-        if let Some((err, writer)) = self.proxy_auth_failure.take().zip(self.send_header.as_mut()) {
-            writer.channel.send(Err(err)).ok();
+        if let Some((failure, writer)) = self.proxy_auth_failure.take().zip(self.send_header.as_mut()) {
+            writer.channel.send(Err(failure.error)).ok();
         }
     }
 
@@ -366,6 +374,27 @@ impl curl::easy::Handler for Handler {
         })
     }
 
+    /// Allow one rewind to the start of a buffered upload for each forward-proxy challenge.
+    fn seek(&mut self, whence: io::SeekFrom) -> curl::easy::SeekResult {
+        let Some(StreamOrBuffer::Buffer(cursor)) = self.receive_body.as_mut() else {
+            return curl::easy::SeekResult::CantSeek;
+        };
+        if whence != io::SeekFrom::Start(0)
+            || self.checked_status
+            || self.saw_redirect
+            // A CONNECT challenge comes before the upload. A 407 inside the tunnel is from the origin.
+            || !self.request_url.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+            || !self
+                .proxy_auth_failure
+                .as_mut()
+                .is_some_and(|failure| std::mem::take(&mut failure.rewind_allowed))
+        {
+            return curl::easy::SeekResult::Fail;
+        }
+        cursor.set_position(0);
+        curl::easy::SeekResult::Ok
+    }
+
     fn header(&mut self, data: &[u8]) -> bool {
         if self.send_header.is_none() {
             return true;
@@ -389,7 +418,13 @@ impl curl::easy::Handler for Handler {
             return self.proxy_auth_failure.is_some() || self.forward_header(data);
         }
         if self.checked_status {
-            if self.proxy_auth_failure.is_some() {
+            if let Some(failure) = self.proxy_auth_failure.as_mut() {
+                if let Some(colon) = data.find_byte(b':')
+                    && data[..colon].eq_ignore_ascii_case(b"proxy-authenticate")
+                    && !data[colon + 1..].trim_ascii().is_empty()
+                {
+                    failure.rewind_allowed = true;
+                }
                 return true;
             }
             self.publish_redirect_location(data);
@@ -414,6 +449,7 @@ impl curl::easy::Handler for Handler {
             self.authentication.www_authenticate.clear();
             self.continuing_authentication_header = false;
             let err = self.current_status.and_then(|status| {
+                self.saw_redirect |= (300..400).contains(&status);
                 if self.redirect_action == RedirectAction::RejectConfiguredHeaders && is_redirect_status(status) {
                     Some((
                         status,
@@ -439,7 +475,10 @@ impl curl::easy::Handler for Handler {
                     // Curl may retry with proxy credentials, so report 407 only if no new response follows.
                     407 => {
                         self.retried_headers.get_or_insert_with(Vec::new);
-                        self.proxy_auth_failure = Some(err);
+                        self.proxy_auth_failure = Some(ProxyAuthFailure {
+                            error: err,
+                            rewind_allowed: false,
+                        });
                     }
                     _ => {
                         if let Some(writer) = self.send_header.as_mut() {
@@ -723,7 +762,10 @@ pub fn new() -> Worker {
                 handler.last_status = 407;
                 handler.retried_headers = None;
                 if handler.send_header.is_some() && handler.proxy_auth_failure.is_none() {
-                    handler.proxy_auth_failure = Some(io::Error::other(message("Received HTTP status 407").raise()));
+                    handler.proxy_auth_failure = Some(ProxyAuthFailure {
+                        error: io::Error::other(message("Received HTTP status 407").raise()),
+                        rewind_allowed: false,
+                    });
                 }
             }
             handler.report_proxy_auth_failure();
