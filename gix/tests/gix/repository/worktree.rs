@@ -504,6 +504,40 @@ mod add {
         Ok(())
     }
 
+    #[test]
+    fn later_checkout_refuses_a_link_to_an_invalid_git_directory() -> gix_testtools::TestResult {
+        let (repo, _fixture) = crate::basic_rw_repo()?;
+        let destinations = gix_testtools::tempfile::TempDir::new()?;
+        let path = destinations.path().join("invalid-git-directory");
+        let linked = repo
+            .prepare_add_worktree(
+                &path,
+                gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
+                &|| false,
+            )?
+            .persist()?;
+        let dot_git = path.join(".git");
+        let gitfile = std::fs::read(&dot_git)?;
+        std::fs::remove_file(linked.git_dir().join("commondir"))?;
+        let err = linked
+            .worktree()
+            .expect("linked repository has a worktree")
+            .checkout(gix::progress::Discard, &|| false)
+            .expect_err("a link to the expected path is not enough if the Git directory is invalid");
+        assert!(
+            err.is_not_found(),
+            "the private directory lacks the common Git layout: {err:?}"
+        );
+        assert_eq!(std::fs::read(&dot_git)?, gitfile, "the existing link is left intact");
+        assert!(!linked.index_path().exists(), "refusal writes no index");
+        assert_eq!(
+            std::fs::read_dir(&path)?.count(),
+            1,
+            "refusal writes nothing into the checkout"
+        );
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn later_checkout_refuses_symlink_destinations_and_links() -> gix_testtools::TestResult {
@@ -2243,14 +2277,15 @@ mod remove {
         }
         let linked = gix::open_opts("one/shared", crate::restricted())?;
         let _moved_cwd = gix_testtools::set_current_dir(first_path.parent().expect("nested checkout"))?;
+        let relative_target = std::path::Path::new("one/../one/shared");
 
         for repo in [&repo, &linked] {
-            for target in [first_path.as_path(), std::path::Path::new("shared")] {
+            for target in [first_path.as_path(), relative_target] {
                 let target = repo.prepare_remove_worktree(target)?;
                 assert_eq!(
                     target.base().canonicalize()?,
                     first_path.canonicalize()?,
-                    "absolute paths and ambiguous suffixes select the registered checkout after changing CWD"
+                    "absolute and relative exact paths select the registered checkout after changing CWD"
                 );
                 assert_eq!(
                     target.repository()?.head_id()?,
@@ -2258,6 +2293,17 @@ mod remove {
                     "the selected repository remains inspectable after changing CWD"
                 );
             }
+            let err = repo
+                .prepare_remove_worktree("shared")
+                .err()
+                .expect("changing the process CWD must not disambiguate a suffix");
+            assert!(
+                matches!(
+                    err.downcast_any_ref::<gix::worktree::remove::Error>(),
+                    Some(gix::worktree::remove::Error::Ambiguous { .. })
+                ),
+                "the process CWD does not break the suffix tie: {err:?}"
+            );
             let err = repo
                 .remove_worktree(repo.current_dir(), Force::OverrideLock, gix::progress::Discard)
                 .expect_err("the main worktree is still recognized after changing CWD");
@@ -2270,8 +2316,11 @@ mod remove {
             );
         }
 
-        repo.remove_worktree("shared", Force::Never, gix::progress::Discard)?;
-        assert!(!first_path.exists(), "the exact match in the process CWD was removed");
+        repo.remove_worktree(relative_target, Force::Never, gix::progress::Discard)?;
+        assert!(
+            !first_path.exists(),
+            "the exact match from the repository CWD was removed"
+        );
         assert!(second_path.exists(), "the other suffix match remains");
         Ok(())
     }
@@ -2560,7 +2609,9 @@ mod remove {
             &|| false,
         )?;
         let private_git_dir = invalid.git_dir().to_owned();
-        std::fs::write(invalid_path.join(".git"), "gitdir: ../elsewhere\n")?;
+        let dot_git = invalid_path.join(".git");
+        let original_gitfile = std::fs::read(&dot_git)?;
+        std::fs::write(&dot_git, format!("gitdir: {}\n", repo.git_dir().display()))?;
         drop(invalid);
         let err = repo
             .remove_worktree(&invalid_path, Force::OverrideLock, gix::progress::Discard)
@@ -2570,6 +2621,30 @@ mod remove {
             err.downcast_any_ref::<gix::worktree::remove::Error>(),
             Some(gix::worktree::remove::Error::BacklinkMismatch { .. })
         ));
+        std::fs::write(&dot_git, original_gitfile)?;
+        let wrong_hex_len = if repo.object_hash().len_in_hex() == 40 { 64 } else { 40 };
+        for contents in [
+            "not a HEAD reference\n".into(),
+            format!("{}\n", "a".repeat(wrong_hex_len)),
+        ] {
+            std::fs::write(private_git_dir.join("HEAD"), &contents)?;
+            let err = repo
+                .remove_worktree(&invalid_path, Force::OverrideLock, gix::progress::Discard)
+                .expect_err("force cannot bypass a corrupt backlink target, even at the expected path");
+            assert!(
+                err.is_corrupted(),
+                "the link target has an invalid HEAD for {}: {contents:?}: {err:?}",
+                repo.object_hash()
+            );
+        }
+        std::fs::write(private_git_dir.join("HEAD"), "ref: refs/heads/.invalid\n")?;
+        let err = repo
+            .remove_worktree(&invalid_path, Force::OverrideLock, gix::progress::Discard)
+            .expect_err("Git's reftable marker must not be mistaken for a valid loose HEAD");
+        assert!(
+            err.is_unsupported(),
+            "the ref store detects the unsupported backend: {err:?}"
+        );
         assert!(invalid_path.exists(), "an invalid checkout is retained");
         assert!(private_git_dir.exists(), "an invalid registration is retained");
 
@@ -2592,7 +2667,8 @@ mod remove {
         target.remove(Force::Never, gix::progress::Discard)?;
         assert!(!private_git_dir.exists(), "a missing checkout is unregistered");
 
-        let blocked_parent = destinations.path().join("non-directory");
+        // Use the registered spelling since strict lookup cannot traverse the file below.
+        let blocked_parent = gix_path::realpath(destinations.path().join("non-directory"))?;
         let blocked_path = blocked_parent.join("missing");
         let (blocked, _) = repo.add_worktree(
             &blocked_path,
@@ -2618,13 +2694,15 @@ mod remove {
         let destinations = gix_testtools::tempfile::TempDir::new()?;
         let first_path = destinations.path().join("one/shared");
         let second_path = destinations.path().join("two/shared");
+        let mut gitdir_files = Vec::new();
         for destination in [&first_path, &second_path] {
-            repo.add_worktree(
+            let (linked, _) = repo.add_worktree(
                 destination,
                 gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
                 gix::progress::Discard,
                 &|| false,
             )?;
+            gitdir_files.push(linked.git_dir().join("gitdir"));
         }
 
         let err = repo
@@ -2635,9 +2713,21 @@ mod remove {
             matches!(err.downcast_any_ref::<gix::worktree::remove::Error>(), Some(gix::worktree::remove::Error::Ambiguous { candidates, .. }) if candidates.len() == 2),
             "all suffix matches are reported"
         );
-        repo.remove_worktree(&first_path, Force::Never, gix::progress::Discard)?;
+        let unreachable = destinations.path().join("one/missing/shared");
+        let err = repo
+            .prepare_remove_worktree(&unreachable)
+            .err()
+            .expect("a path with a missing parent cannot select a worktree");
+        assert!(
+            matches!(err.downcast_any_ref::<gix::worktree::remove::Error>(), Some(gix::worktree::remove::Error::NotFound { target }) if target == &unreachable),
+            "resolution failure is reported as a missing worktree match: {err:?}"
+        );
+
+        std::fs::write(&gitdir_files[1], format!("{}\n", unreachable.join(".git").display()))?;
+        repo.remove_worktree(first_path.join("../shared"), Force::Never, gix::progress::Discard)?;
         assert!(!first_path.exists(), "the exact match was removed");
-        assert!(second_path.exists(), "the other suffix match remains");
+        assert!(second_path.exists(), "the unresolvable registration did not interfere");
+        assert!(gitdir_files[1].exists(), "the other registration was not removed");
 
         let missing = destinations.path().join("does-not-exist");
         let err = repo

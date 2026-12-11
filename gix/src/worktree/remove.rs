@@ -62,7 +62,8 @@ impl Target<'_> {
     /// untracked files and initialized submodules prevent removal. [`Force::DiscardChanges`] permits their
     /// deletion. Locked worktrees require [`Force::OverrideLock`], which also permits discarding changes.
     ///
-    /// The worktree's attached branch, if any, is retained.
+    /// Even with force, an existing checkout's `.git` file must point back to a valid private Git directory.
+    /// A missing checkout does not require a backlink. The worktree's attached branch, if any, is retained.
     ///
     /// `status.showUntrackedFiles` does not affect the untracked-file safety check.
     ///
@@ -76,15 +77,15 @@ impl Target<'_> {
     ///
     /// Obtain a target with [`Repository::prepare_remove_worktree()`][crate::Repository::prepare_remove_worktree()],
     /// which accepts an absolute or relative worktree path or a unique suffix of whole path components.
-    /// Relative target paths use the process's current directory, while registered paths use the directory
-    /// captured when the repository was opened.
+    /// Relative target and registered paths use the [working directory captured when the repository was opened][crate::Repository::current_dir()].
+    /// If no suffix uniquely matches, exact lookup uses strict path resolution and skips registrations whose paths fail to resolve.
     /// On Windows, existing paths also match their equivalent short-name and verbatim forms.
     /// The returned target can be inspected with [`Target::repository()`] before it is consumed by this method.
     ///
     /// # Examples
     ///
     /// Suppose the main worktree is `/projects/main`, the linked worktrees are `/projects/feature/topic`
-    /// and `/projects/release/topic`, and the current directory is `/projects/main`.
+    /// and `/projects/release/topic`, and the repository was opened from `/projects/main`.
     /// These targets all select `/projects/feature/topic` without removing it:
     ///
     /// ```no_run
@@ -116,7 +117,6 @@ impl Target<'_> {
         let mut validation = progress.add_child("validate");
         validation.init(Some(1), gix_utils::progress::count("worktree"));
         let git_dir = proxy.parent.current_dir().join(proxy.git_dir());
-        let ignore_case = proxy.parent.config.ignore_case;
 
         if matches!(force, Force::Never | Force::DiscardChanges)
             && let Some(reason) = proxy.lock_reason()?
@@ -133,7 +133,16 @@ impl Target<'_> {
                 bail!(err.and_raise(message("Could not read the location of a linked worktree")));
             }
             Ok(_) => {
-                validate_backlink(&work_dir, &git_dir, ignore_case)?;
+                let path = work_dir.join(gix_discover::DOT_GIT_DIR);
+                super::gitfile::validate(proxy.parent, &path, &git_dir, |expected, actual| {
+                    Error::BacklinkMismatch {
+                        path: path.clone(),
+                        expected,
+                        actual,
+                    }
+                    .raise()
+                })
+                .or_raise(|| message!("Could not validate the .git file at \"{}\"", path.display()))?;
                 if force == Force::Never {
                     let linked_repo = proxy
                         .into_repo_with_possibly_inaccessible_worktree()
@@ -357,21 +366,22 @@ fn resolve<'repo>(repo: &'repo crate::Repository, target: &Path) -> Result<Targe
         };
     }
 
-    let resolved_target =
-        gix_path::realpath(target).or_raise(|| message!("Could not resolve worktree path \"{}\"", target.display()))?;
+    let cwd = repo.current_dir();
     let mut exact_matches = Vec::new();
-    if let Some(path) = main {
-        let resolved = gix_path::realpath_opts(&path, repo.current_dir(), MAX_SYMLINKS)
-            .or_raise(|| message!("Could not resolve worktree path \"{}\"", path.display()))?;
-        if path_eq(&resolved, &resolved_target, ignore_case) {
+    if let Ok(resolved_target) = gix_path::realpath_strict(target, cwd, MAX_SYMLINKS) {
+        let matches = |path: &Path| {
+            gix_path::realpath_strict(path, cwd, MAX_SYMLINKS)
+                .is_ok_and(|resolved| path_eq(&resolved, &resolved_target, ignore_case))
+        };
+        if let Some(path) = main
+            && matches(&path)
+        {
             exact_matches.push(Match::Main(path));
         }
-    }
-    for candidate in linked {
-        let resolved = gix_path::realpath_opts(&candidate.base, repo.current_dir(), MAX_SYMLINKS)
-            .or_raise(|| message!("Could not resolve worktree path \"{}\"", candidate.base.display()))?;
-        if path_eq(&resolved, &resolved_target, ignore_case) {
-            exact_matches.push(Match::Linked(candidate));
+        for candidate in linked {
+            if matches(&candidate.base) {
+                exact_matches.push(Match::Linked(candidate));
+            }
         }
     }
 
@@ -409,21 +419,7 @@ fn resolve<'repo>(repo: &'repo crate::Repository, target: &Path) -> Result<Targe
     }
 }
 
-fn validate_backlink(work_dir: &Path, git_dir: &Path, ignore_case: bool) -> Result<()> {
-    let path = work_dir.join(gix_discover::DOT_GIT_DIR);
-    let actual = gix_discover::path::from_gitdir_file(&path)
-        .or_raise(|| message!("Could not read the .git file at \"{}\"", path.display()))?;
-    let actual = gix_path::realpath(&actual)
-        .or_raise(|| message!("Could not resolve the private Git directory \"{}\"", actual.display()))?;
-    let expected = gix_path::realpath(git_dir)
-        .or_raise(|| message!("Could not resolve the private Git directory \"{}\"", git_dir.display()))?;
-    if !path_eq(&actual, &expected, ignore_case) {
-        bail!(Error::BacklinkMismatch { path, expected, actual });
-    }
-    Ok(())
-}
-
-fn path_eq(left: &Path, right: &Path, ignore_case: bool) -> bool {
+pub(super) fn path_eq(left: &Path, right: &Path, ignore_case: bool) -> bool {
     if left.components().count() == right.components().count() && path_ends_with(left, right, ignore_case) {
         return true;
     }
