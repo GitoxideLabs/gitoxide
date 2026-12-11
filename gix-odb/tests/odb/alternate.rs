@@ -148,6 +148,43 @@ fn alternates_reachable_on_multiple_paths_are_not_a_cycle() -> gix_testtools::Te
     Ok(())
 }
 
+#[cfg(windows)]
+#[test]
+fn nested_rooted_alternates_use_the_current_drive() -> gix_testtools::TestResult {
+    let (fixture, ()) = gix_testtools::rust_fixture_read_only("rooted-nested-alternates", 1, |state| {
+        if let gix_testtools::FixtureState::Uninitialized(path) = state {
+            let (_, nested) =
+                alternate_with_content(path.join("primary"), path.join("nested"), b"../nested".to_vec(), None)?;
+            let target = path.join("target");
+            let rooted_target: PathBuf = target.components().skip(1).collect();
+            fs::create_dir_all(nested.join("info"))?;
+            fs::create_dir(&target)?;
+            fs::write(
+                nested.join("info/alternates"),
+                gix_path::into_bstr(rooted_target)?.as_ref(),
+            )?;
+        }
+        Ok(())
+    })?;
+    let primary = fixture.join("primary");
+    let nested = gix_path::realpath(fixture.join("nested"))?;
+    let target = gix_path::realpath(fixture.join("target"))?;
+    // Use a different base drive without mapping one on the test host.
+    let other_drive = Path::new(if nested.starts_with(r"X:\") { r"Y:\" } else { r"X:\" });
+
+    assert_eq!(
+        alternate::resolve(primary.clone(), &fixture)?,
+        [nested.clone(), target],
+        "the rooted entry resolves when the target is on the current drive"
+    );
+    assert_eq!(
+        alternate::resolve(primary, other_drive)?,
+        [nested],
+        "with a different current drive, the rooted entry must not select the target on the listing drive"
+    );
+    Ok(())
+}
+
 #[test]
 fn cycles_between_alternates_also_listed_by_the_root_are_detected() -> gix_testtools::TestResult {
     let tmp = gix_testtools::tempfile::TempDir::new()?;

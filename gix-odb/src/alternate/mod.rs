@@ -49,6 +49,7 @@ impl std::error::Error for Cycle {
 /// Resolve the alternate object directories listed in `objects_directory/info/alternates` and any
 /// nested alternates into canonical paths. Resolve relative entries from the canonical object directory
 /// that lists them. Use `current_dir` to make a relative `objects_directory` absolute.
+/// On Windows, drive-less rooted entries such as `\cache\objects` also use the drive of `current_dir`.
 /// Skip alternate entries that cannot be resolved to an existing directory.
 /// If no alternate object database was resolved, the resulting `Vec` is empty (it is not an error
 /// if there are no alternates).
@@ -84,7 +85,8 @@ pub fn resolve(objects_directory: PathBuf, current_dir: &std::path::Path) -> Res
                     .into_iter()
                     .rev()
                 {
-                    if let Ok(path) = gix_path::realpath_strict(&path, &dir, MAX_SYMLINKS)
+                    let base = if path.has_root() { current_dir } else { &dir };
+                    if let Ok(path) = gix_path::realpath_strict(&path, base, MAX_SYMLINKS)
                         && path.is_dir()
                     {
                         dirs.push((Some(idx), path));
