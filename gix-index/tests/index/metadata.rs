@@ -108,6 +108,13 @@ fn racy_stat_sizes_remain_untrustworthy_after_serializing_a_new_index() -> TestR
     source.dangerously_push_entry(stat, hash.empty_blob(), Flags::UPTODATE, Mode::FILE, "file".into());
     let mut target = without_metadata(&source);
     target.copy_metadata_from(&source)?;
+    let mut rewritten_in_place = source.clone();
+    rewritten_in_place.invalidate_racy_stat();
+    assert_eq!(
+        rewritten_in_place.entries(),
+        target.entries(),
+        "rewriting and reusing cached stats apply the same racy-entry invalidation"
+    );
     assert_eq!(
         target.entries()[0].stat.size,
         0,

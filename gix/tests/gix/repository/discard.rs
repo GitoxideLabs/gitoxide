@@ -4,6 +4,79 @@ use gix::discard::Change::{RemoveAddition, RestoreFromHead, RestoreFromIndex};
 use gix_testtools::{Creation, TestResult, scripted_fixture_writable_with_args};
 
 #[test]
+fn keeps_racy_unselected_edits_visible_after_rewriting_the_index() -> TestResult {
+    // Copying the fixture can change the file and index timestamps set by the script.
+    let fixture = scripted_fixture_writable_with_args("discard.sh", ["racy-index"], Creation::Execute)?;
+    let root = fixture.path();
+    let repo = gix::open_opts(root, gix::open::Options::isolated())?;
+    let original = repo.open_index()?;
+    let path = "unselected".into();
+    let cached = original
+        .entry_by_path(path)
+        .expect("the unselected file has cached stat data")
+        .stat;
+    let on_disk = gix::index::fs::Metadata::from_path_no_follow(&root.join("unselected"))?;
+    let stat_options = repo.stat_options()?;
+    assert!(
+        cached.matches(&gix::index::entry::Stat::from_fs(&on_disk)?, stat_options),
+        "the edit matches its cached stat"
+    );
+    assert!(
+        cached.is_racy(original.timestamp(), stat_options),
+        "the edit is visible because the original stat is racy"
+    );
+
+    repo.discard(&[RestoreFromIndex("selected".into())])?;
+
+    let rewritten = repo.open_index()?;
+    let baseline = fs::read_to_string(repo.git_dir().join("discard-diff-files"))?;
+    let expected = ["truncated", "unselected"];
+    assert_eq!(
+        baseline.lines().collect::<Vec<_>>(),
+        expected,
+        "Git detects both edits before discard"
+    );
+    assert_eq!(
+        gix_testtools::git(root, "diff-files --name-only")?,
+        baseline,
+        "Git still detects both unselected edits after discard"
+    );
+    assert!(
+        !cached.is_racy(rewritten.timestamp(), stat_options),
+        "the new index advanced past the old stat"
+    );
+    assert_eq!(
+        rewritten
+            .entry_by_path(path)
+            .expect("the unselected path stays indexed")
+            .stat
+            .size,
+        0,
+        "the old stat size forces a content check"
+    );
+    assert_eq!(
+        rewritten
+            .entry_by_path("selected".into())
+            .expect("the restored path stays indexed")
+            .stat
+            .size,
+        7,
+        "the restored entry keeps its freshly collected size"
+    );
+    let mut modified = repo
+        .status(gix::progress::Discard)?
+        .into_index_worktree_iter([])?
+        .map(|item| Ok(item?.rela_path().to_owned()))
+        .collect::<gix::Result<Vec<_>>>()?;
+    modified.sort();
+    assert_eq!(
+        modified, expected,
+        "gix status also reports the file truncated to the smudged size"
+    );
+    Ok(())
+}
+
+#[test]
 fn preserves_the_active_alternate_index_during_cleanup() -> TestResult {
     for restore in [false, true] {
         let fixture =

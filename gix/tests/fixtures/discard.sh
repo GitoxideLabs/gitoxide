@@ -45,6 +45,25 @@ case "$layout" in
     printf 'edited' > tracked
     printf 'untracked' > scratch/metadata/drop
     ;;
+  racy-index)
+    # Fix the times and compare only mtime seconds and size to reproduce matching stat data without a race in the test.
+    export TZ=UTC0
+    git config core.trustctime false
+    git config core.checkStat minimal
+    printf 'indexed' > selected
+    printf 'old' > unselected
+    printf 'full' > truncated
+    touch -t 200001010000.01 unselected truncated
+    git add -- selected unselected truncated
+    printf 'edited' > selected
+    printf 'new' > unselected
+    : > truncated
+    touch -t 200001010000.01 unselected truncated
+    touch -t 200001010000.00 .git/index
+
+    # Git reports the unselected edit when it compares against the old index timestamp.
+    git diff-files --name-only -- truncated unselected > .git/discard-diff-files
+    ;;
   sparse-index)
     mkdir -p included outside/{visible,omitted,café}
     printf 'included' > included/file

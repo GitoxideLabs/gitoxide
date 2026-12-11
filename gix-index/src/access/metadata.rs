@@ -1,19 +1,34 @@
 use bstr::BStr;
+use filetime::FileTime;
 use gix_error::{Result, bail, message};
 
 use crate::{
-    State,
+    Entry, State,
     entry::{Flags, Stage},
     extension::{Tree, UntrackedCache},
 };
 
 impl State {
+    /// Invalidate cached worktree stat data that may be racy relative to this index's timestamp.
+    ///
+    /// A cached modification time in the same second as the index timestamp or in a later second
+    /// is considered racy; nanoseconds are ignored. For racy stage-zero files and symlinks, zero the
+    /// cached size and clear the up-to-date flag without reading the worktree. This prevents a newer
+    /// index timestamp from making a same-size edit look unchanged.
+    ///
+    /// Call this before acquiring fresh stat data and writing an index with a newer timestamp.
+    pub fn invalidate_racy_stat(&mut self) {
+        for entry in &mut self.entries {
+            entry.invalidate_racy_stat(self.timestamp);
+        }
+    }
+
     /// Reuse `source`'s metadata in a this index.
     ///
     /// Both indexes must be sorted; their entries are compared in one linear pass. Stage-zero entries
     /// with matching paths, modes, and object IDs inherit stat data, assume-valid, skip-worktree, and
     /// up-to-date flags. Source entries marked for removal or intent-to-add are not reused.
-    /// Racy entries have their cached size zeroed and up-to-date flag cleared, so a later index
+    /// Racy files and symlinks have their cached size zeroed and up-to-date flag cleared, so a later index
     /// timestamp cannot hide the need to check their contents.
     /// Other entries retain their existing stat data and flags, allowing checkout to populate them later.
     ///
@@ -53,11 +68,7 @@ impl State {
                 if entry.flags.contains(Flags::SKIP_WORKTREE) {
                     entry.flags.insert(Flags::EXTENDED);
                 }
-                // Conservatively smudge racy entries before a newly written index advances its timestamp.
-                if entry.stat.is_racy(source.timestamp, Default::default()) {
-                    entry.stat.size = 0;
-                    entry.flags.remove(Flags::UPTODATE);
-                }
+                entry.invalidate_racy_stat(source.timestamp);
             } else {
                 invalidate(path, &mut tree, &mut untracked);
             }
@@ -76,6 +87,19 @@ impl State {
         self.offset_table_at_decode_time = false;
         self.end_of_index_at_decode_time = false;
         Ok(())
+    }
+}
+
+impl Entry {
+    fn invalidate_racy_stat(&mut self, timestamp: FileTime) {
+        if self.stage() == Stage::Unconflicted
+            && !self.mode.is_dir_for_pattern_matching()
+            && !self.flags.intersects(Flags::REMOVE | Flags::INTENT_TO_ADD)
+            && self.stat.is_racy(timestamp, Default::default())
+        {
+            self.stat.size = 0;
+            self.flags.remove(Flags::UPTODATE);
+        }
     }
 }
 

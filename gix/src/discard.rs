@@ -169,6 +169,8 @@ impl Repository {
                 }
                 index.sort_entries();
             }
+            // Check reused stats against the old index timestamp before checkout records fresh stats.
+            index.invalidate_racy_stat();
             gix_worktree_state::discard(
                 &mut index,
                 workdir,
