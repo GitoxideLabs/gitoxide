@@ -424,14 +424,25 @@ pub fn open_opts(directory: impl Into<std::path::PathBuf>, options: open::Option
 /// `git_dir` supplies context for `includeIf.gitdir` conditions and does not have to exist. Without it, these
 /// conditions aren't matched. Repository-local and branch-dependent configuration isn't available at this stage.
 pub fn config(git_dir: Option<&std::path::Path>, options: &open::Options) -> Result<config::File> {
+    use gix_error::{ResultExt, message};
+
+    let current_dir = (options.current_dir.is_none()
+        && options.permissions.config.includes
+        && git_dir.is_some_and(std::path::Path::is_relative))
+    .then(|| gix_fs::current_dir(false))
+    .transpose()
+    .or_raise(|| message("Could not obtain the current directory"))?;
     let environment = options.permissions.env;
     let git_install_dir = path::install_dir().ok();
     let home = gix_path::env::home_dir().and_then(|home| environment.home.check_opt(home));
     config::cache::load(
         None,
         &mut Vec::new(),
-        git_dir,
-        None,
+        gix_config::file::includes::conditional::Context {
+            git_dir,
+            current_dir: options.current_dir.as_deref().or(current_dir.as_deref()),
+            branch_name: None,
+        },
         git_install_dir.as_deref(),
         home.as_deref(),
         options.git_installation_config_path.as_deref(),

@@ -28,7 +28,7 @@ pub(crate) struct Resolved {
 
 impl StageOne {
     /// Merge the bootstrap repository config with the sources allowed by `config_permissions`,
-    /// resolve includes using `git_dir` and `branch_name` for conditional matching, and apply overrides.
+    /// resolve includes with the repository's conditional context, and apply overrides.
     /// Keep the bare setting and object hash determined during bootstrap.
     ///
     /// This does not filter sections by trust or cache individual values. The caller can finalize
@@ -36,8 +36,7 @@ impl StageOne {
     #[expect(clippy::too_many_arguments)]
     pub fn resolve(
         self,
-        git_dir: &std::path::Path,
-        branch_name: Option<&gix_ref::FullNameRef>,
+        conditional: gix_config::file::includes::conditional::Context<'_>,
         git_install_dir: Option<&std::path::Path>,
         home: Option<&std::path::Path>,
         git_installation_config_path: Option<&std::path::Path>,
@@ -63,8 +62,7 @@ impl StageOne {
         let config = load(
             Some(git_dir_config),
             &mut buf,
-            Some(git_dir),
-            branch_name,
+            conditional,
             git_install_dir,
             home,
             git_installation_config_path,
@@ -314,8 +312,7 @@ pub(crate) fn source_path(
 pub(crate) fn load(
     git_dir_config: Option<gix_config::File>,
     buf: &mut Vec<u8>,
-    git_dir: Option<&std::path::Path>,
-    branch_name: Option<&gix_ref::FullNameRef>,
+    conditional: gix_config::file::includes::conditional::Context<'_>,
     git_install_dir: Option<&std::path::Path>,
     home: Option<&std::path::Path>,
     git_installation_config_path: Option<&std::path::Path>,
@@ -344,10 +341,11 @@ pub(crate) fn load(
 ) -> Result<gix_config::File> {
     let options = gix_config::file::init::Options {
         includes: if use_includes {
-            gix_config::file::includes::Options::follow(
-                interpolate_context(git_install_dir, home),
-                gix_config::file::includes::conditional::Context { git_dir, branch_name },
-            )
+            gix_config::file::includes::Options {
+                // A repository-free load can match a destination path before `init` creates it.
+                allow_missing_git_dir_parents: git_dir_config.is_none(),
+                ..gix_config::file::includes::Options::follow(interpolate_context(git_install_dir, home), conditional)
+            }
         } else {
             gix_config::file::includes::Options::no_follow()
         },
