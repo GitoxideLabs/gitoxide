@@ -102,6 +102,7 @@ pub fn walk(
     };
     let mut ctx = classify::Context {
         walk: ctx,
+        resolved_worktree_root,
         protected_git_dir,
         protected_current_dir,
     };
@@ -109,7 +110,6 @@ pub fn walk(
     let mut buf = BString::default();
     let (mut root_info, worktree_root_is_repository, mut classified_path) = classify::root(
         worktree_root,
-        resolved_worktree_root,
         &mut buf,
         worktree_root_relative.as_ref(),
         options,

@@ -34,6 +34,17 @@ case "$layout" in
     : > .gitignore
     printf 'local data' > untracked
     ;;
+  alternate-index)
+    # The alternate index and its lock sit beside an unrelated untracked file.
+    mkdir -p scratch/metadata
+    printf 'indexed' > tracked
+    printf 'staged' > keep
+    git add -- tracked keep
+    mv .git/index scratch/metadata/alternate.index
+    git config gitoxide.core.indexFile ../scratch/metadata/alternate.index
+    printf 'edited' > tracked
+    printf 'untracked' > scratch/metadata/drop
+    ;;
   sparse-index)
     mkdir -p included outside/{visible,omitted,café}
     printf 'included' > included/file

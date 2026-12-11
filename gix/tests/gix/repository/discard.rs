@@ -4,6 +4,46 @@ use gix::discard::Change::{RemoveAddition, RestoreFromHead, RestoreFromIndex};
 use gix_testtools::{Creation, TestResult, scripted_fixture_writable_with_args};
 
 #[test]
+fn preserves_the_active_alternate_index_during_cleanup() -> TestResult {
+    for restore in [false, true] {
+        let fixture =
+            scripted_fixture_writable_with_args("discard.sh", ["alternate-index"], Creation::CopyFromReadOnly)?;
+        let root = fixture.path();
+        let repo = gix::open_opts(root, gix::open::Options::isolated())?;
+        let before = repo.open_index()?;
+        let mut changes = vec![RemoveAddition("scratch/".into())];
+        if restore {
+            changes.push(RestoreFromIndex("tracked".into()));
+        }
+
+        repo.discard(&changes)?;
+
+        let after = repo.open_index()?;
+        let before = before.entry_by_path("keep".into()).expect("the fixture stages keep");
+        let after = after.entry_by_path("keep".into()).expect("keep stays staged");
+        assert_eq!(
+            (after.id, after.mode, after.flags),
+            (before.id, before.mode, before.flags),
+            "unrelated staging survives with restore={restore}"
+        );
+        assert_eq!(
+            fs::read(root.join("tracked"))?,
+            if restore { b"indexed".as_slice() } else { b"edited" },
+            "the restored worktree file reflects the requested change"
+        );
+        assert!(
+            !root.join("scratch/metadata/drop").try_exists()?,
+            "untracked sibling is removed"
+        );
+        assert!(
+            !root.join("scratch/metadata/alternate.index.lock").try_exists()?,
+            "the operation releases its lock"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn rejects_overlapping_sparse_paths_before_discarding_any_path() -> TestResult {
     let fixture = scripted_fixture_writable_with_args("discard.sh", ["sparse-index"], Creation::CopyFromReadOnly)?;
     let root = fixture.path();
