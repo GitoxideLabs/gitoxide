@@ -18,7 +18,7 @@ extend-exclude = [
     "gix-merge/tests/fixtures/clusterfuzz-testcase-minimized-gix-merge-blob-5577413097750528",
     "gix-merge/tests/fixtures/text-baseline.sh",
     "gix-merge/tests/fixtures/tree-baseline.sh",
-    ".git/**",
+    ".git",
 ]
 ignore-hidden = false
 
@@ -40,15 +40,13 @@ extend-ignore-re = [
     "libflate",
     # Hyphenated compound split into a misleading token.
     "mis-configuration",
-    # Public field name; renaming it would be a breaking API change.
-    "reject_temrinal_symlinks",
     # Test-data markers and truncated glob patterns.
     "fpr::+",
     '"onfig"',
     "\\*\\*/onfig",
     '"\\*ba\\*"',
     '"fo"',
-    '"firt',
+    '"firt\\nsecond\\n"',
     # Intentional spellings in tests and scripts.
     '"TrUe"',
     "FulLRefName",
@@ -72,7 +70,6 @@ nd = "nd"
 BA = "BA"
 cpy = "cpy"
 ba = "ba"
-firt = "firt"
 sortings = "sortings"
 SORTINGS = "SORTINGS"
 Ratatui = "Ratatui"

@@ -228,9 +228,9 @@ impl crate::Repository {
     /// worktree. It performs no normalization or containment checks. Use [`normalize_path()`](Self::normalize_path)
     /// first for paths supplied relative to the current working directory, absolute paths, or paths with `.` or `..`
     /// components.
-    pub fn workdir_path(&self, rel_path: impl AsRef<BStr>) -> Option<PathBuf> {
+    pub fn workdir_path(&self, rela_path: impl AsRef<BStr>) -> Option<PathBuf> {
         self.workdir()
-            .and_then(|wd| gix_path::from_bstr(rel_path.as_ref()).ok().map(|rel| wd.join(rel)))
+            .and_then(|wd| gix_path::from_bstr(rela_path.as_ref()).ok().map(|path| wd.join(path)))
     }
 
     /// Normalize `path` into a repository-relative Git path with slash separators.
