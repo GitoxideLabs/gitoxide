@@ -41,6 +41,7 @@ fn roundtrips() -> TestResult {
             options_with(write::Extensions::Given {
                 tree_cache: true,
                 untracked_cache: false,
+                resolve_undo: false,
                 end_of_index_entry: true,
             }),
         ),
@@ -124,11 +125,13 @@ fn untracked_caches_roundtrip_when_enabled() -> TestResult {
             write::Extensions::Given {
                 tree_cache: false,
                 untracked_cache: true,
+                resolve_undo: false,
                 end_of_index_entry: true,
             },
             write::Extensions::Given {
                 tree_cache: true,
                 untracked_cache: false,
+                resolve_undo: false,
                 end_of_index_entry: true,
             },
             write::Extensions::None,
@@ -335,53 +338,44 @@ fn optional_extensions_can_be_selected_independently() {
     let signatures = [
         extension::tree::SIGNATURE,
         extension::untracked_cache::SIGNATURE,
+        extension::resolve_undo::SIGNATURE,
         extension::end_of_index_entry::SIGNATURE,
     ];
-    for extensions in [write::Extensions::default(), write::Extensions::AllUnconditionally] {
-        for signature in signatures {
+    for signature in signatures {
+        for extensions in [write::Extensions::default(), write::Extensions::AllUnconditionally] {
             assert_eq!(
                 extensions.should_write(signature),
                 Some(signature),
                 "all modes select every writable optional extension"
             );
         }
+        assert_eq!(
+            write::Extensions::None.should_write(signature),
+            None,
+            "None selects no optional extensions"
+        );
     }
-    for tree_cache in [false, true] {
-        for untracked_cache in [false, true] {
-            for end_of_index_entry in [false, true] {
-                let extensions = write::Extensions::Given {
-                    tree_cache,
-                    untracked_cache,
-                    end_of_index_entry,
-                };
-                for (signature, enabled) in
-                    signatures
-                        .into_iter()
-                        .zip([tree_cache, untracked_cache, end_of_index_entry])
-                {
-                    assert_eq!(
-                        extensions.should_write(signature),
-                        enabled.then_some(signature),
-                        "Given selects only enabled extensions"
-                    );
-                    assert_eq!(
-                        write::Extensions::None.should_write(signature),
-                        None,
-                        "None selects no optional extensions"
-                    );
-                }
-                assert_eq!(
-                    extensions.should_write(extension::sparse::SIGNATURE),
-                    None,
-                    "mandatory extensions cannot be selected"
-                );
-                assert_eq!(
-                    extensions.should_write(*b"REUC"),
-                    None,
-                    "unsupported extensions cannot be selected"
-                );
-            }
+    for mask in 0..(1 << signatures.len()) {
+        let enabled = std::array::from_fn(|i| mask & (1 << i) != 0);
+        let [tree_cache, untracked_cache, resolve_undo, end_of_index_entry] = enabled;
+        let extensions = write::Extensions::Given {
+            tree_cache,
+            untracked_cache,
+            resolve_undo,
+            end_of_index_entry,
+        };
+        for (signature, enabled) in signatures.into_iter().zip(enabled) {
+            assert_eq!(
+                extensions.should_write(signature),
+                enabled.then_some(signature),
+                "Given selects only enabled extensions ({signature:?})"
+            );
         }
+        assert_eq!(
+            extensions.should_write(extension::sparse::SIGNATURE),
+            None,
+            "mandatory extensions cannot be selected"
+        );
     }
 }
 
@@ -500,12 +494,20 @@ fn state_comparisons_with_various_extension_configurations() -> TestResult {
             options_with(write::Extensions::Given {
                 tree_cache: true,
                 untracked_cache: false,
+                resolve_undo: false,
                 end_of_index_entry: false,
             }),
             options_with(write::Extensions::Given {
                 tree_cache: false,
                 untracked_cache: false,
+                resolve_undo: false,
                 end_of_index_entry: true,
+            }),
+            options_with(write::Extensions::Given {
+                tree_cache: false,
+                untracked_cache: false,
+                resolve_undo: true,
+                end_of_index_entry: false,
             }),
         ] {
             let expected = fixture.open();
@@ -749,6 +751,14 @@ fn compare_states(actual: &State, actual_version: Version, expected: &State, opt
     );
     assert_eq!(actual.entries(), expected.entries(), "entries mismatch in {fixture:?}");
     assert_eq!(
+        actual.resolve_undo(),
+        options
+            .extensions
+            .should_write(extension::resolve_undo::SIGNATURE)
+            .and_then(|_| expected.resolve_undo()),
+        "resolve-undo stages mismatch in {fixture:?}"
+    );
+    assert_eq!(
         actual.path_backing(),
         expected.path_backing(),
         "path_backing mismatch in {fixture:?}",
@@ -796,6 +806,7 @@ fn only_tree_ext() -> Options {
             end_of_index_entry: false,
             tree_cache: true,
             untracked_cache: false,
+            resolve_undo: false,
         },
         skip_hash: false,
     }

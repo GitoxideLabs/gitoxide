@@ -18,6 +18,18 @@ case "$layout" in
     mkdir blocked
     printf 'untracked' > blocked/keep
     ;;
+  resolve-undo)
+    printf 'indexed' > selected
+    git add -- selected
+    for stage in 1 2 3; do
+      blob=$(printf 'stage %s\n' "$stage" | git hash-object -w --stdin)
+      printf '100644 %s %s\tconflict\n' "$blob" "$stage"
+    done | git update-index --index-info
+    printf 'resolved\n' > conflict
+    git add -- conflict
+    git ls-files --resolve-undo -- conflict > .git/conflict-stages
+    printf 'edited' > selected
+    ;;
   literal-untracked)
     # The literal bracketed paths are selected, but their glob matches and nested repos are not.
     printf 'selected' > 'file[1]'

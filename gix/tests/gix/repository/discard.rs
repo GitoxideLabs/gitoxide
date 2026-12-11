@@ -4,6 +4,25 @@ use gix::discard::Change::{RemoveAddition, RestoreFromHead, RestoreFromIndex};
 use gix_testtools::{Creation, TestResult, scripted_fixture_writable_with_args};
 
 #[test]
+fn discarding_another_path_preserves_resolve_undo() -> TestResult {
+    let fixture = scripted_fixture_writable_with_args("discard.sh", ["resolve-undo"], Creation::CopyFromReadOnly)?;
+    let root = fixture.path();
+    let repo = gix::open_opts(root, gix::open::Options::isolated())?;
+    let expected = fs::read_to_string(repo.git_dir().join("conflict-stages"))?;
+    assert_eq!(expected.lines().count(), 3, "Git saved all three conflict stages");
+
+    repo.discard(&[RestoreFromIndex("selected".into())])?;
+
+    gix_testtools::git(root, "restore --merge -- conflict")?;
+    assert_eq!(
+        gix_testtools::git(root, "ls-files --unmerged -- conflict")?,
+        expected,
+        "Git can recover the conflict after discard rewrites the index"
+    );
+    Ok(())
+}
+
+#[test]
 fn keeps_racy_unselected_edits_visible_after_rewriting_the_index() -> TestResult {
     // Copying the fixture can change the file and index timestamps set by the script.
     let fixture = scripted_fixture_writable_with_args("discard.sh", ["racy-index"], Creation::Execute)?;
