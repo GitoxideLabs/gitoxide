@@ -356,10 +356,11 @@ mod v1 {
 
             args.shallow(id("97c5a932b3940a09683e924ef6a92b31a6f7c6de"));
             args.deepen(1);
-            args.deepen_relative();
             args.deepen_since(123456);
             args.deepen_not("tag".into());
             args.want(id("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+            // Request relative deepening after `want()` to verify it still lands on the first `want` line.
+            args.deepen_relative();
             args.have(id("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
 
             let mut out = Vec::new();
@@ -374,8 +375,15 @@ mod v1 {
             drop(_response);
             assert_eq!(
                 out.as_slice().as_bstr(),
-                "009ewant aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa thin-pack side-band-64k ofs-delta shallow deepen-since deepen-not deepen-relative multi_ack_detailed filter\n0035shallow 97c5a932b3940a09683e924ef6a92b31a6f7c6de\n000ddeepen 1\n0014deepen-relative\n0018deepen-since 123456\n0013deepen-not tag\n00000032have bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n0009done\n",
-                "`shallow` lines come right after the wants and before any `deepen*` line"
+                "009ewant aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa thin-pack side-band-64k ofs-delta shallow deepen-since deepen-not multi_ack_detailed filter deepen-relative
+0035shallow 97c5a932b3940a09683e924ef6a92b31a6f7c6de
+000ddeepen 1
+0018deepen-since 123456
+0013deepen-not tag
+00000032have bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+0009done
+",
+                "relative depth belongs on the first want, followed by `shallow` and `deepen*` lines"
             );
             Ok(())
         }
