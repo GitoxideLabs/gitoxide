@@ -72,6 +72,11 @@ struct Handler {
     continuing_authentication_header: bool,
     /// Last non-success status reported to the caller, or `200` for a successful transfer.
     last_status: usize,
+    /// The error for the current 407 response, which curl may still answer by retrying with proxy credentials.
+    proxy_auth_failure: Option<io::Error>,
+    /// After a 407, candidate headers stay here until curl delivers their body or succeeds.
+    /// This keeps successful CONNECT headers out of the origin response following them.
+    retried_headers: Option<Vec<u8>>,
     /// Redirect policy configured for the current request sequence.
     follow: FollowRedirects,
     /// Per-request redirect behavior.
@@ -91,6 +96,8 @@ impl Handler {
         self.authentication.www_authenticate.clear();
         self.continuing_authentication_header = false;
         self.last_status = 0;
+        self.proxy_auth_failure = None;
+        self.retried_headers = None;
         self.follow = FollowRedirects::default();
         self.redirect_action = RedirectAction::Stop;
     }
@@ -109,6 +116,34 @@ impl Handler {
         }
     }
 
+    /// Report a pending 407 once curl delivers its body or finishes, as curl skips the body of a response it retries.
+    fn report_proxy_auth_failure(&mut self) {
+        if let Some((err, writer)) = self.proxy_auth_failure.take().zip(self.send_header.as_mut()) {
+            writer.channel.send(Err(err)).ok();
+        }
+    }
+
+    fn forward_header(&mut self, data: &[u8]) -> bool {
+        if let Some(headers) = self.retried_headers.as_mut() {
+            // Match libcurl's total header limit, including when linked against an older version.
+            const MAX_HEADER_BYTES: usize = 300 * 1024;
+            if data.len() > MAX_HEADER_BYTES.saturating_sub(headers.len()) {
+                self.io_error = Some(io::Error::new(io::ErrorKind::InvalidData, "too many HTTP header bytes"));
+                return false;
+            }
+            headers.extend_from_slice(data);
+        } else if let Some(writer) = self.send_header.as_mut() {
+            writer.write_all(data).ok();
+        }
+        true
+    }
+
+    fn finish_retried_headers(&mut self) {
+        if let Some((headers, writer)) = self.retried_headers.take().zip(self.send_header.as_mut()) {
+            writer.write_all(&headers).ok();
+        }
+    }
+
     fn track_redirects(
         &mut self,
         request_url: String,
@@ -123,10 +158,21 @@ impl Handler {
     }
 
     fn parse_status_inner(data: &[u8]) -> Result<usize> {
-        let code = data
-            .split(|b| *b == b' ')
-            .nth(1)
+        let mut fields = data
+            .trim_ascii()
+            .split(|b| matches!(b, b' ' | b'\t'))
+            .filter(|field| !field.is_empty());
+        if !matches!(fields.next(), Some(b"HTTP/1.0" | b"HTTP/1.1" | b"HTTP/2" | b"HTTP/3")) {
+            return Err(message("Expected HTTP/<VERSION> STATUS").raise());
+        }
+        let code = fields
+            .next()
             .ok_or_raise(|| message("Expected HTTP/<VERSION> STATUS"))?;
+        // Libcurl accepts an HTTP/1.x status code with no space before the reason phrase.
+        let code = code
+            .get(..3)
+            .filter(|prefix| prefix.iter().all(u8::is_ascii_digit))
+            .unwrap_or(code);
         let code = std::str::from_utf8(code).or_error()?;
         code.parse::<usize>().or_error()
     }
@@ -297,6 +343,8 @@ fn normalize_url_path(path: &str) -> String {
 
 impl curl::easy::Handler for Handler {
     fn write(&mut self, data: &[u8]) -> std::result::Result<usize, curl::easy::WriteError> {
+        self.report_proxy_auth_failure();
+        self.finish_retried_headers();
         drop(self.send_header.take()); // signal header readers to stop trying
         match self.send_data.as_mut() {
             Some(writer) => writer.write_all(data).map(|_| data.len()).or_else(|err| {
@@ -324,34 +372,45 @@ impl curl::easy::Handler for Handler {
         }
         let header_block_is_done = matches!(data, b"\r\n" | b"\n");
         if header_block_is_done {
-            if let Some(writer) = self.send_header.as_mut() {
-                if self.current_status == Some(401) {
-                    writer
-                        .channel
-                        .send(Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            std::mem::take(&mut self.authentication),
-                        )))
-                        .ok();
-                }
-                writer.write_all(data).ok();
+            if self.current_status == Some(401)
+                && let Some(writer) = self.send_header.as_mut()
+            {
+                writer
+                    .channel
+                    .send(Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        std::mem::take(&mut self.authentication),
+                    )))
+                    .ok();
             }
             self.checked_status = false;
             self.current_status = None;
             self.continuing_authentication_header = false;
-            return true;
+            return self.proxy_auth_failure.is_some() || self.forward_header(data);
         }
         if self.checked_status {
+            if self.proxy_auth_failure.is_some() {
+                return true;
+            }
             self.publish_redirect_location(data);
             if self.current_status == Some(401) {
                 self.collect_authentication_header(data);
-            } else if let Some(writer) = self.send_header.as_mut() {
-                writer.write_all(data).ok();
+            } else {
+                return self.forward_header(data);
             }
         } else {
+            let status = Handler::parse_status_inner(data).ok();
+            if let Some(headers) = self.retried_headers.as_mut() {
+                // Curl also calls this callback for trailers. Only a status line starts a new response.
+                if status.is_none() {
+                    return true;
+                }
+                headers.clear();
+            }
             self.checked_status = true;
             self.last_status = 200;
-            self.current_status = Handler::parse_status_inner(data).ok();
+            self.proxy_auth_failure = None;
+            self.current_status = status;
             self.authentication.www_authenticate.clear();
             self.continuing_authentication_header = false;
             let err = self.current_status.and_then(|status| {
@@ -366,21 +425,27 @@ impl curl::easy::Handler for Handler {
             });
             if let Some((status, err)) = err {
                 self.last_status = status;
-                // A 401 needs its headers before the caller can ask a credential helper for credentials.
-                if status != 401
-                    && let Some(writer) = self.send_header.as_mut()
-                {
-                    writer
-                        .channel
-                        .send(Err(io::Error::new(
-                            if (500..600).contains(&status) && status != 501 {
-                                io::ErrorKind::ConnectionAborted
-                            } else {
-                                io::ErrorKind::Other
-                            },
-                            err,
-                        )))
-                        .ok();
+                let err = io::Error::new(
+                    if (500..600).contains(&status) && status != 501 {
+                        io::ErrorKind::ConnectionAborted
+                    } else {
+                        io::ErrorKind::Other
+                    },
+                    err,
+                );
+                match status {
+                    // A 401 needs its headers before the caller can ask a credential helper for credentials.
+                    401 => {}
+                    // Curl may retry with proxy credentials, so report 407 only if no new response follows.
+                    407 => {
+                        self.retried_headers.get_or_insert_with(Vec::new);
+                        self.proxy_auth_failure = Some(err);
+                    }
+                    _ => {
+                        if let Some(writer) = self.send_header.as_mut() {
+                            writer.channel.send(Err(err)).ok();
+                        }
+                    }
                 }
             }
         }
@@ -646,7 +711,23 @@ pub fn new() -> Worker {
             });
             curl!(handle.http_headers(headers));
 
-            if let Err(err) = handle.perform() {
+            let result = handle.perform();
+            let response_code = handle.response_code().ok();
+            let final_proxy_failure = response_code == Some(407)
+                || (result.is_err() && response_code == Some(0) && handle.http_connectcode().ok() == Some(407));
+            let handler = handle.get_mut();
+            if final_proxy_failure {
+                // With no body, a malformed trailer can resemble a status line to the header callback.
+                // Curl's own status is authoritative when the transfer has ended.
+                *redirected_base_url_shared.lock() = redirected_base_url;
+                handler.last_status = 407;
+                handler.retried_headers = None;
+                if handler.send_header.is_some() && handler.proxy_auth_failure.is_none() {
+                    handler.proxy_auth_failure = Some(io::Error::other(message("Received HTTP status 407").raise()));
+                }
+            }
+            handler.report_proxy_auth_failure();
+            if let Err(err) = result {
                 let handler = handle.get_mut();
                 let err = Err(handler.transfer_error(err));
                 handler.reset();
@@ -677,6 +758,7 @@ pub fn new() -> Worker {
                 }
 
                 let handler = handle.get_mut();
+                handler.finish_retried_headers();
                 if let Some((action, authenticate)) = proxy_auth_action {
                     authenticate.lock().expect("no panics in other threads")(if handler.last_status == 200 {
                         action.store()
@@ -958,6 +1040,18 @@ mod tests {
                 "native parser errors capture their caller before propagation"
             );
         }
+    }
+
+    #[test]
+    fn recognizes_status_lines_with_or_without_a_reason_phrase() -> gix_testtools::TestResult {
+        for line in [b"HTTP/1.1 307\r\n".as_slice(), b"HTTP/1.1 307Redirect\r\n"] {
+            assert_eq!(
+                Handler::parse_status_inner(line)?,
+                307,
+                "recognize redirects libcurl accepts without a space after the status code"
+            );
+        }
+        Ok(())
     }
 
     #[test]
