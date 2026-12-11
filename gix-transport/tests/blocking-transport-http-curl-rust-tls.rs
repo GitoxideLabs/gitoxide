@@ -1,4 +1,16 @@
 //! HTTPS through the statically linked `libcurl` that `http-client-curl-rust-tls` builds with `rustls`.
+//!
+//! # Regenerating TLS fixtures
+//!
+//! From the repository root, run:
+//!
+//! ```sh
+//! bash gix-transport/tests/fixtures/tls/generate.sh
+//! ```
+//!
+//! The script requires OpenSSL with `req -addext` support. It replaces `ca.pem`, `server.pem`,
+//! `server.key`, and `unrelated-ca.pem` in `gix-transport/tests/fixtures/tls/`. Keep the regenerated
+//! files together so the server certificate, private key, and signing CA match.
 
 use std::{
     error::Error as _,
@@ -19,9 +31,13 @@ use gix_transport::{
 };
 
 fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/tls")
-        .join(name)
+    gix_testtools::fixture_path("tls").join(name)
+}
+
+fn platform_store_with_unrelated_root() -> gix_testtools::Env<'static> {
+    gix_testtools::Env::new()
+        .set("SSL_CERT_FILE", fixture("unrelated-ca.pem").display().to_string())
+        .unset("SSL_CERT_DIR")
 }
 
 /// Serve one HTTPS connection with a certificate from a CA no platform trusts, answer any request
@@ -104,6 +120,12 @@ fn ca_bundle_verifies_the_server_and_key_exchange_is_post_quantum() -> TestResul
 
 #[test]
 fn without_ca_bundle_the_platform_store_rejects_an_untrusted_server() -> TestResult {
+    // Run in a subprocess so changes to `SSL_CERT_FILE` and `SSL_CERT_DIR` can't affect parallel tests.
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let _trust_store = platform_store_with_unrelated_root();
+
     let (url, server) = serve_once()?;
     let mut client = http::connect::<http::curl::Curl>(url.as_str().try_into()?, Protocol::V2, false);
 
@@ -122,6 +144,12 @@ fn without_ca_bundle_the_platform_store_rejects_an_untrusted_server() -> TestRes
 
 #[test]
 fn the_platform_store_rejects_an_untrusted_https_proxy_even_with_a_ca_bundle() -> TestResult {
+    // Run in a subprocess so changes to `SSL_CERT_FILE` and `SSL_CERT_DIR` can't affect parallel tests.
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let _trust_store = platform_store_with_unrelated_root();
+
     let (proxy_url, proxy) = serve_once()?;
     let mut client = http::connect::<http::curl::Curl>("http://example.invalid/repo".try_into()?, Protocol::V2, false);
     client.configure(&http::Options {
