@@ -13,6 +13,7 @@ use crate::{
 impl File {
     /// Traverse all `include` and `includeIf` directives found in this instance and follow them, loading the
     /// referenced files from their location and adding their content right past the value that included them.
+    /// On Windows, drive-less rooted include paths use the current drive.
     ///
     /// # Limitations
     ///
@@ -361,7 +362,7 @@ fn resolve_path(
         Some(p) => p,
         None => return Ok(None),
     };
-    let path: PathBuf = if path.is_relative() {
+    let path: PathBuf = if !path.has_root() {
         if !err_on_missing_config_path && target_config_path.is_none() {
             return Ok(None);
         }
