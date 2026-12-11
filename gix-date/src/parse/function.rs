@@ -69,7 +69,7 @@ use gix_error::{ResultExt, bail};
 /// `02/14/08` use the same complete 70 pivot as textual dates. Four-digit years retain their literal value.
 ///
 /// An ISO end-of-day clock of `24:00` resolves to midnight on the following date,
-/// preserving any explicit offset. In extended ISO dates, `T` or whitespace must
+/// preserving any explicit offset. In extended ISO dates, `T`/`t` or whitespace must
 /// separate the date and clock. The minutes, seconds, and any fractional digits must be zero.
 ///
 /// Numeric and ISO dates without an explicit timezone use `now`'s timezone and the target

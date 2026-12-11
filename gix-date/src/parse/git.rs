@@ -44,7 +44,7 @@ fn named_timezone_hours(name: &str) -> Option<i32> {
 /// Parse Git-style flexible date formats that aren't covered by standard strptime:
 /// - Complete textual dates: `February 14th, 2008 20:30:45 -0500`
 /// - Numeric dates with dots or slashes and a clock: `2008.02.14 20:30:45`, `02/14/08 20:30:45`
-/// - Compact ISO8601: `20080214T203045`, `20080214T20:30:45`, `20080214T2030`, `20080214T20`
+/// - Compact ISO8601: `20080214T203045`, `20080214T20:30:45`, `20080214T2030`, `20080214T20`, and `20080214 20:30:45`
 /// - Z suffix for UTC: `1970-01-01 00:00:00 Z`
 /// - 2-digit hour offset: `2008-02-14 20:30:45 -05`
 /// - Colon-separated offset: `2008-02-14 20:30:45 -05:00`
@@ -342,14 +342,17 @@ fn parse_numeric_date_with_short_year(date: &str) -> Option<Date> {
 /// - `20080214T20` (hours only)
 /// - With optional subsecond precision (ignored)
 /// - With optional timezone
+/// - The date/time separator may be `T`, `t`, or whitespace, like Git.
 fn parse_compact_iso8601(input: &str, now: Option<&ZonedDateTime>) -> Option<Time> {
     let input = input.trim();
 
-    // Must have T separator and start with 8 digits for YYYYMMDD
-    let t_pos = input.find('T')?;
-    if t_pos != 8 {
-        return None;
-    }
+    // Must have a `T`/`t`/whitespace separator after 8 digits for YYYYMMDD.
+    let separator = *input.as_bytes().get(8)?;
+    let rest = match separator {
+        b'T' | b't' => input.get(9..)?,
+        byte if byte.is_ascii_whitespace() => input.get(8..)?.trim_start(),
+        _ => return None,
+    };
 
     let date_part = &input.get(..8)?;
     // Verify date part is ASCII (valid date chars are all ASCII)
@@ -362,7 +365,6 @@ fn parse_compact_iso8601(input: &str, now: Option<&ZonedDateTime>) -> Option<Tim
     let day: i32 = date_part[6..8].parse().ok()?;
 
     // Parse time part - may have colons or not, may have subseconds, may have timezone
-    let rest = &input.get(9..)?; // after T
     let (time_str, offset_str) = split_time_and_offset(rest);
 
     let time_str = time_str.trim();
@@ -403,8 +405,8 @@ fn parse_flexible_iso8601(input: &str, now: Option<&ZonedDateTime>) -> Option<Ti
         return None;
     }
 
-    // Skip T or space separator
-    let rest = if rest.starts_with('T') || rest.starts_with(' ') {
+    // Skip T/t or space separator, like Git.
+    let rest = if rest.starts_with('T') || rest.starts_with('t') || rest.starts_with(' ') {
         &rest[1..]
     } else {
         return None;
