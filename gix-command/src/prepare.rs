@@ -474,6 +474,43 @@ mod tests {
     }
 
     #[test]
+    fn path_miss_never_runs_a_same_named_script_in_the_current_directory() -> gix_testtools::TestResult {
+        if gix_testtools::run_in_isolated_process()? {
+            return Ok(());
+        }
+        let root = gix_testtools::tempfile::tempdir()?;
+        let bin = root.path().join("bin");
+        std::fs::create_dir(&bin)?;
+        let _cwd = gix_testtools::set_current_dir(root.path())?;
+        let marker = Path::new("marker");
+        let shell = Path::new(gix_path::env::shell());
+        std::fs::write("ssh", format!("#!{}\n: >marker\n", shell.display()))?;
+
+        for path in [Some(bin.to_str().expect("temporary path is UTF-8")), Some(""), None] {
+            let environment = gix_testtools::Env::new();
+            let _environment = match path {
+                Some(path) => environment.set("PATH", path),
+                None => environment.unset("PATH"),
+            };
+            // `spawn()` may succeed for a missing program, as under QEMU user-mode emulation, so only the marker is checked.
+            if let Ok(mut child) = windows_command("ssh".into(), &[], &[]).spawn() {
+                child.wait()?;
+            }
+            assert!(
+                !marker.exists(),
+                "a PATH miss never runs the same-named script in the current directory"
+            );
+        }
+
+        windows_command("./ssh".into(), &[], &[]).spawn()?.wait()?;
+        assert!(
+            marker.exists(),
+            "the script runs when requested explicitly, so running it by mistake would have been detected"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn explicit_path_lookup_failure_stays_within_that_path() -> gix_testtools::TestResult {
         let joined_paths = std::env::join_paths(["", "not/a/real/path", "also/not/real"])?;
         let cmd = windows_command("missing.exe".into(), &[], &[("PATH".into(), joined_paths)]);
