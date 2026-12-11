@@ -37,7 +37,7 @@ default = ["max"]
 ## Everything, all at once.
 ##
 ## As fast as possible, tracing, progress line rendering with autoconfiguration, all transports based on their most mature implementation (HTTP), all `ein` tools, CLI colors and local-time support, JSON output, regex support for rev-specs.
-## Can be amended with the `http-client-curl-rustls` feature to avoid `openssl` as backend.
+## Can be amended with the `http-client-curl-rustls` feature to avoid `openssl` as backend and offer post-quantum key exchange first.
 ##
 ## `libcurl`, which may be the system's, decides HTTPS behavior such as whether post-quantum key exchange is offered.
 ## `max-pure` offers post-quantum key exchange first.

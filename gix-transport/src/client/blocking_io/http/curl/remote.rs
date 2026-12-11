@@ -463,6 +463,18 @@ pub fn new() -> Worker {
             curl!(headers.append("Expect:"));
             curl!(handle.verbose(verbose));
 
+            let mut ssl_options = curl::easy::SslOpt::new();
+            let mut set_ssl_options = false;
+            // The static libcurl that `curl-sys` builds has no default CA bundle, so it needs the platform's store.
+            // That store takes precedence over `cainfo`, so request it only when no bundle is configured.
+            // `libcurl` doesn't use `cainfo` for HTTPS proxies, so always request the platform's store for them.
+            if cfg!(feature = "http-client-curl-rust-tls") {
+                curl!(handle.proxy_ssl_options(curl::easy::SslOpt::new().native_ca(true)));
+                if ssl_ca_info.is_none() {
+                    ssl_options.native_ca(true);
+                    set_ssl_options = true;
+                }
+            }
             if let Some(ca_info) = ssl_ca_info {
                 curl!(handle.cainfo(ca_info));
             }
@@ -471,7 +483,11 @@ pub fn new() -> Worker {
                 && let Some(opts) = curl_options.downcast_mut::<super::Options>()
                 && let Some(enabled) = opts.schannel_check_revoke
             {
-                curl!(handle.ssl_options(curl::easy::SslOpt::new().no_revoke(!enabled)));
+                ssl_options.no_revoke(!enabled);
+                set_ssl_options = true;
+            }
+            if set_ssl_options {
+                curl!(handle.ssl_options(&ssl_options));
             }
 
             if let Some(ssl_version) = ssl_version {
