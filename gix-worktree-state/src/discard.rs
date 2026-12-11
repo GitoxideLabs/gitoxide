@@ -64,16 +64,10 @@ where
         {
             bail!(unsupported(format!("Cannot restore index entry at {path:?}")));
         }
-        let mut prefix = path.to_owned();
-        prefix.push(b'/');
-        if index.prefixed_entries(prefix.as_ref()).is_some()
-            || path
-                .iter()
-                .enumerate()
-                .filter(|(_, byte)| **byte == b'/')
-                .any(|(pos, _)| index.entry_range(path[..pos].as_bstr()).is_some())
-        {
-            bail!(validation(format!("Index file/directory conflict at {path:?}")));
+        if let Some(conflict) = index.file_directory_conflict(path) {
+            bail!(validation(format!(
+                "Index file/directory conflict between {path:?} and {conflict:?}"
+            )));
         }
         checked_path(workdir, path, Some(entry.mode), options.validate)?;
     }
@@ -140,23 +134,25 @@ fn checked_path(
         .ok_or_raise(|| validation(format!("Expected a relative file path for discard, got {path:?}")))?;
     gix_fs::symlink::validate_relative_path(workdir, parent)?;
     let path = workdir.join(relative);
-    file_type(&path).or_raise(|| message!("Could not discard {path:?}"))?;
+    file_type(&path, mode.is_none()).or_raise(|| message!("Could not discard {path:?}"))?;
     Ok(path)
 }
 
 pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
-    match file_type(path)? {
+    match file_type(path, true)? {
         Some(kind) if kind.is_symlink() => gix_fs::symlink::remove(path),
         Some(_) => fs::remove_file(path),
         None => Ok(()),
     }
 }
 
-fn file_type(path: &Path) -> io::Result<Option<fs::FileType>> {
+fn file_type(path: &Path, removing: bool) -> io::Result<Option<fs::FileType>> {
     match path.symlink_metadata() {
         Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => Ok(Some(meta.file_type())),
         Ok(_) => Err(io::Error::other("expected a regular file or symlink")),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::NotFound || removing && err.kind() == io::ErrorKind::NotADirectory => {
+            Ok(None)
+        }
         Err(err) => Err(err),
     }
 }

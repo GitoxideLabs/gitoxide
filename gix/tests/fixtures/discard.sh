@@ -18,6 +18,14 @@ case "$layout" in
     mkdir blocked
     printf 'untracked' > blocked/keep
     ;;
+  blocked-removal)
+    mkdir dir
+    printf 'staged' > dir/added
+    git add -- dir/added
+    rm dir/added
+    rmdir dir
+    printf 'local file' > dir
+    ;;
   resolve-undo)
     printf 'indexed' > selected
     git add -- selected

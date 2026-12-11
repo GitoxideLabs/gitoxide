@@ -105,6 +105,31 @@ fn discard_uses_worktree_attributes_for_unselected_attribute_files() -> TestResu
 }
 
 #[test]
+fn discard_removes_an_index_entry_below_a_non_directory_parent() -> TestResult {
+    let fixture = scripted_fixture_writable_with_args("discard.sh", ["blocked-removal"], Creation::CopyFromReadOnly)?;
+    let root = fixture.path();
+    let repo = gix::open_opts(root, gix::open::Options::isolated())?;
+    let added = "dir/added".into();
+    assert!(
+        repo.discard(&[RestoreFromIndex(added)]).is_err(),
+        "a non-directory parent prevents restore"
+    );
+
+    repo.discard(&[RestoreFromHead(added)])?;
+
+    assert!(
+        repo.open_index()?.entry_by_path(added).is_none(),
+        "discard drops the staged entry"
+    );
+    assert_eq!(
+        fs::read(root.join("dir"))?,
+        b"local file",
+        "discard preserves the unrelated obstruction"
+    );
+    Ok(())
+}
+
+#[test]
 fn keeps_racy_unselected_edits_visible_after_rewriting_the_index() -> TestResult {
     // Copying the fixture can change the file and index timestamps set by the script.
     let fixture = scripted_fixture_writable_with_args("discard.sh", ["racy-index"], Creation::Execute)?;
