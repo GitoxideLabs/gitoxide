@@ -24,7 +24,8 @@ git init -q --bare object_source/unreachable_source
 # Each detour fits on its own, but carrying both forward exceeds macOS's 1024-byte PATH_MAX.
 detour=$(printf 'pack/../%.0s' {1..64})
 printf '%s../../object_source/.git/objects\n' "$detour" > .git/objects/info/alternates
-# The first entry cannot traverse missing/.. even though its normalized destination exists.
+# Git for Windows can resolve the first entry through native path normalization.
+# Elsewhere, the missing component prevents traversal even though the normalized destination exists.
 printf '%s\n' 'missing/../../../unreachable_source/objects' 'absent' \
   "${detour}../../nested_source/objects" > object_source/.git/objects/info/alternates
 
