@@ -80,18 +80,19 @@ impl Attributes {
         }
     }
 
-    /// Override the current attribute source with [`Source::WorktreeThenIdMapping`], except that the
-    /// supplied repository-relative `.gitattributes` `paths` are read only from ID mappings.
+    /// Use [`Source::WorktreeThenIdMapping`] and add the supplied repository-relative `.gitattributes`
+    /// `paths` to the set of paths read only from ID mappings.
     ///
     /// Use this before an incremental checkout to honor local attributes and apply the target
     /// contents of selected `.gitattributes` files, even before their worktree copies are updated.
     pub fn use_worktree_except_for<'a>(&mut self, paths: impl IntoIterator<Item = &'a BStr>) {
         self.source = Source::WorktreeThenIdMapping;
-        self.index_only_paths = paths
-            .into_iter()
-            .filter(|path| path.rsplit_str(b"/").next() == Some(b".gitattributes"))
-            .map(ToOwned::to_owned)
-            .collect();
+        self.index_only_paths.extend(
+            paths
+                .into_iter()
+                .filter(|path| path.rsplit_str(b"/").next() == Some(b".gitattributes"))
+                .map(ToOwned::to_owned),
+        );
     }
 }
 

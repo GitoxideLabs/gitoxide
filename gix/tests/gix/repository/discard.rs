@@ -69,6 +69,42 @@ fn discard_uses_the_lock_and_target_of_a_symlinked_index() -> TestResult {
 }
 
 #[test]
+fn discard_uses_worktree_attributes_for_unselected_attribute_files() -> TestResult {
+    let fixture =
+        scripted_fixture_writable_with_args("discard.sh", ["worktree-attributes"], Creation::CopyFromReadOnly)?;
+    let root = fixture.path();
+    let repo = gix::open_opts(root, gix::open::Options::isolated())?;
+
+    repo.discard(&[
+        RestoreFromIndex("from-index.txt".into()),
+        RestoreFromHead("from-head.txt".into()),
+    ])?;
+
+    for name in ["from-index", "from-head"] {
+        let expected = fs::read(repo.git_dir().join(name))?;
+        assert!(
+            expected.ends_with(b"\r\n"),
+            "Git used the unstaged CRLF rule for {name}"
+        );
+        assert_eq!(
+            fs::read(root.join(format!("{name}.txt")))?,
+            expected,
+            "discard matches Git's worktree bytes"
+        );
+    }
+    repo.discard(&[
+        RestoreFromIndex(".gitattributes".into()),
+        RestoreFromIndex("from-index.txt".into()),
+    ])?;
+    assert_eq!(
+        fs::read(root.join("from-index.txt"))?,
+        b"staged\n",
+        "selected attributes apply the target rule for the batch"
+    );
+    Ok(())
+}
+
+#[test]
 fn keeps_racy_unselected_edits_visible_after_rewriting_the_index() -> TestResult {
     // Copying the fixture can change the file and index timestamps set by the script.
     let fixture = scripted_fixture_writable_with_args("discard.sh", ["racy-index"], Creation::Execute)?;
@@ -336,6 +372,41 @@ fn untracked_paths_are_literal_regardless_of_pathspec_configuration() -> TestRes
     );
     assert_eq!(fs::read(root.join("file1"))?, b"unrelated", "glob matches survive");
     assert!(!repo.index_path().try_exists()?, "cleanup does not create an index");
+    Ok(())
+}
+
+#[test]
+fn discard_uses_attributes_that_survive_untracked_cleanup() -> TestResult {
+    let fixture =
+        scripted_fixture_writable_with_args("discard.sh", ["untracked-attributes"], Creation::CopyFromReadOnly)?;
+    let root = fixture.path();
+    let repo = gix::open_opts(root, gix::open::Options::isolated())?;
+
+    repo.discard(&[
+        RemoveAddition(".gitattributes".into()),
+        RemoveAddition("ignored/.gitattributes".into()),
+        RestoreFromIndex("tracked.txt".into()),
+        RestoreFromIndex("ignored/tracked.txt".into()),
+    ])?;
+
+    assert!(
+        !root.join(".gitattributes").try_exists()?,
+        "cleanup removes the untracked attributes"
+    );
+    assert_eq!(
+        fs::read(root.join("tracked.txt"))?,
+        b"indexed\n",
+        "restoration skips the attributes scheduled for cleanup"
+    );
+    assert!(
+        root.join("ignored/.gitattributes").try_exists()?,
+        "cleanup keeps the ignored attributes"
+    );
+    assert_eq!(
+        fs::read(root.join("ignored/tracked.txt"))?,
+        b"indexed\r\n",
+        "restoration uses the attributes protected from cleanup"
+    );
     Ok(())
 }
 

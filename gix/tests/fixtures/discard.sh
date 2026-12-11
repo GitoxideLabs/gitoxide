@@ -30,6 +30,42 @@ case "$layout" in
     git ls-files --resolve-undo -- conflict > .git/conflict-stages
     printf 'edited' > selected
     ;;
+  worktree-attributes)
+    printf '*.txt text eol=lf\n' > .gitattributes
+    printf 'head\n' > from-index.txt
+    printf 'head\n' > from-head.txt
+    git add -- .gitattributes from-index.txt from-head.txt
+    git commit -qm initial
+    printf 'staged\n' > from-index.txt
+    printf 'staged\n' > from-head.txt
+    git add -- from-index.txt from-head.txt
+    printf '*.txt text eol=crlf\n' > .gitattributes
+    printf 'edited' > from-index.txt
+    printf 'edited' > from-head.txt
+
+    # Use a copy of the index to record Git's worktree and HEAD restore output.
+    cp .git/index .git/reference-index
+    GIT_INDEX_FILE=.git/reference-index git restore -- from-index.txt
+    GIT_INDEX_FILE=.git/reference-index git restore --source=HEAD --staged --worktree -- from-head.txt
+    mv from-index.txt .git/from-index
+    mv from-head.txt .git/from-head
+    rm .git/reference-index
+    printf 'edited' > from-index.txt
+    printf 'edited' > from-head.txt
+    ;;
+  untracked-attributes)
+    # Cleanup will remove the root attribute file and keep the ignored one.
+    git config core.autocrlf false
+    mkdir ignored
+    printf 'ignored/.gitattributes\n' > .gitignore
+    printf 'indexed\n' > tracked.txt
+    cp tracked.txt ignored/tracked.txt
+    git add -- .gitignore tracked.txt ignored/tracked.txt
+    printf '*.txt text eol=crlf\n' > .gitattributes
+    cp .gitattributes ignored/.gitattributes
+    printf 'edited' > tracked.txt
+    printf 'edited' > ignored/tracked.txt
+    ;;
   literal-untracked)
     # The literal bracketed paths are selected, but their glob matches and nested repos are not.
     printf 'selected' > 'file[1]'

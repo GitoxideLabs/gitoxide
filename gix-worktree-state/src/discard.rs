@@ -73,7 +73,7 @@ where
         }
         checked_path(workdir, path, Some(entry.mode), options.validate)?;
     }
-    let remove = remove
+    let removals = remove
         .iter()
         .map(|&path| {
             if index.entry_range(path).is_some() {
@@ -82,10 +82,13 @@ where
             checked_path(workdir, path, None, options.validate)
         })
         .collect::<Result<Vec<_>>>()?;
-    for path in remove {
+    for path in removals {
         remove_file(&path).or_raise(|| message!("Could not remove {path:?} during discard"))?;
     }
     if !restore.is_empty() {
+        options
+            .attributes
+            .use_worktree_except_for(restore.iter().chain(remove).copied());
         options.overwrite_existing = false;
         options.destination_is_initially_empty = false;
         options.keep_going = false;

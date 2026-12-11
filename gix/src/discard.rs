@@ -27,6 +27,9 @@ impl Repository {
     /// Discard the selected changes. An unborn HEAD is treated as an empty tree.
     /// A rename can be discarded by including both of its paths in `changes`.
     ///
+    /// Checkout uses the target index as the attribute source for `.gitattributes` files this batch
+    /// restores or removes. For other attribute files, checkout prefers the worktree copy.
+    ///
     /// Acquire the index lock before resolving the changes and keep it until the operation completes.
     /// Paths that overlap a collapsed sparse directory are refused before discarding any change.
     /// Untracked removals follow the cleanup rules that protect ignored files and other checkouts.
@@ -168,17 +171,20 @@ impl Repository {
             }
             // Check reused stats against the old index timestamp before checkout records fresh stats.
             index.invalidate_racy_stat();
-            gix_worktree_state::discard(
-                &mut index,
-                workdir,
-                repo.objects
-                    .clone()
-                    .into_arc()
-                    .or_raise(|| message("Could not reopen the object database for discard"))?,
-                &restore,
-                &remove,
-                repo.checkout_options(Source::IdMappingThenWorktree)?,
-            )?;
+            let objects = repo
+                .objects
+                .clone()
+                .into_arc()
+                .or_raise(|| message("Could not reopen the object database for discard"))?;
+            let mut options = repo.checkout_options(Source::WorktreeThenIdMapping)?;
+            if let Some((_, outcome)) = &cleanup {
+                // Cleanup runs after checkout so restored ignore rules can protect untracked files.
+                // Exclude only the worktree attributes that cleanup plans to remove.
+                options
+                    .attributes
+                    .use_worktree_except_for(outcome.entries().map(|entry| entry.rela_path.as_bstr()));
+            }
+            gix_worktree_state::discard(&mut index, workdir, objects, &restore, &remove, options)?;
             index
                 .write_to(
                     &mut lock,
@@ -200,7 +206,10 @@ impl Repository {
                 for entry in outcome.entries() {
                     if !current
                         .binary_search_by(|item| item.entry.rela_path.cmp(&entry.rela_path))
-                        .is_ok_and(|pos| current[pos].skip.is_none() && current[pos].entry == *entry)
+                        .is_ok_and(|pos| {
+                            let current = &current[pos];
+                            current.skip.is_none() && current.entry == *entry
+                        })
                     {
                         bail!(validation(format!(
                             "Cleanup candidate {:?} changed during discard",
