@@ -271,6 +271,48 @@ fn entry_range() {
 }
 
 #[test]
+fn file_directory_conflict() {
+    use gix_index::entry::{Flags, Mode};
+
+    let hash = gix_testtools::object_hash();
+    let mut index = gix_index::State::new(hash);
+    for (path, mode, flags) in [
+        ("a", Mode::FILE, Flags::empty()),
+        ("a.", Mode::FILE, Flags::empty()),
+        ("a/child", Mode::FILE, Stage::Theirs.into()),
+        ("b/c", Mode::FILE, Flags::REMOVE),
+        ("collapsed/", Mode::DIR, Flags::SKIP_WORKTREE | Flags::EXTENDED),
+    ] {
+        let id = if mode == Mode::DIR {
+            hash.empty_tree()
+        } else {
+            hash.empty_blob()
+        };
+        index.dangerously_push_entry(Default::default(), id, flags, mode, path.into());
+    }
+    index.sort_entries();
+
+    for (path, expected) in [
+        ("a", Some("a/child")),
+        ("a/child", Some("a")),
+        ("a/deeper/file", Some("a")),
+        ("b", Some("b/c")),
+        ("b/c/file", Some("b/c")),
+        ("a.", None),
+        ("ab", None),
+        ("A/child", None),
+        ("collapsed", Some("collapsed/")),
+        ("collapsed/file", None),
+    ] {
+        assert_eq!(
+            index.file_directory_conflict(path.into()),
+            expected.map(Into::into),
+            "{path:?} only conflicts with indexed ancestors or entries under its directory prefix"
+        );
+    }
+}
+
+#[test]
 fn remove_entries() {
     let mut file = Fixture::Loose("conflicting-file").open();
 

@@ -380,6 +380,31 @@ impl State {
         self.entries.binary_search_by(|e| e.path(self).cmp(path))
     }
 
+    /// Return one indexed path that conflicts with treating `file_path` as a leaf.
+    ///
+    /// A conflict is an entry at a proper ancestor of `file_path` or one whose path starts with
+    /// `file_path/`. An exact match at `file_path` is not a conflict. Paths are compared literally,
+    /// case-sensitively, and across all stages, regardless of entry flags.
+    ///
+    /// `file_path` must use the repository-relative, slash-separated [`State`] path format without
+    /// a trailing slash. A collapsed sparse directory stored as `file_path/` counts as a conflict,
+    /// but sparse directories are not expanded or treated as conflicting ancestors.
+    pub fn file_directory_conflict(&self, file_path: &BStr) -> Option<&BStr> {
+        let mut prefix = file_path.to_owned();
+        prefix.push(b'/');
+        if let Some(entry) = self
+            .prefixed_entries(prefix.as_ref())
+            .and_then(|entries| entries.first())
+        {
+            return Some(entry.path(self));
+        }
+        file_path.find_iter(b"/").find_map(|pos| {
+            self.entry_index_by_path(file_path[..pos].as_bstr())
+                .ok()
+                .map(|idx| self.entry(idx).path(self))
+        })
+    }
+
     /// Return the slice of entries which all share the same `prefix`, or `None` if there isn't a single such entry.
     ///
     /// The `prefix` must use the repository-relative, slash-separated [`State`] path format.
