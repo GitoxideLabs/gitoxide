@@ -77,6 +77,9 @@ impl Default for Submodule {
 impl Repository {
     /// Obtain a platform for configuring iterators for traversing git repository status information.
     ///
+    /// Like `git status`, loading the default index for status decodes it without verifying its trailing checksum.
+    /// `index.skipHash` controls whether a checksum is written when status refreshes the index.
+    ///
     /// Trusted `core.fsmonitor` hook commands accelerate tracked-file checks using protocol 1 or 2.
     /// Setting it to `true` queries Git's built-in daemon and starts it on demand when supported.
     /// Compatible whole-worktree walks reuse Git's existing untracked cache after validating worktree identity
@@ -150,6 +153,12 @@ impl Repository {
 
         Ok(platform.untracked_files(untracked))
     }
+
+    fn for_status(&self) -> Self {
+        let mut repo = self.clone();
+        repo.index.for_status = true;
+        repo
+    }
 }
 
 mod is_dirty {
@@ -169,23 +178,24 @@ mod is_dirty {
         //                    stop once there is a change flag, but without using the iterator for
         //                    optimal resource usage.
         pub fn is_dirty(&self) -> Result<bool> {
+            let repo = self.for_status();
             {
-                let head_tree_id = self.head_tree_id_or_empty()?;
+                let head_tree_id = repo.head_tree_id_or_empty()?;
                 let mut index_is_dirty = false;
 
                 // Check the whole repository even when called from a subdirectory.
-                let mut pathspec = self
+                let mut pathspec = repo
                     .pathspec(
                         None::<&str>,
-                        &gix_index::State::new(self.object_hash()),
+                        &gix_index::State::new(repo.object_hash()),
                         gix_worktree::stack::state::attributes::Source::IdMapping,
                         Default::default(),
                     )
                     .expect("Impossible for this to fail without patterns");
                 // Run this first as there is a high likelihood to find something, and it's very fast.
-                self.tree_index_status_inner(
+                repo.tree_index_status_inner(
                     &head_tree_id,
-                    &*self.index_or_empty()?,
+                    &*repo.index_or_empty()?,
                     Some(&mut pathspec),
                     crate::status::tree_index::TrackRenames::Disabled,
                     true,
@@ -198,7 +208,7 @@ mod is_dirty {
                     return Ok(true);
                 }
             }
-            let iter = self
+            let iter = repo
                 .status(gix_utils::progress::Discard)?
                 .index_worktree_rewrites(None)
                 .index_worktree_submodules(crate::status::Submodule::AsConfigured { check_dirty: true })
