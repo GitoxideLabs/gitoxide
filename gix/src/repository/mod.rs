@@ -173,7 +173,7 @@ mod pathspec;
 mod reference;
 mod remote;
 /// Reset operations, moving `HEAD` and optionally updating index and worktree.
-#[cfg(feature = "worktree-mutation")]
+#[cfg(all(feature = "worktree-mutation", feature = "revision"))]
 pub mod reset;
 mod revision;
 
