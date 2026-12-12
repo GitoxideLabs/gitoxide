@@ -74,6 +74,67 @@ fn git_paths(root: &Path, extra: &[&str], use_cache: bool) -> TestResult<Vec<Str
 }
 
 #[test]
+fn status_creates_a_git_readable_untracked_cache() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    for monitor in [true, false] {
+        let fixture = writable_fixture()?;
+        let root = fixture.path();
+        if !monitor {
+            gix_testtools::git(root, "config core.fsmonitor false")?;
+        }
+        gix_testtools::git(root, "update-index --no-untracked-cache")?;
+        let index_path = root.join(".git/index");
+        std::fs::File::options()
+            .write(true)
+            .open(&index_path)?
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))?;
+        let repo = gix::open_opts(root, gix::open::Options::isolated())?;
+        assert!(repo.index()?.untracked().is_none(), "start without an untracked cache");
+
+        let (paths, mut outcome) = status(&repo)?;
+        assert_eq!(paths, git_paths(root, &[], false)?);
+        assert!(outcome.has_changes(), "a new untracked cache is an index update");
+        outcome.write_changes().expect("write the fresh UNTR extension")?;
+        let index = repo.index()?;
+        let directories = index
+            .untracked()
+            .expect("Gitoxide wrote UNTR to the index")
+            .directories();
+        assert!(
+            directories.iter().any(|dir| dir.stat().is_some()),
+            "fresh listings remain valid"
+        );
+        assert_eq!(git_paths(root, &[], true)?, paths, "Git can consume the new cache");
+
+        std::fs::File::options()
+            .write(true)
+            .open(&index_path)?
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))?;
+        let (repeated, outcome) = status(&repo)?;
+        assert_eq!(repeated, paths);
+        let walk = outcome.index_worktree.dirwalk.expect("status collects untracked files");
+        assert!(
+            walk.cached_dir_listings > 0,
+            "Gitoxide can reuse its own cache: {walk:?}"
+        );
+
+        if !monitor {
+            std::fs::remove_file(root.join("untracked/visible"))?;
+            let uncached = git_paths(root, &[], false)?;
+            assert_ne!(uncached, paths, "deleting the last file changes the collapsed status");
+            assert_eq!(
+                git_paths(root, &[], true)?,
+                uncached,
+                "Git rechecks the collapsed directory"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn untracked_cache_reuses_current_directories_without_fsmonitor() -> TestResult {
     if gix_testtools::run_in_isolated_process()? {
         return Ok(());

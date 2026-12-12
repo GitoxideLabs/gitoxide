@@ -950,7 +950,10 @@ fn fixture_filtered_detailed(
                         pathspec: context.pathspec.clone(),
                         resource_cache: context.resource_cache.clone(),
                         fsmonitor: context.fsmonitor,
-                        dirwalk: DirwalkContext { ..context.dirwalk },
+                        dirwalk: DirwalkContext {
+                            observer: None,
+                            ..context.dirwalk
+                        },
                     },
                     || false,
                     Options {
@@ -1175,6 +1178,7 @@ fn with_sorted_fixture<T>(
             current_dir: &cwd,
             ignore_case_index_lookup: None,
             cached_listing: None,
+            observer: None,
         },
     };
     let options = Options {
