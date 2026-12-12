@@ -88,6 +88,12 @@ fn git_daemon_starts_in_deep_repositories_and_observes_changes_after_writeback()
         "writeback saves the daemon's token in a Git-readable extension"
     );
 
+    #[cfg(unix)]
+    let repo = {
+        gix_testtools::git(root, "config --unset core.fsmonitor")?;
+        gix::open_opts(root, gix::open::Options::isolated())?
+    };
+
     std::fs::write(root.join("dir/b"), "changed after the daemon's first query\n")?;
     std::fs::remove_file(root.join("reported"))?;
     std::fs::write(root.join("new-untracked"), "new file\n")?;
@@ -108,6 +114,10 @@ fn git_daemon_starts_in_deep_repositories_and_observes_changes_after_writeback()
         paths(&repo, true)?,
         expected,
         "daemon events expose tracked modifications and deletions alongside untracked files"
+    );
+    assert!(
+        repo.open_index()?.fs_monitor().is_some(),
+        "status keeps the running daemon's checkpoint"
     );
     gix_testtools::git(root, "fsmonitor--daemon stop")?;
     assert!(
@@ -193,6 +203,16 @@ fn mock_daemon_refreshes_tokens_skips_unreported_paths_and_falls_back_on_failure
 }
 
 #[cfg(unix)]
+fn mock_listener(root: &Path) -> TestResult<(gix_testtools::tempfile::TempDir, std::os::unix::net::UnixListener)> {
+    // Bind through a short parent alias so the server also supports deep repository paths.
+    let alias = gix_testtools::tempfile::tempdir_in("/tmp")?;
+    std::os::unix::fs::symlink(root.join(".git"), alias.path().join("git"))?;
+    let listener = std::os::unix::net::UnixListener::bind(alias.path().join("git/fsmonitor--daemon.ipc"))?;
+    listener.set_nonblocking(true)?;
+    Ok((alias, listener))
+}
+
+#[cfg(unix)]
 fn mock_status(
     repo: &gix::Repository,
     root: &Path,
@@ -202,16 +222,11 @@ fn mock_status(
 ) -> TestResult<Vec<String>> {
     use std::{
         io::{self, Read, Write},
-        os::unix::net::UnixListener,
         time::{Duration, Instant},
     };
 
     let socket = root.join(".git/fsmonitor--daemon.ipc");
-    // Bind through a short parent alias so the server also supports deep repository paths.
-    let alias = gix_testtools::tempfile::tempdir_in("/tmp")?;
-    std::os::unix::fs::symlink(root.join(".git"), alias.path().join("git"))?;
-    let listener = UnixListener::bind(alias.path().join("git/fsmonitor--daemon.ipc"))?;
-    listener.set_nonblocking(true)?;
+    let (_alias, listener) = mock_listener(root)?;
     let mut expected = format!("{:04x}", expected_token.len() + 4).into_bytes();
     expected.extend_from_slice(expected_token);
     expected.extend_from_slice(b"0000");
@@ -238,6 +253,72 @@ fn mock_status(
     server.join().expect("the mock server must finish without panicking")?;
     std::fs::remove_file(socket)?;
     result
+}
+
+#[test]
+#[cfg(unix)]
+fn unconfigured_status_uses_a_running_daemon_and_falls_back_when_it_stops() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = gix_testtools::scripted_fixture_writable("make_status_fsmonitor.sh")?;
+    let root = fixture.path();
+    gix_testtools::git(root, "config --unset core.fsmonitor")?;
+    let repo = gix::open_opts(root, gix::open::Options::isolated())?;
+    let full_scan = ["dir/a", "directory", "dirty", "reported", "unreported", "untracked"];
+    assert_eq!(
+        mock_status(
+            &repo,
+            root,
+            b"builtin:fake",
+            b"002dgix:0123456789abcdef0123456789abcdef-0:1\x000000",
+            true,
+        )?,
+        full_scan,
+        "the first daemon query cannot use the old hook's checkpoint"
+    );
+    std::fs::write(root.join("dir/b"), "changed after the automatic query\n")?;
+    assert_eq!(
+        mock_status(
+            &repo,
+            root,
+            b"gix:0123456789abcdef0123456789abcdef-0:1",
+            b"002dgix:0123456789abcdef0123456789abcdef-0:2\x000000",
+            false,
+        )?,
+        full_scan,
+        "an unset core.fsmonitor can reuse a running daemon's checkpoint"
+    );
+
+    let (_alias, listener) = mock_listener(root)?;
+    for options in [
+        gix::open::Options::isolated()
+            .config_overrides(["core.fsmonitor=false", "gitoxide.fsmonitor.socketTimeout=100"]),
+        gix::open::Options::isolated()
+            .with_enforced_trust(gix_sec::Trust::Reduced)
+            .config_overrides(["gitoxide.fsmonitor.socketTimeout=100"]),
+    ] {
+        let repo = gix::open_opts(root, options)?;
+        assert!(paths(&repo, false)?.iter().any(|path| path == "dir/b"));
+        assert_eq!(
+            listener
+                .accept()
+                .expect_err("status bypasses the listening socket")
+                .kind(),
+            std::io::ErrorKind::WouldBlock,
+            "disabled and reduced-trust repositories never connect implicitly"
+        );
+    }
+    drop(listener);
+    assert!(
+        paths(&repo, true)?.iter().any(|path| path == "dir/b"),
+        "a stale socket falls back to scanning without starting a daemon"
+    );
+    assert!(
+        repo.open_index()?.fs_monitor().is_none(),
+        "writeback removes the stale checkpoint"
+    );
+    Ok(())
 }
 
 #[test]
