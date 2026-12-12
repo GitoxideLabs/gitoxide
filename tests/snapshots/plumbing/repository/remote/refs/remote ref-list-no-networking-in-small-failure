@@ -1,6 +1,6 @@
 error: unrecognized subcommand 'remote'
 
-  tip: some similar subcommands exist: 'r', 'merge', 'tree', 'free'
+  tip: some similar subcommands exist: 'r', 'merge', 'reset', 'tree', 'free'
 
 Usage: gix [OPTIONS] <COMMAND>
 
