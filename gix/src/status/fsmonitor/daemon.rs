@@ -1,10 +1,11 @@
 use std::time::Duration;
 
 use gix_fsmonitor::client::daemon::Options;
+use gix_index::extension::fs_monitor::Token;
 
 use crate::{
-    Result,
-    bstr::BStr,
+    Repository, Result,
+    bstr::{BStr, ByteSlice},
     config::{cache::util::ApplyLeniency, tree::gitoxide::FsMonitor},
 };
 
@@ -35,16 +36,53 @@ pub(super) fn options(repo: &crate::Repository) -> Result<Options> {
     })
 }
 
-pub(super) fn query(repo: &crate::Repository, token: &BStr, options: Options) -> Result<Vec<u8>> {
+pub(super) fn checkpoint(previous: &Token) -> Option<&BStr> {
+    let Token::V2 { token } = previous else { return None };
+    // The native protocol also accepts control commands. Only forward recognized daemon tokens.
+    let native = token.starts_with(b"builtin:")
+        || token
+            .strip_prefix(b"gix:")
+            .is_some_and(|token| token.get(32) == Some(&b'-') && token[..32].iter().all(u8::is_ascii_hexdigit));
+    native.then_some(token.as_bstr())
+}
+
+pub(super) fn query(repo: &Repository, token: &BStr, allow_start: bool) -> Result<Option<Vec<u8>>> {
     #[cfg(feature = "fsmonitor-server")]
-    let endpoint = repo.fsmonitor_server_context()?.endpoint;
+    let endpoint = repo.fsmonitor_server_context().map(|context| context.endpoint);
     #[cfg(not(feature = "fsmonitor-server"))]
-    let endpoint = {
-        // shortcut: client-only builds need endpoint selection without enabling the server to support alternate sockets.
-        let git_dir = gix_path::realpath_opts(repo.git_dir(), repo.current_dir(), gix_path::realpath::MAX_SYMLINKS)?;
-        git_dir.join("fsmonitor--daemon.ipc")
+    // shortcut: client-only builds need endpoint selection without enabling the server to support alternate sockets.
+    let endpoint = gix_path::realpath_opts(repo.git_dir(), repo.current_dir(), gix_path::realpath::MAX_SYMLINKS)
+        .map(|git_dir| git_dir.join("fsmonitor--daemon.ipc"));
+    let endpoint = match endpoint {
+        Ok(endpoint) => endpoint,
+        Err(_err) => {
+            if allow_start {
+                gix_trace::warn!(error = %_err, "could not resolve the filesystem monitor endpoint; scanning files");
+            }
+            return Ok(None);
+        }
     };
-    gix_fsmonitor::client::daemon::query(&endpoint, token, || repo.command_context().map(Err), options)
+    #[cfg(unix)]
+    if !allow_start {
+        use std::os::unix::fs::FileTypeExt;
+
+        if !std::fs::symlink_metadata(&endpoint).is_ok_and(|meta| meta.file_type().is_socket())
+            || !gix_sec::identity::is_path_owned_by_current_user(&endpoint).unwrap_or(false)
+        {
+            return Ok(None);
+        }
+    }
+    let options = options(repo)?;
+    let result = if allow_start {
+        gix_fsmonitor::client::daemon::query(&endpoint, token, || repo.command_context().map(Err), options)
+    } else {
+        gix_fsmonitor::client::daemon::query_running(&endpoint, token, options)
+    };
+    Ok(result
+        .inspect_err(|_err| {
+            gix_trace::warn!(endpoint = ?endpoint, error = %_err, "filesystem monitor daemon query failed; scanning files");
+        })
+        .ok())
 }
 
 #[cfg(test)]
