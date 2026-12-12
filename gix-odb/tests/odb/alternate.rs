@@ -138,8 +138,49 @@ fn alternates_reachable_on_multiple_paths_are_not_a_cycle() -> gix_testtools::Te
     alternates.sort();
     assert_eq!(
         alternates,
-        vec![a, b, shared],
+        [
+            gix_path::realpath(a)?,
+            gix_path::realpath(b)?,
+            gix_path::realpath(shared)?
+        ],
         "each object directory is listed once, even though 'shared' is reachable via both 'a' and 'b'"
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn nested_rooted_alternates_use_the_current_drive() -> gix_testtools::TestResult {
+    let (fixture, ()) = gix_testtools::rust_fixture_read_only("rooted-nested-alternates", 1, |state| {
+        if let gix_testtools::FixtureState::Uninitialized(path) = state {
+            let (_, nested) =
+                alternate_with_content(path.join("primary"), path.join("nested"), b"../nested".to_vec(), None)?;
+            let target = path.join("target");
+            let rooted_target: PathBuf = target.components().skip(1).collect();
+            fs::create_dir_all(nested.join("info"))?;
+            fs::create_dir(&target)?;
+            fs::write(
+                nested.join("info/alternates"),
+                gix_path::into_bstr(rooted_target)?.as_ref(),
+            )?;
+        }
+        Ok(())
+    })?;
+    let primary = fixture.join("primary");
+    let nested = gix_path::realpath(fixture.join("nested"))?;
+    let target = gix_path::realpath(fixture.join("target"))?;
+    // Use a different base drive without mapping one on the test host.
+    let other_drive = Path::new(if nested.starts_with(r"X:\") { r"Y:\" } else { r"X:\" });
+
+    assert_eq!(
+        alternate::resolve(primary.clone(), &fixture)?,
+        [nested.clone(), target],
+        "the rooted entry resolves when the target is on the current drive"
+    );
+    assert_eq!(
+        alternate::resolve(primary, other_drive)?,
+        [nested],
+        "with a different current drive, the rooted entry must not select the target on the listing drive"
     );
     Ok(())
 }
@@ -182,7 +223,11 @@ fn single_link_with_comment_before_path_and_ansi_c_escape() -> gix_testtools::Te
     let (from, to) = alternate_with(tmp.path().join("a"), non_alternate, Some("# comment\n"))?;
     let alternates = alternate::resolve(from, &std::env::current_dir()?)?;
     assert_eq!(alternates.len(), 1);
-    assert_eq!(alternates[0], to);
+    assert_eq!(
+        alternates[0],
+        gix_path::realpath(to)?,
+        "the alternate path is canonical"
+    );
     Ok(())
 }
 

@@ -19,6 +19,9 @@ pub struct Options<'a> {
     /// If true, default true, configuration not originating from a path will cause errors when trying to resolve
     /// relative include paths (which would require the including configuration's path).
     pub err_on_missing_config_path: bool,
+    /// Allow missing parent directories when resolving the Git directory for `gitdir` and `gitdir/i` conditions.
+    /// Defaults to false. Enable this when loading configuration for a repository that has not been created yet.
+    pub allow_missing_git_dir_parents: bool,
     /// Used during path interpolation, both for include paths before trying to read the file, and for
     /// paths used in conditional `gitdir` includes.
     pub interpolate: interpolate::Context<'a>,
@@ -35,6 +38,7 @@ impl<'a> Options<'a> {
             err_on_max_depth_exceeded: false,
             err_on_interpolation_failure: false,
             err_on_missing_config_path: false,
+            allow_missing_git_dir_parents: false,
             interpolate: Default::default(),
             conditional: Default::default(),
         }
@@ -49,6 +53,7 @@ impl<'a> Options<'a> {
             err_on_max_depth_exceeded: true,
             err_on_interpolation_failure: false,
             err_on_missing_config_path: true,
+            allow_missing_git_dir_parents: false,
             interpolate,
             conditional,
         }
@@ -72,6 +77,7 @@ impl<'a> Options<'a> {
             err_on_max_depth_exceeded: true,
             err_on_interpolation_failure: false,
             err_on_missing_config_path: true,
+            allow_missing_git_dir_parents: false,
             interpolate: interpolate::Context {
                 git_install_dir: None,
                 home_dir,
@@ -104,6 +110,9 @@ pub mod conditional {
         ///
         /// Used for conditional includes, e.g. `includeIf.gitdir:…` or `includeIf:gitdir/i…`.
         pub git_dir: Option<&'a std::path::Path>,
+        /// The canonical working directory to use when `git_dir` is relative. Must be absolute.
+        /// Not needed for an absolute `git_dir`.
+        pub current_dir: Option<&'a std::path::Path>,
         /// The name of the branch that is currently checked out. If `None`, `onbranch` conditions cause an error.
         ///
         /// Used for conditional includes, e.g. `includeIf.onbranch:main.…`

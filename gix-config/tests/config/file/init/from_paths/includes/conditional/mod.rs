@@ -17,7 +17,7 @@ mod onbranch;
 #[test]
 fn include_and_includeif_correct_inclusion_order_and_delayed_resolve_include() -> TestResult {
     let dir = tempdir()?;
-    let config_path = dir.path().join("root");
+    let config_path = dir.path().join("root.config");
     let first_include_path = dir.path().join("first-incl");
     let second_include_path = dir.path().join("second-incl");
     let include_if_path = dir.path().join("incl-if");
@@ -78,7 +78,8 @@ fn include_and_includeif_correct_inclusion_order_and_delayed_resolve_include() -
     );
     fs::write(config_path.as_path(), &root_config)?;
 
-    let dir = config_path.join(".git");
+    let dir = dir.path().join("root/.git");
+    fs::create_dir_all(dir.parent().expect("the test Git directory has a parent"))?;
     for delayed_resolve in [false, true] {
         let meta = gix_config::file::Metadata::try_from_path(&config_path, gix_config::Source::Api)?;
         let options = options_with_git_dir(&dir);

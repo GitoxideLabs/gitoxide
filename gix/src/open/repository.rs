@@ -351,8 +351,11 @@ impl ThreadSafeRepository {
 
         let mut resolved = repo_config
             .resolve(
-                common_dir_ref,
-                head.as_ref().and_then(|head| head.target.try_name()),
+                gix_config::file::includes::conditional::Context {
+                    git_dir: Some(common_dir_ref),
+                    current_dir: Some(current_dir),
+                    branch_name: head.as_ref().and_then(|head| head.target.try_name()),
+                },
                 git_install_dir.as_deref(),
                 home.as_deref(),
                 git_installation_config_path.as_deref(),
@@ -704,12 +707,16 @@ fn is_eligible_worktree_config_section(
 /// on disk, however - for instance if only an ancestor of the repository is a symlink, like the temporary
 /// directory on macOS - prefer the symlink-preserving path so all paths of the opened repository remain
 /// consistent with the path the repository was opened with.
+/// On Windows, drive-less rooted paths use the drive of `current_dir`.
 fn worktree_dir_from_repository_config(git_dir: &Path, wt_path: PathBuf, current_dir: &Path) -> PathBuf {
     fn realpath(path: &Path, current_dir: &Path) -> Option<PathBuf> {
         gix_path::realpath_opts(path, current_dir, crate::path::realpath::MAX_SYMLINKS).ok()
     }
     if wt_path.is_absolute() {
         return wt_path;
+    }
+    if wt_path.has_root() {
+        return current_dir.join(wt_path);
     }
     let logical_git_dir = gix_path::normalize(
         Cow::Owned(if git_dir.is_relative() {
@@ -736,6 +743,21 @@ fn worktree_dir_from_repository_config(git_dir: &Path, wt_path: PathBuf, current
     } else {
         resolved
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn rooted_core_worktree_uses_the_current_drive() -> gix_error::TestResult {
+    assert_eq!(
+        worktree_dir_from_repository_config(
+            Path::new(r"D:\repo\.git"),
+            PathBuf::from(r"\checkout"),
+            Path::new(r"C:\cwd"),
+        ),
+        Path::new(r"C:\checkout"),
+        "a drive-less rooted worktree is resolved from the current drive"
+    );
+    Ok(())
 }
 
 fn replacement_objects_refs_prefix(

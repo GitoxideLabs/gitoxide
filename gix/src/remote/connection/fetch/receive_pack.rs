@@ -34,6 +34,7 @@ where
     ///
     /// "fetch.negotiationAlgorithm" describes algorithms `git` uses currently, with the default being `consecutive` and `skipping` being
     /// experimented with.
+    /// Only alternates whose canonical path ends in `objects` can contribute refs from their parent repository.
     ///
     /// ### Pack `.keep` files
     ///
@@ -311,10 +312,9 @@ impl gix_protocol::fetch::Negotiate for Negotiate<'_, '_, '_> {
                 move || {
                     Ok(alternates
                         .into_iter()
+                        .filter(|path| path.ends_with("objects"))
                         .filter_map(move |path| {
-                            path.ancestors()
-                                .nth(1)
-                                .and_then(|git_dir| crate::open_opts(git_dir, open_options.clone_without_trust()).ok())
+                            crate::open_opts(path.parent()?, open_options.clone_without_trust()).ok()
                         })
                         .map(|repo| (repo.refs, repo.objects)))
                 }

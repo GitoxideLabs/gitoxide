@@ -4,6 +4,10 @@ use crate::{
     path, source,
 };
 use gix_error::Result;
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+};
 
 /// Easy-instantiation of typical non-repository git configuration files with all configuration defaulting to typical values.
 ///
@@ -81,26 +85,35 @@ impl File {
     /// - worktree by loading `dir`/config.worktree
     /// - environment
     ///
-    /// Note that `dir` is the `.git` dir to load the configuration from, not the configuration file.
+    /// `dir` is the `.git` directory, not the configuration file. For a relative `dir`, supply the
+    /// canonical, absolute `current_dir` it is relative to. An absolute `dir` needs no `current_dir`.
     ///
     /// Includes will be resolved within limits as some information like the git installation directory is missing to interpolate
     /// paths with as well as git repository information like the branch name.
-    pub fn from_git_dir(dir: std::path::PathBuf) -> Result<File> {
-        use gix_error::{ResultExt, message};
+    pub fn from_git_dir(dir: PathBuf, current_dir: Option<&Path>) -> Result<File> {
+        use gix_error::{OptionExt, ResultExt, message, validation};
 
-        let (mut local, git_dir) = {
-            let source = Source::Local;
-            let mut path = dir;
-            path.push(
-                source
-                    .storage_location(&mut gix_path::env::var)
-                    .expect("location available for local"),
-            );
-            let local = Self::from_path_no_includes(path.clone(), source)
-                .or_raise(|| message("Could not read repository-local configuration"))?;
-            path.pop();
-            (local, path)
+        let git_dir = if dir.is_absolute() {
+            Cow::Borrowed(dir.as_path())
+        } else {
+            Cow::Owned(
+                current_dir
+                    .filter(|cwd| cwd.is_absolute())
+                    .map(|cwd| cwd.join(&dir))
+                    .filter(|path| path.is_absolute())
+                    .ok_or_raise(|| {
+                        validation("A relative git directory must be anchored to an absolute current directory")
+                    })?,
+            )
         };
+        let source = Source::Local;
+        let path = git_dir.join(
+            source
+                .storage_location(&mut gix_path::env::var)
+                .expect("location available for local"),
+        );
+        let mut local = Self::from_path_no_includes(path, source)
+            .or_raise(|| message("Could not read repository-local configuration"))?;
 
         let worktree = match local.boolean("extensions.worktreeConfig") {
             Ok(Some(worktree_config)) => worktree_config.then(|| {
@@ -125,7 +138,8 @@ impl File {
                     ..Default::default()
                 },
                 init::includes::conditional::Context {
-                    git_dir: Some(git_dir.as_ref()),
+                    git_dir: Some(dir.as_path()),
+                    current_dir,
                     branch_name: None,
                 },
             ),

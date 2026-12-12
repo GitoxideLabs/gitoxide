@@ -9,8 +9,11 @@ use crate::open::Permissions;
 fn cache(directory: &Path, permissions: Permissions) -> TestResult<Cache> {
     let branch_name: gix_ref::FullName = "refs/heads/main".try_into()?;
     let config = StageOne::new(directory, directory, gix_sec::Trust::Full, false, false)?.resolve(
-        directory,
-        Some(branch_name.as_ref()),
+        gix_config::file::includes::conditional::Context {
+            git_dir: Some(directory),
+            branch_name: Some(branch_name.as_ref()),
+            ..Default::default()
+        },
         None,
         None,
         None,

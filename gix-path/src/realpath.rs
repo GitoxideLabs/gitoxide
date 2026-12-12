@@ -1,31 +1,39 @@
-/// The default amount of symlinks we may follow when resolving a path in [`realpath()`][crate::realpath()].
+/// The default symlink limit for the component walker in [`realpath()`][crate::realpath()].
 pub const MAX_SYMLINKS: u8 = 32;
 
 pub(crate) mod function {
     #[cfg(windows)]
     use bstr::ByteSlice;
     use gix_error::{Result, ResultExt, bail, validation};
-    #[cfg(windows)]
-    use std::path::Prefix as PathPrefix;
+    use std::io;
     use std::path::{
         Component::{CurDir, Normal, ParentDir, Prefix, RootDir},
         Path, PathBuf,
     };
     #[cfg(windows)]
     use std::{
+        borrow::Cow,
         ffi::OsString,
         os::windows::ffi::{OsStrExt, OsStringExt},
+        path::{Prefix as PathPrefix, PrefixComponent},
     };
 
     use crate::realpath::MAX_SYMLINKS;
 
-    /// Check each component of `path` and see if it is a symlink. If so, resolve it.
-    /// Do not fail for non-existing components, but assume these are as is.
+    /// Make `path` absolute and resolve its symlinks.
+    /// Like Git's `strbuf_realpath_forgiving()`, allow missing components anywhere in the path,
+    /// but propagate lookup errors other than [`io::ErrorKind::NotFound`].
+    /// Windows invalid-name errors for virtual drive paths are treated as missing components.
     ///
     /// If `path` is relative, the current working directory is used to make it absolute. On Windows, drive-relative
     /// paths such as `C:repo` use the current directory on the specified drive.
-    /// Note that the returned path will be verbatim, and repositories with `core.precomposeUnicode`
-    /// set will probably want to precompose the paths unicode.
+    ///
+    /// Path resolution does not read Git configuration or precompose Unicode. On macOS, the resolved path can
+    /// contain decomposed names, such as `e` followed by a combining acute accent instead of `é`.
+    /// If the repository enables `core.precomposeUnicode`, use `gix_utils::str::precompose_path` on the result
+    /// before comparing it with paths Git has precomposed.
+    // TODO: remove this invocation in favor of just `realpath` that also takes all opts, as repository has its own cwd attached
+    //       probably include unicode precompisition as well while at it, and consider unifying the spelling in case-insensitive cases
     pub fn realpath(path: impl AsRef<Path>) -> Result<PathBuf> {
         let path = path.as_ref();
         let cwd = path
@@ -36,18 +44,139 @@ pub(crate) mod function {
         realpath_opts(path, &cwd, MAX_SYMLINKS)
     }
 
-    /// The same as [`realpath()`], but allow to configure `max_symlinks` to configure how many symbolic links we are going to follow.
-    /// This serves to avoid running into cycles or doing unreasonable amounts of work.
+    /// Like [`realpath()`], but with an explicit `cwd` and limit on the number of symlinks followed.
     ///
     /// `cwd` supplies the base for relative paths and should be absolute. On Windows, a drive-relative path uses
     /// `cwd` if its drive matches; otherwise Windows supplies that drive's current directory which queries
     /// the CWD from the operating system independently.
+    /// A drive-less rooted path such as `\repo` uses the root of `cwd` on Windows.
     /// Virtual drive prefixes created with `subst`, such as `1:` or `ä:`, are recognized too.
+    ///
+    /// On Windows with [`MAX_SYMLINKS`], try native whole-path resolution first, as Git for Windows does.
+    /// The native lookup can cancel parent components before following links and uses the operating system's link
+    /// limit. The component walker uses `max_symlinks` when the native lookup fails or a custom limit is supplied.
+    /// Native resolution preserves the verbatim namespace of the input or the base it uses.
     pub fn realpath_opts(path: &Path, cwd: &Path, max_symlinks: u8) -> Result<PathBuf> {
+        resolve(path, cwd, max_symlinks, true)
+    }
+
+    /// Like [`realpath_opts()`], but allow only the final component to be missing, as in Git's `strbuf_realpath()`.
+    /// When walking components, one followed by a separator, `.` or `..` is not final. As in Git, `.` and `..`
+    /// themselves are handled lexically and don't require the preceding component to be a directory.
+    /// For paths relative to a directory, `cwd` must be an existing, canonical directory.
+    pub fn realpath_strict(path: &Path, cwd: &Path, max_symlinks: u8) -> Result<PathBuf> {
+        resolve(path, cwd, max_symlinks, false)
+    }
+
+    fn resolve(path: &Path, cwd: &Path, max_symlinks: u8, allow_missing_parents: bool) -> Result<PathBuf> {
+        fn has_trailing_separator_or_dot(path: &Path) -> bool {
+            // Components drops trailing separators and non-leading `.` components.
+            matches!(
+                path.as_os_str()
+                    .as_encoded_bytes()
+                    .rsplit(|&byte| std::path::is_separator(char::from(byte)))
+                    .next(),
+                Some(b"" | b".")
+            )
+        }
+        #[cfg(windows)]
+        fn windows_drive_base<'a>(prefix: PrefixComponent<'_>, cwd: &'a Path) -> io::Result<Cow<'a, Path>> {
+            let same_drive = matches!(cwd.components().next(), Some(Prefix(base))
+                if matches!(base.kind(), PathPrefix::Disk(drive) | PathPrefix::VerbatimDisk(drive)
+                    if prefix.kind() == PathPrefix::Disk(drive)));
+            if cwd.is_absolute() && same_drive {
+                Ok(Cow::Borrowed(cwd))
+            } else {
+                std::path::absolute(prefix.as_os_str()).map(Cow::Owned)
+            }
+        }
+
+        #[cfg(windows)]
+        fn try_windows_realpath(path: &Path, cwd: &Path) -> Option<PathBuf> {
+            fn windows_absolute_for_lookup(path: &Path, cwd: &Path) -> Option<PathBuf> {
+                let mut components = path.components();
+                let absolute = match components.next() {
+                    Some(Prefix(prefix)) if matches!(prefix.kind(), PathPrefix::Disk(_)) && !path.has_root() => {
+                        Cow::Owned(windows_drive_base(prefix, cwd).ok()?.join(components.as_path()))
+                    }
+                    Some(Prefix(_)) => Cow::Borrowed(path),
+                    _ if cwd.is_absolute()
+                        && crate::windows_drive_prefix(path.as_os_str().as_encoded_bytes().as_bstr()).is_none() =>
+                    {
+                        Cow::Owned(cwd.join(path))
+                    }
+                    // The component walker recognizes virtual drives that Rust's path APIs do not.
+                    _ => return None,
+                };
+                let mut components = absolute.components();
+                let Some(Prefix(prefix)) = components.next() else {
+                    return None;
+                };
+                match prefix.kind() {
+                    PathPrefix::Disk(_) | PathPrefix::UNC(_, _) => std::path::absolute(&absolute).ok(),
+                    PathPrefix::VerbatimDisk(_) | PathPrefix::VerbatimUNC(_, _) => {
+                        if components
+                            .clone()
+                            .any(|component| matches!(component, CurDir | ParentDir))
+                        {
+                            // Win32 leaves verbatim paths unchanged. Joining from the prefix normalizes dot
+                            // components without losing names that require the verbatim namespace.
+                            let mut normalized = PathBuf::from(prefix.as_os_str());
+                            normalized.push(components.as_path());
+                            return Some(normalized);
+                        }
+                        Some(absolute.into_owned())
+                    }
+                    _ => None,
+                }
+            }
+
+            fn windows_canonicalize(path: &Path) -> io::Result<PathBuf> {
+                if matches!(path.components().next(), Some(Prefix(prefix)) if prefix.kind().is_verbatim()) {
+                    return path.canonicalize();
+                }
+                let resolved = dunce::canonicalize(path)?;
+                // Keep ordinary UNC spelling when it addresses the same path. Some names require the
+                // verbatim namespace, which the round trip preserves in that case.
+                if let Some(suffix) = resolved.to_str().and_then(|path| path.strip_prefix(r"\\?\UNC\")) {
+                    let unc = PathBuf::from(format!(r"\\{suffix}"));
+                    if unc.canonicalize().is_ok_and(|canonical| canonical == resolved) {
+                        return Ok(unc);
+                    }
+                }
+                Ok(resolved)
+            }
+
+            const ERROR_FILE_NOT_FOUND: i32 = 2;
+            let absolute = windows_absolute_for_lookup(path, cwd)?;
+            match windows_canonicalize(&absolute) {
+                Ok(resolved) => Some(resolved),
+                Err(err)
+                    if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND)
+                        && !has_trailing_separator_or_dot(path)
+                        && absolute
+                            .symlink_metadata()
+                            .is_err_and(|err| err.kind() == io::ErrorKind::NotFound) =>
+                {
+                    // Resolve a genuinely missing leaf through its parent. A dangling link must be
+                    // expanded by the component walker instead.
+                    let leaf = path.file_name()?;
+                    let parent = windows_canonicalize(absolute.parent()?).ok()?;
+                    parent.is_dir().then(|| parent.join(leaf))
+                }
+                Err(_) => None,
+            }
+        }
+
         if path.as_os_str().is_empty() {
             bail!(validation("Empty is not a valid path"));
         }
-
+        #[cfg(windows)]
+        if max_symlinks == MAX_SYMLINKS
+            && let Some(resolved) = try_windows_realpath(path, cwd)
+        {
+            return Ok(resolved);
+        }
         let mut real_path = PathBuf::new();
         if path.is_relative() {
             real_path.push(cwd);
@@ -56,6 +185,11 @@ pub(crate) mod function {
         let mut num_symlinks = 0;
         let mut path_backing: PathBuf;
         let mut components = path.components();
+        let mut trailing_separator_or_dot = !allow_missing_parents && has_trailing_separator_or_dot(path);
+        #[cfg(windows)]
+        let mut parent_is_file = false;
+        #[cfg(windows)]
+        const ERROR_INVALID_NAME: i32 = 123;
         #[cfg(windows)]
         let virtual_drive_root = {
             let path_bytes = path.as_os_str().as_encoded_bytes().as_bstr();
@@ -90,15 +224,9 @@ pub(crate) mod function {
                 Prefix(prefix)
                     if matches!(prefix.kind(), PathPrefix::Disk(_)) && components.clone().next() != Some(RootDir) =>
                 {
-                    // For input `C:repo`, match bases like `C:\work` and `\\?\C:\work`, but not
-                    // `D:\work` or `\\server\share\work`. This compares only the drive; a base like
-                    // `C:work` also matches, so absolute-path validation follows below.
-                    let same_drive = matches!(real_path.components().next(), Some(Prefix(base))
-                        if matches!(base.kind(), PathPrefix::Disk(drive) | PathPrefix::VerbatimDisk(drive)
-                            if prefix.kind() == PathPrefix::Disk(drive)));
-                    if !same_drive || !real_path.is_absolute() {
+                    if let Cow::Owned(base) = windows_drive_base(prefix, &real_path).or_error()? {
                         // Resolve only the drive, preserving subsequent `..` for symlink resolution.
-                        real_path = std::path::absolute(prefix.as_os_str()).or_error()?;
+                        real_path = base;
                     }
                 }
                 part @ (RootDir | Prefix(_)) => real_path.push(part),
@@ -113,11 +241,50 @@ pub(crate) mod function {
                             "Ran out of path components while following parent component '..'",
                         ));
                     }
+                    #[cfg(windows)]
+                    {
+                        parent_is_file = false;
+                    }
                 }
                 Normal(part) => {
                     real_path.push(part);
                     symlink_checks += 1;
-                    if real_path.is_symlink() {
+                    let missing_allowed =
+                        allow_missing_parents || (!trailing_separator_or_dot && components.clone().next().is_none());
+                    let is_symlink = match std::fs::symlink_metadata(&real_path) {
+                        Ok(metadata) => {
+                            let is_symlink = metadata.is_symlink();
+                            #[cfg(windows)]
+                            {
+                                parent_is_file = !is_symlink && !metadata.is_dir();
+                            }
+                            is_symlink
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            // Windows can report a child of a regular file as missing. Git
+                            // distinguishes this from a genuinely missing path in its lstat shim.
+                            #[cfg(windows)]
+                            if parent_is_file {
+                                bail!(io::Error::from(io::ErrorKind::NotADirectory));
+                            }
+                            if !missing_allowed {
+                                bail!(err);
+                            }
+                            false
+                        }
+                        #[cfg(windows)]
+                        Err(err)
+                            if missing_allowed
+                                && !parent_is_file
+                                && virtual_drive_root.is_some()
+                                && err.raw_os_error() == Some(ERROR_INVALID_NAME) =>
+                        {
+                            // Git's Windows lstat shim reports this as ENOENT.
+                            false
+                        }
+                        Err(err) => bail!(err),
+                    };
+                    if is_symlink {
                         num_symlinks += 1;
                         if num_symlinks > max_symlinks {
                             bail!(validation(format!(
@@ -129,6 +296,18 @@ pub(crate) mod function {
                             // pushing absolute path to real_path resets it to the pushed absolute path
                         } else {
                             assert!(real_path.pop(), "we just pushed a component");
+                        }
+                        if !allow_missing_parents && missing_allowed {
+                            trailing_separator_or_dot = has_trailing_separator_or_dot(&link_destination);
+                        }
+                        #[cfg(windows)]
+                        if matches!(link_destination.components().next(), Some(Prefix(p)) if p.kind().is_verbatim()) {
+                            // PathBuf::push normalizes verbatim paths, which could cancel a component
+                            // followed by `..` before we have looked it up.
+                            for component in components.by_ref() {
+                                link_destination.as_mut_os_string().push(r"\");
+                                link_destination.as_mut_os_string().push(component.as_os_str());
+                            }
                         }
                         link_destination.extend(components);
                         path_backing = link_destination;

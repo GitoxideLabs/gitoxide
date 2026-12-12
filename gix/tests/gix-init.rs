@@ -148,7 +148,8 @@ mod config {
         let temp = gix_testtools::tempfile::TempDir::new()?;
         let _cwd = gix_testtools::set_current_dir(temp.path())?;
 
-        let repo_path = std::env::current_dir()?.join("project");
+        // The exact `gitdir:` pattern uses the on-disk spelling even when Windows TEMP uses an alias.
+        let repo_path = gix::fs::current_dir(false)?.join("project");
         let git_dir = repo_path.join(".git");
         let included = temp.path().join("included.config");
         let global = temp.path().join("global.config");

@@ -1,5 +1,5 @@
 #[test]
-fn precompose_unicode() -> gix_testtools::TestResult {
+fn filesystem_spelling_and_unicode_precomposition() -> gix_testtools::TestResult {
     let tmp = tempfile::TempDir::new()?;
 
     let decomposed = "a\u{308}";
@@ -8,26 +8,22 @@ fn precompose_unicode() -> gix_testtools::TestResult {
     let cwd = tmp.path().join(decomposed);
 
     std::fs::create_dir(&cwd)?;
-    std::env::set_current_dir(&cwd)?;
+    #[cfg(windows)]
+    let cwd = {
+        let alternate = tmp.path().join("A\u{308}");
+        if alternate.is_dir() { alternate } else { cwd }
+    };
+    let _cwd = gix_testtools::set_current_dir(&cwd)?;
 
-    let keep_as_is = false;
-    let dirname = gix_fs::current_dir(keep_as_is)?
-        .file_name()
-        .expect("present")
-        .to_str()
-        .expect("no illformed unicode")
-        .to_owned();
-
-    assert_eq!(dirname.chars().count(), decomposed.chars().count());
-
-    let precomposed = "ä";
-    let precompose_unicode = true;
-    let dirname = gix_fs::current_dir(precompose_unicode)?
-        .file_name()
-        .expect("present")
-        .to_str()
-        .expect("no illformed unicode")
-        .to_owned();
-    assert_eq!(dirname.chars().count(), precomposed.chars().count());
+    assert_eq!(
+        gix_fs::current_dir(false)?.file_name(),
+        Some(std::ffi::OsStr::new(decomposed)),
+        "the directory has its on-disk spelling before Unicode precomposition"
+    );
+    assert_eq!(
+        gix_fs::current_dir(true)?.file_name(),
+        Some(std::ffi::OsStr::new("ä")),
+        "precomposition applies to the on-disk spelling"
+    );
     Ok(())
 }
