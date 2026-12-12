@@ -57,7 +57,9 @@ impl Core {
             .with_note("Defaults to `writeout-only` on Apple platforms, `batch` on Windows, and `fsync` elsewhere.")
             .with_deviation("Gitoxide accepts additional `best-effort` and `-best-effort` values.");
     /// The `core.fsmonitor` boolean or hook command.
-    pub const FS_MONITOR: keys::Any = keys::Any::new("fsmonitor", &config::Tree::CORE);
+    pub const FS_MONITOR: keys::Any = keys::Any::new("fsmonitor", &config::Tree::CORE).with_deviation(
+        "On Unix, status can query an already-running daemon through a user-owned socket in a fully trusted repository when this key is unset.",
+    );
     /// The `core.fsmonitorHookVersion` key, selecting hook protocol 1 or 2.
     pub const FS_MONITOR_HOOK_VERSION: keys::UnsignedInteger =
         keys::UnsignedInteger::new_unsigned_integer("fsmonitorHookVersion", &config::Tree::CORE);

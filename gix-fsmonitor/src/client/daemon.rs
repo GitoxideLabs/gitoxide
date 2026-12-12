@@ -51,11 +51,32 @@ pub fn query(
     start: impl FnOnce() -> Result<std::result::Result<(), gix_command::Context>>,
     options: Options,
 ) -> Result<Vec<u8>> {
+    query_inner(socket_path, token, Some(start), options)
+}
+
+/// Query an already-running filesystem monitor at the absolute `socket_path` with an opaque `token`.
+/// The connection and exchange use the same `options` as [`query()`].
+/// Missing endpoints and refused connections return an error and leave startup to the caller.
+pub fn query_running(socket_path: &Path, token: &BStr, options: Options) -> Result<Vec<u8>> {
+    query_inner(
+        socket_path,
+        token,
+        None::<fn() -> Result<std::result::Result<(), gix_command::Context>>>,
+        options,
+    )
+}
+
+fn query_inner(
+    socket_path: &Path,
+    token: &BStr,
+    start: Option<impl FnOnce() -> Result<std::result::Result<(), gix_command::Context>>>,
+    options: Options,
+) -> Result<Vec<u8>> {
     let _span = gix_trace::coarse!("gix_fsmonitor::client::daemon::query", protocol = 2);
     crate::require_absolute(socket_path).or_error()?;
-    let mut stream = match connect(socket_path, &options) {
-        Ok(stream) => stream,
-        Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
+    let mut stream = match (connect(socket_path, &options), start) {
+        (Ok(stream), _) => stream,
+        (Err(err), Some(start)) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
             gix_trace::debug!(error_kind = ?err.kind(), "filesystem monitor daemon is not listening");
             gix_trace::debug!("invoking filesystem monitor daemon startup callback");
             if let Err(context) = start()
@@ -111,7 +132,7 @@ pub fn query(
                 })
                 .or_raise(|| message("Could not connect to the filesystem monitor after starting it"))?
         }
-        Err(err) => {
+        (Err(err), _) => {
             gix_trace::debug!(error_kind = ?err.kind(), "filesystem monitor daemon connection failed");
             return Err(err).or_raise(|| message("Could not connect to the filesystem monitor"));
         }
