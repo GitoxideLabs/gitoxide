@@ -24,6 +24,10 @@ pub struct Attributes {
     collection: gix_attributes::search::MetadataCollection,
     /// Where to read `.gitattributes` data from.
     source: attributes::Source,
+    /// Repository-relative `.gitattributes` paths read only from ID mappings in
+    /// [`attributes::Source::WorktreeThenIdMapping`] mode. Without a mapping, the file contributes
+    /// no attributes even if it still exists in the worktree.
+    index_only_paths: std::collections::BTreeSet<BString>,
 }
 
 /// State related to the exclusion of files, supporting static overrides and globals, along with a stack of dynamically read

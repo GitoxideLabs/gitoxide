@@ -76,7 +76,22 @@ impl Attributes {
             info_attributes,
             source,
             collection,
+            index_only_paths: Default::default(),
         }
+    }
+
+    /// Override the current attribute source with [`Source::WorktreeThenIdMapping`], except that the
+    /// supplied repository-relative `.gitattributes` `paths` are read only from ID mappings.
+    ///
+    /// Use this before an incremental checkout to honor local attributes and apply the target
+    /// contents of selected `.gitattributes` files, even before their worktree copies are updated.
+    pub fn use_worktree_except_for<'a>(&mut self, paths: impl IntoIterator<Item = &'a BStr>) {
+        self.source = Source::WorktreeThenIdMapping;
+        self.index_only_paths = paths
+            .into_iter()
+            .filter(|path| path.rsplit_str(b"/").next() == Some(b".gitattributes"))
+            .map(ToOwned::to_owned)
+            .collect();
     }
 }
 
@@ -101,8 +116,9 @@ impl Attributes {
         use gix_attributes::search::Attributes as Parse;
 
         let is_root = root == dir;
+        let attribute_path = || gix_path::join_bstr_unix_pathsep(rela_dir, ".gitattributes");
         let mut from_index = |buf: &mut Vec<u8>| -> std::io::Result<_> {
-            let path = gix_path::join_bstr_unix_pathsep(rela_dir, ".gitattributes");
+            let path = attribute_path();
             let Ok(idx) = id_mappings.binary_search_by(|t| t.0.as_bstr().cmp(path.as_ref())) else {
                 return Ok(None);
             };
@@ -122,6 +138,11 @@ impl Attributes {
         };
         let patterns = match self.source {
             Source::IdMapping => from_index(buf)?,
+            Source::WorktreeThenIdMapping
+                if !self.index_only_paths.is_empty() && self.index_only_paths.contains(attribute_path().as_ref()) =>
+            {
+                from_index(buf)?
+            }
             Source::IdMappingThenWorktree => match from_index(buf)? {
                 None => from_file(buf)?,
                 list => list,
