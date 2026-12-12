@@ -24,7 +24,12 @@ use crate::{
 };
 
 #[cfg(feature = "index")]
-pub(crate) type IndexStorage = gix_parallel::OwnShared<gix_fs::SharedFileSnapshotMut<gix_index::File>>;
+#[derive(Clone, Default)]
+pub(crate) struct IndexStorage {
+    // A snapshot loaded for status cannot satisfy a read that requires checksum verification.
+    pub(crate) snapshots: gix_parallel::OwnShared<[gix_fs::SharedFileSnapshotMut<gix_index::File>; 2]>,
+    pub(crate) for_status: bool,
+}
 /// A lazily loaded and auto-updated worktree index.
 #[cfg(feature = "index")]
 pub type Index = gix_fs::SharedFileSnapshot<gix_index::File>;

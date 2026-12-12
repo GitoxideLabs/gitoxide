@@ -52,19 +52,20 @@ where
     /// degrading performance for everyone who isn't order-dependent.
     #[doc(alias = "diff_index_to_workdir", alias = "git2")]
     pub fn into_iter(self, patterns: impl IntoIterator<Item = BString>) -> Result<Iter> {
+        let status_repository = self.status_repository();
+        let repo = status_repository.as_ref().unwrap_or(self.repo);
         let index = match self.index {
-            None => IndexPersistedOrInMemory::Persisted(self.repo.index_or_empty()?),
+            None => IndexPersistedOrInMemory::Persisted(repo.index_or_empty()?),
             Some(index) => index,
         };
-        let expanded = super::sparse::worktree_index(self.repo, &index)?;
+        let expanded = super::sparse::worktree_index(repo, &index)?;
         let expanded_for_worktree = expanded.is_some();
         let index = expanded.map_or(index, IndexPersistedOrInMemory::InMemory);
 
         let obtain_tree_id = || -> Result<Option<gix_hash::ObjectId>> {
             Ok(match self.head_tree {
                 Some(None) => Some(
-                    self.repo
-                        .head_tree_id_or_empty()
+                    repo.head_tree_id_or_empty()
                         .or_raise(|| message("Could not obtain the tree id pointed to by `HEAD`"))?
                         .into(),
                 ),
@@ -73,24 +74,16 @@ where
             })
         };
 
-        let stat_options = self.repo.stat_options()?;
+        let stat_options = repo.stat_options()?;
         let key = &crate::config::tree::gitoxide::Core::OPTIONAL_LOCKS;
         let optional_locks = key
-            .enrich_error(self.repo.config.resolved.boolean(key))
-            .with_lenient_default(self.repo.config.lenient_config)?
+            .enrich_error(repo.config.resolved.boolean(key))
+            .with_lenient_default(repo.config.lenient_config)?
             .unwrap_or(true)
             && !expanded_for_worktree;
-        let skip_hash = crate::config::tree::Index::SKIP_HASH
-            .enrich_error(
-                self.repo
-                    .config
-                    .resolved
-                    .boolean_filter(crate::config::tree::Index::SKIP_HASH, self.repo.filter_config_section()),
-            )
-            .with_lenient_default(self.repo.config.lenient_config)?
-            .unwrap_or_default();
+        let skip_hash = repo.index_skip_hash()?;
         let should_interrupt = self.should_interrupt;
-        let submodule = BuiltinSubmoduleStatus::new(self.repo.clone().into_sync(), self.submodules)?;
+        let submodule = BuiltinSubmoduleStatus::new(repo.clone().into_sync(), self.submodules)?;
         #[cfg(feature = "parallel")]
         {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -100,14 +93,14 @@ where
                 std::thread::Builder::new()
                     .name("gix::status::tree_index::producer".into())
                     .spawn(crate::trace::in_thread({
-                        let repo = self.repo.clone().into_sync();
+                        let sync_repo = repo.clone().into_sync();
                         let should_interrupt = should_interrupt.clone();
                         let stop_workers = Arc::clone(&stop_workers);
                         let tx = tx.clone();
                         let tree_index_renames = self.tree_index_renames;
                         let skip_if_unchanged = self.skip_tree_index_if_unchanged;
                         let index = index.clone();
-                        let crate::Pathspec { repo: _, stack, search } = self.repo.index_worktree_status_pathspec(
+                        let crate::Pathspec { repo: _, stack, search } = repo.index_worktree_status_pathspec(
                             &patterns,
                             &index,
                             self.index_worktree_options.dirwalk_options.as_ref(),
@@ -120,7 +113,7 @@ where
                                 tx.send(Event::TreeFinished(Err(cancelled("Interrupted").raise()))).ok();
                                 return;
                             }
-                            let repo = repo.to_thread_local();
+                            let repo = sync_repo.to_thread_local();
                             let mut pathspec = crate::Pathspec {
                                 repo: &repo,
                                 stack,
@@ -153,7 +146,7 @@ where
             std::thread::Builder::new()
                 .name("gix::status::index_worktree::producer".into())
                 .spawn(crate::trace::in_thread({
-                    let repo = self.repo.clone().into_sync();
+                    let repo = repo.clone().into_sync();
                     let options = self.index_worktree_options;
                     let should_interrupt = should_interrupt.clone();
                     let stop_workers = Arc::clone(&stop_workers);
@@ -213,7 +206,6 @@ where
             }
             let mut collect = Collect { items: Vec::new() };
 
-            let repo = self.repo;
             let options = self.index_worktree_options;
             let mut progress = self.progress;
             let patterns: Vec<BString> = patterns.into_iter().collect();
@@ -267,7 +259,7 @@ where
                 skip_hash,
                 stat_options,
                 optional_locks,
-                shared_repository_permissions: self.repo.config.shared_repository_permissions,
+                shared_repository_permissions: repo.config.shared_repository_permissions,
                 fsmonitor,
             };
             items.extend(

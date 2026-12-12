@@ -27,11 +27,11 @@ impl crate::Repository {
     /// # Ok(()) }
     /// ```
     pub fn open_index(&self) -> Result<gix_index::File> {
-        let (skip_hash, options) = self.index_options()?;
-        gix_index::File::at(self.index_path(), self.object_hash(), skip_hash, options)
+        let options = self.index_options()?;
+        gix_index::File::at(self.index_path(), self.object_hash(), self.index_skip_hash()?, options)
     }
 
-    fn index_options(&self) -> Result<(bool, gix_index::decode::Options)> {
+    fn index_options(&self) -> Result<gix_index::decode::Options> {
         let thread_limit = self
             .config
             .resolved
@@ -39,23 +39,22 @@ impl crate::Repository {
             .map(|value| crate::config::tree::Index::THREADS.try_into_index_threads(value))
             .transpose()
             .with_lenient_default(self.config.lenient_config)?;
-        let skip_hash = crate::config::tree::Index::SKIP_HASH
+        Ok(gix_index::decode::Options {
+            thread_limit,
+            min_extension_block_in_bytes_for_threading: 0,
+            expected_checksum: None,
+        })
+    }
+
+    pub(crate) fn index_skip_hash(&self) -> Result<bool> {
+        Ok(Index::SKIP_HASH
             .enrich_error(
                 self.config
                     .resolved
                     .boolean_filter(Index::SKIP_HASH, self.filter_config_section()),
             )
             .with_lenient_default(self.config.lenient_config)?
-            .unwrap_or_default();
-
-        Ok((
-            skip_hash,
-            gix_index::decode::Options {
-                thread_limit,
-                min_extension_block_in_bytes_for_threading: 0,
-                expected_checksum: None,
-            },
-        ))
+            .unwrap_or_default())
     }
 
     /// Return a shared worktree index which is updated automatically if the in-memory snapshot has become stale as the underlying file
@@ -118,8 +117,10 @@ impl crate::Repository {
     /// The index file is shared across all clones of this repository.
     pub fn try_index(&self) -> Result<Option<worktree::Index>> {
         let path = self.index_path();
-        self.index.recent_snapshot(&path, gix_fs::Symlinks::Follow, |file| {
-            let (skip_hash, options) = self.index_options()?;
+        let for_status = self.index.for_status;
+        self.index.snapshots[usize::from(for_status)].recent_snapshot(&path, gix_fs::Symlinks::Follow, |file| {
+            let options = self.index_options()?;
+            let skip_hash = for_status || self.index_skip_hash()?;
             gix_index::File::from_file(file, path.clone(), self.object_hash(), skip_hash, options).map(Some)
         })
     }

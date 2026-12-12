@@ -141,4 +141,8 @@ where
         self.tree_index_renames = renames;
         self
     }
+
+    pub(super) fn status_repository(&self) -> Option<crate::Repository> {
+        (self.index.is_none() && !self.repo.index.for_status).then(|| self.repo.for_status())
+    }
 }

@@ -48,6 +48,51 @@ mod into_iter {
 
     use crate::status::{repo, submodule_repo};
 
+    #[test]
+    fn status_reads_the_index_without_verifying_its_checksum() -> TestResult {
+        let (fixture, ()) = gix_testtools::scripted_fixture_read_only_with_post("make_status_repos.sh", 2, |state| {
+            if let gix_testtools::FixtureState::Uninitialized(path) = state {
+                let index_path = path.join("untracked-only/.git/index");
+                let mut bytes = std::fs::read(&index_path)?;
+                *bytes.last_mut().expect("the index has a checksum") ^= 1;
+                std::fs::write(index_path, bytes)?;
+            }
+            Ok(())
+        })?;
+        let repo = gix::open_opts(fixture.join("untracked-only"), gix::open::Options::isolated())?;
+        let mut paths = repo
+            .status(gix::progress::Discard)?
+            .into_iter(None)?
+            .map(|item| item.map(|item| item.location().to_string()))
+            .collect::<gix::Result<Vec<_>>>()?;
+        paths.sort();
+        assert_eq!(paths, ["new", "subdir/untracked"], "status decodes the index entries");
+        #[cfg(feature = "status-monitor")]
+        {
+            let mut synchronous_paths = repo
+                .status(gix::progress::Discard)?
+                .into_vec(None, &std::sync::atomic::AtomicBool::new(false))?
+                .into_iter()
+                .map(|item| item.location().to_string())
+                .collect::<Vec<_>>();
+            synchronous_paths.sort();
+            assert_eq!(
+                synchronous_paths, paths,
+                "both status entry points use the same index read policy"
+            );
+        }
+        assert!(!repo.is_dirty()?, "the checksum does not affect tracked-file status");
+        assert!(
+            repo.index().is_err(),
+            "the status snapshot cannot satisfy a verifying read"
+        );
+        assert!(
+            repo.open_index().is_err(),
+            "explicit verification still rejects the checksum"
+        );
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn status_does_not_write_to_the_worktree() -> TestResult {

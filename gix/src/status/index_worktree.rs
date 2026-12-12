@@ -279,6 +279,8 @@ pub struct BuiltinSubmoduleStatus {
     #[cfg(not(feature = "parallel"))]
     index_path: std::path::PathBuf,
     #[cfg(not(feature = "parallel"))]
+    index_for_status: bool,
+    #[cfg(not(feature = "parallel"))]
     namespace: Option<gix_ref::Namespace>,
     #[cfg(not(feature = "parallel"))]
     open_options: crate::open::Options,
@@ -297,6 +299,8 @@ impl Clone for BuiltinSubmoduleStatus {
             work_tree: self.work_tree.clone(),
             #[cfg(not(feature = "parallel"))]
             index_path: self.index_path.clone(),
+            #[cfg(not(feature = "parallel"))]
+            index_for_status: self.index_for_status,
             #[cfg(not(feature = "parallel"))]
             namespace: self.namespace.clone(),
             #[cfg(not(feature = "parallel"))]
@@ -358,6 +362,8 @@ mod submodule_status {
                 #[cfg(not(feature = "parallel"))]
                 index_path: local_repo.index_path.clone(),
                 #[cfg(not(feature = "parallel"))]
+                index_for_status: local_repo.index.for_status,
+                #[cfg(not(feature = "parallel"))]
                 namespace: local_repo.namespace().cloned(),
                 #[cfg(not(feature = "parallel"))]
                 open_options: local_repo.open_options().clone_with_trust(),
@@ -416,6 +422,7 @@ mod submodule_status {
                 // Preserve the captured worktree/index without requiring its checkout directory to still exist.
                 repo.work_tree.clone_from(&self.work_tree);
                 repo.index_path.clone_from(&self.index_path);
+                repo.index.for_status = self.index_for_status;
                 repo.refs.namespace.clone_from(&self.namespace);
             }
             let sm = if self
