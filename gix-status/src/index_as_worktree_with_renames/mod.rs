@@ -24,7 +24,8 @@ pub(super) mod function {
     use crate::{
         index_as_worktree::traits::{CompareBlobs, SubmoduleStatus},
         index_as_worktree_with_renames::{
-            Context, Entry, Options, Outcome, RewriteSource, VisitEntry, function::rewrite::ModificationOrDirwalkEntry,
+            Context, DirwalkContext, Entry, Options, Outcome, RewriteSource, VisitEntry,
+            function::rewrite::ModificationOrDirwalkEntry,
         },
     };
 
@@ -119,8 +120,18 @@ pub(super) mod function {
                             scope,
                             gix_trace::in_thread({
                                 let tx = tx.clone();
-                                let mut collect = dirwalk::Delegate { tx, interrupted };
-                                let dirwalk_ctx = ctx.dirwalk;
+                                let DirwalkContext {
+                                    git_dir_realpath,
+                                    current_dir,
+                                    ignore_case_index_lookup,
+                                    cached_listing,
+                                    observer,
+                                } = ctx.dirwalk;
+                                let mut collect = dirwalk::Delegate {
+                                    tx,
+                                    interrupted,
+                                    observer,
+                                };
                                 let objects = objects.clone();
                                 let mut excludes = excludes;
                                 let mut pathspec_attr_stack = ctx
@@ -130,7 +141,7 @@ pub(super) mod function {
                                     .then(|| ctx.resource_cache.attr_stack.clone());
                                 let mut pathspec = ctx.pathspec.clone();
                                 move || {
-                                    let lookup = dirwalk_ctx.ignore_case_index_lookup.map(|(lookup, mode)| {
+                                    let lookup = ignore_case_index_lookup.map(|(lookup, mode)| {
                                         if dirwalk_options.ignore_case
                                             && mode == gix_index::accelerate::Mode::Eager
                                             && !interrupted()
@@ -142,8 +153,8 @@ pub(super) mod function {
                                     gix_dir::walk(
                                         worktree,
                                         gix_dir::walk::Context {
-                                            git_dir_realpath: dirwalk_ctx.git_dir_realpath,
-                                            current_dir: dirwalk_ctx.current_dir,
+                                            git_dir_realpath,
+                                            current_dir,
                                             index,
                                             ignore_case_index_lookup: lookup,
                                             pathspec: &mut pathspec,
@@ -156,8 +167,7 @@ pub(super) mod function {
                                             excludes: excludes.as_mut(),
                                             objects: &objects,
                                             explicit_traversal_root: Some(worktree),
-                                            cached_listing: dirwalk_ctx
-                                                .cached_listing
+                                            cached_listing: cached_listing
                                                 .map(|cache| cache as &dyn gix_dir::walk::DirectoryCache),
                                         },
                                         dirwalk_options,
@@ -739,12 +749,13 @@ pub(super) mod function {
 
         use super::Event;
 
-        pub(super) struct Delegate<'index, T, U, Interrupt> {
+        pub(super) struct Delegate<'index, 'observer, T, U, Interrupt> {
             pub(super) tx: std::sync::mpsc::Sender<Event<'index, T, U>>,
             pub(super) interrupted: Interrupt,
+            pub(super) observer: Option<&'observer mut (dyn gix_dir::walk::Delegate + Send)>,
         }
 
-        impl<T, U, Interrupt: Fn() -> bool> gix_dir::walk::Delegate for Delegate<'_, T, U, Interrupt> {
+        impl<T, U, Interrupt: Fn() -> bool> gix_dir::walk::Delegate for Delegate<'_, '_, T, U, Interrupt> {
             fn should_interrupt(&self) -> bool {
                 (self.interrupted)()
             }
@@ -767,10 +778,6 @@ pub(super) mod function {
                 Ok(())
             }
 
-            fn can_recurse(&mut self, _entry: EntryRef<'_>, default: bool) -> bool {
-                default
-            }
-
             fn can_omit_ignored_directories(&self) -> bool {
                 true
             }
@@ -779,9 +786,18 @@ pub(super) mod function {
                 true
             }
 
+            fn can_recurse(&mut self, entry: EntryRef<'_>, default: bool) -> bool {
+                self.observer
+                    .as_mut()
+                    .map_or(default, |observer| observer.can_recurse(entry, default))
+            }
+
             fn emit(&mut self, entry: EntryRef<'_>, collapsed_directory_status: Option<Status>) -> Action {
                 // Status never shows untracked entries of untrackable type
                 if entry.disk_kind != Some(gix_dir::entry::Kind::Untrackable) {
+                    if let Some(observer) = self.observer.as_mut() {
+                        observer.emit(entry.clone(), collapsed_directory_status)?;
+                    }
                     let entry = entry.to_owned();
                     if self
                         .tx
