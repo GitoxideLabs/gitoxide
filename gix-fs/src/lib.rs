@@ -61,7 +61,7 @@
 //! assert_eq!(stack.current_relative(), Path::new("src/lib.rs"));
 //! assert_eq!(recorder.directories[0], Path::new(""));
 //! assert_eq!(recorder.paths, vec![PathBuf::from("src"), PathBuf::from("src/lib.rs")]);
-//! assert_eq!(gix_fs::current_dir(capabilities.precompose_unicode)?, std::env::current_dir()?);
+//! assert!(gix_fs::current_dir(capabilities.precompose_unicode)?.is_absolute());
 //! # Ok(()) }
 //! # #[cfg(not(feature = "unstable"))]
 //! # fn main() {}
@@ -160,16 +160,16 @@ pub use crate::walkdir::{WalkDir, walkdir_new, walkdir_sorted_new};
 ///
 pub mod dir;
 
-/// Like [`std::env::current_dir()`], but it will `precompose_unicode` if that value is true, if the current directory
-/// is valid unicode and if there are decomposed unicode codepoints.
+/// Return the current working directory. On Windows, resolve its on-disk spelling when possible,
+/// as Git for Windows does in `mingw_getcwd()`.
 ///
-/// Thus, it will turn `"a\u{308}"` into `ä` if `true`.
-/// Keeping it `false` will not alter the output.
-///
-/// Note that `precompose_unicode` most be set using the `core.precomposeUnicode` git configuration.
+/// Set `precompose_unicode` from `core.precomposeUnicode` to precompose valid Unicode paths,
+/// turning `"a\u{308}"` into `ä`.
 #[gix_macros::unstable(since = "2024-01-09")]
 pub fn current_dir(precompose_unicode: bool) -> std::io::Result<PathBuf> {
     let cwd = std::env::current_dir()?;
+    #[cfg(windows)]
+    let cwd = gix_path::realpath(&cwd).unwrap_or(cwd);
     Ok(if precompose_unicode {
         gix_utils::str::precompose_path(cwd.into()).into_owned()
     } else {
