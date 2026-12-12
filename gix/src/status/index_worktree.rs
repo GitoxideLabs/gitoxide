@@ -110,6 +110,7 @@ impl Repository {
             progress,
             should_interrupt,
             options,
+            false,
         )
         .map(|(out, _)| out)
     }
@@ -129,6 +130,7 @@ impl Repository {
         progress: &mut dyn gix_utils::progress::Progress,
         should_interrupt: impl Fn() -> bool + Sync,
         options: Options,
+        collect_untracked_cache: bool,
     ) -> Result<(
         gix_status::index_as_worktree_with_renames::Outcome,
         Option<super::fsmonitor::Refresh>,
@@ -155,12 +157,6 @@ impl Repository {
         let workdir = self
             .workdir()
             .ok_or_else(|| Error::from_error(message("A working tree is required to perform a directory walk")))?;
-        let attrs_and_excludes = self.attributes(
-            index,
-            crate::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
-            crate::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
-            None,
-        )?;
         let pathspec = self.index_worktree_status_pathspec(patterns, index, options.dirwalk_options.as_ref())?;
 
         let cwd = self.current_dir();
@@ -184,6 +180,17 @@ impl Repository {
         if let Some(monitor) = &mut fsmonitor {
             monitor.prepare_untracked_writeback();
         }
+        let mut untracked = if collect_untracked_cache && cached_listing.is_none() {
+            super::fsmonitor::untracked::Builder::new(self, index, options, pathspec.search.patterns().len() != 0)
+        } else {
+            None
+        };
+        let attrs_and_excludes = self.attributes(
+            index,
+            crate::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
+            crate::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
+            None,
+        )?;
         let resource_cache = crate::diff::resource_cache(
             self,
             gix_diff::blob::pipeline::Mode::ToGit,
@@ -211,6 +218,7 @@ impl Repository {
                     current_dir: cwd,
                     ignore_case_index_lookup: accelerate_lookup.as_ref(),
                     cached_listing: cached_listing.as_ref(),
+                    observer: untracked.as_mut().map(|builder| builder as &mut _),
                 },
             },
             should_interrupt,
@@ -228,12 +236,15 @@ impl Repository {
                 rewrites_tracked_only: options.rewrites_tracked_only,
             },
         )?;
-        if let Some(_walk) = &out.dirwalk {
+        if let Some(walk) = &out.dirwalk {
             gix_trace::debug!(
-                read_dir_calls = _walk.read_dir_calls,
-                cached_dir_listings = _walk.cached_dir_listings,
+                read_dir_calls = walk.read_dir_calls,
+                cached_dir_listings = walk.cached_dir_listings,
                 "status directory walk finished"
             );
+            if let Some(cache) = untracked.and_then(|builder| builder.finish(walk)) {
+                super::fsmonitor::Refresh::set_untracked(&mut fsmonitor, cache);
+            }
         }
         Ok((out, fsmonitor))
     }

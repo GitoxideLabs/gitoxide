@@ -136,12 +136,14 @@ impl Outcome {
             }
         }
 
-        if let Some(fsmonitor) = self.fsmonitor.take() {
-            fsmonitor.apply(&mut index);
+        let fresh_untracked = if let Some(fsmonitor) = self.fsmonitor.take() {
+            fsmonitor.apply(&mut index)
         } else {
             index.set_untracked(untracked);
-        }
-        if index.fs_monitor().is_none()
+            false
+        };
+        if !fresh_untracked
+            && index.fs_monitor().is_none()
             && let Some(mut cache) = index.set_untracked(None)
         {
             cache.invalidate_racy(index.timestamp());

@@ -8,6 +8,27 @@ use crate::{
 };
 
 impl UntrackedCache {
+    /// Assemble a cache from a worktree identity, its global exclude files and its directory listings.
+    ///
+    /// Directories must be in depth-first order, starting with the root. Sub-directory indices
+    /// must point to their children in name order.
+    pub fn new(
+        identifier: BString,
+        info_exclude: Option<OidStat>,
+        excludes_file: Option<OidStat>,
+        dir_flags: u32,
+        directories: Vec<Directory>,
+    ) -> Self {
+        Self {
+            identifier,
+            info_exclude,
+            excludes_file,
+            exclude_filename_per_dir: ".gitignore".into(),
+            dir_flags,
+            directories,
+        }
+    }
+
     pub(crate) fn invalidate_index_path(&mut self, path: &BStr) {
         if self.directories.is_empty() {
             return;
@@ -297,7 +318,7 @@ fn write_oid(out: &mut Vec<u8>, id: Option<ObjectId>, object_hash: gix_hash::Kin
 }
 
 /// A structure to track filesystem stat information along with an object id, linking a worktree file with what's in our ODB.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OidStat {
     /// The file system stat information
     pub stat: entry::Stat,

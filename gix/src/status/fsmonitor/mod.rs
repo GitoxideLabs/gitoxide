@@ -12,17 +12,32 @@ use gix_index::{entry::Flags, extension::fs_monitor::Token};
 
 mod daemon;
 mod hook;
-mod untracked;
+pub(super) mod untracked;
 
 pub(super) struct Refresh {
     token: Option<Token>,
     pub(super) valid: Vec<AtomicBool>,
     untracked: Option<gix_index::extension::UntrackedCache>,
     use_untracked: bool,
+    fresh_untracked: bool,
     pub(super) changed: AtomicBool,
 }
 
 impl Refresh {
+    pub(super) fn set_untracked(refresh: &mut Option<Self>, cache: gix_index::extension::UntrackedCache) {
+        let refresh = refresh.get_or_insert_with(|| Self {
+            token: None,
+            valid: Vec::new(),
+            untracked: None,
+            use_untracked: false,
+            fresh_untracked: true,
+            changed: AtomicBool::new(false),
+        });
+        refresh.untracked = Some(cache);
+        refresh.fresh_untracked = true;
+        *refresh.changed.get_mut() = true;
+    }
+
     pub(super) fn has_changes(&self) -> bool {
         self.changed.load(Ordering::Relaxed)
     }
@@ -35,12 +50,13 @@ impl Refresh {
         })
     }
 
-    pub(super) fn apply(self, index: &mut gix_index::State) {
+    pub(super) fn apply(self, index: &mut gix_index::State) -> bool {
         for (entry, valid) in index.entries_mut().iter_mut().zip(self.valid) {
             entry.flags.set(Flags::FSMONITOR_VALID, valid.into_inner());
         }
         index.set_fs_monitor_token(self.token);
         index.set_untracked(self.untracked);
+        self.fresh_untracked
     }
 
     pub(super) fn prepare_untracked_writeback(&mut self) {
@@ -91,6 +107,7 @@ pub(super) fn refresh<'a>(
             valid: (0..index.entries().len()).map(|_| AtomicBool::new(false)).collect(),
             untracked,
             use_untracked: false,
+            fresh_untracked: false,
             changed: AtomicBool::new(changed || index.fs_monitor().is_some()),
         }));
     }
@@ -204,6 +221,7 @@ pub(super) fn refresh<'a>(
         valid: valid.into_iter().map(AtomicBool::new).collect(),
         untracked,
         use_untracked,
+        fresh_untracked: false,
         changed: AtomicBool::new(changed),
     }))
 }

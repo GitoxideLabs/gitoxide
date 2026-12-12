@@ -171,6 +171,7 @@ where
                             &mut progress,
                             || stop_workers.load(Ordering::Relaxed) || caller_interrupted(should_interrupt.as_deref()),
                             options,
+                            optional_locks,
                         );
                         let result = out.map(|(index_worktree, fsmonitor)| {
                             Box::new(Outcome {
@@ -250,6 +251,7 @@ where
                 &mut progress,
                 interrupted,
                 options,
+                optional_locks,
             );
             let (out, fsmonitor) = check_serial_cancellation(out, interrupted)?;
             let mut iter = Iter {

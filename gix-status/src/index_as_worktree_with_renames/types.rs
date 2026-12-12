@@ -344,6 +344,8 @@ pub struct DirwalkContext<'a> {
     pub ignore_case_index_lookup: Option<&'a gix_index::AccelerateLookup<'a>>,
     /// Directory listings known to be unchanged, subject to [`gix_dir::walk::CachedListing`]'s contract.
     pub cached_listing: Option<&'a gix_dir::walk::CachedListing>,
+    /// Observe directories and entries during traversal. Status retains its normal collector.
+    pub observer: Option<&'a mut (dyn gix_dir::walk::Delegate + Send)>,
 }
 
 /// Observe the status of an entry by comparing an index entry to the worktree, along

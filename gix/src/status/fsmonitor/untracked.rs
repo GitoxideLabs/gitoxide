@@ -1,4 +1,10 @@
-use std::{path::Path, sync::atomic::Ordering};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{ErrorKind, Read},
+    path::{Path, PathBuf},
+    sync::atomic::Ordering,
+};
 
 #[cfg(windows)]
 use crate::error::ResultExt;
@@ -6,13 +12,39 @@ use crate::error::{ErrorExt, bail, message};
 use crate::{
     Repository, Result,
     bstr::{BStr, BString, ByteSlice},
-    config::tree::gitoxide,
+    config::tree::{Core, gitoxide},
 };
 use gix_dir::{
-    entry::Kind,
-    walk::{CachedDirectory, CachedEntryKind, CachedListing, EmissionMode},
+    EntryRef,
+    entry::{Kind, Status},
+    walk::{Action, CachedDirectory, CachedEntryKind, CachedListing, Delegate, EmissionMode, ForDeletionMode},
 };
-use gix_index::{entry::Stat, extension::UntrackedCache, fs::Metadata};
+use gix_index::{
+    entry::{Flags, Stat},
+    extension::{
+        UntrackedCache,
+        untracked_cache::{Directory, OidStat},
+    },
+    fs::Metadata,
+};
+
+fn git_dir_flags(index: &gix_index::State, options: gix_dir::walk::Options<'_>, has_pathspec: bool) -> Option<u32> {
+    (!index.is_sparse()
+        && !has_pathspec
+        && !options.recurse_repositories
+        && options.emit_ignored.is_none()
+        && !options.emit_tracked
+        && !options.emit_pruned
+        && !options.emit_empty_directories
+        && options.emit_collapsed.is_none()
+        && options.for_deletion.is_none()
+        && !options.symlinks_to_directories_are_ignored_like_directories)
+        .then_some(if options.emit_untracked == EmissionMode::CollapseDirectory {
+            6
+        } else {
+            0
+        })
+}
 
 impl super::Refresh {
     pub(in crate::status) fn cached_listing<'index>(
@@ -41,23 +73,7 @@ impl super::Refresh {
         let Some(dirwalk) = options.dirwalk_options.map(gix_dir::walk::Options::from) else {
             return Ok(None);
         };
-        let flags = if dirwalk.emit_untracked == EmissionMode::CollapseDirectory {
-            6
-        } else {
-            0
-        };
-        if index.is_sparse()
-            || cache.dir_flags() != flags
-            || has_pathspec
-            || dirwalk.recurse_repositories
-            || dirwalk.emit_ignored.is_some()
-            || dirwalk.emit_tracked
-            || dirwalk.emit_pruned
-            || dirwalk.emit_empty_directories
-            || dirwalk.emit_collapsed.is_some()
-            || dirwalk.for_deletion.is_some()
-            || dirwalk.symlinks_to_directories_are_ignored_like_directories
-        {
+        if git_dir_flags(index, dirwalk, has_pathspec) != Some(cache.dir_flags()) {
             gix_trace::debug!("untracked cache options differ from Git's cached walk");
             return Ok(None);
         }
@@ -147,36 +163,7 @@ fn listing<'index>(
             Ok::<_, crate::Error>(options)
         })
         .transpose()?;
-    let root = crate::path::realpath_opts(
-        repo.workdir().expect("status has a worktree"),
-        repo.current_dir(),
-        crate::path::realpath::MAX_SYMLINKS,
-    )?;
-    // Git for Windows resolves worktree aliases through a file handle, including short DOS paths.
-    #[cfg(windows)]
-    let root = root.canonicalize().or_error()?;
-    let system = match std::env::consts::OS {
-        "linux" | "android" => "Linux",
-        "macos" | "ios" | "tvos" | "watchos" | "visionos" => "Darwin",
-        "windows" => "Windows",
-        "freebsd" => "FreeBSD",
-        "openbsd" => "OpenBSD",
-        "netbsd" => "NetBSD",
-        "dragonfly" => "DragonFly",
-        "solaris" | "illumos" => "SunOS",
-        _ => bail!(message("unsupported untracked cache system identity")),
-    };
-    let mut identifier: BString = "Location ".into();
-    let root_bytes = crate::path::to_unix_separators_on_windows(crate::path::into_bstr(root.clone())?);
-    #[cfg(windows)]
-    let root_bytes: BString = if let Some(unc) = root_bytes.strip_prefix(b"//?/UNC/") {
-        [b"//".as_slice(), unc].concat().into()
-    } else {
-        root_bytes.strip_prefix(b"//?/").unwrap_or(&root_bytes).into()
-    };
-    identifier.extend_from_slice(&root_bytes);
-    identifier.extend_from_slice(b", system ");
-    identifier.extend_from_slice(system.as_bytes());
+    let (root, identifier) = cache_identity(repo)?;
     if cache.identifier().split(|byte| *byte == 0).next() != Some(identifier.as_slice())
         || cache.exclude_filename_per_dir() != ".gitignore"
     {
@@ -381,6 +368,40 @@ fn listing<'index>(
     Ok(Some(out))
 }
 
+fn cache_identity(repo: &Repository) -> Result<(PathBuf, BString)> {
+    let root = crate::path::realpath_opts(
+        repo.workdir().expect("status has a worktree"),
+        repo.current_dir(),
+        crate::path::realpath::MAX_SYMLINKS,
+    )?;
+    // Git for Windows resolves worktree aliases through a file handle, including short DOS paths.
+    #[cfg(windows)]
+    let root = root.canonicalize().or_error()?;
+    let system = match std::env::consts::OS {
+        "linux" | "android" => "Linux",
+        "macos" | "ios" | "tvos" | "watchos" | "visionos" => "Darwin",
+        "windows" => "Windows",
+        "freebsd" => "FreeBSD",
+        "openbsd" => "OpenBSD",
+        "netbsd" => "NetBSD",
+        "dragonfly" => "DragonFly",
+        "solaris" | "illumos" => "SunOS",
+        _ => bail!(message("unsupported untracked cache system identity")),
+    };
+    let mut identifier: BString = "Location ".into();
+    let root_bytes = crate::path::to_unix_separators_on_windows(crate::path::into_bstr(root.clone())?);
+    #[cfg(windows)]
+    let root_bytes: BString = if let Some(unc) = root_bytes.strip_prefix(b"//?/UNC/") {
+        [b"//".as_slice(), unc].concat().into()
+    } else {
+        root_bytes.strip_prefix(b"//?/").unwrap_or(&root_bytes).into()
+    };
+    identifier.extend_from_slice(&root_bytes);
+    identifier.extend_from_slice(b", system ");
+    identifier.extend_from_slice(system.as_bytes());
+    Ok((root, identifier))
+}
+
 fn component(name: &BStr) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(&b'/') && !name.contains(&b'\\')
 }
@@ -422,4 +443,280 @@ fn validate_ignore(
     }
     // Incompatible parser settings skip reuse without invalidating Git's unchanged cache.
     Ok(!support_precious || gix_ignore::parse(&bytes, true).eq(gix_ignore::parse(&bytes, false)))
+}
+
+/// Collect Git-compatible listings from a complete directory walk.
+pub(in crate::status) struct Builder {
+    root: PathBuf,
+    identifier: BString,
+    info_exclude: PathBuf,
+    excludes_file: Option<PathBuf>,
+    info_snapshot: Option<OidStat>,
+    global_snapshot: Option<OidStat>,
+    object_hash: gix_hash::Kind,
+    support_precious: bool,
+    flags: u32,
+    directories: BTreeMap<BString, ObservedDirectory>,
+}
+
+struct ObservedDirectory {
+    stat: Option<Stat>,
+    ignore: Option<OidStat>,
+    untracked: Vec<BString>,
+}
+
+impl Builder {
+    pub(in crate::status) fn new(
+        repo: &Repository,
+        index: &gix_index::State,
+        options: crate::status::index_worktree::Options,
+        has_pathspec: bool,
+    ) -> Option<Self> {
+        let config = &repo.config.resolved;
+        let trusted = repo.filter_config_section();
+        if config.boolean_filter(Core::UNTRACKED_CACHE, trusted).ok() != Some(Some(true))
+            || config
+                .boolean_filter(gitoxide::Core::DISABLE_UNTRACKED_CACHE, trusted)
+                .ok()
+                == Some(Some(true))
+        {
+            return None;
+        }
+        let dirwalk = options.dirwalk_options?;
+        let flags = git_dir_flags(
+            index,
+            dirwalk.into(),
+            has_pathspec || dirwalk.empty_patterns_match_prefix,
+        )?;
+        if index.untracked().is_some_and(|cache| cache.dir_flags() != flags) {
+            return None;
+        }
+        // A missing sparse-checkout ignore file may be read from the index by the walk.
+        if index
+            .entries()
+            .iter()
+            .any(|entry| entry.flags.contains(Flags::SKIP_WORKTREE) && split_path(entry.path(index)).1 == ".gitignore")
+        {
+            return None;
+        }
+        let (root, mut identifier) = cache_identity(repo).ok()?;
+        identifier.push(0);
+        let info_exclude = repo.current_dir().join(repo.common_dir()).join("info/exclude");
+        let excludes_file = repo.config.excludes_file(Some(repo.current_dir()), &mut |_| {}).ok()?;
+        let object_hash = repo.object_hash();
+        let support_precious = repo.config.ignore_pattern_parser().ok()?.support_precious;
+        let info_snapshot = ignore_snapshot(&info_exclude, object_hash, support_precious, true)?;
+        let global_snapshot = match excludes_file.as_deref() {
+            Some(path) => ignore_snapshot(path, object_hash, support_precious, true)?,
+            None => None,
+        };
+        Some(Self {
+            root,
+            identifier,
+            info_exclude,
+            excludes_file,
+            info_snapshot,
+            global_snapshot,
+            object_hash,
+            support_precious,
+            flags,
+            directories: BTreeMap::new(),
+        })
+    }
+
+    pub(in crate::status) fn finish(self, walk: &gix_dir::walk::Outcome) -> Option<UntrackedCache> {
+        if walk.read_dir_errors != 0 || walk.cached_dir_listings != 0 {
+            return None;
+        }
+        if ignore_snapshot(&self.info_exclude, self.object_hash, self.support_precious, true)? != self.info_snapshot
+            || match self.excludes_file.as_deref() {
+                Some(path) => {
+                    ignore_snapshot(path, self.object_hash, self.support_precious, true)? != self.global_snapshot
+                }
+                None => false,
+            }
+        {
+            return None;
+        }
+
+        let mut observed: Vec<_> = self.directories.into_iter().collect();
+        observed.sort_unstable_by(|(left, _), (right, _)| left.split_str(b"/").cmp(right.split_str(b"/")));
+        let mut offsets = BTreeMap::<BString, usize>::new();
+        let mut directories = Vec::<Directory>::with_capacity(observed.len());
+        for (path, mut directory) in observed {
+            let disk_path = self.root.join(gix_path::from_bstr(path.as_bstr()).ok()?);
+            if ignore_snapshot(
+                &disk_path.join(".gitignore"),
+                self.object_hash,
+                self.support_precious,
+                false,
+            )? != directory.ignore
+            {
+                return None;
+            }
+            if directory.stat != directory_stat(&disk_path) {
+                directory.stat = None;
+            }
+            if directory.stat.is_none() {
+                directory.untracked.clear();
+            } else {
+                directory.untracked.sort_unstable();
+            }
+            let position = directories.len();
+            if !path.is_empty() {
+                let parent = *offsets.get(split_path(path.as_bstr()).0)?;
+                directories.get_mut(parent)?.sub_directories.push(position);
+            }
+            directories.push(Directory {
+                name: split_path(path.as_bstr()).1.to_owned(),
+                untracked_entries: directory.untracked,
+                sub_directories: Vec::new(),
+                stat: directory.stat,
+                exclude_file_oid: directory.ignore.map(|ignore| ignore.id),
+                check_only: false,
+            });
+            offsets.insert(path, position);
+        }
+        directories.iter().any(|directory| directory.stat.is_some()).then(|| {
+            UntrackedCache::new(
+                self.identifier,
+                self.info_snapshot,
+                self.global_snapshot,
+                self.flags,
+                directories,
+            )
+        })
+    }
+}
+
+impl Delegate for Builder {
+    fn should_interrupt(&self) -> bool {
+        false
+    }
+
+    fn can_recurse(
+        &mut self,
+        entry: EntryRef<'_>,
+        for_deletion: Option<ForDeletionMode>,
+        worktree_root_is_repository: bool,
+    ) -> bool {
+        let recurse = entry.status.can_recurse(
+            entry.disk_kind,
+            entry.pathspec_match,
+            for_deletion,
+            worktree_root_is_repository,
+        );
+        let path = entry.rela_path.as_ref();
+        let (parent, name) = split_path(path);
+        if name.eq_ignore_ascii_case(b".git") || path.is_empty() && !recurse {
+            return recurse;
+        }
+        if !path.is_empty() {
+            let Some(parent) = self.directories.get_mut(parent) else {
+                return recurse;
+            };
+            // shortcut: leave parents of collapsed or opaque subtrees uncached, until their check-only listings can be recorded.
+            if !recurse
+                || entry.disk_kind != Some(Kind::Directory)
+                || !(entry.status == Status::Tracked && entry.index_kind == Some(Kind::Directory) || self.flags == 0)
+                || !component(name)
+                || !name.is_ascii()
+            {
+                parent.stat = None;
+                return recurse;
+            }
+        }
+        let snapshot = gix_path::from_bstr(path).ok().and_then(|path| {
+            let dir = self.root.join(path);
+            let stat = directory_stat(&dir)?;
+            let exclude = ignore_snapshot(&dir.join(".gitignore"), self.object_hash, self.support_precious, false)?;
+            Some((stat, exclude))
+        });
+        if let Some((stat, ignore)) = snapshot {
+            self.directories.insert(
+                path.to_owned(),
+                ObservedDirectory {
+                    stat: Some(stat),
+                    ignore,
+                    untracked: Vec::new(),
+                },
+            );
+        } else if let Some(parent) = self.directories.get_mut(parent) {
+            parent.stat = None;
+        }
+        recurse
+    }
+
+    fn emit(&mut self, entry: EntryRef<'_>, _collapsed_directory_status: Option<Status>) -> Action {
+        if entry.status == Status::Untracked {
+            let (parent, name) = split_path(entry.rela_path.as_ref());
+            if let Some(directory) = self.directories.get_mut(parent) {
+                if matches!(entry.disk_kind, Some(Kind::File | Kind::Symlink)) && component(name) && name.is_ascii() {
+                    directory.untracked.push(name.to_owned());
+                } else {
+                    directory.stat = None;
+                }
+            }
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+}
+
+fn split_path(path: &BStr) -> (&BStr, &BStr) {
+    path.rfind_byte(b'/').map_or_else(
+        || ("".into(), path),
+        |slash| (path[..slash].as_bstr(), path[slash + 1..].as_bstr()),
+    )
+}
+
+fn directory_stat(dir: &Path) -> Option<Stat> {
+    let metadata = Metadata::from_path_no_follow(dir).ok()?;
+    metadata.is_dir().then(|| Stat::from_fs(&metadata).ok()).flatten()
+}
+
+fn ignore_snapshot(
+    path: &Path,
+    hash: gix_hash::Kind,
+    support_precious: bool,
+    follow_symlinks: bool,
+) -> Option<Option<OidStat>> {
+    let metadata = match if follow_symlinks {
+        path.metadata()
+    } else {
+        path.symlink_metadata()
+    } {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Some(None),
+        Err(_) => return None,
+    };
+    if !follow_symlinks && metadata.is_symlink() {
+        return Some(None);
+    }
+    if !metadata.is_file() {
+        return None;
+    }
+    let file = if follow_symlinks {
+        File::open(path).ok()?
+    } else {
+        match gix_fs::open_read_only_no_follow(path).ok()? {
+            gix_fs::FileOrSymlink::File(file) => file,
+            gix_fs::FileOrSymlink::Symlink => return Some(None),
+        }
+    };
+    let stat = Stat::from_fs(&Metadata::from_file(&file).ok()?).ok()?;
+    let mut bytes = Vec::new();
+    file.take(metadata.len().saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 != metadata.len()
+        || support_precious && !gix_ignore::parse(&bytes, true).eq(gix_ignore::parse(&bytes, false))
+    {
+        return None;
+    }
+    // Git adds a newline before hashing a non-empty ignore file it reads from disk.
+    if !bytes.is_empty() {
+        bytes.push(b'\n');
+    }
+    let id = gix_object::compute_hash(hash, gix_object::Kind::Blob, &bytes).ok()?;
+    Some(Some(OidStat { stat, id }))
 }
