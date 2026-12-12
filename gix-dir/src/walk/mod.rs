@@ -155,8 +155,8 @@ pub enum ForDeletionMode {
     ///
     /// The caller must allow removal of everything inside these directories, including nested repositories,
     /// precious paths and special files. Tracked paths and registered worktrees remain protected, as do the
-    /// active Git directory and the current directory. Only used when collapsing ignored directories and
-    /// no emission of their collapsed entries was requested.
+    /// active Git directory, the current directory, and caller-supplied protected paths. Only used when
+    /// collapsing ignored directories and no emission of their collapsed entries was requested.
     OpaqueIgnoredDirectories,
 }
 
@@ -212,6 +212,7 @@ pub struct Options<'a> {
     /// Set [`Self::ignored_for_deletion`] when removing ignored entries.
     /// Supply [`Self::worktree_relative_worktree_dirs`] to protect other checkouts of the same repository
     /// nested within the worktree, including those inside opaque repositories.
+    /// Supply [`Self::protected_paths`] for other files or directories that must survive deletion.
     ///
     /// Directory-open and iteration errors abort deletion walks, including errors caused by disappearing paths.
     /// Other walks skip the unreadable directory, report the failure through tracing and
@@ -299,6 +300,10 @@ pub struct Options<'a> {
     /// They will automatically be detected as 'tracked', but without providing index information (as there is no actual index entry).
     /// Use resolved relative paths with the unicode composition configured by [`Self::precompose_unicode`].
     pub worktree_relative_worktree_dirs: Option<&'a BTreeSet<BString>>,
+    /// Existing worktree-relative paths to prune in deletion walks. Their ancestors cannot be
+    /// emitted as opaque or collapsed deletion candidates.
+    /// Use resolved slash-separated paths without a trailing slash, with the composition set by [`Self::precompose_unicode`].
+    pub protected_paths: Option<&'a BTreeSet<BString>>,
 }
 
 /// All information that is required to perform a dirwalk, and classify paths properly.

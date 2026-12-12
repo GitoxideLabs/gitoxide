@@ -1,4 +1,6 @@
-use crate::error::{ResultExt, message};
+use std::{collections::BTreeSet, io, path::Path};
+
+use crate::error::{ErrorExt, ResultExt, message};
 use crate::{
     Error, Pathspec, Repository, Result,
     bstr::{BStr, BString},
@@ -23,7 +25,8 @@ impl Repository {
     /// flag set.
     ///
     /// Walks for deletion mark other checkouts of this repository that are nested within the walk's worktree
-    /// as `tracked` so they are not offered for removal. Ordinary walks do not give them special treatment.
+    /// as `tracked` so they are not offered for removal. The active index and its lock are also protected
+    /// if they are within the worktree. Ordinary walks do not give these paths special treatment.
     ///
     /// See [`gix_dir::walk::delegate::Collect`] for a delegate that collects all seen entries.
     pub fn dirwalk(
@@ -110,7 +113,8 @@ impl Repository {
         let accelerate_lookup = fs_caps.ignore_case.then(|| index.prepare_icase_backing());
         let mut opts = gix_dir::walk::Options::from(options);
         opts.preserve_pathspec_exclusions = pathspec.search.matches_exclusions_as_results();
-        let mut protected_worktrees = std::collections::BTreeSet::new();
+        let mut protected_worktrees = BTreeSet::new();
+        let protected_paths;
         if opts.for_deletion.is_some() {
             let checkouts = self
                 .checkout_paths_including_main()
@@ -129,19 +133,16 @@ impl Repository {
                         result.or_raise(|| gix_error::message!("Could not resolve the worktree at {checkout:?}"))?
                     }
                 };
-                if let Ok(relative) = real_checkout.strip_prefix(&real_workdir)
-                    && !relative.as_os_str().is_empty()
-                {
-                    let relative = if opts.precompose_unicode {
-                        gix_utils::str::precompose_path(relative.into())
-                    } else {
-                        relative.into()
-                    };
-                    protected_worktrees
-                        .insert(gix_path::to_unix_separators_on_windows(gix_path::into_bstr(relative)?).into_owned());
-                }
+                add_protected_path(
+                    &mut protected_worktrees,
+                    &real_workdir,
+                    &real_checkout,
+                    opts.precompose_unicode,
+                )?;
             }
             opts.worktree_relative_worktree_dirs = (!protected_worktrees.is_empty()).then_some(&protected_worktrees);
+            protected_paths = self.protected_index_paths(&real_workdir, &git_dir_realpath, opts.precompose_unicode)?;
+            opts.protected_paths = (!protected_paths.is_empty()).then_some(&protected_paths);
         }
         let (outcome, traversal_root) = gix_dir::walk(
             workdir,
@@ -174,6 +175,53 @@ impl Repository {
         })
     }
 
+    fn protected_index_paths(
+        &self,
+        real_workdir: &Path,
+        git_dir: &Path,
+        precompose_unicode: bool,
+    ) -> Result<BTreeSet<BString>> {
+        let index = self.index_path();
+        // `gix_index::File::write()` can lock and replace the configured symlink, while `Repository::discard()`
+        // locks and updates its target. Preserve both lockfiles during cleanup even though these writers
+        // don't contend for the same lock when the index is a symlink.
+        let lock = gix_lock::acquire::lock_path(&index);
+        let resource = gix_lock::acquire::resolve_symlink(&index);
+        let target_lock = (resource != index).then(|| gix_lock::acquire::lock_path(&resource));
+        let mut paths = BTreeSet::new();
+        let real_git_dir = git_dir.canonicalize().ok();
+        let mut protect = |path: &Path| {
+            // Deletion walks already protect the Git directory and everything in it.
+            if real_git_dir.as_ref().is_some_and(|git_dir| path.starts_with(git_dir)) {
+                return Ok(());
+            }
+            add_protected_path(&mut paths, real_workdir, path, precompose_unicode)
+        };
+        for path in [&index, &lock].into_iter().chain(target_lock.as_ref()) {
+            let real_path = match path.canonicalize() {
+                Ok(path) => path,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.and_raise(gix_error::message!("Could not resolve index path {path:?}"))),
+            };
+            protect(&real_path)?;
+            // Removing a link in the configured path would make the index inaccessible even if its target remains.
+            gix_path::realpath_opts_visit_symlinks(
+                path,
+                self.current_dir(),
+                gix_path::realpath::MAX_SYMLINKS,
+                |link| {
+                    let parent = link.parent().expect("a symlink has a parent directory");
+                    let parent = parent.canonicalize().or_raise(|| {
+                        gix_error::message!("Could not resolve the parent of index path symlink {link:?}")
+                    })?;
+                    let link = parent.join(link.file_name().expect("a symlink has a name"));
+                    protect(&link)
+                },
+            )?;
+        }
+        Ok(paths)
+    }
+
     /// Create an iterator over a running traversal, which stops if the iterator is dropped.
     /// The walk stops with a cancellation error when `should_interrupt` returns `true`.
     /// Pass `|| false` to run without caller cancellation.
@@ -194,4 +242,23 @@ impl Repository {
             options,
         )
     }
+}
+
+fn add_protected_path(
+    paths: &mut BTreeSet<BString>,
+    workdir: &Path,
+    path: &Path,
+    precompose_unicode: bool,
+) -> Result<()> {
+    if let Ok(relative) = path.strip_prefix(workdir)
+        && !relative.as_os_str().is_empty()
+    {
+        let relative = if precompose_unicode {
+            gix_utils::str::precompose_path(relative.into())
+        } else {
+            relative.into()
+        };
+        paths.insert(gix_path::to_unix_separators_on_windows(gix_path::into_bstr(relative)?).into_owned());
+    }
+    Ok(())
 }

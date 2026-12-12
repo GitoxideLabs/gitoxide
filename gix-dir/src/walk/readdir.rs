@@ -266,7 +266,7 @@ pub(super) fn inspect_opaque_directory(
     if opts.for_deletion.is_some()
         && info.disk_kind.is_some_and(|kind| kind.is_dir())
         && matches!(info.status, Status::Ignored(_) | Status::Untracked)
-        && opts.contains_linked_worktree(relative_path.as_bstr())
+        && opts.contains_protected_path(&ctx.relative_path_for_protection(path, relative_path.as_bstr(), opts)?)
     {
         info.status = Status::Pruned;
         return Ok(Some(info));
@@ -638,18 +638,29 @@ impl Options<'_> {
     }
 
     pub(super) fn is_linked_worktree(&self, path: &BStr) -> bool {
-        self.worktree_relative_worktree_dirs.is_some_and(|worktrees| {
-            if self.ignore_case {
-                worktrees.iter().any(|registered| registered.eq_ignore_ascii_case(path))
-            } else {
-                worktrees.contains(path)
-            }
-        })
+        self.worktree_relative_worktree_dirs
+            .is_some_and(|worktrees| self.path_set_contains(worktrees, path))
     }
 
-    pub(super) fn contains_linked_worktree(&self, directory: &BStr) -> bool {
-        self.worktree_relative_worktree_dirs.is_some_and(|worktrees| {
-            worktrees.iter().any(|path| {
+    pub(super) fn is_protected_path(&self, path: &BStr) -> bool {
+        self.protected_paths
+            .is_some_and(|paths| self.path_set_contains(paths, path))
+    }
+
+    fn path_set_contains(&self, paths: &std::collections::BTreeSet<BString>, path: &BStr) -> bool {
+        if self.ignore_case {
+            paths.iter().any(|p| p.eq_ignore_ascii_case(path))
+        } else {
+            paths.contains(path)
+        }
+    }
+
+    pub(super) fn contains_protected_path(&self, directory: &BStr) -> bool {
+        [self.worktree_relative_worktree_dirs, self.protected_paths]
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|path| {
                 path.get(directory.len()) == Some(&b'/')
                     && if self.ignore_case {
                         path[..directory.len()].eq_ignore_ascii_case(directory)
@@ -657,7 +668,6 @@ impl Options<'_> {
                         path.starts_with(directory)
                     }
             })
-        })
     }
 
     pub(super) fn hide_empty_ignored_directories(&self) -> bool {

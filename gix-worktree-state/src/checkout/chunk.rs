@@ -83,7 +83,7 @@ pub struct Context<Find: Clone> {
 pub struct Options {
     pub fs: gix_fs::Capabilities,
     pub destination_is_initially_empty: bool,
-    pub overwrite_existing: bool,
+    pub overwrite: entry::Overwrite,
     pub keep_going: bool,
     pub filter_process_delay: gix_filter::driver::apply::Delay,
     /// Retry symlinks whose target type cannot yet be determined on Windows.
@@ -95,7 +95,7 @@ impl From<&checkout::Options> for Options {
         Options {
             fs: opts.fs,
             destination_is_initially_empty: opts.destination_is_initially_empty,
-            overwrite_existing: opts.overwrite_existing,
+            overwrite: opts.overwrite_existing.into(),
             keep_going: opts.keep_going,
             filter_process_delay: opts.filter_process_delay,
             delay_symlinks: true,
@@ -170,7 +170,7 @@ where
 {
     let Options {
         destination_is_initially_empty,
-        overwrite_existing,
+        overwrite,
         keep_going,
         ..
     } = ctx.options;
@@ -214,7 +214,7 @@ where
                 let (file, executable_bit_change) = match entry::open_file(
                     &std::mem::take(&mut delayed.validated_file_path), // mark it as seen, relevant for `unprocessed_paths`
                     destination_is_initially_empty,
-                    overwrite_existing,
+                    overwrite,
                     delayed.fs_supports_executable_bit,
                     delayed.entry.mode,
                 ) {

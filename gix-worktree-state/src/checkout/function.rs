@@ -1,3 +1,6 @@
+use std::collections::BTreeSet;
+
+use bstr::BStr;
 use gix_error::Result;
 
 use gix_error::{ResultExt, message};
@@ -33,8 +36,35 @@ pub fn checkout<Find>(
 where
     Find: gix_object::Find + Send + Clone,
 {
+    checkout_with_selection(index, dir, objects, files, bytes, should_interrupt, options, None)
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn checkout_with_selection<Find>(
+    index: &mut gix_index::State,
+    dir: impl Into<std::path::PathBuf>,
+    objects: Find,
+    files: &dyn gix_utils::progress::Count,
+    bytes: &dyn gix_utils::progress::Count,
+    should_interrupt: &(dyn Fn() -> bool + Sync),
+    options: crate::checkout::Options,
+    selected: Option<&BTreeSet<&BStr>>,
+) -> Result<crate::checkout::Outcome>
+where
+    Find: gix_object::Find + Send + Clone,
+{
     let paths = index.take_path_backing();
-    let res = checkout_inner(index, &paths, dir, objects, files, bytes, should_interrupt, options);
+    let res = checkout_inner(
+        index,
+        &paths,
+        dir,
+        objects,
+        files,
+        bytes,
+        should_interrupt,
+        options,
+        selected,
+    );
     index.return_path_backing(paths);
     res
 }
@@ -49,6 +79,7 @@ fn checkout_inner<Find>(
     bytes: &dyn gix_utils::progress::Count,
     should_interrupt: &(dyn Fn() -> bool + Sync),
     mut options: crate::checkout::Options,
+    selected: Option<&BTreeSet<&BStr>>,
 ) -> Result<crate::checkout::Outcome>
 where
     Find: gix_object::Find + Send + Clone,
@@ -58,7 +89,7 @@ where
     let dir = dir.into();
     let (chunk_size, thread_limit, num_threads) = gix_parallel::optimize_chunk_size_and_thread_limit(
         100,
-        index.entries().len().into(),
+        selected.map_or_else(|| index.entries().len(), BTreeSet::len).into(),
         options.thread_limit(),
         None,
     );
@@ -74,7 +105,7 @@ where
         index,
         paths,
     );
-    if !options.destination_is_initially_empty {
+    if !options.destination_is_initially_empty && selected.is_none() {
         path_cache.enable_terminal_symlink_check();
     }
     let mut ctx = chunk::Context {
@@ -84,6 +115,14 @@ where
         filters: options.filters,
         objects,
     };
+    if selected.is_some() {
+        ctx.options.overwrite = entry::Overwrite::Files;
+    }
+    let entries_with_paths = index.entries_mut_with_paths_in(paths).filter(|(entry, path)| {
+        selected
+            .is_none_or(|selected| entry.stage() == gix_index::entry::Stage::Unconflicted && selected.contains(path))
+    });
+    let entries_with_paths = interrupt::Iter::new(entries_with_paths, should_interrupt);
 
     let chunk::Outcome {
         mut collisions,
@@ -94,7 +133,6 @@ where
         delayed_paths_unknown,
         delayed_paths_unprocessed,
     } = if num_threads == 1 {
-        let entries_with_paths = interrupt::Iter::new(index.entries_mut_with_paths_in(paths), should_interrupt);
         let mut delayed_filter_results = Vec::new();
         let mut out = chunk::process(
             entries_with_paths,
@@ -106,7 +144,6 @@ where
         chunk::process_delayed_filter_results(delayed_filter_results, &num_files, &num_bytes, &mut out, &mut ctx)?;
         out
     } else {
-        let entries_with_paths = interrupt::Iter::new(index.entries_mut_with_paths_in(paths), should_interrupt);
         in_parallel_with_finalize(
             gix_utils::iter::Chunks {
                 inner: entries_with_paths,

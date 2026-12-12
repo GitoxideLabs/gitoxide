@@ -199,7 +199,7 @@ fn lock_with_mode<T>(
     let (directory, cleanup) = dir_cleanup(boundary_directory, shared_repository_permissions);
     let try_once = |cleanup| {
         let resource_path = resolve_resource(resource);
-        let lock_path = add_lock_suffix(&resource_path);
+        let lock_path = lock_path(&resource_path);
         match try_lock(&lock_path, directory, cleanup).and_then(|value| {
             gix_fs::set_shared_repository_permissions(&lock_path, shared_repository_permissions)?;
             Ok(value)
@@ -243,7 +243,8 @@ fn lock_with_mode<T>(
     })
 }
 
-fn add_lock_suffix(resource_path: &Path) -> PathBuf {
+/// Return the path used to lock `resource_path`, with no filesystem access or symlink resolution.
+pub fn lock_path(resource_path: &Path) -> PathBuf {
     let mut lock_path = resource_path.as_os_str().to_owned();
     lock_path.push(DOT_LOCK_SUFFIX);
     lock_path.into()
@@ -267,12 +268,12 @@ mod tests {
 
     #[test]
     fn add_lock_suffix_to_file_with_extension() {
-        assert_eq!(add_lock_suffix(Path::new("hello.ext")), Path::new("hello.ext.lock"));
+        assert_eq!(lock_path(Path::new("hello.ext")), Path::new("hello.ext.lock"));
     }
 
     #[test]
     fn add_lock_suffix_to_file_without_extension() {
-        assert_eq!(add_lock_suffix(Path::new("hello")), Path::new("hello.lock"));
+        assert_eq!(lock_path(Path::new("hello")), Path::new("hello.lock"));
     }
 
     #[test]
@@ -281,7 +282,7 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
 
         let path = Path::new(std::ffi::OsStr::from_bytes(b"hello.\xff"));
-        assert_eq!(add_lock_suffix(path).as_os_str().as_bytes(), b"hello.\xff.lock");
+        assert_eq!(lock_path(path).as_os_str().as_bytes(), b"hello.\xff.lock");
     }
 
     #[test]

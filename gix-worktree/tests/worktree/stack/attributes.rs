@@ -75,6 +75,52 @@ fn baseline() -> TestResult {
 }
 
 #[test]
+fn selected_attribute_files_use_only_index_mappings() -> TestResult {
+    use gix_attributes::StateRef;
+
+    let base = crate::scripted_fixture_read_only("make_attribute_source_overrides.sh")?;
+    let git_dir = base.join(".git");
+    let hash = gix_testtools::object_hash();
+    let index = gix_index::File::at(git_dir.join("index"), hash, false, Default::default())?;
+    let odb = gix_odb::at(git_dir.join("objects"), hash)?;
+    let case = gix_glob::pattern::Case::Sensitive;
+    let mut attributes = state::Attributes::new(
+        Default::default(),
+        None,
+        state::attributes::Source::IdMappingThenWorktree,
+        Default::default(),
+    );
+    attributes.use_worktree_except_for(["restored/.gitattributes".into(), "removed/.gitattributes".into()]);
+    let state = gix_worktree::stack::State::AttributesStack(attributes);
+    let mappings = state.id_mappings_from_index(&index, index.path_backing(), case);
+    let mut stack = gix_worktree::Stack::new(base, state, case, Vec::new(), mappings);
+    let mut out = stack.selected_attribute_matches(["source"]);
+
+    for (path, expected, reason) in [
+        (
+            "restored/file",
+            StateRef::from_bytes(b"index"),
+            "selected attributes use the index even if the worktree copy differs",
+        ),
+        (
+            "removed/file",
+            StateRef::Unspecified,
+            "a selected attribute file missing from the index does not fall back to the worktree",
+        ),
+        (
+            "unselected/file",
+            StateRef::from_bytes(b"worktree"),
+            "unselected attributes switch from index-first to worktree-first lookup",
+        ),
+    ] {
+        stack.at_entry(path, None, &odb)?.matching_attributes(&mut out);
+        let actual = out.iter_selected().next().map(|m| m.assignment.state);
+        assert_eq!(actual, Some(expected), "{path}: {reason}");
+    }
+    Ok(())
+}
+
+#[test]
 fn info_attributes_override_per_directory_files() -> TestResult {
     let base = crate::scripted_fixture_read_only("make_attributes_info_precedence.sh")?;
     assert_info_attributes_match_git(&base)

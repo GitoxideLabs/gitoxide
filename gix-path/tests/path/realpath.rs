@@ -6,7 +6,7 @@ use std::{
 };
 
 use bstr::ByteVec;
-use gix_path::{realpath_opts, realpath_strict};
+use gix_path::{realpath_opts, realpath_opts_visit_symlinks, realpath_strict};
 
 fn assert_validation<T>(result: Result<T>) -> gix_error::Error {
     let err = result.err().expect("input should be invalid");
@@ -317,10 +317,20 @@ fn parent_components_and_symlinks_follow_platform_order() -> gix_testtools::Test
             "a custom limit follows the symlink before handling the parent component"
         );
     }
+    let mut visited = Vec::new();
+    assert_eq!(
+        realpath_opts_visit_symlinks(&path, tmp.path(), gix_path::realpath::MAX_SYMLINKS, |path| {
+            visited.push(path.to_owned());
+            Ok(())
+        })?,
+        component_wise,
+        "a symlink visitor uses component order even with the default limit"
+    );
     assert!(
         realpath_strict(&link.join("missing/../file"), tmp.path(), 1).is_err(),
         "a symlink does not relax validation of the remaining path"
     );
+    assert_eq!(visited, [link], "the visitor receives the link it follows");
     Ok(())
 }
 

@@ -32,6 +32,7 @@ struct Options {
 pub struct Platform<'repo> {
     repo: &'repo Repository,
     options: Options,
+    literal_paths: bool,
     should_interrupt: &'repo dyn Fn() -> bool,
 }
 
@@ -99,7 +100,7 @@ impl Repository {
     /// Set up cleanup of this repository's worktree.
     ///
     /// See [`Platform::dry_run()`] for the selection rules and [`Platform::execute()`] to remove
-    /// matching entries.
+    /// matching entries. Both reject sparse indexes.
     ///
     /// ```no_run
     /// # fn example(repo: &gix::Repository) -> gix::Result<()> {
@@ -114,6 +115,7 @@ impl Repository {
         Platform {
             repo: self,
             options: Options::default(),
+            literal_paths: false,
             should_interrupt: &|| false,
         }
     }
@@ -121,6 +123,12 @@ impl Repository {
 
 /// Builders
 impl<'repo> Platform<'repo> {
+    #[cfg(feature = "worktree-mutation")]
+    pub(crate) fn literal_paths(mut self) -> Self {
+        self.literal_paths = true;
+        self
+    }
+
     /// Include expendable ignored entries when enabled.
     pub fn ignored(mut self, enable: bool) -> Self {
         self.options.ignored = enable;
@@ -191,7 +199,7 @@ impl Platform<'_> {
     ///
     /// A subsequent [`Self::execute()`] call selects entries from the state at the time of that call.
     pub fn dry_run(&self, patterns: impl IntoIterator<Item = impl AsRef<BStr>>) -> Result<Outcome> {
-        self.scan(patterns).map(|(_, outcome)| outcome)
+        self.scan(patterns, None).map(|(_, outcome)| outcome)
     }
 
     /// Select and permanently remove worktree entries matching `patterns`.
@@ -213,20 +221,30 @@ impl Platform<'_> {
     pub fn execute_with(
         &self,
         patterns: impl IntoIterator<Item = impl AsRef<BStr>>,
-        mut visit: impl FnMut(&Item) -> Result<()>,
+        visit: impl FnMut(&Item) -> Result<()>,
     ) -> Result<Outcome> {
-        let (workdir, mut outcome) = self.scan(patterns)?;
+        let (workdir, mut outcome) = self.scan(patterns, None)?;
+        self.remove_items(&workdir, &outcome, visit)?;
+        outcome.executed = true;
+        Ok(outcome)
+    }
+
+    pub(crate) fn remove_items(
+        &self,
+        workdir: &Path,
+        outcome: &Outcome,
+        mut visit: impl FnMut(&Item) -> Result<()>,
+    ) -> Result<()> {
         self.check_interrupt()?;
         for item in &outcome.items {
             self.check_interrupt()?;
             visit(item)?;
             if item.skip.is_none() {
                 self.check_interrupt()?;
-                remove(&workdir, &item.entry)?;
+                remove(workdir, &item.entry)?;
             }
         }
-        outcome.executed = true;
-        Ok(outcome)
+        Ok(())
     }
 
     fn check_interrupt(&self) -> Result<()> {
@@ -236,7 +254,11 @@ impl Platform<'_> {
         Ok(())
     }
 
-    fn scan(&self, patterns: impl IntoIterator<Item = impl AsRef<BStr>>) -> Result<(PathBuf, Outcome)> {
+    pub(crate) fn scan(
+        &self,
+        patterns: impl IntoIterator<Item = impl AsRef<BStr>>,
+        index: Option<&gix_index::State>,
+    ) -> Result<(PathBuf, Outcome)> {
         self.check_interrupt()?;
         let repo = self.repo;
         let Some(workdir) = repo.workdir() else {
@@ -253,7 +275,18 @@ impl Platform<'_> {
         let workdir = workdir
             .canonicalize()
             .or_raise(|| message!("Could not resolve the worktree at {workdir:?}"))?;
-        let index = repo.index_or_empty()?;
+        let persisted;
+        let index = match index {
+            // Discard supplies the locked index after checking its literal paths for sparse directory overlaps.
+            Some(index) => index,
+            None => {
+                persisted = repo.index_or_empty()?;
+                if persisted.is_sparse() {
+                    bail!(unsupported("Cannot clean a worktree with a sparse index"));
+                }
+                &persisted
+            }
+        };
         let Options {
             ignored,
             precious,
@@ -266,7 +299,7 @@ impl Platform<'_> {
         let directories = directories || !pathspec_matches_result && !patterns.is_empty();
         let has_pathspec_filter = patterns.iter().any(|pattern| {
             let pattern = pattern.as_ref();
-            !pattern.is_empty() && pattern != ":"
+            !pattern.is_empty() && (self.literal_paths || pattern != ":")
         });
         let mut collect = Collect {
             inner: Default::default(),
@@ -300,10 +333,23 @@ impl Platform<'_> {
             .emit_ignored(Some(emission))
             .empty_patterns_match_prefix(true)
             .emit_empty_directories(true);
-        let mut outcome = if pathspec_matches_result {
+        let mut outcome = if self.literal_paths {
+            use crate::pathspec::{MagicSignature, Pattern, Search};
+
+            let patterns = patterns.iter().map(|path| {
+                let path: &[u8] = path.as_ref().as_ref();
+                let (path, signature) = match path.strip_suffix(b"/") {
+                    Some(path) => (path, MagicSignature::TOP | MagicSignature::MUST_BE_DIR),
+                    None => (path, MagicSignature::TOP),
+                };
+                Pattern::from_literal(path, signature)
+            });
+            let search = Search::from_specs(patterns, None, &workdir)?;
+            repo.dirwalk_with_search(index, search, walk, &mut collect)?
+        } else if pathspec_matches_result {
             let pathspec = repo.pathspec(
                 &patterns,
-                &index,
+                index,
                 crate::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
                 crate::pathspec::Options {
                     empty_patterns_match_prefix: true,
@@ -314,13 +360,13 @@ impl Platform<'_> {
                 .search()
                 .exclusions_for_result_traversal(repo.prefix()?, &workdir)?;
             collect.result_pathspec = Some(pathspec);
-            let outcome = repo.dirwalk_with_search(&index, search, walk, &mut collect);
+            let outcome = repo.dirwalk_with_search(index, search, walk, &mut collect);
             if let Some(err) = collect.error.take() {
                 return Err(err);
             }
             outcome?
         } else {
-            repo.dirwalk(&index, &patterns, walk, &mut collect)?
+            repo.dirwalk(index, &patterns, walk, &mut collect)?
         };
         let statistics = Statistics {
             traversal_root: outcome.traversal_root,

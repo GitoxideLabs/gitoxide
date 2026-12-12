@@ -16,8 +16,32 @@ use crate::{
 
 pub(super) struct Context<'a> {
     pub walk: walk::Context<'a>,
+    pub resolved_worktree_root: Option<PathBuf>,
     pub protected_git_dir: Option<PathBuf>,
     pub protected_current_dir: Option<PathBuf>,
+}
+
+impl Context<'_> {
+    pub(super) fn relative_path_for_protection<'a>(
+        &self,
+        path: &'a Path,
+        relative: &'a BStr,
+        options: Options<'_>,
+    ) -> Result<Cow<'a, BStr>> {
+        if options.protected_paths.is_some()
+            && let Some(root) = self.resolved_worktree_root.as_ref()
+            && let Ok(path) = path.strip_prefix(root)
+        {
+            // Unlike the repository-relative path, the resolved path still has its on-disk spelling.
+            let path = if options.precompose_unicode {
+                gix_utils::str::precompose_path(path.into())
+            } else {
+                path.into()
+            };
+            return gix_path::into_bstr(path).map(gix_path::to_unix_separators_on_windows);
+        }
+        Ok(Cow::Borrowed(relative))
+    }
 }
 
 impl walk::Context<'_> {
@@ -72,7 +96,6 @@ impl walk::Context<'_> {
 /// Return its disk path, leaving `buf` with the corresponding repository-relative path.
 pub fn root(
     worktree_root: &Path,
-    resolved_worktree_root: Option<PathBuf>,
     buf: &mut BString,
     worktree_relative_root: &Path,
     options: Options<'_>,
@@ -83,7 +106,10 @@ pub fn root(
     let mut last_length = None;
     // These initial values kick in if worktree_relative_root.is_empty();
     let file_kind = worktree_root.symlink_metadata().ok().map(|m| m.file_type().into());
-    let mut path_buf = resolved_worktree_root.unwrap_or_else(|| worktree_root.to_owned());
+    let mut path_buf = ctx
+        .resolved_worktree_root
+        .clone()
+        .unwrap_or_else(|| worktree_root.to_owned());
     let mut out = path(&mut path_buf, buf, 0, file_kind, || Ok(None), false, options, ctx)?;
     if options.for_deletion.is_some() && out.status.is_pruned() {
         return Ok((out, false, path_buf));
@@ -240,10 +266,20 @@ pub fn path(
     options: Options<'_>,
     ctx: &mut Context<'_>,
 ) -> Result<Outcome> {
+    let (is_protected_path, contains_protected_path) = if options.for_deletion.is_some() {
+        let relative = ctx.relative_path_for_protection(path, rela_path.as_bstr(), options)?;
+        (
+            options.is_protected_path(&relative),
+            disk_kind.is_none_or(|kind| kind.is_dir()) && options.contains_protected_path(&relative),
+        )
+    } else {
+        (false, false)
+    };
     let Context {
         walk: ctx,
         protected_git_dir,
         protected_current_dir,
+        ..
     } = ctx;
     let Options {
         ignore_case,
@@ -276,6 +312,14 @@ pub fn path(
         is_current_dir: false,
         recurse_ignored: false,
     };
+    if is_protected_path {
+        let kind = disk_kind_or_read()?;
+        out.pathspec_match = ctx
+            .match_pathspec(rela_path.as_bstr(), kind, parent_covers_immediate_files)?
+            .matched
+            .map(Into::into);
+        return Ok(out.with_kind(kind, None));
+    }
     if is_eq(rela_path[filename_start_idx..].as_bstr(), ".git", ignore_case) {
         out.pathspec_match = ctx
             .pathspec
@@ -417,7 +461,7 @@ pub fn path(
                 && options.ignored_for_deletion.contains(excluded)
                 && !contains_git_dir
                 && !contains_current_dir
-                && !options.contains_linked_worktree(rela_path.as_bstr())
+                && !contains_protected_path
                 && ctx.pathspec.covers_directory(rela_path.as_bstr())
             {
                 return Ok(out
@@ -459,9 +503,7 @@ pub fn path(
             out.recurse_ignored = kind.is_some_and(|d| d.is_recursable_dir())
                 && out.pathspec_match != Some(PathspecMatch::Excluded)
                 && if for_deletion.is_some() {
-                    inspect_ignored_for_deletion
-                        || find_repositories
-                        || options.contains_linked_worktree(rela_path.as_bstr())
+                    inspect_ignored_for_deletion || find_repositories || contains_protected_path
                 } else {
                     out.pathspec_match.is_none() || inspect_ignored_for_exclusions
                 };

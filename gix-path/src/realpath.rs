@@ -20,6 +20,8 @@ pub(crate) mod function {
 
     use crate::realpath::MAX_SYMLINKS;
 
+    type SymlinkVisitor<'a> = dyn FnMut(&Path) -> Result<()> + 'a;
+
     /// Make `path` absolute and resolve its symlinks.
     /// Like Git's `strbuf_realpath_forgiving()`, allow missing components anywhere in the path,
     /// but propagate lookup errors other than [`io::ErrorKind::NotFound`].
@@ -57,7 +59,18 @@ pub(crate) mod function {
     /// limit. The component walker uses `max_symlinks` when the native lookup fails or a custom limit is supplied.
     /// Native resolution preserves the verbatim namespace of the input or the base it uses.
     pub fn realpath_opts(path: &Path, cwd: &Path, max_symlinks: u8) -> Result<PathBuf> {
-        resolve(path, cwd, max_symlinks, true)
+        resolve(path, cwd, max_symlinks, true, None)
+    }
+
+    /// Like [`realpath_opts()`], calling `visit_symlink` on each symlink before following its target.
+    /// This uses the component walker on every platform so the visitor can see each link.
+    pub fn realpath_opts_visit_symlinks(
+        path: &Path,
+        cwd: &Path,
+        max_symlinks: u8,
+        mut visit_symlink: impl FnMut(&Path) -> Result<()>,
+    ) -> Result<PathBuf> {
+        resolve(path, cwd, max_symlinks, true, Some(&mut visit_symlink))
     }
 
     /// Like [`realpath_opts()`], but allow only the final component to be missing, as in Git's `strbuf_realpath()`.
@@ -65,10 +78,16 @@ pub(crate) mod function {
     /// themselves are handled lexically and don't require the preceding component to be a directory.
     /// For paths relative to a directory, `cwd` must be an existing, canonical directory.
     pub fn realpath_strict(path: &Path, cwd: &Path, max_symlinks: u8) -> Result<PathBuf> {
-        resolve(path, cwd, max_symlinks, false)
+        resolve(path, cwd, max_symlinks, false, None)
     }
 
-    fn resolve(path: &Path, cwd: &Path, max_symlinks: u8, allow_missing_parents: bool) -> Result<PathBuf> {
+    fn resolve(
+        path: &Path,
+        cwd: &Path,
+        max_symlinks: u8,
+        allow_missing_parents: bool,
+        mut visit_symlink: Option<&mut SymlinkVisitor<'_>>,
+    ) -> Result<PathBuf> {
         fn has_trailing_separator_or_dot(path: &Path) -> bool {
             // Components drops trailing separators and non-leading `.` components.
             matches!(
@@ -172,7 +191,8 @@ pub(crate) mod function {
             bail!(validation("Empty is not a valid path"));
         }
         #[cfg(windows)]
-        if max_symlinks == MAX_SYMLINKS
+        if visit_symlink.is_none()
+            && max_symlinks == MAX_SYMLINKS
             && let Some(resolved) = try_windows_realpath(path, cwd)
         {
             return Ok(resolved);
@@ -292,6 +312,9 @@ pub(crate) mod function {
                             )));
                         }
                         let mut link_destination = std::fs::read_link(real_path.as_path()).or_error()?;
+                        if let Some(visit_symlink) = visit_symlink.as_mut() {
+                            visit_symlink(&real_path)?;
+                        }
                         if link_destination.is_absolute() {
                             // pushing absolute path to real_path resets it to the pushed absolute path
                         } else {

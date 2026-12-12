@@ -14,6 +14,8 @@ impl File {
     ///
     /// Cache extensions are invalidated by default, without mutating the in-memory caches.
     /// See [`File::write()`] for how to retain valid caches after changing entries.
+    /// When retaining cached worktree stat data across a rewrite, call
+    /// [`State::invalidate_racy_stat()`](crate::State::invalidate_racy_stat()) before collecting any fresh stats.
     pub fn write_to(
         &self,
         mut out: impl std::io::Write,

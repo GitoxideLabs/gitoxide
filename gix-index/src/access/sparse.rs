@@ -1,3 +1,58 @@
+use std::{borrow::Cow, collections::BTreeSet, ops::Bound};
+
+use bstr::{BStr, ByteSlice};
+
+impl crate::State {
+    /// Return the first path that is at, above, or below a collapsed sparse directory.
+    /// Paths use the index's repository-relative format. A trailing slash is optional.
+    /// When requested, compare after Unicode precomposition or ASCII case folding to account for
+    /// worktree path aliases.
+    pub fn path_overlapping_sparse_directory<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a BStr>,
+        ignore_case: bool,
+        precompose_unicode: bool,
+    ) -> Option<&'a BStr> {
+        fn comparable_path(path: &BStr, ignore_case: bool, precompose_unicode: bool) -> Cow<'_, BStr> {
+            let mut path = Cow::Borrowed(path.strip_suffix(b"/").map_or(path, ByteSlice::as_bstr));
+            if precompose_unicode {
+                path = gix_utils::str::precompose_bstr(path);
+            }
+            if ignore_case && path.iter().any(u8::is_ascii_uppercase) {
+                path.to_mut().make_ascii_lowercase();
+            }
+            path
+        }
+
+        if !self.is_sparse() {
+            return None;
+        }
+
+        let directories: BTreeSet<_> = self
+            .entries()
+            .iter()
+            .filter(|entry| entry.mode.is_sparse())
+            .map(|entry| comparable_path(entry.path(self), ignore_case, precompose_unicode))
+            .collect();
+        paths.into_iter().find(|path| {
+            let path = comparable_path(path, ignore_case, precompose_unicode);
+            if path
+                .find_iter(b"/")
+                .chain([path.len()])
+                .any(|end| directories.contains(path[..end].as_bstr()))
+            {
+                return true;
+            }
+            let mut prefix = path.into_owned();
+            prefix.push(b'/');
+            directories
+                .range::<BStr, _>((Bound::Included(prefix.as_bstr()), Bound::Unbounded))
+                .next()
+                .is_some_and(|directory| directory.starts_with(prefix.as_slice()))
+        })
+    }
+}
+
 /// Configuration related to sparse indexes.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Options {

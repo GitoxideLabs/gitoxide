@@ -271,6 +271,48 @@ fn entry_range() {
 }
 
 #[test]
+fn file_directory_conflict() {
+    use gix_index::entry::{Flags, Mode};
+
+    let hash = gix_testtools::object_hash();
+    let mut index = gix_index::State::new(hash);
+    for (path, mode, flags) in [
+        ("a", Mode::FILE, Flags::empty()),
+        ("a.", Mode::FILE, Flags::empty()),
+        ("a/child", Mode::FILE, Stage::Theirs.into()),
+        ("b/c", Mode::FILE, Flags::REMOVE),
+        ("collapsed/", Mode::DIR, Flags::SKIP_WORKTREE | Flags::EXTENDED),
+    ] {
+        let id = if mode == Mode::DIR {
+            hash.empty_tree()
+        } else {
+            hash.empty_blob()
+        };
+        index.dangerously_push_entry(Default::default(), id, flags, mode, path.into());
+    }
+    index.sort_entries();
+
+    for (path, expected) in [
+        ("a", Some("a/child")),
+        ("a/child", Some("a")),
+        ("a/deeper/file", Some("a")),
+        ("b", Some("b/c")),
+        ("b/c/file", Some("b/c")),
+        ("a.", None),
+        ("ab", None),
+        ("A/child", None),
+        ("collapsed", Some("collapsed/")),
+        ("collapsed/file", None),
+    ] {
+        assert_eq!(
+            index.file_directory_conflict(path.into()),
+            expected.map(Into::into),
+            "{path:?} only conflicts with indexed ancestors or entries under its directory prefix"
+        );
+    }
+}
+
+#[test]
 fn remove_entries() {
     let mut file = Fixture::Loose("conflicting-file").open();
 
@@ -391,6 +433,71 @@ fn check_prefix(index: &gix_index::State, prefix: &str, expected: &[&str]) {
         expected,
         "{prefix:?}"
     );
+}
+
+#[test]
+fn path_overlapping_sparse_directory_matches_at_component_boundaries() {
+    let file = Fixture::Generated("v3_sparse_index").open();
+    for (path, overlaps) in [
+        ("c1/c3", true),
+        ("c1/c3/", true),
+        ("c1/c3/a", true),
+        ("c1", true),
+        ("c1/", true),
+        ("c1/c", false),
+        ("c1/c30/a", false),
+        ("c1/c2/a", false),
+    ] {
+        let path = path.as_bytes().as_bstr();
+        assert_eq!(
+            file.path_overlapping_sparse_directory([path], false, false),
+            overlaps.then_some(path),
+            "{path:?} overlaps only if it is at, above, or below a collapsed directory"
+        );
+    }
+
+    assert_eq!(
+        file.path_overlapping_sparse_directory(["c1/c2/a".into(), "d/a".into(), "c1/c3".into()], false, false),
+        Some("d/a".into()),
+        "the first overlap in input order wins, not the first in index order"
+    );
+}
+
+#[test]
+fn path_overlapping_sparse_directory_requires_a_collapsed_entry() {
+    for (fixture, path) in [("v3_skip_worktree", "c1/c3/a"), ("v2_sparse_index_no_dirs", "a")] {
+        let file = Fixture::Generated(fixture).open();
+        assert_eq!(
+            file.path_overlapping_sparse_directory([path.into()], false, false),
+            None,
+            "a regular file in {fixture} is not a collapsed directory"
+        );
+    }
+}
+
+#[test]
+fn path_overlapping_sparse_directory_can_normalize_case_and_unicode() {
+    let file = Fixture::Generated("sparse_index_path_aliases").open();
+    let decomposed = "outside/Cafe\u{301}/file";
+    let alias = "outside/CAFé/file";
+    for (path, ignore_case, precompose_unicode, overlaps) in [
+        (decomposed, false, false, true),
+        (decomposed, false, true, true),
+        ("outside/CAFE\u{301}/file", true, false, true),
+        ("outside/Café/file", false, true, true),
+        (alias, false, false, false),
+        (alias, true, false, false),
+        (alias, false, true, false),
+        (alias, true, true, true),
+        ("outside/CAFÉ/file", true, true, false),
+    ] {
+        let path = path.as_bytes().as_bstr();
+        assert_eq!(
+            file.path_overlapping_sparse_directory([path], ignore_case, precompose_unicode),
+            overlaps.then_some(path),
+            "{path:?} must retain its original spelling when matched (ignore_case: {ignore_case}, precompose_unicode: {precompose_unicode})"
+        );
+    }
 }
 
 #[test]

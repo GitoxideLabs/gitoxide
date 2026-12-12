@@ -1184,13 +1184,15 @@ views.
 - A selected Worktree path offers `Actions discard` (`a d`), regardless of the
   selected history entry. Unstaged changes restore that path from the index;
   untracked and intent-to-add files are removed. Discarding a collapsed untracked
-  directory removes its untracked contents through Git and preserves ignored files.
+  directory uses gitoxide's cleanup and preserves ignored files, nested repositories,
+  and registered worktrees.
   Staged or conflicted changes
   reset that path in both the index and worktree to HEAD, including any unstaged
   edits to the same path. An unborn HEAD uses the empty tree. Renames restore
   their source and remove their destination; copies only remove the destination.
   Paths are literal, unrelated paths and history remain unchanged, and stale
-  selections or unsupported submodule changes report an error. Discard closes the
+  selections, submodule changes, or directory obstructions to a file restore
+  report an error. Discard closes the
   actions group, refreshes the changes panes, and reports its result in a notice.
 - `Shift-P` cycles the comparison parent while Tree has focus. Merge commits are
   compared to one parent at a time; root commits compare against an empty tree.

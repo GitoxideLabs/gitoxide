@@ -1,3 +1,4 @@
+use bstr::ByteSlice;
 use gix_testtools::TestResult;
 use std::{
     collections::BTreeSet,
@@ -1357,6 +1358,87 @@ Would remove build/sub/keep
             "cleanup preserves protected paths for {patterns:?} (ignored_for_deletion={ignored_for_deletion:?})"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn deletion_protects_explicit_paths_from_collapsed_and_opaque_candidates() -> TestResult {
+    let root = gix_testtools::scripted_fixture_read_only("collapse-deletion.sh")?;
+    for (pattern, protected, expected) in [
+        ("build/", "BUILD/OUTPUT", &["build/sub"][..]),
+        ("hidden/", "HIDDEN/KEEP", &[][..]),
+    ] {
+        let paths = BTreeSet::from([protected.into()]);
+        let (_, entries) = try_collect_filtered(
+            &root,
+            None,
+            |keep, ctx| {
+                walk(
+                    &root,
+                    ctx,
+                    walk::Options {
+                        ignore_case: true,
+                        emit_untracked: CollapseDirectory,
+                        emit_ignored: Some(CollapseDirectory),
+                        for_deletion: Some(ForDeletionMode::OpaqueIgnoredDirectories),
+                        ignored_for_deletion: IgnoredForDeletion::All,
+                        protected_paths: Some(&paths),
+                        ..options_emit_all()
+                    },
+                    keep,
+                )
+            },
+            [pattern],
+        )?;
+        let candidates: Vec<_> = entries
+            .iter()
+            .filter(|(entry, _)| {
+                matches!(entry.status, Untracked | Ignored(_)) && entry.pathspec_match.is_some_and(|m| m != Excluded)
+            })
+            .map(|(entry, _)| entry.rela_path.as_bstr())
+            .collect();
+        assert_eq!(
+            candidates, expected,
+            "protected paths and opaque ancestors survive {pattern}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn deletion_precomposes_protected_paths_component_by_component() -> TestResult {
+    let root = gix_testtools::scripted_fixture_read_only("precompose-deletion.sh")?;
+    let paths = BTreeSet::from(["📹/café/índex".into()]);
+    let (_, entries) = try_collect_filtered(
+        &root,
+        None,
+        |keep, ctx| {
+            walk(
+                &root,
+                ctx,
+                walk::Options {
+                    precompose_unicode: true,
+                    emit_ignored: Some(CollapseDirectory),
+                    for_deletion: Some(ForDeletionMode::OpaqueIgnoredDirectories),
+                    ignored_for_deletion: IgnoredForDeletion::All,
+                    protected_paths: Some(&paths),
+                    ..options_emit_all()
+                },
+                keep,
+            )
+        },
+        ["📹/"],
+    )?;
+    let candidates: Vec<_> = entries
+        .iter()
+        .filter(|(entry, _)| matches!(entry.status, Untracked | Ignored(_)))
+        .map(|(entry, _)| entry.rela_path.as_bstr())
+        .collect();
+    assert_eq!(
+        candidates,
+        ["📹/café/remove"],
+        "only the unprotected sibling is offered for deletion"
+    );
     Ok(())
 }
 

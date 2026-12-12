@@ -27,6 +27,8 @@ pub enum Extensions {
         tree_cache: bool,
         /// Write the untracked-cache extension, if present.
         untracked_cache: bool,
+        /// Write the resolve-undo extension, if present, preserving the stages of resolved conflicts.
+        resolve_undo: bool,
         /// Write the end-of-index-entry extension when the end offset fits in 32 bits.
         end_of_index_entry: bool,
     },
@@ -43,10 +45,12 @@ impl Extensions {
             Extensions::Given {
                 tree_cache,
                 untracked_cache,
+                resolve_undo,
                 end_of_index_entry,
             } => match signature {
                 extension::tree::SIGNATURE => tree_cache,
                 extension::untracked_cache::SIGNATURE => untracked_cache,
+                extension::resolve_undo::SIGNATURE => resolve_undo,
                 extension::end_of_index_entry::SIGNATURE => end_of_index_entry,
                 _ => &false,
             }
@@ -115,6 +119,14 @@ impl State {
                     .and_then(|signature| {
                         self.tree()
                             .map(|tree| tree.write_to_inner(write, invalidate).map(|_| signature))
+                    })
+            },
+            &|write| {
+                extensions
+                    .should_write(extension::resolve_undo::SIGNATURE)
+                    .and_then(|signature| {
+                        self.resolve_undo()
+                            .map(|paths| extension::resolve_undo::write_to(paths, write).map(|_| signature))
                     })
             },
             &|write| {

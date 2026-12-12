@@ -5,7 +5,7 @@ use gix::{
     clean::Platform,
     dir::entry::{Kind, Status},
 };
-use gix_testtools::TestResult;
+use gix_testtools::{Creation, TestResult, scripted_fixture_writable_with_args};
 
 fn candidates(
     fixture: &Path,
@@ -46,6 +46,30 @@ fn git_candidates(output: &str) -> Vec<&str> {
         .lines()
         .map(|line| line.strip_prefix("Would remove ").expect("Git dry-run output"))
         .collect()
+}
+
+#[test]
+fn rejects_sparse_indexes_before_previewing_or_removing_files() -> TestResult {
+    let fixture = scripted_fixture_writable_with_args("discard.sh", ["sparse-index"], Creation::CopyFromReadOnly)?;
+    let root = fixture.path();
+    let repo = gix::open_opts(root, gix::open::Options::isolated())?;
+    assert!(repo.index()?.is_sparse(), "the fixture must use a sparse index");
+
+    let clean = repo.clean();
+    let path = ["outside/omitted/file"];
+    for result in [clean.dry_run(path), clean.execute(path)] {
+        let err = result.expect_err("cleanup requires a full index");
+        assert!(
+            err.classify().is_unsupported() && err.to_string().contains("sparse index"),
+            "expected a sparse index error, got {err}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(root.join("outside/omitted/file"))?,
+        b"local data",
+        "the recreated file stays"
+    );
+    Ok(())
 }
 
 #[test]
@@ -568,6 +592,102 @@ fn cleanup_protects_the_active_git_directory() -> TestResult {
         candidates(&fixture.join("meta/work"), &[], |clean| clean)?,
         git_candidates(&expected),
         "cleanup matches Git when the checkout is below its separate Git directory"
+    );
+    Ok(())
+}
+
+#[test]
+fn cleanup_protects_an_alternate_index_and_its_existing_lock_in_an_ignored_directory() -> TestResult {
+    let fixture = scripted_fixture_writable_with_args("discard.sh", ["alternate-index"], Creation::CopyFromReadOnly)?;
+    let root = fixture.path();
+    let repo = gix::open_opts(root, gix::open::Options::isolated())?;
+    let index_path = repo.index_path();
+    let index = std::fs::read(&index_path)?;
+    let lock = root.join("scratch/metadata/alternate.index.lock");
+    std::fs::write(&lock, b"active lock")?;
+    std::fs::write(repo.git_dir().join("info/exclude"), b"/scratch/\n")?;
+
+    let clean = repo
+        .clean()
+        .ignored(true)
+        .directories(true)
+        .repositories(true)
+        .whole_ignored_directories(true);
+    for outcome in [clean.dry_run(["scratch/"])?, clean.execute(["scratch/"])?] {
+        assert_eq!(
+            outcome
+                .entries()
+                .map(|entry| entry.rela_path.as_bstr())
+                .collect::<Vec<_>>(),
+            ["scratch/metadata/drop"],
+            "the selected untracked sibling is the only candidate"
+        );
+    }
+    assert_eq!(
+        std::fs::read(index_path)?,
+        index,
+        "the active index is retained byte for byte"
+    );
+    assert_eq!(std::fs::read(lock)?, b"active lock", "cleanup retains the lock");
+    assert!(
+        !root.join("scratch/metadata/drop").try_exists()?,
+        "cleanup removes the untracked sibling"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_protects_the_symlinks_that_reach_the_active_index() -> TestResult {
+    let fixture = scripted_fixture_writable_with_args("discard.sh", ["alternate-index"], Creation::CopyFromReadOnly)?;
+    let root = fixture.path();
+    let aliases = root.join("aliases");
+    std::fs::create_dir(&aliases)?;
+    std::os::unix::fs::symlink("next", aliases.join("index"))?;
+    std::os::unix::fs::symlink("../scratch/metadata/alternate.index", aliases.join("next"))?;
+    let repo = gix::open_opts(
+        root,
+        gix::open::Options::isolated().config_overrides(["gitoxide.core.indexFile=../aliases/index"]),
+    )?;
+    let original = std::fs::read(repo.index_path())?;
+
+    repo.clean().execute(["scratch/", "aliases/"])?;
+
+    assert_eq!(
+        std::fs::read(repo.index_path())?,
+        original,
+        "cleanup preserves the links and their target"
+    );
+    assert!(
+        !root.join("scratch/metadata/drop").try_exists()?,
+        "cleanup removes the untracked sibling"
+    );
+    Ok(())
+}
+
+#[test]
+fn cleanup_protects_the_index_under_an_alternate_spelling_of_its_ancestor() -> TestResult {
+    let fixture = scripted_fixture_writable_with_args("discard.sh", ["alternate-index"], Creation::CopyFromReadOnly)?;
+    let root = fixture.path();
+    if !root.join("SCRATCH").is_dir() {
+        return Ok(());
+    }
+    let repo = gix::open_opts(
+        root,
+        gix::open::Options::isolated().config_overrides(["core.ignoreCase=false"]),
+    )?;
+    let original = std::fs::read(repo.index_path())?;
+
+    repo.clean().execute(["SCRATCH/"])?;
+
+    assert_eq!(
+        std::fs::read(repo.index_path())?,
+        original,
+        "cleanup protects the on-disk index path"
+    );
+    assert!(
+        !root.join("scratch/metadata/drop").try_exists()?,
+        "cleanup removes the untracked sibling"
     );
     Ok(())
 }

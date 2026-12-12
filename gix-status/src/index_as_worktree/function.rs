@@ -464,8 +464,8 @@ impl<'index> State<'_, 'index> {
         let mut racy_clean = false;
         if !executable_bit_changed
             && new_stat.matches(&entry.stat, self.options.stat)
-            // TODO: find a test for the following line or remove it. Is this more often hit with smudge/clean filters?
-            && (!entry.id.is_empty_blob() || entry.stat.size == 0)
+            // A smudged size of zero can match a file that was truncated after it was staged.
+            && (entry.stat.size == 0) == entry.id.is_empty_blob()
         {
             racy_clean = new_stat.is_racy(self.timestamp, self.options.stat);
             if !racy_clean {
