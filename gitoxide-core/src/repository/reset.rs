@@ -4,10 +4,13 @@ pub(crate) mod function {
     use super::Options;
 
     pub fn reset(
-        repo: gix::Repository,
+        mut repo: gix::Repository,
         err: &mut dyn std::io::Write,
         Options { mode, revspec }: Options,
     ) -> Result<()> {
+        // Like clone and fetch, the CLI installs a generic identity so reflog writing works even without
+        // a configured committer.
+        repo.committer_or_set_generic_fallback()?;
         let outcome = repo.reset(revspec.as_str(), mode)?;
         if mode == Mode::Hard {
             let commit = repo.find_commit(outcome.target_id)?;

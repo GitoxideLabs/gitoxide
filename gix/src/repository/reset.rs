@@ -18,7 +18,8 @@ use crate::{
 pub enum Mode {
     /// Move `HEAD` to the target commit only, leaving index and worktree untouched.
     ///
-    /// Just like `git`, this fails if a merge is in progress.
+    /// Just like `git`, this fails if a merge is in progress or if the index is unmerged, like after a conflicted
+    /// cherry-pick.
     Soft,
     /// Move `HEAD` to the target commit and rebuild the index from its tree, without touching the worktree.
     ///
@@ -60,7 +61,8 @@ impl Repository {
     /// In [`Mode::Mixed`] and [`Mode::Hard`], the index is rebuilt from the target tree while preserving stat
     /// data of entries whose id didn't change, so these don't show as modified. In [`Mode::Hard`], tracked files
     /// that the target tree doesn't contain are deleted from the worktree. A merge or conflicted index is
-    /// cleared by these modes, while [`Mode::Soft`] fails if a merge is in progress.
+    /// cleared by these modes, and so is cherry-pick and revert state, while [`Mode::Soft`] fails if a merge is
+    /// in progress or if the index is unmerged.
     ///
     /// # Deviations from `git`
     ///
@@ -83,7 +85,9 @@ impl Repository {
     pub fn reset<'a>(&self, spec: impl Into<&'a BStr>, mode: Mode) -> Result<Outcome> {
         let _span = gix_trace::coarse!("Repository::reset()");
         let spec = spec.into();
-        if mode == Mode::Soft && matches!(self.state(), Some(crate::state::InProgress::Merge)) {
+        if mode == Mode::Soft
+            && (matches!(self.state(), Some(crate::state::InProgress::Merge)) || index_has_unmerged_entries(self)?)
+        {
             bail!("Cannot do a soft reset in the middle of a merge.".conflict());
         }
         let target_commit = self
@@ -105,16 +109,28 @@ impl Repository {
                 message!("A bare repository cannot have its index or worktree reset, use 'Soft' mode instead")
                     .validation()
             })?;
+            // Like `git`, hold the index lock while the index and the worktree are modified, so a competing
+            // process or a stale lock fails the reset before anything on disk is changed.
+            let index_lock = gix_lock::File::acquire(
+                self.index_path(),
+                gix_lock::acquire::Fail::Immediately,
+                None,
+                self.config.shared_repository_permissions,
+                None,
+            )
+            .or_raise(|| message!("Could not acquire lock for index file"))?;
             let mut index = self
                 .index_from_tree(&target_tree_id)
                 .or_raise(|| message!("Could not create an index from the tree of commit {target_id}"))?;
             let old = self.try_index()?;
             if let Some(old) = &old {
-                carry_over_stat(&mut index, old);
+                index
+                    .copy_metadata_from(old)
+                    .or_raise(|| message!("Could not reuse index metadata while resetting to {target_id}"))?;
             }
             match mode {
                 Mode::Mixed => {
-                    write_index(self, &mut index, target_id)?;
+                    write_index(&index, index_lock, target_id)?;
                     (None, 0)
                 }
                 Mode::Hard => {
@@ -136,6 +152,10 @@ impl Repository {
                         &crate::interrupt::is_triggered,
                         opts,
                     )?;
+                    // The checkout reports interruption as success, so check for it before persisting anything.
+                    if crate::interrupt::is_triggered() {
+                        bail!("The reset was cancelled and could not complete".cancelled());
+                    }
                     if !outcome.errors.is_empty() || !outcome.collisions.is_empty() {
                         bail!(
                             "Could not check out all files of commit {target_id}: {} error(s) and {} collision(s) were encountered",
@@ -143,7 +163,7 @@ impl Repository {
                             outcome.collisions.len()
                         );
                     }
-                    write_index(self, &mut index, target_id)?;
+                    write_index(&index, index_lock, target_id)?;
                     (Some(outcome), files_deleted)
                 }
                 Mode::Soft => unreachable!("handled above"),
@@ -199,27 +219,28 @@ impl Repository {
     }
 }
 
-fn write_index(repo: &Repository, index: &mut gix_index::File, target_id: ObjectId) -> Result<()> {
+/// Write `index` through the `lock` taken at the start of the reset, which is then committed to become the new index.
+fn write_index(index: &gix_index::File, mut lock: gix_lock::File, target_id: ObjectId) -> Result<()> {
     index
-        .write(Default::default(), repo.config.shared_repository_permissions)
-        .or_raise(|| message!("Could not write the index while resetting to {target_id}"))
+        .write_to(&mut lock, Default::default())
+        .or_raise(|| message!("Could not write the index while resetting to {target_id}"))?;
+    lock.commit()
+        .map(|_| ())
+        .or_raise(|| message!("Could not commit lock for index file"))
 }
 
-/// Preserve the stat data of entries whose path and id didn't change, so unchanged files don't show as modified.
-fn carry_over_stat(new: &mut gix_index::State, old: &gix_index::File) {
-    for (entry, path) in new.entries_mut_with_paths() {
-        if let Some(old_entry) = old.entry_by_path_and_stage(path, Stage::Unconflicted)
-            && old_entry.id == entry.id
-            && old_entry.mode == entry.mode
-            && entry.stage() == Stage::Unconflicted
-        {
-            entry.stat = old_entry.stat;
-        }
-    }
+/// Return true if the index has unmerged entries, which can happen outside of merges, like after a conflicted
+/// cherry-pick or revert.
+fn index_has_unmerged_entries(repo: &Repository) -> Result<bool> {
+    Ok(repo
+        .try_index()?
+        .is_some_and(|index| index.entries().iter().any(|entry| entry.stage() != Stage::Unconflicted)))
 }
 
 /// Delete all files of entries in `old` that don't have an unconflicted entry in `new`, and prune directories
 /// that became empty in the process, without ever touching `workdir` itself or directories with remaining content.
+/// Never follow symlinks in parent directories, so a tracked directory that was replaced by a link cannot cause
+/// the deletion of files outside of the repository.
 fn remove_files_absent_from_target(workdir: &Path, old: &gix_index::File, new: &gix_index::State) -> Result<usize> {
     let mut deleted = 0;
     let mut previous_path = None;
@@ -232,11 +253,21 @@ fn remove_files_absent_from_target(workdir: &Path, old: &gix_index::File, new: &
         if new.entry_by_path_and_stage(path, Stage::Unconflicted).is_some() {
             continue;
         }
-        let file = workdir.join(
-            gix_path::from_bstr(path)
-                .or_raise(|| message!("Could not convert the repository-relative path to a UTF-8 path"))?
-                .as_ref(),
-        );
+        let relative = gix_path::from_bstr(path)
+            .or_raise(|| message!("Could not convert the repository-relative path to a UTF-8 path"))?;
+        // Never follow symlinks in parent directories: a tracked directory replaced by a link to the outside
+        // could otherwise cause the deletion of files outside of the repository.
+        let mut current = workdir.to_path_buf();
+        let parents_are_real_directories = relative.parent().is_none_or(|parent| {
+            parent.components().all(|component| {
+                current.push(component);
+                is_real_directory(&current)
+            })
+        });
+        if !parents_are_real_directories {
+            continue;
+        }
+        let file = workdir.join(relative.as_ref());
         // Tracked directories, like submodules, are kept as their state is managed separately.
         if std::fs::symlink_metadata(&file).is_ok_and(|md| md.is_dir()) {
             continue;
@@ -261,15 +292,28 @@ fn remove_files_absent_from_target(workdir: &Path, old: &gix_index::File, new: &
     Ok(deleted)
 }
 
-/// Remove files that constitute merge state, like `git` does when resetting with any mode but `--soft`.
+/// Return true if `path` is a directory that is not itself a symlink.
+fn is_real_directory(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|md| md.is_dir())
+}
+
+/// Remove files that constitute merge, cherry-pick or revert state, like `git` does when resetting with any mode
+/// but `--soft`.
 fn remove_merge_state(repo: &Repository) -> Result<()> {
-    for name in ["AUTO_MERGE", "MERGE_HEAD", "MERGE_MODE", "MERGE_MSG"] {
+    for name in [
+        "AUTO_MERGE",
+        "CHERRY_PICK_HEAD",
+        "MERGE_HEAD",
+        "MERGE_MODE",
+        "MERGE_MSG",
+        "REVERT_HEAD",
+    ] {
         let path = repo.git_dir().join(name);
         match std::fs::remove_file(&path) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
-                return Err(err).or_raise(|| message!("Could not remove merge state at {}", path.display()));
+                return Err(err).or_raise(|| message!("Could not remove reset state at {}", path.display()));
             }
         }
     }
