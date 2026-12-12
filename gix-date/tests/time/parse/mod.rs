@@ -2,6 +2,269 @@ use gix_date::Time;
 use gix_testtools::TestResult;
 
 #[test]
+fn absolute_tokens_follow_gits_component_and_offset_rules() -> TestResult {
+    for (input, seconds, offset) in [
+        ("20:30:45 14 Feb 2008 -0500", 1_203_039_045, -18_000),
+        ("20:30:45 -0500 02/14/2008", 1_203_039_045, -18_000),
+        ("2008-02-14 +0530 20:30:45", 1_203_001_245, 19_800),
+        ("14 Thursday Feb 2008 20:30:45 -0500", 1_203_039_045, -18_000),
+        ("20080214 203045 -0400", 1_203_035_445, -14_400),
+        ("20080214 20:30:45 -0400", 1_203_035_445, -14_400),
+        ("2008-02-14 2030-0400", 1_203_035_400, -14_400),
+        ("2008-02-14 11am +0200", 1_202_979_600, 7_200),
+        ("2008-2-4 2:3:4 -0500", 1_202_108_584, -18_000),
+        ("14Feb 2008 20:30:45 -0500", 1_203_039_045, -18_000),
+        ("February14 2008 20:30:45 +0000", 1_203_021_045, 0),
+        ("2008-02-14 20:30:45 MES", 1_203_013_845, 7_200),
+        ("2008-02-14 20:30:45 CEST GST", 1_203_013_845, 7_200),
+        ("2008-02-14 20:30:45 CET +0300", 1_203_010_245, 10_800),
+        ("2008-02-14 20:30:45 +0300 CET", 1_203_010_245, 10_800),
+        ("1234567890 CET", 1_234_567_890, 3_600),
+        ("1234567890 -05", 1_234_567_890, -18_000),
+        ("1234567890 0500", 1_234_567_890, 18_000),
+    ] {
+        assert_eq!(
+            gix_date::parse(input, None)?,
+            Time::new(seconds, offset),
+            "{input}: component order and timezone spelling retain Git's instant and offset"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn calendar_and_clock_context_preserve_offsets() -> TestResult {
+    let now: gix_date::ZonedDateTime = "2009-08-30T19:20:00[UTC]".parse()?;
+    for (input, seconds, offset) in [
+        ("2008-02-14 20-05", 1_203_037_200, -18_000),
+        ("2008-02-14 20-05:00", 1_203_037_200, -18_000),
+        ("2008-02-14 20:30:45.123 Thu -0500", 1_203_039_045, -18_000),
+        ("2008-02-14 20:30:45.123Thu -0500", 1_203_039_045, -18_000),
+        ("2008-02-14 20:30:45.123.Thu -0500", 1_203_039_045, -18_000),
+        ("20:30:45.123 Thu -0500 2008-02-14", 1_203_039_045, -18_000),
+        ("2008-02-14 20:30:45.123 Thu CST", 1_203_042_645, -21_600),
+        ("2008-02-14 +0530 Thu 20:30:45", 1_203_001_245, 19_800),
+        ("+0530 Thu 2008-02-14 20:30:45", 1_203_001_245, 19_800),
+        ("2008-02-14 -0530 Thursday 20:30:45", 1_203_040_845, -19_800),
+        ("2008-02-14 +0530 Thu 20:30:45 -0700", 1_203_046_245, -25_200),
+        ("2008-02-14 0500 Thu 20:30:45", 1_203_003_045, 18_000),
+        ("12:34:56 06/05 2009 +0200", 1_244_198_096, 7_200),
+        ("06/05 2009 12:34:56 +0200", 1_244_198_096, 7_200),
+        ("2008-02-14 0500 20:30:45", 1_203_003_045, 18_000),
+        ("2008-02-14 20:30:45 0500", 1_203_003_045, 18_000),
+        ("2008-02-14 0500", 1_202_965_200, 0),
+        ("2008-02-14 0500 CET 20:30:45", 1_203_003_045, 18_000),
+        ("2008-02-14 CET 0500 20:30:45", 1_203_017_445, 3_600),
+        ("2008-02-14 0500 20:30:45 +0200", 1_203_013_845, 7_200),
+        ("0500 2008-02-14 20:30:45", 1_203_003_045, 18_000),
+        ("0500 14 Feb 2008 20:30:45", 1_203_003_045, 18_000),
+        ("0500 CET 2008-02-14 20:30:45", 1_203_003_045, 18_000),
+        ("CET 0500 2008-02-14 20:30:45", 1_203_017_445, 3_600),
+        ("0500 2008-02-14 20:30:45 +0200", 1_203_013_845, 7_200),
+        ("14 Feb 0500 20:30:45 +0000", -46_384_802_955, 0),
+        ("14 Feb 2008 6:30 +0200 PM", 1_203_006_600, 7_200),
+        ("14 Feb 2008 6pm +0200", 1_203_004_800, 7_200),
+        ("14-Feb-2008 6pm +0200", 1_203_004_800, 7_200),
+        ("6AM, June 7, 2009", 1_244_354_400, 0),
+        ("June 7 6am 2009", 1_244_354_400, 0),
+        ("6AM, June7, 2009", 1_244_354_400, 0),
+        ("6:30 +0200 PM 14 Feb 2008", 1_203_006_600, 7_200),
+        ("14 Feb 2008 6:30 CET PM", 1_203_010_200, 3_600),
+        ("14 Feb 2008 6:30 0200 PM", 1_203_006_600, 7_200),
+        ("Feb 14 8:30 08 PM -0500", 1_203_039_000, -18_000),
+        ("14-Feb-2008 20:30:45 -0500", 1_203_039_045, -18_000),
+        ("Feb-14-2008 20:30:45 -0500", 1_203_039_045, -18_000),
+        ("20080214 Thu 20:30:45 +0000", 1_203_021_045, 0),
+        ("2008-02-14 203045 Thu +0000", 1_203_021_045, 0),
+        ("2008-02-14T02 Thu +0000", 1_202_954_400, 0),
+        ("2008-02-14 02 Thu +0000", 1_202_954_400, 0),
+        ("2008-02-14 12.05Z", 1_202_990_400, 0),
+        ("2008-02-14 1pm +0200", 1_202_986_800, 7_200),
+        ("6pm 2008-02-14 +0200", 1_203_004_800, 7_200),
+        ("6 pm 2008-02-14 +0200", 1_203_004_800, 7_200),
+    ] {
+        for reference in [None, Some(now.clone())] {
+            assert_eq!(
+                gix_date::parse(input, reference).unwrap_or_else(|err| panic!("{input}: {err}")),
+                Time::new(seconds, offset),
+                "{input}: the calendar and clock determine which numeric fields are offsets"
+            );
+        }
+    }
+    assert!(
+        gix_date::parse("2008-02-14 +0260 Thu 20:30:45", Some(now)).is_err(),
+        "a signed field before a weekday label still needs valid offset minutes"
+    );
+    Ok(())
+}
+
+#[test]
+fn rfc2822_folding_preserves_the_time_and_offset() -> TestResult {
+    let now: gix_date::ZonedDateTime = "2009-08-30T19:20:00[America/New_York]".parse()?;
+    // RFC folding uses literal CRLF followed by a space or tab.
+    for (parts, offset) in [
+        (&["Thu,", " 14 Feb 2008 20:30:45 +0200"][..], 7_200),
+        (&["Thu, 14 Feb", "\t2008 20:30:45", " +0200"][..], 7_200),
+        (&["Thu, 14 Feb 2008 20", " : 30 : 45 +0200"][..], 7_200),
+        (&["Thu, 14 Feb 2008", " 20:30:45 NT"][..], -39_600),
+        (&["Thu, 14 Feb 2008 20:30:45", "\tnt (note [CET])"][..], -39_600),
+    ] {
+        let input = parts.join("\r\n");
+        for reference in [None, Some(now.clone())] {
+            assert_eq!(
+                gix_date::parse(&input, reference).unwrap_or_else(|err| panic!("{input:?}: {err}")),
+                Time::new(1_203_021_045 - i64::from(offset), offset),
+                "{input:?}: RFC folding preserves the explicit offset and instant"
+            );
+        }
+    }
+    for input in [
+        ["Thu,", "14 Feb 2008 20:30:45 +0200"].join("\r\n"),
+        ["Thu, 14 Feb 2008", "20:30:45 NT"].join("\r\n"),
+        ["Thu, 14 Feb 2008", " 20:30:60 NT"].join("\r\n"),
+        ["2008-02-14", " 20:30:45 NT"].join("\r\n"),
+        ["Thu,", " 14 Feb 2008 20:30:45 +0200"].join("\n"),
+        ["2008-02-14", " 20:30:45 +0200"].join("\r\n"),
+        ["last Friday", " at noon"].join("\r\n"),
+    ] {
+        assert!(
+            gix_date::parse(&input, Some(now.clone())).is_err(),
+            "{input:?}: only RFC folding admits a line break"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_rfc2822_year_keeps_the_calendar_and_zone() -> TestResult {
+    let now: gix_date::ZonedDateTime = "2009-08-30T19:20:00[UTC]".parse()?;
+    for reference in [None, Some(now)] {
+        for (zone, offset) in [("-0500", -18_000), ("CET", 3_600)] {
+            let input = format!("Thu, 14 Feb 108 20:30:45 {zone}");
+            assert_eq!(
+                gix_date::parse(&input, reference.clone())?,
+                Time::new(1_203_021_045 - i64::from(offset), offset),
+                "{input}: the RFC year 108 denotes 2008 and retains its explicit zone"
+            );
+        }
+        assert!(
+            gix_date::parse("Thu, 14 Feb 108 20:30:60 -0500", reference).is_err(),
+            "legacy RFC recognition preserves leap-second validation"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn short_rfc2822_years_use_the_same_pivot_with_comments_and_whitespace() -> TestResult {
+    for (short, year) in [(49, 2049), (50, 1950), (59, 1959)] {
+        let expected = gix_date::parse(&format!("{year}-02-14 20:30:45 +0000"), None)?;
+        for weekday in ["Thu, ", ""] {
+            for (comment, clock) in [
+                ("", "20:30:45"),
+                ("", "20 : 30 : 45"),
+                ("", "20\r\n : 30 : 45"),
+                ("(note (nested)) ", "20:30:45"),
+            ] {
+                let input = format!("{weekday}14 Feb {comment}{short} {clock} +0000");
+                assert_eq!(
+                    gix_date::parse(&input, None)?,
+                    expected,
+                    "{input:?}: valid comments and clock whitespace preserve the RFC year pivot"
+                );
+            }
+        }
+    }
+    let now: gix_date::ZonedDateTime = "2009-08-30T19:20:00[UTC]".parse()?;
+    for reference in [None, Some(now)] {
+        for input in [
+            "14 Feb 59 20:30:45+0000",
+            "14 Feb (note) 59 20:30:45+0000",
+            "29 Feb 000 12:00:00 +0000",
+            "29 Feb (note) 000 12 : 00 : 00 +0000",
+        ] {
+            assert!(
+                gix_date::parse(input, reference.clone()).is_err(),
+                "{input}: an invalid mail date must not be reinterpreted with a different year rule"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn obsolete_rfc2822_zones_are_explicitly_utc() -> TestResult {
+    let now: gix_date::ZonedDateTime = "2009-08-30T19:20:00[America/New_York]".parse()?;
+    for input in [
+        "Thu, 14 Feb 2008 20:30:45 A",
+        "14 Feb 2008 20:30:45 y",
+        "Thu, 14 Feb 2008 20:30:45 T",
+        "Thu, 14 Feb 2008 20:30:45 XYZ",
+        "Thu, 14 Feb 2008 20:30:45 MAY",
+    ] {
+        for reference in [None, Some(now.clone())] {
+            assert_eq!(
+                gix_date::parse(input, reference)?,
+                Time::new(1_203_021_045, 0),
+                "{input}: RFC 2822 obsolete zones have a reference-independent interpretation"
+            );
+        }
+    }
+    assert_eq!(
+        gix_date::parse("2008-02-14 20:30:45 A", Some(now))?,
+        Time::new(1_203_039_045, -18_000),
+        "outside RFC 2822 syntax, an unknown word does not supply an offset"
+    );
+    Ok(())
+}
+
+#[test]
+fn signed_iso_years_are_calendar_fields() -> TestResult {
+    let now: gix_date::ZonedDateTime = "2009-08-30T19:20:00[UTC]".parse()?;
+    let offset = jiff::tz::Offset::from_hours(-5)?;
+    for (input, year) in [
+        ("-0001-02-14 20:30:45 -0500", -1),
+        ("-1-02-14 20:30:45 -0500", -1),
+        ("-0001-02-14T20:30:45-05:00", -1),
+        ("+0001-02-14 20:30:45 -0500", 1),
+    ] {
+        let timestamp = offset.to_timestamp(jiff::civil::date(year, 2, 14).at(20, 30, 45, 0))?;
+        for reference in [None, Some(now.clone())] {
+            assert_eq!(
+                gix_date::parse(input, reference)?,
+                Time::new(timestamp.as_second(), offset.seconds()),
+                "{input}: a leading signed year preserves the calendar and the explicit timezone"
+            );
+        }
+    }
+    for input in ["-0001-02-29 20:30:45 -0500", "-0001-13-02 20:30:45 -0500"] {
+        assert!(
+            gix_date::parse(input, Some(now.clone())).is_err(),
+            "{input}: signed ISO dates validate their fields"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn complete_dates_keep_their_offset_before_relative_fallback() -> TestResult {
+    let now: gix_date::ZonedDateTime = "2009-08-30T19:20:00[UTC]".parse()?;
+    for input in [
+        "2008-02-14 20:30:45 -0500 1 day ago",
+        "14 Feb 2008 20:30:45 -0500 today",
+    ] {
+        for reference in [None, Some(now.clone())] {
+            assert_eq!(
+                gix_date::parse(input, reference)?,
+                Time::new(1_203_039_045, -18_000),
+                "{input}: the complete date and clock have precedence over fallback expressions"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn time_without_offset_defaults_to_utc_without_reference() -> TestResult {
     let time = gix_date::parse("1979-02-26 18:30:00", None)?;
     assert_eq!(time.offset, 0, "without a reference timezone, dates default to UTC");
@@ -113,11 +376,19 @@ fn short() -> gix_testtools::Result {
         "without a reference, a short date continues to use UTC midnight"
     );
     let fractional_reference: gix_date::ZonedDateTime = "2009-08-30T23:59:59.5[UTC]".parse()?;
-    for input in ["1969.12.31", "12/31/1969", "1969-12-31"] {
+    for (input, seconds) in [
+        ("1969.12.31", -1),
+        ("12/31/1969", -1),
+        ("1969-12-31", -1),
+        ("1969.12.31 0 days ago", -1),
+        ("12/31/1969 0 days ago", -1),
+        ("1969-12-31 0 days ago", -1),
+        ("1969-12-31 1 second ago", -2),
+    ] {
         assert_eq!(
             gix_date::parse(input, Some(fractional_reference.clone()))?,
-            Time::new(-1, 0),
-            "{input}: a fractional reference must not advance the requested date to January 1, 1970"
+            Time::new(seconds, 0),
+            "{input}: a numeric date inherits the whole-second clock before relative arithmetic"
         );
     }
     Ok(())
@@ -165,9 +436,44 @@ fn short_dates_use_target_rules_and_preserve_the_local_clock() -> TestResult {
             "2024-11-03 01:30:00 -0400",
         ),
         (
+            "2024-11-03T01:30:00-05:00[America/New_York]",
+            "2024-11-03 0 days ago",
+            "2024-11-03 01:30:00 -0400",
+        ),
+        (
+            "2024-11-03T01:30:00-05:00[America/New_York]",
+            "0 days ago",
+            "2024-11-03 01:30:00 -0500",
+        ),
+        (
             "2025-01-15T02:30:00[America/New_York]",
             "2024-03-10",
             "2024-03-10 03:30:00 -0400",
+        ),
+        (
+            "2025-01-15T02:30:00[America/New_York]",
+            "2024-03-10 02:30:00.0 seconds ago",
+            "2024-03-10 02:30:00 -0500",
+        ),
+        (
+            "2025-01-15T02:30:00[America/New_York]",
+            "2024-03-10 02:30:00.1 Sunday ago",
+            "2024-03-03 02:30:00 -0500",
+        ),
+        (
+            "2025-01-15T02:30:00[America/New_York]",
+            "2024-03-17 02:30:00.1 Sunday ago",
+            "2024-03-10 02:30:00 -0500",
+        ),
+        (
+            "2025-01-15T02:30:00[America/New_York]",
+            "2024-03-17 02:30:00.1 Sunday ago 1 Sunday ago",
+            "2024-03-03 02:30:00 -0500",
+        ),
+        (
+            "2025-01-15T02:30:00[America/New_York]",
+            "2024-03-10 02:30:00.1 second ago",
+            "2024-03-10 03:29:59 -0400",
         ),
         (
             "2025-07-15T02:30:00[America/New_York]",
@@ -202,18 +508,60 @@ fn rfc2822() {
 
 #[test]
 fn named_zones_can_touch_a_clock() -> TestResult {
-    for input in ["2008-02-14 20:30:45CET", "Thu, 14 Feb 2008 20:30:45cet"] {
+    for (input, seconds) in [
+        ("2008-02-14 20:30:45CET", 1_203_017_445),
+        ("Thu, 14 Feb 2008 20:30:45cet", 1_203_017_445),
+        ("Thu, 14 Feb 59 20:30:45 CET", -343_283_355),
+        ("Thu, 14 Feb 59 20:30:45CET", -343_283_355),
+        ("Thu, 14 Feb 59 20\r\n : 30 : 45cet", -343_283_355),
+    ] {
         assert_eq!(
             gix_date::parse(input, None)?,
-            Time::new(1_203_017_445, 3600),
-            "a zone attached to a complete clock has the same meaning as a separated zone"
+            Time::new(seconds, 3600),
+            "{input:?}: a zone touching the clock preserves the year interpretation and offset"
+        );
+    }
+    let now: gix_date::ZonedDateTime = "2009-08-30T19:20:00[America/New_York]".parse()?;
+    for input in ["Thu, 14 Feb 2008 20:30:45 UT", "February 14 2008 20:30:45 UT"] {
+        assert_eq!(
+            gix_date::parse(input, Some(now.clone()))?,
+            Time::new(1_203_021_045, 0),
+            "{input}: the RFC 2822 designator UT means UTC in either layout"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn textual_date_comments_do_not_supply_calendar_fields() -> TestResult {
+    for input in [
+        "Thu, 14 Feb 2008 20:30:45 -0500 (April)",
+        "Thu, 14 Feb (comment (April)) 2008 20:30:45 -0500",
+        "Thu, 14 Feb 2008 203045 (seconds ago) -0500",
+    ] {
+        assert_eq!(
+            gix_date::parse(input, None)?,
+            Time::new(1_203_039_045, -18_000),
+            "{input}: a comment cannot change the date"
         );
     }
     assert_eq!(
-        gix_date::parse("Thu, 14 Feb 2008 20:30:45 UT", None)?,
-        Time::new(1_203_021_045, 0),
-        "RFC 2822 still recognizes its standard UT designator"
+        gix_date::parse("Thu, 14 Feb 2008 20:30:45 +0200 (note [CET])", None)?,
+        Time::new(1_203_013_845, 7_200),
+        "square brackets inside a textual date comment are comment text"
     );
+    let now: gix_date::ZonedDateTime = "2009-08-30T19:20:00[UTC]".parse()?;
+    for input in [
+        "Feb 14 2008 12:00:00.0 seconds ago -0500",
+        "Feb 14 2008 12:00:00.0 seconds ago -0500 (April)",
+        "14-Feb-2008 12:00:00.0 seconds ago -0500 (note (April))",
+    ] {
+        assert_eq!(
+            gix_date::parse(input, Some(now.clone()))?,
+            Time::new(1_203_008_400, -18_000),
+            "{input}: comments stay inert when a relative count adjusts a textual date"
+        );
+    }
     Ok(())
 }
 
@@ -352,6 +700,25 @@ fn bad_raw() {
 }
 
 #[test]
+fn malformed_raw_dates_cannot_be_reinterpreted_as_calendar_fields() -> TestResult {
+    let now: gix_date::ZonedDateTime = "2009-08-30T19:20:00[UTC]".parse()?;
+    for input in ["42 +05:30", "42 -05", "42 +0060", "42 +000001"] {
+        for reference in [None, Some(now.clone())] {
+            assert!(
+                gix_date::parse(input, reference).is_err(),
+                "{input}: a malformed raw date must never supply an inferred calendar year"
+            );
+        }
+    }
+    assert_eq!(
+        gix_date::parse("42 +0530", Some(now))?,
+        Time::new(42, 19_800),
+        "a valid raw timestamp keeps its explicit epoch seconds and offset"
+    );
+    Ok(())
+}
+
+#[test]
 fn double_negation_in_offset() {
     let actual = gix_date::parse_header("1288373970 --700").unwrap();
     assert_eq!(
@@ -456,11 +823,6 @@ mod textual_dates {
     #[test]
     fn local_textual_dates_preserve_the_inferred_offset() -> gix_testtools::TestResult {
         let now: jiff::ZonedDateTime = "2024-01-15T10:00:00[America/New_York]".parse()?;
-        assert_eq!(
-            gix_date::parse("February 14 2008 20:30:45 UT", Some(now.clone()))?,
-            Time::new(1_203_039_045, -18000),
-            "UT is filler in Git's flexible grammar, rather than a named timezone"
-        );
         let time = gix_date::parse("March 10 2024 02:30:00", Some(now))?;
         assert_eq!(
             time,
@@ -494,6 +856,11 @@ mod textual_dates {
             ("June 2008 12:34:56", "2008-06-01 12:34:56", None),
             ("June 12:34:56 2008", "2008-06-01 12:34:56", None),
             ("June 12:34:56 2008 -0500", "2008-06-01 12:34:56", Some("-0500")),
+            ("June 12:34:56 08 +0200", "2008-06-01 12:34:56", Some("+0200")),
+            ("June 12:34:56 00 +0200", "2000-06-01 12:34:56", Some("+0200")),
+            ("June 12:34:56 37 +0200", "2037-06-01 12:34:56", Some("+0200")),
+            ("June 12:34:56 08 2009 +0200", "2009-06-08 12:34:56", Some("+0200")),
+            ("12:34:56 June 08 09 +0200", "2009-06-08 12:34:56", Some("+0200")),
             ("June 7 2009 +0200 12:34:56", "2009-06-07 12:34:56", Some("+0200")),
             ("June 7 2009 CET 12:34:56", "2009-06-07 12:34:56", Some("+0100")),
             ("June 2008 +0200 12:34:56", "2008-06-01 12:34:56", Some("+0200")),
@@ -508,6 +875,10 @@ mod textual_dates {
                 );
             }
         }
+        assert!(
+            gix_date::parse("June 12:34:56 08 +", Some(local_now)).is_err(),
+            "a date with an inferred day still rejects a malformed offset"
+        );
         let summer = jiff::Timestamp::from_second(1_251_660_000)?
             .to_zoned_datetime(jiff::tz::TimeZone::get("America/New_York")?);
         assert_eq!(
@@ -624,9 +995,7 @@ mod textual_dates {
             "February 14 2008 20:30:45.123. -0500",
             "Fe 14 2008 20:30:45 +0000",
             "Februbbish 14 2008 20:30:45 +0000",
-            "February14 2008 20:30:45 +0000",
-            "14-Feb-2008 20:30:45 +0000",
-            "Feb-14-2008 20:30:45 +0000",
+            "June 12:00 32nd +0000",
             "February 14 20:30:45 +0000",
             "February 14 2008 +0000",
             "February 32 2008 20:30:45 +0000",
@@ -682,11 +1051,6 @@ mod numeric_dates {
             ("02.03.08", 1204489845),
             ("14/02/08", 1203021045),
             ("02.14.08", 1203021045),
-            ("99/02/14", 919024245),
-            ("99/14/02", 919024245),
-            ("71.02.14", 35411445),
-            ("71.14.02", 35411445),
-            ("071/2/14", 35411445),
             ("08/02/14", 1407011445),
             ("08.02.14", 1391891445),
         ] {
@@ -694,7 +1058,7 @@ mod numeric_dates {
             assert_eq!(
                 gix_date::parse(&input, None).expect("all three numeric date fields and a clock are present"),
                 Time::new(seconds, 0),
-                "{input}: a first value greater than 31 cannot be a day and is interpreted as a short year"
+                "{input}: the separator chooses the preferred month and day positions"
             );
         }
         for date in ["02/14/08", "14.02.08"] {
@@ -712,8 +1076,6 @@ mod numeric_dates {
         for date in [
             "2008/02/14",
             "2008.02.14",
-            "2008/14/02",
-            "2008.14.02",
             "02/14/2008",
             "14/02/2008",
             "14.02.2008",
@@ -721,7 +1083,7 @@ mod numeric_dates {
         ] {
             let input = format!("{date} 20:30:45 -0500");
             assert_eq!(
-                gix_date::parse(&input, None).expect("four-digit dates retain both field orderings"),
+                gix_date::parse(&input, None).expect("the date has a valid four-digit year and calendar order"),
                 Time::new(1203039045, -18000),
                 "{input}: short-year support does not change existing four-digit dates"
             );
@@ -740,6 +1102,25 @@ mod numeric_dates {
                 );
             }
         }
+    }
+
+    #[test]
+    fn spelling_determines_calendar_order_in_both_scans() -> gix_testtools::TestResult {
+        let expected = gix_date::parse("2008-12-03 09:00 +0000", None)?;
+        for reference in ["2009-01-15T19:20:00[UTC]", "2009-08-30T19:20:00[UTC]"] {
+            let now: gix_date::ZonedDateTime = reference.parse()?;
+            for date in ["12/03/2008", "12/03 2008", "2008 12/03", "03.12.2008", "2008/12/03"] {
+                let input = format!("{date} 09:00");
+                for adjusted in [input.clone(), format!("{input}.0 days ago")] {
+                    assert_eq!(
+                        gix_date::parse(&adjusted, Some(now.clone()))?,
+                        expected,
+                        "{adjusted}: the reference date and zero adjustment preserve December 3"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -781,7 +1162,15 @@ mod numeric_dates {
 
     #[test]
     fn unsupported_years_and_malformed_dates_are_rejected() {
+        let now: gix_date::ZonedDateTime = "2009-08-30T19:20:00[UTC]".parse().expect("valid reference");
         for date in [
+            "2008/14/02",
+            "2008.14.02",
+            "99/02/14",
+            "99/14/02",
+            "71.02.14",
+            "71.14.02",
+            "071/2/14",
             "02/14/100",
             "02/14/32768",
             "32768/02/14",
@@ -794,10 +1183,12 @@ mod numeric_dates {
             "02/29/01",
         ] {
             let input = format!("{date} 20:30:45 +0000");
-            assert!(
-                gix_date::parse(&input, None).is_err(),
-                "{input}: short-year support does not guess individual tokens or normalize invalid calendar dates"
-            );
+            for reference in [None, Some(now.clone())] {
+                assert!(
+                    gix_date::parse(&input, reference).is_err(),
+                    "{input}: validate the chosen field positions independently of a supplied reference"
+                );
+            }
         }
         for clock in ["20:30:45:garbage", "20:30:45:00", "20:30:45:", "20:", "20::30"] {
             for date in ["02/14/08", "20080214T", "2008-02-14"] {
@@ -841,7 +1232,7 @@ mod subsecond_precision {
                         "{input}: numeric fractions are discarded without changing the instant or offset"
                     );
                 }
-                for fraction in ["", "garbage", "123garbage", "123.456", "１２３"] {
+                for fraction in ["", "garbage", "at.random", "123garbage", "123.456", "１２３"] {
                     let input = format!("{date} 20:30:45.{fraction}{zone}");
                     for now in [
                         None,

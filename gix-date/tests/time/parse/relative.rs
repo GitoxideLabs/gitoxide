@@ -8,6 +8,153 @@ fn utc(time: SystemTime) -> ZonedDateTime {
 }
 
 #[test]
+fn numeric_calendar_fields_compose_with_relative_clocks_and_counts() -> gix_error::TestResult {
+    let now: ZonedDateTime = "2009-08-30T19:20:00[UTC]".parse()?;
+    for (input, expected) in [
+        ("6/5", "2009-06-05 19:20:00 +0000"),
+        ("5.6", "2009-06-05 19:20:00 +0000"),
+        ("5.6.noon", "2009-06-05 12:00:00 +0000"),
+        ("5.6.at.noon", "2009-06-05 12:00:00 +0000"),
+        ("2008.02.14.noon", "2008-02-14 12:00:00 +0000"),
+        ("14/02", "2009-02-14 19:20:00 +0000"),
+        ("10/1", "2008-10-01 19:20:00 +0000"),
+        ("12/22", "2008-12-22 19:20:00 +0000"),
+        ("5 2008 June 5pm", "2008-06-05 17:00:00 +0000"),
+        ("June 12:34:56 08th", "2009-06-08 12:34:56 +0000"),
+        ("2008-02-14 11am", "2008-02-14 11:00:00 +0000"),
+        ("2008-02-14 noon", "2008-02-14 12:00:00 +0000"),
+        ("2008-02-14 2 days ago", "2008-02-12 19:20:00 +0000"),
+        ("2008-02-14 one week ago", "2008-02-07 19:20:00 +0000"),
+        ("2008-02-14 one long week ago", "2008-02-07 19:20:00 +0000"),
+        ("2008-02-14 one two week ago", "2008-02-07 19:20:00 +0000"),
+        ("2008-02-14 1 -day ago", "2008-02-13 19:20:00 +0000"),
+        ("2008-02-14 last Monday", "2008-02-11 19:20:00 +0000"),
+        ("2008-02-14 12:34:56.3 days ago", "2008-02-11 12:34:56 +0000"),
+        ("2008-02-14 20:30:45.2 Thursdays ago", "2008-01-31 20:30:45 +0000"),
+        ("2008-02-14 20:30:45.2.Thursdays.ago", "2008-01-31 20:30:45 +0000"),
+        ("2008-02-14 -0002 Thursdays ago", "2008-01-31 19:20:00 +0000"),
+        ("2008-02-14 -2 Thu", "2008-01-31 19:20:00 +0000"),
+        ("2008-02-14 123456.3 days ago", "2008-02-11 12:34:56 +0000"),
+        ("2008-02-14 1234.3 days ago", "2008-02-11 12:34:00 +0000"),
+        ("2008-02-14 12.3 days ago", "2008-02-11 12:00:00 +0000"),
+        ("20080214 123456.3 days ago", "2008-02-11 12:34:56 +0000"),
+        ("20080214T123456.3 days ago", "2008-02-11 12:34:56 +0000"),
+        ("3:00 -0500", "2009-08-30 03:00:00 +0000"),
+    ] {
+        assert_eq!(
+            gix_date::parse(input, Some(now.clone()))?,
+            gix_date::parse(expected, None)?,
+            "{input}: relative parsing uses complete numeric fields and the same component boundaries"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn attached_relative_words_and_iso_clocks_keep_the_calendar() -> gix_error::TestResult {
+    let now: ZonedDateTime = "2009-08-30T19:20:00[UTC]".parse()?;
+    for (input, expected) in [
+        ("5.6tea", "2009-06-05 17:00:00 +0000"),
+        ("5.6TEA", "2009-06-05 17:00:00 +0000"),
+        ("2008-02-14tea", "2008-02-14 17:00:00 +0000"),
+        ("5.6two days ago", "2009-06-03 19:20:00 +0000"),
+        ("5.6 09:30", "2009-06-05 09:30:00 +0000"),
+    ] {
+        assert_eq!(
+            gix_date::parse(input, Some(now.clone()))?,
+            gix_date::parse(expected, None)?,
+            "{input}: the full clock or relative word determines how the date is used"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn long_spelled_count_sequences_keep_the_first_count() -> gix_error::TestResult {
+    let now: ZonedDateTime = "2009-08-30T19:20:00[UTC]".parse()?;
+    let input = format!("2008-02-14 one {}week ago", "two ".repeat(16_000));
+    assert_eq!(
+        gix_date::parse(&input, Some(now))?,
+        gix_date::Time::new(1_202_412_000, 0),
+        "a run of spelled-out numbers contributes one pending count"
+    );
+    Ok(())
+}
+
+#[test]
+fn seconds_followed_by_a_unit_are_counts_even_at_the_epoch_threshold() -> gix_error::TestResult {
+    let now: ZonedDateTime = "2009-08-30T19:20:00[UTC]".parse()?;
+    for (input, seconds) in [
+        ("100000000 seconds ago", 1_151_660_000),
+        ("100000000 or so seconds ago", 1_151_660_000),
+        ("100000000 (seconds ago)", 1_151_660_000),
+        ("100000000 (or so (seconds) ago)", 1_151_660_000),
+        ("86400000 (seconds ago)", 1_165_260_000),
+        ("864000 or so seconds ago", 1_250_796_000),
+        ("864000 (seconds ago)", 1_250_796_000),
+        ("864000 (or so (seconds) ago)", 1_250_796_000),
+    ] {
+        assert_eq!(
+            gix_date::parse(input, Some(now.clone())).unwrap_or_else(|err| panic!("{input}: {err}")),
+            gix_date::Time::new(seconds, 0),
+            "{input}: a unit makes the number a duration even after filler words"
+        );
+        assert!(
+            gix_date::parse(input, None).is_err(),
+            "{input}: a duration requires a reference"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn relative_punctuation_keeps_counts_and_clock_words() -> gix_error::TestResult {
+    let now: ZonedDateTime = "2009-08-30T19:20:00[UTC]".parse()?;
+    for (input, seconds) in [
+        ("2days-03hours", 1_251_476_400),
+        ("2days-3hours", 1_251_476_400),
+        ("2 days -03:00", 1_251_487_200),
+        ("last Friday (at noon)", 1_251_460_800),
+        ("3:00.yesterday", 1_251_514_800),
+        ("3:00. yesterday", 1_251_514_800),
+        ("3:00. 1 day ago", 1_251_514_800),
+        ("12:00.3 Mondays", 1_249_905_600),
+        ("12:00.3.Mondays", 1_249_905_600),
+        ("yesterday 12:00.3 Mondays", 1_249_905_600),
+        ("3:00.one.day.ago", 1_251_514_800),
+        ("3:00.and.also.yesterday", 1_251_514_800),
+        ("3:00.and.1.day.ago", 1_251_514_800),
+        ("09:30.at.noon", 1_251_547_200),
+        ("yesterday-09:30", 1_251_538_200),
+        ("yesterday-9:30", 1_251_538_200),
+        ("yesterday-6pm", 1_251_568_800),
+        ("yesterday-06pm", 1_251_568_800),
+        ("yesterday-6 PM", 1_251_568_800),
+        ("yesterday -09:30", 1_251_573_600),
+        ("yesterday - 09:30", 1_251_538_200),
+        ("2 days ago-09:30", 1_251_451_800),
+        ("2 days ago-9:30", 1_251_451_800),
+        ("2 days ago -09:30", 1_251_487_200),
+        ("2 days ago -- 3 hours ago", 1_251_476_400),
+        ("2 days ago --3 hours ago", 1_251_476_400),
+        ("2 days ago - 3 hours ago", 1_251_476_400),
+    ] {
+        assert_eq!(
+            gix_date::parse(input, Some(now.clone())).unwrap_or_else(|err| panic!("{input}: {err}")),
+            gix_date::Time::new(seconds, 0),
+            "{input}: separators retain subsequent relative operations and a numeric zone stays a zone"
+        );
+    }
+    for input in ["3:00.", "3:00. -0500", "3:00.. yesterday"] {
+        assert!(
+            gix_date::parse(input, Some(now.clone())).is_err(),
+            "{input}: a clock's dot requires fraction digits or a relative operation"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn normalization_preserves_the_requested_local_clock() -> gix_testtools::TestResult {
     // Intentional difference: Git carries now's DST flag into the pre-transition clock,
     // producing March 9 at 23:00. March 10 midnight is 1710046800 with the actual -0500 offset.
@@ -57,7 +204,32 @@ fn delimited_numeric_dates_are_absolute_not_relative_guesses() -> gix_testtools:
             "{input}: like Git, the missing clock is filled from the current time"
         );
     }
-    for input in ["02/30/2008"] {
+    for input in [
+        "02/30/2008",
+        "2008-2",
+        "2008-02",
+        "05-06",
+        "5.6T09:30",
+        "5.6T0900",
+        "5.6 T0900",
+        "Jan 5.2 days ago",
+        "June 12:00 32nd +0000",
+        "2008/02/+14 20:30:45 +0000",
+        "2008/02/-14 20:30:45 +0000",
+        "2008.02.+14 20:30:45 +0000",
+        "2008-02-+14 20:30:45 +0000",
+        "2008/02/.noon",
+        "5.6..noon",
+        "5.6.unknown",
+        "5.6Tmissing at noon",
+        "2008-02-14T864000 (seconds ago)",
+        "864000 (notes)",
+        "2008-02-14 +",
+        "2008-02-14-",
+        "14.02.2008 +",
+        "14 Feb 2008 -",
+        "14 Feb 0500 + (offset missing)",
+    ] {
         for reference in [None, Some(now.clone())] {
             assert!(
                 gix_date::parse(input, reference).is_err(),
@@ -81,7 +253,13 @@ fn annotated_iso_dates_do_not_reach_relative_guessing() -> gix_testtools::TestRe
         "2008-02-14T20:30:45-0500 (EST)",
         "2008-02-14t20:30:45-0500 (EST)",
         "2008-02-14, 20:30:45 -0500 (EST)",
+        "Thu, 14 Feb 2008 20:30:45 +0200 [CET]",
+        "2008-02-14 20:30:45 +0200 [CET]",
+        "2008-02-14 12.garbageZ",
+        "2008-02-14 12.05.01Z",
         "2008-02-14 25:30:45 -0500",
+        "2008-02-14Tmissing",
+        "20080214Tmissing",
     ] {
         for reference in [None, Some(now.clone())] {
             assert!(
@@ -210,10 +388,11 @@ fn textual_month_fragments_infer_missing_calendar_fields() -> gix_testtools::Res
         ("July", 1248981600),
         ("December", 1230664800),
         ("December 31", 1230751200),
+        ("25-Dec-2004", 1104002400),
+        ("Dec-25", 1230232800),
+        ("Jan 5 2 days ago", 1231010400),
         ("August 31", 1251746400),
         ("January 5th noon pm", 1231156800),
-        ("6AM, June 7, 2009", 1244354400),
-        ("June 7 6am 2009", 1244354400),
         ("Dec 6, 1992", 723669600),
         ("Dec 02", 1228245600),
         ("Dec 0002", 1228245600),
@@ -232,7 +411,7 @@ fn textual_month_fragments_infer_missing_calendar_fields() -> gix_testtools::Res
         ("Sept 5", 1220642400),
         ("Septe 5", 1220642400),
         ("JUNE7", 1244402400),
-        ("6AM, June7, 2009", 1244354400),
+        ("May 6pm", 1243706400),
         ("July 5th noon", 1246795200),
     ] {
         assert_eq!(
@@ -429,6 +608,64 @@ fn weekday_selection_and_fixed_duration_days_have_distinct_dst_semantics() -> gi
 }
 
 #[test]
+fn padded_weekday_counts_match_unpadded_counts() -> gix_error::TestResult {
+    let now: ZonedDateTime = "2009-08-30T19:20:00[UTC]".parse()?;
+    for (padded, unpadded) in [("000060", "60"), ("00000060", "60"), ("000005", "5")] {
+        let input = format!("{padded} Mondays ago");
+        let expected = gix_date::parse(&format!("{unpadded} Mondays ago"), Some(now.clone()))?;
+        assert_eq!(
+            gix_date::parse(&input, Some(now.clone()))?,
+            expected,
+            "{input}: decimal padding preserves a counted weekday"
+        );
+    }
+    let expected = gix_date::parse("2007-09-24 12:00:00 +0000", None)?;
+    for input in ["101 Mondays ago 12:00", "00000101 Mondays ago 12:00"] {
+        assert_eq!(
+            gix_date::parse(input, Some(now.clone()))?,
+            expected,
+            "{input}: an explicit count retains its role even when it resembles a compact date"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn short_dates_keep_explicit_weekday_counts() -> gix_error::TestResult {
+    let now: ZonedDateTime = "2008-02-14T19:20:00[UTC]".parse()?;
+    for input in [
+        "2008-02-14 02 Mondays ago",
+        "2008-02-14 2 Mondays ago",
+        "2008-02-14 +02 Mondays ago",
+        "2008-02-14 0002 Mondays ago",
+        "2008-02-14 000002 Mondays ago",
+        "2008-02-14 02 Mon",
+    ] {
+        assert_eq!(
+            gix_date::parse(input, Some(now.clone()))?,
+            gix_date::Time::new(1_202_152_800, 0),
+            "{input}: subtract two Mondays and inherit the reference clock"
+        );
+        assert!(
+            gix_date::parse(input, None).is_err(),
+            "{input}: counted weekdays need a reference"
+        );
+    }
+    for input in [
+        "2008-02-14 2 Mondays at noon",
+        "2008-02-14 02 Mondays at noon",
+        "2008-02-14 0002 Mondays at noon",
+    ] {
+        assert_eq!(
+            gix_date::parse(input, Some(now.clone()))?,
+            gix_date::Time::new(1_202_126_400, 0),
+            "{input}: a named clock after the weekday preserves the count regardless of padding"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn counted_weekdays_require_now_and_check_overflow() {
     assert!(
         gix_date::parse("last tuesday", None).is_err(),
@@ -562,6 +799,10 @@ fn am_pm_adjustments_use_local_clock_components() -> gix_testtools::Result {
         ("12pm", "2009-08-31 12:00:00 +0800"),
         ("PM", "2009-08-31 15:20:00 +0800"),
         ("6am yesterday", "2009-08-30 06:00:00 +0800"),
+        ("yesterday-6:30 -0500 PM", "2009-08-30 18:30:00 +0800"),
+        ("6:30pm yesterday am", "2009-08-30 06:30:00 +0800"),
+        ("18:30 yesterday am", "2009-08-30 06:30:00 +0800"),
+        ("12:30am pm", "2009-08-31 12:30:00 +0800"),
     ] {
         assert_eq!(
             gix_date::parse(input, Some(now.clone()))?,
@@ -648,6 +889,10 @@ fn numeric_clocks_check_component_and_timestamp_ranges() {
             "{input:?} is not a clock that Git's set_time() accepts"
         );
     }
+    assert!(
+        gix_date::parse("123456", Some(utc(SystemTime::UNIX_EPOCH))).is_err(),
+        "an unmarked compact clock needs a calendar date"
+    );
     assert!(
         gix_date::parse("24:00", Some(jiff::Timestamp::MAX.to_zoned_datetime(TimeZone::UTC))).is_err(),
         "clock rollover beyond the timestamp range returns an error"

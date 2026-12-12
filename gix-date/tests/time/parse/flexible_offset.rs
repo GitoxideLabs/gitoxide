@@ -1,6 +1,79 @@
 use gix_date::Time;
 
 #[test]
+fn relative_adjustments_keep_an_explicit_calendar_offset() -> gix_error::TestResult {
+    let utc: gix_date::ZonedDateTime = "2009-08-30T19:20:00[UTC]".parse()?;
+    let new_york: gix_date::ZonedDateTime = "2024-03-10T03:30:00[America/New_York]".parse()?;
+    for (input, now, expected) in [
+        (
+            "Feb 14 2008 20:30:45.0 seconds ago -0500",
+            &utc,
+            "2008-02-14 20:30:45 -0500",
+        ),
+        (
+            "2008-02-14 12:34:56.3 days ago -0500",
+            &utc,
+            "2008-02-11 12:34:56 -0500",
+        ),
+        (
+            "-0500 2024-03-10 03:30:00.1 day ago",
+            &new_york,
+            "2024-03-09 03:30:00 -0500",
+        ),
+        ("1 day ago -0500", &new_york, "2024-03-09 02:30:00 -0500"),
+    ] {
+        assert_eq!(
+            gix_date::parse(input, Some(now.clone()))?,
+            gix_date::parse(expected, None)?,
+            "{input}: only an explicit date and clock anchor the adjustment in its supplied offset"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_numeric_offsets_cannot_turn_into_local_or_unsigned_zones() -> gix_error::TestResult {
+    let now: gix_date::ZonedDateTime = "2025-07-15T10:00:00[America/New_York]".parse()?;
+    for date in ["2008-02-14 20:30:45", "June 2008 12:34:56"] {
+        for offset in [
+            "-5", "-5:", "-:30", "--0500", "-- 0500", "+-0500", "- 0500", "- 05:30", "+05::00", "+0260", "+0500.5",
+            "-05:30.1", "+", "-",
+        ] {
+            let input = format!("{date} {offset}");
+            for reference in [None, Some(now.clone())] {
+                assert!(
+                    gix_date::parse(&input, reference).is_err(),
+                    "{input}: the offset has invalid syntax even when the parser could use the trailing digits"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn short_date_offsets_keep_the_inherited_clock_with_weekday_labels() -> gix_error::TestResult {
+    let now: gix_date::ZonedDateTime = "2009-08-30T19:20:00[UTC]".parse()?;
+    for input in ["2008-02-14 -0500", "2008-02-14 -0500 Thu", "2008-02-14 -05 Thursday"] {
+        assert_eq!(
+            gix_date::parse(input, Some(now.clone()))?,
+            Time::new(1_203_034_800, -18_000),
+            "{input}: a short date keeps the inherited local clock and the supplied offset"
+        );
+        assert_eq!(
+            gix_date::parse(input, None)?,
+            Time::new(1_202_965_200, -18_000),
+            "{input}: a short date uses its explicit zone at midnight without a reference"
+        );
+    }
+    assert!(
+        gix_date::parse("2008-02-14 -0560 Thu", Some(now)).is_err(),
+        "a weekday label must not mask malformed offset minutes"
+    );
+    Ok(())
+}
+
+#[test]
 fn timezone_inference_preserves_jiffs_timestamp_range() -> gix_error::TestResult {
     let inputs = [
         "12/31/9999 00:00:00",

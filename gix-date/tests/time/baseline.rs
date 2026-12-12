@@ -1,5 +1,5 @@
 use gix_date::{
-    SecondsSinceUnixEpoch,
+    Time,
     time::{Format, format},
 };
 use gix_testtools::Result;
@@ -8,7 +8,8 @@ use std::sync::LazyLock;
 struct Sample {
     format_name: Option<String>,
     exit_code: usize,
-    seconds: SecondsSinceUnixEpoch,
+    time: Time,
+    compare_offset: bool,
     now: Option<gix_date::ZonedDateTime>,
 }
 
@@ -23,11 +24,9 @@ static BASELINE: LazyLock<Vec<(String, Sample)>> = LazyLock::new(|| {
         while let Some(date_str) = lines.next() {
             let format_name = lines.next().expect("five lines per baseline").to_string();
             let exit_code = lines.next().expect("five lines per baseline").parse()?;
-            let seconds: SecondsSinceUnixEpoch = lines
-                .next()
-                .expect("five lines per baseline")
-                .parse()
-                .expect("valid epoch value");
+            let time = lines.next().expect("five lines per baseline");
+            let compare_offset = time.contains(' ');
+            let time = time.parse()?;
             let now = match lines.next().expect("five lines per baseline") {
                 "" => None,
                 seconds => {
@@ -39,11 +38,12 @@ static BASELINE: LazyLock<Vec<(String, Sample)>> = LazyLock::new(|| {
                 }
             };
             samples.push((
-                date_str.into(),
+                date_str.replace(r"\r\n", "\r\n"),
                 Sample {
                     format_name: (!format_name.is_empty()).then_some(format_name),
                     exit_code,
-                    seconds,
+                    time,
+                    compare_offset,
                     now,
                 },
             ));
@@ -60,7 +60,8 @@ fn parse_compare_format() -> gix_testtools::TestResult {
         Sample {
             format_name,
             exit_code,
-            seconds: time_in_seconds_since_unix_epoch,
+            time,
+            compare_offset,
             now,
         },
     ) in BASELINE.iter()
@@ -74,11 +75,22 @@ fn parse_compare_format() -> gix_testtools::TestResult {
             continue;
         }
         if let Some(expected) = format_name.as_deref().and_then(|name| name.strip_prefix("GIX_VALUE:")) {
-            let expected: i64 = expected.parse().expect("intentional extensions record epoch seconds");
+            let (expected, offset) = expected
+                .split_once(' ')
+                .map_or((expected, None), |(seconds, offset)| (seconds, Some(offset)));
+            let actual = res.expect("intentional extensions produce a date");
             assert_eq!(
-                res?.seconds, expected,
+                actual.seconds,
+                expected.parse::<i64>()?,
                 "{pattern:?}: use the independently derived date documented in the fixture"
             );
+            if let Some(offset) = offset {
+                assert_eq!(
+                    actual.offset,
+                    offset.parse::<i32>()?,
+                    "{pattern:?}: preserve the documented offset"
+                );
+            }
             continue;
         }
         if let Some(delta) = format_name.as_deref().and_then(|name| name.strip_prefix("GIX_DIFF:")) {
@@ -86,7 +98,7 @@ fn parse_compare_format() -> gix_testtools::TestResult {
             assert_eq!(*exit_code, 0, "Git accepts {pattern:?}");
             assert_eq!(
                 res.expect("the intentional difference case parses").seconds,
-                time_in_seconds_since_unix_epoch + delta,
+                time.seconds + delta,
                 "{pattern:?} differs from Git only by the recorded timestamp difference"
             );
             continue;
@@ -97,11 +109,16 @@ fn parse_compare_format() -> gix_testtools::TestResult {
             "{pattern:?} disagrees with baseline: {res:?}"
         );
         if let Ok(t) = res {
-            let actual = t.seconds;
             assert_eq!(
-                actual, *time_in_seconds_since_unix_epoch,
-                "{pattern:?} disagrees with baseline seconds since epoch: {actual:?}"
+                t.seconds, time.seconds,
+                "{pattern:?} disagrees with Git's timestamp for {now:?}"
             );
+            if *compare_offset {
+                assert_eq!(
+                    t.offset, time.offset,
+                    "{pattern:?} disagrees with Git's offset for {now:?}"
+                );
+            }
             if let Some(format_name) = format_name {
                 let reformatted = t.format(match format_name.as_str() {
                     "SHORT" => Format::Custom(format::SHORT),
