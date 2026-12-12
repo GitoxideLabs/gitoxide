@@ -97,7 +97,8 @@ impl Repository {
     /// bounds the number of repeated events before requesting a write, as in Git (default: 100 paths).
     /// Daemon retry, timeout, and response-size limits are configured through
     /// [`gitoxide.fsmonitor`](crate::config::tree::gitoxide::FsMonitor).
-    /// Daemon sockets in alternate locations on remote filesystems currently fall back to ordinary checks.
+    /// Client-only builds look for the socket in the Git directory. Builds with `fsmonitor-server`
+    /// also resolve alternate socket locations for remote Git directories.
     ///
     /// By default, this is set to the fastest and most immediate way of obtaining a status,
     /// which is most similar to
@@ -114,6 +115,10 @@ impl Repository {
     /// Use [`progress::Discard`](crate::progress::Discard) to discard all progress information.
     ///
     /// ### Deviation
+    /// On Unix, an unset `core.fsmonitor` lets status query an already-running daemon in a fully
+    /// trusted repository when its socket is owned by the current user. If the query fails, status
+    /// checks tracked files directly. `core.fsmonitor=true` enables native on-demand startup.
+    ///
     ///
     /// Whereas Git runs the index-modified check before the directory walk to set entries
     /// as up-to-date to (potentially) safe some disk-access, we run both in parallel which
