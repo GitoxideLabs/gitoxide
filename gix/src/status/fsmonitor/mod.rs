@@ -81,8 +81,21 @@ pub(super) fn refresh<'a>(
         .config
         .resolved
         .string_implicit_filter(Core::FS_MONITOR, repo.filter_config_section());
+    let previous = index.fs_monitor().map(gix_index::extension::FsMonitor::token);
+    let discovered = if cfg!(unix)
+        && configured.is_none()
+        && repo.git_dir_trust() == gix_sec::Trust::Full
+        && repo.config.resolved.string_implicit(Core::FS_MONITOR).is_none()
+    {
+        let checkpoint = previous.and_then(daemon::checkpoint);
+        daemon::query(repo, checkpoint.unwrap_or_else(|| b"builtin:fake".as_bstr()), false)?
+            .and_then(parse_v2)
+            .map(|response| (response, checkpoint.is_some()))
+    } else {
+        None
+    };
     let enabled = match configured.as_ref() {
-        None => false,
+        None => discovered.is_some(),
         Some(None) => true,
         Some(Some(value)) => gix_config::Boolean::try_from(value.as_bstr()).map_or(true, |value| value.0),
     };
@@ -120,20 +133,24 @@ pub(super) fn refresh<'a>(
         )
         .with_leniency(repo.config.lenient_config)?
         .unwrap_or(FsMonitor::FORCE_UPDATE_THRESHOLD_DEFAULT);
-    let previous = index.fs_monitor().map(gix_index::extension::FsMonitor::token);
     let command = configured.flatten();
     let builtin = command
         .as_ref()
         .is_none_or(|value| gix_config::Boolean::try_from(value.as_bstr()).is_ok_and(|value| value.0));
     gix_trace::debug!(
         kind = if builtin { "daemon" } else { "hook" },
+        automatic = discovered.is_some(),
         has_previous_token = previous.is_some(),
-        "querying filesystem monitor"
+        "selected filesystem monitor"
     );
-    let response = if builtin {
+    let reuse_checkpoint = discovered
+        .as_ref()
+        .is_none_or(|(_, reuse_checkpoint)| *reuse_checkpoint);
+    let response = if let Some((response, _)) = discovered {
+        Some(response)
+    } else if builtin {
         let token = previous.map_or_else(|| "builtin:fake".into(), |token| token_bytes(Some(token)));
-        let options = daemon::options(repo)?;
-        daemon::query(repo, token.as_bstr(), options).ok().and_then(parse_v2)
+        daemon::query(repo, token.as_bstr(), true)?.and_then(parse_v2)
     } else {
         let version = repo
             .config
@@ -160,6 +177,7 @@ pub(super) fn refresh<'a>(
     };
     let previous_valid = index
         .fs_monitor()
+        .filter(|_| reuse_checkpoint)
         .and_then(|monitor| monitor.valid_entries(index.entries().len()));
     let has_checkpoint = previous_valid.is_some();
     let mut use_untracked = has_checkpoint;
@@ -250,7 +268,7 @@ fn invalidate<'a>(
                 .split(|byte| *byte == b'/')
                 .any(|part| part == b".." || part == b".")
         {
-            gix_trace::debug!("filesystem monitor returned an invalid path; scanning all entries");
+            gix_trace::warn!("filesystem monitor returned an invalid path; scanning all entries");
             return None;
         }
         let path = path.as_bstr();
@@ -305,7 +323,7 @@ fn token_bytes(token: Option<&Token>) -> BString {
 
 fn parse_v2(data: Vec<u8>) -> Option<(Token, Vec<u8>)> {
     let Some(end) = data.find_byte(0).filter(|end| *end != 0) else {
-        gix_trace::debug!("filesystem monitor response has a missing or empty v2 token");
+        gix_trace::warn!("filesystem monitor response has a missing or empty v2 token; scanning files");
         return None;
     };
     Some((
