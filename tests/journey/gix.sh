@@ -265,6 +265,41 @@ title "gix (with repository)"
         expect_run $WITH_FAILURE test -e .git/AUTO_MERGE
         expect_run $SUCCESSFULLY "$exe_plumbing" --no-verbose is-clean
       }
+      it "refuses to reset while the index is locked, leaving the worktree alone" && {
+        echo interrupted >file
+        touch .git/index.lock
+        expect_run $WITH_FAILURE "$exe_plumbing" --no-verbose reset --mode hard HEAD
+        expect_equals "$(cat file)" "interrupted"
+        rm .git/index.lock
+      }
+      it "never deletes files through a symlinked directory" && {
+        expect_run $SUCCESSFULLY "$exe_plumbing" --no-verbose reset --mode hard HEAD
+        mkdir sub
+        echo gone >sub/file
+        git add sub
+        git commit -q -m "sub commit"
+        rm -rf sub
+        mkdir external
+        echo precious >external/file
+        ln -s external sub
+        expect_run $SUCCESSFULLY test -f sub/file
+        expect_run $SUCCESSFULLY "$exe_plumbing" --no-verbose reset --mode hard HEAD~1
+        expect_equals "$(cat external/file)" "precious"
+      }
+      it "refuses a soft reset on an unmerged cherry-pick and a hard reset clears it" && {
+        git checkout -q -b picked
+        echo picked >file
+        git commit -q -am "picked commit"
+        git checkout -q -
+        echo ours >file
+        git commit -q -am "ours commit"
+        git cherry-pick picked >/dev/null 2>&1 || true
+        expect_exists .git/CHERRY_PICK_HEAD
+        expect_run $WITH_FAILURE "$exe_plumbing" --no-verbose reset --mode soft HEAD
+        expect_run $SUCCESSFULLY "$exe_plumbing" --no-verbose reset --mode hard HEAD
+        expect_run $WITH_FAILURE test -e .git/CHERRY_PICK_HEAD
+        expect_run $SUCCESSFULLY "$exe_plumbing" --no-verbose is-clean
+      }
     )
   )
 
