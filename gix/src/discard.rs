@@ -56,7 +56,8 @@ impl Repository {
             Some(&gix_lock::acquire::resolve_symlink),
         )
         .or_raise(|| message("Could not acquire the index lock for discard"))?;
-        let (skip_hash, decode) = self.index_options()?;
+        let decode = self.index_options()?;
+        let skip_hash = self.index_skip_hash()?;
         let mut index = gix_index::File::at_or_default(lock.resource_path(), self.object_hash(), skip_hash, decode)?;
         if index.is_sparse() {
             let fs = self.config.fs_capabilities(None)?;

@@ -55,12 +55,9 @@ impl File {
         })
     }
 
-    /// Open an index file at `path` with `options`, assuming `object_hash` is used throughout the file. If `skip_hash` is `true`,
-    /// we will not get or compare the checksum of the index at all, which generally increases performance of this method by a factor
-    /// of 2 or more.
-    ///
-    /// Note that the verification of the file hash depends on `options`, and even then it's performed after the file was read and not
-    /// before it is read. That way, invalid files would see a more descriptive error message as we try to parse them.
+    /// Open an index file at `path` with `options`, assuming `object_hash` is used throughout the file.
+    /// If `skip_hash` is `true`, skip hashing the file to verify its trailing checksum.
+    /// Read the checksum and compare it with `options.expected_checksum` when provided.
     pub fn at(
         path: impl Into<PathBuf>,
         object_hash: gix_hash::Kind,
@@ -100,10 +97,7 @@ impl File {
             decode::header::decode(&data, object_hash)?;
 
             if !skip_hash {
-                // Note that even though it's trivial to offload this into a thread, which is worth it for all but the smallest
-                // index files, we choose more safety here just like git does and don't even try to decode the index if the hashes
-                // don't match.
-                // Thanks to `skip_hash`, we can get performance and it's under caller control, at the cost of some safety.
+                // When verification is requested, detect a checksum mismatch before decoding entries.
                 let expected =
                     gix_hash::ObjectId::from_bytes_or_panic(&data[data.len() - object_hash.len_in_bytes()..]);
                 if !expected.is_null() {

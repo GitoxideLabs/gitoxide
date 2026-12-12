@@ -114,11 +114,12 @@ impl<P: gix_utils::progress::Progress> Platform<'_, P> {
         };
         interrupted()?;
         self.finalize_dirwalk();
+        let status_repository = self.status_repository();
+        let repo = status_repository.as_ref().unwrap_or(self.repo);
         let index = match self.index {
             Some(index) => index,
             None => IndexPersistedOrInMemory::Persisted(
-                self.repo
-                    .index_or_empty()
+                repo.index_or_empty()
                     .or_raise(|| message("could not read index for status"))?,
             ),
         };
@@ -129,58 +130,53 @@ impl<P: gix_utils::progress::Progress> Platform<'_, P> {
                 None => {
                     let tree_id = match tree_id {
                         Some(tree_id) => tree_id,
-                        None => self
-                            .repo
+                        None => repo
                             .head_tree_id_or_empty()
                             .or_raise(|| message("could not resolve HEAD tree for status"))?
                             .into(),
                     };
-                    expanded = self.repo.index_from_tree(&tree_id)?.into();
+                    expanded = repo.index_from_tree(&tree_id)?.into();
                     &expanded
                 }
             };
-            let mut pathspec = self
-                .repo
+            let mut pathspec = repo
                 .index_worktree_status_pathspec(&patterns, &index, self.index_worktree_options.dirwalk_options.as_ref())
                 .or_raise(|| message("could not prepare staged status pathspec"))?;
             interrupted()?;
-            self.repo
-                .tree_index_status_from_index(
-                    Some(tree_index),
-                    &index,
-                    Some(&mut pathspec),
-                    self.tree_index_renames,
-                    |change, _| {
-                        let action = if should_interrupt() {
-                            std::ops::ControlFlow::Break(())
-                        } else {
-                            recorder.items.push(Item::TreeIndex(change.into_owned()));
-                            std::ops::ControlFlow::Continue(())
-                        };
-                        Ok(action)
-                    },
-                )
-                .or_raise(|| message("could not collect staged status"))?;
+            repo.tree_index_status_from_index(
+                Some(tree_index),
+                &index,
+                Some(&mut pathspec),
+                self.tree_index_renames,
+                |change, _| {
+                    let action = if should_interrupt() {
+                        std::ops::ControlFlow::Break(())
+                    } else {
+                        recorder.items.push(Item::TreeIndex(change.into_owned()));
+                        std::ops::ControlFlow::Continue(())
+                    };
+                    Ok(action)
+                },
+            )
+            .or_raise(|| message("could not collect staged status"))?;
             interrupted()?;
         }
         if unstaged {
-            let submodules =
-                index_worktree::BuiltinSubmoduleStatus::new(self.repo.clone().into_sync(), self.submodules)
-                    .or_raise(|| message("could not prepare synchronous submodule status"))?
-                    .synchronous(should_interrupt);
+            let submodules = index_worktree::BuiltinSubmoduleStatus::new(repo.clone().into_sync(), self.submodules)
+                .or_raise(|| message("could not prepare synchronous submodule status"))?
+                .synchronous(should_interrupt);
             interrupted()?;
-            self.repo
-                .index_worktree_status(
-                    &index,
-                    patterns,
-                    &mut recorder,
-                    gix_status::index_as_worktree::traits::FastEq,
-                    submodules,
-                    &mut { self.progress },
-                    should_interrupt,
-                    self.index_worktree_options,
-                )
-                .or_raise(|| message("could not collect worktree status"))?;
+            repo.index_worktree_status(
+                &index,
+                patterns,
+                &mut recorder,
+                gix_status::index_as_worktree::traits::FastEq,
+                submodules,
+                &mut { self.progress },
+                should_interrupt,
+                self.index_worktree_options,
+            )
+            .or_raise(|| message("could not collect worktree status"))?;
             interrupted()?;
         }
         interrupted()?;
