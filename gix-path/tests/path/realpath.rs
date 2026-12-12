@@ -142,6 +142,69 @@ fn non_directory_components() -> gix_testtools::TestResult {
 
 #[test]
 #[cfg(windows)]
+fn native_lookup_can_normalize_away_missing_components() -> gix_testtools::TestResult {
+    let cwd = canonicalized_tempdir()?;
+    let existing = cwd.path().join("Existing");
+    std::fs::create_dir(&existing)?;
+    let detour = Path::new(r"missing\..\existing");
+    let verbatim_cwd = cwd.path().canonicalize()?;
+    let mut verbatim_detour = verbatim_cwd.clone();
+    verbatim_detour.as_mut_os_string().push(r"\missing\..\existing");
+    let limit = gix_path::realpath::MAX_SYMLINKS;
+    let verbatim_existing = verbatim_cwd.join("Existing");
+    for (path, base, expected) in [
+        (detour, cwd.path(), &existing),
+        (detour, verbatim_cwd.as_path(), &verbatim_existing),
+        (verbatim_detour.as_path(), Path::new(""), &verbatim_existing),
+    ] {
+        for resolve in [realpath_strict, realpath_opts] {
+            assert_eq!(
+                resolve(path, base, limit)?,
+                *expected,
+                "native resolution recovers the directory's case in the supplied namespace for {path:?}"
+            );
+        }
+    }
+    assert_eq!(
+        realpath_strict(&detour.join("MissingLeaf"), cwd.path(), limit)?,
+        existing.join("MissingLeaf"),
+        "native strict resolution recovers the existing parent's spelling and preserves a missing leaf"
+    );
+    assert_eq!(
+        realpath_strict(&detour.join("MissingLeaf"), &verbatim_cwd, limit)?,
+        verbatim_existing.join("MissingLeaf"),
+        "a missing leaf stays in the verbatim namespace of its base directory"
+    );
+    assert!(
+        realpath_strict(detour, cwd.path(), 0).is_err(),
+        "a custom symlink limit keeps the component-wise resolver"
+    );
+    assert!(
+        realpath_strict(Path::new(r"missing\leaf"), cwd.path(), limit).is_err(),
+        "native lookup does not allow a missing parent unless it is normalized away"
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(windows)]
+fn default_lookup_resolves_dangling_symlinks() -> gix_testtools::TestResult {
+    let cwd = canonicalized_tempdir()?;
+    let destination = Path::new("missing-target");
+    let link = Path::new("link");
+    create_symlink(cwd.path().join(link), destination)?;
+    for resolve in [realpath_strict, realpath_opts] {
+        assert_eq!(
+            resolve(link, cwd.path(), gix_path::realpath::MAX_SYMLINKS)?,
+            cwd.path().join(destination),
+            "a dangling link still resolves to its target rather than the link itself"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(windows)]
 fn drive_relative_paths_use_the_supplied_directory_on_the_same_drive() -> gix_testtools::TestResult {
     for cwd in [r"C:\gix-realpath-test-base", r"\\?\C:\gix-realpath-test-base"] {
         let cwd = Path::new(cwd);
@@ -224,24 +287,36 @@ fn drive_relative_paths_use_windows_drive_directories_when_needed() -> gix_testt
 }
 
 #[test]
-fn parent_components_are_resolved_after_symlinks() -> gix_testtools::TestResult {
+fn parent_components_and_symlinks_follow_platform_order() -> gix_testtools::TestResult {
     let tmp = canonicalized_tempdir()?;
     let target = tmp.path().join("target/nested");
     std::fs::create_dir_all(&target)?;
     let link = tmp.path().join("link");
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&target, &link)?;
+    #[cfg(not(windows))]
     create_symlink(&link, &target)?;
     let path = link.join("../file");
-    let expected = tmp.path().join("target/file");
-    assert_eq!(
-        gix_path::realpath(&path)?,
-        expected,
-        "making paths absolute must not normalize away a parent component before resolving its preceding symlink"
-    );
-    assert_eq!(
-        realpath_strict(&path, tmp.path(), 1)?,
-        expected,
-        "strict resolution also follows the symlink before handling the parent component"
-    );
+    let component_wise = tmp.path().join("target/file");
+    let native = if cfg!(windows) {
+        tmp.path().join("file")
+    } else {
+        component_wise.clone()
+    };
+    std::fs::write(&component_wise, [])?;
+    std::fs::write(tmp.path().join("file"), [])?;
+    for resolve in [realpath_strict, realpath_opts] {
+        assert_eq!(
+            resolve(&path, tmp.path(), gix_path::realpath::MAX_SYMLINKS)?,
+            native,
+            "default lookup matches Git's path on this platform"
+        );
+        assert_eq!(
+            resolve(&path, tmp.path(), 1)?,
+            component_wise,
+            "a custom limit follows the symlink before handling the parent component"
+        );
+    }
     assert!(
         realpath_strict(&link.join("missing/../file"), tmp.path(), 1).is_err(),
         "a symlink does not relax validation of the remaining path"

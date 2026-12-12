@@ -27,6 +27,7 @@ serial_test = { version = "4.0.1", default-features = false }
 tempfile = "3.26.0"
 
 [target.'cfg(windows)'.dependencies]
+dunce = "1.0.5"
 winreg = "0.56.0"
 
 [target.'cfg(windows)'.dev-dependencies]

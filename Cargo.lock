@@ -2536,6 +2536,7 @@ name = "gix-path"
 version = "0.14.2"
 dependencies = [
  "bstr",
+ "dunce",
  "gix-error",
  "gix-testtools",
  "gix-trace",
