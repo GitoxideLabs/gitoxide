@@ -6,6 +6,7 @@ use std::{
 
 use bstr::{BStr, BString, ByteSlice};
 use gix_error::{ErrorExt, OptionExt, ResultExt, bail, cancelled};
+use gix_fs::symlink::Junctions;
 
 use crate::{
     EntryRef, entry,
@@ -24,8 +25,8 @@ use crate::{
 /// * `delegate` - an implementation of [`Delegate`] to control details of the traversal and receive its results.
 ///
 /// Returns `(outcome, traversal_root)`, with the `traversal_root` actually being used for the traversal,
-/// useful to transform the paths returned for the user. It's always within the `worktree_root`, or the same,
-/// but is hard to guess due to additional logic affecting it.
+/// useful to transform the paths returned for the user. It starts with `worktree_root`, but it can resolve
+/// outside of it when [`Options::junctions`] allows following junctions.
 ///
 /// Directory-open and iteration errors abort walks configured with [`Options::for_deletion`].
 /// Other walks skip the unreadable directory, retaining entries already seen and counting failures in
@@ -66,7 +67,7 @@ pub fn walk(
         },
     };
     let _span = gix_trace::coarse!("walk", root = ?root, worktree_root = ?worktree_root, options = ?options);
-    let (current, worktree_root_relative) = assure_no_symlink_in_root(worktree_root, &root)?;
+    let (current, worktree_root_relative) = assure_no_symlink_in_root(worktree_root, &root, options.junctions)?;
     let resolved_worktree_root = options
         .for_deletion
         .map(|_| {
@@ -193,7 +194,11 @@ pub fn walk(
 /// Note that we only check symlinks on the way from `worktree_root` to `root`,
 /// so `worktree_root` may go through a symlink.
 /// Returns the traversal root and its normalized worktree-relative path.
-fn assure_no_symlink_in_root<'root>(worktree_root: &Path, root: &'root Path) -> Result<(PathBuf, Cow<'root, Path>)> {
+fn assure_no_symlink_in_root<'root>(
+    worktree_root: &Path,
+    root: &'root Path,
+    junctions: Junctions,
+) -> Result<(PathBuf, Cow<'root, Path>)> {
     let mut current = worktree_root.to_owned();
     let worktree_relative = root
         .strip_prefix(worktree_root)
@@ -207,10 +212,10 @@ fn assure_no_symlink_in_root<'root>(worktree_root: &Path, root: &'root Path) -> 
 
     for (idx, component) in worktree_relative.components().enumerate() {
         current.push(component);
-        let meta = current
-            .symlink_metadata()
+        let is_symlink = junctions
+            .is_symlink(&current)
             .or_raise(|| gix_error::message!("Could not obtain symlink metadata on \"{}\"", current.display()))?;
-        if meta.is_symlink() {
+        if is_symlink {
             bail!(validation(format!(
                 "A symlink was found at component {idx} of traversal root '{}' as seen from worktree root '{}'",
                 root.display(),

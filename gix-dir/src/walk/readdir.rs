@@ -104,11 +104,16 @@ fn visit(
         // That is, this should be independent of the kind.
         num_entries += 1;
 
+        let file_kind = || {
+            entry
+                .file_type()
+                .map(|file_type| classify::disk_kind(file_type, opts.junctions, || entry.path()))
+        };
         let disk_kind = if !matches!(mode, Mode::Entries { .. }) {
-            let Some(kind) = read_dir_result(entry.file_type(), current, opts.for_deletion, out)? else {
+            let Some(kind) = read_dir_result(file_kind(), current, opts.for_deletion, out)? else {
                 return Ok((std::ops::ControlFlow::Continue(()), true));
             };
-            Some(kind.into())
+            Some(kind)
         } else {
             None
         };
@@ -163,7 +168,7 @@ fn visit(
             current_bstr,
             if prev_len == 0 { 0 } else { prev_len + 1 },
             disk_kind,
-            || entry.file_type().map(|kind| Some(kind.into())),
+            || file_kind().map(Some),
             covers_immediate_files,
             opts,
             ctx,

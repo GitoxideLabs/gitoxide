@@ -31,6 +31,7 @@ impl From<Options> for gix_dir::walk::Options<'static> {
             precompose_unicode: v.precompose_unicode,
             ignore_case: v.ignore_case,
             recurse_repositories: v.recurse_repositories,
+            junctions: gix_fs::symlink::Junctions::Reject,
             emit_pruned: v.emit_pruned,
             emit_ignored: v.emit_ignored,
             for_deletion: v.for_deletion,

@@ -27,6 +27,7 @@ impl Repository {
     /// Walks for deletion mark other checkouts of this repository that are nested within the walk's worktree
     /// as `tracked` so they are not offered for removal. The active index and its lock are also protected
     /// if they are within the worktree. Ordinary walks do not give these paths special treatment.
+    /// Deletion walks treat Windows directory junctions within the worktree as symbolic links.
     ///
     /// See [`gix_dir::walk::delegate::Collect`] for a delegate that collects all seen entries.
     pub fn dirwalk(

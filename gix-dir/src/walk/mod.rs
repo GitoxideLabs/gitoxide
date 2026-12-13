@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 use bstr::{BStr, BString};
 use gix_error::Result;
+use gix_fs::symlink::Junctions;
 
 use crate::{EntryRef, entry};
 
@@ -202,6 +203,13 @@ pub struct Options<'a> {
     /// If `true`, we will stop figuring out if any directory that is a candidate for recursion is also a nested repository,
     /// which saves time but leads to recurse into it. If `false`, nested repositories will not be traversed.
     pub recurse_repositories: bool,
+    /// How to handle Windows directory junctions. Defaults to [`Junctions::Reject`].
+    /// With [`Junctions::Allow`], entries reached through a junction retain paths relative to the worktree root,
+    /// even if the target lives outside it.
+    ///
+    /// This setting also applies to [`Self::for_deletion`] walks. With [`Junctions::Allow`], callers must
+    /// verify that the emitted paths resolve to intended targets before deleting them.
+    pub junctions: Junctions,
     /// Also emit pruned entries and paths without a positive pathspec match for diagnostics.
     pub emit_pruned: bool,
     /// If `Some(mode)`, entries that are ignored will be emitted according to the given `mode`.
