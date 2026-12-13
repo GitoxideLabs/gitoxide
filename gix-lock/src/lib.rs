@@ -45,7 +45,7 @@ use std::path::PathBuf;
 pub use gix_tempfile as tempfile;
 use gix_tempfile::handle::{Closed, Writable};
 
-const DOT_LOCK_SUFFIX: &str = ".lock";
+const LOCK_SUFFIX: &str = "lock";
 
 ///
 pub mod acquire;

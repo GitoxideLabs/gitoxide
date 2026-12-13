@@ -9,7 +9,7 @@ use gix_fs::SharedPermissions;
 use gix_tempfile::{AutoRemove, ContainingDirectory};
 use gix_utils::backoff;
 
-use crate::{DOT_LOCK_SUFFIX, File, Marker};
+use crate::{File, LOCK_SUFFIX, Marker};
 
 /// Describe what to do if a lock cannot be obtained as it's already held elsewhere.
 #[derive(Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -199,7 +199,7 @@ fn lock_with_mode<T>(
     let (directory, cleanup) = dir_cleanup(boundary_directory, shared_repository_permissions);
     let try_once = |cleanup| {
         let resource_path = resolve_resource(resource);
-        let lock_path = add_lock_suffix(&resource_path);
+        let lock_path = resource_path.with_added_extension(LOCK_SUFFIX);
         match try_lock(&lock_path, directory, cleanup).and_then(|value| {
             gix_fs::set_shared_repository_permissions(&lock_path, shared_repository_permissions)?;
             Ok(value)
@@ -235,18 +235,12 @@ fn lock_with_mode<T>(
     .map_err(|(err, resource_path)| match err.kind() {
         AlreadyExists => ClassificationMarker::with_source(Class::Retryable, err)
             .and_raise(message!(
-                "The lock for resource \"{resource}\" could not be obtained {mode} after {attempts} attempt(s). The lockfile at \"{resource}{suffix}\" might need manual deletion.",
+                "The lock for resource \"{resource}\" could not be obtained {mode} after {attempts} attempt(s). The lockfile at \"{resource}.{suffix}\" might need manual deletion.",
                 resource = resource_path.display(),
-                suffix = super::DOT_LOCK_SUFFIX,
+                suffix = super::LOCK_SUFFIX,
             )),
         _ => io_error(err),
     })
-}
-
-fn add_lock_suffix(resource_path: &Path) -> PathBuf {
-    let mut lock_path = resource_path.as_os_str().to_owned();
-    lock_path.push(DOT_LOCK_SUFFIX);
-    lock_path.into()
 }
 
 fn default_permissions() -> Option<std::fs::Permissions> {
@@ -264,25 +258,6 @@ fn default_permissions() -> Option<std::fs::Permissions> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn add_lock_suffix_to_file_with_extension() {
-        assert_eq!(add_lock_suffix(Path::new("hello.ext")), Path::new("hello.ext.lock"));
-    }
-
-    #[test]
-    fn add_lock_suffix_to_file_without_extension() {
-        assert_eq!(add_lock_suffix(Path::new("hello")), Path::new("hello.lock"));
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn add_lock_suffix_preserves_non_utf8_bytes() {
-        use std::os::unix::ffi::OsStrExt;
-
-        let path = Path::new(std::ffi::OsStr::from_bytes(b"hello.\xff"));
-        assert_eq!(add_lock_suffix(path).as_os_str().as_bytes(), b"hello.\xff.lock");
-    }
 
     #[test]
     fn permission_denied_preserves_the_io_source() {
