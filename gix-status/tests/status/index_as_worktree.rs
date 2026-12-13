@@ -1753,6 +1753,62 @@ mod windows {
         Ok(())
     }
 
+    #[test]
+    fn junction_ancestors_are_traversed_like_git() -> gix_error::TestResult {
+        let tmp = gix_testtools::tempfile::TempDir::new()?;
+        let worktree = tmp.path().join("worktree");
+        let target = tmp.path().join("target");
+        std::fs::create_dir_all(target.join("sub"))?;
+        std::fs::write(target.join("sub").join("file"), b"content")?;
+        std::fs::create_dir(&worktree)?;
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "mklink", "/J", "dir"])
+            .arg(&target)
+            .current_dir(&worktree)
+            .output()?;
+        assert!(output.status.success(), "junction creation failed: {output:?}");
+
+        let git = |args: &[&str]| -> gix_error::TestResult<String> {
+            let output = gix_testtools::git_command(&worktree).args(args).output()?;
+            assert!(output.status.success(), "git {args:?} failed: {output:?}");
+            Ok(String::from_utf8(output.stdout)?)
+        };
+        git(&["init", "--quiet"])?;
+        git(&["add", "dir/sub/file"])?;
+        assert_eq!(
+            git(&["status", "--porcelain", "--untracked-files=no"])?,
+            "A  dir/sub/file\n",
+            "Git traverses the junction to add the file"
+        );
+
+        let index = gix_index::File::at(
+            worktree.join(".git").join("index"),
+            gix_testtools::object_hash(),
+            false,
+            Default::default(),
+        )?;
+        for fscache in [false, true] {
+            let (records, _) = fscache_status(
+                &index,
+                &worktree,
+                Options {
+                    fscache,
+                    ..Default::default()
+                },
+            )?;
+            let changes: Vec<_> = records
+                .iter()
+                .filter(|(_, _, status)| matches!(status, EntryStatus::Change(_)))
+                .collect();
+            assert_eq!(
+                changes,
+                Vec::<&Expectation<'_>>::new(),
+                "like Git, an entry below a junction is unchanged (fscache: {fscache})"
+            );
+        }
+        Ok(())
+    }
+
     fn fscache_status<'a>(
         index: &'a gix_index::State,
         worktree: &std::path::Path,

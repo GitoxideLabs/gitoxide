@@ -91,6 +91,40 @@ fn paths_leading_through_symlinks_are_rejected() {
     );
 }
 
+#[test]
+#[cfg(windows)]
+fn windows_junctions_are_traversed_but_directory_symlinks_are_rejected() -> TestResult {
+    let tmp = gix_testtools::tempfile::TempDir::new()?;
+    let root = tmp.path();
+    std::fs::create_dir(root.join("dir"))?;
+    std::fs::write(root.join("dir").join("file"), b"content")?;
+    let output = std::process::Command::new("cmd.exe")
+        .args(["/D", "/C", "mklink", "/J", "junction", "dir"])
+        .current_dir(root)
+        .output()?;
+    assert!(output.status.success(), "junction creation failed: {output:?}");
+
+    let mut stack = gix_status::SymlinkCheck::new(root.to_owned());
+    assert!(
+        stack.verified_path("junction/file")?.is_file(),
+        "Git for Windows treats junctions as directories"
+    );
+
+    match std::os::windows::fs::symlink_dir("dir", root.join("dirlink")) {
+        Ok(()) => {
+            let err = stack
+                .verified_path("dirlink/file")
+                .expect_err("directory symlinks remain rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::Other, "{err:?}");
+        }
+        Err(err) if err.raw_os_error() == Some(1314) => {
+            eprintln!("Skipping directory symlink check: symlink creation requires a privilege");
+        }
+        Err(err) => return Err(err.into()),
+    }
+    Ok(())
+}
+
 fn is_symlink(m: &std::fs::Metadata) -> bool {
     m.is_symlink()
 }
