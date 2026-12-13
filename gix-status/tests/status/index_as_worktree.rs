@@ -1708,6 +1708,106 @@ mod windows {
     use pretty_assertions::assert_eq;
 
     #[test]
+    fn status_follows_windows_junction_ancestors() -> gix_error::TestResult {
+        let worktree = gix_testtools::scripted_fixture_read_only("status_junction_ancestors.sh")?.join("worktree");
+        let git_dir = worktree.join(".git");
+        let baseline = std::fs::read_to_string(git_dir.join("status.baseline"))?;
+        assert_eq!(
+            baseline, " M tracked/modified\n",
+            "Git sees the modified file through the junction"
+        );
+        let index = gix_index::File::at(
+            git_dir.join("index"),
+            gix_testtools::object_hash(),
+            false,
+            Default::default(),
+        )?;
+
+        for fscache in [false, true] {
+            let (records, _) = fscache_status(
+                &index,
+                &worktree,
+                SubmoduleStatusMock { dirty: false },
+                Options {
+                    fscache,
+                    stat: TEST_OPTIONS,
+                    ..Options::default()
+                },
+            )?;
+            let changes: String = records
+                .into_iter()
+                .filter_map(|(path, _, status)| {
+                    let code = match status {
+                        EntryStatus::Change(Change::Modification {
+                            executable_bit_changed: false,
+                            content_change: Some(()),
+                            ..
+                        }) => " M",
+                        EntryStatus::Change(Change::Removed) => " D",
+                        EntryStatus::NeedsUpdate(_) => return None,
+                        status => panic!("unexpected status for {path}: {status:?}"),
+                    };
+                    Some(format!("{code} {path}\n"))
+                })
+                .collect();
+            assert_eq!(
+                changes, baseline,
+                "tracked files below a junction agree with Git (fscache={fscache})"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn status_treats_windows_junction_leaves_as_directories() -> gix_error::TestResult {
+        let worktree = gix_testtools::scripted_fixture_read_only("status_junction_leaves.sh")?.join("worktree");
+        let git_dir = worktree.join(".git");
+        let baseline = std::fs::read_to_string(git_dir.join("status.baseline"))?;
+        let expected: Vec<_> = baseline.lines().collect();
+        assert_eq!(
+            expected,
+            [" D file", " M module"],
+            "Git reports the replaced file as deleted and the embedded repository as modified"
+        );
+        let index = gix_index::File::at(
+            git_dir.join("index"),
+            gix_testtools::object_hash(),
+            false,
+            Default::default(),
+        )?;
+
+        for fscache in [false, true] {
+            let (records, _) = fscache_status(
+                &index,
+                &worktree,
+                SubmoduleStatusMock { dirty: true },
+                Options {
+                    fscache,
+                    stat: TEST_OPTIONS,
+                    ..Default::default()
+                },
+            )?;
+            let changes: Vec<_> = records
+                .into_iter()
+                .map(|(path, _, status)| {
+                    let code = match status {
+                        EntryStatus::Change(Change::Removed) => " D",
+                        EntryStatus::Change(Change::SubmoduleModification(())) => " M",
+                        EntryStatus::Change(Change::Type { .. }) => " T",
+                        status => panic!("unexpected status for {path}: {status:?}"),
+                    };
+                    format!("{code} {path}")
+                })
+                .collect();
+            assert_eq!(
+                changes, expected,
+                "tracked junction leaves agree with Git (fscache={fscache})"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fscache_preserves_live_status_on_misses() -> gix_error::TestResult {
         let worktree = gix_testtools::scripted_fixture_read_only("fscache.sh")?;
         let mut index = gix_index::State::new(gix_testtools::object_hash());
@@ -1732,6 +1832,7 @@ mod windows {
             results.push(fscache_status(
                 &index,
                 &worktree,
+                SubmoduleStatusMock { dirty: false },
                 Options {
                     fscache,
                     ..Default::default()
@@ -1756,6 +1857,7 @@ mod windows {
     fn fscache_status<'a>(
         index: &'a gix_index::State,
         worktree: &std::path::Path,
+        submodule: SubmoduleStatusMock,
         options: Options,
     ) -> Result<(Vec<Expectation<'a>>, Outcome)> {
         let ctx = Context {
@@ -1769,7 +1871,7 @@ mod windows {
             worktree,
             &mut recorder,
             FastEq,
-            SubmoduleStatusMock { dirty: false },
+            submodule,
             gix_object::find::Never,
             &mut gix_utils::progress::Discard,
             ctx,
@@ -1831,6 +1933,7 @@ mod windows {
             let (live, live_outcome) = fscache_status(
                 &index,
                 &worktree,
+                SubmoduleStatusMock { dirty: false },
                 Options {
                     fscache: false,
                     ..options.clone()
@@ -1839,6 +1942,7 @@ mod windows {
             let (cached, cached_outcome) = fscache_status(
                 &index,
                 &worktree,
+                SubmoduleStatusMock { dirty: false },
                 Options {
                     fscache: true,
                     ..options
@@ -1898,6 +2002,7 @@ mod windows {
                 let result = fscache_status(
                     &index,
                     &worktree,
+                    SubmoduleStatusMock { dirty: false },
                     Options {
                         fscache,
                         ..Default::default()

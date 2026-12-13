@@ -1,21 +1,23 @@
+use gix_fs::symlink::Junctions;
 use gix_testtools::TestResult;
 
 fn stack() -> gix_status::SymlinkCheck {
-    stack_in("base")
+    stack_in("base", Junctions::Reject)
 }
 
-fn stack_in(dir: &str) -> gix_status::SymlinkCheck {
+fn stack_in(dir: &str, junctions: Junctions) -> gix_status::SymlinkCheck {
     gix_status::SymlinkCheck::new(
         crate::scripted_fixture_read_only("symlink_stack.sh")
             .expect("valid script")
             .join(dir),
+        junctions,
     )
 }
 
 #[test]
 fn paths_not_going_through_symlink_directories_are_ok_and_point_to_correct_item() -> TestResult {
     for root in ["base", "symlink-base"] {
-        let mut stack = stack_in(root);
+        let mut stack = stack_in(root, Junctions::Reject);
         for (rela_path, expectation) in [
             ("root-filelink", is_symlink as fn(&std::fs::Metadata) -> bool),
             ("root-dirlink", is_symlinked_dir),
@@ -89,6 +91,46 @@ fn paths_leading_through_symlinks_are_rejected() {
         std::io::ErrorKind::Other,
         "root-dirlink is a symlink to a directory"
     );
+    assert!(
+        stack_in("base", Junctions::Allow)
+            .verified_path("root-dirlink/file-in-dir")
+            .is_err(),
+        "allowing junctions does not permit traversing symbolic links"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_junction_traversal_is_configurable() -> TestResult {
+    let root = gix_testtools::scripted_fixture_read_only("status_junction_ancestors.sh")?.join("worktree");
+    let missing_path = bstr::BStr::new("tracked/missing/file");
+    let mut rejecting = gix_status::SymlinkCheck::new(root.clone(), Junctions::Reject);
+    assert!(
+        rejecting.verified_path("tracked/clean").is_err(),
+        "containment checks reject a junction leading outside the worktree"
+    );
+    assert!(
+        rejecting.verified_path_allow_nonexisting(missing_path).is_err(),
+        "allowing missing components does not override the junction policy"
+    );
+
+    let mut allowing = gix_status::SymlinkCheck::new(root.clone(), Junctions::Allow);
+    let verified = allowing.verified_path("tracked/clean")?;
+    assert_eq!(
+        verified,
+        root.join("tracked/clean"),
+        "preserve the path through the junction"
+    );
+    assert!(
+        verified.is_file(),
+        "the verified path reaches the file through the junction"
+    );
+    assert_eq!(
+        allowing.verified_path_allow_nonexisting(missing_path)?.as_ref(),
+        root.join("tracked/missing/file"),
+        "allowing missing directories respects the same junction policy"
+    );
+    Ok(())
 }
 
 fn is_symlink(m: &std::fs::Metadata) -> bool {

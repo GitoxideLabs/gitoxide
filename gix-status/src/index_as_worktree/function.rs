@@ -9,6 +9,7 @@ use bstr::BStr;
 use filetime::FileTime;
 use gix_error::{ErrorExt, ResultExt, message};
 use gix_filter::pipeline::convert::ToGitOutcome;
+use gix_fs::symlink::Junctions;
 use gix_object::FindExt;
 use gix_parallel::{Reduce, in_parallel_if};
 
@@ -30,6 +31,7 @@ use crate::{
 /// `options` are used to configure the operation.
 ///
 /// Note `worktree` must be the root path of the worktree, not a path inside of the worktree.
+/// On Windows, the scan treats junctions at indexed paths and their ancestors as directories, as Git for Windows does.
 ///
 /// Note that `index` may require changes to be up-to-date with the working tree and avoid expensive computations by updating
 /// respective entries with stat information from the worktree, and its timestamp is adjusted to the current time for which it
@@ -121,7 +123,7 @@ where
                     buf: Vec::new(),
                     buf2: Vec::new(),
                     attr_stack: stack,
-                    path_stack: SymlinkCheck::new(worktree.into()),
+                    path_stack: SymlinkCheck::new(worktree.into(), Junctions::Allow),
                     timestamp,
                     path_backing,
                     filter,
@@ -235,8 +237,7 @@ struct State<'a, 'b> {
     buf: Vec<u8>,
     buf2: Vec<u8>,
     timestamp: FileTime,
-    /// This is the cheap stack that only assure that we don't go through symlinks.
-    /// It's always used to get the path to perform an lstat on.
+    /// Checks ancestors before obtaining leaf metadata, reusing the shared prefix between paths.
     path_stack: SymlinkCheck,
     /// This is the expensive stack that will need to check for `.gitattributes` files each time
     /// it changes directory. It's only used when we know we have to read a worktree file, which in turn
@@ -416,7 +417,10 @@ impl<'index> State<'_, 'index> {
         // Handle directory: index entries are normally only for files/symlinks.
         // If a file turned into a directory it was removed.
         // The only exception here are submodules which are part of the index despite being directories.
-        if metadata.is_dir() {
+        let is_dir = metadata.is_dir();
+        #[cfg(windows)]
+        let is_dir = is_dir || (metadata.is_symlink() && gix_fs::symlink::is_directory_junction(worktree_path));
+        if is_dir {
             if entry.mode.is_submodule() {
                 let status = submodule
                     .status(entry, rela_path)

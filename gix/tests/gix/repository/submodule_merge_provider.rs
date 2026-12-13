@@ -19,7 +19,10 @@ fn local_submodule_history_respects_modified_graphs_and_linked_repositories() ->
         "linked-submodule",
         "linked-super",
         "incomplete-modules",
-    ] {
+    ]
+    .into_iter()
+    .chain(cfg!(windows).then_some("junction"))
+    {
         let root = fixture.join(layout);
         let repo = gix::open_opts(&root, crate::util::restricted())?.with_object_memory();
         let tree_ids = std::fs::read_to_string(root.join("trees"))?
