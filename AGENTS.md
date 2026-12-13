@@ -208,6 +208,8 @@ Follow "purposeful conventional commits" style:
 - Fixture scripts should document what behavior they exercise and what makes
   the fixture special. Leave clear-text breadcrumbs so future readers can tell
   which details are essential to the test. Use markdown doc-strings when available.
+  Mark fixture scripts with a shebang as executable in Git. On Windows, stage
+  them with `git add --chmod=+x -- <script>`.
 - When a test using a scripted fixture compares against Git, record Git's output
   or exit status in the fixture script. Rust tests must read that baseline from
   the fixture.
