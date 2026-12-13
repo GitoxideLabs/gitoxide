@@ -2,12 +2,48 @@ use std::{io, io::ErrorKind::AlreadyExists, path::Path};
 
 use gix_error::{Result, ResultExt, bail, message};
 
+/// Whether to treat Windows directory junctions as symbolic links when checking a path.
+#[gix_macros::unstable(since = "2026-12-13")]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
+pub enum Junctions {
+    /// Treat junctions as symbolic links for path containment checks.
+    #[default]
+    Reject,
+    /// Treat confirmed junctions as directories, as Git for Windows does for status.
+    #[cfg_attr(not(feature = "unstable"), allow(dead_code))]
+    Allow,
+}
+
+impl Junctions {
+    /// Check whether the final component of `path` is a symbolic link under this policy.
+    ///
+    /// With [`Self::Allow`], treat confirmed Windows directory junctions as ordinary directories.
+    /// If the tag cannot be queried, keep the link classification from [`Path::symlink_metadata()`].
+    /// On other platforms, both policies use the standard library's classification.
+    #[gix_macros::unstable(since = "2026-12-13")]
+    pub fn is_symlink(self, path: &Path) -> io::Result<bool> {
+        let file_type = path.symlink_metadata()?.file_type();
+        #[cfg(not(windows))]
+        let _ = self;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTypeExt;
+
+            if matches!(self, Self::Allow) && file_type.is_symlink_dir() && is_directory_junction(path) {
+                return Ok(false);
+            }
+        }
+        Ok(file_type.is_symlink())
+    }
+}
+
 /// Append `relative_path` to the trusted `root`, rejecting symlinks in every appended component.
 ///
 /// Reject rooted paths, platform prefixes, and paths that lexically escape `root` before probing the filesystem.
 /// Check components before normalizing away `..`, and preserve the original path spelling in the returned path.
 /// Missing components and non-directory obstructions are allowed, for example for uninitialized submodules.
 /// Symlinks in `root` or its ancestors are allowed, but even dangling or terminal links below it are rejected.
+/// Windows junctions below the root are rejected as links.
 ///
 /// Use this function for one-shot validation, for example of a submodule path like `modules/lib` or
 /// `modules/../lib`. The latter is accepted only if it stays within `root` and `modules` is not a symlink.
@@ -17,6 +53,19 @@ use gix_error::{Result, ResultExt, bail, message};
 ///
 /// These metadata checks assume no concurrent replacement of checked components; they are not atomic with later I/O.
 pub fn validate_relative_path(root: &Path, relative_path: &Path) -> Result<std::path::PathBuf> {
+    validate_relative_path_with(root, relative_path, Junctions::Reject)
+}
+
+/// Apply [`validate_relative_path()`]'s checks with the selected Windows junction policy.
+///
+/// With [`Junctions::Allow`], the resulting path can lead outside `root` through a Windows junction.
+/// Use this policy for read-only operations that intentionally follow junctions, such as worktree status.
+#[gix_macros::unstable(since = "2026-12-13")]
+pub fn validate_relative_path_with(
+    root: &Path,
+    relative_path: &Path,
+    junctions: Junctions,
+) -> Result<std::path::PathBuf> {
     use std::path::Component;
 
     if relative_path
@@ -32,14 +81,14 @@ pub fn validate_relative_path(root: &Path, relative_path: &Path) -> Result<std::
     let mut path = root.to_owned();
     for component in relative_path.components() {
         path.push(component);
-        match path.symlink_metadata() {
-            Ok(meta) if meta.file_type().is_symlink() => {
+        match junctions.is_symlink(&path) {
+            Ok(true) => {
                 bail!(gix_error::validation(format!(
                     "The path at \"{}\" contains a symbolic link",
                     path.display()
                 )));
             }
-            Ok(_) => {}
+            Ok(false) => {}
             Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {}
             Err(err) => {
                 return Err(err).or_raise(|| message!("Could not inspect path at \"{}\"", path.display()));
@@ -47,6 +96,55 @@ pub fn validate_relative_path(root: &Path, relative_path: &Path) -> Result<std::
         }
     }
     Ok(root.join(relative_path))
+}
+
+/// Report whether the final component of `path` is a Windows directory junction.
+///
+/// Rust classifies a junction as a directory symlink when [`Path::symlink_metadata()`] reads its reparse tag.
+/// This function checks the tag without a separate `symlink_metadata()` call.
+///
+/// Query the reparse point itself, so the junction target may be missing.
+/// Return `false` if the reparse tag cannot be confirmed.
+#[cfg(windows)]
+#[gix_macros::unstable(since = "2026-12-13")]
+#[allow(unsafe_code)]
+pub fn is_directory_junction(path: &Path) -> bool {
+    use std::{
+        fs::OpenOptions,
+        mem::size_of_val,
+        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    };
+    use windows_sys::Win32::{
+        Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FileAttributeTagInfo,
+            GetFileInformationByHandleEx,
+        },
+        System::SystemServices::IO_REPARSE_TAG_MOUNT_POINT,
+    };
+
+    let Ok(file) = OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    else {
+        // std's metadata lookup can fall back to directory enumeration when opening the link fails.
+        return false;
+    };
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: `file` owns the live handle, and `info` is a writable buffer of the type required for this query.
+    let queried = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileAttributeTagInfo,
+            (&raw mut info).cast(),
+            size_of_val(&info) as u32,
+        )
+    };
+    let directory_reparse_point = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
+    queried != 0
+        && info.FileAttributes & directory_reparse_point == directory_reparse_point
+        && info.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT
 }
 
 /// Create a new symlink at `link` which points to `original`.

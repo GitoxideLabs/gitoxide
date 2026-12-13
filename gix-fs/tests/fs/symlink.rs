@@ -31,14 +31,21 @@ mod validate_relative_path {
     #[test]
     #[cfg(any(unix, windows))]
     fn links_below_the_root_are_rejected_but_root_ancestors_are_allowed() -> TestResult {
+        use gix_fs::symlink::{Junctions, validate_relative_path, validate_relative_path_with};
+
         let fixture = gix_testtools::scripted_fixture_read_only("symlink_paths.sh")?;
         if !gix_testtools::fixture_has_symlinks(&fixture)? {
             return Ok(());
         }
+        #[cfg(windows)]
+        assert!(
+            !gix_fs::symlink::is_directory_junction(&fixture.join("base/dir-link")),
+            "a directory symlink has a different reparse tag than a junction"
+        );
         for root in [fixture.join("base"), fixture.join("root-link")] {
             for path in ["file", "dir/file", "blocked/child", "missing/child"] {
                 assert_eq!(
-                    gix_fs::symlink::validate_relative_path(&root, Path::new(path))?,
+                    validate_relative_path(&root, Path::new(path))?,
                     root.join(path),
                     "non-directory obstructions and missing checkouts remain valid"
                 );
@@ -53,9 +60,15 @@ mod validate_relative_path {
                 "dangling/child",
                 "outside/file",
             ] {
-                let err = gix_fs::symlink::validate_relative_path(&root, Path::new(path))
-                    .expect_err("every component below the root must be checked before normalization");
-                assert!(err.is_validation(), "links are invalid: {path}: {err:?}");
+                let path = Path::new(path);
+                for result in [
+                    validate_relative_path(&root, path),
+                    validate_relative_path_with(&root, path, Junctions::Allow),
+                ] {
+                    let err =
+                        result.expect_err("both junction policies must reject symbolic links before normalization");
+                    assert!(err.is_validation(), "links are invalid: {path:?}: {err:?}");
+                }
             }
         }
         Ok(())
@@ -72,6 +85,84 @@ mod validate_relative_path {
             err.downcast_any_ref::<std::io::Error>().is_some(),
             "the original filesystem error remains available: {err:?}"
         );
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+mod junctions {
+    use std::{io::ErrorKind, path::Path};
+
+    use gix_fs::symlink::{Junctions, is_directory_junction, validate_relative_path, validate_relative_path_with};
+    use gix_testtools::TestResult;
+
+    #[test]
+    fn classify_the_junction_even_when_its_target_is_missing() -> TestResult {
+        let fixture = gix_testtools::scripted_fixture_read_only("windows_junctions.sh")?;
+        let root = fixture.join("root");
+        assert!(
+            root.join("junction").is_dir(),
+            "the live junction resolves to a directory"
+        );
+        assert!(
+            !root.join("dangling").exists(),
+            "the dangling junction's target is absent"
+        );
+        for (path, is_junction) in [
+            ("root/junction", true),
+            ("root/dangling", true),
+            ("target", false),
+            ("target/file", false),
+        ] {
+            let path = fixture.join(path);
+            assert_eq!(
+                is_directory_junction(&path),
+                is_junction,
+                "the reparse tag distinguishes junctions from ordinary entries: {path:?}"
+            );
+            assert_eq!(
+                Junctions::Reject.is_symlink(&path)?,
+                is_junction,
+                "strict checks see junctions as links: {path:?}"
+            );
+            assert!(
+                !Junctions::Allow.is_symlink(&path)?,
+                "opt-in checks treat these entries as ordinary paths: {path:?}"
+            );
+        }
+        let missing = root.join("missing");
+        assert!(!is_directory_junction(&missing), "an absent entry has no junction tag");
+        assert_eq!(
+            Junctions::Allow
+                .is_symlink(&missing)
+                .expect_err("metadata requires an entry")
+                .kind(),
+            ErrorKind::NotFound,
+            "a missing entry still reports a metadata error"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn containment_requires_opt_in_to_follow_junctions() -> TestResult {
+        let fixture = gix_testtools::scripted_fixture_read_only("windows_junctions.sh")?;
+        let root = fixture.join("root");
+        for path in [
+            "junction",
+            "junction/file",
+            "junction/missing",
+            "dangling",
+            "dangling/child",
+        ] {
+            let path = Path::new(path);
+            let err = validate_relative_path(&root, path).expect_err("strict validation rejects junctions");
+            assert!(err.is_validation(), "containment rejects {path:?}: {err:?}");
+            assert_eq!(
+                validate_relative_path_with(&root, path, Junctions::Allow)?,
+                root.join(path),
+                "opt-in validation preserves the caller's path through the junction"
+            );
+        }
         Ok(())
     }
 }
