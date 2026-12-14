@@ -22,3 +22,6 @@ status_unchanged_filter_sha256.tar
 # Uses `chmod 000` on a tracked file; the unreadable mode is not portable.
 unreadable_untracked.tar
 unreadable_untracked_sha256.tar
+# Contains a mode-000 file and directories that cannot be archived.
+status_inaccessible.tar
+status_inaccessible_sha256.tar

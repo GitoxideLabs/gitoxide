@@ -44,6 +44,72 @@ mod into_iter {
 
     use crate::status::{repo, submodule_repo};
 
+    #[cfg(unix)]
+    #[test]
+    fn inaccessible_tracked_entries_leave_siblings_observable() -> TestResult {
+        let fixture = gix_testtools::scripted_fixture_read_only("status-inaccessible.sh")?;
+        if std::fs::File::open(fixture.join("same")).is_ok() {
+            return Ok(()); // Privileged users can read mode-000 files.
+        }
+        let repo = gix::open_opts(&fixture, gix::open::Options::isolated())?;
+        let baseline = std::fs::read_to_string(fixture.join(".git/status"))?;
+        assert!(
+            repo.is_dirty()?,
+            "a known change establishes dirtiness despite unreadable siblings"
+        );
+        for rewrites in [None, Some(Rewrites::default())] {
+            let mut changes = Vec::new();
+            let mut failures = Vec::new();
+            let mut iter = repo
+                .status(gix::progress::Discard)?
+                .untracked_files(gix::status::UntrackedFiles::Files)
+                .index_worktree_rewrites(rewrites)
+                .into_index_worktree_iter(None)?;
+            for item in iter.by_ref() {
+                match item {
+                    Ok(item) => changes.push(item.rela_path().to_string()),
+                    Err(err) => {
+                        assert!(err.is_permission_denied(), "the OS cause is retained: {err:#}");
+                        let entry = err
+                            .error()
+                            .downcast_ref::<gix::status::plumbing::EntryError>()
+                            .expect("recoverable top-level entry error");
+                        failures.push(entry.path.strip_prefix(&fixture)?.to_owned());
+                    }
+                }
+            }
+            for name in ["attrs/file.txt", "top", "untracked"] {
+                assert!(
+                    baseline.lines().any(|l| l.ends_with(name)) && changes.iter().any(|c| c == name),
+                    "both Git and gix report {name}: {changes:?}"
+                );
+            }
+            for name in ["secret/file", "same", "attrs/.gitattributes"] {
+                assert!(
+                    failures.iter().any(|path| path == std::path::Path::new(name)),
+                    "missing diagnostic for {name}: {failures:?}"
+                );
+                assert!(!changes.iter().any(|c| c == name), "no inferred change for {name}");
+            }
+            let out = iter.into_outcome().expect("entry failures allow the scan to finish");
+            assert!(
+                out.index_worktree.tracked_file_modification.entries_to_update > 0,
+                "refresh needs a stat update"
+            );
+            assert!(
+                !out.has_changes(),
+                "refresh must preserve the index timestamp after a failed comparison"
+            );
+        }
+        let uncertain =
+            gix_testtools::scripted_fixture_read_only_with_args("status-inaccessible.sh", ["only-inaccessible"])?;
+        let err = gix::open_opts(uncertain, gix::open::Options::isolated())?
+            .is_dirty()
+            .expect_err("unreadable tracked files prevent a clean verdict");
+        assert!(err.is_permission_denied(), "retain the reason dirtiness is unknown");
+        Ok(())
+    }
+
     #[test]
     fn status_respects_deletion_mode() -> TestResult {
         let repo = crate::named_repo("status-deletion-mode.sh")?;

@@ -134,7 +134,14 @@ pub fn show(
         .into_iter(pathspecs)?;
 
     for item in iter.by_ref() {
-        let item = item?;
+        let item = match item {
+            Ok(item) => item,
+            Err(error) if error.error().is::<status::plumbing::EntryError>() => {
+                writeln!(err, "warning: {}: {}", error.error(), error.probable_cause()).or_error()?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         match item {
             status::Item::TreeIndex(change) => {
                 let location = change.location();

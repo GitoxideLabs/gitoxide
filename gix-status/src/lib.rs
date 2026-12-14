@@ -56,3 +56,34 @@ pub struct SymlinkCheck {
 }
 
 mod stack;
+
+/// The native path and operation for a worktree entry whose status could not be determined.
+/// The underlying cause is retained in the enclosing [`gix_error::Error`].
+#[derive(Debug)]
+pub struct EntryError {
+    /// The on-disk path, including the worktree root.
+    pub path: std::path::PathBuf,
+    /// The operation that could not be completed.
+    pub operation: &'static str,
+}
+
+impl EntryError {
+    pub(crate) fn new(path: &std::path::Path, operation: &'static str) -> Self {
+        Self {
+            path: path.to_owned(),
+            operation,
+        }
+    }
+}
+
+impl std::fmt::Display for EntryError {
+    #[expect(
+        clippy::unnecessary_debug_formatting,
+        reason = "escape native names that cannot be displayed losslessly"
+    )]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Could not {} at {:?}", self.operation, self.path)
+    }
+}
+
+impl std::error::Error for EntryError {}

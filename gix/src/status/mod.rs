@@ -137,7 +137,8 @@ pub mod is_dirty {
         /// * the working tree was changed in comparison to the index
         /// * submodules are taken in consideration, along with their `ignore` and `isActive` configuration
         ///
-        /// Note that *untracked files* do *not* affect this flag.
+        /// Untracked files do not affect this flag. If no change can be established and a tracked
+        /// entry could not be checked, return its error.
         // TODO(performance): this could be its very own implementation with parallelism and the special:
         //                    stop once there is a change flag, but without using the iterator for
         //                    optimal resource usage.
@@ -170,18 +171,23 @@ pub mod is_dirty {
                     return Ok(true);
                 }
             }
-            let is_dirty = self
+            let iter = self
                 .status(gix_utils::progress::Discard)?
                 .index_worktree_rewrites(None)
                 .index_worktree_submodules(crate::status::Submodule::AsConfigured { check_dirty: true })
                 .index_worktree_options_mut(|opts| {
                     opts.dirwalk_options = None;
                 })
-                .into_index_worktree_iter(Vec::new())?
-                .take_while(std::result::Result::is_ok)
-                .next()
-                .is_some();
-            Ok(is_dirty)
+                .into_index_worktree_iter(Vec::new())?;
+            let mut incomplete = None;
+            for item in iter {
+                match item {
+                    Ok(_) => return Ok(true),
+                    Err(err) if err.error().is::<gix_status::EntryError>() => incomplete = Some(err),
+                    Err(err) => return Err(err),
+                }
+            }
+            incomplete.map_or(Ok(false), Err)
         }
     }
 }

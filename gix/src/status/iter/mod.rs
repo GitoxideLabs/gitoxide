@@ -121,12 +121,13 @@ where
                                 Some(&mut pathspec),
                                 tree_index_renames,
                                 |change, _, _| {
-                                    let action =
-                                        if interrupted() || tx.send(Event::Item(change.into_owned().into())).is_err() {
-                                            std::ops::ControlFlow::Break(())
-                                        } else {
-                                            std::ops::ControlFlow::Continue(())
-                                        };
+                                    let action = if interrupted()
+                                        || tx.send(Event::Item(Ok(change.into_owned().into()))).is_err()
+                                    {
+                                        std::ops::ControlFlow::Break(())
+                                    } else {
+                                        std::ops::ControlFlow::Continue(())
+                                    };
                                     Ok(action)
                                 },
                             );
@@ -185,7 +186,7 @@ where
                 }),
                 should_interrupt,
                 stop_workers,
-                index_changes: Vec::new(),
+                index_changes: Some(Vec::new()),
                 out: None,
             })
         }
@@ -214,7 +215,7 @@ where
                     Some(&mut pathspec),
                     self.tree_index_renames,
                     |change, _, _| {
-                        items.push(change.into_owned().into());
+                        items.push(Ok(change.into_owned().into()));
                         let action = if interrupted() {
                             std::ops::ControlFlow::Break(())
                         } else {
@@ -239,7 +240,7 @@ where
             let out = check_serial_cancellation(out, interrupted)?;
             let mut iter = Iter {
                 items: Vec::new().into_iter(),
-                index_changes: Vec::new(),
+                index_changes: Some(Vec::new()),
                 out: None,
             };
             let mut out = Outcome {
@@ -256,7 +257,7 @@ where
                     .into_iter()
                     .filter_map(|item| iter.maybe_keep_index_change(item)),
             );
-            out.changes = (!iter.index_changes.is_empty()).then(|| std::mem::take(&mut iter.index_changes));
+            out.changes = iter.index_changes.take().filter(|changes| !changes.is_empty());
             iter.items = items.into_iter();
             iter.out = Some(out);
             Ok(iter)
@@ -286,7 +287,7 @@ const INTERRUPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 #[cfg(feature = "parallel")]
 enum Event {
-    Item(Item),
+    Item(Result<Item>),
     TreeFinished(Result<super::tree_index::Outcome>),
     WorktreeFinished(Result<Box<Outcome>>),
 }
@@ -316,7 +317,7 @@ impl Iterator for Iter {
             match event {
                 Ok(Event::Item(item)) => {
                     if let Some(item) = self.maybe_keep_index_change(item) {
-                        return Some(Ok(item));
+                        return Some(item);
                     }
                     continue;
                 }
@@ -347,14 +348,14 @@ impl Iterator for Iter {
                 (Err(err), Ok(_)) | (Ok(_), Err(err)) => Some(Err(err)),
                 (Ok(tree), Ok(mut outcome)) => {
                     outcome.tree_index = tree;
-                    outcome.changes = Some(std::mem::take(&mut self.index_changes));
+                    outcome.changes = self.index_changes.take().filter(|changes| !changes.is_empty());
                     self.out = Some(*outcome);
                     None
                 }
             };
         }
         #[cfg(not(feature = "parallel"))]
-        self.items.next().map(Ok)
+        self.items.next()
     }
 }
 
@@ -380,14 +381,23 @@ impl Iter {
         cancelled("Interrupted").raise()
     }
 
-    fn maybe_keep_index_change(&mut self, item: Item) -> Option<Item> {
+    fn maybe_keep_index_change(&mut self, item: Result<Item>) -> Option<Result<Item>> {
+        let item = match item {
+            Ok(item) => item,
+            Err(err) => {
+                self.index_changes = None;
+                return Some(Err(err));
+            }
+        };
         match item {
             Item::IndexWorktree(index_worktree::Item::Modification {
                 status: EntryStatus::NeedsUpdate(stat),
                 entry_index,
                 ..
             }) => {
-                self.index_changes.push((entry_index, ApplyChange::NewStat(stat)));
+                if let Some(changes) = &mut self.index_changes {
+                    changes.push((entry_index, ApplyChange::NewStat(stat)));
+                }
                 return None;
             }
             Item::IndexWorktree(index_worktree::Item::Modification {
@@ -399,11 +409,13 @@ impl Iter {
                 entry_index,
                 ..
             }) if set_entry_stat_size_zero => {
-                self.index_changes.push((entry_index, ApplyChange::SetSizeToZero));
+                if let Some(changes) = &mut self.index_changes {
+                    changes.push((entry_index, ApplyChange::SetSizeToZero));
+                }
             }
             _ => {}
         }
-        Some(item)
+        Some(Ok(item))
     }
 }
 
@@ -420,7 +432,7 @@ struct Collect {
     #[cfg(feature = "parallel")]
     tx: std::sync::mpsc::Sender<Event>,
     #[cfg(not(feature = "parallel"))]
-    items: Vec<Item>,
+    items: Vec<Result<Item>>,
 }
 
 impl<'index> gix_status::index_as_worktree_with_renames::VisitEntry<'index> for Collect {
@@ -428,11 +440,21 @@ impl<'index> gix_status::index_as_worktree_with_renames::VisitEntry<'index> for 
         <gix_status::index_as_worktree::traits::FastEq as gix_status::index_as_worktree::traits::CompareBlobs>::Output;
     type SubmoduleStatus = <BuiltinSubmoduleStatus as gix_status::index_as_worktree::traits::SubmoduleStatus>::Output;
 
+    fn visit_entry_error(&mut self, error: crate::Error) -> Result<()> {
+        let _ = self.send(Err(error));
+        Ok(())
+    }
+
     fn visit_entry(
         &mut self,
         entry: gix_status::index_as_worktree_with_renames::Entry<'index, Self::ContentChange, Self::SubmoduleStatus>,
     ) -> ControlFlow<()> {
-        let item = Item::IndexWorktree(entry.into());
+        self.send(Ok(Item::IndexWorktree(entry.into())))
+    }
+}
+
+impl Collect {
+    fn send(&mut self, item: Result<Item>) -> ControlFlow<()> {
         #[cfg(feature = "parallel")]
         if self.tx.send(Event::Item(item)).is_err() {
             return ControlFlow::Break(());

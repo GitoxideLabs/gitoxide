@@ -73,7 +73,7 @@ pub(super) mod function {
     {
         let collector_stopped = AtomicBool::new(false);
         let interrupted = || collector_stopped.load(Ordering::Relaxed) || should_interrupt();
-        let mut visit_entry = |entry| {
+        let visit_entry = |collector: &mut dyn VisitEntry<'index, ContentChange = T, SubmoduleStatus = U>, entry| {
             let action = collector.visit_entry(entry);
             if action.is_break() {
                 collector_stopped.store(true, Ordering::Relaxed);
@@ -219,6 +219,10 @@ pub(super) mod function {
                             return Ok(ControlFlow::Break(()));
                         }
                         let (change, location) = match event {
+                            Event::EntryError(err) => {
+                                collector.visit_entry_error(err)?;
+                                continue;
+                            }
                             Event::IndexEntry(record) => {
                                 let location = Cow::Borrowed(record.relative_path);
                                 (ModificationOrDirwalkEntry::Modification(record), location)
@@ -248,7 +252,7 @@ pub(super) mod function {
                         if let Some(v) = entries_for_sorting.as_mut() {
                             v.push((change, location));
                         } else if let Some(change) = tracker.try_push_change(change, location.as_ref())
-                            && visit_entry(rewrite::change_to_entry(change, entries)).is_break()
+                            && visit_entry(collector, rewrite::change_to_entry(change, entries)).is_break()
                         {
                             break;
                         }
@@ -321,7 +325,7 @@ pub(super) mod function {
                                     v.push(entry);
                                     ControlFlow::Continue(())
                                 } else {
-                                    visit_entry(entry)
+                                    visit_entry(collector, entry)
                                 }
                             },
                             &mut ctx.resource_cache,
@@ -344,6 +348,10 @@ pub(super) mod function {
                     let mut entries_for_sorting = options.sorting.map(|_| Vec::new());
                     for event in rx {
                         let entry = match event {
+                            Event::EntryError(err) => {
+                                collector.visit_entry_error(err)?;
+                                continue;
+                            }
                             Event::IndexEntry(record) => Entry::Modification {
                                 entries,
                                 entry: record.entry,
@@ -359,7 +367,7 @@ pub(super) mod function {
 
                         if let Some(v) = entries_for_sorting.as_mut() {
                             v.push(entry);
-                        } else if visit_entry(entry).is_break() {
+                        } else if visit_entry(collector, entry).is_break() {
                             break;
                         }
                     }
@@ -391,7 +399,7 @@ pub(super) mod function {
             if let Some(mut entries) = entries_for_sorting {
                 entries.sort_by(|a, b| a.destination_rela_path().cmp(b.destination_rela_path()));
                 for entry in entries {
-                    if visit_entry(entry).is_break() {
+                    if visit_entry(collector, entry).is_break() {
                         bail!(cancelled("Interrupted"));
                     }
                 }
@@ -406,6 +414,7 @@ pub(super) mod function {
     }
 
     enum Event<'index, T, U> {
+        EntryError(gix_error::Error),
         IndexEntry(crate::index_as_worktree::Record<'index, T, U>),
         DirEntry(gix_dir::Entry, Option<gix_dir::entry::Status>),
     }
@@ -426,6 +435,11 @@ pub(super) mod function {
         impl<'index, T, U> crate::index_as_worktree::VisitEntry<'index> for Delegate<'index, T, U> {
             type ContentChange = T;
             type SubmoduleStatus = U;
+
+            fn visit_entry_error(&mut self, error: gix_error::Error) -> gix_error::Result<()> {
+                self.tx.send(Event::EntryError(error)).ok();
+                Ok(())
+            }
 
             fn visit_entry(
                 &mut self,

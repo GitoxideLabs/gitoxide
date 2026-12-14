@@ -1,6 +1,7 @@
 use std::ops::ControlFlow;
 
 use bstr::{BStr, ByteSlice};
+use gix_error::Result;
 
 use crate::index_as_worktree::{Change, EntryStatus};
 
@@ -346,6 +347,12 @@ pub trait VisitEntry<'a> {
     type ContentChange;
     /// Data obtained when checking the submodule status.
     type SubmoduleStatus;
+    /// Handle a failure local to one worktree entry. Return `Ok(())` to continue without a
+    /// status or index update for that entry. The default propagates the error.
+    fn visit_entry_error(&mut self, error: gix_error::Error) -> Result<()> {
+        Err(error)
+    }
+
     /// Observe the `status` of `entry` at the repository-relative `rela_path` at `entry_index`
     /// (for accessing `entry` and surrounding in the complete list of `entries`).
     ///

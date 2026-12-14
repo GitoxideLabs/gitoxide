@@ -384,6 +384,103 @@ fn visitor_can_stop_streamed_and_sorted_emission() {
 
 #[cfg(unix)]
 #[test]
+fn entry_errors_reach_the_visitor_with_or_without_rewrites() -> gix_error::TestResult {
+    use crate::index_as_worktree::{
+        INACCESSIBLE_FIXTURE, SubmoduleStatusMock, assert_entry_failures, entry_failure, mode_zero_blocks_reads,
+    };
+    use index_as_worktree_with_renames::VisitEntry;
+
+    struct Collect<'index> {
+        recover: bool,
+        failures: Vec<gix_error::Error>,
+        recorder: Recorder<'index>,
+    }
+
+    impl<'index> VisitEntry<'index> for Collect<'index> {
+        type ContentChange = ();
+        type SubmoduleStatus = ();
+
+        fn visit_entry_error(&mut self, error: gix_error::Error) -> gix_error::Result<()> {
+            if !self.recover {
+                return self.recorder.visit_entry_error(error);
+            }
+            self.failures.push(error);
+            Ok(())
+        }
+
+        fn visit_entry(&mut self, entry: Entry<'index, (), ()>) -> ControlFlow<()> {
+            self.recorder.visit_entry(entry)
+        }
+    }
+
+    for rewrites in [None, Some(Default::default())] {
+        for (sorting, recover) in [(None, false), (None, true), (Some(Sorting::ByPathCaseSensitive), true)] {
+            with_sorted_fixture(
+                INACCESSIBLE_FIXTURE,
+                "",
+                &[],
+                rewrites,
+                None,
+                Fixture::ReadOnly,
+                |index, worktree, objects, context, mut options| -> gix_error::TestResult {
+                    if !mode_zero_blocks_reads(worktree)? {
+                        return Ok(());
+                    }
+                    options.tracked_file_modifications.thread_limit = Some(1);
+                    options.sorting = sorting;
+
+                    let mut visitor = Collect {
+                        recover,
+                        failures: Vec::new(),
+                        recorder: Recorder::default(),
+                    };
+                    let outcome = index_as_worktree_with_renames(
+                        index,
+                        worktree,
+                        &mut visitor,
+                        FastEq,
+                        SubmoduleStatusMock { dirty: false },
+                        objects,
+                        &mut gix_utils::progress::Discard,
+                        context,
+                        || false,
+                        options,
+                    );
+                    if recover {
+                        assert_eq!(
+                            outcome?.rewrites.is_some(),
+                            rewrites.is_some(),
+                            "the requested scan mode ran"
+                        );
+                        assert_entry_failures(&visitor.failures, worktree);
+                        assert!(
+                            matches!(visitor.recorder.records.as_slice(), [Entry::Modification { rela_path, status: EntryStatus::Change(Change::Modification { .. }), .. }] if *rela_path == "b-changed"),
+                            "accepting errors preserves the readable sibling without reporting a failed entry (sorting={sorting:?}, rewrites={})",
+                            rewrites.is_some(),
+                        );
+                    } else {
+                        let err =
+                            outcome.expect_err("the default outer visitor aborts on the first tracked entry error");
+                        assert_eq!(
+                            entry_failure(&err, worktree),
+                            (Path::new("a-content"), "open worktree file"),
+                            "the outer scan propagates the original first entry failure"
+                        );
+                        assert!(
+                            visitor.recorder.records.is_empty(),
+                            "no changes are visited after the first error"
+                        );
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn unreadable_untracked() {
     let expectations_with_dirwalk = [Expectation::DirwalkEntry {
         rela_path: "unreadable",
