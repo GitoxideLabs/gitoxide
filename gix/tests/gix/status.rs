@@ -84,7 +84,13 @@ mod into_iter {
                     "both Git and gix report {name}: {changes:?}"
                 );
             }
-            for name in ["secret/file", "same", "attrs/.gitattributes"] {
+            for name in [
+                "secret",
+                "secret/file",
+                "same",
+                "attrs/.gitattributes",
+                "rules/candidate",
+            ] {
                 assert!(
                     failures.iter().any(|path| path == std::path::Path::new(name)),
                     "missing diagnostic for {name}: {failures:?}"
@@ -1073,9 +1079,10 @@ mod into_iter {
         let fixture = gix_testtools::scripted_fixture_read_only("status-cancel-queued-rewrite.sh")?;
         let repo = gix::open_opts(fixture, gix::open::Options::isolated())?;
         let interrupt = Arc::new(AtomicBool::new(false));
-        let scan = |repo: &gix::Repository, progress| {
+        let scan = |repo: &gix::Repository, progress, for_deletion| {
             repo.status(progress)?
                 .untracked_files(gix::status::UntrackedFiles::Files)
+                .dirwalk_options(|opts| opts.for_deletion(for_deletion))
                 .index_worktree_rewrites(Some(gix_diff::Rewrites::default()))
                 .should_interrupt({
                     let interrupt = Arc::clone(&interrupt);
@@ -1087,7 +1094,7 @@ mod into_iter {
             err.iter_errors()
                 .any(|cause| cause.to_string().contains("Driver process failed"))
         };
-        let err = scan(&repo, progress_hook::Progress(Box::new(|_| {})))
+        let err = scan(&repo, progress_hook::Progress(Box::new(|_| {})), None)
             .err()
             .expect("the queued candidate's required filter fails in an uninterrupted scan");
         assert!(
@@ -1103,7 +1110,7 @@ mod into_iter {
                 }
             }))
         };
-        let err = scan(&repo, cancel_during_tracked_scan())
+        let err = scan(&repo, cancel_during_tracked_scan(), None)
             .err()
             .expect("the tracked-file scan requested cancellation");
         assert!(err.is_cancelled(), "expected cancellation, got {err:?}");
@@ -1131,7 +1138,8 @@ mod into_iter {
                 );
                 let repo = gix::open_opts(fixture, gix::open::Options::isolated())?;
                 interrupt.store(false, Ordering::SeqCst);
-                let err = scan(&repo, cancel_during_tracked_scan())
+                // Deletion walks make directory classification failures terminal.
+                let err = scan(&repo, cancel_during_tracked_scan(), Some(Default::default()))
                     .err()
                     .expect("the directory walk fails before the tracked-file scan requests cancellation");
                 assert!(err.is_cancelled(), "expected cancellation, got {err:?}");

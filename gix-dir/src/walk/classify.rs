@@ -6,7 +6,7 @@ use std::{
 };
 
 use bstr::{BStr, BString, ByteSlice};
-use gix_error::{ErrorExt, Result, ResultExt, message};
+use gix_error::{Result, ResultExt, message};
 use gix_fs::symlink::Junctions;
 use gix_pathspec::search::DirectoryMatch;
 
@@ -322,13 +322,7 @@ pub fn path(
         if disk_kind.is_some() {
             return Ok(disk_kind);
         }
-        match on_demand_disk_kind() {
-            Ok(kind) => Ok(kind),
-            Err(err) if for_deletion.is_some() => {
-                Err(err.and_raise(message!("Could not determine the type of \"{}\"", path.display())))
-            }
-            Err(_) => Ok(None),
-        }
+        on_demand_disk_kind().or_raise(|| message!("Could not determine the type of {path:?}"))
     };
     let mut out = Outcome {
         status: entry::Status::Pruned,

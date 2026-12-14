@@ -19,5 +19,9 @@ if [[ ${1:-} != only-inaccessible ]]; then
     echo longer >top
 fi
 echo new >untracked
-chmod 000 secret same attrs/.gitattributes
+# No classification is possible for this candidate if its ignore rules cannot be read.
+mkdir rules
+echo candidate >rules/.gitignore
+echo contents >rules/candidate
+chmod 000 secret same attrs/.gitattributes rules/.gitignore
 git --no-optional-locks status --porcelain -uall >.git/status 2>.git/warnings

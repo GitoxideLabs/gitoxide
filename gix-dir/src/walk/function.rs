@@ -29,8 +29,8 @@ use crate::{
 /// outside of it when [`Options::junctions`] allows following junctions.
 ///
 /// Directory-open and iteration errors abort walks configured with [`Options::for_deletion`].
-/// Other walks skip the unreadable directory, retaining entries already seen and counting failures in
-/// [`Outcome::read_dir_errors`]. Path and error details are available through tracing.
+/// Other walks pass listing and entry access failures to [`Delegate::visit_error`]. If it continues,
+/// the walk retains entries already seen and counts the skipped failure in [`Outcome::read_dir_errors`].
 /// An unreadable directory and its ancestors won't be collapsed, even if no entries could be read.
 ///
 /// Deletion walks resolve the worktree and the requested starting path for protection checks,

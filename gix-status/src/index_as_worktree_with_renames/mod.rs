@@ -476,6 +476,21 @@ pub(super) mod function {
                 (self.interrupted)()
             }
 
+            fn visit_error(
+                &mut self,
+                path: &std::path::Path,
+                operation: gix_dir::walk::Operation,
+                error: gix_error::Error,
+            ) -> gix_error::Result<()> {
+                use gix_error::ErrorExt;
+                self.tx
+                    .send(Event::EntryError(
+                        error.and_raise(crate::EntryError::new(path, operation.as_str())),
+                    ))
+                    .ok();
+                Ok(())
+            }
+
             fn can_recurse(&mut self, _entry: EntryRef<'_>, default: bool) -> bool {
                 default
             }

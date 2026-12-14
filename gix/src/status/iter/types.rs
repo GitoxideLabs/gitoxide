@@ -21,8 +21,8 @@ use crate::{
 /// Note that these changes are not observable, they will always be kept.
 ///
 /// An inaccessible worktree entry yields an error with [`gix_status::EntryError`] as its root
-/// context. Iteration continues with the other entries. An incomplete tracked-file comparison
-/// suppresses index refresh so advancing its timestamp cannot hide a racily clean file.
+/// context. Iteration continues with the other entries. An incomplete scan suppresses index refresh so
+/// advancing its timestamp cannot hide a racily clean file.
 ///
 /// ### Cancellation
 ///

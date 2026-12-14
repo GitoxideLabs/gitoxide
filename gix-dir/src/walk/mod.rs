@@ -51,11 +51,42 @@ pub mod delegate {
     }
 }
 
+/// An operation on a discovered filesystem path that can fail locally during a walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Operation {
+    /// Open a directory or obtain its next entry.
+    ReadDirectory,
+    /// Determine an entry's type, ignore status or pathspec match.
+    ClassifyEntry,
+}
+
+impl Operation {
+    /// Describe the attempted operation for diagnostics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadDirectory => "read the directory",
+            Self::ClassifyEntry => "classify worktree entry",
+        }
+    }
+}
+
 /// A way for the caller to control the traversal based on provided data.
 pub trait Delegate {
     /// Return `true` to stop with a cancellation error, even when the walk is not emitting entries.
     /// Return `false` if the delegate does not need to cancel the walk.
     fn should_interrupt(&self) -> bool;
+
+    /// Handle a failure at the native on-disk `path`. Returning `Ok(())` skips the affected entry
+    /// or listing, counts it in [`Outcome::read_dir_errors`], and prevents ancestor collapse.
+    /// By default, directory reads are skipped and classification failures propagate.
+    /// A deletion walk propagates the error without calling this method.
+    fn visit_error(&mut self, _path: &std::path::Path, operation: Operation, error: gix_error::Error) -> Result<()> {
+        match operation {
+            Operation::ReadDirectory => Ok(()),
+            Operation::ClassifyEntry => Err(error),
+        }
+    }
 
     /// Called for each observed `entry` *inside* a directory, or the directory itself if the traversal is configured
     /// to simplify the result (i.e. if every file in a directory is ignored, emit the containing directory instead
@@ -381,7 +412,7 @@ pub struct Context<'a> {
 pub struct Outcome {
     /// The amount of calls to read the directory contents.
     pub read_dir_calls: u32,
-    /// The amount of ignored directory-open, iteration, or entry-type errors during directory reads.
+    /// The number of directory-read or entry failures skipped by [`Delegate::visit_error`].
     /// A nonzero value means the listing is incomplete; path and error details are available through tracing.
     /// Always zero for successful deletion walks.
     pub read_dir_errors: u32,

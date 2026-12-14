@@ -15,3 +15,6 @@ many-symlinks_sha256.tar
 # Uses `mkfifo`; FIFOs cannot be represented in archives extracted on Windows.
 fifo.tar
 fifo_sha256.tar
+# These fixtures contain a directory and an ignore file with mode 000.
+walk-errors.tar
+walk-errors_sha256.tar
