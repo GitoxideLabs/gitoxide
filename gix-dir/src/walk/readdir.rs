@@ -12,7 +12,7 @@ use crate::{
     entry::{PathspecMatch, Status},
     walk,
     walk::{
-        Action, CollapsedEntriesEmissionMode, Delegate,
+        Action, Delegate,
         EmissionMode::CollapseDirectory,
         ForDeletionMode, IgnoredForDeletion, Operation, Options, Outcome, classify,
         function::{can_recurse, emit_entry},
@@ -672,10 +672,7 @@ impl Mark {
             }
             let collapsed_directory_status = if preserve_entry {
                 None
-            } else if opts
-                .emit_collapsed
-                .is_some_and(|mode| mode == CollapsedEntriesEmissionMode::All || entry.status != dir_status)
-            {
+            } else if opts.emit_collapsed {
                 Some(dir_status)
             } else {
                 removed_without_emitting += 1;

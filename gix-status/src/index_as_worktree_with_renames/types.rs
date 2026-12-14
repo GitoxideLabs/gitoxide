@@ -51,10 +51,8 @@ pub enum RewriteSource<'index, ContentChange, SubmoduleStatus> {
         ///
         /// Note that its [`rela_path`](gix_dir::EntryRef::rela_path) is the source of the rewrite.
         source_dirwalk_entry: gix_dir::Entry,
-        /// `collapsed_directory_status` is `Some(dir_status)` if this `source_dirwalk_entry` was part of a directory with the given
-        /// `dir_status` that wasn't the same as the one of `source_dirwalk_entry` and if [gix_dir::walk::Options::emit_collapsed] was
-        /// [CollapsedEntriesEmissionMode::OnStatusMismatch](gix_dir::walk::CollapsedEntriesEmissionMode::OnStatusMismatch).
-        /// It will also be `Some(dir_status)` if that option was [CollapsedEntriesEmissionMode::All](gix_dir::walk::CollapsedEntriesEmissionMode::All).
+        /// The status of the directory that `source_dirwalk_entry` was collapsed into when
+        /// [`gix_dir::walk::Options::emit_collapsed`] is `true`, or `None` if `source_dirwalk_entry` wasn't collapsed.
         source_dirwalk_entry_collapsed_directory_status: Option<gix_dir::entry::Status>,
         /// The object ID as it would appear in the object database, or `None` if its hash is unavailable.
         /// It's the same available ID as `dirwalk_entry_id`, or `similarity` is `Some(_)` to indicate that the copy was determined by similarity.
@@ -84,10 +82,8 @@ pub enum Entry<'index, ContentChange, SubmoduleStatus> {
     DirectoryContents {
         /// The entry found during the disk traversal.
         entry: gix_dir::Entry,
-        /// `collapsed_directory_status` is `Some(dir_status)` if this `entry` was part of a directory with the given
-        /// `dir_status` that wasn't the same as the one of `entry` and if [gix_dir::walk::Options::emit_collapsed] was
-        /// [CollapsedEntriesEmissionMode::OnStatusMismatch](gix_dir::walk::CollapsedEntriesEmissionMode::OnStatusMismatch).
-        /// It will also be `Some(dir_status)` if that option was [CollapsedEntriesEmissionMode::All](gix_dir::walk::CollapsedEntriesEmissionMode::All).
+        /// The status of the directory that `entry` was collapsed into when
+        /// [`gix_dir::walk::Options::emit_collapsed`] is `true`, or `None` if `entry` wasn't collapsed.
         collapsed_directory_status: Option<gix_dir::entry::Status>,
     },
     /// The rewrite tracking discovered a match between a deleted and added file, and considers them equal enough,
@@ -103,10 +99,8 @@ pub enum Entry<'index, ContentChange, SubmoduleStatus> {
         /// Note that its [`rela_path`](gix_dir::EntryRef::rela_path) is the destination of the rewrite, and the current
         /// location of the entry.
         dirwalk_entry: gix_dir::Entry,
-        /// `collapsed_directory_status` is `Some(dir_status)` if this `dirwalk_entry` was part of a directory with the given
-        /// `dir_status` that wasn't the same as the one of `dirwalk_entry` and if [gix_dir::walk::Options::emit_collapsed] was
-        /// [CollapsedEntriesEmissionMode::OnStatusMismatch](gix_dir::walk::CollapsedEntriesEmissionMode::OnStatusMismatch).
-        /// It will also be `Some(dir_status)` if that option was [CollapsedEntriesEmissionMode::All](gix_dir::walk::CollapsedEntriesEmissionMode::All).
+        /// The status of the directory that `dirwalk_entry` was collapsed into when
+        /// [`gix_dir::walk::Options::emit_collapsed`] is `true`, or `None` if `dirwalk_entry` wasn't collapsed.
         dirwalk_entry_collapsed_directory_status: Option<gix_dir::entry::Status>,
         /// The object id as it would appear if the entry was written to the object database, specifically hashed in order to determine equality.
         /// Note that it doesn't (necessarily) exist in the object database, and is `None` if hashing was not performed or the file could not be read.

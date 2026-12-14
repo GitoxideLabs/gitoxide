@@ -104,10 +104,8 @@ pub trait Delegate {
     /// Further, not all pruned entries will be observable as they might be pruned so early that the kind of
     /// item isn't yet known. Pruned entries are also only emitted if [`Options::emit_pruned`] is `true`.
     ///
-    /// `collapsed_directory_status` is `Some(dir_status)` if this entry was part of a directory with the given
-    /// `dir_status` that wasn't the same as the one of `entry` and if [Options::emit_collapsed] was
-    /// [CollapsedEntriesEmissionMode::OnStatusMismatch]. It will also be `Some(dir_status)` if that option
-    /// was [CollapsedEntriesEmissionMode::All].
+    /// When [`Options::emit_collapsed`] emits this entry as a member of a collapsed directory,
+    /// `collapsed_directory_status` is that directory's status. Otherwise it is `None`.
     fn emit(&mut self, entry: EntryRef<'_>, collapsed_directory_status: Option<entry::Status>) -> Action;
 
     /// Return whether to descend into a physical directory. `default` is the walker's decision
@@ -143,23 +141,6 @@ pub enum EmissionMode {
     ///
     /// Use [`Options::emit_empty_directories`] to control whether empty untracked directories are emitted.
     CollapseDirectory,
-}
-
-/// The way entries that are contained in collapsed directories are emitted using the [Delegate].
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
-pub enum CollapsedEntriesEmissionMode {
-    /// Emit only entries if their status does not match the one of the parent directory that is
-    /// going to be collapsed.
-    ///
-    /// E.g. if a directory is determined to be untracked, and the entries in question are ignored,
-    /// they will be emitted.
-    ///
-    /// Entries that have the same status will essentially be 'merged' into the collapsing directory
-    /// and won't be observable anymore.
-    #[default]
-    OnStatusMismatch,
-    /// Emit all entries inside of a collapsed directory to make them observable.
-    All,
 }
 
 /// How a deletion walk searches for nested repositories in ignored directories.
@@ -325,12 +306,14 @@ pub struct Options<'a> {
     /// the walk traverse `cache/` and discover that it is empty.
     /// If `d/cache/leaf/` contains a file, the content check stops once it finds that file.
     pub skip_ignored_directory_checks: bool,
-    /// If `None`, no entries inside of collapsed directories are emitted. Otherwise, act as specified by `Some(mode)`.
+    /// Emit members of collapsed directories alongside their summaries, subject to the other
+    /// emission options. Defaults to `false`. The [`Delegate::emit()`] callback receives the
+    /// summary's status so callers can filter members by status if needed.
     ///
     /// When [`Self::emit_empty_directories`] is `false` and suppresses an empty untracked directory
     /// summary, ignored entries requested via [`Self::emit_ignored`] are emitted as standalone
     /// entries with `collapsed_directory_status` set to `None`.
-    pub emit_collapsed: Option<CollapsedEntriesEmissionMode>,
+    pub emit_collapsed: bool,
     /// This is a `libgit2` compatibility flag, and if enabled, symlinks that point to directories will be considered a directory
     /// when checking for exclusion.
     ///

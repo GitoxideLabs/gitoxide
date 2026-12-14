@@ -10,11 +10,7 @@ use gix_dir::{
     EntryRef, entry,
     entry::{Kind::*, PathspecMatch::*, Property::*, Status::*},
     walk,
-    walk::{
-        CollapsedEntriesEmissionMode::{All, OnStatusMismatch},
-        EmissionMode::*,
-        ForDeletionMode, IgnoredForDeletion,
-    },
+    walk::{EmissionMode::*, ForDeletionMode, IgnoredForDeletion},
 };
 use gix_ignore::Kind::*;
 use pretty_assertions::assert_eq;
@@ -1040,25 +1036,24 @@ fn ignored_entries_dont_make_a_collapsed_directory_of_empty_ones_untracked() -> 
 
     let pathspec_root = fixture("ignored-and-empty-pathspec");
     for (root, mode, baseline, pathspec, emit_collapsed) in [
-        (&root, None, "no", None, None),
-        (&root, Some(Matching), "matching", None, None),
-        (&root, Some(Matching), "matching", None, Some(OnStatusMismatch)),
-        (&root, Some(Matching), "matching", None, Some(All)),
-        (&root, Some(CollapseDirectory), "traditional", None, None),
+        (&root, None, "no", None, false),
+        (&root, Some(Matching), "matching", None, false),
+        (&root, Some(Matching), "matching", None, true),
+        (&root, Some(CollapseDirectory), "traditional", None, false),
         (
             &pathspec_root,
             Some(CollapseDirectory),
             "traditional-d",
             Some("d"),
-            None,
+            false,
         ),
-        (&pathspec_root, Some(CollapseDirectory), "traditional", None, None),
+        (&pathspec_root, Some(CollapseDirectory), "traditional", None, false),
         (
             &pathspec_root,
             Some(CollapseDirectory),
             "traditional-exclude-file",
             Some(":(exclude)with-content/cache/leaf/file"),
-            None,
+            false,
         ),
     ] {
         let (_, mut entries) = try_collect_filtered(
@@ -1079,7 +1074,7 @@ fn ignored_entries_dont_make_a_collapsed_directory_of_empty_ones_untracked() -> 
             },
             pathspec,
         )?;
-        if emit_collapsed.is_some() {
+        if emit_collapsed {
             // Status skips entries already represented by a visible directory summary.
             entries.retain(|(_, dir_status)| dir_status.is_none());
         }
@@ -1147,7 +1142,7 @@ fn ignored_nested_repository_counts_as_content_for_collapse() -> TestResult {
             walk::Options {
                 emit_ignored: Some(CollapseDirectory),
                 emit_untracked: CollapseDirectory,
-                emit_collapsed: Some(All),
+                emit_collapsed: true,
                 ..options()
             },
             keep,
@@ -1171,7 +1166,7 @@ fn ignored_nested_repository_counts_as_content_for_collapse() -> TestResult {
             Prefix,
             Ignored(Expendable)
         )],
-        "All emits the repository as a single entry under the ignored summary"
+        "the repository is a single collapsed entry carrying its ignored parent's status"
     );
 
     let (_, mut entries) = try_collect_filtered(&root, None, run_walk, Some(":(exclude)opaque/cache/repo/.git"))?;
@@ -1194,7 +1189,7 @@ fn tracked_directory_with_missing_file_keeps_ignored_children_visible() -> TestR
         .filter(|line| line.starts_with("!! ") || line.starts_with("?? "))
         .collect();
 
-    for emit_collapsed in [None, Some(OnStatusMismatch)] {
+    for emit_collapsed in [false, true] {
         let (_, entries) = try_collect_filtered_opts_collect(
             &root,
             None,
@@ -3224,7 +3219,7 @@ fn untracked_and_ignored() -> TestResult {
             walk::Options {
                 emit_ignored: Some(CollapseDirectory),
                 emit_untracked: CollapseDirectory,
-                emit_collapsed: Some(OnStatusMismatch),
+                emit_collapsed: true,
                 ..options()
             },
             keep,
@@ -3250,17 +3245,19 @@ fn untracked_and_ignored() -> TestResult {
             entry("d/a.o", Ignored(Expendable), File),
             entry("d/b.o", Ignored(Expendable), File),
             entry("d/d", Untracked, Directory),
+            entry_dirstat("d/d/a", Untracked, File, Untracked),
             entryps_dirstat("d/d/a.o", Ignored(Expendable), File, Always, Untracked),
             entryps_dirstat("d/d/b.o", Ignored(Expendable), File, Always, Untracked),
             entryps_dirstat("d/d/generated", Ignored(Expendable), Directory, Always, Untracked),
             entry("d/generated", Ignored(Expendable), Directory),
             entry("generated", Ignored(Expendable), Directory),
             entry("objs", Ignored(Expendable), Directory),
+            entry_dirstat("objs/a.o", Ignored(Expendable), File, Ignored(Expendable)),
+            entry_dirstat("objs/b.o", Ignored(Expendable), File, Ignored(Expendable)),
+            entry_dirstat("objs/sub", Ignored(Expendable), Directory, Ignored(Expendable)),
+            entry_dirstat("objs/sub/other.o", Ignored(Expendable), File, Ignored(Expendable)),
         ],
-        "ignored ones are aggregated, and we get the same effect as with `git status --ignored` - collapsing of untracked happens\
-        and we still list the ignored files that were inside.\
-        Also note the entries that would be dropped in case of `git clean` are marked with `entry_dirstat`, which would display what's\
-        done differently."
+        "both kinds of directories collapse, and emitted children identify the status of their directory summary"
     );
     Ok(())
 }
@@ -3316,7 +3313,7 @@ fn untracked_and_ignored_collapse_handling_mixed() -> TestResult {
                         emit_ignored: Some(CollapseDirectory),
                         emit_untracked: CollapseDirectory,
                         for_deletion: None,
-                        emit_collapsed: Some(OnStatusMismatch),
+                        emit_collapsed: true,
                         ..options()
                     },
                     keep,
@@ -3339,6 +3336,7 @@ fn untracked_and_ignored_collapse_handling_mixed() -> TestResult {
             entries,
             [
                 entryps("d/d", Untracked, Directory, pathspec_match),
+                entryps_dirstat("d/d/a", Untracked, File, pathspec_match, Untracked),
                 entryps_dirstat("d/d/a.o", Ignored(Expendable), File, pathspec_match, Untracked),
                 entryps_dirstat("d/d/b.o", Ignored(Expendable), File, pathspec_match, Untracked),
                 entryps_dirstat(
@@ -3348,8 +3346,15 @@ fn untracked_and_ignored_collapse_handling_mixed() -> TestResult {
                     pathspec_match,
                     Untracked
                 ),
+                entryps_dirstat(
+                    "d/d/generated/b",
+                    Ignored(Expendable),
+                    File,
+                    pathspec_match,
+                    Ignored(Expendable)
+                ),
             ],
-            "with wildcard matches, it's OK to collapse though"
+            "{spec}: a directory-wide match allows collapse while retaining each child's parent status"
         );
     }
     Ok(())
@@ -3369,7 +3374,7 @@ fn untracked_and_ignored_collapse_handling_mixed_with_prefix() -> TestResult {
                     emit_ignored: Some(CollapseDirectory),
                     emit_untracked: CollapseDirectory,
                     for_deletion: None,
-                    emit_collapsed: Some(OnStatusMismatch),
+                    emit_collapsed: true,
                     ..options()
                 },
                 keep,
@@ -3392,9 +3397,17 @@ fn untracked_and_ignored_collapse_handling_mixed_with_prefix() -> TestResult {
         entries,
         [
             entryps("d/d", Untracked, Directory, Prefix),
+            entryps_dirstat("d/d/a", Untracked, File, Prefix, Untracked),
             entryps_dirstat("d/d/a.o", Ignored(Expendable), File, Prefix, Untracked),
             entryps_dirstat("d/d/b.o", Ignored(Expendable), File, Prefix, Untracked),
             entryps_dirstat("d/d/generated", Ignored(Expendable), Directory, Prefix, Untracked),
+            entryps_dirstat(
+                "d/d/generated/b",
+                Ignored(Expendable),
+                File,
+                Prefix,
+                Ignored(Expendable)
+            ),
         ],
         "as it's not the top-level anymore (which is 'd', not 'd/d'), we will collapse"
     );
@@ -3411,7 +3424,7 @@ fn untracked_and_ignored_collapse_handling_mixed_with_prefix() -> TestResult {
                         emit_ignored: Some(CollapseDirectory),
                         emit_untracked: CollapseDirectory,
                         for_deletion: None,
-                        emit_collapsed: Some(OnStatusMismatch),
+                        emit_collapsed: true,
                         ..options()
                     },
                     keep,
@@ -3433,6 +3446,7 @@ fn untracked_and_ignored_collapse_handling_mixed_with_prefix() -> TestResult {
             entries,
             [
                 entryps("d/d", Untracked, Directory, pathspec_match),
+                entryps_dirstat("d/d/a", Untracked, File, pathspec_match, Untracked),
                 entryps_dirstat("d/d/a.o", Ignored(Expendable), File, pathspec_match, Untracked),
                 entryps_dirstat("d/d/b.o", Ignored(Expendable), File, pathspec_match, Untracked),
                 entryps_dirstat(
@@ -3442,8 +3456,15 @@ fn untracked_and_ignored_collapse_handling_mixed_with_prefix() -> TestResult {
                     pathspec_match,
                     Untracked
                 ),
+                entryps_dirstat(
+                    "d/d/generated/b",
+                    Ignored(Expendable),
+                    File,
+                    pathspec_match,
+                    Ignored(Expendable)
+                ),
             ],
-            "{spec}: with wildcard matches, it's OK to collapse though"
+            "{spec}: a directory-wide match allows collapse while retaining each child's parent status"
         );
     }
     // TODO: try for deletion, and prefix combinations
@@ -3511,7 +3532,6 @@ fn untracked_and_ignored_collapse_handling_for_deletion_with_wildcards() -> Test
                     emit_untracked: CollapseDirectory,
                     for_deletion: Some(Default::default()),
                     ignored_for_deletion: IgnoredForDeletion::Expendable,
-                    emit_collapsed: Some(OnStatusMismatch),
                     ..options()
                 },
                 keep,
@@ -3538,20 +3558,11 @@ fn untracked_and_ignored_collapse_handling_for_deletion_with_wildcards() -> Test
             entryps("d/a.o", Ignored(Expendable), File, WildcardMatch),
             entryps("d/b.o", Ignored(Expendable), File, WildcardMatch),
             entryps("d/d", Untracked, Directory, WildcardMatch),
-            entryps_dirstat("d/d/a.o", Ignored(Expendable), File, WildcardMatch, Untracked),
-            entryps_dirstat("d/d/b.o", Ignored(Expendable), File, WildcardMatch, Untracked),
-            entryps_dirstat(
-                "d/d/generated",
-                Ignored(Expendable),
-                Directory,
-                WildcardMatch,
-                Untracked
-            ),
             entryps("d/generated", Ignored(Expendable), Directory, WildcardMatch),
             entryps("generated", Ignored(Expendable), Directory, WildcardMatch),
             entryps("objs", Ignored(Expendable), Directory, WildcardMatch),
         ],
-        "In this case, Git is doing exactly the same"
+        "an unrestricted wildcard lets fully selected directories collapse for deletion"
     );
     Ok(())
 }
@@ -3636,7 +3647,6 @@ fn untracked_and_ignored_collapse_handling_for_deletion_mixed() -> TestResult {
                 emit_untracked: CollapseDirectory,
                 for_deletion: Some(Default::default()),
                 ignored_for_deletion: IgnoredForDeletion::Expendable,
-                emit_collapsed: Some(OnStatusMismatch),
                 ..options()
             },
             keep,
@@ -3662,9 +3672,6 @@ fn untracked_and_ignored_collapse_handling_for_deletion_mixed() -> TestResult {
             entry("d/a.o", Ignored(Expendable), File),
             entry("d/b.o", Ignored(Expendable), File),
             entry("d/d", Untracked, Directory),
-            entryps_dirstat("d/d/a.o", Ignored(Expendable), File, Always, Untracked),
-            entryps_dirstat("d/d/b.o", Ignored(Expendable), File, Always, Untracked),
-            entryps_dirstat("d/d/generated", Ignored(Expendable), Directory, Always, Untracked),
             entry("d/generated", Ignored(Expendable), Directory),
             entry("generated", Ignored(Expendable), Directory),
             entry("objs", Ignored(Expendable), Directory),
@@ -3684,7 +3691,7 @@ fn untracked_and_ignored_collapse_handling_for_deletion_mixed() -> TestResult {
                     emit_untracked: CollapseDirectory,
                     for_deletion: Some(Default::default()),
                     ignored_for_deletion: IgnoredForDeletion::Expendable,
-                    emit_collapsed: Some(OnStatusMismatch),
+                    emit_collapsed: true,
                     ..options()
                 },
                 keep,
@@ -3706,6 +3713,7 @@ fn untracked_and_ignored_collapse_handling_for_deletion_mixed() -> TestResult {
         entries,
         [
             entryps("d/d", Untracked, Directory, WildcardMatch),
+            entryps_dirstat("d/d/a", Untracked, File, WildcardMatch, Untracked),
             entryps_dirstat("d/d/a.o", Ignored(Expendable), File, WildcardMatch, Untracked),
             entryps_dirstat("d/d/b.o", Ignored(Expendable), File, WildcardMatch, Untracked),
             entryps_dirstat(
@@ -3715,9 +3723,15 @@ fn untracked_and_ignored_collapse_handling_for_deletion_mixed() -> TestResult {
                 WildcardMatch,
                 Untracked
             ),
+            entryps_dirstat(
+                "d/d/generated/b",
+                Ignored(Expendable),
+                File,
+                WildcardMatch,
+                Ignored(Expendable)
+            ),
         ],
-        "everything is filtered down to the pathspec, otherwise it's like before. Not how all-matching  'generated' collapses, \
-        but also how 'd/d' collapses as our current working directory the worktree"
+        "the wildcard matches the whole subtree, so both `d/d` and `d/d/generated` collapse"
     );
 
     let real_root = gix_path::realpath(&root)?;
@@ -3734,7 +3748,6 @@ fn untracked_and_ignored_collapse_handling_for_deletion_mixed() -> TestResult {
                     emit_untracked: CollapseDirectory,
                     for_deletion: Some(Default::default()),
                     ignored_for_deletion: IgnoredForDeletion::Expendable,
-                    emit_collapsed: Some(OnStatusMismatch),
                     ..options()
                 },
                 keep,
@@ -3814,7 +3827,7 @@ fn untracked_and_ignored_collapse_handling_for_deletion_mixed() -> TestResult {
                     emit_untracked: CollapseDirectory,
                     for_deletion: Some(Default::default()),
                     ignored_for_deletion: IgnoredForDeletion::Expendable,
-                    emit_collapsed: Some(OnStatusMismatch),
+                    emit_collapsed: true,
                     ..options()
                 },
                 keep,
@@ -3836,9 +3849,17 @@ fn untracked_and_ignored_collapse_handling_for_deletion_mixed() -> TestResult {
         entries,
         [
             entryps("d/d", Untracked, Directory, Prefix),
+            entryps_dirstat("d/d/a", Untracked, File, Prefix, Untracked),
             entryps_dirstat("d/d/a.o", Ignored(Expendable), File, Prefix, Untracked),
             entryps_dirstat("d/d/b.o", Ignored(Expendable), File, Prefix, Untracked),
             entryps_dirstat("d/d/generated", Ignored(Expendable), Directory, Prefix, Untracked),
+            entryps_dirstat(
+                "d/d/generated/b",
+                Ignored(Expendable),
+                File,
+                Prefix,
+                Ignored(Expendable)
+            ),
         ],
         "Now the whole folder is matched and can collapse, as no CWD is set - the prefix-based root isn't special anymore \
         as it is not easily predictable, and has its own rules."
@@ -3917,7 +3938,7 @@ fn precious_are_not_expendable() {
             walk::Options {
                 emit_ignored: Some(CollapseDirectory),
                 emit_untracked: CollapseDirectory,
-                emit_collapsed: Some(OnStatusMismatch),
+                emit_collapsed: true,
                 ..options()
             },
             keep,
@@ -3941,6 +3962,7 @@ fn precious_are_not_expendable() {
             entry("d/b.o", Ignored(Expendable), File),
             entry("d/d", Untracked, Directory),
             entryps_dirstat("d/d/a.precious", Ignored(Precious), File, Always, Untracked),
+            entry_dirstat("d/d/new", Untracked, File, Untracked),
         ],
         "by default precious files are treated no differently than expendable files, which is fine\
             unless you want to delete `d/d`. Then we shouldn't ever see `d/d` and have to deal with \
@@ -3957,7 +3979,7 @@ fn precious_are_not_expendable() {
                 walk::Options {
                     emit_ignored: Some(CollapseDirectory),
                     emit_untracked: CollapseDirectory,
-                    emit_collapsed: Some(OnStatusMismatch),
+                    emit_collapsed: true,
                     ..options()
                 },
                 keep,
@@ -3984,6 +4006,7 @@ fn precious_are_not_expendable() {
             entryps("d/b.o", Ignored(Expendable), File, Prefix),
             entryps("d/d", Untracked, Directory, Prefix),
             entryps_dirstat("d/d/a.precious", Ignored(Precious), File, Prefix, Untracked),
+            entryps_dirstat("d/d/new", Untracked, File, Prefix, Untracked),
         ],
         "should yield the same entries - note how collapsed directories inherit the pathspec"
     );
@@ -3998,7 +4021,7 @@ fn precious_are_not_expendable() {
                     walk::Options {
                         emit_ignored: Some(CollapseDirectory),
                         emit_untracked: CollapseDirectory,
-                        emit_collapsed: Some(OnStatusMismatch),
+                        emit_collapsed: true,
                         ..options()
                     },
                     keep,
@@ -4024,6 +4047,7 @@ fn precious_are_not_expendable() {
                 entryps("d/b.o", Ignored(Expendable), File, expected_match),
                 entryps("d/d", Untracked, Directory, expected_match),
                 entryps_dirstat("d/d/a.precious", Ignored(Precious), File, expected_match, Untracked),
+                entryps_dirstat("d/d/new", Untracked, File, expected_match, Untracked),
             ],
             "'{equivalent_pathspec}' should yield the same entries - note how collapsed directories inherit the pathspec"
         );
@@ -5187,7 +5211,7 @@ fn opaque_ignored_directories_only_skip_inspection_when_fully_selected() -> Test
         (
             "collapsed entry diagnostics",
             walk::Options {
-                emit_collapsed: Some(All),
+                emit_collapsed: true,
                 ..opaque
             },
         ),
@@ -5523,7 +5547,7 @@ fn untracked_and_ignored_collapse_mix() {
             walk::Options {
                 emit_ignored: Some(Matching),
                 emit_untracked: CollapseDirectory,
-                emit_collapsed: Some(OnStatusMismatch),
+                emit_collapsed: false,
                 ..options_emit_all()
             },
             keep,
@@ -5545,10 +5569,9 @@ fn untracked_and_ignored_collapse_mix() {
             entry("ignored", Ignored(Expendable), Directory),
             entry("ignored-inside/d.o", Ignored(Expendable), File),
             entry("mixed", Untracked, Directory),
-            entry_dirstat("mixed/c.o", Ignored(Expendable), File, Untracked),
             entry("untracked", Untracked, Directory),
         ],
-        "untracked collapses separately from ignored, but note that matching directories are still emitted, i.e. ignored/"
+        "with collapsed entry emission disabled, only the summaries and standalone entries are emitted"
     );
 
     let ((out, _root), entries) = collect(&root, None, |keep, ctx| {
@@ -5558,7 +5581,7 @@ fn untracked_and_ignored_collapse_mix() {
             walk::Options {
                 emit_ignored: Some(Matching),
                 emit_untracked: CollapseDirectory,
-                emit_collapsed: Some(All),
+                emit_collapsed: true,
                 ..options_emit_all()
             },
             keep,
@@ -5585,7 +5608,7 @@ fn untracked_and_ignored_collapse_mix() {
             entry("untracked", Untracked, Directory),
             entry_dirstat("untracked/a", Untracked, File, Untracked),
         ],
-        "we can also emit all collapsed entries"
+        "with collapsed entry emission enabled, children carry their parent's status even when their own status matches it"
     );
 }
 

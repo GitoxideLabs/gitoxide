@@ -482,7 +482,7 @@ pub fn path(
         if emit_ignored.is_some() && kind == Some(entry::Kind::Directory) {
             if for_deletion == Some(ForDeletionMode::OpaqueIgnoredDirectories)
                 && emit_ignored == Some(EmissionMode::CollapseDirectory)
-                && options.emit_collapsed.is_none()
+                && !options.emit_collapsed
                 && options.ignored_for_deletion.contains(excluded)
                 && !contains_git_dir
                 && !contains_current_dir

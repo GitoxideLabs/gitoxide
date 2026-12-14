@@ -1,4 +1,4 @@
-use gix_dir::walk::{CollapsedEntriesEmissionMode, EmissionMode, ForDeletionMode, IgnoredForDeletion};
+use gix_dir::walk::{EmissionMode, ForDeletionMode, IgnoredForDeletion};
 
 use crate::dirwalk::Options;
 
@@ -18,7 +18,7 @@ impl Options {
             emit_empty_directories: false,
             skip_ignored_directory_checks: false,
             classify_untracked_bare_repositories: false,
-            emit_collapsed: None,
+            emit_collapsed: false,
             empty_patterns_match_prefix: false,
             symlinks_to_directories_are_ignored_like_directories: false,
         }
@@ -151,14 +151,17 @@ impl Options {
         self
     }
 
-    /// Control whether entries that are in an about-to-be collapsed directory will be emitted. The default is `None`,
-    /// so entries in a collapsed directory are not observable.
+    /// If `toggle` is `true`, also emit entries represented by a collapsed directory summary,
+    /// subject to the other emission filters. Defaults to `false`.
+    ///
+    /// To keep only collapsed entries whose status differs from the directory summary, skip entries
+    /// whose `collapsed_directory_status` is `Some(entry.status)`.
     ///
     /// When [`Self::emit_empty_directories()`] is set to `false` and suppresses an empty untracked
     /// directory summary, ignored entries requested via [`Self::emit_ignored()`] are emitted as
     /// standalone entries with `collapsed_directory_status` set to `None`.
-    pub fn emit_collapsed(mut self, value: Option<CollapsedEntriesEmissionMode>) -> Self {
-        self.emit_collapsed = value;
+    pub fn emit_collapsed(mut self, toggle: bool) -> Self {
+        self.emit_collapsed = toggle;
         self
     }
 
@@ -238,8 +241,8 @@ impl Options {
     }
 
     /// Like [`emit_collapsed()`](Self::emit_collapsed), but only requires a mutably borrowed instance.
-    pub fn set_emit_collapsed(&mut self, value: Option<CollapsedEntriesEmissionMode>) -> &mut Self {
-        self.emit_collapsed = value;
+    pub fn set_emit_collapsed(&mut self, toggle: bool) -> &mut Self {
+        self.emit_collapsed = toggle;
         self
     }
 
