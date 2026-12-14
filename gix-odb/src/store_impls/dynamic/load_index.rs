@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     ffi::OsStr,
     ops::Deref,
     path::{Path, PathBuf},
@@ -689,13 +689,17 @@ impl super::Store {
                 })
             });
             if let Some((multi_index, flen)) = multi_index_info {
-                let index_names_in_multi_index: Vec<_> = multi_index.index_names().iter().map(AsRef::as_ref).collect();
+                let index_names_in_multi_index: HashSet<_> = multi_index
+                    .index_names()
+                    .iter()
+                    .map(std::path::PathBuf::as_path)
+                    .collect();
                 let mut indices_not_in_multi_index: Vec<(Either, _)> = indices
                     .into_iter()
                     .filter_map(|(path, size)| {
                         (path != multi_index.path()
                             && !index_names_in_multi_index
-                                .contains(&Path::new(path.file_name().expect("file name present"))))
+                                .contains(Path::new(path.file_name().expect("file name present"))))
                         .then_some((Either::IndexPath(path), size))
                     })
                     .collect();
