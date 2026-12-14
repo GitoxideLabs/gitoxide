@@ -689,8 +689,11 @@ impl super::Store {
                 })
             });
             if let Some((multi_index, flen)) = multi_index_info {
-                let index_names_in_multi_index: HashSet<_> =
-                    multi_index.index_names().iter().map(|p| p.as_path()).collect();
+                let index_names_in_multi_index: HashSet<_> = multi_index
+                    .index_names()
+                    .iter()
+                    .map(std::path::PathBuf::as_path)
+                    .collect();
                 let mut indices_not_in_multi_index: Vec<(Either, _)> = indices
                     .into_iter()
                     .filter_map(|(path, size)| {
