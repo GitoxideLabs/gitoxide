@@ -376,7 +376,7 @@ fn brackets() {
 }
 
 #[test]
-fn ignore_case_character_ranges_match_git() {
+fn ignore_case_character_ranges_match_git() -> gix_testtools::TestResult {
     // Verified against `git check-ignore` (Git 2.53.0) with `core.ignoreCase=true/false`.
     // In `WM_CASEFOLD`, Git folds `text` to lowercase, keeps bracket range endpoints un-folded,
     // never flips reversed ranges, and retries `t_ch.to_ascii_uppercase()` against `[lo..=hi]`.
@@ -439,6 +439,7 @@ fn ignore_case_character_ranges_match_git() {
         assert!(!actual.any_panicked(), "{pattern_text} on {text:?} must not panic");
         assert_eq!(actual, expected, "{pattern_text} on {text:?} must match what Git does");
     }
+    Ok(())
 }
 
 fn multi_match(pattern_text: &str, text: &str) -> (Pattern, MultiMatch) {
