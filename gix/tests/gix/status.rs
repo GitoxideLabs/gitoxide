@@ -57,13 +57,18 @@ mod into_iter {
             repo.is_dirty()?,
             "a known change establishes dirtiness despite unreadable siblings"
         );
-        for rewrites in [None, Some(Rewrites::default())] {
+        for (rewrites, sorting) in [
+            (None, None),
+            (Some(Rewrites::default()), None),
+            (Some(Rewrites::default()), Some(Default::default())),
+        ] {
             let mut changes = Vec::new();
             let mut failures = Vec::new();
             let mut iter = repo
                 .status(gix::progress::Discard)?
                 .untracked_files(gix::status::UntrackedFiles::Files)
                 .index_worktree_rewrites(rewrites)
+                .index_worktree_options_mut(|opts| opts.sorting = sorting)
                 .into_index_worktree_iter(None)?;
             for item in iter.by_ref() {
                 match item {
@@ -78,7 +83,7 @@ mod into_iter {
                     }
                 }
             }
-            for name in ["attrs/file.txt", "top", "untracked"] {
+            for name in ["attrs/file.txt", "candidate", "removed", "top", "untracked"] {
                 assert!(
                     baseline.lines().any(|l| l.ends_with(name)) && changes.iter().any(|c| c == name),
                     "both Git and gix report {name}: {changes:?}"

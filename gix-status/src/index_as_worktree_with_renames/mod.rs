@@ -251,7 +251,7 @@ pub(super) mod function {
                         };
                         if let Some(v) = entries_for_sorting.as_mut() {
                             v.push((change, location));
-                        } else if let Some(change) = tracker.try_push_change(change, location.as_ref())
+                        } else if let Some(change) = change.try_track(&mut tracker, location.as_ref())
                             && visit_entry(collector, rewrite::change_to_entry(change, entries)).is_break()
                         {
                             break;
@@ -266,7 +266,7 @@ pub(super) mod function {
                         v.sort_by(|a, b| a.1.cmp(&b.1));
                         let mut remaining = Vec::new();
                         for (change, location) in v {
-                            if let Some(change) = tracker.try_push_change(change, location.as_ref()) {
+                            if let Some(change) = change.try_track(&mut tracker, location.as_ref()) {
                                 remaining.push(rewrite::change_to_entry(change, entries));
                             }
                         }
@@ -537,10 +537,27 @@ pub(super) mod function {
         {
             Modification(crate::index_as_worktree::Record<'index, T, U>),
             DirwalkEntry {
+                /// The blob ID of the file's filtered contents or the symlink target. The blob need not exist
+                /// in the object database. If hashing is inapplicable or a file-open failure can be skipped,
+                /// this is `None` and the entry is reported without rewrite tracking.
                 id: Option<gix_hash::ObjectId>,
                 entry: gix_dir::Entry,
                 collapsed_directory_status: Option<gix_dir::entry::Status>,
             },
+        }
+
+        impl<T: Clone, U: Clone> ModificationOrDirwalkEntry<'_, T, U> {
+            pub(super) fn try_track(
+                self,
+                tracker: &mut gix_diff::rewrites::Tracker<Self>,
+                location: &BStr,
+            ) -> Option<Self> {
+                if matches!(self, Self::DirwalkEntry { id: None, .. }) {
+                    // Similarity scoring would reopen a file we could not hash.
+                    return Some(self);
+                }
+                tracker.try_push_change(self, location)
+            }
         }
 
         impl<T, U> gix_diff::rewrites::tracker::Change for ModificationOrDirwalkEntry<'_, T, U>
