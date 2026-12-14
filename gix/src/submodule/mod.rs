@@ -7,6 +7,7 @@ use std::{
 };
 
 use gix_error::{OptionExt, ResultExt, bail, message};
+use gix_fs::symlink::Junctions;
 use gix_ref::{Category, FullName};
 pub use gix_submodule::*;
 
@@ -284,8 +285,8 @@ impl Submodule<'_> {
     /// invalid - it's left to the caller to try to open it. `.git` files are parsed when present and their target
     /// is required to be a directory though, as a malformed gitdir file means a broken submodule checkout.
     ///
-    /// Symbolic links in the configured submodule path are rejected. Symlinks in the superproject's
-    /// own path are allowed.
+    /// Symbolic links in the configured submodule path are rejected, but Windows directory junctions
+    /// are followed, even outside the worktree. Symlinks in the superproject's own path are allowed.
     ///
     /// Without a superproject worktree, there is no checkout `.git` entry to inspect. Repository lookup
     /// therefore uses the name-derived location returned by [`git_dir()`](Self::git_dir()).
@@ -340,6 +341,9 @@ impl Submodule<'_> {
     /// Open the submodule as repository, or `None` if it wasn't initialized yet or opening was
     /// skipped by the [configured callback](crate::open::Options::configure_related_repository).
     ///
+    /// Checkout paths follow the same rules as [`git_dir_try_old_form()`](Self::git_dir_try_old_form),
+    /// including following Windows directory junctions while rejecting symbolic links below the worktree root.
+    ///
     /// More states can be derived here:
     ///
     /// * *initialized* - a repository exists, i.e. `Some(repo)` and the working tree is present.
@@ -377,12 +381,13 @@ fn work_dir_from_relative_path(work_dir: &Path, relative_path: &BStr) -> Result<
 /// Locate the `.git` entry of the checkout at `relative_path` below `repo`'s worktree,
 /// without requiring a configured submodule name. Return `None` if `repo` has no worktree.
 /// Validate `relative_path`, but leave inspecting the `.git` entry to the caller.
+/// Like Git for Windows, follow directory junctions but reject symbolic links in the checkout path.
 pub(crate) fn worktree_gitdir(repo: &Repository, relative_path: &BStr) -> Result<Option<PathBuf>> {
     let relative_path = gix_path::from_bstr(relative_path)?;
     let Some(work_dir) = repo.workdir() else {
         return Ok(None);
     };
-    let path = gix_fs::symlink::validate_relative_path(work_dir, &relative_path)?;
+    let path = gix_fs::symlink::validate_relative_path_with(work_dir, &relative_path, Junctions::Allow)?;
     Ok(Some(path.join(gix_discover::DOT_GIT_DIR)))
 }
 

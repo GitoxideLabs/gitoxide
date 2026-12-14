@@ -25,6 +25,7 @@ pub fn options_emit_all() -> walk::Options<'static> {
         precompose_unicode: false,
         ignore_case: false,
         recurse_repositories: false,
+        junctions: gix_fs::symlink::Junctions::Reject,
         for_deletion: None,
         preserve_pathspec_exclusions: false,
         ignored_for_deletion: Default::default(),

@@ -9,7 +9,7 @@ use std::{
 use bstr::ByteSlice;
 use gix_error::{ErrorExt, Result, message};
 
-use gix_notify::{Batch, Budget, Fence, SynchronizeError, Watch, Watcher};
+use gix_notify::{Batch, Budget, Fence, SynchronizeError, Watch};
 use gix_testtools::{TestResult, tempfile::TempDir};
 
 use crate::{client, server};
@@ -76,7 +76,6 @@ enum SourceCall {
 }
 
 struct RecordingSource {
-    watcher: Watcher,
     calls: mpsc::Sender<SourceCall>,
     // Deliberately not Send: only the factory crosses into the server thread.
     thread: Rc<ThreadId>,
@@ -84,17 +83,22 @@ struct RecordingSource {
 }
 
 impl RecordingSource {
-    fn new(context: &server::Context, calls: mpsc::Sender<SourceCall>, fail_registration: bool) -> Result<Self> {
+    // Keep the baseline valid across queries so the server reaches the injected fence.
+    const FENCE: Fence = Fence {
+        generation: 1,
+        sequence: 0,
+    };
+
+    fn new(context: &server::Context, calls: mpsc::Sender<SourceCall>, fail_registration: bool) -> Self {
         let thread = std::thread::current().id();
         calls
             .send(SourceCall::Created(context.clone(), thread))
             .expect("the test observes source creation until shutdown");
-        Ok(Self {
-            watcher: Watcher::new(Default::default())?,
+        Self {
             calls,
             thread: Rc::new(thread),
             fail_registration,
-        })
+        }
     }
 
     fn record(&self, call: SourceCall) {
@@ -116,16 +120,22 @@ impl server::EventSource for RecordingSource {
             "the server prepares cookies before registering the full watch set"
         );
         self.record(SourceCall::Register(watches.to_vec()));
-        self.watcher.replace(watches.iter().cloned())?;
         if self.fail_registration {
             return Err(message("injected registration failure").raise());
         }
         Ok(())
     }
 
-    fn drain(&mut self, budget: Budget) -> Batch {
+    fn drain(&mut self, _budget: Budget) -> Batch {
         self.record(SourceCall::Drain);
-        self.watcher.drain(budget)
+        Batch {
+            events: Vec::new(),
+            loss: None,
+            error: None,
+            generation: Self::FENCE.generation,
+            sequence: Self::FENCE.sequence,
+            more: false,
+        }
     }
 
     fn synchronize_at(&mut self, directory: &Path, deadline: Instant) -> std::result::Result<Fence, SynchronizeError> {
@@ -133,12 +143,11 @@ impl server::EventSource for RecordingSource {
             directory.to_owned(),
             deadline.saturating_duration_since(Instant::now()),
         ));
-        self.watcher.synchronize_at(directory, deadline)
+        Ok(Self::FENCE)
     }
 
-    fn set_waker(&mut self, wake: Box<dyn Fn() + Send + Sync + 'static>) {
+    fn set_waker(&mut self, _wake: Box<dyn Fn() + Send + Sync + 'static>) {
         self.record(SourceCall::Waker);
-        self.watcher.set_waker(wake);
     }
 }
 
@@ -302,7 +311,7 @@ fn injected_source_uses_normalized_context_and_owns_the_ready_server_lifecycle()
         ..Default::default()
     };
     let handle = server::spawn_with_source(context, options, move |context| {
-        RecordingSource::new(context, send, false)
+        Ok(RecordingSource::new(context, send, false))
     })?;
     assert_eq!(
         handle.endpoint(),
@@ -367,7 +376,12 @@ fn injected_source_uses_normalized_context_and_owns_the_ready_server_lifecycle()
         initial.ends_with(b"\0/\0"),
         "readiness permits an immediate baseline query"
     );
-    let _ = query(&handle, token(&initial)?)?;
+    let incremental = query(&handle, token(&initial)?)?;
+    assert_eq!(
+        incremental.len(),
+        token(&incremental)?.len() + 1,
+        "the injected fence certifies an empty incremental response"
+    );
     handle.shutdown()?;
     let calls: Vec<_> = receive.try_iter().collect();
     assert!(
@@ -404,7 +418,7 @@ fn injected_factory_and_registration_failures_release_the_endpoint_before_return
             if fail_factory {
                 return Err(message("injected factory failure").raise());
             }
-            RecordingSource::new(context, send, true)
+            Ok(RecordingSource::new(context, send, true))
         });
         let error = result.err().ok_or("failed source startup must not report readiness")?;
         assert!(
@@ -452,7 +466,7 @@ fn injected_relative_paths_are_rejected_before_starting_a_server() -> TestResult
         let (send, receive) = mpsc::channel();
         assert!(
             server::spawn_with_source(context, server::Options::default(), move |context| {
-                RecordingSource::new(context, send, false)
+                Ok(RecordingSource::new(context, send, false))
             })
             .is_err(),
             "injected sources also require an absolute {field}"

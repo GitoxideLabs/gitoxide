@@ -1,11 +1,13 @@
 use std::{
     borrow::Cow,
+    fs::FileType,
     io,
     path::{Path, PathBuf},
 };
 
 use bstr::{BStr, BString, ByteSlice};
 use gix_error::{ErrorExt, Result, ResultExt, message};
+use gix_fs::symlink::Junctions;
 use gix_pathspec::search::DirectoryMatch;
 
 use crate::{
@@ -42,6 +44,27 @@ impl Context<'_> {
         }
         Ok(Cow::Borrowed(relative))
     }
+}
+
+pub(super) fn disk_kind<P: AsRef<Path>>(
+    file_type: FileType,
+    junctions: Junctions,
+    path: impl FnOnce() -> P,
+) -> entry::Kind {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+
+        if matches!(junctions, Junctions::Allow)
+            && file_type.is_symlink_dir()
+            && gix_fs::symlink::is_directory_junction(path().as_ref())
+        {
+            return entry::Kind::Directory;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (junctions, path);
+    file_type.into()
 }
 
 impl walk::Context<'_> {
@@ -104,8 +127,13 @@ pub fn root(
 ) -> Result<(Outcome, bool, PathBuf)> {
     buf.clear();
     let mut last_length = None;
+    let kind_at = |path: &Path| {
+        path.symlink_metadata()
+            .ok()
+            .map(|metadata| disk_kind(metadata.file_type(), options.junctions, || path))
+    };
     // These initial values kick in if worktree_relative_root.is_empty();
-    let file_kind = worktree_root.symlink_metadata().ok().map(|m| m.file_type().into());
+    let file_kind = kind_at(worktree_root);
     let mut path_buf = ctx
         .resolved_worktree_root
         .clone()
@@ -136,7 +164,7 @@ pub fn root(
         }
         path_buf.push(component);
         buf.extend_from_slice(gix_path::os_str_into_bstr(component.as_os_str())?);
-        let file_kind = path_buf.symlink_metadata().ok().map(|m| m.file_type().into());
+        let file_kind = kind_at(&path_buf);
         if options.for_deletion.is_some() && file_kind == Some(entry::Kind::Directory) {
             // Caller-supplied components can use alternate spellings. Directory entries
             // discovered during recursion already have their on-disk names.

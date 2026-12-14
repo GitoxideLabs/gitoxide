@@ -388,6 +388,73 @@ fn root_may_not_lead_through_symlinks() -> TestResult {
     Ok(())
 }
 
+#[cfg(windows)]
+#[test]
+fn walks_honor_the_selected_junction_mode_even_for_deletion() -> TestResult {
+    let root = gix_testtools::scripted_fixture_read_only("windows_junction_walk.sh")?.join("worktree");
+    let junction = root.join("junction");
+    let nested = junction.join("nested");
+    let baseline = std::fs::read_to_string(root.join(".git/status.baseline"))?;
+    let expected: Vec<_> = baseline.lines().collect();
+    assert_eq!(
+        expected,
+        ["?? junction/nested/file"],
+        "Git reports the untracked file under the worktree's junction path"
+    );
+
+    let collect = |traversal_root, pathspec: Option<&str>, opts| {
+        try_collect_filtered_opts_collect_with_root(
+            &root,
+            None,
+            traversal_root,
+            |keep, ctx| walk(&root, ctx, opts, keep),
+            pathspec,
+            Default::default(),
+        )
+    };
+    let nested_pathspec = Some("junction/nested/");
+    for for_deletion in [None, Some(ForDeletionMode::default())] {
+        let opts = walk::Options {
+            for_deletion,
+            ..options()
+        };
+        assert_eq!(
+            collect(None, None, opts)?.1,
+            [entry("junction", Untracked, Symlink)],
+            "junctions are leaves by default (for_deletion={for_deletion:?})"
+        );
+        for (traversal_root, pathspec) in [(Some(junction.as_path()), None), (None, nested_pathspec)] {
+            let err =
+                collect(traversal_root, pathspec, opts).expect_err("strict walks reject traversal through a junction");
+            assert!(err.is_validation(), "the traversal root fails validation: {err:?}");
+        }
+
+        let follow = walk::Options {
+            junctions: gix_fs::symlink::Junctions::Allow,
+            ..opts
+        };
+        for (traversal_root, pathspec, expected_root) in [
+            (None, None, root.as_path()),
+            (Some(junction.as_path()), None, junction.as_path()),
+            (None, nested_pathspec, nested.as_path()),
+        ] {
+            let ((_, actual_root), entries) = collect(traversal_root, pathspec, follow)?;
+            assert_eq!(actual_root, expected_root, "the walk starts at the selected root");
+            let mut actual = Vec::new();
+            for (entry, _) in entries {
+                assert_eq!(entry.status, Untracked, "the junction child is untracked");
+                assert_eq!(entry.disk_kind, Some(File), "the junction child is a regular file");
+                actual.push(format!("?? {}", entry.rela_path));
+            }
+            assert_eq!(
+                actual, expected,
+                "the walk preserves Git's worktree-relative path (root={expected_root:?}, for_deletion={for_deletion:?})"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn root_may_be_a_symlink_if_it_is_the_worktree() -> TestResult {
     let root = fixture_in("many-symlinks", "worktree-root-is-symlink");

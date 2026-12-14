@@ -64,6 +64,68 @@ mod into_iter {
         Ok(())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn status_walks_junctions_for_untracked_entries() -> TestResult {
+        use gix::status::{
+            index_worktree::Item as WorktreeItem,
+            plumbing::index_as_worktree::{Change, EntryStatus},
+        };
+
+        let fixture = gix_testtools::scripted_fixture_read_only(
+            "../../../gix-status/tests/fixtures/status_junction_ancestors.sh",
+        )?;
+        let repo = gix::open_opts(fixture.join("worktree"), gix::open::Options::isolated())?;
+        let baseline = std::fs::read_to_string(repo.git_dir().join("status-with-untracked.baseline"))?;
+        let expected: Vec<_> = baseline.lines().collect();
+        assert_eq!(
+            expected,
+            [" M tracked/modified", "?? tracked/untracked"],
+            "Git sees the modified and untracked entries inside the junction"
+        );
+
+        let mut actual = Vec::new();
+        for item in repo.status(gix::progress::Discard)?.into_iter(None)? {
+            match item? {
+                Item::IndexWorktree(WorktreeItem::Modification {
+                    rela_path,
+                    status:
+                        EntryStatus::Change(Change::Modification {
+                            content_change: Some(()),
+                            ..
+                        }),
+                    ..
+                }) => actual.push(format!(" M {rela_path}")),
+                Item::IndexWorktree(WorktreeItem::DirectoryContents { entry, .. }) => {
+                    actual.push(format!("?? {}", entry.rela_path));
+                }
+                other => panic!("unexpected status item: {other:?}"),
+            }
+        }
+        actual.sort();
+        assert_eq!(
+            actual, expected,
+            "default status lists paths through junctions like Git"
+        );
+
+        let mut untracked = Vec::new();
+        for item in repo
+            .status(gix::progress::Discard)?
+            .dirwalk_options(|opts| opts.for_deletion(Some(Default::default())))
+            .into_index_worktree_iter(None)?
+        {
+            if let WorktreeItem::DirectoryContents { entry, .. } = item? {
+                untracked.push((entry.rela_path, entry.disk_kind));
+            }
+        }
+        assert_eq!(
+            untracked,
+            [("tracked".into(), Some(gix::dir::entry::Kind::Symlink))],
+            "the deletion walk presents the junction itself and never visits its children"
+        );
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn status_does_not_write_to_the_worktree() -> TestResult {
@@ -563,6 +625,81 @@ mod into_iter {
                 .expect_err("the provider must validate paths independently of worktree traversal");
             assert!(err.is_validation(), "the symlink in {path} is rejected: {err:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn gitlinks_below_a_junction_match_git() -> TestResult {
+        use gix::status::{
+            UntrackedFiles,
+            index_worktree::Item as WorktreeItem,
+            plumbing::index_as_worktree::{Change, EntryStatus},
+        };
+
+        let fixture = gix_testtools::scripted_fixture_read_only("make_gitlinks_below_junction.sh")?;
+        let repo = gix::open_opts(fixture.join("parent"), gix::open::Options::isolated())?;
+        let git_status = std::fs::read_to_string(repo.git_dir().join("status.git"))?;
+        let expected: Vec<_> = git_status.lines().collect();
+        assert_eq!(
+            expected,
+            [" M modules/configured", " M modules/unconfigured"],
+            "Git reports both dirty gitlinks through the junction"
+        );
+
+        let mut actual = Vec::new();
+        for item in repo
+            .status(gix::progress::Discard)?
+            .untracked_files(UntrackedFiles::None)
+            .into_iter(None)?
+        {
+            match item? {
+                Item::IndexWorktree(WorktreeItem::Modification {
+                    entry,
+                    rela_path,
+                    status: EntryStatus::Change(Change::SubmoduleModification(status)),
+                    ..
+                }) => {
+                    assert_eq!(status.index_id, Some(entry.id), "compare the indexed gitlink commit");
+                    assert_eq!(status.is_dirty(), Some(true), "report the dirty submodule");
+                    actual.push(format!(" M {rela_path}"));
+                }
+                other => panic!("expected a submodule modification, got {other:?}"),
+            }
+        }
+        actual.sort();
+        assert_eq!(actual, expected, "status agrees with Git for both gitlinks");
+
+        let submodule = repo
+            .submodules()?
+            .expect("the fixture has configured submodules")
+            .next()
+            .expect("the configured submodule is listed");
+        assert_eq!(
+            submodule.git_dir_try_old_form()?,
+            repo.workdir()
+                .expect("the superproject has a checkout")
+                .join("modules/configured/.git"),
+            "repository lookup follows the junction and preserves the checkout path"
+        );
+        let state = submodule.state()?;
+        assert!(
+            state.repository_exists && state.worktree_checkout && state.is_old_form,
+            "state recognizes the old-form checkout through the junction"
+        );
+        let subrepo = submodule.open()?.expect("the checkout opens through the junction");
+        assert_eq!(
+            subrepo.head_id()?,
+            submodule.index_id()?.expect("the submodule has a recorded gitlink"),
+            "the opened repository provides the checked-out commit"
+        );
+        assert_eq!(
+            submodule
+                .status(gix::submodule::config::Ignore::None, false)?
+                .is_dirty(),
+            Some(true),
+            "direct submodule status sees the dirty checkout through the junction"
+        );
         Ok(())
     }
 

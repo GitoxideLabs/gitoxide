@@ -28,6 +28,8 @@ pub(super) mod function {
     /// Similar to [`index_as_worktree(…)`](crate::index_as_worktree()), except that it will automatically
     /// track renames if enabled, while additionally providing information about untracked files
     /// (or more, depending on the configuration).
+    /// On Windows, the ordinary status walk follows junctions, as Git for Windows does.
+    /// Walks configured for deletion retain the supplied junction policy.
     ///
     /// * `index`
     ///     - used for checking modifications, and also for knowing which files are tracked during
@@ -103,7 +105,10 @@ pub(super) mod function {
             let (tx, rx) = std::sync::mpsc::channel();
             let walk_outcome = options
                 .dirwalk
-                .map(|options| {
+                .map(|mut options| {
+                    if options.for_deletion.is_none() {
+                        options.junctions = gix_fs::symlink::Junctions::Allow;
+                    }
                     gix_parallel::build_thread()
                         .name("gix_status::dirwalk".into())
                         .spawn_scoped(
