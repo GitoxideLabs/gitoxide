@@ -299,6 +299,155 @@ fn status_removed() -> EntryStatus {
     Change::Removed.into()
 }
 
+#[cfg(unix)]
+pub(super) const INACCESSIBLE_FIXTURE: &str = "status_inaccessible.sh";
+
+#[cfg(unix)]
+pub(super) fn mode_zero_blocks_reads(worktree: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::File::open(worktree.join("a-content")) {
+        Ok(_) => Ok(false), // Privileged users can read mode-000 files.
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => Ok(true),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn entry_failure<'a>(
+    err: &'a gix_error::Error,
+    worktree: &std::path::Path,
+) -> (&'a std::path::Path, &'static str) {
+    assert!(err.is_permission_denied(), "the OS cause is retained: {err:#}");
+    let entry = err
+        .error()
+        .downcast_ref::<gix_status::EntryError>()
+        .expect("the top-level error identifies a recoverable worktree entry failure");
+    (
+        entry
+            .path
+            .strip_prefix(worktree)
+            .expect("the native path starts at the worktree root"),
+        entry.operation,
+    )
+}
+
+#[cfg(unix)]
+pub(super) fn assert_entry_failures(errors: &[gix_error::Error], worktree: &std::path::Path) {
+    use std::path::Path;
+
+    assert_eq!(
+        errors
+            .iter()
+            .map(|err| entry_failure(err, worktree))
+            .collect::<Vec<_>>(),
+        [
+            (Path::new("a-content"), "open worktree file"),
+            (Path::new("c-metadata/file"), "read worktree metadata"),
+            (Path::new("d-parent/nested/file"), "access worktree path"),
+        ],
+        "each failure identifies the affected index path and the operation that failed"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn entry_errors_are_recoverable_only_if_the_visitor_continues() -> gix_error::TestResult {
+    use std::path::Path;
+
+    use index_as_worktree::VisitEntry;
+
+    #[derive(Default)]
+    struct Collect<'index> {
+        failures: Vec<gix_error::Error>,
+        entries: Vec<(&'index BStr, EntryStatus)>,
+    }
+
+    impl<'index> VisitEntry<'index> for Collect<'index> {
+        type ContentChange = ();
+        type SubmoduleStatus = ();
+
+        fn visit_entry_error(&mut self, error: gix_error::Error) -> Result<()> {
+            self.failures.push(error);
+            Ok(())
+        }
+
+        fn visit_entry(
+            &mut self,
+            _: &'index [Entry],
+            _: &'index Entry,
+            _: usize,
+            path: &'index BStr,
+            status: EntryStatus,
+        ) {
+            self.entries.push((path, status));
+        }
+    }
+
+    fn scan<'index>(
+        index: &'index gix_index::State,
+        worktree: &Path,
+        visitor: &mut impl VisitEntry<'index, ContentChange = (), SubmoduleStatus = ()>,
+    ) -> Result<Outcome> {
+        index_as_worktree(
+            index,
+            worktree,
+            visitor,
+            FastEq,
+            SubmoduleStatusMock { dirty: false },
+            gix_object::find::Never,
+            &mut gix_utils::progress::Discard,
+            Context {
+                pathspec: default_pathspec(),
+                stack: attributes_stack(worktree, index),
+                filter: gix_filter::Pipeline::new(Default::default(), index.object_hash(), Default::default()),
+            },
+            || false,
+            Options {
+                stat: TEST_OPTIONS,
+                // With four entries, one worker puts the first failure and readable change in the same chunk.
+                thread_limit: Some(1),
+                ..Default::default()
+            },
+        )
+    }
+
+    let worktree = crate::scripted_fixture_read_only(INACCESSIBLE_FIXTURE)?;
+    if !mode_zero_blocks_reads(&worktree)? {
+        return Ok(());
+    }
+    let index = gix_index::File::at(
+        worktree.join(".git/index"),
+        gix_testtools::object_hash(),
+        false,
+        Default::default(),
+    )?;
+    let mut strict = Recorder::default();
+    let err = scan(&index, &worktree, &mut strict).expect_err("the default visitor propagates the first failure");
+    assert_eq!(
+        entry_failure(&err, &worktree),
+        (Path::new("a-content"), "open worktree file"),
+        "the default visitor returns the original first entry failure"
+    );
+    assert!(
+        strict.records.is_empty(),
+        "the default visitor does not receive later records"
+    );
+
+    let mut visitor = Collect::default();
+    let outcome = scan(&index, &worktree, &mut visitor)?;
+    assert_eq!(
+        outcome.entries_processed,
+        index.entries().len(),
+        "accepting errors allows the scan to finish"
+    );
+    assert!(
+        matches!(visitor.entries.as_slice(), [(path, EntryStatus::Change(Change::Modification { .. }))] if *path == "b-changed"),
+        "the readable sibling is modified; failed entries yield neither changes nor stat updates: {:?}",
+        visitor.entries
+    );
+    assert_entry_failures(&visitor.failures, &worktree);
+    Ok(())
+}
+
 #[test]
 fn hash_errors_preserve_io_kinds() {
     let mut diagnostics = Vec::new();

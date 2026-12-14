@@ -5,7 +5,7 @@ use std::{
 };
 
 use bstr::{BStr, BString, ByteSlice};
-use gix_error::{ErrorExt, OptionExt, ResultExt, bail, cancelled};
+use gix_error::{ErrorExt, OptionExt, ResultExt, bail, cancelled, message};
 use gix_fs::symlink::Junctions;
 
 use crate::{
@@ -29,12 +29,19 @@ use crate::{
 /// outside of it when [`Options::junctions`] allows following junctions.
 ///
 /// Directory-open and iteration errors abort walks configured with [`Options::for_deletion`].
-/// Other walks skip the unreadable directory, retaining entries already seen and counting failures in
-/// [`Outcome::read_dir_errors`]. Path and error details are available through tracing.
+/// Other walks pass listing and entry access failures to [`Delegate::visit_error`]. If it continues,
+/// the walk retains entries already seen and counts the skipped failure in [`Outcome::read_dir_errors`].
 /// An unreadable directory and its ancestors won't be collapsed, even if no entries could be read.
+/// These errors carry the native entry or directory as `path` metadata, including when a deletion walk
+/// returns the error directly without calling the delegate.
 ///
 /// Deletion walks resolve the worktree and the requested starting path for protection checks,
 /// then extend that resolved path using the on-disk names of discovered entries.
+///
+/// Traversal-root normalization failures attach the requested root as `path` metadata. A failed symlink
+/// check, rejected symlink, or encoding failure attaches the native path through the offending component,
+/// which can be shorter than the requested root. Canonicalization failures during a deletion walk attach
+/// the native path passed to [`Path::canonicalize()`].
 ///
 /// ### Performance Notes
 ///
@@ -73,7 +80,7 @@ pub fn walk(
         .map(|_| {
             worktree_root
                 .canonicalize()
-                .or_raise(|| gix_error::message!("Could not resolve the worktree at \"{}\"", worktree_root.display()))
+                .or_raise(|| message("Could not resolve the worktree").with("path", worktree_root))
         })
         .transpose()?;
     let (protected_git_dir, protected_current_dir) = if let Some(worktree) = resolved_worktree_root.as_deref() {
@@ -81,20 +88,18 @@ pub fn walk(
             Ok(git_dir) => git_dir.starts_with(worktree).then_some(git_dir),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
             Err(err) => {
-                return Err(err.and_raise(gix_error::message!(
-                    "Could not resolve the Git directory at \"{}\"",
-                    ctx.git_dir_realpath.display()
-                )));
+                return Err(
+                    err.and_raise(message("Could not resolve the Git directory").with("path", ctx.git_dir_realpath))
+                );
             }
         };
         let cwd = match ctx.current_dir.canonicalize() {
             Ok(cwd) => cwd.starts_with(worktree).then_some(cwd),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
             Err(err) => {
-                return Err(err.and_raise(gix_error::message!(
-                    "Could not resolve the current directory at \"{}\"",
-                    ctx.current_dir.display()
-                )));
+                return Err(
+                    err.and_raise(message("Could not resolve the current directory").with("path", ctx.current_dir))
+                );
             }
         };
         (git_dir, cwd)
@@ -203,24 +208,16 @@ fn assure_no_symlink_in_root<'root>(
     let worktree_relative = root
         .strip_prefix(worktree_root)
         .expect("BUG: root was created from worktree_root + prefix");
-    let worktree_relative = gix_path::normalize(worktree_relative.into(), Path::new("")).ok_or_raise(|| {
-        validation(format!(
-            "Traversal root '{}' contains relative path components and could not be normalized",
-            root.display()
-        ))
-    })?;
+    let worktree_relative = gix_path::normalize(worktree_relative.into(), Path::new(""))
+        .ok_or_raise(|| validation("Traversal root could not be normalized within the worktree").with("path", root))?;
 
-    for (idx, component) in worktree_relative.components().enumerate() {
+    for component in worktree_relative.components() {
         current.push(component);
         let is_symlink = junctions
             .is_symlink(&current)
-            .or_raise(|| gix_error::message!("Could not obtain symlink metadata on \"{}\"", current.display()))?;
+            .or_raise(|| message("Could not obtain symlink metadata").with("path", current.as_path()))?;
         if is_symlink {
-            bail!(validation(format!(
-                "A symlink was found at component {idx} of traversal root '{}' as seen from worktree root '{}'",
-                root.display(),
-                worktree_root.display()
-            )));
+            bail!(validation("A symlink was found in the traversal root").with("path", current.as_path()));
         }
     }
     Ok((current, worktree_relative))

@@ -6,7 +6,7 @@ use std::{
 };
 
 use bstr::{BStr, BString, ByteSlice};
-use gix_error::{ErrorExt, Result, ResultExt, message};
+use gix_error::{Result, ResultExt, message};
 use gix_fs::symlink::Junctions;
 use gix_pathspec::search::DirectoryMatch;
 
@@ -163,14 +163,17 @@ pub fn root(
             buf.push(b'/');
         }
         path_buf.push(component);
-        buf.extend_from_slice(gix_path::os_str_into_bstr(component.as_os_str())?);
+        buf.extend_from_slice(
+            gix_path::os_str_into_bstr(component.as_os_str())
+                .or_raise(|| message("Could not encode traversal root component").with("path", path_buf.as_path()))?,
+        );
         let file_kind = kind_at(&path_buf);
         if options.for_deletion.is_some() && file_kind == Some(entry::Kind::Directory) {
             // Caller-supplied components can use alternate spellings. Directory entries
             // discovered during recursion already have their on-disk names.
             path_buf = path_buf
                 .canonicalize()
-                .or_raise(|| message!("Could not resolve the directory at \"{}\"", path_buf.display()))?;
+                .or_raise(|| message("Could not resolve the directory").with("path", path_buf.as_path()))?;
         }
 
         out = path(
@@ -322,13 +325,7 @@ pub fn path(
         if disk_kind.is_some() {
             return Ok(disk_kind);
         }
-        match on_demand_disk_kind() {
-            Ok(kind) => Ok(kind),
-            Err(err) if for_deletion.is_some() => {
-                Err(err.and_raise(message!("Could not determine the type of \"{}\"", path.display())))
-            }
-            Err(_) => Ok(None),
-        }
+        on_demand_disk_kind().or_raise(|| message!("Could not determine the type of {path:?}"))
     };
     let mut out = Outcome {
         status: entry::Status::Pruned,
@@ -485,7 +482,7 @@ pub fn path(
         if emit_ignored.is_some() && kind == Some(entry::Kind::Directory) {
             if for_deletion == Some(ForDeletionMode::OpaqueIgnoredDirectories)
                 && emit_ignored == Some(EmissionMode::CollapseDirectory)
-                && options.emit_collapsed.is_none()
+                && !options.emit_collapsed
                 && options.ignored_for_deletion.contains(excluded)
                 && !contains_git_dir
                 && !contains_current_dir

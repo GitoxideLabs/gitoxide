@@ -610,7 +610,7 @@ pub mod status {
 pub mod dirwalk {
     use gix::{
         bstr::BString,
-        dir::walk::{CollapsedEntriesEmissionMode, EmissionMode, ForDeletionMode, IgnoredForDeletion},
+        dir::walk::{EmissionMode, ForDeletionMode, IgnoredForDeletion},
         dirwalk::Options,
     };
 
@@ -629,23 +629,6 @@ pub mod dirwalk {
             match mode {
                 Emission::Collapsed => Self::CollapseDirectory,
                 Emission::Matching => Self::Matching,
-            }
-        }
-    }
-
-    #[derive(Debug, Copy, Clone, clap::ValueEnum)]
-    enum CollapsedEntries {
-        /// Emit members whose status differs from their enclosing summary.
-        OnStatusMismatch,
-        /// Emit every member of a collapsed directory.
-        All,
-    }
-
-    impl From<CollapsedEntries> for CollapsedEntriesEmissionMode {
-        fn from(mode: CollapsedEntries) -> Self {
-            match mode {
-                CollapsedEntries::OnStatusMismatch => Self::OnStatusMismatch,
-                CollapsedEntries::All => Self::All,
             }
         }
     }
@@ -721,9 +704,9 @@ pub mod dirwalk {
         /// Include empty directories.
         #[clap(long)]
         emit_empty_directories: bool,
-        /// Include members of collapsed directories according to the supplied mode.
-        #[clap(long, value_enum)]
-        emit_collapsed: Option<CollapsedEntries>,
+        /// Include members of collapsed directories alongside their summaries.
+        #[clap(long)]
+        emit_collapsed: bool,
         /// Descend into nested repositories instead of classifying them as repository boundaries.
         #[clap(long)]
         recurse_repositories: bool,
@@ -771,7 +754,7 @@ pub mod dirwalk {
                     .emit_ignored(self.ignored.map(Into::into))
                     .emit_tracked(self.emit_tracked)
                     .emit_empty_directories(self.emit_empty_directories)
-                    .emit_collapsed(self.emit_collapsed.map(Into::into))
+                    .emit_collapsed(self.emit_collapsed)
                     .recurse_repositories(self.recurse_repositories)
                     .classify_untracked_bare_repositories(self.classify_untracked_bare_repositories)
                     .skip_ignored_directory_checks(self.skip_ignored_directory_checks)

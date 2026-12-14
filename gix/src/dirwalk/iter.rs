@@ -15,10 +15,8 @@ use crate::{PathspecDetached, Repository, Result, bstr::BString, dirwalk, worktr
 pub struct Item {
     /// The directory entry.
     pub entry: gix_dir::Entry,
-    /// `collapsed_directory_status` is `Some(dir_status)` if this entry was part of a directory with the given
-    /// `dir_status` that wasn't the same as the one of `entry` and if [gix_dir::walk::Options::emit_collapsed] was
-    /// [gix_dir::walk::CollapsedEntriesEmissionMode::OnStatusMismatch]. It will also be `Some(dir_status)` if that option
-    /// was [gix_dir::walk::CollapsedEntriesEmissionMode::All].
+    /// The status of the directory that `entry` was collapsed into when
+    /// [`dirwalk::Options::emit_collapsed()`] is enabled, or `None` if `entry` wasn't collapsed.
     pub collapsed_directory_status: Option<gix_dir::entry::Status>,
 }
 

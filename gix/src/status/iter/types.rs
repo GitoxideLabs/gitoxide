@@ -20,6 +20,12 @@ use crate::{
 /// Changes to the index are collected, and it's possible to write the index back using [Outcome::write_changes()].
 /// Note that these changes are not observable, they will always be kept.
 ///
+/// An inaccessible worktree entry yields an error with [`gix_status::EntryError`] as its root
+/// context. This also applies to discovered names that cannot be converted to Git path bytes.
+/// The error carries the original native path, including any unpaired UTF-16 surrogate.
+/// Iteration continues with the other entries. An incomplete scan suppresses index refresh so
+/// advancing its timestamp cannot hide a racily clean file.
+///
 /// ### Cancellation
 ///
 /// To interrupt a scan, have the predicate supplied through [`should_interrupt()`](crate::status::Platform::should_interrupt)
@@ -43,11 +49,16 @@ pub struct Iter {
     pub(super) stop_workers: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Without parallelization, the iterator has to buffer all changes in advance.
     #[cfg(not(feature = "parallel"))]
-    pub(super) items: std::vec::IntoIter<Item>,
+    pub(super) items: std::vec::IntoIter<Result<Item>>,
     /// The outcome of the operation, only available once the operation has ended.
     pub(in crate::status) out: Option<Outcome>,
-    /// The set of `(entry_index, change)` we extracted in order to potentially write back the worktree index with the changes applied.
-    pub(super) index_changes: Vec<(usize, ApplyChange)>,
+    /// Pending `(entry_index, change)` updates for [`Outcome::write_changes()`].
+    ///
+    /// While collecting results, `Some` (even with an empty buffer) allows more updates to be queued.
+    /// An entry error sets this to `None`, discarding queued updates and disabling write-back:
+    /// advancing the index timestamp after an incomplete scan could hide a racily clean file.
+    /// Finalizing the outcome also takes the buffer, leaving `None`.
+    pub(super) index_changes: Option<Vec<(usize, ApplyChange)>>,
 }
 
 /// The item produced by the [iterator](Iter).

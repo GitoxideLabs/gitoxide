@@ -51,11 +51,47 @@ pub mod delegate {
     }
 }
 
+/// An operation on a discovered filesystem path that can fail locally during a walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Operation {
+    /// Open a directory or obtain its next entry.
+    ReadDirectory,
+    /// Determine an entry's type, ignore status or pathspec match.
+    ClassifyEntry,
+    /// Convert a native filename to lossless Git path bytes. The entry has no usable Git path.
+    EncodeName,
+}
+
+impl Operation {
+    /// Describe the attempted operation for diagnostics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadDirectory => "read the directory",
+            Self::ClassifyEntry => "classify worktree entry",
+            Self::EncodeName => "encode worktree name as a Git path",
+        }
+    }
+}
+
 /// A way for the caller to control the traversal based on provided data.
 pub trait Delegate {
     /// Return `true` to stop with a cancellation error, even when the walk is not emitting entries.
     /// Return `false` if the delegate does not need to cancel the walk.
     fn should_interrupt(&self) -> bool;
+
+    /// Handle a failure at the native on-disk `path`. Returning `Ok(())` skips the affected entry
+    /// or listing, counts it in [`Outcome::read_dir_errors`], and prevents ancestor collapse.
+    /// By default, directory reads are skipped and classification or encoding failures propagate.
+    /// For [`Operation::EncodeName`], `path` retains the original OS spelling. A lossy rendering
+    /// can name a different file and must not be used to stage, match, or remove this entry.
+    /// A deletion walk propagates the error without calling this method.
+    fn visit_error(&mut self, _path: &std::path::Path, operation: Operation, error: gix_error::Error) -> Result<()> {
+        match operation {
+            Operation::ReadDirectory => Ok(()),
+            Operation::ClassifyEntry | Operation::EncodeName => Err(error),
+        }
+    }
 
     /// Called for each observed `entry` *inside* a directory, or the directory itself if the traversal is configured
     /// to simplify the result (i.e. if every file in a directory is ignored, emit the containing directory instead
@@ -68,10 +104,8 @@ pub trait Delegate {
     /// Further, not all pruned entries will be observable as they might be pruned so early that the kind of
     /// item isn't yet known. Pruned entries are also only emitted if [`Options::emit_pruned`] is `true`.
     ///
-    /// `collapsed_directory_status` is `Some(dir_status)` if this entry was part of a directory with the given
-    /// `dir_status` that wasn't the same as the one of `entry` and if [Options::emit_collapsed] was
-    /// [CollapsedEntriesEmissionMode::OnStatusMismatch]. It will also be `Some(dir_status)` if that option
-    /// was [CollapsedEntriesEmissionMode::All].
+    /// When [`Options::emit_collapsed`] emits this entry as a member of a collapsed directory,
+    /// `collapsed_directory_status` is that directory's status. Otherwise it is `None`.
     fn emit(&mut self, entry: EntryRef<'_>, collapsed_directory_status: Option<entry::Status>) -> Action;
 
     /// Return whether to descend into a physical directory. `default` is the walker's decision
@@ -107,23 +141,6 @@ pub enum EmissionMode {
     ///
     /// Use [`Options::emit_empty_directories`] to control whether empty untracked directories are emitted.
     CollapseDirectory,
-}
-
-/// The way entries that are contained in collapsed directories are emitted using the [Delegate].
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
-pub enum CollapsedEntriesEmissionMode {
-    /// Emit only entries if their status does not match the one of the parent directory that is
-    /// going to be collapsed.
-    ///
-    /// E.g. if a directory is determined to be untracked, and the entries in question are ignored,
-    /// they will be emitted.
-    ///
-    /// Entries that have the same status will essentially be 'merged' into the collapsing directory
-    /// and won't be observable anymore.
-    #[default]
-    OnStatusMismatch,
-    /// Emit all entries inside of a collapsed directory to make them observable.
-    All,
 }
 
 /// How a deletion walk searches for nested repositories in ignored directories.
@@ -289,12 +306,14 @@ pub struct Options<'a> {
     /// the walk traverse `cache/` and discover that it is empty.
     /// If `d/cache/leaf/` contains a file, the content check stops once it finds that file.
     pub skip_ignored_directory_checks: bool,
-    /// If `None`, no entries inside of collapsed directories are emitted. Otherwise, act as specified by `Some(mode)`.
+    /// Emit members of collapsed directories alongside their summaries, subject to the other
+    /// emission options. Defaults to `false`. The [`Delegate::emit()`] callback receives the
+    /// summary's status so callers can filter members by status if needed.
     ///
     /// When [`Self::emit_empty_directories`] is `false` and suppresses an empty untracked directory
     /// summary, ignored entries requested via [`Self::emit_ignored`] are emitted as standalone
     /// entries with `collapsed_directory_status` set to `None`.
-    pub emit_collapsed: Option<CollapsedEntriesEmissionMode>,
+    pub emit_collapsed: bool,
     /// This is a `libgit2` compatibility flag, and if enabled, symlinks that point to directories will be considered a directory
     /// when checking for exclusion.
     ///
@@ -381,7 +400,7 @@ pub struct Context<'a> {
 pub struct Outcome {
     /// The amount of calls to read the directory contents.
     pub read_dir_calls: u32,
-    /// The amount of ignored directory-open, iteration, or entry-type errors during directory reads.
+    /// The number of directory-read or entry failures skipped by [`Delegate::visit_error`].
     /// A nonzero value means the listing is incomplete; path and error details are available through tracing.
     /// Always zero for successful deletion walks.
     pub read_dir_errors: u32,

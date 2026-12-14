@@ -12,9 +12,9 @@ use crate::{
     entry::{PathspecMatch, Status},
     walk,
     walk::{
-        Action, CollapsedEntriesEmissionMode, Delegate,
+        Action, Delegate,
         EmissionMode::CollapseDirectory,
-        ForDeletionMode, IgnoredForDeletion, Options, Outcome, classify,
+        ForDeletionMode, IgnoredForDeletion, Operation, Options, Outcome, classify,
         function::{can_recurse, emit_entry},
     },
 };
@@ -80,7 +80,14 @@ fn visit(
         bail!(cancelled("Interrupted"));
     }
     out.read_dir_calls += 1;
-    let Some(entries) = read_dir_result(gix_fs::read_dir(current, false), current, opts.for_deletion, out)? else {
+    let Some(entries) = read_dir_result(
+        gix_fs::read_dir(current, false),
+        current,
+        opts.for_deletion,
+        out,
+        delegate,
+    )?
+    else {
         return Ok((std::ops::ControlFlow::Continue(()), true));
     };
 
@@ -92,7 +99,7 @@ fn visit(
         if delegate.should_interrupt() {
             bail!(cancelled("Interrupted"));
         }
-        let Some(entry) = read_dir_result(entry, current, opts.for_deletion, out)? else {
+        let Some(entry) = read_dir_result(entry, current, opts.for_deletion, out, delegate)? else {
             // Preserve earlier entries without treating the unreadable directory as empty or collapsible.
             let action = match &mut mode {
                 Mode::Entries { mark, state, .. } => mark.emit_all_held(state, opts, out, delegate)?,
@@ -110,17 +117,24 @@ fn visit(
                 .map(|file_type| classify::disk_kind(file_type, opts.junctions, || entry.path()))
         };
         let disk_kind = if !matches!(mode, Mode::Entries { .. }) {
-            let Some(kind) = read_dir_result(file_kind(), current, opts.for_deletion, out)? else {
-                return Ok((std::ops::ControlFlow::Continue(()), true));
-            };
-            Some(kind)
+            match file_kind() {
+                Ok(kind) => Some(kind),
+                Err(err) => {
+                    handle_error(
+                        &entry.path(),
+                        Operation::ClassifyEntry,
+                        err.raise(),
+                        opts.for_deletion,
+                        out,
+                        delegate,
+                    )?;
+                    prevent_collapse = true;
+                    continue;
+                }
+            }
         } else {
             None
         };
-        let prev_len = current_bstr.len();
-        if prev_len != 0 {
-            current_bstr.push(b'/');
-        }
         let file_name = entry.file_name();
         // The disk path keeps the spelling read from the resolved parent.
         let repo_name = Cow::Borrowed(file_name.as_ref());
@@ -129,7 +143,26 @@ fn visit(
         } else {
             repo_name
         };
-        current_bstr.extend_from_slice(gix_path::try_os_str_into_bstr(repo_name)?.as_ref());
+        let repo_name = match gix_path::try_os_str_into_bstr(repo_name) {
+            Ok(name) => name,
+            Err(err) => {
+                handle_error(
+                    &entry.path(),
+                    Operation::EncodeName,
+                    err,
+                    opts.for_deletion,
+                    out,
+                    delegate,
+                )?;
+                prevent_collapse = true;
+                continue;
+            }
+        };
+        let prev_len = current_bstr.len();
+        if prev_len != 0 {
+            current_bstr.push(b'/');
+        }
+        current_bstr.extend_from_slice(repo_name.as_ref());
         current.push(file_name);
 
         if let Mode::CheckDeletion { pathspec, ignored } = mode {
@@ -163,7 +196,7 @@ fn visit(
             continue;
         }
 
-        let mut info = classify::path(
+        let mut info = match classify::path(
             current,
             current_bstr,
             if prev_len == 0 { 0 } else { prev_len + 1 },
@@ -172,7 +205,22 @@ fn visit(
             covers_immediate_files,
             opts,
             ctx,
-        )?;
+        ) {
+            Ok(info) => info,
+            Err(err)
+                if !err.is_cancelled()
+                    && err
+                        .downcast_any_ref::<io::Error>()
+                        .is_some_and(|io| io.raw_os_error().is_some()) =>
+            {
+                handle_error(current, Operation::ClassifyEntry, err, opts.for_deletion, out, delegate)?;
+                current_bstr.truncate(prev_len);
+                current.pop();
+                prevent_collapse = true;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
 
         let descend = match &mut mode {
             Mode::Entries { state, .. } => {
@@ -320,18 +368,40 @@ fn read_dir_result<T>(
     directory: &Path,
     for_deletion: Option<ForDeletionMode>,
     out: &mut Outcome,
+    delegate: &mut dyn Delegate,
 ) -> Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
         Err(err) => {
-            if for_deletion.is_some() {
-                return Err(err.and_raise(message!("Failed to read the directory at \"{}\"", directory.display())));
-            }
-            gix_trace::warn!(?directory, ?err, "Skipping unreadable directory");
-            out.read_dir_errors += 1;
+            handle_error(
+                directory,
+                Operation::ReadDirectory,
+                err.raise(),
+                for_deletion,
+                out,
+                delegate,
+            )?;
             Ok(None)
         }
     }
+}
+
+fn handle_error(
+    path: &Path,
+    operation: Operation,
+    error: gix_error::Error,
+    for_deletion: Option<ForDeletionMode>,
+    out: &mut Outcome,
+    delegate: &mut dyn Delegate,
+) -> Result<()> {
+    let error = error.and_raise(message!("Failed to {}", operation.as_str()).with("path", path));
+    if for_deletion.is_some() {
+        return Err(error);
+    }
+    gix_trace::warn!(?path, ?error, "Worktree entry could not be inspected");
+    delegate.visit_error(path, operation, error)?;
+    out.read_dir_errors += 1;
+    Ok(())
 }
 
 #[derive(Default)]
@@ -602,10 +672,7 @@ impl Mark {
             }
             let collapsed_directory_status = if preserve_entry {
                 None
-            } else if opts
-                .emit_collapsed
-                .is_some_and(|mode| mode == CollapsedEntriesEmissionMode::All || entry.status != dir_status)
-            {
+            } else if opts.emit_collapsed {
                 Some(dir_status)
             } else {
                 removed_without_emitting += 1;
@@ -695,8 +762,9 @@ mod tests {
     fn directory_read_failures_follow_deletion_policy() -> gix_testtools::TestResult {
         for for_deletion in [None, Some(ForDeletionMode::default())] {
             let mut out = Outcome::default();
+            let mut delegate = walk::delegate::Collect::default();
             assert_eq!(
-                read_dir_result(Ok(42), Path::new("directory"), for_deletion, &mut out)?,
+                read_dir_result(Ok(42), Path::new("directory"), for_deletion, &mut out, &mut delegate)?,
                 Some(42),
                 "successful reads retain their value in either mode"
             );
@@ -714,6 +782,7 @@ mod tests {
                     Path::new("directory"),
                     for_deletion,
                     &mut out,
+                    &mut delegate,
                 );
                 if for_deletion.is_some() {
                     let err = result.expect_err("deletion must reject every directory-read failure");
