@@ -42,16 +42,16 @@ impl<'a> Baseline<'a> {
 }
 
 #[test]
-fn compare_baseline_with_ours() {
-    let dir = gix_testtools::scripted_fixture_read_only("make_baseline.sh").unwrap();
+fn compare_baseline_with_ours() -> gix_testtools::TestResult {
+    let dir = gix_testtools::scripted_fixture_read_only("make_baseline.sh")?;
     let (mut total_matches, mut total_correct, mut panics) = (0, 0, 0);
     let mut mismatches = Vec::new();
     for (input_file, expected_matches, case) in &[
-        ("git-baseline.match", true, pattern::Case::Sensitive),
-        ("git-baseline.nmatch", false, pattern::Case::Sensitive),
-        ("git-baseline.match-icase", true, pattern::Case::Fold),
+        ("git-baseline.match", Some(true), pattern::Case::Sensitive),
+        ("git-baseline.nmatch", Some(false), pattern::Case::Sensitive),
+        ("git-baseline.icase", None, pattern::Case::Fold),
     ] {
-        let input = std::fs::read(dir.join(*input_file)).unwrap();
+        let input = std::fs::read(dir.join(*input_file))?;
         let mut seen = BTreeSet::default();
 
         for m @ GitMatch {
@@ -62,10 +62,12 @@ fn compare_baseline_with_ours() {
         {
             total_matches += 1;
             assert!(seen.insert(m), "duplicate match entry: {m:?}");
-            assert_eq!(
-                is_match, *expected_matches,
-                "baseline for matches must be {expected_matches} - check baseline and git version: {m:?}"
-            );
+            if let Some(expected_matches) = expected_matches {
+                assert_eq!(
+                    is_match, *expected_matches,
+                    "Git's baseline must agree with the fixture's expected result: {m:?}"
+                );
+            }
             let actual = std::panic::catch_unwind(|| {
                 let pattern = pat(pattern);
                 pattern.matches_repo_relative_path(
@@ -81,7 +83,7 @@ fn compare_baseline_with_ours() {
                     if actual_match == is_match {
                         total_correct += 1;
                     } else {
-                        mismatches.push((pattern.to_owned(), value.to_owned(), is_match, expected_matches));
+                        mismatches.push((pattern.to_owned(), value.to_owned(), actual_match, is_match));
                     }
                 }
                 Err(_) => {
@@ -99,6 +101,7 @@ fn compare_baseline_with_ours() {
         "We perfectly agree with git here"
     );
     assert_eq!(panics, 0);
+    Ok(())
 }
 
 #[test]

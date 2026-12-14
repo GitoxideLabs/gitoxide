@@ -168,17 +168,30 @@ foo**/bar foox/bar
 EOF
 
 git config core.ignorecase true
+# Git folds ASCII literals outside bracket expressions and escapes, and uses the written range endpoints.
 while read -r pattern value; do
-  echo "$pattern" "$value"
-  echo "$pattern" > .gitignore
-  echo "$value" | git check-ignore -vn --stdin 2>&1 || :
-done <<EOF >git-baseline.match-icase
+  printf '%s %s\n' "$pattern" "$value"
+  printf '%s\n' "$pattern" > .gitignore
+  printf '%s\n' "$value" | git check-ignore -vn --stdin || test "$?" = 1
+done <<'EOF' >git-baseline.icase
 aBcDeFg  aBcDeFg
 aBcDeFg  abcdefg
 aBcDeFg  ABCDEFG
 aBcDeFg  AbCdEfG
 **/*.C a/b/x.c
 A/*.c a/X.C
+[d-b] c
+[b-Y] m
+[B-y] [
+[--b] x
+[A-\C] b
+[G] G
+[\G] G
+[!G] G
+pre\Q preQ
+pre\q PREQ
+*Q[A-C] xxqB
+**/Q[A-C].txt dir/qB.TXT
 EOF
 
 # Preserve whitespace-only paths, including newline, with NUL-delimited input and output.

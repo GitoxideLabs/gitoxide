@@ -62,13 +62,12 @@ baseline ':(exclude,literal)?*'
 baseline '?*'
 baseline ':(exclude)?*'
 baseline 'g[o][o]'
-# ["g[o][o]", "goo"] == ["g[o][o]"]
-baseline ':(icase)G[O][o]' git-inconsistency
+# These icase pathspecs match the literal `g[o][o]`. An uppercase bracket member does not match the `o` in `goo`.
+baseline ':(icase)G[O][o]'
 baseline ':(literal)g[o][o]'
 baseline ':(literal,icase)G[o][O]'
 baseline ':(glob)g[o][o]'
-# ["g[o][o]", "goo"] == ["g[o][o]"]
-baseline ':(glob,icase)g[o][O]' git-inconsistency
+baseline ':(glob,icase)g[o][O]'
 baseline ':(glob)**/bar'
 baseline ':(literal)**/bar'
 baseline '**/bar'
