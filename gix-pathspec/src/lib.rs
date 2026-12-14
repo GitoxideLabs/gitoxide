@@ -140,7 +140,11 @@ bitflags! {
     pub struct MagicSignature: u32 {
         /// Matches patterns from the root of the repository
         const TOP = 1 << 0;
-        /// Matches patterns in case insensitive mode
+        /// Request ASCII case-insensitive matching (`:(icase)`).
+        ///
+        /// Globs retain [Git's case-folding quirks][gix_glob::wildmatch::Mode::IGNORE_CASE]. An exact
+        /// path match can still succeed even when the pathspec contains glob characters. For example,
+        /// `:(icase)G[O][o]` matches a path literally named `g[o][o]`, but not `goo`.
         const ICASE = 1 << 1;
         /// Excludes the matching patterns from the previous results
         const EXCLUDE = 1 << 2;

@@ -6,7 +6,14 @@ bitflags! {
     pub struct Mode: u8 {
         /// Let globs like `*` and `?` not match the slash `/` literal, which is useful when matching paths.
         const NO_MATCH_SLASH_LITERAL = 1 << 0;
-        /// Match case insensitively for ascii characters only.
+        /// Fold ASCII case using Git's `wildmatch` rules.
+        ///
+        /// Git lowercases the input and unescaped literals outside brackets, but reads bracket
+        /// members and escaped literals as written. As a result, `[O]` matches neither `o` nor `O`,
+        /// while `[o]` matches both. This quirk is preserved for Git compatibility.
+        ///
+        /// Ranges keep their endpoints as written but also try the uppercase form of an input
+        /// letter, so `[O-O]` matches both `o` and `O`.
         const IGNORE_CASE = 1 << 1;
     }
 }
@@ -63,15 +70,10 @@ pub(crate) mod function {
             return RecursionLimitReached;
         }
         use self::Result::*;
-        let possibly_lowercase = |c: &u8| {
-            if mode.contains(Mode::IGNORE_CASE) {
-                c.to_ascii_lowercase()
-            } else {
-                *c
-            }
-        };
-        let mut p = pattern.iter().map(possibly_lowercase).enumerate().peekable();
-        let mut t = text.iter().map(possibly_lowercase).enumerate();
+        let ignore_case = mode.contains(Mode::IGNORE_CASE);
+        let fold_case = |c: u8| if ignore_case { c.to_ascii_lowercase() } else { c };
+        let mut p = pattern.iter().copied().enumerate().peekable();
+        let mut t = text.iter().copied().map(fold_case).enumerate();
 
         while let Some((mut p_idx, mut p_ch)) = p.next() {
             let (mut t_idx, mut t_ch) = match t.next() {
@@ -161,7 +163,7 @@ pub(crate) mod function {
                                 }
                                 Some((next_p_idx, next_p_ch)) => {
                                     p_idx = next_p_idx;
-                                    p_ch = next_p_ch;
+                                    p_ch = fold_case(next_p_ch);
                                     if !match_slash && p_ch == SLASH {
                                         match text[t_idx..].find_byte(SLASH) {
                                             Some(distance_to_slash) => {
@@ -211,7 +213,7 @@ pub(crate) mod function {
                             return AbortAll;
                         };
                         let (star, end) = text.split_at(star_len);
-                        let is_match = if mode.contains(Mode::IGNORE_CASE) {
+                        let is_match = if ignore_case {
                             rest.eq_ignore_ascii_case(end)
                         } else {
                             rest == end
@@ -317,17 +319,10 @@ pub(crate) mod function {
                                         None => return AbortAll,
                                     };
                                 }
-                                if t_ch <= p_ch && t_ch >= prev_p_ch {
+                                if (prev_p_ch..=p_ch).contains(&t_ch) {
                                     matched = true;
-                                } else if mode.contains(Mode::IGNORE_CASE) && t_ch.is_ascii_lowercase() {
-                                    let t_ch_upper = t_ch.to_ascii_uppercase();
-                                    if (t_ch_upper <= p_ch.to_ascii_uppercase()
-                                        && t_ch_upper >= prev_p_ch.to_ascii_uppercase())
-                                        || (t_ch_upper <= prev_p_ch.to_ascii_uppercase()
-                                            && t_ch_upper >= p_ch.to_ascii_uppercase())
-                                    {
-                                        matched = true;
-                                    }
+                                } else if ignore_case && t_ch.is_ascii_lowercase() {
+                                    matched |= (prev_p_ch..=p_ch).contains(&t_ch.to_ascii_uppercase());
                                 }
                                 prev_p_ch = 0;
                             }
@@ -400,9 +395,7 @@ pub(crate) mod function {
                                             }
                                         }
                                         b"upper" => {
-                                            if t_ch.is_ascii_uppercase()
-                                                || mode.contains(Mode::IGNORE_CASE) && t_ch.is_ascii_lowercase()
-                                            {
+                                            if t_ch.is_ascii_uppercase() || ignore_case && t_ch.is_ascii_lowercase() {
                                                 matched = true;
                                             }
                                         }
@@ -434,7 +427,7 @@ pub(crate) mod function {
                     continue;
                 }
                 non_glob_ch => {
-                    if non_glob_ch != t_ch {
+                    if fold_case(non_glob_ch) != t_ch {
                         return NoMatch;
                     } else {
                         continue;

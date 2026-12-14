@@ -1098,8 +1098,9 @@ pub mod config {
     pub struct Platform {
         /// The filter terms to limit the output to matching sections and subsections only.
         ///
-        /// Typical filters are `branch` or `remote.origin` or `remote.or*` - git-style globs are supported
-        /// and comparisons are case-insensitive.
+        /// Typical filters are `branch`, `remote.origin`, or `remote.or*`. They use Git-style globs
+        /// with ASCII case folding: ordinary literals ignore case, but bracket members, range
+        /// endpoints, and escaped literals are read as written.
         #[clap(value_parser = crate::shared::AsBString)]
         pub filter: Vec<BString>,
 
