@@ -116,6 +116,96 @@ mod into_iter {
         Ok(())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn an_unrepresentable_name_and_its_replacement_are_distinct() -> TestResult {
+        use gix::status::{UntrackedFiles, plumbing::EntryError};
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::Path};
+
+        let name = OsString::from_wide(&[0x61, 0xd800, 0x2e, 0x74, 0x78, 0x74]);
+        let native = Path::new("dir").join(name);
+        let (fixture, ()) = gix_testtools::scripted_fixture_read_only_with_post("status-native-name.sh", 1, |state| {
+            if let gix_testtools::FixtureState::Uninitialized(path) = state {
+                std::fs::write(path.join(&native), "original")?;
+                gix_testtools::invoke_bash(path, "bash .git/probe.sh");
+            }
+            Ok(())
+        })?;
+        let status = std::fs::read(fixture.join(".git/status-z"))?;
+        assert!(
+            status
+                .split(|b| *b == 0)
+                .any(|record| record == "?? dir/a�.txt".as_bytes()),
+            "Git lists the replacement spelling even before it exists on disk"
+        );
+        assert_ne!(
+            std::fs::read_to_string(fixture.join(".git/add-status"))?.trim(),
+            "0",
+            "Git cannot stage a file through the missing replacement spelling"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.join(".git/staged-replacement"))?,
+            "real replacement\n",
+            "Git stages the contents addressed by the replacement spelling when it exists"
+        );
+
+        let repo = gix::open_opts(&fixture, gix::open::Options::isolated())?;
+        for untracked in [UntrackedFiles::Collapsed, UntrackedFiles::Files] {
+            let mut paths = Vec::new();
+            let mut failures = Vec::new();
+            let mut iter = repo
+                .status(gix::progress::Discard)?
+                .untracked_files(untracked)
+                .into_index_worktree_iter(None)?;
+            for item in iter.by_ref() {
+                match item {
+                    Ok(item) => paths.push(item.rela_path().to_string()),
+                    Err(err) => {
+                        assert!(err.is_validation(), "the encoding cause is preserved");
+                        let error = err
+                            .error()
+                            .downcast_ref::<EntryError>()
+                            .expect("recoverable native path");
+                        failures.push(error.path.strip_prefix(&fixture)?.to_owned());
+                    }
+                }
+            }
+            paths.sort();
+            assert_eq!(
+                paths,
+                ["dir/a�.txt", "dir/sibling", "tracked"],
+                "only the real replacement file gets a Git path and an incomplete directory stays expanded"
+            );
+            assert_eq!(
+                failures.as_slice(),
+                std::slice::from_ref(&native),
+                "the error retains the exact on-disk spelling"
+            );
+            assert_eq!(
+                iter.into_outcome()
+                    .expect("completed")
+                    .index_worktree
+                    .dirwalk
+                    .expect("enabled")
+                    .read_dir_errors,
+                1,
+                "one unrepresentable entry makes the listing incomplete"
+            );
+        }
+
+        let strict = repo
+            .status(gix::progress::Discard)?
+            .dirwalk_options(|opts| opts.for_deletion(Some(Default::default())))
+            .into_index_worktree_iter(None)
+            .and_then(|iter| iter.collect::<gix::Result<Vec<_>>>());
+        let err = strict.expect_err("deletion requires a complete listing");
+        assert!(
+            err.is_validation() && !err.error().is::<EntryError>(),
+            "deletion reports a terminal encoding failure"
+        );
+        Ok(())
+    }
+
     #[test]
     fn status_respects_deletion_mode() -> TestResult {
         let repo = crate::named_repo("status-deletion-mode.sh")?;

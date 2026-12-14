@@ -1,4 +1,5 @@
 use bstr::ByteSlice;
+use gix_error::MetadataValue;
 use gix_testtools::TestResult;
 use std::{
     collections::BTreeSet,
@@ -156,17 +157,23 @@ fn conflict_children_with_different_casing_stay_tracked_like_git() -> TestResult
 fn invalid_directory_names_return_errors_for_entries_and_traversal_roots() -> TestResult {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
 
-    let root = gix_testtools::tempfile::tempdir()?;
-    let invalid_directory = root.path().join(OsString::from_wide(&[0xd800]));
-    std::fs::create_dir(&invalid_directory)?;
-    for explicit_root in [None, Some(invalid_directory.as_path())] {
+    let name = OsString::from_wide(&[0xd800]);
+    let (root, ()) = gix_testtools::rust_fixture_read_only("walk-native-traversal-root", 2, |state| {
+        if let gix_testtools::FixtureState::Uninitialized(path) = state {
+            std::fs::create_dir_all(path.join(&name).join("child"))?;
+        }
+        Ok(())
+    })?;
+    let invalid_directory = root.join(name);
+    let requested_root = invalid_directory.join("child");
+    for explicit_root in [None, Some(requested_root.as_path())] {
         let err = try_collect_filtered_opts_collect_with_root(
-            root.path(),
+            &root,
             None,
             explicit_root,
             |keep, mut ctx| {
                 ctx.excludes = None;
-                walk(root.path(), ctx, options(), keep)
+                walk(&root, ctx, options(), keep)
             },
             None::<&str>,
             Default::default(),
@@ -180,6 +187,17 @@ fn invalid_directory_names_return_errors_for_entries_and_traversal_roots() -> Te
             err.downcast_any_ref::<std::str::Utf8Error>().is_some(),
             "the encoding failure remains available to the caller"
         );
+        if explicit_root.is_some() {
+            assert!(
+                err.to_string().starts_with("Could not encode traversal root component"),
+                "the diagnostic distinguishes an invalid starting path from a discovered entry: {err:#}"
+            );
+            assert_eq!(
+                err.metadata().find_map(|values| values.get("path")),
+                Some(&gix_error::MetadataValue::Path(invalid_directory.clone())),
+                "the metadata preserves the native path through the offending component, not its child"
+            );
+        }
     }
     Ok(())
 }
@@ -355,14 +373,13 @@ fn symlink_to_dir_can_be_excluded() -> TestResult {
 
 #[test]
 fn root_may_not_lead_through_symlinks() -> TestResult {
-    let mut error_snapshots = Vec::new();
-    for (name, intermediate) in [
-        ("immediate-breakout-symlink", ""),
-        ("breakout-symlink", "hide"),
-        ("breakout-symlink", "hide/../hide"),
+    for (name, intermediate, normalized_intermediate) in [
+        ("immediate-breakout-symlink", "", ""),
+        ("breakout-symlink", "hide", "hide"),
+        ("breakout-symlink", "hide/../hide", "hide"),
     ] {
         let root = fixture_in("many-symlinks", name);
-        let troot = root.join(intermediate).join("breakout");
+        let troot = root.join(intermediate).join("breakout").join("child");
         let err = try_collect_filtered_opts_collect_with_root(
             &root,
             None,
@@ -371,20 +388,97 @@ fn root_may_not_lead_through_symlinks() -> TestResult {
             None::<&str>,
             Default::default(),
         )
-        .unwrap_err();
-        error_snapshots.push(gix_testtools::redact_debug_snapshot(
-            &(err),
-            &[(&(root).to_string_lossy(), "<root>")],
-        ));
-        assert!(err.is_validation(), "symlinks in the traversal root are invalid");
+        .expect_err("symlinks in the traversal root are invalid");
+        assert!(
+            err.is_validation(),
+            "symlinks in the traversal root are invalid: {err:#}"
+        );
+        assert_eq!(
+            err.metadata().next().and_then(|values| values.get("path")),
+            Some(&MetadataValue::Path(
+                root.join(normalized_intermediate).join("breakout")
+            )),
+            "the metadata names the normalized symlink component, not the requested descendant"
+        );
     }
-    insta::assert_debug_snapshot!(error_snapshots, "root may not lead through symlinks", @"
-    [
-        A symlink was found at component 0 of traversal root '<root>/breakout' as seen from worktree root '<root>',
-        A symlink was found at component 1 of traversal root '<root>/hide/breakout' as seen from worktree root '<root>',
-        A symlink was found at component 1 of traversal root '<root>/hide/../hide/breakout' as seen from worktree root '<root>',
-    ]
-    ");
+    Ok(())
+}
+
+#[test]
+fn traversal_root_setup_errors_preserve_the_native_path() -> TestResult {
+    let root = fixture("empty");
+    let outside = root.join("../outside");
+    let missing = root.join("missing");
+    for (requested, failed, is_validation) in [
+        (outside.clone(), outside, true),
+        (missing.join("child"), missing, false),
+    ] {
+        let err = try_collect_filtered_opts_collect_with_root(
+            &root,
+            None,
+            Some(&requested),
+            |keep, ctx| walk(&root, ctx, options(), keep),
+            None::<&str>,
+            Default::default(),
+        )
+        .expect_err("an escaping or nonexistent traversal root cannot be walked");
+        assert_eq!(
+            err.is_validation(),
+            is_validation,
+            "only the escaping path fails validation: {err:#}"
+        );
+        assert_eq!(
+            err.metadata().next().and_then(|values| values.get("path")),
+            Some(&MetadataValue::Path(failed)),
+            "the metadata names the rejected root or the component whose metadata could not be read"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn deletion_preflight_errors_preserve_the_native_path() -> TestResult {
+    let root = fixture("empty");
+    let invalid = fixture("just-a-file").join("child");
+    for (worktree, git_dir, cwd, operation) in [
+        (invalid.as_path(), root.as_path(), root.as_path(), "worktree"),
+        (&root, &invalid, &root, "Git directory"),
+        (&root, &root, &invalid, "current directory"),
+    ] {
+        let err = try_collect(&root, None, |keep, ctx| {
+            walk(
+                worktree,
+                walk::Context {
+                    git_dir_realpath: git_dir,
+                    current_dir: cwd,
+                    index: ctx.index,
+                    ignore_case_index_lookup: None,
+                    pathspec: ctx.pathspec,
+                    pathspec_attributes: &mut |_, _, _, _| unreachable!("preflight does not read attributes"),
+                    excludes: None,
+                    objects: ctx.objects,
+                    explicit_traversal_root: None,
+                },
+                walk::Options {
+                    for_deletion: Some(ForDeletionMode::default()),
+                    ..options()
+                },
+                keep,
+            )
+        })
+        .expect_err("deletion cannot proceed when canonicalizing the path fails with ENOTDIR");
+        assert_eq!(
+            err.downcast_any_ref::<std::io::Error>().map(std::io::Error::kind),
+            Some(std::io::ErrorKind::NotADirectory),
+            "resolving the {operation} retains the OS error: {err:#}"
+        );
+        assert_eq!(
+            err.metadata().next().and_then(|values| values.get("path")),
+            Some(&MetadataValue::from(invalid.as_path())),
+            "resolving the {operation} reports the path passed to canonicalize"
+        );
+    }
     Ok(())
 }
 

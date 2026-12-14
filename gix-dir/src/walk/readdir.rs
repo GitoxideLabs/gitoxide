@@ -135,10 +135,6 @@ fn visit(
         } else {
             None
         };
-        let prev_len = current_bstr.len();
-        if prev_len != 0 {
-            current_bstr.push(b'/');
-        }
         let file_name = entry.file_name();
         // The disk path keeps the spelling read from the resolved parent.
         let repo_name = Cow::Borrowed(file_name.as_ref());
@@ -147,7 +143,26 @@ fn visit(
         } else {
             repo_name
         };
-        current_bstr.extend_from_slice(gix_path::try_os_str_into_bstr(repo_name)?.as_ref());
+        let repo_name = match gix_path::try_os_str_into_bstr(repo_name) {
+            Ok(name) => name,
+            Err(err) => {
+                handle_error(
+                    &entry.path(),
+                    Operation::EncodeName,
+                    err,
+                    opts.for_deletion,
+                    out,
+                    delegate,
+                )?;
+                prevent_collapse = true;
+                continue;
+            }
+        };
+        let prev_len = current_bstr.len();
+        if prev_len != 0 {
+            current_bstr.push(b'/');
+        }
+        current_bstr.extend_from_slice(repo_name.as_ref());
         current.push(file_name);
 
         if let Mode::CheckDeletion { pathspec, ignored } = mode {
@@ -379,7 +394,7 @@ fn handle_error(
     out: &mut Outcome,
     delegate: &mut dyn Delegate,
 ) -> Result<()> {
-    let error = error.and_raise(message!("Failed to {} at {path:?}", operation.as_str()));
+    let error = error.and_raise(message!("Failed to {}", operation.as_str()).with("path", path));
     if for_deletion.is_some() {
         return Err(error);
     }

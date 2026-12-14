@@ -163,14 +163,17 @@ pub fn root(
             buf.push(b'/');
         }
         path_buf.push(component);
-        buf.extend_from_slice(gix_path::os_str_into_bstr(component.as_os_str())?);
+        buf.extend_from_slice(
+            gix_path::os_str_into_bstr(component.as_os_str())
+                .or_raise(|| message("Could not encode traversal root component").with("path", path_buf.as_path()))?,
+        );
         let file_kind = kind_at(&path_buf);
         if options.for_deletion.is_some() && file_kind == Some(entry::Kind::Directory) {
             // Caller-supplied components can use alternate spellings. Directory entries
             // discovered during recursion already have their on-disk names.
             path_buf = path_buf
                 .canonicalize()
-                .or_raise(|| message!("Could not resolve the directory at \"{}\"", path_buf.display()))?;
+                .or_raise(|| message("Could not resolve the directory").with("path", path_buf.as_path()))?;
         }
 
         out = path(

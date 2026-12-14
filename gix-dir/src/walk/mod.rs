@@ -59,6 +59,8 @@ pub enum Operation {
     ReadDirectory,
     /// Determine an entry's type, ignore status or pathspec match.
     ClassifyEntry,
+    /// Convert a native filename to lossless Git path bytes. The entry has no usable Git path.
+    EncodeName,
 }
 
 impl Operation {
@@ -67,6 +69,7 @@ impl Operation {
         match self {
             Self::ReadDirectory => "read the directory",
             Self::ClassifyEntry => "classify worktree entry",
+            Self::EncodeName => "encode worktree name as a Git path",
         }
     }
 }
@@ -79,12 +82,14 @@ pub trait Delegate {
 
     /// Handle a failure at the native on-disk `path`. Returning `Ok(())` skips the affected entry
     /// or listing, counts it in [`Outcome::read_dir_errors`], and prevents ancestor collapse.
-    /// By default, directory reads are skipped and classification failures propagate.
+    /// By default, directory reads are skipped and classification or encoding failures propagate.
+    /// For [`Operation::EncodeName`], `path` retains the original OS spelling. A lossy rendering
+    /// can name a different file and must not be used to stage, match, or remove this entry.
     /// A deletion walk propagates the error without calling this method.
     fn visit_error(&mut self, _path: &std::path::Path, operation: Operation, error: gix_error::Error) -> Result<()> {
         match operation {
             Operation::ReadDirectory => Ok(()),
-            Operation::ClassifyEntry => Err(error),
+            Operation::ClassifyEntry | Operation::EncodeName => Err(error),
         }
     }
 

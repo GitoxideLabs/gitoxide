@@ -21,7 +21,9 @@ use crate::{
 /// Note that these changes are not observable, they will always be kept.
 ///
 /// An inaccessible worktree entry yields an error with [`gix_status::EntryError`] as its root
-/// context. Iteration continues with the other entries. An incomplete scan suppresses index refresh so
+/// context. This also applies to discovered names that cannot be converted to Git path bytes.
+/// The error carries the original native path, including any unpaired UTF-16 surrogate.
+/// Iteration continues with the other entries. An incomplete scan suppresses index refresh so
 /// advancing its timestamp cannot hide a racily clean file.
 ///
 /// ### Cancellation
