@@ -70,7 +70,7 @@ pub(crate) mod function {
                 *c
             }
         };
-        let mut p = pattern.iter().map(possibly_lowercase).enumerate().peekable();
+        let mut p = pattern.iter().copied().enumerate().peekable();
         let mut t = text.iter().map(possibly_lowercase).enumerate();
 
         while let Some((mut p_idx, mut p_ch)) = p.next() {
@@ -229,8 +229,9 @@ pub(crate) mod function {
 
                     return loop {
                         if !crate::parse::GLOB_CHARACTERS.contains(&p_ch) {
+                            let literal_p_ch = possibly_lowercase(&p_ch);
                             loop {
-                                if (!match_slash && t_ch == SLASH) || t_ch == p_ch {
+                                if (!match_slash && t_ch == SLASH) || t_ch == literal_p_ch {
                                     break;
                                 }
                                 match t.next() {
@@ -241,7 +242,7 @@ pub(crate) mod function {
                                     None => break,
                                 }
                             }
-                            if t_ch != p_ch {
+                            if t_ch != literal_p_ch {
                                 // `match_slash` says whether this `*` frame may consume `/`.
                                 // When `*` is followed by a literal byte, all bytes before the
                                 // next occurrence of that literal must belong to `*`. If the
@@ -293,7 +294,7 @@ pub(crate) mod function {
                     let mut prev_p_ch = 0;
                     let mut matched = false;
                     loop {
-                        let Some((p_idx, mut p_ch)) = next else {
+                        let Some((p_idx, p_ch)) = next else {
                             return AbortAll;
                         };
                         match p_ch {
@@ -310,22 +311,18 @@ pub(crate) mod function {
                                 && p.peek().is_some()
                                 && p.peek().map(|t| t.1) != Some(BRACKET_CLOSE) =>
                             {
-                                p_ch = p.next().expect("peeked").1;
-                                if p_ch == BACKSLASH {
-                                    p_ch = match p.next() {
+                                let mut end_p_ch = p.next().expect("peeked").1;
+                                if end_p_ch == BACKSLASH {
+                                    end_p_ch = match p.next() {
                                         Some(t) => t.1,
                                         None => return AbortAll,
                                     };
                                 }
-                                if t_ch <= p_ch && t_ch >= prev_p_ch {
+                                if t_ch <= end_p_ch && t_ch >= prev_p_ch {
                                     matched = true;
                                 } else if mode.contains(Mode::IGNORE_CASE) && t_ch.is_ascii_lowercase() {
                                     let t_ch_upper = t_ch.to_ascii_uppercase();
-                                    if (t_ch_upper <= p_ch.to_ascii_uppercase()
-                                        && t_ch_upper >= prev_p_ch.to_ascii_uppercase())
-                                        || (t_ch_upper <= prev_p_ch.to_ascii_uppercase()
-                                            && t_ch_upper >= p_ch.to_ascii_uppercase())
-                                    {
+                                    if t_ch_upper <= end_p_ch && t_ch_upper >= prev_p_ch {
                                         matched = true;
                                     }
                                 }
@@ -434,7 +431,7 @@ pub(crate) mod function {
                     continue;
                 }
                 non_glob_ch => {
-                    if non_glob_ch != t_ch {
+                    if possibly_lowercase(&non_glob_ch) != t_ch {
                         return NoMatch;
                     } else {
                         continue;

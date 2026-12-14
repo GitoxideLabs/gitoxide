@@ -375,6 +375,72 @@ fn brackets() {
     assert_eq!(actual, expect_multi(0, 1, 0, 1));
 }
 
+#[test]
+fn ignore_case_character_ranges_match_git() {
+    // Verified against `git check-ignore` (Git 2.53.0) with `core.ignoreCase=true/false`.
+    // In `WM_CASEFOLD`, Git folds `text` to lowercase, keeps bracket range endpoints un-folded,
+    // never flips reversed ranges, and retries `t_ch.to_ascii_uppercase()` against `[lo..=hi]`.
+    let tests = [
+        // Reversed ranges never match, even when endpoints fold into ascending order.
+        (0u8, 0u8, 0u8, 0u8, "a", "[c-a]"),
+        (0, 0, 0, 0, "b", "[c-a]"),
+        (0, 0, 0, 0, "A", "[c-a]"),
+        (0, 0, 0, 0, "x", "[a-Z]"),
+        (0, 0, 0, 0, "X", "[a-Z]"),
+        (0, 0, 0, 0, "Z", "[a-Z]"),
+        (1, 0, 1, 0, "A", "[A-0]"),
+        (0, 0, 0, 0, "a", "[A-0]"),
+        // Cross-case ascending ranges preserve ASCII punctuation between `Z` (90) and `a` (97).
+        (1, 1, 1, 1, "[", "[A-z]"),
+        (1, 1, 1, 1, "]", "[A-z]"),
+        (1, 1, 1, 1, "^", "[A-z]"),
+        (1, 1, 1, 1, "_", "[A-z]"),
+        (1, 1, 1, 1, "`", "[A-z]"),
+        (1, 1, 1, 1, "C", "[B-a]"),
+        (0, 1, 0, 1, "c", "[B-a]"),
+        // Non-alpha to alpha ranges retain original upper/lower bounds.
+        (0, 1, 0, 1, "x", "[--a]"),
+        (0, 1, 0, 1, "b", "[--a]"),
+        (0, 1, 0, 1, "z", "[--a]"),
+        (1, 1, 1, 1, "Z", "[--a]"),
+        // Negated ranges and range + literal suffix.
+        (1, 1, 1, 1, "a", "[^c-a]"),
+        (0, 0, 0, 0, "[", "[^A-z]"),
+        (1, 1, 1, 1, "[x", "[A-z]x"),
+        (0, 1, 0, 1, "[X", "[A-z]x"),
+        (0, 0, 0, 0, "ax", "[c-a]x"),
+        // Escaped range endpoints and un-folded bracket/escape literals.
+        (0, 1, 0, 1, "a", r"[\A-Z]"),
+        (0, 1, 0, 1, "a", r"[A-\Z]"),
+        (1, 0, 1, 0, "A", "[A]"),
+        (0, 0, 0, 0, "a", "[A]"),
+        (1, 0, 1, 0, "A", r"\A"),
+        (0, 0, 0, 0, "a", r"\A"),
+        (0, 1, 0, 1, "A", r"\a"),
+        // Mixed-case members, ranges followed by `*`, and `*` followed by a literal.
+        (1, 1, 1, 1, "Xy", "[Xx]y"),
+        (1, 1, 1, 1, "xy", "[Xx]y"),
+        (0, 0, 0, 0, "xf", "[a-Z]*"),
+        (1, 1, 1, 1, "af", "[a-Z]*"),
+        (1, 1, 1, 1, "xX", "*X"),
+        (0, 1, 0, 1, "xx", "*X"),
+        (0, 1, 0, 1, "bx", "[A-C]x"),
+        (1, 1, 1, 1, "Bx", "[A-C]x"),
+        (1, 0, 1, 0, "a", "[^A-Z]"),
+        (0, 1, 0, 1, "C", "[b-d]"),
+        (0, 1, 0, 1, "xc", "?C"),
+        // POSIX classes see the folded text byte: `[:upper:]` also matches lower case.
+        (1, 1, 1, 1, "A", "[[:upper:]]"),
+        (0, 1, 0, 1, "a", "[[:upper:]]"),
+    ];
+    for (path_match, path_imatch, glob_match, glob_imatch, text, pattern_text) in tests {
+        let (_pattern, actual) = multi_match(pattern_text, text);
+        let expected = expect_multi(path_match, path_imatch, glob_match, glob_imatch);
+        assert!(!actual.any_panicked(), "{pattern_text} on {text:?} must not panic");
+        assert_eq!(actual, expected, "{pattern_text} on {text:?} must match what Git does");
+    }
+}
+
 fn multi_match(pattern_text: &str, text: &str) -> (Pattern, MultiMatch) {
     let pattern = gix_glob::Pattern::from_bytes(pattern_text.as_bytes()).expect("valid (enough) pattern");
     let actual_path_match: MatchResult = catch_unwind(|| match_file_path(&pattern, text, Case::Sensitive)).into();
