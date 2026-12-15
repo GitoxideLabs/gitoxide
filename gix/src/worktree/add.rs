@@ -442,7 +442,13 @@ where
     bytes.show_throughput(started);
     ensure!(!should_interrupt(), Error::Interrupted);
     index
-        .write(Default::default(), repo.config.shared_repository_permissions)
+        .write(
+            gix_index::write::Options {
+                extensions: gix_index::write::Extensions::AllUnconditionally,
+                ..Default::default()
+            },
+            repo.config.shared_repository_permissions,
+        )
         .or_raise(|| message("Could not write the linked worktree index"))?;
     Ok(outcome)
 }

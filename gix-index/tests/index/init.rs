@@ -10,13 +10,12 @@ fn from_tree() -> gix_testtools::TestResult {
         "make_index/v2.sh",
         "make_index/v2_more_files.sh",
         "make_index/v2_all_file_kinds.sh",
+        "make_index/v2_deeper_tree.sh",
         "make_index/v4_more_files_IEOT.sh",
     ];
 
     for fixture in fixtures {
         let worktree_dir = scripted_fixture_read_only(fixture)?;
-
-        let tree_id = tree_id(&worktree_dir);
 
         let git_dir = worktree_dir.join(".git");
         let expected_state = gix_index::File::at(
@@ -25,10 +24,16 @@ fn from_tree() -> gix_testtools::TestResult {
             false,
             Default::default(),
         )?;
+        let tree_id = expected_state.tree().expect("Git wrote a cache-tree").id;
         let odb = odb_at(git_dir.join("objects"))?;
         let actual_state = State::from_tree(&tree_id, &odb, Default::default())?;
 
         compare_states(&actual_state, &expected_state, fixture);
+        assert_eq!(
+            actual_state.tree(),
+            expected_state.tree(),
+            "tree construction records the same cache as Git for {fixture}"
+        );
         assert!(
             expected_state.tree_is_known_equal(&tree_id, Default::default()),
             "Git wrote a matching root cache-tree"
@@ -245,6 +250,10 @@ fn from_tree_returns_file_directory_conflicts_until_fixed() -> gix_testtools::Te
 
     let actual_state = State::from_tree(&tree_id, &odb, Default::default())?;
     actual_state.verify_entries()?;
+    assert!(
+        actual_state.tree().is_none(),
+        "a file/directory collision cannot supply a valid cache-tree"
+    );
 
     let paths: Vec<_> = actual_state
         .entries()
