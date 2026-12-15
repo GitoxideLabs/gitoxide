@@ -2306,10 +2306,7 @@ fn worktree_replace_failure_invalidates_coverage_despite_latched_maintenance_fai
             ..Options::default()
         })?;
         let now = Instant::now();
-        for _ in 0..2 {
-            let out = monitor.service(now, || open(&root));
-            assert!(out.errors.is_empty(), "startup succeeds: {:?}", out.errors);
-        }
+        // Install only the test watcher below so native startup events cannot reschedule the retry.
         monitor.maintenance_failed(now);
         let failed = monitor.service(now, || panic!("the first failure schedules a future retry"));
         assert_eq!(
