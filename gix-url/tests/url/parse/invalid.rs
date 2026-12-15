@@ -36,6 +36,16 @@ fn ssh_missing_path() {
 }
 
 #[test]
+fn scp_like_target_cannot_produce_an_ssh_port() {
+    let err = assert_validation("[@5:8/]:.", false);
+    assert_eq!(
+        err.to_string(),
+        "SCP-like target cannot specify a port, input=\"[@5:8/]:.\"",
+        "a host fragment must not turn into an unserializable SCP port"
+    );
+}
+
+#[test]
 fn scp_missing_path() -> gix_testtools::TestResult {
     let fixture = gix_testtools::scripted_fixture_read_only("make_baseline.sh")?;
     let baseline = std::fs::read_to_string(fixture.join("git-baseline.scp-missing-path"))?;

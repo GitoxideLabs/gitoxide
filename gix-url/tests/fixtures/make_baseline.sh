@@ -106,6 +106,18 @@ tests+=(
   "team[ops@host:repo]"
   "team[ops]@[::1]:repo"
 )
+# The first `@[` can start a bracketed SCP host even after a colon in the user name.
+tests+=(
+  "user:name@[::1]:repo"
+  "user:p@ss@[2001:db8::1]:repo"
+  "x@y:z@[::1]:repo"
+  "user:name@[v1.x]:22:repo"
+  "host:foo@[bar]:x"
+  "[::1]:a@[::2]:repo"
+  "a:b@[fe80::1%Eth0]:/repo"
+  # A slash after the first colon can be part of the user name.
+  "a:b/c@[::1]:repo"
+)
 tests_unix+=(
   "file:///repo"
   "file://host/repo"
