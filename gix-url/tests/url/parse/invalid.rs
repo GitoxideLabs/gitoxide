@@ -208,6 +208,20 @@ fn url_with_space_in_password() {
 }
 
 #[test]
+fn whitespace_in_ssh_and_git_hosts() {
+    // A host never contains whitespace, whatever the scheme (#2355). Whitespace in the user name and
+    // path of such URLs is kept like Git does, see `parse::ssh`.
+    for input in [
+        "ssh://host .xz/repo",
+        "ssh://user@ho st.xz/repo",
+        "git://ho st/repo",
+        "ssh://[fe80::1 %eth0]/repo",
+    ] {
+        assert_validation(input, true);
+    }
+}
+
+#[test]
 fn url_with_tab_in_path() {
     // Tabs in path should be rejected for http URLs per RFC 3986
     insta::assert_debug_snapshot!(assert_validation("http://example.com/\tpath", true), "url with tab in path", @r#"

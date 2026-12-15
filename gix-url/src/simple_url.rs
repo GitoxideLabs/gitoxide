@@ -53,18 +53,56 @@ fn has_valid_percent_encoding(input: &str) -> bool {
     true
 }
 
-/// Decode a percent-encoded string, returning an error if the result is not valid UTF-8.
-/// Returns the original string if it contains no percent-encoding.
-fn percent_decode(s: &str) -> Result<String> {
+/// Decode every well-formed escape of a percent-encoded string, and fail if the result is not valid
+/// UTF-8. Returns the original string if it contains no percent-encoding. Malformed escapes are left
+/// alone, so callers that need them rejected check with `has_valid_percent_encoding()` first.
+///
+/// With `strict` unset, escapes are decoded the way Git does it instead, see
+/// [`percent_decode_like_git()`].
+fn percent_decode(s: &str, strict: bool) -> Result<String> {
+    if !strict {
+        return percent_decode_like_git(s);
+    }
     percent_decode_str(s)
         .decode_utf8()
         .map(std::borrow::Cow::into_owned)
         .or_raise(invalid_domain_character)
 }
 
+/// Decode percent escapes like `url_decode_internal()` in Git's `url.c` does: a well-formed `%XY` that
+/// does not name NUL becomes that byte, and every other byte is kept as written. Unlike HTTP, SSH and Git
+/// URLs are not required to be well-formed IRIs by Git, so a stray `%` is data, not an error. The result
+/// must be valid UTF-8.
+fn percent_decode_like_git(s: &str) -> Result<String> {
+    fn hex(byte: u8) -> Option<u8> {
+        (byte as char).to_digit(16).map(|digit| digit as u8)
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut pos = 0;
+    while pos < bytes.len() {
+        if bytes[pos] == b'%'
+            && let (Some(high), Some(low)) = (
+                bytes.get(pos + 1).copied().and_then(hex),
+                bytes.get(pos + 2).copied().and_then(hex),
+            )
+        {
+            let value = high * 16 + low;
+            if value != 0 {
+                out.push(value);
+                pos += 3;
+                continue;
+            }
+        }
+        out.push(bytes[pos]);
+        pos += 1;
+    }
+    String::from_utf8(out).or_raise(invalid_domain_character)
+}
+
 /// Decode percent-encoded path bytes and retain the original spelling if it contains escapes.
-fn percent_decode_path(s: &str) -> Result<(String, Option<String>)> {
-    percent_decode(s).map(|path| (path, s.contains('%').then(|| s.to_owned())))
+fn percent_decode_path(s: &str, strict: bool) -> Result<(String, Option<String>)> {
+    percent_decode(s, strict).map(|path| (path, s.contains('%').then(|| s.to_owned())))
 }
 
 /// Validate and normalize the contents of a bracketed IPv6 host literal.
@@ -88,7 +126,7 @@ fn normalize_ipv6_literal(host: &str, lowercase: bool) -> Option<String> {
             }
         });
     };
-    if address.parse::<std::net::Ipv6Addr>().is_err() || zone.is_empty() || percent_decode(zone).is_err() {
+    if address.parse::<std::net::Ipv6Addr>().is_err() || zone.is_empty() || percent_decode(zone, true).is_err() {
         return None;
     }
     let mut pos = 0;
@@ -119,11 +157,6 @@ impl ParsedUrl {
     /// Parse a URL string into its components.
     /// Expected format: scheme://[user[:password]@]host[:port]/path
     pub(crate) fn parse(input: &str) -> Result<Self> {
-        // Validate that the entire URL doesn't contain any whitespace (per RFC 3986)
-        if input.chars().any(char::is_whitespace) || !has_valid_percent_encoding(input) {
-            bail!(invalid_domain_character());
-        }
-
         // Find scheme by looking for first ':'
         let first_colon = input.find(':').ok_or_raise(relative_url_without_base)?;
         let scheme_str = &input[..first_colon];
@@ -150,15 +183,33 @@ impl ParsedUrl {
         .unwrap_or(after_scheme.len());
         let authority = &after_scheme[..path_start];
         ensure!(!authority.contains('\\'), invalid_domain_character());
+
+        let allow_unbracketed_ipv6 = matches!(scheme_str, "git" | "ssh" | "git+ssh" | "ssh+git");
+        let strict_authority = matches!(scheme_str, "http" | "https");
+
+        // Only HTTP(S) URLs are validated against RFC 3986 (#2355): whitespace and malformed escapes
+        // there could change where the host, the credentials or the path end. Git's own URL parser
+        // (`connect.c`) keeps both wherever they appear in other URLs, as did the `url` crate this
+        // parser replaced. A host is the one place that never contains whitespace.
+        if strict_authority {
+            if input.chars().any(char::is_whitespace) || !has_valid_percent_encoding(input) {
+                bail!(invalid_domain_character());
+            }
+        } else if authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host)
+            .chars()
+            .any(char::is_whitespace)
+        {
+            bail!(invalid_domain_character());
+        }
+
         let (path, path_with_percent_escapes) = if path_start < after_scheme.len() {
-            percent_decode_path(&after_scheme[path_start..])?
+            percent_decode_path(&after_scheme[path_start..], strict_authority)?
         } else {
             // No path specified - leave empty (caller can default to / if needed)
             (String::new(), None)
         };
-
-        let allow_unbracketed_ipv6 = matches!(scheme_str, "git" | "ssh" | "git+ssh" | "ssh+git");
-        let strict_authority = matches!(scheme_str, "http" | "https");
 
         // Parse authority: [user[:password]@]host[:port]
         let (username, password, host, port) = if let Some((user_info, host_port)) = authority.rsplit_once('@') {
@@ -168,12 +219,12 @@ impl ParsedUrl {
                 let pass = if pass_str.is_empty() {
                     None
                 } else {
-                    Some(percent_decode(pass_str)?)
+                    Some(percent_decode(pass_str, strict_authority)?)
                 };
-                (percent_decode(user_str)?, pass)
+                (percent_decode(user_str, strict_authority)?, pass)
             } else {
                 // No password, just username
-                (percent_decode(user_info)?, None)
+                (percent_decode(user_info, strict_authority)?, None)
             };
 
             let (h, p) = Self::parse_host_port(host_port, allow_unbracketed_ipv6, strict_authority)?;
@@ -216,9 +267,9 @@ impl ParsedUrl {
             if let Some(bracket_end) = host_port.find(']') {
                 let inner = &host_port[1..bracket_end];
                 let host = match normalize_ipv6_literal(inner, strict_authority) {
-                    Some(host) if !strict_authority => percent_decode(&host)?,
+                    Some(host) if !strict_authority => percent_decode(&host, false)?,
                     Some(host) => host,
-                    None if !strict_authority => percent_decode(inner)?,
+                    None if !strict_authority => percent_decode(inner, false)?,
                     None => bail!(invalid_domain_character()),
                 };
                 let remaining = &host_port[bracket_end + 1..];
@@ -334,7 +385,7 @@ impl ParsedUrl {
     /// verbatim, including its case, whereas HTTP and HTTPS lowercase DNS-like hostnames, retain escaped host
     /// spelling and apply stricter hostname validation.
     fn normalize_git_hostname(host: &str) -> Result<String> {
-        percent_decode(host)
+        percent_decode(host, false)
     }
 }
 
