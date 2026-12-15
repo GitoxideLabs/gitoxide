@@ -45,7 +45,7 @@
 //! owned `ReadDirectoryChangesW` backend; other platforms use `notify`. macOS and Linux support
 //! marker-based delivery fences on the filesystems described by [`Watcher::synchronize_at()`];
 //! other backends return [`SynchronizeError::Unsupported`].
-//! [`BackendMode::Auto`] selects polling for watch sets with known polling-only roots,
+//! [`BackendMode::Auto`] selects polling for known polling-only roots,
 //! including Linux NFS, SMB, 9P and most FUSE mounts. Use [`Options::backend`] to override it.
 //! Polling can miss edits and replacements whose modification time stays the same or moves backward,
 //! as with timestamp-preserving copies.
@@ -115,7 +115,8 @@ pub mod asynchronous;
 /// Select how filesystem changes are observed.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum BackendMode {
-    /// Prefer native notifications. Poll watch sets that include known polling-only filesystems.
+    /// Prefer native notifications. Poll known polling-only roots and any recursive
+    /// watch that covers one of those roots.
     #[default]
     Auto,
     /// Require the platform's native watcher.
@@ -350,20 +351,8 @@ impl std::error::Error for SynchronizeError {
 
 enum WatcherBackend {
     Directory(Option<backend::Backend>),
-    Poll(Option<backend::polling::Backend>),
     #[cfg(target_os = "macos")]
     Files(Option<backend::files::Backend>),
-}
-
-impl WatcherBackend {
-    fn clear(&mut self) {
-        match self {
-            Self::Directory(backend) => *backend = None,
-            Self::Poll(backend) => *backend = None,
-            #[cfg(target_os = "macos")]
-            Self::Files(backend) => *backend = None,
-        }
-    }
 }
 
 /// A bounded stream of filesystem invalidations, with replaceable desired coverage.
@@ -372,6 +361,11 @@ pub struct Watcher {
     options: Options,
     desired: Vec<Watch>,
     backend: WatcherBackend,
+    /// Not a `WatcherBackend` variant: `BackendMode::Auto` can poll one root while the native
+    /// directory backend watches disjoint roots. Both publish into the same queue.
+    poll_backend: Option<backend::polling::Backend>,
+    /// The reduced watch set assigned to polling. `desired` holds the native watch set.
+    polled: Vec<Watch>,
 }
 
 impl Watcher {
@@ -402,6 +396,8 @@ impl Watcher {
             options,
             desired: Vec::new(),
             backend: WatcherBackend::Directory(None),
+            poll_backend: None,
+            polled: Vec::new(),
         }
     }
 
@@ -481,36 +477,50 @@ impl Watcher {
                 .and_modify(|recursive| *recursive |= watch.recursive)
                 .or_insert(watch.recursive);
         }
-        let desired: Vec<_> = paths
+        let backend_mode = self.options.backend;
+        #[cfg(target_os = "macos")]
+        let backend_mode = if matches!(self.backend, WatcherBackend::Files(_)) {
+            BackendMode::Native
+        } else {
+            backend_mode
+        };
+        // Recursive roots subsume their children. Select polling for the whole root
+        // if it covers a requested path that requires polling.
+        let polling_roots: std::collections::BTreeSet<_> = paths
+            .keys()
+            .filter(|path| backend_mode.requires_polling_with(path, &needs_polling))
+            .map(|path| {
+                path.ancestors()
+                    .skip(1)
+                    .filter(|ancestor| paths.get(*ancestor) == Some(&true))
+                    .last()
+                    .unwrap_or(path)
+            })
+            .collect();
+        let (polled, desired): (Vec<_>, Vec<_>) = paths
             .iter()
             .filter(|(path, _)| !path.ancestors().skip(1).any(|parent| paths.get(parent) == Some(&true)))
             .map(|(path, recursive)| Watch {
                 path: path.clone(),
                 recursive: *recursive,
             })
-            .collect();
-        let polling = desired
-            .iter()
-            .any(|watch| self.options.backend.requires_polling_with(&watch.path, &needs_polling));
-        #[cfg(target_os = "macos")]
-        let polling = polling && !matches!(self.backend, WatcherBackend::Files(_));
-        let same_backend_kind = polling == matches!(self.backend, WatcherBackend::Poll(_));
+            .partition(|watch| polling_roots.contains(watch.path.as_path()));
         let (reuse_backend, registration) = {
             // A callback cannot request a restart between the reuse decision and this transition.
             #[cfg(not(test))]
             let mut state = lock(&self.state);
             #[cfg(test)]
             let mut state = tests::lock_for_reuse(&self.state);
-            if desired == self.desired && same_backend_kind && !state.needs_restart {
+            if desired == self.desired && polled == self.polled && !state.needs_restart {
                 return Ok(());
             }
-            let reuse_backend = same_backend_kind
-                && !state.needs_restart
-                && !desired.is_empty()
-                && matches!(
-                    self.backend,
-                    WatcherBackend::Directory(Some(_)) | WatcherBackend::Poll(Some(_))
-                );
+            let reuse_native = match &self.backend {
+                WatcherBackend::Directory(backend) => backend.is_none() == desired.is_empty(),
+                #[cfg(target_os = "macos")]
+                WatcherBackend::Files(_) => false,
+            };
+            let reuse_backend =
+                reuse_native && self.poll_backend.is_none() == polled.is_empty() && !state.needs_restart;
             if !reuse_backend {
                 state.registration = state.registration.wrapping_add(1);
                 state.needs_restart = false;
@@ -519,17 +529,12 @@ impl Watcher {
             (reuse_backend, state.registration)
         };
         self.desired = desired;
-        if !same_backend_kind {
-            self.backend = if polling {
-                WatcherBackend::Poll(None)
-            } else {
-                WatcherBackend::Directory(None)
-            };
-        } else if !reuse_backend {
-            self.backend.clear();
+        self.polled = polled;
+        if !reuse_backend {
+            self.clear_backends();
         }
         queue::wake(&self.state);
-        if !self.desired.is_empty() {
+        if !self.desired.is_empty() || !self.polled.is_empty() {
             let result = self.install(registration);
             if let Err(error) = result {
                 {
@@ -537,23 +542,37 @@ impl Watcher {
                     state.needs_restart = true;
                     state.registration = state.registration.wrapping_add(1);
                 }
-                self.backend.clear();
+                self.clear_backends();
                 return Err(error);
             }
         }
         Ok(())
     }
 
+    fn clear_backends(&mut self) {
+        match &mut self.backend {
+            WatcherBackend::Directory(backend) => *backend = None,
+            #[cfg(target_os = "macos")]
+            WatcherBackend::Files(backend) => *backend = None,
+        }
+        self.poll_backend = None;
+    }
+
     fn install(&mut self, registration: u64) -> Result {
         let sender = || queue::Sender::new(self.state.clone(), registration);
+        if !self.polled.is_empty() {
+            let backend = match self.poll_backend.as_mut() {
+                Some(backend) => backend,
+                None => self
+                    .poll_backend
+                    .insert(backend::polling::Backend::new(sender(), self.options.poll_interval)?),
+            };
+            backend.replace(&self.polled)?;
+        }
+        if self.desired.is_empty() {
+            return Ok(());
+        }
         match &mut self.backend {
-            WatcherBackend::Poll(backend) => {
-                let backend = match backend {
-                    Some(backend) => backend,
-                    None => backend.insert(backend::polling::Backend::new(sender(), self.options.poll_interval)?),
-                };
-                backend.replace(&self.desired)?;
-            }
             WatcherBackend::Directory(Some(backend)) => return backend.replace(&self.desired),
             WatcherBackend::Directory(backend) => {
                 *backend = Some(backend::Backend::new(&self.desired, sender(), self.options)?);
@@ -590,9 +609,13 @@ impl Watcher {
     /// Call this before relying on the watch set to track changes after a baseline scan. A mismatch
     /// reports coverage loss and requires registration to be retried. The deadline bounds the wait
     /// for the check. This operation leaves pending notifications available and creates no delivery
-    /// fence. Use [`Self::synchronize_at()`] to certify delivery of preceding writes.
+    /// fence. Watch sets that include polled paths cannot be verified this way. Use
+    /// [`Self::synchronize_at()`] to certify delivery of preceding writes on native watch sets.
     #[cfg(target_os = "linux")]
     pub fn verify_coverage(&mut self, deadline: Instant) -> std::result::Result<(), SynchronizeError> {
+        if !self.polled.is_empty() {
+            return Err(SynchronizeError::Unsupported);
+        }
         let generation = lock(&self.state).fence()?.generation;
         let WatcherBackend::Directory(Some(backend)) = &self.backend else {
             return Err(SynchronizeError::Unsupported);
@@ -616,8 +639,8 @@ impl Watcher {
     /// never adds watches or chooses a directory inside the application's data. macOS supports
     /// this on local filesystems. Linux supports known local filesystems, including ext4, XFS,
     /// Btrfs, tmpfs, and overlayfs, and rejects network, FUSE, and unknown filesystems. Linux also
-    /// verifies that mounts intersecting coverage have not changed. Other backends return
-    /// [`SynchronizeError::Unsupported`].
+    /// verifies that mounts intersecting coverage have not changed. Other backends, and watch sets
+    /// that include polled paths, return [`SynchronizeError::Unsupported`].
     ///
     /// A successful fence follows publication of the complete native batch containing the marker.
     /// Drain through its sequence in the same generation; any intervening loss requires a full
@@ -638,6 +661,9 @@ impl Watcher {
         deadline: Instant,
         generation: u64,
     ) -> std::result::Result<Fence, SynchronizeError> {
+        if !self.polled.is_empty() {
+            return Err(SynchronizeError::Unsupported);
+        }
         match &mut self.backend {
             WatcherBackend::Directory(Some(backend)) => backend.synchronize_at(directory, deadline, generation),
             _ => Err(SynchronizeError::Unsupported),
@@ -652,6 +678,6 @@ impl Drop for Watcher {
             let mut state = lock(&self.state);
             state.registration = state.registration.wrapping_add(1);
         }
-        self.backend.clear();
+        self.clear_backends();
     }
 }
