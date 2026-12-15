@@ -107,9 +107,7 @@ pub(crate) fn index_as_worktree_inner<'index, T, U, Find>(
     }: Context<'_>,
     should_interrupt: impl Fn() -> bool + Sync,
     options: Options,
-    #[cfg_attr(not(windows), allow(unused_variables))] directory_stats: Option<
-        &gix_parallel::Mutable<crate::DirectoryStats>,
-    >,
+    directory_stats: Option<&gix_parallel::Mutable<crate::DirectoryStats>>,
 ) -> Result<Outcome>
 where
     T: Send,
@@ -123,7 +121,7 @@ where
     // (modified at or after the last index update) during the index update we then set those
     // entries size to 0 (see below) to ensure they keep showing up as racy and reset the timestamp.
     let timestamp = index.timestamp();
-    let (chunk_size, thread_limit, _) = gix_parallel::optimize_chunk_size_and_thread_limit(
+    let (chunk_size, thread_limit, workers) = gix_parallel::optimize_chunk_size_and_thread_limit(
         500, // just like git
         index.entries().len().into(),
         options.thread_limit,
@@ -138,6 +136,14 @@ where
     let mut num_entries = entries.len();
     let entry_index_offset = range.start;
     let entries = &entries[range];
+    let chunk_size =
+        if cfg!(windows) && options.fscache && fsmonitor.is_none() && directory_stats.is_some() && workers > 1 {
+            // The directory walk waits for these stats. Keep neighboring paths together so a worker
+            // can reuse its directory listings and checked parents.
+            chunk_size.max(entries.len().div_ceil(workers))
+        } else {
+            chunk_size
+        };
 
     let _span = gix_trace::detail!("gix_status::index_as_worktree",
                                              num_entries = entries.len(),
