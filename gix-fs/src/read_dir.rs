@@ -4,6 +4,8 @@ use std::{borrow::Cow, ffi::OsStr, fs::FileType, path::Path};
 pub type DirEntry = crate::precompose::DirEntry<std::fs::DirEntry>;
 
 impl crate::precompose::DirEntryApi for std::fs::DirEntry {
+    type FileType = FileType;
+
     fn path(&self) -> Cow<'_, Path> {
         self.path().into()
     }

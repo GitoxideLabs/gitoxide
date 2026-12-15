@@ -1,7 +1,10 @@
-use std::{borrow::Cow, ffi::OsStr, fs::FileType, path::Path};
+use std::{borrow::Cow, ffi::OsStr, path::Path};
 
-pub use walkdir::Error;
 use walkdir::{DirEntry as DirEntryImpl, WalkDir as WalkDirImpl};
+pub use walkdir::{Error, FileType};
+
+// Keep walkdir 2's descriptor limit because walkdir 3 defaults to an unbounded traversal.
+const MAX_OPEN_DESCRIPTORS: usize = 10;
 
 /// A directory entry returned by [DirEntryIter].
 pub type DirEntry = crate::precompose::DirEntry<DirEntryImpl>;
@@ -9,6 +12,8 @@ pub type DirEntry = crate::precompose::DirEntry<DirEntryImpl>;
 pub type WalkDir = crate::precompose::WalkDir<WalkDirImpl>;
 
 impl crate::precompose::DirEntryApi for DirEntryImpl {
+    type FileType = FileType;
+
     fn path(&self) -> Cow<'_, Path> {
         self.path().into()
     }
@@ -57,7 +62,7 @@ impl WalkDir {
 /// Use `precompose_unicode` to represent the `core.precomposeUnicode` configuration option.
 pub fn walkdir_new(root: &Path, precompose_unicode: bool) -> WalkDir {
     WalkDir {
-        inner: WalkDirImpl::new(root).into(),
+        inner: WalkDirImpl::new(root).max_open(MAX_OPEN_DESCRIPTORS).into(),
         precompose_unicode,
     }
 }
@@ -75,6 +80,7 @@ pub fn walkdir_new(root: &Path, precompose_unicode: bool) -> WalkDir {
 pub fn walkdir_sorted_new(root: &Path, max_depth: usize, precompose_unicode: bool) -> WalkDir {
     WalkDir {
         inner: WalkDirImpl::new(root)
+            .max_open(MAX_OPEN_DESCRIPTORS)
             .max_depth(max_depth)
             .sort_by(|a, b| {
                 let storage_a;

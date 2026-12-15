@@ -19,12 +19,15 @@ impl<T: std::fmt::Debug> DirEntry<T> {
 
 /// File-system information used by [`DirEntry`].
 pub trait DirEntryApi {
+    /// The file type reported by this directory entry's traversal backend.
+    type FileType;
+
     /// Return the entry's full path.
     fn path(&self) -> Cow<'_, Path>;
     /// Return the entry's file name.
     fn file_name(&self) -> Cow<'_, OsStr>;
     /// Return the entry's file type.
-    fn file_type(&self) -> std::io::Result<std::fs::FileType>;
+    fn file_type(&self) -> std::io::Result<Self::FileType>;
 }
 
 impl<T: DirEntryApi + std::fmt::Debug> DirEntry<T> {
@@ -54,7 +57,7 @@ impl<T: DirEntryApi + std::fmt::Debug> DirEntry<T> {
     /// Return the file type for the file that this entry points to.
     ///
     /// If `follow_links` was `true`, this is the file type of the item the link points to.
-    pub fn file_type(&self) -> std::io::Result<std::fs::FileType> {
+    pub fn file_type(&self) -> std::io::Result<T::FileType> {
         self.inner.file_type()
     }
 }
