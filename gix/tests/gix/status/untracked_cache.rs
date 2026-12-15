@@ -282,6 +282,99 @@ fn fresh_cache_with_only_root_untracked_files_skips_tracked_subdirectories() -> 
     Ok(())
 }
 
+#[test]
+fn status_repairs_a_missing_root_listing_in_an_existing_untracked_cache() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = gix_testtools::scripted_fixture_writable("make_status_untracked_cache.sh")?;
+    let root = fixture.path().join("missing-root");
+    std::fs::create_dir_all(root.join("tracked/deep"))?;
+    std::fs::create_dir(root.join("sibling"))?;
+    std::fs::write(root.join("tracked/deep/file"), "tracked")?;
+    std::fs::write(root.join("sibling/file"), "tracked")?;
+    gix_testtools::git(&root, "init -q")?;
+    gix_testtools::git(&root, "add .")?;
+    gix_testtools::git(&root, "commit -qm initial")?;
+    std::fs::write(root.join("untracked"), "untracked")?;
+    gix_testtools::git(&root, "config core.ignoreCase true")?;
+    gix_testtools::git(&root, "config core.untrackedCache true")?;
+    // Cache validation may compare timestamps at whole-second precision.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    prime_cache(&root)?;
+    gix_testtools::git(&root, "config --unset core.untrackedCache")?;
+    let repo = gix::open_opts(&root, gix::open::Options::isolated())?;
+    let mut index = repo.open_index()?;
+    let cache = index.set_untracked(None).expect("Git primed an untracked cache");
+    let mut directories = cache.directories().to_vec();
+    assert!(
+        directories.iter().skip(1).all(|dir| dir.stat().is_some()),
+        "only the root will need repair"
+    );
+    directories[0].stat = None;
+    directories[0].untracked_entries.clear();
+    index.set_untracked(Some(gix::index::extension::UntrackedCache::new(
+        cache.identifier().to_owned(),
+        cache.info_exclude().cloned(),
+        cache.excludes_file().cloned(),
+        cache.dir_flags(),
+        directories,
+    )));
+    index.write(
+        gix::index::write::Options {
+            extensions: gix::index::write::Extensions::AllUnconditionally,
+            ..Default::default()
+        },
+        Default::default(),
+    )?;
+    let scan = || {
+        collect(
+            repo.status(gix::progress::Discard)?
+                .dirwalk_options(|options| options.allow_untyped_untracked(true))
+                .into_index_worktree_iter(None)?,
+        )
+    };
+    let (paths, mut first) = scan()?;
+    assert_eq!(paths, ["untracked"], "the walk finds the new root listing");
+    let walk = first
+        .index_worktree
+        .dirwalk
+        .as_ref()
+        .expect("status walked the worktree");
+    assert!(
+        walk.read_dir_calls > 0 && walk.cached_dir_listings > 0,
+        "the scan mixes live and cached listings: {walk:?}"
+    );
+    assert!(first.has_changes(), "the mixed scan requests an index update");
+    first.write_changes().expect("write the repaired cache")?;
+
+    let index = repo.open_index()?;
+    let cache = index.untracked().expect("status preserved the untracked cache");
+    assert!(
+        cache.directories().iter().all(|dir| dir.stat().is_some()),
+        "all directory listings are reusable"
+    );
+    assert_eq!(
+        cache.directories()[0].untracked_entries(),
+        ["untracked"],
+        "writeback saves the real root entries"
+    );
+    let (paths, second) = scan()?;
+    assert_eq!(paths, ["untracked"], "the repaired cache reports the same status");
+    assert_eq!(
+        second
+            .index_worktree
+            .dirwalk
+            .as_ref()
+            .expect("status walked the worktree")
+            .read_dir_calls,
+        0,
+        "the complete cache avoids directory reads"
+    );
+    assert!(!second.has_changes(), "the next run needs no writeback");
+    Ok(())
+}
+
 #[cfg(windows)]
 #[test]
 fn large_cache_revalidates_directories_and_ignore_rules_after_tracked_checks() -> TestResult {
