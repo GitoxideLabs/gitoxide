@@ -375,6 +375,70 @@ fn status_repairs_a_missing_root_listing_in_an_existing_untracked_cache() -> Tes
     Ok(())
 }
 
+#[cfg(all(windows, feature = "parallel"))]
+#[test]
+fn large_cache_rechecks_only_directories_with_older_cached_timestamps() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let root = complete_cache_fixture(311, |root| {
+        let repo = gix::open_opts(root, gix::open::Options::isolated())?;
+        let mut index = repo.open_index()?;
+        let cache = index.set_untracked(None).expect("Git primed the cache");
+        let mut directories = cache.directories().to_vec();
+        let stale = directories
+            .iter_mut()
+            .find(|directory| directory.name() == "tracked-dir-0000")
+            .expect("the tracked subdirectory is cached");
+        // Windows parent enumeration can return an older mtime than a direct stat.
+        stale.stat.as_mut().expect("Git recorded a directory stat").mtime.secs -= 1;
+        index.set_untracked(Some(gix::index::extension::UntrackedCache::new(
+            cache.identifier().to_owned(),
+            cache.info_exclude().cloned(),
+            cache.excludes_file().cloned(),
+            cache.dir_flags(),
+            directories,
+        )));
+        index.write(
+            gix::index::write::Options {
+                extensions: gix::index::write::Extensions::AllUnconditionally,
+                ..Default::default()
+            },
+            Default::default(),
+        )?;
+        Ok(())
+    })?;
+    let repo = gix::open_opts(
+        &root,
+        gix::open::Options::isolated().config_overrides(["core.fscache=true"]),
+    )?;
+    let (paths, outcome) = collect(
+        repo.status(gix::progress::Discard)?
+            .index_worktree_options_mut(|options| options.thread_limit = Some(4))
+            .dirwalk_options(|options| options.allow_untyped_untracked(true))
+            .into_index_worktree_iter(None)?,
+    )?;
+    assert_eq!(paths, ["untracked"], "the same untracked file is reported");
+    let walk = outcome
+        .index_worktree
+        .dirwalk
+        .as_ref()
+        .expect("status walked the worktree");
+    assert_eq!(
+        walk.cached_dir_listings, 1,
+        "the root still represents the complete cache: {walk:?}"
+    );
+    assert_eq!(
+        walk.read_dir_calls, 0,
+        "only the suspect listing needs rechecking during validation: {walk:?}"
+    );
+    assert!(
+        !outcome.has_changes(),
+        "compatible older stats do not require writeback"
+    );
+    Ok(())
+}
+
 #[cfg(windows)]
 #[test]
 fn large_cache_revalidates_directories_and_ignore_rules_after_tracked_checks() -> TestResult {
