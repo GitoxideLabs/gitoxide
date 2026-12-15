@@ -171,6 +171,7 @@ where
             let all_entries = index.entries();
             let mut out = Vec::new();
             let mut idx = 0;
+            let mut processed = 0;
             while let Some(entry) = chunk_entries.get(idx) {
                 // Allow a cooperative early-out *within* a chunk: once `should_interrupt` is set
                 // (e.g. by a caller that only needs to know whether *any* change exists, like
@@ -211,7 +212,12 @@ where
                 );
                 idx += 1;
                 if state.skipped_by_entry_flags == skipped_before {
-                    count.fetch_add(1, Ordering::Relaxed);
+                    processed += 1;
+                    // Keep reporting during slow chunks without contending on the counter for each cached stat.
+                    if processed == 32 {
+                        count.fetch_add(processed, Ordering::Relaxed);
+                        processed = 0;
+                    }
                 }
                 if let Some(res) = res {
                     out.push(res);
@@ -221,10 +227,13 @@ where
             if metadata_calls != 0 {
                 symlink_metadata_calls.fetch_add(metadata_calls, Ordering::Relaxed);
             }
-            // Batch cheap skips while keeping progress immediate for filesystem checks.
             let skipped = std::mem::take(&mut state.skipped_by_entry_flags);
-            skipped_by_entry_flags.fetch_add(skipped, Ordering::Relaxed);
-            count.fetch_add(skipped, Ordering::Relaxed);
+            if skipped != 0 {
+                skipped_by_entry_flags.fetch_add(skipped, Ordering::Relaxed);
+            }
+            if processed + skipped != 0 {
+                count.fetch_add(processed + skipped, Ordering::Relaxed);
+            }
             out
         },
         ReduceChange {
