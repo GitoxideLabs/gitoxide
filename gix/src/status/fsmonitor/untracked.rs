@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs::File,
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
@@ -71,7 +71,7 @@ impl super::Refresh {
         {
             return Ok(None);
         }
-        let Some(dirwalk) = options.dirwalk_options.map(gix_dir::walk::Options::from) else {
+        let Some(mut dirwalk) = options.dirwalk_options.map(gix_dir::walk::Options::from) else {
             return Ok(None);
         };
         if git_dir_flags(index, dirwalk, has_pathspec) != Some(cache.dir_flags()) {
@@ -102,15 +102,8 @@ impl super::Refresh {
             gix_trace::debug!("untracked cache has no valid directory listings; scanning directories");
             return Ok(None);
         }
-        let listing = listing(
-            repo,
-            index,
-            cache,
-            &valid_listings,
-            lookup,
-            trust_monitor,
-            dirwalk.allow_untyped_untracked && options.rewrites.is_none(),
-        );
+        dirwalk.allow_untyped_untracked &= options.rewrites.is_none();
+        let listing = listing(repo, index, cache, &valid_listings, lookup, trust_monitor, dirwalk);
         match listing {
             Ok(Some(listing)) => {
                 gix_trace::debug!(
@@ -141,7 +134,7 @@ impl super::Refresh {
 
 pub(super) fn supported_names(index: &gix_index::State, cache: &UntrackedCache) -> bool {
     // shortcut: UNTR does not record filename composition, reuse non-ASCII names once that policy can be validated.
-    index.entries().iter().all(|entry| entry.path(index).is_ascii())
+    index.path_backing().is_ascii()
         && cache
             .directories()
             .iter()
@@ -155,7 +148,7 @@ fn listing<'index>(
     valid_listings: &[bool],
     lookup: Option<&gix_index::AccelerateLookup<'index>>,
     trust_monitor: bool,
-    allow_untyped: bool,
+    dirwalk: gix_dir::walk::Options<'_>,
 ) -> Result<Option<CachedListing>> {
     let stat_options = (!trust_monitor)
         .then(|| {
@@ -196,15 +189,30 @@ fn listing<'index>(
         needed[pos] = valid_listings[pos] || dir.sub_directories().iter().any(|&child| needed[child]);
     }
     let mut out = CachedListing::default();
+    let only_root_files = !trust_monitor
+        && dirwalk.ignore_case
+        && !dirwalk.classify_untracked_bare_repositories
+        && lookup.is_some()
+        && dirs.iter().enumerate().all(|(pos, dir)| {
+            dir.stat().is_some()
+                && !dir.check_only()
+                && if pos == 0 {
+                    dir.untracked_entries().iter().all(|name| !name.ends_with(b"/"))
+                } else {
+                    dir.untracked_entries().is_empty()
+                }
+        });
+    let mut deferred_spelling_checks = Vec::new();
     let mut parents = Vec::new();
     let mut pending = vec![(0, BString::default())];
     while let Some((position, path)) = pending.pop() {
         let dir = &dirs[position];
-        if let Some(lookup) = lookup
-            && let Some(entry) = index.entry_closest_to_directory_or_directory_icase(path.as_bstr(), true, lookup)
-            && entry.path(index).get(..path.len()) != Some(path.as_slice())
-        {
-            bail!(message("cached directory spelling differs from the index"));
+        if let Some(lookup) = lookup {
+            if only_root_files {
+                deferred_spelling_checks.push(path.clone());
+            } else {
+                verify_directory_spelling(index, lookup, path.as_bstr())?;
+            }
         }
         if !needed[position] {
             continue;
@@ -226,7 +234,8 @@ fn listing<'index>(
         } else {
             valid_listings[position]
         };
-        if (!valid || dir.exclude_file_oid().is_some() || stat_options.is_some())
+        // A fresh directory in which Git observed no ignore file still has none.
+        if (!valid || dir.exclude_file_oid().is_some())
             && !validate_ignore(
                 &disk_path()?.join(".gitignore"),
                 dir.exclude_file_oid(),
@@ -245,7 +254,7 @@ fn listing<'index>(
         }
         if !valid
             || dir.check_only()
-            || (!allow_untyped && dir.untracked_entries().iter().any(|name| !name.ends_with(b"/")))
+            || (!dirwalk.allow_untyped_untracked && dir.untracked_entries().iter().any(|name| !name.ends_with(b"/")))
         {
             continue;
         }
@@ -278,10 +287,46 @@ fn listing<'index>(
             },
         );
     }
-    // Only tracked directories need names. A confirmed tracked file prevents collapsing its ancestors.
+    if only_root_files && out.directories.len() == dirs.len() && covers_index_directories(&out, index, &root) {
+        // Status cannot collapse the worktree root. Once the whole cache is validated,
+        // its empty descendants and their tracked entries cannot affect the result.
+        let root = out
+            .directories
+            .get_mut(BStr::new(b""))
+            .expect("a complete cache has a root");
+        root.entries.sort_unstable();
+        root.entries.dedup();
+        if root.entries.windows(2).all(|pair| pair[0].0 != pair[1].0) {
+            root.entries.retain(|(_, kind)| *kind == CachedEntryKind::FileOrSymlink);
+            root.omitted_tracked = true;
+            out.directories.retain(|path, _| path.is_empty());
+            gix_trace::debug!(
+                validated_directories = dirs.len(),
+                "reused complete untracked cache at the root"
+            );
+            return Ok(Some(out));
+        }
+    }
+    if let Some(lookup) = lookup {
+        for path in deferred_spelling_checks {
+            verify_directory_spelling(index, lookup, path.as_bstr())?;
+        }
+    }
+    // Only tracked directories need names. Once a listing has a confirmed tracked file, further
+    // regular entries in that directory cannot change what the walk sees.
     let mut previous = b"".as_slice();
+    let mut parent_with_tracked_file: Option<&[u8]> = None;
     for entry in index.entries() {
         let path = entry.path(index);
+        if !entry.mode.is_submodule()
+            && let Some(parent) = parent_with_tracked_file
+            && let Some(name) = path.strip_prefix(parent)
+            && !name.contains(&b'/')
+            && !name.eq_ignore_ascii_case(b".git")
+        {
+            previous = path.as_ref();
+            continue;
+        }
         let mut end = path.len();
         loop {
             let start = path[..end].rfind_byte(b'/').map_or(0, |position| position + 1);
@@ -310,6 +355,8 @@ fn listing<'index>(
             {
                 if directory {
                     dir.entries.push((name.to_owned(), Kind::Directory.into()));
+                } else {
+                    parent_with_tracked_file = Some(&path[..start]);
                 }
                 dir.omitted_tracked |= trust_monitor || end == path.len();
             }
@@ -369,6 +416,59 @@ fn listing<'index>(
         out.directories.insert(path, dir);
     }
     Ok(Some(out))
+}
+
+fn verify_directory_spelling<'index>(
+    index: &'index gix_index::State,
+    lookup: &gix_index::AccelerateLookup<'index>,
+    path: &BStr,
+) -> Result<()> {
+    if let Some(entry) = index.entry_closest_to_directory_or_directory_icase(path, true, lookup)
+        && entry.path(index).get(..path.len()) != Some(path.as_ref())
+    {
+        bail!(message("cached directory spelling differs from the index"));
+    }
+    Ok(())
+}
+
+fn covers_index_directories(listing: &CachedListing, index: &gix_index::State, root: &Path) -> bool {
+    // A cache with two spellings for one directory cannot establish the case-insensitive walk's topology.
+    let mut folded = HashSet::with_capacity(listing.directories.len());
+    if !listing
+        .directories
+        .keys()
+        .all(|path| folded.insert(path.to_ascii_lowercase()))
+    {
+        return false;
+    }
+    let mut last_parent = None;
+    for entry in index.entries() {
+        if entry.mode.is_submodule()
+            || entry.stage_raw() != 0
+            || entry.flags.intersects(Flags::SKIP_WORKTREE | Flags::INTENT_TO_ADD)
+        {
+            return false;
+        }
+        let (parent, _) = split_path(entry.path(index));
+        if last_parent == Some(parent) {
+            continue;
+        }
+        if !listing.directories.contains_key(parent) {
+            return false;
+        }
+        last_parent = Some(parent);
+    }
+    // The partial-listing contract requires an existing tracked file before it can omit tracked entries.
+    index.entries().first().is_some_and(|entry| {
+        let path = entry.path(index);
+        let (_, name) = split_path(path);
+        component(name)
+            && !name.eq_ignore_ascii_case(b".git")
+            && crate::path::from_bstr(path).is_ok_and(|path| {
+                Metadata::from_path_no_follow(&root.join(path))
+                    .is_ok_and(|metadata| metadata.is_file() || metadata.is_symlink())
+            })
+    })
 }
 
 fn cache_identity(repo: &Repository) -> Result<(PathBuf, BString)> {
