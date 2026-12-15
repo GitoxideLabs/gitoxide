@@ -20,7 +20,7 @@ pub struct Options {
     /// as there are logical cores.
     ///
     /// This applies to loading extensions in parallel to entries if the common EOIE extension is available.
-    /// It also allows to use multiple threads for loading entries if the IEOT extension is present.
+    /// Entries can load in parallel with IEOT, or when a large V2 index has fixed-width entries.
     pub thread_limit: Option<usize>,
     /// The minimum size in bytes to load extensions in their own thread, assuming there is enough `num_threads` available.
     /// If set to 0, for example, extensions will always be read in their own thread if enough threads are available.
@@ -61,8 +61,23 @@ impl State {
             object_hash,
             version,
         );
-        let (entries, ext, data) = match start_of_extensions {
-            Some(offset) if num_threads > 1 => {
+        let uniform_entries = (num_threads > 1 && version == Version::V2 && num_entries >= 131_072)
+            .then(|| {
+                entries::uniform_v2(
+                    post_header_data,
+                    num_entries as usize,
+                    object_hash.len_in_bytes(),
+                    start_of_extensions.and_then(|offset| offset.checked_sub(header::SIZE)),
+                    num_threads,
+                )
+            })
+            .flatten();
+        let (entries, ext, data) = match (uniform_entries, start_of_extensions) {
+            (Some((entries, extensions)), _) => {
+                let (ext, data) = extension::decode::all(extensions, object_hash)?;
+                (entries, ext, data)
+            }
+            (None, Some(offset)) if num_threads > 1 => {
                 let extensions_data = &data[offset..];
                 let index_offsets_table = extension::index_entry_offset_table::find(extensions_data, object_hash);
                 let (entries_res, ext_res) = gix_parallel::threads(|scope| {
@@ -183,7 +198,7 @@ impl State {
                 let (ext, data) = ext_res?;
                 (entries_res?.0, ext, data)
             }
-            None | Some(_) => {
+            (None, _) => {
                 let (entries, data) = entries(
                     post_header_data,
                     path_backing_buffer_size,
