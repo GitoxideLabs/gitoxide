@@ -219,7 +219,9 @@ fn listing<'index>(
             }
             dir.stat().is_some_and(|cached| {
                 !cached.is_racy(index.timestamp(), options)
-                    && Stat::from_fs(&metadata).is_ok_and(|actual| cached.matches(&actual, options))
+                    && Stat::from_fs(&metadata).is_ok_and(|actual| {
+                        normalize_directory_stat(*cached).matches(&normalize_directory_stat(actual), options)
+                    })
             })
         } else {
             valid_listings[position]
@@ -661,7 +663,18 @@ fn split_path(path: &BStr) -> (&BStr, &BStr) {
 
 fn directory_stat(dir: &Path) -> Option<Stat> {
     let metadata = Metadata::from_path_no_follow(dir).ok()?;
-    metadata.is_dir().then(|| Stat::from_fs(&metadata).ok()).flatten()
+    metadata
+        .is_dir()
+        .then(|| Stat::from_fs(&metadata).ok().map(normalize_directory_stat))
+        .flatten()
+}
+
+fn normalize_directory_stat(mut stat: Stat) -> Stat {
+    // Git for Windows records a zero size for directories, even if NTFS reports a nonzero size.
+    if cfg!(windows) {
+        stat.size = 0;
+    }
+    stat
 }
 
 fn ignore_snapshot(

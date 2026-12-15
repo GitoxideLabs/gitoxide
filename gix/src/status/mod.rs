@@ -83,6 +83,7 @@ impl Repository {
     /// Setting it to `true` queries Git's built-in daemon and starts it on demand when supported.
     /// Compatible whole-worktree walks reuse Git's existing untracked cache after validating worktree identity
     /// and ignore rules. Without a usable filesystem monitor checkpoint, status checks directory metadata.
+    /// On Windows, this check ignores directory lengths to match Git for Windows.
     /// Precious-file parsing permits reuse when the ignore patterns have the same meaning as in Git.
     /// `core.untrackedCache=false` removes the cache on writeback. `GIT_DISABLE_UNTRACKED_CACHE` bypasses reuse.
     /// With `core.untrackedCache=true`, compatible full scans can create and repopulate the cache.
