@@ -140,6 +140,7 @@ pub struct FsCache {
     /// checked without reconstructing a disk path for each indexed file.
     paths: SymlinkCheck,
     reader: windows::DirectoryReader,
+    pub(crate) directory_stats: Option<Vec<(BString, Stat)>>,
     /// Cache of direct directory listings, keyed by worktree-relative parent
     /// directory path.
     ///
@@ -165,6 +166,7 @@ impl FsCache {
         FsCache {
             paths: SymlinkCheck::new(worktree.to_owned(), gix_fs::symlink::Junctions::Allow),
             reader: Default::default(),
+            directory_stats: None,
             directories: Default::default(),
         }
     }
@@ -185,7 +187,18 @@ impl FsCache {
             .entry_ref(dir)
             .or_insert_with(|| {
                 let path = gix_path::from_bstr(rela_path).ok()?;
-                let path = self.paths.verified_path(path.as_ref()).ok()?;
+                let path = self
+                    .paths
+                    .verified_path_with(path.as_ref(), |relative, metadata| {
+                        if let Some(stats) = self.directory_stats.as_mut()
+                            && metadata.is_dir()
+                            && let Ok(stat) = Stat::from_fs(&metadata.into())
+                            && let Ok(path) = gix_path::into_bstr(relative)
+                        {
+                            stats.push((gix_path::to_unix_separators_on_windows(path).into_owned(), stat));
+                        }
+                    })
+                    .ok()?;
                 directory_entries(path.parent()?, &mut self.reader)
             })
             .as_mut()?
