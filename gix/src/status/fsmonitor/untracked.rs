@@ -522,21 +522,44 @@ fn validate_complete_cache(
 ) -> bool {
     let timestamp = index.timestamp();
     let live_lookups = std::sync::atomic::AtomicUsize::default();
+    let rechecked_listings = std::sync::atomic::AtomicUsize::default();
     let validate = |position: usize, path: &BStr| {
         let dir = &dirs[position];
         let disk_path = || crate::path::from_bstr(path).ok().map(|path| root.join(path));
         dir.stat().is_some_and(|cached| {
-            !cached.is_racy(timestamp, options)
-                && directory_stats
-                    .and_then(|stats| stats.get(path))
-                    .map(normalize_directory_stat)
-                    .or_else(|| {
-                        if directory_stats.is_some() {
-                            live_lookups.fetch_add(1, Ordering::Relaxed);
-                        }
-                        directory_stat(&disk_path()?)
-                    })
-                    .is_some_and(|actual| normalize_directory_stat(*cached).matches(&actual, options))
+            if cached.is_racy(timestamp, options) {
+                return false;
+            }
+            let actual = directory_stats
+                .and_then(|stats| stats.get(path))
+                .map(normalize_directory_stat)
+                .or_else(|| {
+                    if directory_stats.is_some() {
+                        live_lookups.fetch_add(1, Ordering::Relaxed);
+                    }
+                    directory_stat(&disk_path()?)
+                });
+            actual.is_some_and(|actual| {
+                let cached = normalize_directory_stat(*cached);
+                cached.matches(&actual, options)
+                    || (directory_stats.is_some()
+                        && !path.is_empty()
+                        && cached.ctime == actual.ctime
+                        && cached.mtime < actual.mtime
+                        && !actual.is_racy(timestamp, options)
+                        && rechecked_listings.fetch_add(1, Ordering::Relaxed) < 8
+                        && disk_path().is_some_and(|disk_path| {
+                            recheck_tracked_listing(&disk_path, path, dir, dirs, index).is_some()
+                                && directory_stat(&disk_path) == Some(actual)
+                                && validate_ignore(
+                                    &disk_path.join(".gitignore"),
+                                    dir.exclude_file_oid(),
+                                    hash,
+                                    support_precious,
+                                )
+                                .is_ok_and(|matches| matches)
+                        }))
+            })
         }) && (dir.exclude_file_oid().is_none()
             || disk_path().is_some_and(|disk_path| {
                 validate_ignore(
@@ -592,10 +615,46 @@ fn validate_complete_cache(
     if directory_stats.is_some() {
         gix_trace::debug!(
             live_directory_lookups = live_lookups.load(Ordering::Relaxed),
+            rechecked_listings = rechecked_listings.load(Ordering::Relaxed),
             "validated directory metadata"
         );
     }
     valid
+}
+
+// Windows enumeration used by Git's fscache may return an older mtime than a direct stat.
+// Prove that the listing still contributes no untracked paths before using the complete-cache shortcut.
+fn recheck_tracked_listing(
+    disk_path: &Path,
+    path: &BStr,
+    dir: &Directory,
+    dirs: &[Directory],
+    index: &gix_index::State,
+) -> Option<()> {
+    let mut children = Vec::new();
+    for (position, entry) in std::fs::read_dir(disk_path).ok()?.enumerate() {
+        if position == 256 {
+            return None;
+        }
+        let entry = entry.ok()?;
+        let kind = entry.file_type().ok()?;
+        let name = entry.file_name().into_string().ok()?;
+        let name = name.as_bytes().as_bstr();
+        if !name.is_ascii() || !component(name) || name.eq_ignore_ascii_case(b".git") {
+            return None;
+        }
+        if kind.is_dir() {
+            children.push(name.to_owned());
+        } else if !(kind.is_file() || kind.is_symlink()) || index.entry_by_path(join(path, name).as_bstr()).is_none() {
+            return None;
+        }
+    }
+    children.sort_unstable();
+    children
+        .iter()
+        .map(|name| name.as_bstr())
+        .eq(dir.sub_directories().iter().map(|&position| dirs[position].name()))
+        .then_some(())
 }
 
 // On Windows, enumeration supplies metadata for direct children. Bound the work
