@@ -6,7 +6,7 @@ pub use gix_testtools::Result;
 pub mod odb_fixture;
 #[path = "tools/scenario.rs"]
 mod support;
-use odb_fixture::{Component, Database, OdbFixture, Pack};
+use odb_fixture::{Component, Database, OdbFixture, Pack, write_with_mtime};
 use support::assert_object_once as assert_object;
 
 fn contended_lookup(
@@ -770,18 +770,16 @@ fn retired_multi_index_pack_errors_are_retried_by_all_lookup_kinds() -> Result {
 
     let pack_path = fixture.component_path(Database::Primary, Pack::A, Component::Pack);
     let original = std::fs::read(&pack_path)?;
-    let mtime = filetime::FileTime::from_last_modification_time(&std::fs::metadata(&pack_path)?);
+    let mtime = std::fs::metadata(&pack_path)?.modified()?;
     let mut malformed = original.clone();
     malformed[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
-    std::fs::write(&pack_path, malformed)?;
-    filetime::set_file_mtime(&pack_path, mtime)?;
+    write_with_mtime(&pack_path, &malformed, mtime)?;
     let mut buffer = Vec::new();
     handle
         .try_find(&id, &mut buffer)
         .expect_err("the malformed pack cannot be loaded");
 
-    std::fs::write(&pack_path, original)?;
-    filetime::set_file_mtime(&pack_path, mtime)?;
+    write_with_mtime(&pack_path, &original, mtime)?;
     handle
         .try_find(&id, &mut buffer)
         .expect_err("same-metadata repair keeps the old pack error cached");
@@ -789,7 +787,10 @@ fn retired_multi_index_pack_errors_are_retried_by_all_lookup_kinds() -> Result {
     fixture.write_multi_index(Database::Primary, &[Pack::A, Pack::B])?;
     let multi_index_path = fixture.multi_index_path(Database::Primary);
     let changed = std::fs::metadata(&multi_index_path)?.modified()? + Duration::from_secs(1);
-    filetime::set_file_mtime(&multi_index_path, filetime::FileTime::from_system_time(changed))?;
+    std::fs::File::options()
+        .write(true)
+        .open(&multi_index_path)?
+        .set_modified(changed)?;
 
     let object_waiter = handle.clone();
     let header_waiter = handle.clone();

@@ -1,11 +1,13 @@
 use gix_error::Result;
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, UNIX_EPOCH},
 };
 
 use bstr::BStr;
-use filetime::{FileTime, set_file_mtime};
 use gix_filter::eol::AutoCrlf;
 use gix_index as index;
 use gix_index::{Entry, entry};
@@ -1576,6 +1578,7 @@ fn modified_with_symlinks_disabled() -> gix_testtools::TestResult {
 #[test]
 fn racy_git() -> gix_testtools::TestResult {
     let timestamp = 940040400;
+    let mtime = UNIX_EPOCH + Duration::from_secs(u64::from(timestamp));
     // we need a writable fixture because we have to mess with `mtimes` manually, because touch -d
     // respects the locale so the test wouldn't work depending on the timezone you
     // run your test in.
@@ -1610,10 +1613,10 @@ fn racy_git() -> gix_testtools::TestResult {
     // This case doesn't happen in the realworld (except for file corruption) but
     // makes sure we are actually hitting the right codepath.
     index.entries_mut()[0].stat.mtime.secs = timestamp;
-    set_file_mtime(
-        worktree.join("content"),
-        FileTime::from_unix_time(i64::from(timestamp), 0),
-    )?;
+    std::fs::File::options()
+        .write(true)
+        .open(worktree.join("content"))?
+        .set_modified(mtime)?;
     let mut recorder = Recorder::default();
 
     let count = Arc::new(AtomicUsize::new(0));
@@ -1658,7 +1661,7 @@ fn racy_git() -> gix_testtools::TestResult {
     // Now we also backdate the index timestamp to match the artificially created
     // mtime above this is now a realistic realworld race-condition which should trigger racy git
     // and cause proper output.
-    index.set_timestamp(FileTime::from_unix_time(i64::from(timestamp), 0));
+    index.set_timestamp(mtime.into());
     let mut recorder = Recorder::default();
     let out = index_as_worktree(
         &index,
@@ -2064,9 +2067,7 @@ mod windows {
             Mode::FILE,
             BStr::new("file"),
         );
-        index.set_timestamp(FileTime::from_system_time(
-            std::time::SystemTime::now() + std::time::Duration::from_mins(1),
-        ));
+        index.set_timestamp((std::time::SystemTime::now() + Duration::from_mins(1)).into());
         for executable_bit in [false, true] {
             let options = Options {
                 fs: gix_fs::Capabilities {
@@ -2134,7 +2135,10 @@ mod windows {
     fn fscache_preserves_timestamp_errors_and_early_returns() -> gix_error::TestResult {
         let (worktree, ()) = gix_testtools::scripted_fixture_read_only_with_post("fscache.sh", 3, |fixture| {
             if let gix_testtools::FixtureState::Uninitialized(path) = fixture {
-                set_file_mtime(path.join("file"), FileTime::from_unix_time(-1, 0))?;
+                std::fs::File::options()
+                    .write(true)
+                    .open(path.join("file"))?
+                    .set_modified(UNIX_EPOCH - Duration::from_secs(1))?;
             }
             Ok(())
         })?;

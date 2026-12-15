@@ -126,14 +126,11 @@ impl File {
                 }
             }
 
-            (
-                data,
-                filetime::FileTime::from_last_modification_time(
-                    &file
-                        .metadata()
-                        .or_raise(|| message("An IO error occurred while opening the index"))?,
-                ),
-            )
+            let mtime = file
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .or_raise(|| message("An IO error occurred while opening the index"))?;
+            (data, mtime.into())
         };
 
         let (state, checksum) = State::from_bytes(&data, mtime, object_hash, options)?;

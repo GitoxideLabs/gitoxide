@@ -120,9 +120,13 @@ fn directory_entries(worktree: &Path, rel_dir: &BStr) -> Option<DirectoryEntries
 mod tests {
     use super::*;
     use gix_error::TestResult;
-    use std::os::windows::{
-        ffi::OsStringExt,
-        fs::{FileTimesExt, symlink_dir, symlink_file},
+    use std::{
+        io::Write,
+        os::windows::{
+            ffi::OsStringExt,
+            fs::{FileTimesExt, symlink_dir, symlink_file},
+        },
+        time::{Duration, UNIX_EPOCH},
     };
 
     fn fixture() -> TestResult<PathBuf> {
@@ -134,17 +138,15 @@ mod tests {
                     .open(path.join("file"))?
                     .set_times(
                         std::fs::FileTimes::new()
-                            .set_created(std::time::UNIX_EPOCH + std::time::Duration::new(1_600_000_000, 765_432_100)),
+                            .set_created(UNIX_EPOCH + Duration::new(1_600_000_000, 765_432_100))
+                            .set_modified(UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_700)),
                     )?;
-                filetime::set_file_mtime(
-                    path.join("file"),
-                    filetime::FileTime::from_unix_time(1_700_000_000, 123_456_700),
-                )?;
-                std::fs::write(path.join("before-epoch"), b"old")?;
-                filetime::set_file_mtime(path.join("before-epoch"), filetime::FileTime::from_unix_time(-1, 0))?;
-                std::fs::File::create(path.join("before-epoch-created"))?.set_times(
-                    std::fs::FileTimes::new().set_created(std::time::UNIX_EPOCH - std::time::Duration::from_secs(1)),
-                )?;
+                let mut before_epoch = std::fs::File::create(path.join("before-epoch"))?;
+                before_epoch.write_all(b"old")?;
+                before_epoch.set_modified(UNIX_EPOCH - Duration::from_secs(1))?;
+                drop(before_epoch);
+                std::fs::File::create(path.join("before-epoch-created"))?
+                    .set_times(std::fs::FileTimes::new().set_created(UNIX_EPOCH - Duration::from_secs(1)))?;
                 // Mark the empty file sparse before extending it, avoiding a 4-GiB allocation.
                 // Windows fixture generation never creates archives of this logical size.
                 let sparse_path = path.join("sparse");
