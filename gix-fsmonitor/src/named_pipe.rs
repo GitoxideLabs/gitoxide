@@ -7,8 +7,9 @@ use std::{
     io::{self, Read, Write},
     os::windows::{
         ffi::OsStrExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
     },
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -18,7 +19,8 @@ use windows_sys::Win32::{
         INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, OPEN_EXISTING, ReadFile, WriteFile,
+        CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, OPEN_EXISTING, ReadFile,
+        SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
     },
     System::{
         IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
@@ -299,6 +301,7 @@ impl Stream {
         // SAFETY: The name is terminated and live; the handle is not inherited. Overlapped mode
         // permits cancellation of reads/writes. Opening a busy local pipe returns immediately;
         // callers retain their existing retry policy rather than waiting here with WaitNamedPipeW.
+        // The protocol needs identification only, so the server cannot act on the client's behalf.
         let handle = unsafe {
             CreateFileW(
                 name.as_ptr(),
@@ -306,7 +309,7 @@ impl Stream {
                 0,
                 std::ptr::null(),
                 OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED,
+                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                 std::ptr::null_mut(),
             )
         };
@@ -322,6 +325,10 @@ impl Stream {
     pub(crate) fn set_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         self.deadline = deadline(timeout)?;
         Ok(())
+    }
+
+    pub(crate) fn is_owned_by_current_user(&self, endpoint: &Path) -> io::Result<bool> {
+        gix_sec::identity::is_handle_owned_by_current_user(self.operation.file.as_handle(), endpoint)
     }
 
     #[cfg(feature = "server")]

@@ -2104,6 +2104,7 @@ dependencies = [
  "gix-packetline",
  "gix-parallel",
  "gix-path",
+ "gix-sec",
  "gix-testtools",
  "gix-trace",
  "gix-utils",

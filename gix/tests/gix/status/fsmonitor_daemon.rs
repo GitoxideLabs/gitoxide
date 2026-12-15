@@ -37,6 +37,55 @@ fn move_into_deep_directory(root: &Path) -> TestResult<PathBuf> {
 }
 
 #[test]
+#[cfg(all(windows, feature = "fsmonitor-server"))]
+fn windows_status_discovers_an_unconfigured_named_pipe() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = gix_testtools::scripted_fixture_writable("make_status_fsmonitor.sh")?;
+    let root = fixture.path();
+    gix_testtools::git(root, "config --unset core.fsmonitor")?;
+    let repo = gix::open_opts(root, gix::open::Options::isolated())?;
+    let full_scan = ["dir/a", "directory", "dirty", "reported", "unreported", "untracked"];
+    assert_eq!(paths(&repo, false)?, full_scan, "an absent pipe leaves status usable");
+
+    let server = gix::fsmonitor::server::spawn(repo.fsmonitor_server_context()?, Default::default())?;
+    assert_eq!(paths(&repo, true)?, full_scan, "discovery checks the initial baseline");
+    let index = repo.open_index()?;
+    assert!(
+        matches!(index.fs_monitor().map(gix::index::extension::FsMonitor::token),
+            Some(gix::index::extension::fs_monitor::Token::V2 { token }) if token.starts_with(b"gix:")),
+        "discovery saves the running daemon's checkpoint"
+    );
+    let monitor = index.fs_monitor().expect("discovery wrote a checkpoint");
+    let valid = monitor
+        .valid_entries(index.entries().len())
+        .expect("checkpoint matches the index");
+    assert!(
+        valid.iter().any(|valid| *valid),
+        "the baseline records clean entries: {valid:?}"
+    );
+    for options in [
+        gix::open::Options::isolated().config_overrides(["core.fsmonitor=false"]),
+        gix::open::Options::isolated().with_enforced_trust(gix_sec::Trust::Reduced),
+    ] {
+        let repo = gix::open_opts(root, options)?;
+        assert_eq!(paths(&repo, true)?, full_scan, "status takes the full scan path");
+        assert!(
+            repo.open_index()?.fs_monitor().is_none(),
+            "a disabled or untrusted repository does not save the daemon's checkpoint"
+        );
+    }
+    server.shutdown()?;
+    std::fs::write(root.join("dir/b"), "changed after stopping the daemon\n")?;
+    assert!(
+        paths(&repo, false)?.iter().any(|path| path == "dir/b"),
+        "status checks files after shutdown"
+    );
+    Ok(())
+}
+
+#[test]
 #[cfg(any(target_os = "macos", windows))]
 fn git_daemon_starts_in_deep_repositories_and_observes_changes_after_writeback() -> TestResult {
     if gix_testtools::run_in_isolated_process()? {

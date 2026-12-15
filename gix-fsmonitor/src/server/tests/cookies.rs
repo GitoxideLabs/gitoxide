@@ -225,6 +225,11 @@ fn paths(response: &[u8]) -> &[u8] {
 #[test]
 fn cookie_queries_ingest_the_complete_batch_and_its_queued_tail() -> TestResult {
     let fixture = Fixture::new(true)?;
+    #[cfg(windows)]
+    let initial =
+        client::daemon::query_running_owned(fixture.server.endpoint(), b"".as_bstr(), || Ok(Default::default()))?
+            .expect("the current user's idle pipe accepts discovery");
+    #[cfg(not(windows))]
     let initial = fixture.query(b"")?;
     assert_eq!(
         paths(&initial),
