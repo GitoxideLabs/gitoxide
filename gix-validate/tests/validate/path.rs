@@ -8,6 +8,31 @@ fn component_is_windows_device() {
     }
 }
 
+#[test]
+fn windows_path_without_drive() {
+    use gix_validate::path::is_valid_windows_path_without_drive;
+
+    for path in ["", "/", r"\repos\.\team@[archive]\..\.git", "repo dir//sub/"] {
+        assert!(
+            is_valid_windows_path_without_drive(path.into()),
+            "{path:?} is a valid Windows filesystem path"
+        );
+    }
+    for path in [
+        r"\repos\AUX.txt\repo",
+        "repo./sub",
+        "repo /sub",
+        "repo:stream",
+        "repo?",
+        "repo\0",
+    ] {
+        assert!(
+            !is_valid_windows_path_without_drive(path.into()),
+            "{path:?} is not a valid Windows filesystem path"
+        );
+    }
+}
+
 mod component {
     use gix_validate::path::component;
 

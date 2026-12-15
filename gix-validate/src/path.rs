@@ -145,6 +145,17 @@ pub fn component(
     Ok(input)
 }
 
+/// Check Windows path syntax after any drive prefix has been stripped.
+///
+/// Both kinds of separator, relative components, and `.git` are allowed: unlike [`component()`],
+/// this checks a filesystem path, not a tree entry. Device names and illegal characters are rejected,
+/// as with Git's default `core.protectNTFS` behavior on Windows.
+pub fn is_valid_windows_path_without_drive(input: &BStr) -> bool {
+    input
+        .split(|b| matches!(*b, b'/' | b'\\'))
+        .all(|part| matches!(part, b"." | b"..") || check_win_devices_and_illegal_characters(part.as_bstr()).is_none())
+}
+
 /// Return `true` if the path component at `input` looks like a Windows device, like `CON`
 /// or `LPT1` (case-insensitively).
 ///
