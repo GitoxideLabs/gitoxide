@@ -115,13 +115,18 @@ pub(super) fn refresh<'a>(
     let mut changed = discard_untracked && index.untracked().is_some();
     if !enabled {
         gix_trace::debug!("filesystem monitor disabled");
+        // Status on Windows cannot discover another caller's daemon when the key is unset.
+        // Leave its checkpoint in place if this scan has no other updates to write.
+        let has_unused_daemon_checkpoint = cfg!(windows)
+            && repo.config.resolved.string_implicit(Core::FS_MONITOR).is_none()
+            && previous.and_then(daemon::checkpoint).is_some();
         return Ok(Some(Refresh {
             token: None,
             valid: (0..index.entries().len()).map(|_| AtomicBool::new(false)).collect(),
             untracked,
             use_untracked: false,
             fresh_untracked: false,
-            changed: AtomicBool::new(changed || index.fs_monitor().is_some()),
+            changed: AtomicBool::new(changed || (previous.is_some() && !has_unused_daemon_checkpoint)),
         }));
     }
 
