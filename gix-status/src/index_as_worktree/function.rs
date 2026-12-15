@@ -14,7 +14,7 @@ use gix_object::FindExt;
 use gix_parallel::{Reduce, in_parallel_if};
 
 #[cfg(windows)]
-use crate::fscache::FsCache;
+use crate::fscache::{CachedMetadata, FsCache};
 use crate::index_as_worktree::types::ConflictIndexEntry;
 use crate::{
     AtomicU64, EntryError, SymlinkCheck,
@@ -431,36 +431,31 @@ impl<'index> State<'_, 'index> {
         Find: gix_object::Find,
     {
         let failure = |operation| EntryError::at(self.worktree, rela_path, Some(entry_index), operation);
-        let relative = gix_path::from_byte_slice(rela_path).or_raise_typed(|| failure("decode index path"))?;
-        let worktree_path = match self.path_stack.verified_path(relative) {
-            Ok(path) => path,
-            Err(err) if crate::stack::is_symlink_step_error(&err) => return Ok(Some(Change::Removed.into())),
-            Err(err) if gix_fs::io_err::is_not_found(err.kind(), err.raw_os_error()) => {
-                return Ok(Some(Change::Removed.into()));
-            }
-            Err(err) => return Err(err.and_raise_typed(failure("access worktree path"))),
-        };
-
         // Acquire metadata. On Windows we consult the cached metadata first and
         // only fall back to a syscall on miss; on other platforms per-file
         // `lstat` is already fast, so we just do the syscall directly.
         #[cfg(windows)]
         let cached = self.fscache.as_mut().and_then(|c| c.get(rela_path));
+        #[cfg(windows)]
+        let cached = cached.map(WorktreeMetadata::Cached);
         #[cfg(not(windows))]
-        let cached: Option<&gix_index::fs::Metadata> = None;
+        let cached = None;
         let live;
-        let metadata = if let Some(cached) = cached {
-            cached
+        let (metadata, verified_path) = if let Some(cached) = cached {
+            (cached, None)
         } else {
+            let Some(path) = verified_worktree_path(&mut self.path_stack, rela_path, failure)? else {
+                return Ok(Some(Change::Removed.into()));
+            };
             self.symlink_metadata_calls += 1;
-            live = match gix_index::fs::Metadata::from_path_no_follow(worktree_path) {
+            live = match gix_index::fs::Metadata::from_path_no_follow(path) {
                 Ok(md) => md,
                 Err(err) if gix_fs::io_err::is_not_found(err.kind(), err.raw_os_error()) => {
                     return Ok(Some(Change::Removed.into()));
                 }
                 Err(err) => return Err(err.and_raise_typed(failure("read worktree metadata"))),
             };
-            &live
+            (WorktreeMetadata::Live(&live), Some(path))
         };
 
         // Handle directory: index entries are normally only for files/symlinks.
@@ -468,9 +463,25 @@ impl<'index> State<'_, 'index> {
         // The only exception here are submodules which are part of the index despite being directories.
         let is_dir = metadata.is_dir();
         #[cfg(windows)]
-        let is_dir = is_dir || (metadata.is_symlink() && gix_fs::symlink::is_directory_junction(worktree_path));
+        let (is_dir, verified_path) = if !is_dir && metadata.is_symlink() {
+            let path = match verified_path {
+                Some(path) => path,
+                None => match verified_worktree_path(&mut self.path_stack, rela_path, failure)? {
+                    Some(path) => path,
+                    None => return Ok(Some(Change::Removed.into())),
+                },
+            };
+            (gix_fs::symlink::is_directory_junction(path), Some(path))
+        } else {
+            (is_dir, verified_path)
+        };
         if is_dir {
             if entry.mode.is_submodule() {
+                if verified_path.is_none()
+                    && verified_worktree_path(&mut self.path_stack, rela_path, failure)?.is_none()
+                {
+                    return Ok(Some(Change::Removed.into()));
+                }
                 let status = submodule
                     .status(entry, rela_path)
                     .or_raise_typed(|| failure("determine submodule status"))?;
@@ -484,14 +495,12 @@ impl<'index> State<'_, 'index> {
             return Ok(Some(EntryStatus::IntentToAdd));
         }
 
-        let new_stat = gix_index::entry::Stat::from_fs(metadata)
+        let new_stat = metadata
+            .stat()
             .or_raise(|| message("The clock was off when reading file metadata"))
             .or_raise_typed(|| failure("read worktree timestamp"))?;
 
-        let mode_change =
-            entry
-                .mode
-                .change_to_match_fs(metadata, self.options.fs.symlink, self.options.fs.executable_bit);
+        let mode_change = metadata.mode_change(entry.mode, &self.options.fs);
         let executable_bit_changed = match mode_change {
             Some(gix_index::entry::mode::Change::Type { new_mode }) => {
                 return Ok(Some(
@@ -529,6 +538,13 @@ impl<'index> State<'_, 'index> {
             }
         }
 
+        let worktree_path = match verified_path {
+            Some(path) => path,
+            None => match verified_worktree_path(&mut self.path_stack, rela_path, failure)? {
+                Some(path) => path,
+                None => return Ok(Some(Change::Removed.into())),
+            },
+        };
         self.buf.clear();
         self.buf2.clear();
         let file_size_bytes = if cfg!(windows) && metadata.is_symlink() {
@@ -580,6 +596,65 @@ impl<'index> State<'_, 'index> {
         } else {
             self.entries_to_update.fetch_add(1, Ordering::Relaxed);
             Ok(Some(EntryStatus::NeedsUpdate(new_stat)))
+        }
+    }
+}
+
+enum WorktreeMetadata<'a> {
+    Live(&'a gix_index::fs::Metadata),
+    #[cfg(windows)]
+    Cached(&'a CachedMetadata),
+}
+
+impl WorktreeMetadata<'_> {
+    fn is_dir(&self) -> bool {
+        match self {
+            Self::Live(metadata) => metadata.is_dir(),
+            #[cfg(windows)]
+            Self::Cached(metadata) => metadata.file_type.is_dir(),
+        }
+    }
+
+    fn is_symlink(&self) -> bool {
+        match self {
+            Self::Live(metadata) => metadata.is_symlink(),
+            #[cfg(windows)]
+            Self::Cached(metadata) => metadata.file_type.is_symlink(),
+        }
+    }
+
+    fn len(&self) -> u64 {
+        match self {
+            Self::Live(metadata) => metadata.len(),
+            #[cfg(windows)]
+            Self::Cached(metadata) => metadata.size,
+        }
+    }
+
+    fn stat(&self) -> std::result::Result<gix_index::entry::Stat, std::time::SystemTimeError> {
+        match self {
+            Self::Live(metadata) => gix_index::entry::Stat::from_fs(metadata),
+            #[cfg(windows)]
+            Self::Cached(metadata) => Ok(metadata.stat()),
+        }
+    }
+
+    fn mode_change(
+        &self,
+        mode: gix_index::entry::Mode,
+        caps: &gix_fs::Capabilities,
+    ) -> Option<gix_index::entry::mode::Change> {
+        match self {
+            Self::Live(metadata) => mode.change_to_match_fs(metadata, caps.symlink, caps.executable_bit),
+            #[cfg(windows)]
+            Self::Cached(metadata) => mode.change_to_match_fs_with_values(
+                metadata.file_type.is_file(),
+                metadata.file_type.is_dir(),
+                metadata.file_type.is_symlink(),
+                false,
+                caps.symlink,
+                caps.executable_bit,
+            ),
         }
     }
 }
@@ -810,5 +885,19 @@ impl Conflict {
                 seen,
             )
         })
+    }
+}
+
+fn verified_worktree_path<'a>(
+    stack: &'a mut SymlinkCheck,
+    rela_path: &BStr,
+    failure: impl Fn(&'static str) -> EntryError,
+) -> ExnResult<Option<&'a Path>, EntryError> {
+    let relative = gix_path::from_byte_slice(rela_path).or_raise_typed(|| failure("decode index path"))?;
+    match stack.verified_path(relative) {
+        Ok(_) => Ok(Some(stack.inner.current())),
+        Err(err) if crate::stack::is_symlink_step_error(&err) => Ok(None),
+        Err(err) if gix_fs::io_err::is_not_found(err.kind(), err.raw_os_error()) => Ok(None),
+        Err(err) => Err(err.and_raise_typed(failure("access worktree path"))),
     }
 }
