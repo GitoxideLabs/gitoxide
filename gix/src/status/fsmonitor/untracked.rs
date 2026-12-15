@@ -84,6 +84,16 @@ pub(in crate::status) fn can_reuse_tracked_directory_stats(
 }
 
 impl super::Refresh {
+    pub(in crate::status) fn cache_for_listing<'a>(
+        refresh: Option<&'a Self>,
+        index: &'a gix_index::State,
+    ) -> Option<&'a UntrackedCache> {
+        match refresh {
+            Some(refresh) => refresh.untracked.as_ref(),
+            None => index.untracked(),
+        }
+    }
+
     #[expect(clippy::too_many_arguments)]
     pub(in crate::status) fn cached_listing<'index>(
         refresh: Option<&mut Self>,
@@ -96,10 +106,7 @@ impl super::Refresh {
         directory_stats: Option<&gix_status::DirectoryStats>,
     ) -> Result<Option<Box<dyn DirectoryCache + Sync>>> {
         let _span = gix_trace::detail!("gix::status::fsmonitor::cached_listing");
-        let Some(cache) = (match refresh.as_deref() {
-            Some(refresh) => refresh.untracked.as_ref(),
-            None => index.untracked(),
-        }) else {
+        let Some(cache) = Self::cache_for_listing(refresh.as_deref(), index) else {
             return Ok(None);
         };
         if repo
@@ -756,8 +763,8 @@ fn validate_ignore(
     Ok(!support_precious || gix_ignore::parse(&bytes, true).eq(gix_ignore::parse(&bytes, false)))
 }
 
-/// Collect Git-compatible listings from a complete directory walk.
-pub(in crate::status) struct Builder {
+/// Collect Git-compatible listings from directories read during a walk.
+pub(in crate::status) struct Builder<'index> {
     root: PathBuf,
     identifier: BString,
     info_exclude: PathBuf,
@@ -767,6 +774,8 @@ pub(in crate::status) struct Builder {
     object_hash: gix_hash::Kind,
     support_precious: bool,
     flags: u32,
+    create: bool,
+    previous: Option<&'index UntrackedCache>,
     directories: BTreeMap<BString, ObservedDirectory>,
 }
 
@@ -774,18 +783,24 @@ struct ObservedDirectory {
     stat: Option<Stat>,
     ignore: Option<OidStat>,
     untracked: Vec<BString>,
+    children: Vec<BString>,
 }
 
-impl Builder {
+impl<'index> Builder<'index> {
     pub(in crate::status) fn new(
         repo: &Repository,
         index: &gix_index::State,
         options: crate::status::index_worktree::Options,
         has_pathspec: bool,
+        allow_create: bool,
+        previous: Option<&'index UntrackedCache>,
     ) -> Option<Self> {
         let config = &repo.config.resolved;
         let trusted = repo.filter_config_section();
-        if config.boolean_filter(Core::UNTRACKED_CACHE, trusted).ok() != Some(Some(true))
+        let configured = config.boolean_filter(Core::UNTRACKED_CACHE, trusted).ok().flatten();
+        let create = allow_create && configured == Some(true);
+        if configured == Some(false)
+            || !create && previous.is_none()
             || config
                 .boolean_filter(gitoxide::Core::DISABLE_UNTRACKED_CACHE, trusted)
                 .ok()
@@ -821,6 +836,15 @@ impl Builder {
             Some(path) => ignore_snapshot(path, object_hash, support_precious, true)?,
             None => None,
         };
+        let previous = previous.filter(|cache| {
+            cache.identifier().split(|byte| *byte == 0).next() == Some(&identifier[..identifier.len() - 1])
+                && cache.exclude_filename_per_dir() == ".gitignore"
+                && cache.info_exclude().map(OidStat::id) == info_snapshot.as_ref().map(OidStat::id)
+                && cache.excludes_file().map(OidStat::id) == global_snapshot.as_ref().map(OidStat::id)
+        });
+        if !create && previous.is_none() {
+            return None;
+        }
         Some(Self {
             root,
             identifier,
@@ -831,12 +855,20 @@ impl Builder {
             object_hash,
             support_precious,
             flags,
+            create,
+            previous,
             directories: BTreeMap::new(),
         })
     }
 
-    pub(in crate::status) fn finish(self, walk: &gix_dir::walk::Outcome) -> Option<UntrackedCache> {
-        if walk.read_dir_errors != 0 || walk.cached_dir_listings != 0 {
+    pub(in crate::status) fn finish(
+        mut self,
+        walk: &gix_dir::walk::Outcome,
+        index: &gix_index::State,
+    ) -> Option<UntrackedCache> {
+        let repair = walk.cached_dir_listings != 0;
+        let can_write = if repair { self.previous.is_some() } else { self.create };
+        if self.directories.is_empty() || walk.read_dir_errors != 0 || !can_write {
             return None;
         }
         if ignore_snapshot(&self.info_exclude, self.object_hash, self.support_precious, true)? != self.info_snapshot
@@ -850,25 +882,16 @@ impl Builder {
             return None;
         }
 
-        let mut observed: Vec<_> = self.directories.into_iter().collect();
+        if repair {
+            return self.finish_repair(index);
+        }
+        let mut observed: Vec<_> = std::mem::take(&mut self.directories).into_iter().collect();
         observed.sort_unstable_by(|(left, _), (right, _)| left.split_str(b"/").cmp(right.split_str(b"/")));
         let mut offsets = BTreeMap::<BString, usize>::new();
         let mut directories = Vec::<Directory>::with_capacity(observed.len());
         for (path, mut directory) in observed {
-            let disk_path = self.root.join(gix_path::from_bstr(path.as_bstr()).ok()?);
-            if ignore_snapshot(
-                &disk_path.join(".gitignore"),
-                self.object_hash,
-                self.support_precious,
-                false,
-            )? != directory.ignore
-            {
-                return None;
-            }
-            if directory.stat != directory_stat(&disk_path) {
+            if !self.listing_is_current(path.as_bstr(), &directory)? || directory.stat.is_none() {
                 directory.stat = None;
-            }
-            if directory.stat.is_none() {
                 directory.untracked.clear();
             } else {
                 directory.untracked.sort_unstable();
@@ -898,9 +921,73 @@ impl Builder {
             )
         })
     }
+
+    fn listing_is_current(&self, path: &BStr, directory: &ObservedDirectory) -> Option<bool> {
+        let disk_path = self.root.join(gix_path::from_bstr(path).ok()?);
+        if ignore_snapshot(
+            &disk_path.join(".gitignore"),
+            self.object_hash,
+            self.support_precious,
+            false,
+        )? != directory.ignore
+        {
+            return None;
+        }
+        Some(directory_stat(&disk_path) == directory.stat)
+    }
+
+    fn finish_repair(mut self, index: &gix_index::State) -> Option<UntrackedCache> {
+        let previous = self.previous?;
+        let old_dirs = previous.directories();
+        let mut updates = Vec::new();
+        for (path, mut observed) in std::mem::take(&mut self.directories) {
+            let Some(stat) = observed.stat else { continue };
+            let Some(position) = directory_position(old_dirs, path.as_bstr()) else {
+                continue;
+            };
+            let old = &old_dirs[position];
+            observed.children.sort_unstable();
+            // Keep the original topology. An opaque or renamed subtree needs a complete walk to rebuild it.
+            if old.exclude_file_oid() != observed.ignore.as_ref().map(OidStat::id)
+                || !old
+                    .sub_directories()
+                    .iter()
+                    .map(|&child| old_dirs[child].name())
+                    .eq(observed.children.iter().map(|name| name.as_bstr()))
+            {
+                continue;
+            }
+            observed.untracked.sort_unstable();
+            if (old.stat() != Some(&stat) || old.check_only() || old.untracked_entries() != observed.untracked)
+                && self.listing_is_current(path.as_bstr(), &observed)?
+            {
+                updates.push((position, stat, observed.untracked));
+            }
+        }
+        if updates.is_empty() {
+            return None;
+        }
+        let mut retained = previous.clone();
+        // The write advances the index timestamp. Only newly read directories can keep racy stats.
+        retained.invalidate_racy(index.timestamp());
+        let mut directories = retained.directories().to_vec();
+        for (position, stat, untracked) in updates {
+            let directory = &mut directories[position];
+            directory.stat = Some(stat);
+            directory.untracked_entries = untracked;
+            directory.check_only = false;
+        }
+        Some(UntrackedCache::new(
+            retained.identifier().to_owned(),
+            retained.info_exclude().cloned(),
+            retained.excludes_file().cloned(),
+            retained.dir_flags(),
+            directories,
+        ))
+    }
 }
 
-impl Delegate for Builder {
+impl Delegate for Builder<'_> {
     fn should_interrupt(&self) -> bool {
         false
     }
@@ -908,23 +995,30 @@ impl Delegate for Builder {
     fn can_recurse(&mut self, entry: EntryRef<'_>, recurse: bool) -> bool {
         let path = entry.rela_path.as_ref();
         let (parent, name) = split_path(path);
-        if name.eq_ignore_ascii_case(b".git") || path.is_empty() && !recurse {
-            return recurse;
-        }
-        if !path.is_empty() {
-            let Some(parent) = self.directories.get_mut(parent) else {
-                return recurse;
-            };
+        if !path.is_empty()
+            && !name.eq_ignore_ascii_case(b".git")
+            && let Some(parent) = self.directories.get_mut(parent)
+        {
             // shortcut: leave parents of collapsed or opaque subtrees uncached, until their check-only listings can be recorded.
-            if !recurse
-                || entry.disk_kind != Some(Kind::Directory)
-                || !(entry.status == Status::Tracked && entry.index_kind == Some(Kind::Directory) || self.flags == 0)
-                || !component(name)
-                || !name.is_ascii()
-            {
+            if recurse && can_record_directory(&entry, name, self.flags) {
+                if self.previous.is_some() {
+                    parent.children.push(name.to_owned());
+                }
+            } else {
                 parent.stat = None;
-                return recurse;
             }
+        }
+        recurse
+    }
+
+    fn will_read_directory(&mut self, entry: EntryRef<'_>) {
+        let path = entry.rela_path.as_ref();
+        let (parent, name) = split_path(path);
+        if !path.is_empty()
+            && (!can_record_directory(&entry, name, self.flags)
+                || self.previous.is_none() && !self.directories.contains_key(parent))
+        {
+            return;
         }
         let snapshot = gix_path::from_bstr(path).ok().and_then(|path| {
             let dir = self.root.join(path);
@@ -939,12 +1033,12 @@ impl Delegate for Builder {
                     stat: Some(stat),
                     ignore,
                     untracked: Vec::new(),
+                    children: Vec::new(),
                 },
             );
         } else if let Some(parent) = self.directories.get_mut(parent) {
             parent.stat = None;
         }
-        recurse
     }
 
     fn emit(&mut self, entry: EntryRef<'_>, _collapsed_directory_status: Option<Status>) -> Action {
@@ -960,6 +1054,26 @@ impl Delegate for Builder {
         }
         std::ops::ControlFlow::Continue(())
     }
+}
+
+fn can_record_directory(entry: &EntryRef<'_>, name: &BStr, flags: u32) -> bool {
+    entry.disk_kind == Some(Kind::Directory)
+        && (entry.status == Status::Tracked && entry.index_kind == Some(Kind::Directory) || flags == 0)
+        && component(name)
+        && name.is_ascii()
+}
+
+fn directory_position(dirs: &[Directory], path: &BStr) -> Option<usize> {
+    if path.is_empty() {
+        return (!dirs.is_empty()).then_some(0);
+    }
+    path.split_str(b"/").try_fold(0, |parent, name| {
+        let children = dirs.get(parent)?.sub_directories();
+        let index = children
+            .binary_search_by(|&child| dirs[child].name().cmp(name.as_bstr()))
+            .ok()?;
+        Some(children[index])
+    })
 }
 
 fn split_path(path: &BStr) -> (&BStr, &BStr) {

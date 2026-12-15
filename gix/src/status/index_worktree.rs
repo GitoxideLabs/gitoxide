@@ -236,8 +236,19 @@ impl Repository {
                 )
             }
         });
-        let mut untracked = if collect_untracked_cache && cached_listing.is_none() {
-            super::fsmonitor::untracked::Builder::new(self, index, options, has_pathspec)
+        let previous = (cached_listing.is_some() || reuse_tracked_directory_stats)
+            .then_some(fsmonitor.as_ref())
+            .filter(|refresh| refresh.is_none_or(|refresh| refresh.status().is_none()))
+            .and_then(|refresh| super::fsmonitor::Refresh::cache_for_listing(refresh, index));
+        let mut untracked = if collect_untracked_cache && (cached_listing.is_none() || previous.is_some()) {
+            super::fsmonitor::untracked::Builder::new(
+                self,
+                index,
+                options,
+                has_pathspec,
+                cached_listing.is_none(),
+                previous,
+            )
         } else {
             None
         };
@@ -306,7 +317,7 @@ impl Repository {
                 cached_dir_listings = walk.cached_dir_listings,
                 "status directory walk finished"
             );
-            if let Some(cache) = untracked.and_then(|builder| builder.finish(walk)) {
+            if let Some(cache) = untracked.and_then(|builder| builder.finish(walk, index)) {
                 super::fsmonitor::Refresh::set_untracked(&mut fsmonitor, cache);
             }
         }
