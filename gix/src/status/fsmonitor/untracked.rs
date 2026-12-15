@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs::File,
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
@@ -55,6 +55,7 @@ impl super::Refresh {
         lookup: Option<&gix_index::AccelerateLookup<'index>>,
         options: crate::status::index_worktree::Options,
         has_pathspec: bool,
+        fscache: bool,
     ) -> Result<Option<CachedListing>> {
         let _span = gix_trace::detail!("gix::status::fsmonitor::cached_listing");
         let Some(cache) = (match refresh.as_deref() {
@@ -103,7 +104,17 @@ impl super::Refresh {
             return Ok(None);
         }
         dirwalk.allow_untyped_untracked &= options.rewrites.is_none();
-        let listing = listing(repo, index, cache, &valid_listings, lookup, trust_monitor, dirwalk);
+        let listing = listing(
+            repo,
+            index,
+            cache,
+            &valid_listings,
+            lookup,
+            trust_monitor,
+            dirwalk,
+            fscache,
+            options.thread_limit,
+        );
         match listing {
             Ok(Some(listing)) => {
                 gix_trace::debug!(
@@ -141,6 +152,7 @@ pub(super) fn supported_names(index: &gix_index::State, cache: &UntrackedCache) 
             .all(|dir| dir.name().is_ascii() && dir.untracked_entries().iter().all(|name| name.is_ascii()))
 }
 
+#[expect(clippy::too_many_arguments)]
 fn listing<'index>(
     repo: &Repository,
     index: &'index gix_index::State,
@@ -149,6 +161,8 @@ fn listing<'index>(
     lookup: Option<&gix_index::AccelerateLookup<'index>>,
     trust_monitor: bool,
     dirwalk: gix_dir::walk::Options<'_>,
+    fscache: bool,
+    thread_limit: Option<usize>,
 ) -> Result<Option<CachedListing>> {
     let stat_options = (!trust_monitor)
         .then(|| {
@@ -202,6 +216,27 @@ fn listing<'index>(
                     dir.untracked_entries().is_empty()
                 }
         });
+    let all_directories_valid = cfg!(windows)
+        && only_root_files
+        && dirs.len() >= 1024
+        && stat_options.is_some_and(|options| {
+            let threads = gix_parallel::num_threads(thread_limit).min(8);
+            threads > 1
+                && validate_complete_cache(
+                    &root,
+                    dirs,
+                    index,
+                    options,
+                    repo.object_hash(),
+                    support_precious,
+                    threads,
+                )
+        });
+    let root_metadata = if fscache && only_root_files && !all_directories_valid {
+        root_directory_metadata(&root, dirs[0].sub_directories().len())
+    } else {
+        None
+    };
     let mut deferred_spelling_checks = Vec::new();
     let mut parents = Vec::new();
     let mut pending = vec![(0, BString::default())];
@@ -218,16 +253,26 @@ fn listing<'index>(
             continue;
         }
         let disk_path = || crate::path::from_bstr(&path).map(|path| root.join(path));
-        let valid = if let Some(options) = stat_options {
-            let Ok(metadata) = Metadata::from_path_no_follow(&disk_path()?) else {
-                continue;
-            };
+        let valid = if all_directories_valid {
+            true
+        } else if let Some(options) = stat_options {
+            let live;
+            let metadata =
+                if let Some(metadata) = root_metadata.as_ref().and_then(|metadata| metadata.get(path.as_bstr())) {
+                    metadata
+                } else {
+                    let Ok(metadata) = Metadata::from_path_no_follow(&disk_path()?) else {
+                        continue;
+                    };
+                    live = metadata;
+                    &live
+                };
             if !metadata.is_dir() {
                 continue;
             }
             dir.stat().is_some_and(|cached| {
                 !cached.is_racy(index.timestamp(), options)
-                    && Stat::from_fs(&metadata).is_ok_and(|actual| {
+                    && Stat::from_fs(metadata).is_ok_and(|actual| {
                         normalize_directory_stat(*cached).matches(&normalize_directory_stat(actual), options)
                     })
             })
@@ -235,7 +280,8 @@ fn listing<'index>(
             valid_listings[position]
         };
         // A fresh directory in which Git observed no ignore file still has none.
-        if (!valid || dir.exclude_file_oid().is_some())
+        if !all_directories_valid
+            && (!valid || dir.exclude_file_oid().is_some())
             && !validate_ignore(
                 &disk_path()?.join(".gitignore"),
                 dir.exclude_file_oid(),
@@ -416,6 +462,112 @@ fn listing<'index>(
         out.directories.insert(path, dir);
     }
     Ok(Some(out))
+}
+
+/// Validate disjoint subtrees concurrently, reading each parent before its children.
+/// A stale directory or an incompatible ignore file leaves validation to the regular walk.
+fn validate_complete_cache(
+    root: &Path,
+    dirs: &[Directory],
+    index: &gix_index::State,
+    options: gix_index::entry::stat::Options,
+    hash: gix_hash::Kind,
+    support_precious: bool,
+    threads: usize,
+) -> bool {
+    let timestamp = index.timestamp();
+    let validate = |position: usize, path: &BStr| {
+        let dir = &dirs[position];
+        let Ok(path) = crate::path::from_bstr(path) else {
+            return false;
+        };
+        let disk_path = root.join(path);
+        dir.stat().is_some_and(|cached| {
+            !cached.is_racy(timestamp, options)
+                && directory_stat(&disk_path)
+                    .is_some_and(|actual| normalize_directory_stat(*cached).matches(&actual, options))
+        }) && (dir.exclude_file_oid().is_none()
+            || validate_ignore(
+                &disk_path.join(".gitignore"),
+                dir.exclude_file_oid(),
+                hash,
+                support_precious,
+            )
+            .is_ok_and(|matches| matches))
+    };
+    let children = |position: usize, path: BString| {
+        dirs[position].sub_directories().iter().map(move |&child| {
+            let name = dirs[child].name();
+            component(name).then(|| (child, join(path.as_bstr(), name))).ok_or(())
+        })
+    };
+    // A few subtrees per worker give the scheduler work even when most of the
+    // directories are under just one of the worktree's top-level directories.
+    let mut frontier = VecDeque::from([(0, BString::default())]);
+    while frontier.len() < threads * 8 {
+        let Some((position, path)) = frontier.pop_front() else {
+            return true;
+        };
+        if !validate(position, path.as_bstr()) {
+            return false;
+        }
+        for child in children(position, path) {
+            let Ok(child) = child else { return false };
+            frontier.push_back(child);
+        }
+    }
+    gix_parallel::in_parallel_with_slice(
+        frontier.make_contiguous(),
+        Some(threads),
+        |_| Vec::new(),
+        |subtree, pending, _, stopped, _| {
+            pending.push(std::mem::take(subtree));
+            while let Some((position, path)) = pending.pop() {
+                if stopped() || !validate(position, path.as_bstr()) {
+                    return Err(());
+                }
+                for child in children(position, path) {
+                    pending.push(child?);
+                }
+            }
+            Ok(())
+        },
+        || Some(std::time::Duration::from_secs(1)),
+        |_| (),
+    )
+    .is_ok()
+}
+
+// On Windows, enumeration supplies metadata for direct children. Bound the work
+// if the root also contains many files omitted from the untracked cache.
+#[cfg(windows)]
+fn root_directory_metadata(root: &Path, subdirectories: usize) -> Option<HashMap<BString, Metadata>> {
+    if subdirectories < 32 {
+        return None;
+    }
+    let _span = gix_trace::detail!("stat_root");
+    let Ok(entries) = root.read_dir() else {
+        return None;
+    };
+    let mut out = HashMap::with_capacity(subdirectories);
+    for entry in entries.take(subdirectories.saturating_mul(2)).flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && let Ok(name) = entry.file_name().into_string()
+            && let Ok(metadata) = entry.metadata()
+        {
+            out.insert(name.into(), Metadata::from(metadata));
+        }
+    }
+    gix_trace::debug!(
+        directories = out.len(),
+        "reused metadata from one worktree-root enumeration"
+    );
+    Some(out)
+}
+
+#[cfg(not(windows))]
+fn root_directory_metadata(_root: &Path, _subdirectories: usize) -> Option<HashMap<BString, Metadata>> {
+    None
 }
 
 fn verify_directory_spelling<'index>(
