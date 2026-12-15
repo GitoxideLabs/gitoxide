@@ -22,6 +22,27 @@ fn windows_drive_prefix() {
     }
 }
 
+#[test]
+fn valid_windows_drive_paths() {
+    for path in [
+        "C:",
+        "C:/repos/team@[archive]/repo.git",
+        r"C:\repos\repo.git",
+        "😀:repo",
+    ] {
+        assert!(
+            gix_path::is_valid_windows_drive_path(path.into()),
+            "{path:?} is a drive path"
+        );
+    }
+    for path in ["repo", "host:repo", "[::1]:repo", "a:b@[::1]:repo", "C:repo?"] {
+        assert!(
+            !gix_path::is_valid_windows_drive_path(path.into()),
+            "{path:?} is not a valid drive path"
+        );
+    }
+}
+
 mod is_absolute {
     #[test]
     fn absolute_linux_path_is_true() {

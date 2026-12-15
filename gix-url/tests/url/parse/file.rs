@@ -209,6 +209,28 @@ mod windows {
     }
 
     #[test]
+    fn drive_paths_with_bracketed_directory_names_stay_local() -> gix_testtools::TestResult {
+        for path in [
+            "C:/repos/team@[archive]/repo.git",
+            r"C:\repos\team@[archive]\repo.git",
+            "C:repos/team@[archive]/repo.git",
+        ] {
+            let bare = url_alternate(Scheme::File, None, None, None, path.as_bytes());
+            assert_url_roundtrip(path, bare.clone())?;
+            let file_url = assert_url(
+                &format!("file://{path}"),
+                url(Scheme::File, None, None, None, path.as_bytes()),
+            )?;
+            assert_eq!(
+                gix_url::Url::from_parts(Scheme::File, None, None, None, None, file_url.path, true)?,
+                bare,
+                "the local transport must be able to reparse the file URL's path"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn file_path_with_backslashes_without_protocol() -> gix_testtools::TestResult {
         Ok(assert_url_roundtrip(
             r"x:\path\to\git",

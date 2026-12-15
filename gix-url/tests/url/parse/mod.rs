@@ -82,6 +82,33 @@ fn url_alternate<'a, 'b>(
 mod file;
 mod invalid;
 mod remote_helper;
+mod scp {
+    use gix_url::Scheme;
+
+    #[test]
+    fn bracketed_host_without_a_separator_needs_a_path() -> gix_testtools::TestResult {
+        //   `git fetch-pack --diag-url 'foo:bar@[baz]'` fails with "no path specified".
+        let err = gix_url::parse("foo:bar@[baz]").expect_err("Git rejects this target");
+        assert_eq!(
+            err.to_string(),
+            "SCP-like target does not specify a path to a repository, input=\"foo:bar@[baz]\""
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bracketed_host_search_respects_local_paths() -> gix_testtools::TestResult {
+        // A slash before the first colon selects a local path, whatever follows (`a/b:user@[::1]:repo`
+        // and `./a:b@[::1]:repo` are paths for Git), and so does a bracket without any colon after it.
+        for input in ["a/b:user@[::1]:repo", "./a:b@[::1]:repo", "./user@[::1]", "[::1]"] {
+            let url = gix_url::parse(input)?;
+            assert_eq!(url.scheme, Scheme::File, "{input}");
+            assert_eq!(url.host, None, "{input}");
+            assert_eq!(url.path, input, "{input}");
+        }
+        Ok(())
+    }
+}
 mod ssh;
 
 mod radicle {

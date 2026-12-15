@@ -62,9 +62,18 @@ pub(crate) fn find_scheme(input: &BStr) -> InputScheme {
     let Some(first_colon) = input.find_byte(b':') else {
         return InputScheme::Local;
     };
-    // Only a leading `[` or an `@[` before the first colon can open a bracketed host.
-    // Brackets elsewhere must not hide the host/path separator.
-    let user_bracket = input[..first_colon].find("@[").map(|at| at + 1);
+    // Git's `url_is_local_not_ssh()` makes this decision before looking for the SCP separator.
+    // A slash after the first colon is not enough by itself: `a:b/c@[::1]:repo` is still SSH.
+    // A leading `::` is an empty helper name and must not be mistaken for a virtual drive named `:`.
+    if input[..first_colon].contains(&b'/')
+        || (cfg!(windows) && first_colon != 0 && gix_path::is_valid_windows_drive_path(input))
+    {
+        return InputScheme::Local;
+    }
+
+    // Like Git's `host_end()`, the first `@[` or a leading `[` opens a bracketed host, and the separator
+    // is the first colon after its closing bracket. Brackets elsewhere do not hide the separator.
+    let user_bracket = input.find("@[").map(|at| at + 1);
     let host_end = user_bracket
         .or_else(|| input.starts_with(b"[").then_some(0))
         .and_then(|start| input[start..].find_byte(b']').map(|end| start + end + 1));
@@ -73,14 +82,9 @@ pub(crate) fn find_scheme(input: &BStr) -> InputScheme {
         None => Some(first_colon),
     };
 
-    // A slash before the colon lets users select a local path that contains a `:`.
-    let explicitly_local = input[..colon.unwrap_or(first_colon)].contains(&b'/');
-    let has_drive = cfg!(windows)
-        && gix_path::windows_drive_prefix(input).is_some_and(|prefix| Some(prefix.len()) == colon.map(|pos| pos + 1));
-
     // A user-qualified bracketed host without a separator is an incomplete SCP target,
     // but an unqualified bracketed literal without one still defaults to a local path.
-    if !explicitly_local && !has_drive && (colon.is_some() || user_bracket.is_some()) {
+    if colon.is_some() || user_bracket.is_some() {
         InputScheme::Scp { colon }
     } else {
         InputScheme::Local
@@ -221,6 +225,11 @@ pub(crate) fn scp(input: &BStr, colon: Option<usize>) -> Result<crate::Url> {
     let url = crate::simple_url::ParsedUrl::parse(&url_string).or_raise(|| {
         validation(format!("{} can not be parsed as valid URL", UrlKind::Scp.as_str())).with_input(input.as_bytes())
     })?;
+    if url.port.is_some() {
+        // A slash in malformed bracketed input can make the URL parser interpret part of the host as a port.
+        // SCP-like form cannot serialize a port separately, so don't return a URL with an unserializable relative path.
+        bail!(validation("SCP-like target cannot specify a port").with_input(input.as_bytes()));
+    }
 
     // For SCP-like SSH URLs, strip leading '/' from paths starting with '/~'
     // e.g., "user@host:/~repo" -> path is "~repo", not "/~repo"
