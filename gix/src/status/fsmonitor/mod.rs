@@ -82,7 +82,7 @@ pub(super) fn refresh<'a>(
         .resolved
         .string_implicit_filter(Core::FS_MONITOR, repo.filter_config_section());
     let previous = index.fs_monitor().map(gix_index::extension::FsMonitor::token);
-    let discovered = if cfg!(unix)
+    let discovered = if cfg!(any(unix, windows))
         && configured.is_none()
         && repo.git_dir_trust() == gix_sec::Trust::Full
         && repo.config.resolved.string_implicit(Core::FS_MONITOR).is_none()
@@ -115,8 +115,7 @@ pub(super) fn refresh<'a>(
     let mut changed = discard_untracked && index.untracked().is_some();
     if !enabled {
         gix_trace::debug!("filesystem monitor disabled");
-        // Status on Windows cannot discover another caller's daemon when the key is unset.
-        // Leave its checkpoint in place if this scan has no other updates to write.
+        // Retain an unused Windows daemon checkpoint if there are no other updates to write.
         let has_unused_daemon_checkpoint = cfg!(windows)
             && repo.config.resolved.string_implicit(Core::FS_MONITOR).is_none()
             && previous.and_then(daemon::checkpoint).is_some();
