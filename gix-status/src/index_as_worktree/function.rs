@@ -431,16 +431,6 @@ impl<'index> State<'_, 'index> {
         Find: gix_object::Find,
     {
         let failure = |operation| EntryError::at(self.worktree, rela_path, Some(entry_index), operation);
-        let relative = gix_path::from_byte_slice(rela_path).or_raise_typed(|| failure("decode index path"))?;
-        let worktree_path = match self.path_stack.verified_path(relative) {
-            Ok(path) => path,
-            Err(err) if crate::stack::is_symlink_step_error(&err) => return Ok(Some(Change::Removed.into())),
-            Err(err) if gix_fs::io_err::is_not_found(err.kind(), err.raw_os_error()) => {
-                return Ok(Some(Change::Removed.into()));
-            }
-            Err(err) => return Err(err.and_raise_typed(failure("access worktree path"))),
-        };
-
         // Acquire metadata. On Windows we consult the cached metadata first and
         // only fall back to a syscall on miss; on other platforms per-file
         // `lstat` is already fast, so we just do the syscall directly.
@@ -449,18 +439,21 @@ impl<'index> State<'_, 'index> {
         #[cfg(not(windows))]
         let cached: Option<&gix_index::fs::Metadata> = None;
         let live;
-        let metadata = if let Some(cached) = cached {
-            cached
+        let (metadata, verified_path) = if let Some(cached) = cached {
+            (cached, None)
         } else {
+            let Some(path) = verified_worktree_path(&mut self.path_stack, rela_path, &failure)? else {
+                return Ok(Some(Change::Removed.into()));
+            };
             self.symlink_metadata_calls += 1;
-            live = match gix_index::fs::Metadata::from_path_no_follow(worktree_path) {
+            live = match gix_index::fs::Metadata::from_path_no_follow(path) {
                 Ok(md) => md,
                 Err(err) if gix_fs::io_err::is_not_found(err.kind(), err.raw_os_error()) => {
                     return Ok(Some(Change::Removed.into()));
                 }
                 Err(err) => return Err(err.and_raise_typed(failure("read worktree metadata"))),
             };
-            &live
+            (&live, Some(path))
         };
 
         // Handle directory: index entries are normally only for files/symlinks.
@@ -468,9 +461,24 @@ impl<'index> State<'_, 'index> {
         // The only exception here are submodules which are part of the index despite being directories.
         let is_dir = metadata.is_dir();
         #[cfg(windows)]
-        let is_dir = is_dir || (metadata.is_symlink() && gix_fs::symlink::is_directory_junction(worktree_path));
+        let (is_dir, verified_path) = if !is_dir && metadata.is_symlink() {
+            let path = match verified_path {
+                Some(path) => path,
+                None => match verified_worktree_path(&mut self.path_stack, rela_path, &failure)? {
+                    Some(path) => path,
+                    None => return Ok(Some(Change::Removed.into())),
+                },
+            };
+            (gix_fs::symlink::is_directory_junction(path), Some(path))
+        } else {
+            (is_dir, verified_path)
+        };
         if is_dir {
             if entry.mode.is_submodule() {
+                if verified_path.is_none() && verified_worktree_path(&mut self.path_stack, rela_path, &failure)?.is_none()
+                {
+                    return Ok(Some(Change::Removed.into()));
+                }
                 let status = submodule
                     .status(entry, rela_path)
                     .or_raise_typed(|| failure("determine submodule status"))?;
@@ -529,6 +537,13 @@ impl<'index> State<'_, 'index> {
             }
         }
 
+        let worktree_path = match verified_path {
+            Some(path) => path,
+            None => match verified_worktree_path(&mut self.path_stack, rela_path, &failure)? {
+                Some(path) => path,
+                None => return Ok(Some(Change::Removed.into())),
+            },
+        };
         self.buf.clear();
         self.buf2.clear();
         let file_size_bytes = if cfg!(windows) && metadata.is_symlink() {
@@ -810,5 +825,19 @@ impl Conflict {
                 seen,
             )
         })
+    }
+}
+
+fn verified_worktree_path<'a>(
+    stack: &'a mut SymlinkCheck,
+    rela_path: &BStr,
+    failure: impl Fn(&'static str) -> EntryError,
+) -> ExnResult<Option<&'a Path>, EntryError> {
+    let relative = gix_path::from_byte_slice(rela_path).or_raise_typed(|| failure("decode index path"))?;
+    match stack.verified_path(relative) {
+        Ok(_) => Ok(Some(stack.inner.current())),
+        Err(err) if crate::stack::is_symlink_step_error(&err) => Ok(None),
+        Err(err) if gix_fs::io_err::is_not_found(err.kind(), err.raw_os_error()) => Ok(None),
+        Err(err) => Err(err.and_raise_typed(failure("access worktree path"))),
     }
 }

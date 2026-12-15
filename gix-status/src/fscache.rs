@@ -17,9 +17,11 @@
 //! from the previous custom 64-KiB batching; equivalent performance is not
 //! assumed. This cache has no invalidation and is intended only for status.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use bstr::{BStr, BString, ByteSlice};
+
+use crate::SymlinkCheck;
 
 /// Metadata for one enumerated directory, keyed by direct filename.
 type DirectoryEntries = hashbrown::HashMap<BString, gix_index::fs::Metadata>;
@@ -32,14 +34,9 @@ type DirectoryEntries = hashbrown::HashMap<BString, gix_index::fs::Metadata>;
 /// live `lstat` for every tracked file in directories that have already been
 /// enumerated.
 pub struct FsCache {
-    /// Absolute worktree root used to turn repository-relative directory keys
-    /// into filesystem paths for Windows directory enumeration.
-    ///
-    /// The cache never changes this root and never stores absolute paths as
-    /// keys. Keeping the root separate lets lookups operate on Git-style
-    /// forward-slashed paths while `directory_entries()` performs the
-    /// platform-specific conversion at the boundary.
-    worktree: PathBuf,
+    /// Verify parents before their first enumeration. Cached names can then be
+    /// checked without reconstructing a disk path for each indexed file.
+    paths: SymlinkCheck,
     /// Cache of direct directory listings, keyed by worktree-relative parent
     /// directory path.
     ///
@@ -63,7 +60,7 @@ impl FsCache {
     /// Create an empty cache rooted at `worktree`.
     pub fn new(worktree: &Path) -> Self {
         FsCache {
-            worktree: worktree.to_owned(),
+            paths: SymlinkCheck::new(worktree.to_owned(), gix_fs::symlink::Junctions::Allow),
             directories: Default::default(),
         }
     }
@@ -82,7 +79,11 @@ impl FsCache {
 
         self.directories
             .entry_ref(dir)
-            .or_insert_with(|| directory_entries(&self.worktree, dir))
+            .or_insert_with(|| {
+                let path = gix_path::from_bstr(rela_path).ok()?;
+                let path = self.paths.verified_path(path.as_ref()).ok()?;
+                directory_entries(path.parent()?)
+            })
             .as_ref()?
             .get(filename)
     }
@@ -90,17 +91,13 @@ impl FsCache {
 
 /// Read direct entries, retaining usable results even if individual entries fail.
 /// Missing names always fall through to live metadata in the status worker.
-fn directory_entries(worktree: &Path, rel_dir: &BStr) -> Option<DirectoryEntries> {
-    let dir = if rel_dir.is_empty() {
-        worktree.to_owned()
-    } else {
-        worktree.join(gix_path::from_bstr(rel_dir).ok()?)
-    };
+fn directory_entries(dir: &Path) -> Option<DirectoryEntries> {
     let mut entries = DirectoryEntries::default();
     for entry in std::fs::read_dir(dir).ok()? {
         let Ok(entry) = entry else { continue };
-        let filename = entry.file_name();
-        let Some(filename) = filename.to_str() else { continue };
+        let Ok(filename) = entry.file_name().into_string() else {
+            continue;
+        };
         // On Windows this reuses the directory-enumeration result, without a
         // per-entry metadata syscall, and does not follow symlinks or junctions.
         let Ok(metadata) = entry.metadata() else { continue };
@@ -111,7 +108,7 @@ fn directory_entries(worktree: &Path, rel_dir: &BStr) -> Option<DirectoryEntries
         if gix_index::entry::Stat::from_fs(&metadata).is_err() {
             continue;
         }
-        entries.insert(filename.as_bytes().into(), metadata);
+        entries.insert(filename.into(), metadata);
     }
     Some(entries)
 }
@@ -128,6 +125,7 @@ mod tests {
         },
         time::{Duration, UNIX_EPOCH},
     };
+    use std::path::PathBuf;
 
     fn fixture() -> TestResult<PathBuf> {
         let (path, ()) = gix_testtools::scripted_fixture_read_only_with_post("fscache.sh", 2, |fixture| {
@@ -188,7 +186,7 @@ mod tests {
     }
 
     fn assert_matches_live(cache: &mut FsCache, name: &str) -> TestResult {
-        let live = gix_index::fs::Metadata::from_path_no_follow(&cache.worktree.join(name))?;
+        let live = gix_index::fs::Metadata::from_path_no_follow(&cache.paths.inner.root().join(name))?;
         let cached = cache.get(name.as_bytes().as_bstr()).expect("fixture entry is cached");
         assert_eq!(
             cached.is_file(),
@@ -271,7 +269,7 @@ mod tests {
                 cache.get(name.as_bytes().as_bstr()).is_none(),
                 "pre-epoch timestamps must fall back, not saturate to zero: {name}"
             );
-            let live = gix_index::fs::Metadata::from_path_no_follow(&cache.worktree.join(name))?;
+            let live = gix_index::fs::Metadata::from_path_no_follow(&cache.paths.inner.root().join(name))?;
             let err = gix_index::entry::Stat::from_fs(&live).expect_err("pre-epoch timestamps remain errors");
             assert_eq!(
                 err.duration(),
@@ -352,6 +350,17 @@ mod tests {
             "failed enumeration must still allow successful live metadata"
         );
         Ok(())
+    }
+
+    #[test]
+    fn refuse_to_enumerate_through_a_junction() -> TestResult {
+        let worktree = fixture()?;
+        let mut cache = FsCache::new(&worktree);
+        assert!(
+            cache.get(b"junction/file".as_bstr()).is_none(),
+            "a cache lookup must not follow a directory junction"
+        );
+        assert_matches_live(&mut cache, "directory/file")
     }
 
     #[test]
