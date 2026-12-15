@@ -6,7 +6,7 @@
 #![cfg_attr(all(doc, feature = "document-features"), feature(doc_cfg))]
 #![deny(unsafe_code, missing_docs)]
 
-use std::{ops::Range, path::PathBuf};
+use std::{ops::Range, path::PathBuf, sync::OnceLock};
 
 use bstr::{BStr, ByteSlice};
 use filetime::FileTime;
@@ -84,27 +84,30 @@ pub type PathStorage = Vec<u8>;
 /// The type to use and store paths to all entries, as reference
 pub type PathStorageRef = [u8];
 
-struct DirEntry<'a> {
-    /// The first entry in the directory
-    entry: &'a Entry,
+struct DirEntry {
+    /// The position of the first entry in the directory.
+    entry: usize,
     /// One past the last byte of the directory in the path-backing
     dir_end: usize,
 }
 
-impl DirEntry<'_> {
+impl DirEntry {
     fn path<'a>(&self, state: &'a State) -> &'a BStr {
-        let range = self.entry.path.start..self.dir_end;
+        let range = state.entries[self.entry].path.start..self.dir_end;
         state.path_backing[range].as_bstr()
     }
 }
 
 /// A backing store for accelerating lookups of entries in a case-sensitive and case-insensitive manner.
 pub struct AccelerateLookup<'a> {
-    /// The entries themselves, hashed by their full icase path.
-    /// Icase-clashes are handled in order of occurrence and are all available for iteration.
-    icase_entries: hashbrown::HashTable<&'a Entry>,
-    /// Each hash in this table corresponds to a directory containing one or more entries.
-    icase_dirs: hashbrown::HashTable<DirEntry<'a>>,
+    index: &'a State,
+    icase_entries: OnceLock<hashbrown::HashTable<usize>>,
+    icase_dirs: OnceLock<DirectoryLookup>,
+}
+
+struct DirectoryLookup {
+    root_entries: hashbrown::HashTable<usize>,
+    dirs: hashbrown::HashTable<DirEntry>,
 }
 
 /// An in-memory cache of a fully parsed git index file.
