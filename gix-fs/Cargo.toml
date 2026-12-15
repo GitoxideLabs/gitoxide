@@ -54,7 +54,7 @@ libc = { version = "0.2.186" }
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1.11"
-windows-sys = { version = "0.61.1", features = ["Win32_Storage_FileSystem", "Win32_System_SystemServices"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Storage_FileSystem", "Win32_System_SystemServices"] }
 
 [dev-dependencies]
 gix-fs = { path = ".", features = ["unstable"] }

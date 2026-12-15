@@ -31,7 +31,7 @@ gix-utils = { version = "^0.5.3", path = "../gix-utils" }
 bstr = { version = "1.12.0", default-features = false, features = ["std", "unicode"] }
 
 [target.'cfg(windows)'.dependencies]
-dunce = "1.0.3"
+dunce = "1.0.5"
 
 [dev-dependencies]
 insta = "1.46.3"
