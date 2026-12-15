@@ -190,17 +190,52 @@ impl Repository {
             // Rebuild invalidated listings during the walk that establishes the new checkpoint.
             monitor.prepare_untracked_writeback();
         }
-        let cached_listing = super::fsmonitor::Refresh::cached_listing(
-            fsmonitor.as_mut(),
-            self,
-            index,
-            accelerate_lookup.as_ref(),
-            options,
-            pathspec.search.patterns().len() != 0,
-            fscache,
-        )?;
+        let has_pathspec = pathspec.search.patterns().len() != 0;
+        #[cfg(feature = "parallel")]
+        let reuse_tracked_directory_stats = cfg!(windows)
+            && fscache
+            && fsmonitor.is_none()
+            && accelerate_lookup.is_some()
+            && super::fsmonitor::untracked::can_reuse_tracked_directory_stats(index, options, has_pathspec)
+            && self.config.resolved.boolean_filter(
+                config::tree::gitoxide::Core::DISABLE_UNTRACKED_CACHE,
+                self.filter_config_section(),
+            )? != Some(true);
+        #[cfg(not(feature = "parallel"))]
+        let reuse_tracked_directory_stats = false;
+        let cached_listing = if reuse_tracked_directory_stats {
+            None
+        } else {
+            super::fsmonitor::Refresh::cached_listing(
+                fsmonitor.as_mut(),
+                self,
+                index,
+                accelerate_lookup.as_ref(),
+                options,
+                has_pathspec,
+                fscache,
+                None,
+            )?
+        };
+        #[cfg(feature = "parallel")]
+        let mut prepare_cached_listing = reuse_tracked_directory_stats.then(|| {
+            let repo = self.clone();
+            let lookup = accelerate_lookup.as_ref();
+            move |stats: &gix_status::DirectoryStats| {
+                super::fsmonitor::Refresh::cached_listing(
+                    None,
+                    &repo,
+                    index,
+                    lookup,
+                    options,
+                    has_pathspec,
+                    fscache,
+                    Some(stats),
+                )
+            }
+        });
         let mut untracked = if collect_untracked_cache && cached_listing.is_none() {
-            super::fsmonitor::untracked::Builder::new(self, index, options, pathspec.search.patterns().len() != 0)
+            super::fsmonitor::untracked::Builder::new(self, index, options, has_pathspec)
         } else {
             None
         };
@@ -224,7 +259,7 @@ impl Repository {
             .worktree_filter
             .set_fail_on_clean_filter_error(true);
 
-        let out = gix_status::index_as_worktree_with_renames(
+        let out = gix_status::index_as_worktree_with_renames::index_as_worktree_with_dirwalk_preparation(
             index,
             workdir,
             delegate,
@@ -258,6 +293,10 @@ impl Repository {
                 rewrites: options.rewrites,
                 rewrites_tracked_only: options.rewrites_tracked_only,
             },
+            #[cfg(feature = "parallel")]
+            prepare_cached_listing.as_mut().map(|prepare| prepare as &mut _),
+            #[cfg(not(feature = "parallel"))]
+            None,
         )?;
         if let Some(walk) = &out.dirwalk {
             gix_trace::debug!(

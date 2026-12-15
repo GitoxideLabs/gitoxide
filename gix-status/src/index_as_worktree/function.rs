@@ -66,6 +66,39 @@ pub fn index_as_worktree<'index, T, U, Find>(
     submodule: impl SubmoduleStatus<Output = U> + Send + Clone,
     objects: Find,
     progress: &mut dyn gix_utils::progress::Progress,
+    ctx: Context<'_>,
+    should_interrupt: impl Fn() -> bool + Sync,
+    options: Options,
+) -> Result<Outcome>
+where
+    T: Send,
+    U: Send,
+    Find: gix_object::Find + Send + Clone,
+{
+    index_as_worktree_inner(
+        index,
+        worktree,
+        collector,
+        compare,
+        submodule,
+        objects,
+        progress,
+        ctx,
+        should_interrupt,
+        options,
+        None,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn index_as_worktree_inner<'index, T, U, Find>(
+    index: &'index gix_index::State,
+    worktree: &Path,
+    collector: &mut impl VisitEntry<'index, ContentChange = T, SubmoduleStatus = U>,
+    compare: impl CompareBlobs<Output = T> + Send + Clone,
+    submodule: impl SubmoduleStatus<Output = U> + Send + Clone,
+    objects: Find,
+    progress: &mut dyn gix_utils::progress::Progress,
     Context {
         pathspec,
         stack,
@@ -74,6 +107,9 @@ pub fn index_as_worktree<'index, T, U, Find>(
     }: Context<'_>,
     should_interrupt: impl Fn() -> bool + Sync,
     options: Options,
+    #[cfg_attr(not(windows), allow(unused_variables))] directory_stats: Option<
+        &gix_parallel::Mutable<crate::DirectoryStats>,
+    >,
 ) -> Result<Outcome>
 where
     T: Send,
@@ -138,7 +174,11 @@ where
                     options,
                     fsmonitor,
                     #[cfg(windows)]
-                    fscache: options.fscache.then(|| FsCache::new(worktree)),
+                    fscache: options.fscache.then(|| {
+                        let mut cache = FsCache::new(worktree);
+                        cache.directory_stats = directory_stats.map(|_| Vec::new());
+                        cache
+                    }),
 
                     skipped_by_pathspec,
                     skipped_by_entry_flags: 0,
@@ -233,6 +273,19 @@ where
             }
             if processed + skipped != 0 {
                 count.fetch_add(processed + skipped, Ordering::Relaxed);
+            }
+            #[cfg(windows)]
+            if let Some(directory_stats) = directory_stats
+                && let Some(observed) = state.fscache.as_mut().and_then(|cache| cache.directory_stats.as_mut())
+                && !observed.is_empty()
+            {
+                let mut stats = gix_parallel::lock(directory_stats);
+                for (path, stat) in observed.drain(..) {
+                    let previous = stats.0.entry(path).or_insert(Some(stat));
+                    if *previous != Some(stat) {
+                        *previous = None;
+                    }
+                }
             }
             out
         },

@@ -47,7 +47,41 @@ fn git_dir_flags(index: &gix_index::State, options: gix_dir::walk::Options<'_>, 
         })
 }
 
+const MIN_DIRS_FOR_PARALLEL_VALIDATION: usize = 1024;
+
+fn has_only_root_untracked_files(dirs: &[Directory]) -> bool {
+    dirs.iter().enumerate().all(|(pos, dir)| {
+        dir.stat().is_some()
+            && !dir.check_only()
+            && if pos == 0 {
+                dir.untracked_entries().iter().all(|name| !name.ends_with(b"/"))
+            } else {
+                dir.untracked_entries().is_empty()
+            }
+    })
+}
+
+#[cfg(feature = "parallel")]
+pub(in crate::status) fn can_reuse_tracked_directory_stats(
+    index: &gix_index::State,
+    options: crate::status::index_worktree::Options,
+    has_pathspec: bool,
+) -> bool {
+    let Some(dirwalk) = options.dirwalk_options.map(gix_dir::walk::Options::from) else {
+        return false;
+    };
+    dirwalk.ignore_case
+        && !dirwalk.classify_untracked_bare_repositories
+        && index.untracked().is_some_and(|cache| {
+            cache.directories().len() >= MIN_DIRS_FOR_PARALLEL_VALIDATION
+                && git_dir_flags(index, dirwalk, has_pathspec) == Some(cache.dir_flags())
+                && has_only_root_untracked_files(cache.directories())
+                && supported_names(index, cache)
+        })
+}
+
 impl super::Refresh {
+    #[expect(clippy::too_many_arguments)]
     pub(in crate::status) fn cached_listing<'index>(
         refresh: Option<&mut Self>,
         repo: &Repository,
@@ -56,6 +90,7 @@ impl super::Refresh {
         options: crate::status::index_worktree::Options,
         has_pathspec: bool,
         fscache: bool,
+        directory_stats: Option<&gix_status::DirectoryStats>,
     ) -> Result<Option<CachedListing>> {
         let _span = gix_trace::detail!("gix::status::fsmonitor::cached_listing");
         let Some(cache) = (match refresh.as_deref() {
@@ -114,6 +149,7 @@ impl super::Refresh {
             dirwalk,
             fscache,
             options.thread_limit,
+            directory_stats,
         );
         match listing {
             Ok(Some(listing)) => {
@@ -163,6 +199,7 @@ fn listing<'index>(
     dirwalk: gix_dir::walk::Options<'_>,
     fscache: bool,
     thread_limit: Option<usize>,
+    directory_stats: Option<&gix_status::DirectoryStats>,
 ) -> Result<Option<CachedListing>> {
     let stat_options = (!trust_monitor)
         .then(|| {
@@ -207,18 +244,10 @@ fn listing<'index>(
         && dirwalk.ignore_case
         && !dirwalk.classify_untracked_bare_repositories
         && lookup.is_some()
-        && dirs.iter().enumerate().all(|(pos, dir)| {
-            dir.stat().is_some()
-                && !dir.check_only()
-                && if pos == 0 {
-                    dir.untracked_entries().iter().all(|name| !name.ends_with(b"/"))
-                } else {
-                    dir.untracked_entries().is_empty()
-                }
-        });
+        && has_only_root_untracked_files(dirs);
     let all_directories_valid = cfg!(windows)
         && only_root_files
-        && dirs.len() >= 1024
+        && dirs.len() >= MIN_DIRS_FOR_PARALLEL_VALIDATION
         && stat_options.is_some_and(|options| {
             let threads = gix_parallel::num_threads(thread_limit).min(8);
             threads > 1
@@ -230,9 +259,10 @@ fn listing<'index>(
                     repo.object_hash(),
                     support_precious,
                     threads,
+                    directory_stats,
                 )
         });
-    let root_metadata = if fscache && only_root_files && !all_directories_valid {
+    let root_metadata = if fscache && only_root_files && !all_directories_valid && directory_stats.is_none() {
         root_directory_metadata(&root, dirs[0].sub_directories().len())
     } else {
         None
@@ -256,23 +286,28 @@ fn listing<'index>(
         let valid = if all_directories_valid {
             true
         } else if let Some(options) = stat_options {
-            let live;
-            let metadata =
-                if let Some(metadata) = root_metadata.as_ref().and_then(|metadata| metadata.get(path.as_bstr())) {
-                    metadata
-                } else {
-                    let Ok(metadata) = Metadata::from_path_no_follow(&disk_path()?) else {
-                        continue;
+            let actual = if let Some(stat) = directory_stats.and_then(|stats| stats.get(path.as_bstr())) {
+                Some(stat)
+            } else {
+                let live;
+                let metadata =
+                    if let Some(metadata) = root_metadata.as_ref().and_then(|metadata| metadata.get(path.as_bstr())) {
+                        metadata
+                    } else {
+                        let Ok(metadata) = Metadata::from_path_no_follow(&disk_path()?) else {
+                            continue;
+                        };
+                        live = metadata;
+                        &live
                     };
-                    live = metadata;
-                    &live
-                };
-            if !metadata.is_dir() {
-                continue;
-            }
+                if !metadata.is_dir() {
+                    continue;
+                }
+                Stat::from_fs(metadata).ok()
+            };
             dir.stat().is_some_and(|cached| {
                 !cached.is_racy(index.timestamp(), options)
-                    && Stat::from_fs(metadata).is_ok_and(|actual| {
+                    && actual.is_some_and(|actual| {
                         normalize_directory_stat(*cached).matches(&normalize_directory_stat(actual), options)
                     })
             })
@@ -389,15 +424,16 @@ fn listing<'index>(
                 && (directory || !dir.omitted_tracked)
                 && (trust_monitor
                     || (component(name)
-                        && Metadata::from_path_no_follow(&root.join(crate::path::from_bstr(&path[..end])?)).is_ok_and(
-                            |metadata| {
-                                if directory {
-                                    metadata.is_dir()
-                                } else {
-                                    metadata.is_file() || metadata.is_symlink()
-                                }
-                            },
-                        )))
+                        && (directory
+                            && directory_stats.is_some_and(|stats| stats.get(path[..end].as_bstr()).is_some())
+                            || Metadata::from_path_no_follow(&root.join(crate::path::from_bstr(&path[..end])?))
+                                .is_ok_and(|metadata| {
+                                    if directory {
+                                        metadata.is_dir()
+                                    } else {
+                                        metadata.is_file() || metadata.is_symlink()
+                                    }
+                                }))))
             {
                 if directory {
                     dir.entries.push((name.to_owned(), Kind::Directory.into()));
@@ -466,6 +502,7 @@ fn listing<'index>(
 
 /// Validate disjoint subtrees concurrently, reading each parent before its children.
 /// A stale directory or an incompatible ignore file leaves validation to the regular walk.
+#[expect(clippy::too_many_arguments)]
 fn validate_complete_cache(
     root: &Path,
     dirs: &[Directory],
@@ -474,26 +511,35 @@ fn validate_complete_cache(
     hash: gix_hash::Kind,
     support_precious: bool,
     threads: usize,
+    directory_stats: Option<&gix_status::DirectoryStats>,
 ) -> bool {
     let timestamp = index.timestamp();
+    let live_lookups = std::sync::atomic::AtomicUsize::default();
     let validate = |position: usize, path: &BStr| {
         let dir = &dirs[position];
-        let Ok(path) = crate::path::from_bstr(path) else {
-            return false;
-        };
-        let disk_path = root.join(path);
+        let disk_path = || crate::path::from_bstr(path).ok().map(|path| root.join(path));
         dir.stat().is_some_and(|cached| {
             !cached.is_racy(timestamp, options)
-                && directory_stat(&disk_path)
+                && directory_stats
+                    .and_then(|stats| stats.get(path))
+                    .map(normalize_directory_stat)
+                    .or_else(|| {
+                        if directory_stats.is_some() {
+                            live_lookups.fetch_add(1, Ordering::Relaxed);
+                        }
+                        directory_stat(&disk_path()?)
+                    })
                     .is_some_and(|actual| normalize_directory_stat(*cached).matches(&actual, options))
         }) && (dir.exclude_file_oid().is_none()
-            || validate_ignore(
-                &disk_path.join(".gitignore"),
-                dir.exclude_file_oid(),
-                hash,
-                support_precious,
-            )
-            .is_ok_and(|matches| matches))
+            || disk_path().is_some_and(|disk_path| {
+                validate_ignore(
+                    &disk_path.join(".gitignore"),
+                    dir.exclude_file_oid(),
+                    hash,
+                    support_precious,
+                )
+                .is_ok_and(|matches| matches)
+            }))
     };
     let children = |position: usize, path: BString| {
         dirs[position].sub_directories().iter().map(move |&child| {
@@ -516,7 +562,7 @@ fn validate_complete_cache(
             frontier.push_back(child);
         }
     }
-    gix_parallel::in_parallel_with_slice(
+    let valid = gix_parallel::in_parallel_with_slice(
         frontier.make_contiguous(),
         Some(threads),
         |_| Vec::new(),
@@ -535,7 +581,14 @@ fn validate_complete_cache(
         || Some(std::time::Duration::from_secs(1)),
         |_| (),
     )
-    .is_ok()
+    .is_ok();
+    if directory_stats.is_some() {
+        gix_trace::debug!(
+            live_directory_lookups = live_lookups.load(Ordering::Relaxed),
+            "validated directory metadata"
+        );
+    }
+    valid
 }
 
 // On Windows, enumeration supplies metadata for direct children. Bound the work
