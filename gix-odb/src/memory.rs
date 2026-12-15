@@ -8,6 +8,7 @@ use std::{
 
 use gix_error::ResultExt;
 use gix_object::Data;
+use gix_pack::data::{Offset, entry::Location};
 
 use crate::{Cache, find::Header};
 
@@ -143,17 +144,10 @@ where
     T: gix_object::Find,
 {
     fn try_find<'a>(&self, id: &gix_hash::oid, buffer: &'a mut Vec<u8>) -> Result<Option<Data<'a>>> {
-        if let Some(map) = self.memory.as_ref() {
-            let map = map.borrow();
-            if let Some((kind, data)) = map.get(id) {
-                buffer.clear();
-                buffer.extend_from_slice(data);
-                return Ok(Some(Data {
-                    kind: *kind,
-                    object_hash: id.kind(),
-                    data: &*buffer,
-                }));
-            }
+        if let Some(map) = &self.memory
+            && let Some(object) = map.borrow().get(id)
+        {
+            return Ok(Some(copy_object(id, object, buffer)));
         }
         self.inner.try_find(id, buffer)
     }
@@ -184,14 +178,10 @@ where
     T: crate::Header,
 {
     fn try_header(&self, id: &gix_hash::oid) -> Result<Option<Header>> {
-        if let Some(map) = self.memory.as_ref() {
-            let map = map.borrow();
-            if let Some((kind, data)) = map.get(id) {
-                return Ok(Some(Header::Loose {
-                    kind: *kind,
-                    size: data.len() as u64,
-                }));
-            }
+        if let Some(map) = &self.memory
+            && let Some(header) = crate::Header::try_header(&*map.borrow(), id)?
+        {
+            return Ok(Some(header));
         }
         self.inner.try_header(id)
     }
@@ -202,14 +192,10 @@ where
     T: gix_object::FindHeader,
 {
     fn try_header(&self, id: &gix_hash::oid) -> Result<Option<gix_object::Header>> {
-        if let Some(map) = self.memory.as_ref() {
-            let map = map.borrow();
-            if let Some((kind, data)) = map.get(id) {
-                return Ok(Some(gix_object::Header {
-                    kind: *kind,
-                    size: data.len() as u64,
-                }));
-            }
+        if let Some(map) = &self.memory
+            && let Some(header) = gix_object::FindHeader::try_header(&*map.borrow(), id)?
+        {
+            return Ok(Some(header));
         }
         self.inner.try_header(id)
     }
@@ -298,8 +284,79 @@ impl<T> DerefMut for Proxy<T> {
 }
 
 /// A mapping between an object id and all data corresponding to an object, acting like a `HashMap<ObjectID, (Kind, Data)>`.
+///
+/// It can also serve as a standalone source of objects, none of which are pack-backed.
 #[derive(Default, Debug, Clone, Eq, PartialEq)]
 pub struct Storage(gix_hashtable::HashMap<gix_hash::ObjectId, (gix_object::Kind, Vec<u8>)>);
+
+impl gix_object::Find for Storage {
+    fn try_find<'a>(&self, id: &gix_hash::oid, buffer: &'a mut Vec<u8>) -> Result<Option<Data<'a>>> {
+        Ok(self.get(id).map(|object| copy_object(id, object, buffer)))
+    }
+}
+
+impl gix_object::Exists for Storage {
+    fn exists(&self, id: &gix_hash::oid) -> Result<bool> {
+        Ok(self.contains_key(id))
+    }
+}
+
+impl gix_object::FindHeader for Storage {
+    fn try_header(&self, id: &gix_hash::oid) -> Result<Option<gix_object::Header>> {
+        Ok(self.get(id).map(|(kind, data)| gix_object::Header {
+            kind: *kind,
+            size: data.len() as u64,
+        }))
+    }
+}
+
+impl crate::Header for Storage {
+    fn try_header(&self, id: &gix_hash::oid) -> Result<Option<Header>> {
+        Ok(gix_object::FindHeader::try_header(self, id)?
+            .map(|gix_object::Header { kind, size }| Header::Loose { kind, size }))
+    }
+}
+
+impl gix_pack::Find for Storage {
+    fn contains(&self, id: &gix_hash::oid) -> Result<bool> {
+        gix_object::Exists::exists(self, id)
+    }
+
+    fn try_find_cached<'a>(
+        &self,
+        id: &gix_hash::oid,
+        buffer: &'a mut Vec<u8>,
+        _pack_cache: &mut dyn gix_pack::cache::DecodeEntry,
+    ) -> Result<Option<(Data<'a>, Option<Location>)>> {
+        Ok(gix_object::Find::try_find(self, id, buffer)?.map(|data| (data, None)))
+    }
+
+    fn location_by_oid(&self, _id: &gix_hash::oid, _buf: &mut Vec<u8>) -> Result<Option<Location>> {
+        Ok(None)
+    }
+
+    fn pack_offsets_and_oid(&self, _pack_id: u32) -> Result<Option<Vec<(Offset, gix_hash::ObjectId)>>> {
+        Ok(None)
+    }
+
+    fn entry_by_location(&self, _location: &Location) -> Option<gix_pack::find::Entry> {
+        None
+    }
+}
+
+fn copy_object<'a>(
+    id: &gix_hash::oid,
+    (kind, data): &(gix_object::Kind, Vec<u8>),
+    buffer: &'a mut Vec<u8>,
+) -> Data<'a> {
+    buffer.clear();
+    buffer.extend_from_slice(data);
+    Data {
+        kind: *kind,
+        object_hash: id.kind(),
+        data: buffer,
+    }
+}
 
 impl Deref for Storage {
     type Target = gix_hashtable::HashMap<gix_hash::ObjectId, (gix_object::Kind, Vec<u8>)>;
