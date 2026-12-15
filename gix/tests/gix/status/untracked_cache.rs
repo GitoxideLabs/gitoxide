@@ -208,6 +208,52 @@ fn untracked_cache_reuses_current_directories_without_fsmonitor() -> TestResult 
     Ok(())
 }
 
+#[test]
+fn fresh_cache_with_only_root_untracked_files_skips_tracked_subdirectories() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = fixture_with(301, |fixture| {
+        let root = fixture.join("root-untracked");
+        std::fs::create_dir(&root)?;
+        gix_testtools::git(&root, "init -q")?;
+        for directory in ["one", "two", "two/nested"] {
+            let dir = root.join(directory);
+            std::fs::create_dir(&dir)?;
+            std::fs::write(dir.join("tracked"), "")?;
+        }
+        gix_testtools::git(&root, "add .")?;
+        gix_testtools::git(&root, "commit -qm initial")?;
+        std::fs::write(root.join("untracked"), "")?;
+        gix_testtools::git(&root, "config core.ignoreCase true")?;
+        gix_testtools::git(&root, "config core.untrackedCache true")?;
+        prime_cache(&root)?;
+        std::fs::File::options()
+            .write(true)
+            .open(root.join(".git/index"))?
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))?;
+        Ok(())
+    })?;
+    let root = fixture.join("root-untracked");
+    let repo = gix::open_opts(&root, gix::open::Options::isolated())?;
+    let (paths, outcome) = collect(
+        repo.status(gix::progress::Discard)?
+            .dirwalk_options(|options| options.allow_untyped_untracked(true))
+            .into_index_worktree_iter(None)?,
+    )?;
+    assert_eq!(paths, ["untracked"], "cached root files are still reported");
+    let walk = outcome
+        .index_worktree
+        .dirwalk
+        .expect("status checks for untracked files");
+    assert_eq!(walk.cached_dir_listings, 1, "only the root needs traversal: {walk:?}");
+    assert_eq!(
+        walk.read_dir_calls, 0,
+        "fresh subtrees need no filesystem reads: {walk:?}"
+    );
+    Ok(())
+}
+
 #[cfg(windows)]
 #[test]
 fn git_untracked_cache_reuses_large_windows_directories() -> TestResult {
