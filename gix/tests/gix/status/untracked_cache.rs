@@ -1102,6 +1102,86 @@ fn writeback_preserves_valid_siblings_and_git_can_read_the_result() -> TestResul
 }
 
 #[test]
+fn full_monitor_response_rebuilds_the_untracked_cache_for_writeback() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = writable_fixture()?;
+    let root = fixture.path();
+    gix_testtools::git(root, "-c core.fsmonitor=false status --porcelain")?;
+    let repo = gix::open_opts(root, gix::open::Options::isolated())?;
+    let index = repo.open_index()?;
+    assert!(index.fs_monitor().is_none(), "the monitor has no saved checkpoint");
+    assert!(
+        index
+            .untracked()
+            .expect("Git populated UNTR")
+            .directories()
+            .iter()
+            .any(|dir| dir.stat().is_some()),
+        "the untracked cache starts warm"
+    );
+
+    let index_path = root.join(".git/index");
+    std::fs::File::options()
+        .write(true)
+        .open(&index_path)?
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))?;
+    let checkpoint = "gix:0123456789abcdef0123456789abcdef-0:1";
+    std::fs::write(root.join(".git/fsmonitor-token"), checkpoint)?;
+    std::fs::write(root.join(".git/fsmonitor-paths"), b"/\0")?;
+    let (actual, mut outcome) = status(&repo)?;
+    assert_eq!(actual, git_paths(root, &[], false)?);
+    outcome.write_changes().expect("write the baseline checkpoint")?;
+    let index = repo.open_index()?;
+    assert_eq!(
+        index.fs_monitor().expect("writeback saved FSMN").token(),
+        &gix::index::extension::fs_monitor::Token::V2 {
+            token: checkpoint.into()
+        },
+    );
+    assert!(
+        index
+            .untracked()
+            .expect("writeback saved UNTR")
+            .directories()
+            .iter()
+            .any(|dir| dir.name() == "stable" && dir.stat().is_some()),
+        "the new checkpoint retains a usable listing"
+    );
+
+    #[cfg(windows)]
+    {
+        gix_testtools::git(root, "config --unset core.fsmonitor")?;
+        std::fs::File::options()
+            .write(true)
+            .open(&index_path)?
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))?;
+        let repo = gix::open_opts(root, gix::open::Options::isolated())?;
+        let before = std::fs::read(&index_path)?;
+        let (paths, mut outcome) = status(&repo)?;
+        assert_eq!(paths, actual);
+        assert!(
+            outcome.write_changes().is_none(),
+            "an unused checkpoint requires no write"
+        );
+        assert_eq!(std::fs::read(&index_path)?, before);
+
+        let disabled = gix::open_opts(
+            root,
+            gix::open::Options::isolated().config_overrides(["core.fsmonitor=false"]),
+        )?;
+        let (_, mut outcome) = status(&disabled)?;
+        outcome
+            .write_changes()
+            .expect("explicit disablement removes the checkpoint")?;
+        assert!(disabled.open_index()?.fs_monitor().is_none());
+    }
+
+    Ok(())
+}
+
+#[test]
 fn failed_and_malformed_monitors_fall_back_to_directory_metadata() -> TestResult {
     if gix_testtools::run_in_isolated_process()? {
         return Ok(());
