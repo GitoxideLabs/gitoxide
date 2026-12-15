@@ -35,7 +35,7 @@ mod convert;
 pub use convert::*;
 
 mod util;
-pub use util::{is_absolute, windows_drive_prefix};
+pub use util::{is_absolute, is_valid_windows_drive_path, windows_drive_prefix};
 
 ///
 pub mod realpath;
