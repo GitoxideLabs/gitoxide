@@ -72,6 +72,16 @@ pub(super) fn query(repo: &Repository, token: &BStr, allow_start: bool) -> Resul
             return Ok(None);
         }
     }
+    #[cfg(windows)]
+    if !allow_start {
+        return match gix_fsmonitor::client::daemon::query_running_owned(&endpoint, token, || options(repo)) {
+            Ok(response) => Ok(response),
+            Err(_err) => {
+                gix_trace::warn!(endpoint = ?endpoint, error = %_err, "filesystem monitor daemon query failed; scanning files");
+                Ok(None)
+            }
+        };
+    }
     let options = options(repo)?;
     let result = if allow_start {
         gix_fsmonitor::client::daemon::query(&endpoint, token, || repo.command_context().map(Err), options)

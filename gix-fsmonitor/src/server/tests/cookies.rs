@@ -232,6 +232,12 @@ fn cookie_queries_ingest_the_complete_batch_and_its_queued_tail() -> TestResult 
         "a new client first establishes a full baseline"
     );
     *lock(&fixture.delivery) = Delivery::CookieDirectory(EventKind::Modify);
+    #[cfg(windows)]
+    let warmed = crate::client::daemon::query_running_owned(fixture.server.endpoint(), token(&initial).into(), || {
+        Ok(Default::default())
+    })?
+    .expect("the current user's running pipe accepts discovery");
+    #[cfg(not(windows))]
     let warmed = fixture.query(token(&initial))?;
     assert_eq!(
         paths(&warmed),
