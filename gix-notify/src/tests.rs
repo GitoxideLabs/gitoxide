@@ -107,7 +107,7 @@ fn loss_at_reuse_unlock_requires_a_same_set_retry() -> TestResult {
 }
 
 #[test]
-fn automatic_polling_switches_backends_as_coverage_changes() -> TestResult {
+fn automatic_polling_keeps_disjoint_local_watches_native() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path().canonicalize()?;
     let [local, remote] = ["local", "remote"].map(|name| Watch {
@@ -128,50 +128,57 @@ fn automatic_polling_switches_backends_as_coverage_changes() -> TestResult {
 
     watcher.replace_with_probe([local.clone(), remote.clone()], probe)?;
     assert!(
-        matches!(watcher.backend, WatcherBackend::Poll(Some(_))),
-        "one polling-only root makes the whole watch set use polling"
+        matches!(watcher.backend, WatcherBackend::Directory(Some(_))) && watcher.poll_backend.is_some(),
+        "mixed coverage installs both backends"
+    );
+    assert_eq!(
+        watcher.desired.as_slice(),
+        std::slice::from_ref(&local),
+        "the local root remains native"
+    );
+    assert_eq!(
+        watcher.polled.as_slice(),
+        std::slice::from_ref(&remote),
+        "only the remote root is polled"
     );
     let polling = watcher.drain(Budget::default());
     assert_eq!(
         polling.loss,
         Some(Loss::WatchSetChanged),
-        "switching to polling requires a new baseline"
+        "adding a polling-only root requires a new baseline"
     );
     assert!(
         polling.generation > native.generation,
-        "the switch starts a new generation"
+        "adding a polling-only root starts a new generation"
     );
 
     watcher.replace_with_probe([local.clone(), remote.clone()], probe)?;
     let unchanged = watcher.drain(Budget::default());
     assert_eq!(
         unchanged.generation, polling.generation,
-        "the same healthy polling set is a no-op"
+        "the same healthy mixed set is a no-op"
     );
-    assert_eq!(
-        unchanged.loss, None,
-        "repeating the polling set does not require a scan"
-    );
+    assert_eq!(unchanged.loss, None, "repeating the mixed set does not require a scan");
 
     watcher.replace_with_probe([local.clone()], probe)?;
     assert!(
-        matches!(watcher.backend, WatcherBackend::Directory(Some(_))),
-        "removing the polling-only root restores native coverage"
+        matches!(watcher.backend, WatcherBackend::Directory(Some(_))) && watcher.poll_backend.is_none(),
+        "removing the polling-only root leaves only the native backend"
     );
     let native = watcher.drain(Budget::default());
     assert_eq!(
         native.loss,
         Some(Loss::WatchSetChanged),
-        "restoring native coverage requires a new baseline"
+        "removing a polling-only root requires a new baseline"
     );
     assert!(
         native.generation > polling.generation,
-        "restoring native coverage starts a new generation"
+        "removing a polling-only root starts a new generation"
     );
 
     watcher.replace_with_probe([local], |_| true)?;
     assert!(
-        matches!(watcher.backend, WatcherBackend::Poll(Some(_))),
+        matches!(watcher.backend, WatcherBackend::Directory(None)) && watcher.poll_backend.is_some(),
         "a change in filesystem classification switches the backend even when the watch paths are unchanged"
     );
     let reclassified = watcher.drain(Budget::default());
