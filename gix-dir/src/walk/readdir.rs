@@ -140,6 +140,9 @@ fn visit(
         out.cached_dir_listings += 1;
         None
     } else {
+        if let Mode::Entries { info, .. } = mode {
+            delegate.will_read_directory(EntryRef::from_outcome(Cow::Borrowed(current_bstr.as_bstr()), info));
+        }
         out.read_dir_calls += 1;
         let Some(entries) = read_dir_result(
             gix_fs::read_dir(current, false),

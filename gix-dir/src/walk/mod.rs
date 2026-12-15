@@ -151,6 +151,10 @@ pub trait Delegate {
         false
     }
 
+    /// Observe a directory immediately before the traversal reads its entries from disk.
+    /// Cached listings and abbreviated content checks do not call this method.
+    fn will_read_directory(&mut self, _entry: EntryRef<'_>) {}
+
     /// Return whether to descend into a physical directory. `default` is the walker's decision
     /// based on the entry and walk options. `entry` carries its actual pathspec match.
     ///
