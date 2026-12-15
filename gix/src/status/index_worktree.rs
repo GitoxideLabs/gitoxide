@@ -197,6 +197,7 @@ impl Repository {
             accelerate_lookup.as_ref(),
             options,
             pathspec.search.patterns().len() != 0,
+            fscache,
         )?;
         let mut untracked = if collect_untracked_cache && cached_listing.is_none() {
             super::fsmonitor::untracked::Builder::new(self, index, options, pathspec.search.patterns().len() != 0)

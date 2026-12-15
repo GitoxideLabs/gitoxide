@@ -213,12 +213,18 @@ fn fresh_cache_with_only_root_untracked_files_skips_tracked_subdirectories() -> 
     if gix_testtools::run_in_isolated_process()? {
         return Ok(());
     }
-    let fixture = fixture_with(301, |fixture| {
+    let fixture = fixture_with(302, |fixture| {
         let root = fixture.join("root-untracked");
         std::fs::create_dir(&root)?;
         gix_testtools::git(&root, "init -q")?;
         for directory in ["one", "two", "two/nested"] {
             let dir = root.join(directory);
+            std::fs::create_dir(&dir)?;
+            std::fs::write(dir.join("tracked"), "")?;
+        }
+        // On Windows this also exercises reusing metadata from one root enumeration.
+        for n in 0..40 {
+            let dir = root.join(format!("tracked-dir-{n:02}"));
             std::fs::create_dir(&dir)?;
             std::fs::write(dir.join("tracked"), "")?;
         }
