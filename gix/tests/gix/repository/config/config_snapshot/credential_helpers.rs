@@ -339,6 +339,25 @@ fn case_sensitive_host_matching() {
 }
 
 #[test]
+fn rejects_invalid_normalized_http_credential_urls() -> TestResult {
+    let repo = remote::repo("credential-helpers");
+    let config = repo.config_snapshot();
+    for scheme in ["HTTPS", "HtTp"] {
+        let input = format!("{scheme}://host.xz/a%zz");
+        assert_eq!(
+            gix::url::parse(&input)?.scheme,
+            gix::url::Scheme::HelperUrl(scheme.into()),
+            "transport dispatch remains case-sensitive"
+        );
+        assert!(
+            config.credential_helpers(input.as_str().into()).is_err(),
+            "{input}: credential setup must reject a malformed escape in the normalized URL"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn ssh_credential_url_host_matching() -> TestResult {
     let mut repo = remote::repo("credential-helpers");
     let config = "[credential]

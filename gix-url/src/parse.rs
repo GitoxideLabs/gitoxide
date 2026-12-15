@@ -116,13 +116,8 @@ pub(crate) fn url(input: &BStr, protocol_end: usize) -> Result<crate::Url> {
     let input_after_protocol = &input[protocol_end + "://".len()..];
     let scheme = &input[..protocol_end];
     let is_http = scheme == "http" || scheme == "https";
-    let bytes_to_path = input_after_protocol
-        .iter()
-        .filter(|b| !b.is_ascii_whitespace())
-        .skip_while(|b| **b == b'/' || **b == b'\\')
-        .position(|b| *b == b'/' || is_http && matches!(*b, b'?' | b'#'))
-        .unwrap_or(input_after_protocol.len());
-    if bytes_to_path > MAX_LEN || protocol_end > MAX_LEN {
+    let authority_len = crate::simple_url::authority_end(input_after_protocol, is_http);
+    if authority_len > MAX_LEN || protocol_end > MAX_LEN {
         let truncated_url = &input[..(protocol_end + "://".len() + MAX_LEN).min(input.len())];
         bail!(
             "The host portion of the URL is too long ({} bytes shown, {} bytes total)"

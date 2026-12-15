@@ -61,7 +61,8 @@ pub(super) mod function {
     ///
     /// # Deviation
     ///
-    /// - URLs that the transport URL parser rejects can't be used to obtain credential helpers.
+    /// - URLs that the transport URL parser rejects, either as provided or after HTTP(S) action normalization,
+    ///   can't be used to obtain credential helpers.
     /// - Credential prompts omit explicit default ports, such as `:80` in `http://host:80`, which Git can retain.
     /// - The transport URL parser lowercases DNS-like HTTP(S) hosts, and the credential action canonicalizes HTTP(S)
     ///   scheme names, so prompts can differ from Git.
@@ -177,7 +178,11 @@ pub(super) mod function {
         }
         .apply_environment(allow_git_env, allow_ssh_env, false /* terminal prompt */);
         normalize_action_url(&mut url);
-        let context = Context::from_url(url.to_bstring(), context_options);
+        let action_url = url.to_bstring();
+        if matches!(url.scheme, gix_url::Scheme::Http | gix_url::Scheme::Https) {
+            gix_url::parse(&action_url).or_raise(|| gix_error::message("Normalized credential URL is invalid"))?;
+        }
+        let context = Context::from_url(action_url, context_options);
         let action = gix_credentials::helper::Action::Get(context);
         Ok((
             gix_credentials::helper::Cascade {

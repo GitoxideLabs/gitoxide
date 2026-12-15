@@ -154,6 +154,14 @@ mod git {
             url(Scheme::Git, None, "example.com", 1234, b"/repo"),
         )?)
     }
+
+    #[test]
+    fn whitespace_in_path_is_kept_like_git() -> gix_testtools::TestResult {
+        let url = gix_url::parse("git://host.xz/a b")?;
+        assert_eq!(url.path, "/a b");
+        assert_eq!(url.to_bstring(), "git://host.xz/a b");
+        Ok(())
+    }
 }
 
 mod unknown {
