@@ -62,9 +62,9 @@ pub(crate) fn find_scheme(input: &BStr) -> InputScheme {
     let Some(first_colon) = input.find_byte(b':') else {
         return InputScheme::Local;
     };
-    // Only a leading `[` or an `@[` before the first colon can open a bracketed host.
-    // Brackets elsewhere must not hide the host/path separator.
-    let user_bracket = input[..first_colon].find("@[").map(|at| at + 1);
+    // Like Git's `host_end()`, the first `@[` or a leading `[` opens a bracketed host, and the separator
+    // is the first colon after its closing bracket. Brackets elsewhere do not hide the separator.
+    let user_bracket = input.find("@[").map(|at| at + 1);
     let host_end = user_bracket
         .or_else(|| input.starts_with(b"[").then_some(0))
         .and_then(|start| input[start..].find_byte(b']').map(|end| start + end + 1));
@@ -73,8 +73,10 @@ pub(crate) fn find_scheme(input: &BStr) -> InputScheme {
         None => Some(first_colon),
     };
 
-    // A slash before the colon lets users select a local path that contains a `:`.
-    let explicitly_local = input[..colon.unwrap_or(first_colon)].contains(&b'/');
+    // Like Git's `url_is_local_not_ssh()`, a slash before the first colon makes this a local path that
+    // contains a `:`, even if a bracketed host follows after it. A slash after that colon does not:
+    // `a:b/c@[::1]:repo` has the user name `a:b/c`.
+    let explicitly_local = input[..first_colon].contains(&b'/');
     let has_drive = cfg!(windows)
         && gix_path::windows_drive_prefix(input).is_some_and(|prefix| Some(prefix.len()) == colon.map(|pos| pos + 1));
 

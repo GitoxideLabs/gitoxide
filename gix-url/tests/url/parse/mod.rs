@@ -82,6 +82,7 @@ fn url_alternate<'a, 'b>(
 mod file;
 mod invalid;
 mod remote_helper;
+mod scp;
 mod ssh;
 
 mod radicle {
