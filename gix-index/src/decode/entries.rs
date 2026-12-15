@@ -128,6 +128,104 @@ pub fn chunk<'a>(
     Ok((Outcome { is_sparse }, data))
 }
 
+/// Try decoding separately validated V2 records in parallel when their encoded
+/// widths and path lengths permit writing the output into disjoint slices.
+pub(super) fn uniform_v2<'a>(
+    data: &'a [u8],
+    num_entries: usize,
+    hash_len: usize,
+    expected_entries_bytes: Option<usize>,
+    num_threads: usize,
+) -> Option<(super::EntriesOutcome, &'a [u8])> {
+    let mut first_path = Vec::new();
+    let (_, rest) = load_one(data, &mut first_path, hash_len, false, None)?;
+    let name_len = first_path.len();
+    if name_len == 0 {
+        return None;
+    }
+    let width = data.len() - rest.len();
+    let size = width.checked_mul(num_entries)?;
+    let (encoded, extensions) = data.split_at_checked(size)?;
+    if let Some(expected) = expected_entries_bytes {
+        if expected != size {
+            return None;
+        }
+    } else if extensions.len() != hash_len {
+        // In a mixed-width index this guess usually lands inside the entries.
+        // An optional extension starts with an uppercase signature and a size.
+        let payload_size = u32::from_be_bytes(extensions.get(4..8)?.try_into().ok()?) as usize;
+        if !extensions[0].is_ascii_uppercase() || payload_size > extensions.len().checked_sub(8 + hash_len)? {
+            return None;
+        }
+    }
+
+    let _span = gix_trace::detail!("decode_uniform_v2_entries");
+    let threads = num_threads.min(8);
+    let chunk_size = num_entries.div_ceil(threads);
+    let paths_len = name_len.checked_mul(num_entries)?;
+    let mut entries = super::vec_with_capacity::<Entry>(num_entries).ok()?;
+    let mut path_backing = super::vec_with_capacity::<u8>(paths_len).ok()?;
+    // An unsuccessful trial may leave slots initialized but outside the vector length.
+    // Entry contains only inline data, so abandoning those slots needs no destructors.
+    const { assert!(!std::mem::needs_drop::<Entry>()) };
+    let is_sparse = gix_parallel::threads(|scope| {
+        let mut workers = Vec::new();
+        let slices = entries.spare_capacity_mut()[..num_entries]
+            .chunks_mut(chunk_size)
+            .zip(path_backing.spare_capacity_mut()[..paths_len].chunks_mut(chunk_size * name_len))
+            .zip(encoded.chunks(chunk_size * width));
+        for (id, ((records, paths), encoded)) in slices.enumerate() {
+            workers.push(
+                gix_parallel::build_thread()
+                    .spawn_scoped(scope, move || {
+                        let mut path = Vec::with_capacity(name_len);
+                        let mut start = id * chunk_size * name_len;
+                        let mut is_sparse = false;
+                        for ((record, path_out), encoded) in records
+                            .iter_mut()
+                            .zip(paths.chunks_exact_mut(name_len))
+                            .zip(encoded.chunks_exact(width))
+                        {
+                            path.clear();
+                            let (mut entry, rest) = load_one(encoded, &mut path, hash_len, false, None)?;
+                            if !rest.is_empty() || path.len() != name_len {
+                                return None;
+                            }
+                            let end = start + name_len;
+                            entry.path = start..end;
+                            start = end;
+                            is_sparse |= entry.mode.is_sparse();
+                            record.write(entry);
+                            path_out.write_copy_of_slice(&path);
+                        }
+                        Some(is_sparse)
+                    })
+                    .ok()?,
+            );
+        }
+        let mut is_sparse = false;
+        for worker in workers {
+            is_sparse |= worker.join().ok()??;
+        }
+        Some(is_sparse)
+    })?;
+    // Each successful worker initialized its entire output slice. The chunk
+    // counts agree because encoded entries and paths have proven uniform widths.
+    #[allow(unsafe_code)]
+    unsafe {
+        entries.set_len(num_entries);
+        path_backing.set_len(paths_len);
+    }
+    Some((
+        super::EntriesOutcome {
+            entries,
+            path_backing,
+            is_sparse,
+        },
+        extensions,
+    ))
+}
+
 /// Note that `prev_path` is only useful if the version is V4
 fn load_one<'a>(
     data: &'a [u8],
@@ -225,4 +323,57 @@ fn load_one<'a>(
 fn read_u16(data: &[u8]) -> Option<(u16, &[u8])> {
     data.split_at_checked(2)
         .map(|(num, data)| (u16::from_be_bytes(num.try_into().unwrap()), data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uniform_records_match_serial_decoding_and_reject_mixed_paths() -> gix_testtools::TestResult {
+        let object_hash = gix_testtools::object_hash();
+        let hash_len = object_hash.len_in_bytes();
+        let encoded = |paths: &[&[u8]]| {
+            let mut data = Vec::new();
+            for (n, path) in paths.iter().enumerate() {
+                let start = data.len();
+                data.extend_from_slice(&[0; 40]);
+                data[start + 24..start + 28].copy_from_slice(&0o100644_u32.to_be_bytes());
+                data[start + 8..start + 12].copy_from_slice(&(n as u32).to_be_bytes());
+                data.resize(data.len() + hash_len, n as u8);
+                data.extend_from_slice(&(path.len() as u16).to_be_bytes());
+                data.extend_from_slice(path);
+                let width = (data.len() - start + 1).next_multiple_of(8);
+                data.resize(start + width, 0);
+            }
+            data.resize(data.len() + hash_len, 0);
+            data
+        };
+        let sample = encoded(&[b"d/first", b"d/other", b"e/first", b"e/other", b"f/first"]);
+        let (parallel, trailing) = uniform_v2(&sample, 5, hash_len, None, 2).expect("all records have equal widths");
+        let mut serial_entries = Vec::new();
+        let mut serial_paths = Vec::new();
+        let (serial, serial_trailing) = chunk(
+            &sample,
+            &mut serial_entries,
+            &mut serial_paths,
+            5,
+            object_hash,
+            Version::V2,
+        )?;
+        assert_eq!(parallel.entries, serial_entries, "all entries and path ranges agree");
+        assert_eq!(parallel.path_backing, serial_paths, "path backing is contiguous");
+        assert_eq!(parallel.is_sparse, serial.is_sparse, "sparse detection is preserved");
+        assert_eq!(
+            trailing, serial_trailing,
+            "both decoders consume the entire entry block"
+        );
+
+        let mixed = encoded(&[b"d/first", b"d/short", b"e/longer", b"e/other", b"f/first"]);
+        assert!(
+            uniform_v2(&mixed, 5, hash_len, None, 2).is_none(),
+            "a different path length rejects the trial even when the padded entry width matches"
+        );
+        Ok(())
+    }
 }
