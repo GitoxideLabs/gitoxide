@@ -254,13 +254,16 @@ fn git_untracked_cache_skips_tracked_subtrees_without_collapsing_mixed_directori
     if gix_testtools::run_in_isolated_process()? {
         return Ok(());
     }
-    let root = fixture_with(181, |root| {
+    let root = fixture_with(194, |root| {
+        // Direct tracked files on either side of a child directory must leave that child visible.
+        std::fs::write(root.join("mixed/a"), "tracked")?;
+        std::fs::write(root.join("mixed/z"), "tracked")?;
         let deep = root.join("tracked-only/only/dirs/until/here");
         std::fs::create_dir_all(&deep)?;
         for n in 0..64 {
             std::fs::write(deep.join(n.to_string()), "tracked")?;
         }
-        gix_testtools::git(root, "add tracked-only")?;
+        gix_testtools::git(root, "add tracked-only mixed/a mixed/z")?;
         gix_testtools::git(root, "commit -qm tracked")?;
         prime_cache(root)
     })?;

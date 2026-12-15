@@ -278,10 +278,21 @@ fn listing<'index>(
             },
         );
     }
-    // Only tracked directories need names. A confirmed tracked file prevents collapsing its ancestors.
+    // Only tracked directories need names. Once a listing has a confirmed tracked file, further
+    // regular entries in that directory cannot change what the walk sees.
     let mut previous = b"".as_slice();
+    let mut parent_with_tracked_file: Option<&[u8]> = None;
     for entry in index.entries() {
         let path = entry.path(index);
+        if !entry.mode.is_submodule()
+            && let Some(parent) = parent_with_tracked_file
+            && let Some(name) = path.strip_prefix(parent)
+            && !name.contains(&b'/')
+            && !name.eq_ignore_ascii_case(b".git")
+        {
+            previous = path.as_ref();
+            continue;
+        }
         let mut end = path.len();
         loop {
             let start = path[..end].rfind_byte(b'/').map_or(0, |position| position + 1);
@@ -310,6 +321,8 @@ fn listing<'index>(
             {
                 if directory {
                     dir.entries.push((name.to_owned(), Kind::Directory.into()));
+                } else {
+                    parent_with_tracked_file = Some(&path[..start]);
                 }
                 dir.omitted_tracked |= trust_monitor || end == path.len();
             }
