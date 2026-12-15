@@ -48,7 +48,7 @@ libc = { version = "0.2.183", optional = true }
 tempfile = { version = "3.26.0", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_IO", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_SystemServices", "Win32_Security", "Win32_Security_Authorization"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_IO", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_SystemServices", "Win32_Security", "Win32_Security_Authorization"] }
 
 [dev-dependencies]
 gix-testtools = { path = "../tests/tools", default-features = false, features = ["sha1"] }

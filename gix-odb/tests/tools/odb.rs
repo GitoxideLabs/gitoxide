@@ -3,15 +3,16 @@
 use std::{
     collections::HashSet,
     fs, io,
+    io::Write,
     path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use filetime::FileTime;
 use gix_hash::ObjectId;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const MTIME_EPOCH: i64 = 1_700_000_000;
+const MTIME_EPOCH: u64 = 1_700_000_000;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Database {
@@ -473,11 +474,11 @@ impl OdbFixture {
         ));
         remove_if_exists(&staged)?;
         if let Err(err) = write(&staged).and_then(|()| {
-            filetime::set_file_mtime(
-                &staged,
-                FileTime::from_unix_time(MTIME_EPOCH + i64::from(self.clock), 0),
-            )
-            .map_err(Into::into)
+            fs::File::options()
+                .write(true)
+                .open(&staged)?
+                .set_modified(UNIX_EPOCH + Duration::from_secs(MTIME_EPOCH + u64::from(self.clock)))?;
+            Ok(())
         }) {
             remove_if_exists(&staged)?;
             return Err(err);
@@ -497,6 +498,12 @@ impl OdbFixture {
             Err(err) => Err(err.into()),
         }
     }
+}
+
+pub fn write_with_mtime(path: &Path, bytes: &[u8], mtime: SystemTime) -> io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.set_modified(mtime)
 }
 
 fn remove_if_exists(path: &Path) -> Result<()> {

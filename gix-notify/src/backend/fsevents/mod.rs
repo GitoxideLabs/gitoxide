@@ -15,9 +15,12 @@ use std::{
 };
 
 use dispatch2::{DispatchQueue, DispatchRetained};
-use fsevent_sys::{self as fs, core_foundation as cf};
 use gix_error::{ErrorExt, Result, ResultExt, conflict, message, validation};
 use gix_parallel::{Mutable, OwnShared, lock};
+use objc2_core_foundation::{
+    CFIndex, CFMutableArray, CFRetained, CFString, CFURL, CFURLPathStyle, kCFTypeArrayCallBacks,
+};
+use objc2_core_services as fs;
 use std::io::Write;
 
 use crate::{Event, EventKind, Fence, Loss, PathKind, SynchronizeError, Watch, queue};
@@ -26,11 +29,6 @@ mod mounts;
 
 // SDK event flags through ItemCloned occupy bits 0 through 22. Treat future bits as loss.
 const KNOWN_FLAGS: u32 = 0x007f_ffff;
-
-// fsevent-sys exposes the rest of FSEvents but omits its modern scheduling function.
-unsafe extern "C" {
-    fn FSEventStreamSetDispatchQueue(stream: fs::FSEventStreamRef, queue: *const DispatchQueue);
-}
 
 enum Command {
     Replace(Vec<Watch>, SyncSender<Result>),
@@ -238,13 +236,13 @@ struct Root {
 }
 
 struct Stream {
-    stream: NonNull<c_void>,
+    stream: fs::FSEventStreamRef,
     callback_queue: DispatchRetained<DispatchQueue>,
     context: OwnShared<Context>,
     roots: Vec<Root>,
     local: bool,
     started: bool,
-    _paths: CfOwned,
+    _paths: CFRetained<CFMutableArray>,
 }
 
 impl Stream {
@@ -278,16 +276,17 @@ impl Stream {
             .filter(|path| !path.ancestors().skip(1).any(|parent| directories.contains(parent)))
             .cloned()
             .collect();
-        let paths = CfOwned::new(unsafe {
+        let paths = unsafe {
             // SAFETY: callbacks describe ordinary retained CF objects; no borrowed data escapes.
-            cf::CFArrayCreateMutable(cf::kCFAllocatorDefault, 0, &cf::kCFTypeArrayCallBacks)
-        })?;
+            CFMutableArray::new(None, 0, &kCFTypeArrayCallBacks)
+        }
+        .ok_or_else(|| message("could not create the Core Foundation watch path array").raise())?;
         let mut roots = Vec::new();
         for path in directories {
             let string = path_string(&path)?;
             unsafe {
                 // SAFETY: paths is a mutable CFArray and string is a live CFString. The array retains it.
-                cf::CFArrayAppendValue(paths.0.as_ptr(), string.0.as_ptr());
+                CFMutableArray::append_value(Some(&paths), CFRetained::as_ptr(&string).as_ptr().cast());
             }
             roots.push(Root {
                 identity: identity(&path)?,
@@ -299,30 +298,32 @@ impl Stream {
             sender,
             watches: logical,
         });
-        let native_context = fs::FSEventStreamContext {
+        let mut native_context = fs::FSEventStreamContext {
             version: 0,
             info: OwnShared::as_ptr(&context).cast_mut().cast(),
             retain: Some(retain_context),
             release: Some(release_context),
-            copy_description: None,
+            copyDescription: None,
         };
         let stream = unsafe {
             // SAFETY: paths and context remain alive; context retain/release manage its native ownership.
             fs::FSEventStreamCreate(
-                cf::kCFAllocatorDefault,
-                callback,
-                &native_context,
-                paths.0.as_ptr(),
+                None,
+                Some(callback),
+                &mut native_context,
+                &paths,
                 fs::kFSEventStreamEventIdSinceNow,
                 0.01,
                 fs::kFSEventStreamCreateFlagFileEvents | fs::kFSEventStreamCreateFlagNoDefer,
             )
         };
-        let stream = NonNull::new(stream).ok_or_else(|| message("could not create an FSEvents stream").raise())?;
+        if stream.is_null() {
+            return Err(message("could not create an FSEvents stream").raise());
+        }
         let callback_queue = DispatchQueue::new("org.gitoxide.notify", None);
         unsafe {
             // SAFETY: the queue is serial, active, retained for the entire scheduled stream lifetime.
-            FSEventStreamSetDispatchQueue(stream.as_ptr(), DispatchRetained::as_ptr(&callback_queue).as_ptr());
+            fs::FSEventStreamSetDispatchQueue(stream, Some(&callback_queue));
         }
         let mut out = Self {
             stream,
@@ -335,7 +336,7 @@ impl Stream {
         };
         out.started = unsafe {
             // SAFETY: the stream has been scheduled, and control operations stay on this worker.
-            fs::FSEventStreamStart(out.stream.as_ptr()) != 0
+            fs::FSEventStreamStart(out.stream)
         };
         if !out.started {
             return Err(message("the FSEvents service refused to start the stream").raise());
@@ -436,48 +437,28 @@ impl Drop for Stream {
         unsafe {
             // SAFETY: only the control worker can tear down this live, scheduled stream.
             if self.started {
-                fs::FSEventStreamStop(self.stream.as_ptr());
+                fs::FSEventStreamStop(self.stream);
             }
-            fs::FSEventStreamInvalidate(self.stream.as_ptr());
+            fs::FSEventStreamInvalidate(self.stream);
         }
         self.callback_queue.exec_sync(|| {});
         unsafe {
             // SAFETY: no callback is active; invalidation removed future callback scheduling.
-            fs::FSEventStreamRelease(self.stream.as_ptr());
+            fs::FSEventStreamRelease(self.stream);
         }
     }
 }
 
-struct CfOwned(NonNull<c_void>);
-
-impl CfOwned {
-    fn new(value: cf::CFRef) -> Result<Self> {
-        NonNull::new(value)
-            .map(Self)
-            .ok_or_else(|| message("could not create a Core Foundation value").raise())
-    }
-}
-
-impl Drop for CfOwned {
-    fn drop(&mut self) {
-        unsafe {
-            // SAFETY: each wrapper owns one retained CF value.
-            cf::CFRelease(self.0.as_ptr());
-        }
-    }
-}
-
-fn path_string(path: &Path) -> Result<CfOwned> {
+fn path_string(path: &Path) -> Result<CFRetained<CFString>> {
     let bytes = path.as_os_str().as_bytes();
-    let length = cf::CFIndex::try_from(bytes.len()).or_raise(|| validation("FSEvents root path is too long"))?;
-    let url = CfOwned::new(unsafe {
+    let length = CFIndex::try_from(bytes.len()).or_raise(|| validation("FSEvents root path is too long"))?;
+    let url = unsafe {
         // SAFETY: the slice is valid for length bytes; Core Foundation copies its filesystem representation.
-        cf::CFURLCreateFromFileSystemRepresentation(cf::kCFAllocatorDefault, bytes.as_ptr().cast(), length, true)
-    })?;
-    CfOwned::new(unsafe {
-        // SAFETY: url is a live CFURL; the Copy rule transfers ownership of the returned CFString.
-        cf::CFURLCopyFileSystemPath(url.0.as_ptr(), cf::kCFURLPOSIXPathStyle)
-    })
+        CFURL::from_file_system_representation(None, bytes.as_ptr(), length, true)
+    }
+    .ok_or_else(|| message("could not create a Core Foundation URL for the watch path").raise())?;
+    url.file_system_path(CFURLPathStyle::CFURLPOSIXPathStyle)
+        .ok_or_else(|| message("could not convert the Core Foundation URL to a watch path").raise())
 }
 
 fn identity(path: &Path) -> Result<(u64, u64)> {
@@ -502,7 +483,7 @@ fn is_local(path: &Path) -> Result<bool> {
     Ok(stat.f_flags & libc::MNT_LOCAL as u32 != 0)
 }
 
-extern "C" fn retain_context(info: *const c_void) -> *const c_void {
+extern "C-unwind" fn retain_context(info: *const c_void) -> *const c_void {
     unsafe {
         // SAFETY: info originates from a live Arc<Context>; FSEvents pairs each retain with a release.
         OwnShared::<Context>::increment_strong_count(info.cast());
@@ -510,20 +491,20 @@ extern "C" fn retain_context(info: *const c_void) -> *const c_void {
     info
 }
 
-extern "C" fn release_context(info: *const c_void) {
+extern "C-unwind" fn release_context(info: *const c_void) {
     unsafe {
         // SAFETY: releases the matching strong reference retained for FSEvents.
         OwnShared::<Context>::decrement_strong_count(info.cast());
     }
 }
 
-extern "C" fn callback(
-    _stream: fs::FSEventStreamRef,
+unsafe extern "C-unwind" fn callback(
+    _stream: fs::ConstFSEventStreamRef,
     info: *mut c_void,
     count: usize,
-    paths: *mut c_void,
-    flags: *const fs::FSEventStreamEventFlags,
-    _ids: *const fs::FSEventStreamEventId,
+    paths: NonNull<c_void>,
+    flags: NonNull<fs::FSEventStreamEventFlags>,
+    _ids: NonNull<fs::FSEventStreamEventId>,
 ) {
     let context = unsafe {
         // SAFETY: the stream retains Context throughout each callback, including teardown draining.
@@ -537,8 +518,8 @@ extern "C" fn callback(
         for index in 0..count {
             let (path, flags) = unsafe {
                 // SAFETY: FSEvents provides count C-string pointers and flags valid until callback return.
-                let path = *((paths as *const *const std::ffi::c_char).add(index));
-                (CStr::from_ptr(path).to_bytes(), *flags.add(index))
+                let path = *paths.cast::<*const std::ffi::c_char>().as_ptr().add(index);
+                (CStr::from_ptr(path).to_bytes(), *flags.as_ptr().add(index))
             };
             if flags & !KNOWN_FLAGS != 0
                 || flags

@@ -64,7 +64,6 @@ gix-date = { path = "../gix-date" }
 gix-pack = { path = "../gix-pack", features = ["sha1", "pack-cache-lru-static"] }
 gix-actor = { path = "../gix-actor" }
 pretty_assertions = "1.0.0"
-filetime = "0.2.29"
 maplit = "1.0.2"
 crossbeam-channel = "0.5.15"
 criterion = "0.8.2"

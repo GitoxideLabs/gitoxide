@@ -178,8 +178,8 @@ tokio-util = { version = "0.7.9", default-features = false, features = ["io"], o
 hickory-resolver = { version = "0.26", optional = true, features = ["tokio"] }
 
 # HTTP/3 experimental support
-h3 = { version = "0.0.8", optional = true }
-h3-quinn = { version = "0.0.10", optional = true }
+h3 = { version = "0.0.9", optional = true }
+h3-quinn = { version = "0.0.12", optional = true }
 quinn = { version = "0.11.1", default-features = false, features = ["runtime-tokio"], optional = true }
 futures-channel = { version = "0.3", optional = true }
 

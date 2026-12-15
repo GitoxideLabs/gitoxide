@@ -4,7 +4,7 @@ use gix_object::{Exists, FindExt, Write};
 use gix_odb::{Header, store, store::iter::Ordering};
 use gix_testtools::fixture_path;
 
-use crate::{db, hex_to_id, hex_to_id_for_hash, odb_at};
+use crate::{db, hex_to_id, hex_to_id_for_hash, odb_at, odb_fixture::write_with_mtime};
 
 /// A syntactically valid object id matching the handle's own hash length, all bytes `0xaa`.
 fn missing_id(handle: &gix_odb::Handle) -> ObjectId {
@@ -208,7 +208,7 @@ fn explicit_invalidation_retries_repairs_with_unchanged_metadata() -> gix_testto
         };
         let path = index_path.with_extension(extension);
         let original = std::fs::read(&path)?;
-        let mtime = filetime::FileTime::from_last_modification_time(&std::fs::metadata(&path)?);
+        let mtime = std::fs::metadata(&path)?.modified()?;
         let mut malformed = original.clone();
         // Both formats store their version at bytes 4..8; an unknown version fails before retaining a mapping.
         malformed[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
@@ -216,8 +216,7 @@ fn explicit_invalidation_retries_repairs_with_unchanged_metadata() -> gix_testto
         #[expect(clippy::permissions_set_readonly_false, reason = "disposable fixture copy")]
         permissions.set_readonly(false);
         std::fs::set_permissions(&path, permissions)?;
-        std::fs::write(&path, &malformed)?;
-        filetime::set_file_mtime(&path, mtime)?;
+        write_with_mtime(&path, &malformed, mtime)?;
         let failed_metadata = std::fs::metadata(&path)?;
         let mut handle = gix_odb::at_opts(
             objects_dir,
@@ -234,8 +233,7 @@ fn explicit_invalidation_retries_repairs_with_unchanged_metadata() -> gix_testto
             .find(&object_id, &mut buffer)
             .expect_err("the malformed file cannot load");
 
-        std::fs::write(&path, &original)?;
-        filetime::set_file_mtime(&path, mtime)?;
+        write_with_mtime(&path, &original, mtime)?;
         let repaired_metadata = std::fs::metadata(&path)?;
         assert_eq!(
             repaired_metadata.len(),
@@ -309,15 +307,14 @@ fn explicit_invalidation_recovers_a_failed_pack_in_a_retired_multi_index() -> gi
     };
     let pack_path = index_path.with_extension("pack");
     let original = std::fs::read(&pack_path)?;
-    let mtime = filetime::FileTime::from_last_modification_time(&std::fs::metadata(&pack_path)?);
+    let mtime = std::fs::metadata(&pack_path)?.modified()?;
     let mut malformed = original.clone();
     malformed[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
     let mut permissions = std::fs::metadata(&pack_path)?.permissions();
     #[expect(clippy::permissions_set_readonly_false, reason = "disposable fixture copy")]
     permissions.set_readonly(false);
     std::fs::set_permissions(&pack_path, permissions)?;
-    std::fs::write(&pack_path, &malformed)?;
-    filetime::set_file_mtime(&pack_path, mtime)?;
+    write_with_mtime(&pack_path, &malformed, mtime)?;
     let handle = crate::odb_at(objects_dir)?;
     let mut buffer = Vec::new();
     handle
@@ -326,14 +323,16 @@ fn explicit_invalidation_recovers_a_failed_pack_in_a_retired_multi_index() -> gi
     let mut current = handle.clone();
     current.refresh = store::RefreshMode::AfterAllIndicesLoaded;
 
-    std::fs::write(&pack_path, &original)?;
-    filetime::set_file_mtime(&pack_path, mtime)?;
+    write_with_mtime(&pack_path, &original, mtime)?;
     handle
         .find(&object_id, &mut buffer)
         .expect_err("same-metadata repair keeps the old error cached");
     // A changed MIDX timestamp replaces its resource node even when its contents stay the same.
     let changed = std::fs::metadata(&multi_index_path)?.modified()? + Duration::from_secs(1);
-    filetime::set_file_mtime(&multi_index_path, filetime::FileTime::from_system_time(changed))?;
+    std::fs::File::options()
+        .write(true)
+        .open(&multi_index_path)?
+        .set_modified(changed)?;
     let refreshes = handle.store_ref().metrics().num_refreshes;
     assert!(
         current.try_find(&missing_id(&current), &mut buffer)?.is_none(),
@@ -429,10 +428,10 @@ fn multi_index_access() -> gix_testtools::TestResult {
         "A miss means just another refresh with no other change"
     );
 
-    filetime::set_file_mtime(
-        handle.store_ref().path().join("pack/multi-pack-index"),
-        filetime::FileTime::now(),
-    )?;
+    std::fs::File::options()
+        .write(true)
+        .open(handle.store_ref().path().join("pack/multi-pack-index"))?
+        .set_modified(std::time::SystemTime::now())?;
     handle.exists(&non_existing_to_trigger_refresh)?;
 
     assert_eq!(

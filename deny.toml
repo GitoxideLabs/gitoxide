@@ -46,7 +46,7 @@ confidence-threshold = 0.8
 
 # This release correctly declares the existing legacy zstd decoder license.
 exceptions = [
-    { name = "zstd-sys", version = "=2.1.3", allow = ["BSD-2-Clause"] },
+    { name = "zstd-sys", version = "=2.2.0", allow = ["BSD-2-Clause"] },
 ]
 
 # This section is considered when running `cargo deny check bans`.
