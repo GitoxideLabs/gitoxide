@@ -8,7 +8,7 @@ use std::{
     ptr::{null, null_mut},
 };
 
-use gix_index::entry::{Stat, stat::Time};
+use gix_index::entry::stat::Time;
 use windows_sys::{
     Wdk::Storage::FileSystem::{FILE_FULL_DIR_INFORMATION, FileFullDirectoryInformation, NtQueryDirectoryFile},
     Win32::{
@@ -94,7 +94,7 @@ fn read_records(mut records: &[u8], name: &mut String, mut entry: impl FnMut(&st
         let raw_name = record.get(NAME_OFFSET..)?.get(..name_len)?;
         if raw_name != b".\0"
             && raw_name != b".\0.\0"
-            && let Some(metadata) = metadata(record)?
+            && let Some(metadata) = metadata(record)
             && decode_name(raw_name, name)
         {
             entry(name, metadata);
@@ -120,14 +120,14 @@ fn decode_name(raw: &[u8], out: &mut String) -> bool {
     true
 }
 
-fn metadata(record: &[u8]) -> Option<Option<CachedMetadata>> {
+fn metadata(record: &[u8]) -> Option<CachedMetadata> {
     let attributes = u32::from_le_bytes(field(record, offset_of!(FILE_FULL_DIR_INFORMATION, FileAttributes))?);
     let reparse_tag = u32::from_le_bytes(field(record, offset_of!(FILE_FULL_DIR_INFORMATION, EaSize))?);
     let file_type = if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         // FILE_FULL_DIR_INFORMATION provides the tag in EaSize for reparse
         // points. A missing tag leaves this entry to the live metadata path.
         if reparse_tag == 0 {
-            return Some(None);
+            return None;
         }
         // IsReparseTagNameSurrogate() covers symlinks and directory junctions.
         if reparse_tag & 0x2000_0000 != 0 {
@@ -145,16 +145,12 @@ fn metadata(record: &[u8]) -> Option<Option<CachedMetadata>> {
     let size = i64::from_le_bytes(field(record, offset_of!(FILE_FULL_DIR_INFORMATION, EndOfFile))?);
     let mtime = i64::from_le_bytes(field(record, offset_of!(FILE_FULL_DIR_INFORMATION, LastWriteTime))?);
     let ctime = i64::from_le_bytes(field(record, offset_of!(FILE_FULL_DIR_INFORMATION, CreationTime))?);
-    Some((|| {
-        let size = u64::try_from(size).ok()?;
-        let stat = Stat {
-            mtime: index_time(mtime)?,
-            ctime: index_time(ctime)?,
-            size: size as u32,
-            ..Default::default()
-        };
-        Some(CachedMetadata { stat, size, file_type })
-    })())
+    Some(CachedMetadata {
+        mtime: index_time(mtime)?,
+        ctime: index_time(ctime)?,
+        size: u64::try_from(size).ok()?,
+        file_type,
+    })
 }
 
 fn index_time(ticks: i64) -> Option<Time> {

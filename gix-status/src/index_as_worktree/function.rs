@@ -634,7 +634,7 @@ impl WorktreeMetadata<'_> {
         match self {
             Self::Live(metadata) => gix_index::entry::Stat::from_fs(metadata),
             #[cfg(windows)]
-            Self::Cached(metadata) => Ok(metadata.stat),
+            Self::Cached(metadata) => Ok(metadata.stat()),
         }
     }
 

@@ -15,22 +15,82 @@
 //! The Windows enumeration buffer is reused by the worker. If native
 //! enumeration fails, use the standard-library iterator.
 
-use std::path::Path;
+use std::{ops::Range, path::Path};
 
 use bstr::{BStr, BString, ByteSlice};
+use gix_index::entry::{Stat, stat::Time};
 
 use crate::SymlinkCheck;
 
 mod windows;
 
-/// Metadata for one enumerated directory, keyed by direct filename.
-type DirectoryEntries = hashbrown::HashMap<BString, CachedMetadata>;
+/// Direct entries in bytewise name order, with all names in one backing buffer.
+#[derive(Default)]
+struct DirectoryEntries {
+    names: Vec<u8>,
+    entries: Vec<NamedMetadata>,
+    next: usize,
+}
+
+struct NamedMetadata {
+    name: Range<usize>,
+    metadata: CachedMetadata,
+}
+
+impl DirectoryEntries {
+    fn push(&mut self, name: &[u8], metadata: CachedMetadata) {
+        let start = self.names.len();
+        self.names.extend_from_slice(name);
+        self.entries.push(NamedMetadata {
+            name: start..self.names.len(),
+            metadata,
+        });
+    }
+
+    fn finish(mut self) -> Option<Self> {
+        let name = |item: &NamedMetadata| &self.names[item.name.clone()];
+        if !self.entries.is_sorted_by(|left, right| name(left) < name(right)) {
+            self.entries.sort_unstable_by(|left, right| name(left).cmp(name(right)));
+            if !self.entries.is_sorted_by(|left, right| name(left) < name(right)) {
+                // A directory modified during enumeration can have ambiguous entries.
+                return None;
+            }
+        }
+        Some(self)
+    }
+
+    fn get(&mut self, filename: &BStr) -> Option<&CachedMetadata> {
+        let name = |item: &NamedMetadata| &self.names[item.name.clone()];
+        let filename = filename.as_bytes();
+        // Index checks usually walk a directory in name order. Missing paths,
+        // gaps, and revisits can use the same sorted records for binary search.
+        let position = if self.entries.get(self.next).is_some_and(|entry| name(entry) == filename) {
+            self.next
+        } else {
+            self.entries.binary_search_by(|entry| name(entry).cmp(filename)).ok()?
+        };
+        self.next = position + 1;
+        Some(&self.entries[position].metadata)
+    }
+}
 
 /// The parts of directory entry metadata that status uses.
 pub(crate) struct CachedMetadata {
-    pub(crate) stat: gix_index::entry::Stat,
+    mtime: Time,
+    ctime: Time,
     pub(crate) size: u64,
     pub(crate) file_type: FileType,
+}
+
+impl CachedMetadata {
+    pub(crate) fn stat(&self) -> Stat {
+        Stat {
+            mtime: self.mtime,
+            ctime: self.ctime,
+            size: self.size as u32,
+            ..Default::default()
+        }
+    }
 }
 
 pub(crate) enum FileType {
@@ -128,7 +188,7 @@ impl FsCache {
                 let path = self.paths.verified_path(path.as_ref()).ok()?;
                 directory_entries(path.parent()?, &mut self.reader)
             })
-            .as_ref()?
+            .as_mut()?
             .get(filename)
     }
 }
@@ -139,13 +199,13 @@ fn directory_entries(dir: &Path, reader: &mut windows::DirectoryReader) -> Optio
     let mut entries = DirectoryEntries::default();
     if reader
         .read(dir, |name, metadata| {
-            entries.insert(name.as_bytes().into(), metadata);
+            entries.push(name.as_bytes(), metadata);
         })
         .is_some()
     {
-        return Some(entries);
+        return entries.finish();
     }
-    entries.clear();
+    entries = DirectoryEntries::default();
     for entry in std::fs::read_dir(dir).ok()? {
         let Ok(entry) = entry else { continue };
         let Ok(filename) = entry.file_name().into_string() else {
@@ -161,9 +221,17 @@ fn directory_entries(dir: &Path, reader: &mut windows::DirectoryReader) -> Optio
         let Ok(stat) = gix_index::entry::Stat::from_fs(&metadata.into()) else {
             continue;
         };
-        entries.insert(filename.into(), CachedMetadata { stat, size, file_type });
+        entries.push(
+            filename.as_bytes(),
+            CachedMetadata {
+                mtime: stat.mtime,
+                ctime: stat.ctime,
+                size,
+                file_type,
+            },
+        );
     }
-    Some(entries)
+    entries.finish()
 }
 
 #[cfg(test)]
@@ -264,7 +332,7 @@ mod tests {
         );
         assert_eq!(cached.size, live.len(), "full file size for {name}");
         assert_eq!(
-            cached.stat,
+            cached.stat(),
             gix_index::entry::Stat::from_fs(&live)?,
             "index size, mtime and creation time for {name}"
         );
@@ -293,6 +361,44 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn lookups_use_exact_bytes_across_gaps_and_revisits() {
+        let mut listing = DirectoryEntries::default();
+        for (name, size) in [(b"b", 2), (b"a", 1), (b"B", 3), (b"z", 4)] {
+            listing.push(
+                name,
+                CachedMetadata {
+                    mtime: Time::default(),
+                    ctime: Time::default(),
+                    size,
+                    file_type: FileType::File,
+                },
+            );
+        }
+        let mut listing = listing.finish().expect("names are distinct");
+        for (name, size) in [(b"B", 3), (b"a", 1), (b"z", 4), (b"b", 2), (b"z", 4)] {
+            assert_eq!(
+                listing.get(name.as_bstr()).map(|entry| entry.size),
+                Some(size),
+                "look up the exact name"
+            );
+        }
+        assert!(
+            listing.get(b"A".as_bstr()).is_none(),
+            "leave other spellings to live lookup"
+        );
+        listing.push(
+            b"a",
+            CachedMetadata {
+                mtime: Time::default(),
+                ctime: Time::default(),
+                size: 5,
+                file_type: FileType::File,
+            },
+        );
+        assert!(listing.finish().is_none(), "duplicate names fall back to live metadata");
     }
 
     #[test]
@@ -331,7 +437,7 @@ mod tests {
                 eprintln!("Skipping {name} comparison: fixture could not create symlink (privilege required)");
             }
         }
-        let stat = cache.get(b"file".as_bstr()).expect("file is cached").stat;
+        let stat = cache.get(b"file".as_bstr()).expect("file is cached").stat();
         assert_ne!(
             stat.ctime, stat.mtime,
             "ctime uses creation time, not modification time"
@@ -387,7 +493,7 @@ mod tests {
             (1_u64 << 32) + 123,
             "full file size is available to content comparison"
         );
-        assert_eq!(metadata.stat.size, 123, "only the index size is truncated");
+        assert_eq!(metadata.stat().size, 123, "only the index size is truncated");
         assert_matches_live(&mut cache, "sparse")
     }
 
