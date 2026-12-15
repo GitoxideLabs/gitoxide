@@ -638,6 +638,10 @@ fn resolve_file_type_with_index(
     index_entries: &[gix_index::Entry],
     ignore_case: Option<&gix_index::AccelerateLookup<'_>>,
 ) -> (Option<entry::Kind>, Option<entry::Kind>, Option<entry::Property>) {
+    // The worktree root has no index entry, so classifying it needs no path lookup.
+    if rela_path.is_empty() {
+        return (None, None, None);
+    }
     // TODO: either get this to work for icase as well, or remove the need for it. Logic is different in both branches.
     let mut special_property = None;
 
