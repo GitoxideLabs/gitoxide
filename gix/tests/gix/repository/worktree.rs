@@ -1556,7 +1556,12 @@ mod add {
         assert_eq!(attached.head_id()?.detach(), commit_id);
         assert!(attached_outcome.files_updated > 0, "the target tree was checked out");
         assert!(attached_path.join("this").is_file(), "tracked files are present");
-        assert!(!attached.index()?.entries().is_empty(), "the linked index was written");
+        let index = attached.index()?;
+        assert!(!index.entries().is_empty(), "the linked index was written");
+        assert!(
+            index.tree_is_known_equal(&attached.head_tree_id()?, Default::default()),
+            "the linked index retains its cache-tree through checkout"
+        );
         assert_eq!(
             gix_testtools::git(&attached_path, "status --porcelain")?,
             "",

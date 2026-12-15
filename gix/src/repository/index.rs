@@ -192,7 +192,7 @@ impl crate::Repository {
         })
     }
 
-    /// Create new index-file, which would live at the correct location, in memory from the given `tree`.
+    /// Create a new in-memory index file at the correct location from the given `tree`, including its cache-tree.
     ///
     /// Note that this is an expensive operation as it requires recursively traversing the entire tree to unpack it into the index.
     pub fn index_from_tree(&self, tree: &gix_hash::oid) -> Result<gix_index::File> {

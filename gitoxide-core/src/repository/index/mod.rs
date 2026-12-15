@@ -17,8 +17,8 @@ pub fn from_tree(
 
     let mut index = repo.index_from_tree(&tree)?;
     let options = gix::index::write::Options {
+        extensions: gix::index::write::Extensions::AllUnconditionally,
         skip_hash,
-        ..Default::default()
     };
 
     match index_path {

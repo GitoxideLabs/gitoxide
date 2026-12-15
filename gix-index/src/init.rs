@@ -11,6 +11,7 @@ pub mod from_tree {
     use crate::{
         Entry, PathStorage, State, Version,
         entry::{Flags, Mode, Stat},
+        extension::Tree,
     };
 
     /// Initialization
@@ -35,7 +36,8 @@ pub mod from_tree {
         }
 
         /// Create an index [`State`] by traversing `tree` recursively, accessing sub-trees
-        /// with `objects`.
+        /// with `objects`. Construct its cache-tree during the same traversal when the tree
+        /// can be represented faithfully by the index.
         /// `validate` is used to determine which validations to perform on every path component we see.
         ///
         /// # Security
@@ -47,8 +49,6 @@ pub mod from_tree {
         /// A previous normalization pass tried to remove these conflicts after traversal, but only checked adjacent
         /// entries. That was incomplete because [`Entry::cmp_filepaths()`] can order unrelated paths between a file
         /// and its conflicting child, for example `a`, `a.`, `a/x`.
-        ///
-        /// **No extension data is currently produced**.
         pub fn from_tree<Find>(
             tree: &gix_hash::oid,
             objects: Find,
@@ -64,7 +64,7 @@ pub mod from_tree {
         /// a matching subtree. Matching trees need not be read from `objects`, including the root.
         ///
         /// Cached paths receive the same component validation as traversed paths, and the returned
-        /// entries have empty flags and stat information. No extension data is copied.
+        /// entries have empty flags and stat information. This variant produces no extensions.
         /// Invalid cache nodes, mismatched entry counts, and sparse, unmerged, intent-to-add, or
         /// removed entries fall back to traversal. The cache-tree must describe the current entries;
         /// mutable entry and path access invalidates it to preserve that invariant.
@@ -166,6 +166,17 @@ pub mod from_tree {
                 validate,
                 index.filter(|index| !index.is_sparse() && index.object_hash() == tree.kind()),
             );
+            if index.is_none() {
+                delegate.cache.push((
+                    0,
+                    Tree {
+                        name: Default::default(),
+                        id: tree.to_owned(),
+                        num_entries: None,
+                        children: Vec::new(),
+                    },
+                ));
+            }
             let traversal = if delegate.use_cached_tree::<true>(tree) {
                 Ok(())
             } else {
@@ -177,6 +188,7 @@ pub mod from_tree {
             }
             traversal?;
 
+            let cache_tree = delegate.finish_cache_node();
             let CollectEntries {
                 entries, path_backing, ..
             } = delegate;
@@ -188,7 +200,7 @@ pub mod from_tree {
                 entries,
                 path_backing,
                 is_sparse: false,
-                tree: None,
+                tree: cache_tree,
                 link: None,
                 resolve_undo: None,
                 untracked: None,
@@ -207,6 +219,7 @@ pub mod from_tree {
         validate: gix_validate::path::component::Options,
         invalid_path: Option<(BString, gix_validate::path::component::Error)>,
         index: Option<&'index State>,
+        cache: Vec<(usize, Tree)>,
     }
 
     impl<'index> CollectEntries<'index> {
@@ -219,7 +232,19 @@ pub mod from_tree {
                 validate,
                 invalid_path: None,
                 index,
+                cache: Vec::new(),
             }
+        }
+
+        fn finish_cache_node(&mut self) -> Option<Tree> {
+            let (start, mut node) = self.cache.pop()?;
+            node.num_entries = i32::try_from(self.entries.len() - start).ok().map(|count| count as u32);
+            node.children.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+            if node.children.windows(2).any(|pair| pair[0].name == pair[1].name) {
+                self.cache.clear();
+                return None;
+            }
+            Some(node)
         }
 
         fn use_cached_tree<const COPY_ENTRIES: bool>(&mut self, tree_id: &gix_hash::oid) -> bool {
@@ -348,6 +373,13 @@ pub mod from_tree {
             }
 
             let path_start = self.path_backing.len();
+            if !self.cache.is_empty()
+                && self.entries.last().is_some_and(|previous| {
+                    !Entry::cmp_filepaths(previous.path_in(&self.path_backing), self.path.as_bstr()).is_lt()
+                })
+            {
+                self.cache.clear();
+            }
             self.path_backing.extend_from_slice(&self.path);
 
             let new_entry = Entry {
@@ -371,12 +403,22 @@ pub mod from_tree {
     }
 
     impl Visit for CollectEntries<'_> {
-        fn should_visit_entry(&mut self, _entry: &gix_object::tree::EntryRef<'_>) -> bool {
+        fn should_visit_entry(&mut self, entry: &gix_object::tree::EntryRef<'_>) -> bool {
+            if !self.cache.is_empty() && (entry.mode != entry.mode.normalized() || entry.oid.is_null()) {
+                self.cache.clear();
+            }
             true
         }
 
         fn pop_back_tracked_path_and_set_current(&mut self) {
             self.path = self.path_deque.pop_back().unwrap_or_default();
+            // Depth-first traversal saves one path per parent before descending.
+            if self.cache.len() > self.path_deque.len() + 1
+                && let Some(node) = self.finish_cache_node()
+                && let Some((_, parent)) = self.cache.last_mut()
+            {
+                parent.children.push(node);
+            }
         }
 
         fn pop_front_tracked_path_and_set_current(&mut self) {
@@ -404,6 +446,27 @@ pub mod from_tree {
         }
 
         fn visit_tree(&mut self, entry: &gix_object::tree::EntryRef<'_>) -> Action {
+            if let Some((start, _)) = self.cache.last() {
+                // A tracked file can precede the identically named directory in tree sort order.
+                if self.entries[*start..]
+                    .binary_search_by(|file| {
+                        Entry::cmp_filepaths(file.path_in(&self.path_backing), self.path.as_bstr())
+                    })
+                    .is_ok()
+                {
+                    self.cache.clear();
+                } else {
+                    self.cache.push((
+                        self.entries.len(),
+                        Tree {
+                            name: entry.filename.as_bytes().into(),
+                            id: entry.oid.to_owned(),
+                            num_entries: None,
+                            children: Vec::new(),
+                        },
+                    ));
+                }
+            }
             if self.use_cached_tree::<true>(entry.oid) && self.invalid_path.is_none() {
                 std::ops::ControlFlow::Continue(false)
             } else {
