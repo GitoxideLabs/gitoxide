@@ -4,24 +4,24 @@
 //! `lstat`. This trade only pays off where per-file stat is expensive
 //! and where the dirwalk returns basic stat information, so only on Windows.
 //!
-//! [`FsCache`] lazily enumerates parent directories with
-//! `std::fs::read_dir()` and keeps the results in the status worker
+//! [`FsCache`] lazily enumerates parent directories in batches and keeps the results
+//! in the status worker
 //! that asked for them. It is not a long-lived cache: it is built during one
 //! status call and discarded with the worker state. Lookups are transparent:
 //! misses fall through to a live syscall, so cache misses affect speed only.
 //! Cached entries retain normalized index stats and the filesystem's file type
 //! so worktree checks can compare them directly.
 //!
-//! On Windows, `std::fs::DirEntry::metadata()` reuses enumeration data without
-//! an additional per-entry metadata call. Enumeration throughput may differ
-//! from the previous custom 64-KiB batching; equivalent performance is not
-//! assumed. This cache has no invalidation and is intended only for status.
+//! The Windows enumeration buffer is reused by the worker. If native
+//! enumeration fails, use the standard-library iterator.
 
 use std::path::Path;
 
 use bstr::{BStr, BString, ByteSlice};
 
 use crate::SymlinkCheck;
+
+mod windows;
 
 /// Metadata for one enumerated directory, keyed by direct filename.
 type DirectoryEntries = hashbrown::HashMap<BString, CachedMetadata>;
@@ -30,7 +30,42 @@ type DirectoryEntries = hashbrown::HashMap<BString, CachedMetadata>;
 pub(crate) struct CachedMetadata {
     pub(crate) stat: gix_index::entry::Stat,
     pub(crate) size: u64,
-    pub(crate) file_type: std::fs::FileType,
+    pub(crate) file_type: FileType,
+}
+
+pub(crate) enum FileType {
+    File,
+    Directory,
+    Symlink,
+    Other,
+}
+
+impl FileType {
+    pub(crate) fn is_file(&self) -> bool {
+        matches!(self, Self::File)
+    }
+
+    pub(crate) fn is_dir(&self) -> bool {
+        matches!(self, Self::Directory)
+    }
+
+    pub(crate) fn is_symlink(&self) -> bool {
+        matches!(self, Self::Symlink)
+    }
+}
+
+impl From<std::fs::FileType> for FileType {
+    fn from(kind: std::fs::FileType) -> Self {
+        if kind.is_symlink() {
+            Self::Symlink
+        } else if kind.is_dir() {
+            Self::Directory
+        } else if kind.is_file() {
+            Self::File
+        } else {
+            Self::Other
+        }
+    }
 }
 
 /// Thread-local, lazily populated worktree metadata cache.
@@ -44,6 +79,7 @@ pub struct FsCache {
     /// Verify parents before their first enumeration. Cached names can then be
     /// checked without reconstructing a disk path for each indexed file.
     paths: SymlinkCheck,
+    reader: windows::DirectoryReader,
     /// Cache of direct directory listings, keyed by worktree-relative parent
     /// directory path.
     ///
@@ -68,6 +104,7 @@ impl FsCache {
     pub fn new(worktree: &Path) -> Self {
         FsCache {
             paths: SymlinkCheck::new(worktree.to_owned(), gix_fs::symlink::Junctions::Allow),
+            reader: Default::default(),
             directories: Default::default(),
         }
     }
@@ -89,7 +126,7 @@ impl FsCache {
             .or_insert_with(|| {
                 let path = gix_path::from_bstr(rela_path).ok()?;
                 let path = self.paths.verified_path(path.as_ref()).ok()?;
-                directory_entries(path.parent()?)
+                directory_entries(path.parent()?, &mut self.reader)
             })
             .as_ref()?
             .get(filename)
@@ -98,8 +135,17 @@ impl FsCache {
 
 /// Read direct entries, retaining usable results even if individual entries fail.
 /// Missing names always fall through to live metadata in the status worker.
-fn directory_entries(dir: &Path) -> Option<DirectoryEntries> {
+fn directory_entries(dir: &Path, reader: &mut windows::DirectoryReader) -> Option<DirectoryEntries> {
     let mut entries = DirectoryEntries::default();
+    if reader
+        .read(dir, |name, metadata| {
+            entries.insert(name.as_bytes().into(), metadata);
+        })
+        .is_some()
+    {
+        return Some(entries);
+    }
+    entries.clear();
     for entry in std::fs::read_dir(dir).ok()? {
         let Ok(entry) = entry else { continue };
         let Ok(filename) = entry.file_name().into_string() else {
@@ -108,7 +154,7 @@ fn directory_entries(dir: &Path) -> Option<DirectoryEntries> {
         // On Windows this reuses the directory-enumeration result, without a
         // per-entry metadata syscall, and does not follow symlinks or junctions.
         let Ok(metadata) = entry.metadata() else { continue };
-        let file_type = metadata.file_type();
+        let file_type = metadata.file_type().into();
         let size = metadata.len();
         // Use shared index normalization once per cached entry. Unusable
         // timestamps must take the live path and produce its usual errors.
@@ -135,8 +181,14 @@ mod tests {
     use std::path::PathBuf;
 
     fn fixture() -> TestResult<PathBuf> {
-        let (path, ()) = gix_testtools::scripted_fixture_read_only_with_post("fscache.sh", 2, |fixture| {
+        let (path, ()) = gix_testtools::scripted_fixture_read_only_with_post("fscache.sh", 4, |fixture| {
             if let gix_testtools::FixtureState::Uninitialized(path) = fixture {
+                let wide = path.join("wide");
+                std::fs::create_dir(&wide)?;
+                for n in 0..300 {
+                    std::fs::File::create(wide.join(format!("{}{n:03}", "a".repeat(110))))?;
+                }
+                std::fs::File::create(wide.join("café"))?;
                 // Ensure mtime differs from creation time, including a subsecond component.
                 std::fs::File::options()
                     .write(true)
@@ -240,6 +292,22 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn native_reader_consumes_multiple_batches() -> TestResult {
+        let worktree = fixture()?;
+        let mut reader = windows::DirectoryReader::default();
+        let mut names = std::collections::BTreeSet::new();
+        reader
+            .read(&worktree.join("wide"), |name, metadata| {
+                assert!(metadata.file_type.is_file(), "the native listing gives the type");
+                names.insert(name.to_owned());
+            })
+            .expect("a Windows directory is readable without the fallback");
+        assert_eq!(names.len(), 301, "the buffer is reused until enumeration completes");
+        assert!(names.contains("café"), "the native listing decodes UTF-16 names");
         Ok(())
     }
 
