@@ -49,6 +49,7 @@ portable-atomic = "1"
 
 [target.'cfg(windows)'.dependencies]
 hashbrown = "0.17.2"
+windows-sys = { version = "0.61.2", features = ["Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
 
 [dev-dependencies]
 insta = "1.46.3"
