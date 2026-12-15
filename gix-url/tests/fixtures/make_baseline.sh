@@ -100,6 +100,24 @@ tests+=(
   "git://ex%41mple.xz:9419/repo.git"
   "git://[2001:DB8::A]/repo"
 )
+# Git preserves whitespace in usernames and paths, and only decodes valid, non-NUL percent escapes.
+tests+=(
+  "git://host.xz/a b"
+  "ssh://us er@host.xz/repo with spaces"
+  "ssh://host.xz:22/a b"
+  "ssh://host.xz/100%/done"
+  "ssh://host.xz/%zz"
+  "ssh://host.xz/%"
+  "ssh://host.xz/%2"
+  "ssh://host.xz/%00"
+  "ssh://host.xz/a%00%252F"
+  "git://host.xz/a%00%252F"
+  "ssh://host.xz/a%20b%zz"
+  "ssh://user@host%zz:22/repo"
+  "ssh://user@host%00.xz/repo"
+  "git://host%/"
+  "ssh://[fe80::1%eth0]/repo"
+)
 # Only brackets at the start of the host can hide colons from the SCP separator search.
 tests+=(
   "foo[bar:baz]"

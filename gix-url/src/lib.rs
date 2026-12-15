@@ -61,6 +61,7 @@ mod simple_url;
 /// This accepts standard URLs, SCP-like SSH locations, remote-helper locations and local paths. URL and SCP-like
 /// inputs must be UTF-8; remote-helper addresses and local paths retain arbitrary bytes.
 /// Errors with input context include offending bytes as `input` [metadata](gix_error::Error::metadata()).
+/// For non-`file` `scheme://` URLs, the authority, including userinfo, is limited to 1,024 bytes as written.
 /// Overlong URLs may retain only a prefix of the input.
 ///
 /// A user-qualified bracketed IPv6 target requires a repository path, as in `user@[::1]:repo`.
@@ -215,9 +216,10 @@ pub struct Url {
     pub port: Option<u16>,
     /// The path portion of the URL, usually the location of the git repository.
     ///
-    /// Percent-encoded characters are decoded during parsing (e.g., `%20` becomes a space in this field). An unchanged
-    /// parsed path may retain its original encoded spelling for serialization. Constructed or modified HTTP paths are
-    /// percent-encoded during canonical serialization; other schemes write the path bytes as stored.
+    /// Percent-encoded characters are decoded during parsing (e.g., `%20` becomes a space in this field). SSH and Git
+    /// URLs leave malformed escapes and `%00` as written. An unchanged parsed path may retain its original encoded
+    /// spelling for serialization. Constructed or modified HTTP paths are percent-encoded during canonical
+    /// serialization; other schemes write the path bytes as stored.
     ///
     /// Path normalization during parsing:
     /// - SSH/Git schemes: Leading `/~` is stripped (e.g., `/~repo` becomes `~repo`)
@@ -270,7 +272,10 @@ impl<'de> serde::Deserialize<'de> for Url {
         }
 
         let mut fields = Fields::deserialize(deserializer)?;
-        if fields.path_with_percent_escapes.as_ref() == Some(&fields.path) {
+        // Non-HTTP URLs can legitimately keep escapes like `%00` in both path fields.
+        if matches!(fields.scheme, Scheme::Http | Scheme::Https)
+            && fields.path_with_percent_escapes.as_ref() == Some(&fields.path)
+        {
             fields.path_with_percent_escapes = Some(encode_legacy_http_path(&fields.path));
             fields.path = percent_encoding::percent_decode(&fields.path)
                 .collect::<Vec<_>>()
@@ -525,7 +530,8 @@ impl Url {
 
     fn path_with_percent_escapes(&self) -> Option<&BStr> {
         let encoded = self.path_with_percent_escapes.as_ref()?;
-        percent_encoding::percent_decode(encoded)
+        let strict = matches!(self.scheme, Scheme::Http | Scheme::Https);
+        simple_url::percent_decode_bytes(encoded, strict)
             .eq(self.path.iter().copied())
             .then_some(encoded.as_ref())
     }

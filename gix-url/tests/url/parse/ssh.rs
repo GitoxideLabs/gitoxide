@@ -689,6 +689,18 @@ fn percent_encoded_paths_are_decoded_and_the_original_is_retained() -> gix_testt
             "/a%20b",
             "original paths are available independently of the URL scheme",
         ),
+        (
+            "ssh://host.xz/a%00%252F",
+            "/a%00%2F",
+            "/a%00%252F",
+            "a literal %00 must not discard the SSH path's escaped spelling",
+        ),
+        (
+            "git://host.xz/a%00%252F",
+            "/a%00%2F",
+            "/a%00%252F",
+            "a literal %00 must not discard the Git path's escaped spelling",
+        ),
     ] {
         let url = gix_url::parse(input)?;
         assert_eq!(url.path, decoded_path, "{message}");
@@ -721,9 +733,7 @@ fn ipv6_address_scp_like_with_user() -> gix_testtools::TestResult {
 
 #[test]
 fn whitespace_in_user_and_path_is_kept_like_git() -> gix_testtools::TestResult {
-    // Only HTTP(S) URLs are validated against RFC 3986 (#2355). Git keeps whitespace in SSH URLs:
-    //   `git fetch-pack --diag-url 'ssh://us er@host.xz/repo with spaces'`
-    //   reports `userandhost=us er@host.xz` and `path=/repo with spaces`.
+    // The HTTP(S) whitespace restriction (#2355) does not apply to SSH usernames or paths.
     let url = gix_url::parse("ssh://us er@host.xz/repo with spaces")?;
     assert_eq!(url.user(), Some("us er"));
     assert_eq!(url.host_unbracketed(), Some("host.xz"));
@@ -739,30 +749,51 @@ fn whitespace_in_user_and_path_is_kept_like_git() -> gix_testtools::TestResult {
 }
 
 #[test]
+fn authority_length_limit_counts_userinfo_whitespace() -> gix_testtools::TestResult {
+    let user = "u".repeat(1024 - " @host.xz".len());
+    let at_limit = format!("ssh://{user} @host.xz/repo");
+    assert_eq!(
+        gix_url::parse(at_limit)?.user().map(str::len),
+        Some(user.len() + 1),
+        "exactly 1024 raw authority bytes are accepted, including userinfo whitespace"
+    );
+    let over_limit = format!("ssh://{user}  @host.xz/repo");
+    assert!(
+        gix_url::parse(over_limit).is_err(),
+        "one more raw space exceeds the authority limit"
+    );
+    Ok(())
+}
+
+#[test]
 fn undecodable_percent_escapes_in_paths_are_kept_like_git() -> gix_testtools::TestResult {
-    // Git only decodes well-formed escapes (`url_decode_internal()` in `url.c`) and keeps the rest:
-    //   `git fetch-pack --diag-url 'ssh://host.xz/100%/done'` reports `path=/100%/done`.
-    // `%00` is among the escapes it leaves alone, so a URL never gains a NUL byte.
+    // Git leaves `%00` intact to avoid introducing a NUL byte.
     for (input, path) in [
+        ("ssh://host.xz/%00", "/%00"),
         ("ssh://host.xz/100%/done", "/100%/done"),
         ("ssh://host.xz/%zz", "/%zz"),
         ("ssh://host.xz/%", "/%"),
         ("ssh://host.xz/%2", "/%2"),
-        ("ssh://host.xz/%00", "/%00"),
         // What can be decoded is decoded, the rest is kept.
         ("ssh://host.xz/a%20b%zz", "/a b%zz"),
     ] {
         let url = gix_url::parse(input)?;
         assert_eq!(url.path, path, "the path is kept where it cannot be decoded: {input}");
         assert_eq!(url.to_bstring(), input, "serialization remains lossless: {input}");
+        #[cfg(feature = "serde")]
+        {
+            let restored: gix_url::Url = serde_json::from_slice(&serde_json::to_vec(&url)?)?;
+            assert_eq!(
+                restored, url,
+                "Serde preserves the path and its saved spelling: {input}"
+            );
+        }
     }
     Ok(())
 }
 
 #[test]
 fn undecodable_percent_escapes_in_ssh_hosts_are_kept_like_git() -> gix_testtools::TestResult {
-    //   `git fetch-pack --diag-url 'ssh://user@host%zz:22/repo'` reports `userandhost=user@host%zz`
-    // and `git fetch-pack --diag-url 'ssh://user@host%00.xz/repo'` reports `userandhost=user@host%00.xz`.
     for (input, host) in [
         ("ssh://user@host%zz:22/repo", "host%zz"),
         ("ssh://user@host%00.xz/repo", "host%00.xz"),
@@ -781,8 +812,6 @@ fn undecodable_percent_escapes_in_ssh_hosts_are_kept_like_git() -> gix_testtools
 
 #[test]
 fn unencoded_ipv6_zone_identifier_is_kept_like_git() -> gix_testtools::TestResult {
-    //   `git fetch-pack --diag-url 'ssh://[fe80::1%eth0]/repo'` reports `userandhost=fe80::1%eth0`,
-    // the same host as the `%25eth0` spelling above.
     let url = gix_url::parse("ssh://[fe80::1%eth0]/repo")?;
     assert_eq!(url.host_unbracketed(), Some("fe80::1%eth0"));
     assert_eq!(url.path, "/repo");

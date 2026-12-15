@@ -1,5 +1,4 @@
-use percent_encoding::percent_decode_str;
-
+use bstr::ByteSlice;
 use gix_error::{ErrorExt, Message, OptionExt, Result, ResultExt, bail, ensure, validation};
 
 /// A minimal URL parser that extracts only what we need for git URLs.
@@ -53,50 +52,37 @@ fn has_valid_percent_encoding(input: &str) -> bool {
     true
 }
 
-/// Decode every well-formed escape of a percent-encoded string, and fail if the result is not valid
-/// UTF-8. Returns the original string if it contains no percent-encoding. Malformed escapes are left
-/// alone, so callers that need them rejected check with `has_valid_percent_encoding()` first.
-///
-/// With `strict` unset, escapes are decoded the way Git does it instead, see
-/// [`percent_decode_like_git()`].
-fn percent_decode(s: &str, strict: bool) -> Result<String> {
-    if !strict {
-        return percent_decode_like_git(s);
-    }
-    percent_decode_str(s)
-        .decode_utf8()
-        .map(std::borrow::Cow::into_owned)
-        .or_raise(invalid_domain_character)
-}
-
-/// Decode percent escapes like `url_decode_internal()` in Git's `url.c` does: a well-formed `%XY` that
-/// does not name NUL becomes that byte, and every other byte is kept as written. Unlike HTTP, SSH and Git
-/// URLs are not required to be well-formed IRIs by Git, so a stray `%` is data, not an error. The result
-/// must be valid UTF-8.
-fn percent_decode_like_git(s: &str) -> Result<String> {
+/// Decode well-formed percent escapes. With `strict` unset, preserve `%00` as Git's
+/// `url_decode_internal()` in `url.c` does. Malformed escapes are left alone in either mode;
+/// callers that need them rejected check with `has_valid_percent_encoding()` first.
+pub(crate) fn percent_decode_bytes(mut input: &[u8], strict: bool) -> impl Iterator<Item = u8> + '_ {
     fn hex(byte: u8) -> Option<u8> {
         (byte as char).to_digit(16).map(|digit| digit as u8)
     }
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut pos = 0;
-    while pos < bytes.len() {
-        if bytes[pos] == b'%'
-            && let (Some(high), Some(low)) = (
-                bytes.get(pos + 1).copied().and_then(hex),
-                bytes.get(pos + 2).copied().and_then(hex),
-            )
+
+    std::iter::from_fn(move || {
+        let (&byte, rest) = input.split_first()?;
+        input = rest;
+        if byte == b'%'
+            && let [high, low, tail @ ..] = rest
+            && let (Some(high), Some(low)) = (hex(*high), hex(*low))
         {
             let value = high * 16 + low;
-            if value != 0 {
-                out.push(value);
-                pos += 3;
-                continue;
+            if strict || value != 0 {
+                input = tail;
+                return Some(value);
             }
         }
-        out.push(bytes[pos]);
-        pos += 1;
+        Some(byte)
+    })
+}
+
+fn percent_decode(s: &str, strict: bool) -> Result<String> {
+    if !s.contains('%') {
+        return Ok(s.to_owned());
     }
+    let mut out = Vec::with_capacity(s.len());
+    out.extend(percent_decode_bytes(s.as_bytes(), strict));
     String::from_utf8(out).or_raise(invalid_domain_character)
 }
 
@@ -153,6 +139,16 @@ fn normalize_ipv6_literal(host: &str, lowercase: bool) -> Option<String> {
     ))
 }
 
+/// Find the end of the raw authority. Outside HTTP(S), Git treats `?` and `#` as authority text.
+pub(crate) fn authority_end(after_scheme: &[u8], is_http: bool) -> usize {
+    if is_http {
+        after_scheme.find_byteset(b"/?#")
+    } else {
+        after_scheme.find_byte(b'/')
+    }
+    .unwrap_or(after_scheme.len())
+}
+
 impl ParsedUrl {
     /// Parse a URL string into its components.
     /// Expected format: scheme://[user[:password]@]host[:port]/path
@@ -174,18 +170,12 @@ impl ParsedUrl {
             bail!(relative_url_without_base());
         }
 
-        // Git treats query and fragment delimiters as authority text outside HTTP URLs.
-        let path_start = if matches!(scheme_str, "http" | "https") {
-            after_scheme.find(['/', '?', '#'])
-        } else {
-            after_scheme.find('/')
-        }
-        .unwrap_or(after_scheme.len());
+        let strict_authority = matches!(scheme_str, "http" | "https");
+        let path_start = authority_end(after_scheme.as_bytes(), strict_authority);
         let authority = &after_scheme[..path_start];
         ensure!(!authority.contains('\\'), invalid_domain_character());
 
         let allow_unbracketed_ipv6 = matches!(scheme_str, "git" | "ssh" | "git+ssh" | "ssh+git");
-        let strict_authority = matches!(scheme_str, "http" | "https");
 
         // Only HTTP(S) URLs are validated against RFC 3986 (#2355): whitespace and malformed escapes
         // there could change where the host, the credentials or the path end. Git's own URL parser

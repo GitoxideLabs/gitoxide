@@ -157,7 +157,6 @@ mod git {
 
     #[test]
     fn whitespace_in_path_is_kept_like_git() -> gix_testtools::TestResult {
-        // `git fetch-pack --diag-url 'git://host.xz/a b'` reports `path=/a b`; see `parse::ssh`.
         let url = gix_url::parse("git://host.xz/a b")?;
         assert_eq!(url.path, "/a b");
         assert_eq!(url.to_bstring(), "git://host.xz/a b");
