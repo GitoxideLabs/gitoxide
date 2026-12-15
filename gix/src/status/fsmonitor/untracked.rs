@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs::File,
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
@@ -113,6 +113,7 @@ impl super::Refresh {
             trust_monitor,
             dirwalk,
             fscache,
+            options.thread_limit,
         );
         match listing {
             Ok(Some(listing)) => {
@@ -161,6 +162,7 @@ fn listing<'index>(
     trust_monitor: bool,
     dirwalk: gix_dir::walk::Options<'_>,
     fscache: bool,
+    thread_limit: Option<usize>,
 ) -> Result<Option<CachedListing>> {
     let stat_options = (!trust_monitor)
         .then(|| {
@@ -214,7 +216,23 @@ fn listing<'index>(
                     dir.untracked_entries().is_empty()
                 }
         });
-    let root_metadata = if fscache && only_root_files {
+    let all_directories_valid = cfg!(windows)
+        && only_root_files
+        && dirs.len() >= 1024
+        && stat_options.is_some_and(|options| {
+            let threads = gix_parallel::num_threads(thread_limit).min(8);
+            threads > 1
+                && validate_complete_cache(
+                    &root,
+                    dirs,
+                    index,
+                    options,
+                    repo.object_hash(),
+                    support_precious,
+                    threads,
+                )
+        });
+    let root_metadata = if fscache && only_root_files && !all_directories_valid {
         root_directory_metadata(&root, dirs[0].sub_directories().len())
     } else {
         None
@@ -235,7 +253,9 @@ fn listing<'index>(
             continue;
         }
         let disk_path = || crate::path::from_bstr(&path).map(|path| root.join(path));
-        let valid = if let Some(options) = stat_options {
+        let valid = if all_directories_valid {
+            true
+        } else if let Some(options) = stat_options {
             let live;
             let metadata =
                 if let Some(metadata) = root_metadata.as_ref().and_then(|metadata| metadata.get(path.as_bstr())) {
@@ -260,7 +280,8 @@ fn listing<'index>(
             valid_listings[position]
         };
         // A fresh directory in which Git observed no ignore file still has none.
-        if (!valid || dir.exclude_file_oid().is_some())
+        if !all_directories_valid
+            && (!valid || dir.exclude_file_oid().is_some())
             && !validate_ignore(
                 &disk_path()?.join(".gitignore"),
                 dir.exclude_file_oid(),
@@ -441,6 +462,80 @@ fn listing<'index>(
         out.directories.insert(path, dir);
     }
     Ok(Some(out))
+}
+
+/// Validate disjoint subtrees concurrently, reading each parent before its children.
+/// A stale directory or an incompatible ignore file leaves validation to the regular walk.
+fn validate_complete_cache(
+    root: &Path,
+    dirs: &[Directory],
+    index: &gix_index::State,
+    options: gix_index::entry::stat::Options,
+    hash: gix_hash::Kind,
+    support_precious: bool,
+    threads: usize,
+) -> bool {
+    let timestamp = index.timestamp();
+    let validate = |position: usize, path: &BStr| {
+        let dir = &dirs[position];
+        let Ok(path) = crate::path::from_bstr(path) else {
+            return false;
+        };
+        let disk_path = root.join(path);
+        dir.stat().is_some_and(|cached| {
+            !cached.is_racy(timestamp, options)
+                && directory_stat(&disk_path)
+                    .is_some_and(|actual| normalize_directory_stat(*cached).matches(&actual, options))
+        }) && (dir.exclude_file_oid().is_none()
+            || validate_ignore(
+                &disk_path.join(".gitignore"),
+                dir.exclude_file_oid(),
+                hash,
+                support_precious,
+            )
+            .is_ok_and(|matches| matches))
+    };
+    let children = |position: usize, path: BString| {
+        dirs[position].sub_directories().iter().map(move |&child| {
+            let name = dirs[child].name();
+            component(name).then(|| (child, join(path.as_bstr(), name))).ok_or(())
+        })
+    };
+    // A few subtrees per worker give the scheduler work even when most of the
+    // directories are under just one of the worktree's top-level directories.
+    let mut frontier = VecDeque::from([(0, BString::default())]);
+    while frontier.len() < threads * 8 {
+        let Some((position, path)) = frontier.pop_front() else {
+            return true;
+        };
+        if !validate(position, path.as_bstr()) {
+            return false;
+        }
+        for child in children(position, path) {
+            let Ok(child) = child else { return false };
+            frontier.push_back(child);
+        }
+    }
+    gix_parallel::in_parallel_with_slice(
+        frontier.make_contiguous(),
+        Some(threads),
+        |_| Vec::new(),
+        |subtree, pending, _, stopped, _| {
+            pending.push(std::mem::take(subtree));
+            while let Some((position, path)) = pending.pop() {
+                if stopped() || !validate(position, path.as_bstr()) {
+                    return Err(());
+                }
+                for child in children(position, path) {
+                    pending.push(child?);
+                }
+            }
+            Ok(())
+        },
+        || Some(std::time::Duration::from_secs(1)),
+        |_| (),
+    )
+    .is_ok()
 }
 
 // On Windows, enumeration supplies metadata for direct children. Bound the work
