@@ -554,6 +554,8 @@ impl<'index> State<'_, 'index> {
         } else {
             metadata.len()
         };
+        #[cfg(windows)]
+        let mut new_stat = new_stat;
         let fetch_data = ReadDataImpl {
             buf: &mut self.buf,
             path: worktree_path,
@@ -577,6 +579,8 @@ impl<'index> State<'_, 'index> {
             worktree_reads: self.worktree_reads,
             worktree_bytes: self.worktree_bytes,
             odb_reads: self.odb_reads,
+            #[cfg(windows)]
+            symlink_size: &mut new_stat.size,
             odb_bytes: self.odb_bytes,
         };
         let content_change = diff
@@ -593,9 +597,11 @@ impl<'index> State<'_, 'index> {
                 }
                 .into(),
             ))
-        } else {
+        } else if racy_clean || new_stat != entry.stat {
             self.entries_to_update.fetch_add(1, Ordering::Relaxed);
             Ok(Some(EntryStatus::NeedsUpdate(new_stat)))
+        } else {
+            Ok(None)
         }
     }
 }
@@ -715,6 +721,8 @@ where
     worktree_reads: &'a AtomicUsize,
     odb_bytes: &'a AtomicU64,
     odb_reads: &'a AtomicUsize,
+    #[cfg(windows)]
+    symlink_size: &'a mut u32,
 }
 
 impl<'a, Find> traits::ReadData<'a> for ReadDataImpl<'a, Find>
@@ -757,6 +765,11 @@ where
                 std::fs::read_link(self.path).or_raise(|| message("Could not read symbolic link"))?,
             )?);
             self.buf.extend_from_slice(&symlink_path);
+            // Git for Windows saves the encoded target length in the index.
+            #[cfg(windows)]
+            {
+                *self.symlink_size = symlink_path.len() as u32;
+            }
             self.worktree_bytes.fetch_add(self.buf.len() as u64, Ordering::Relaxed);
             Stream {
                 inner: ToGitOutcome::Buffer(self.buf),

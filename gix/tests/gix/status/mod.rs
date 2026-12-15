@@ -599,6 +599,83 @@ mod into_iter {
     }
 
     #[test]
+    fn content_check_with_identical_stat_needs_no_index_write() -> TestResult {
+        let root = gix_testtools::scripted_fixture_read_only("status-identical-stat.sh")?;
+        let repo = gix::open_opts(root, gix::open::Options::isolated())?;
+        let index = repo.index()?;
+        let entry = index
+            .entry_by_path("empty".into())
+            .expect("the fixture tracks the filtered file");
+        assert_eq!(entry.stat.size, 0, "the worktree file is empty");
+        assert!(!entry.id.is_empty_blob(), "the clean filter supplies content");
+
+        let mut status = repo
+            .status(gix::progress::Discard)?
+            .untracked_files(gix::status::UntrackedFiles::None)
+            .into_index_worktree_iter(None)?;
+        assert!(
+            status.next().transpose()?.is_none(),
+            "the filtered content matches the index"
+        );
+        let outcome = status.into_outcome().expect("status completed");
+        assert_eq!(
+            outcome.index_worktree.tracked_file_modification.worktree_files_read, 1,
+            "a zero cached size still requires checking the contents of a nonempty blob"
+        );
+        assert!(!outcome.has_changes(), "identical stat data needs no index write");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn git_staged_symlink_sizes_need_no_index_write() -> TestResult {
+        if gix_testtools::run_in_isolated_process()? {
+            return Ok(());
+        }
+        let (fixture, supported) =
+            gix_testtools::scripted_fixture_read_only_with_post("status-identical-stat.sh", 1, |fixture| {
+                let root = fixture.path().join("native-symlink");
+                if let gix_testtools::FixtureState::Uninitialized(_) = fixture {
+                    std::fs::create_dir(&root)?;
+                    match std::os::windows::fs::symlink_file("target", root.join("link")) {
+                        Ok(()) => {}
+                        Err(err)
+                            if err.kind() == std::io::ErrorKind::PermissionDenied
+                                || err.raw_os_error() == Some(1314) =>
+                        {
+                            return Ok(false);
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                    gix_testtools::git(&root, "init -q")?;
+                    gix_testtools::git(&root, "config core.symlinks true")?;
+                    gix_testtools::git(&root, "add link")?;
+                }
+                Ok(root.join("link").is_symlink())
+            })?;
+        if !supported {
+            return Ok(());
+        }
+        for fscache in [false, true] {
+            let repo = gix::open_opts(
+                fixture.join("native-symlink"),
+                gix::open::Options::isolated().config_overrides([format!("core.fscache={fscache}")]),
+            )?;
+            let index = repo.index()?;
+            let entry = index.entry_by_path("link".into()).expect("Git tracked the symlink");
+            assert_eq!(entry.stat.size, 6, "Git stores the target length");
+            let mut status = repo
+                .status(gix::progress::Discard)?
+                .untracked_files(gix::status::UntrackedFiles::None)
+                .into_index_worktree_iter(None)?;
+            assert!(status.next().transpose()?.is_none(), "the tracked link is clean");
+            let outcome = status.into_outcome().expect("status completed");
+            assert!(!outcome.has_changes(), "the saved target length is already current");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn conflict_paths_are_reported_once_like_git() -> TestResult {
         use gix::status::{
             UntrackedFiles, index_worktree::Item as WorktreeItem, plumbing::index_as_worktree::EntryStatus,

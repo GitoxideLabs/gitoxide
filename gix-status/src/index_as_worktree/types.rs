@@ -207,11 +207,9 @@ pub enum EntryStatus<T = (), U = ()> {
     },
     /// There is no conflict and a change was discovered.
     Change(Change<T, U>),
-    /// The entry didn't change, but its state caused extra work that can be avoided next time if its stats would be updated to the
-    /// given stat.
+    /// The entry is clean. Refreshing its stat data or the index timestamp can avoid a content check next time.
     NeedsUpdate(
-        /// The new stats which represent what's currently in the working tree. If these replace the current stats in the entry,
-        /// next time this operation runs we can determine the actual state much faster.
+        /// The current worktree stat to record when refreshing the index.
         gix_index::entry::Stat,
     ),
     /// An index entry that corresponds to an untracked worktree file marked with `git add --intent-to-add`.
