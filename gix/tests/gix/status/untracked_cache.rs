@@ -208,12 +208,11 @@ fn untracked_cache_reuses_current_directories_without_fsmonitor() -> TestResult 
     Ok(())
 }
 
-#[test]
-fn fresh_cache_with_only_root_untracked_files_skips_tracked_subdirectories() -> TestResult {
-    if gix_testtools::run_in_isolated_process()? {
-        return Ok(());
-    }
-    let fixture = fixture_with(304, |fixture| {
+fn complete_cache_fixture(
+    version: u32,
+    mut after_priming: impl FnMut(&Path) -> gix_testtools::Result,
+) -> TestResult<PathBuf> {
+    let fixture = fixture_with(version, |fixture| {
         let root = fixture.join("root-untracked");
         std::fs::create_dir(&root)?;
         gix_testtools::git(&root, "init -q")?;
@@ -237,19 +236,30 @@ fn fresh_cache_with_only_root_untracked_files_skips_tracked_subdirectories() -> 
                 std::fs::write(dir.join("tracked"), "")?;
             }
         }
+        std::fs::write(root.join("two/nested/.gitignore"), "ignored\n")?;
+        std::fs::write(root.join("two/nested/ignored"), "")?;
         gix_testtools::git(&root, "add .")?;
         gix_testtools::git(&root, "commit -qm initial")?;
         std::fs::write(root.join("untracked"), "")?;
         gix_testtools::git(&root, "config core.ignoreCase true")?;
         gix_testtools::git(&root, "config core.untrackedCache true")?;
         prime_cache(&root)?;
+        after_priming(&root)?;
         std::fs::File::options()
             .write(true)
             .open(root.join(".git/index"))?
             .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))?;
         Ok(())
     })?;
-    let root = fixture.join("root-untracked");
+    Ok(fixture.join("root-untracked"))
+}
+
+#[test]
+fn fresh_cache_with_only_root_untracked_files_skips_tracked_subdirectories() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let root = complete_cache_fixture(308, |_| Ok(()))?;
     let repo = gix::open_opts(&root, gix::open::Options::isolated())?;
     for thread_limit in [1, 4] {
         let (paths, outcome) = collect(
@@ -268,6 +278,56 @@ fn fresh_cache_with_only_root_untracked_files_skips_tracked_subdirectories() -> 
             walk.read_dir_calls, 0,
             "fresh subtrees need no filesystem reads: {walk:?}"
         );
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn large_cache_revalidates_directories_and_ignore_rules_after_tracked_checks() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    for (version, changed, contents) in [
+        (309, "two/nested/new", "new"),
+        (310, "two/nested/.gitignore", "something-else\n"),
+    ] {
+        let root = complete_cache_fixture(version, |root| {
+            // Status can compare whole seconds. Editing an existing `.gitignore` leaves
+            // its parent directory's mtime alone, unlike creating a new file.
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            std::fs::write(root.join(changed), contents)?;
+            let baseline = gix_testtools::git_command(root)
+                .args([
+                    "--no-optional-locks",
+                    "-c",
+                    "core.untrackedCache=false",
+                    "status",
+                    "--porcelain=v1",
+                ])
+                .output()?;
+            assert!(baseline.status.success(), "Git supplies a fresh status: {baseline:?}");
+            std::fs::write(root.join(".git/expected-status"), baseline.stdout)?;
+            Ok(())
+        })?;
+        let repo = gix::open_opts(&root, gix::open::Options::isolated())?;
+        let index = repo.index()?;
+        assert!(
+            index.untracked().is_some_and(|cache| cache.directories().len() >= 1024),
+            "the original cache is large enough to reuse tracked metadata"
+        );
+        let mut expected: Vec<_> = std::fs::read_to_string(root.join(".git/expected-status"))?
+            .lines()
+            .map(|line| line[3..].to_owned())
+            .collect();
+        expected.sort();
+        let (paths, _) = collect(
+            repo.status(gix::progress::Discard)?
+                .index_worktree_options_mut(|options| options.thread_limit = Some(4))
+                .dirwalk_options(|options| options.allow_untyped_untracked(true))
+                .into_index_worktree_iter(None)?,
+        )?;
+        assert_eq!(paths, expected, "status sees the change to {changed}");
     }
     Ok(())
 }

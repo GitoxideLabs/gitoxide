@@ -33,8 +33,16 @@ impl SymlinkCheck {
     /// The root and leaf are not checked. The leaf may be a symbolic link or not exist at all.
     /// Missing intermediate directories cause an error.
     pub fn verified_path(&mut self, relative_path: impl ToNormalPathComponents) -> std::io::Result<&Path> {
+        self.verified_path_with(relative_path, |_, _| {})
+    }
+
+    pub(crate) fn verified_path_with(
+        &mut self,
+        relative_path: impl ToNormalPathComponents,
+        observe: impl FnMut(&Path, std::fs::Metadata),
+    ) -> std::io::Result<&Path> {
         self.inner
-            .make_relative_path_current(relative_path, &mut Delegate(self.junctions))?;
+            .make_relative_path_current(relative_path, &mut Delegate(self.junctions, observe))?;
         Ok(self.inner.current())
     }
 
@@ -55,9 +63,9 @@ impl SymlinkCheck {
     }
 }
 
-struct Delegate(Junctions);
+struct Delegate<F>(Junctions, F);
 
-impl gix_fs::stack::Delegate for Delegate {
+impl<F: FnMut(&Path, std::fs::Metadata)> gix_fs::stack::Delegate for Delegate<F> {
     fn push_directory(&mut self, _stack: &Stack) -> std::io::Result<()> {
         Ok(())
     }
@@ -67,11 +75,13 @@ impl gix_fs::stack::Delegate for Delegate {
             return Ok(());
         }
 
-        if self.0.is_symlink(stack.current())? {
+        let metadata = stack.current().symlink_metadata()?;
+        if metadata.is_symlink() && (!cfg!(windows) || self.0.is_symlink(stack.current())?) {
             return Err(std::io::Error::other(
                 gix_error::message!("{}", CANNOT_STEP_THROUGH_SYMLINK).validation(),
             ));
         }
+        self.1(stack.current_relative(), metadata);
         Ok(())
     }
 
