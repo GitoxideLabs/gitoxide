@@ -44,6 +44,188 @@ mod into_iter {
 
     use crate::status::{repo, submodule_repo};
 
+    #[test]
+    fn unavailable_clean_filters_are_reported_per_entry() -> TestResult {
+        use gix::{filter::plumbing::driver::apply::CleanFilterError, sec::Trust, status::plumbing::EntryError};
+        use std::{io::Read, path::Path};
+
+        let fixture = gix_testtools::scripted_fixture_read_only("status-clean-filter.sh")?;
+        let with_filter = std::fs::read_to_string(fixture.join(".git/status-with-filter"))?;
+        let without_filter = std::fs::read_to_string(fixture.join(".git/status-without-filter"))?;
+        assert!(
+            !with_filter.contains("tracked.filtered") && without_filter.contains(" M tracked.filtered"),
+            "Git's optional clean filter distinguishes actual content changes from worktree spellings"
+        );
+
+        for (trust, clean_override, available) in [
+            (Trust::Full, None, true),
+            (Trust::Reduced, None, false),
+            (Trust::Full, Some("filter.demo.clean="), false),
+            (Trust::Full, Some("filter.demo.clean=./missing-filter-3340"), false),
+            (Trust::Full, Some("filter.demo.clean=./missing-filter-3340 %f"), false),
+        ] {
+            let repo = gix::open_opts(
+                &fixture,
+                gix::open::Options::isolated()
+                    .with_trust(trust)
+                    .config_overrides(clean_override),
+            )?;
+            if trust == Trust::Reduced {
+                let (mut pipeline, index) = repo.filter_pipeline(None)?;
+                let mut cleaned = Vec::new();
+                pipeline
+                    .convert_to_git(&b"smudged\n"[..], Path::new("tracked.filtered"), &index)?
+                    .read_to_end(&mut cleaned)?;
+                assert_eq!(
+                    cleaned, b"smudged\n",
+                    "the ordinary filter pipeline still falls back to its input"
+                );
+            }
+            for rewrites in [None, Some(Rewrites::default())] {
+                let mut paths = Vec::new();
+                let mut failures = Vec::new();
+                let mut iter = repo
+                    .status(gix::progress::Discard)?
+                    .untracked_files(gix::status::UntrackedFiles::Files)
+                    .index_worktree_rewrites(rewrites)
+                    .into_index_worktree_iter(None)?;
+                for item in iter.by_ref() {
+                    match item {
+                        Ok(item) => paths.push(item.rela_path().to_string()),
+                        Err(err) => {
+                            let entry = err
+                                .error()
+                                .downcast_ref::<EntryError>()
+                                .expect("recoverable entry error");
+                            assert_eq!(
+                                err.downcast_any_ref::<CleanFilterError>()
+                                    .map(|err| err.name.as_slice()),
+                                Some(b"demo".as_slice()),
+                                "the cause identifies the selected filter"
+                            );
+                            failures.push(entry.path.strip_prefix(&fixture)?.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+                paths.sort_unstable();
+                failures.sort_unstable();
+                let (expected_paths, expected_failures): (&[_], &[_]) = match (available, rewrites.is_some()) {
+                    (true, _) => (&["candidate.filtered", "sibling"], &[]),
+                    (false, false) => (
+                        &["candidate.filtered", "sibling"],
+                        &["resized.filtered", "tracked.filtered"],
+                    ),
+                    (false, true) => (
+                        &["sibling"],
+                        &["candidate.filtered", "resized.filtered", "tracked.filtered"],
+                    ),
+                };
+                assert_eq!(paths, expected_paths, "status reports paths whose status is known");
+                assert_eq!(
+                    failures, expected_failures,
+                    "status reports unavailable filters per path"
+                );
+                let outcome = iter.into_outcome().expect("filter failures allow the scan to finish");
+                assert_eq!(
+                    outcome.has_changes(),
+                    available,
+                    "only a complete scan can refresh the index"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn filter_failure_during_similarity_scoring_fails_the_scan() -> TestResult {
+        use gix::{filter::plumbing::driver::apply::CleanFilterError, status::plumbing::EntryError};
+
+        let fixture = gix_testtools::scripted_fixture_read_only("status-clean-filter-rewrite.sh")?;
+        let tmp = gix_testtools::tempfile::tempdir()?;
+        let marker = gix::quote::single(gix::path::into_bstr(tmp.path().join("called"))?.as_ref());
+        // Initial hashing succeeds; the second invocation, for similarity scoring, fails.
+        let clean = format!("[ ! -e {marker} ] || exit 9; : > {marker}; cat");
+        let repo = gix::open_opts(
+            &fixture,
+            gix::open::Options::isolated().config_overrides([format!("filter.retry.clean={clean}")]),
+        )?;
+        let iter = repo
+            .status(gix::progress::Discard)?
+            .untracked_files(gix::status::UntrackedFiles::Files)
+            .index_worktree_rewrites(Some(Rewrites::default()))
+            .index_worktree_options_mut(|opts| opts.sorting = Some(Default::default()))
+            .into_index_worktree_iter(None);
+        #[cfg(feature = "parallel")]
+        let err = {
+            let mut iter = iter?;
+            let err = iter
+                .next()
+                .expect("status reports the similarity-scoring failure")
+                .expect_err("the sorted scan does not emit buffered changes");
+            assert!(iter.next().is_none(), "the failure ends iteration");
+            assert!(iter.into_outcome().is_none(), "a failed scan has no outcome");
+            err
+        };
+        #[cfg(not(feature = "parallel"))]
+        let err = iter.err().expect("a failed scan does not produce an iterator");
+        assert!(
+            !err.error().is::<EntryError>(),
+            "a similarity-scoring failure is not a recoverable entry error"
+        );
+        assert_eq!(
+            err.downcast_any_ref::<CleanFilterError>()
+                .map(|err| err.name.as_slice()),
+            Some(b"retry".as_slice()),
+            "the scan error retains the clean-filter failure"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_filter_failure_takes_precedence_over_executable_change() -> TestResult {
+        use gix::{filter::plumbing::driver::apply::CleanFilterError, status::plumbing::EntryError};
+
+        let fixture = gix_testtools::scripted_fixture_read_only("status-clean-filter-mode.sh")?;
+        let baseline = std::fs::read_to_string(fixture.join(".git/status"))?;
+        assert_eq!(baseline.trim_end(), " M file", "Git detects the executable-bit change");
+        let repo = gix::open_opts(&fixture, gix::open::Options::isolated())?;
+        let mut iter = repo
+            .status(gix::progress::Discard)?
+            .untracked_files(gix::status::UntrackedFiles::None)
+            .into_index_worktree_iter(None)?;
+        let err = iter
+            .next()
+            .expect("status reports the attempted content comparison")
+            .expect_err("cleaning failed");
+        let entry = err
+            .error()
+            .downcast_ref::<EntryError>()
+            .expect("entry error for the filtered file");
+        assert_eq!(
+            entry.path,
+            fixture.join("file"),
+            "the content error retains the affected path"
+        );
+        assert!(
+            err.downcast_any_ref::<CleanFilterError>().is_some(),
+            "the entry error retains the clean-filter failure"
+        );
+        assert!(
+            iter.next().is_none(),
+            "status reports only the error, not a separate executable-bit change"
+        );
+        let err = repo
+            .is_dirty()
+            .expect_err("without another reported change, dirtiness is undetermined");
+        assert!(
+            err.downcast_any_ref::<CleanFilterError>().is_some(),
+            "the dirtiness check propagates the clean-filter failure"
+        );
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn inaccessible_tracked_entries_leave_siblings_observable() -> TestResult {
@@ -1189,9 +1371,9 @@ mod into_iter {
             err.iter_errors()
                 .any(|cause| cause.to_string().contains("Driver process failed"))
         };
-        let err = scan(&repo, progress_hook::Progress(Box::new(|_| {})), None)
-            .err()
-            .expect("the queued candidate's required filter fails in an uninterrupted scan");
+        let err = scan(&repo, progress_hook::Progress(Box::new(|_| {})), None)?
+            .find_map(std::result::Result::err)
+            .expect("the queued candidate's required filter yields an entry error in an uninterrupted scan");
         assert!(
             filter_failed(&err),
             "the fixture exercises the required filter: {err:?}"
@@ -1240,7 +1422,7 @@ mod into_iter {
                 assert!(err.is_cancelled(), "expected cancellation, got {err:?}");
                 assert!(
                     err.is_permission_denied(),
-                    "cancellation retains the directory-walk error: {err:?}"
+                    "cancellation retains the directory-walk permission error: {err:?}"
                 );
             }
         }
@@ -1331,11 +1513,23 @@ mod into_iter {
         })?;
         assert!(err.is_cancelled(), "expected cancellation, got {err:?}");
         #[cfg(not(feature = "parallel"))]
-        assert!(
-            err.iter_errors()
-                .any(|cause| cause.to_string().contains("Driver process failed")),
-            "the required filter failure must remain in the error chain: {err:?}"
-        );
+        {
+            let worktree = repo.workdir().expect("the fixture has a worktree");
+            let diagnostic =
+                gix_testtools::redact_debug_snapshot(&err.into_exn(), &[(&worktree.to_string_lossy(), "<worktree>")]);
+            insta::with_settings!({ filters => vec![(r#"command="(?:\\.|[^"\\])*""#, r#"command="<command>""#)] }, {
+                insta::assert_debug_snapshot!(diagnostic, "cancellation retains the required filter failure", @r#"
+                Interrupted
+
+                Caused by:
+                    0: Could not apply clean filter at "<worktree>/file"
+                    1: I/O error (Other)
+                    2: Could not apply clean filter 'gate'
+                    3: I/O error (Other)
+                    4: Driver process failed, command="<command>", exit_code=7, exit_status="exit status: 7", program="/bin/sh"
+                "#);
+            });
+        }
         Ok(())
     }
 
@@ -1396,12 +1590,13 @@ mod into_iter {
                 .into_iter(patterns)
                 .err()
                 .expect("the tree scan fails after pattern collection requests cancellation");
-            assert!(err.is_cancelled(), "expected cancellation, got {err:?}");
-            assert!(
-                err.iter_errors()
-                    .any(|cause| cause.to_string().contains("Could not create index from tree")),
-                "cancellation retains the tree scan failure: {err:?}"
-            );
+            assert!(!err.is_cancelled(), "the tree scan failure takes precedence: {err:?}");
+            insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&err.into_exn(), &[]), "the interrupted scan propagates the tree error directly", @"
+            Could not create index from tree at Oid(1)
+
+            Caused by:
+                0: Expected object of kind tree but got blob at Oid(1)
+            ");
         }
         Ok(())
     }
@@ -1578,25 +1773,47 @@ mod into_iter {
 
     #[test]
     #[cfg(feature = "parallel")]
-    fn status_reports_the_tracked_file_worker_panic() -> TestResult {
-        let progress = progress_hook::Progress(Box::new(|hook| {
-            if matches!(hook, progress_hook::Hook::Init) {
-                panic!("progress initialization failed");
+    fn status_reports_the_tracked_file_worker_panic_during_cancellation() -> TestResult {
+        use std::{
+            sync::{
+                atomic::{AtomicBool, Ordering},
+                mpsc,
+            },
+            thread,
+            time::Duration,
+        };
+
+        let (finished, wait_for_worker) = mpsc::channel();
+        let progress = progress_hook::Progress(Box::new(move |hook| match hook {
+            progress_hook::Hook::Init => panic!("progress initialization failed"),
+            progress_hook::Hook::Drop => {
+                finished.send(()).ok();
             }
         }));
+        let iterator_thread = thread::current().id();
+        let checked = AtomicBool::new(false);
         let repo = repo("untracked-unborn")?;
         let mut iter = repo
             .status(progress)?
             .untracked_files(gix::status::UntrackedFiles::None)
+            .should_interrupt(move || {
+                thread::current().id() == iterator_thread && checked.swap(true, Ordering::Relaxed)
+            })
             .into_index_worktree_iter(None)?;
+        // The worker publishes its error before dropping progress, so the second check runs after receipt.
+        wait_for_worker.recv_timeout(Duration::from_secs(5))?;
         let err = iter
             .next()
             .expect("the worker panic is reported")
             .expect_err("the scan failed");
         assert!(
-            err.to_string()
-                .contains("Tracked-file status worker panicked: progress initialization failed"),
-            "expected the worker and panic message, got {err:?}"
+            !err.is_cancelled(),
+            "the observed worker failure takes precedence: {err:?}"
+        );
+        insta::assert_debug_snapshot!(
+            err.into_exn(),
+            "the interrupted iterator reports the worker failure directly",
+            @"Tracked-file status worker panicked: progress initialization failed"
         );
         assert!(iter.next().is_none(), "the error is reported once");
         assert!(iter.into_outcome().is_none(), "an incomplete scan has no outcome");

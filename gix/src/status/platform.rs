@@ -43,7 +43,7 @@ where
 
     /// Set the predicate that requests cancellation by returning `true`.
     ///
-    /// Keep returning `true` until cancellation is reported. See [`Iter`](super::Iter) for details.
+    /// Keep returning `true` until the scan stops. See [`Iter`](super::Iter) for details.
     pub fn should_interrupt(
         mut self,
         #[cfg(feature = "parallel")] should_interrupt: impl Fn() -> bool + Send + Sync + 'static,

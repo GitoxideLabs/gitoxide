@@ -8,9 +8,11 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "parallel")]
+use crate::error::ErrorExt;
 #[cfg(not(feature = "parallel"))]
 use crate::error::bail;
-use crate::error::{ErrorExt, ResultExt, cancelled, message};
+use crate::error::{ResultExt, cancelled, message};
 use gix_status::index_as_worktree::{Change, EntryStatus};
 
 use crate::{
@@ -193,9 +195,13 @@ where
         #[cfg(not(feature = "parallel"))]
         {
             let interrupted = || caller_interrupted(should_interrupt.as_deref());
-            if interrupted() {
-                bail!(cancelled("Interrupted"));
-            }
+            let check_cancellation = || -> Result<()> {
+                if interrupted() {
+                    bail!(cancelled("Interrupted"));
+                }
+                Ok(())
+            };
+            check_cancellation()?;
             let mut collect = Collect { items: Vec::new() };
 
             let repo = self.repo;
@@ -203,7 +209,7 @@ where
             let mut progress = self.progress;
             let patterns: Vec<BString> = patterns.into_iter().collect();
             let mut items = Vec::new();
-            let tree_status = obtain_tree_id().and_then(|tree_id| {
+            let tree_index = obtain_tree_id().and_then(|tree_id| {
                 let Some(tree_id) = tree_id else {
                     return Ok(None);
                 };
@@ -225,8 +231,8 @@ where
                     },
                 )
                 .map(Some)
-            });
-            let tree_index = check_serial_cancellation(tree_status, interrupted)?;
+            })?;
+            check_cancellation()?;
             let out = repo.index_worktree_status(
                 &index,
                 patterns,
@@ -236,8 +242,8 @@ where
                 &mut progress,
                 interrupted,
                 options,
-            );
-            let out = check_serial_cancellation(out, interrupted)?;
+            )?;
+            check_cancellation()?;
             let mut iter = Iter {
                 items: Vec::new().into_iter(),
                 index_changes: Some(Vec::new()),
@@ -269,19 +275,6 @@ fn caller_interrupted(should_interrupt: Option<&(impl Fn() -> bool + ?Sized)>) -
     should_interrupt.is_some_and(|check| check())
 }
 
-#[cfg(not(feature = "parallel"))]
-fn check_serial_cancellation<T>(result: Result<T>, should_interrupt: impl Fn() -> bool) -> Result<T> {
-    if !should_interrupt() {
-        return result;
-    }
-    let reason = cancelled("Interrupted");
-    Err(match result {
-        Ok(_) => reason.raise(),
-        Err(err) if err.is_cancelled() => err,
-        Err(err) => err.and_raise(reason),
-    })
-}
-
 #[cfg(feature = "parallel")]
 const INTERRUPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
@@ -299,6 +292,19 @@ struct Pending {
     worktree: Option<Result<Box<Outcome>>>,
 }
 
+#[cfg(feature = "parallel")]
+impl Pending {
+    fn take_error(&mut self) -> Option<crate::Error> {
+        [
+            self.tree.take().and_then(Result::err),
+            self.worktree.take().and_then(Result::err),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by_key(crate::Error::is_cancelled)
+    }
+}
+
 impl Iterator for Iter {
     type Item = Result<Item>;
 
@@ -307,12 +313,18 @@ impl Iterator for Iter {
         loop {
             let pending = self.pending.as_mut()?;
             if caller_interrupted(self.should_interrupt.as_deref()) {
-                return Some(Err(self.cancel()));
+                return Some(Err(self.cancel(None)));
             }
             // Poll for cancellation rather than waiting for operations that cannot yet be interrupted, such as index::from-tree.
             let event = pending.rx.recv_timeout(INTERRUPT_POLL_INTERVAL);
             if caller_interrupted(self.should_interrupt.as_deref()) {
-                return Some(Err(self.cancel()));
+                let error = match event {
+                    Ok(Event::Item(Err(err)) | Event::TreeFinished(Err(err)) | Event::WorktreeFinished(Err(err))) => {
+                        Some(err)
+                    }
+                    _ => None,
+                };
+                return Some(Err(self.cancel(error)));
             }
             match event {
                 Ok(Event::Item(item)) => {
@@ -326,10 +338,7 @@ impl Iterator for Iter {
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     let err = pending
-                        .tree
-                        .take()
-                        .and_then(Result::err)
-                        .or_else(|| pending.worktree.take().and_then(Result::err))
+                        .take_error()
                         .unwrap_or_else(|| message("A status worker exited without reporting its result").raise());
                     self.pending = None;
                     return Some(Err(err));
@@ -375,10 +384,14 @@ impl Iter {
 
 impl Iter {
     #[cfg(feature = "parallel")]
-    fn cancel(&mut self) -> crate::Error {
+    fn cancel(&mut self, error: Option<crate::Error>) -> crate::Error {
         self.stop_workers.store(true, Ordering::Relaxed);
-        self.pending = None;
-        cancelled("Interrupted").raise()
+        let pending_error = self.pending.take().and_then(|mut pending| pending.take_error());
+        error
+            .into_iter()
+            .chain(pending_error)
+            .min_by_key(crate::Error::is_cancelled)
+            .unwrap_or_else(|| cancelled("Interrupted").raise())
     }
 
     fn maybe_keep_index_change(&mut self, item: Result<Item>) -> Option<Result<Item>> {

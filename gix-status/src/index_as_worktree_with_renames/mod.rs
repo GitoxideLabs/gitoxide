@@ -31,6 +31,9 @@ pub(super) mod function {
     /// On Windows, the ordinary status walk follows junctions, as Git for Windows does.
     /// Walks configured for deletion retain the supplied junction policy.
     ///
+    /// Errors during rewrite similarity scoring fail the scan rather than calling [`VisitEntry::visit_entry_error`].
+    /// Entries already delivered remain visible, but buffered entries awaiting sorted delivery are discarded.
+    ///
     /// * `index`
     ///     - used for checking modifications, and also for knowing which files are tracked during
     ///       the working-dir traversal.
