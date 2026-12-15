@@ -9,8 +9,8 @@
 //! that asked for them. It is not a long-lived cache: it is built during one
 //! status call and discarded with the worker state. Lookups are transparent:
 //! misses fall through to a live syscall, so cache misses affect speed only.
-//! Cached metadata uses [`gix_index::fs::Metadata`] so classification, mode
-//! changes and index-stat normalization share the live path's interpretation.
+//! Cached entries retain normalized index stats and the filesystem's file type
+//! so worktree checks can compare them directly.
 //!
 //! On Windows, `std::fs::DirEntry::metadata()` reuses enumeration data without
 //! an additional per-entry metadata call. Enumeration throughput may differ
@@ -24,7 +24,14 @@ use bstr::{BStr, BString, ByteSlice};
 use crate::SymlinkCheck;
 
 /// Metadata for one enumerated directory, keyed by direct filename.
-type DirectoryEntries = hashbrown::HashMap<BString, gix_index::fs::Metadata>;
+type DirectoryEntries = hashbrown::HashMap<BString, CachedMetadata>;
+
+/// The parts of directory entry metadata that status uses.
+pub(crate) struct CachedMetadata {
+    pub(crate) stat: gix_index::entry::Stat,
+    pub(crate) size: u64,
+    pub(crate) file_type: std::fs::FileType,
+}
 
 /// Thread-local, lazily populated worktree metadata cache.
 ///
@@ -68,7 +75,7 @@ impl FsCache {
     /// Return cached metadata for `rela_path`, populating its parent directory
     /// on first use. `None` means the cache couldn't help and callers should
     /// fall back to a live `lstat`.
-    pub(crate) fn get(&mut self, rela_path: &BStr) -> Option<&gix_index::fs::Metadata> {
+    pub(crate) fn get(&mut self, rela_path: &BStr) -> Option<&CachedMetadata> {
         let (dir, filename) = match rela_path.rfind_byte(b'/') {
             Some(pos) => (&rela_path[..pos], &rela_path[pos + 1..]),
             None => (BStr::new(b""), rela_path),
@@ -101,14 +108,14 @@ fn directory_entries(dir: &Path) -> Option<DirectoryEntries> {
         // On Windows this reuses the directory-enumeration result, without a
         // per-entry metadata syscall, and does not follow symlinks or junctions.
         let Ok(metadata) = entry.metadata() else { continue };
-        let metadata = gix_index::fs::Metadata::from(metadata);
-        // Use shared index normalization to reject unusable timestamps and retain
-        // the live fallback for them. Unavailable timestamps use the epoch, just
-        // like live metadata; pre-epoch timestamps remain errors on Windows.
-        if gix_index::entry::Stat::from_fs(&metadata).is_err() {
+        let file_type = metadata.file_type();
+        let size = metadata.len();
+        // Use shared index normalization once per cached entry. Unusable
+        // timestamps must take the live path and produce its usual errors.
+        let Ok(stat) = gix_index::entry::Stat::from_fs(&metadata.into()) else {
             continue;
-        }
-        entries.insert(filename.into(), metadata);
+        };
+        entries.insert(filename.into(), CachedMetadata { stat, size, file_type });
     }
     Some(entries)
 }
@@ -189,19 +196,23 @@ mod tests {
         let live = gix_index::fs::Metadata::from_path_no_follow(&cache.paths.inner.root().join(name))?;
         let cached = cache.get(name.as_bytes().as_bstr()).expect("fixture entry is cached");
         assert_eq!(
-            cached.is_file(),
+            cached.file_type.is_file(),
             live.is_file(),
             "regular file classification for {name}"
         );
-        assert_eq!(cached.is_dir(), live.is_dir(), "directory classification for {name}");
         assert_eq!(
-            cached.is_symlink(),
+            cached.file_type.is_dir(),
+            live.is_dir(),
+            "directory classification for {name}"
+        );
+        assert_eq!(
+            cached.file_type.is_symlink(),
             live.is_symlink(),
             "symlink classification for {name}"
         );
-        assert_eq!(cached.len(), live.len(), "full file size for {name}");
+        assert_eq!(cached.size, live.len(), "full file size for {name}");
         assert_eq!(
-            gix_index::entry::Stat::from_fs(cached)?,
+            cached.stat,
             gix_index::entry::Stat::from_fs(&live)?,
             "index size, mtime and creation time for {name}"
         );
@@ -215,7 +226,14 @@ mod tests {
             for has_symlinks in [false, true] {
                 for executable_bit in [false, true] {
                     assert_eq!(
-                        mode.change_to_match_fs(cached, has_symlinks, executable_bit),
+                        mode.change_to_match_fs_with_values(
+                            cached.file_type.is_file(),
+                            cached.file_type.is_dir(),
+                            cached.file_type.is_symlink(),
+                            false,
+                            has_symlinks,
+                            executable_bit,
+                        ),
                         mode.change_to_match_fs(&live, has_symlinks, executable_bit),
                         "mode changes for {name} with {mode:?}, symlinks={has_symlinks}, executable_bit={executable_bit}"
                     );
@@ -237,12 +255,15 @@ mod tests {
             if worktree.join(name).symlink_metadata().is_ok() {
                 assert_matches_live(&mut cache, name)?;
                 let stat = cache.get(name.as_bytes().as_bstr()).expect("link is cached");
-                assert!(stat.is_symlink() && !stat.is_dir(), "links are never directories");
+                assert!(
+                    stat.file_type.is_symlink() && !stat.file_type.is_dir(),
+                    "links are never directories"
+                );
             } else {
                 eprintln!("Skipping {name} comparison: fixture could not create symlink (privilege required)");
             }
         }
-        let stat = gix_index::entry::Stat::from_fs(cache.get(b"file".as_bstr()).expect("file is cached"))?;
+        let stat = cache.get(b"file".as_bstr()).expect("file is cached").stat;
         assert_ne!(
             stat.ctime, stat.mtime,
             "ctime uses creation time, not modification time"
@@ -255,7 +276,7 @@ mod tests {
         assert_eq!(cache.directories.len(), 2, "only requested parents are enumerated");
         let junction = cache.get(b"junction".as_bstr()).expect("junction is cached");
         assert!(
-            junction.is_symlink() && !junction.is_dir(),
+            junction.file_type.is_symlink() && !junction.file_type.is_dir(),
             "junctions are symlinks, never directories"
         );
         Ok(())
@@ -289,20 +310,16 @@ mod tests {
     fn full_size_is_preserved_beyond_the_index_limit() -> TestResult {
         let mut cache = FsCache::new(&fixture()?);
         let metadata = cache.get(b"sparse".as_bstr()).expect("sparse file is cached");
-        if metadata.len() == 0 {
+        if metadata.size == 0 {
             eprintln!("Skipping large-file comparison: fixture filesystem could not mark the file sparse");
             return Ok(());
         }
         assert_eq!(
-            metadata.len(),
+            metadata.size,
             (1_u64 << 32) + 123,
             "full file size is available to content comparison"
         );
-        assert_eq!(
-            gix_index::entry::Stat::from_fs(metadata)?.size,
-            123,
-            "only the index size is truncated"
-        );
+        assert_eq!(metadata.stat.size, 123, "only the index size is truncated");
         assert_matches_live(&mut cache, "sparse")
     }
 

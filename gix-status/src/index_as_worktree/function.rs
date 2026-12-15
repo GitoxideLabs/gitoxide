@@ -14,7 +14,7 @@ use gix_object::FindExt;
 use gix_parallel::{Reduce, in_parallel_if};
 
 #[cfg(windows)]
-use crate::fscache::FsCache;
+use crate::fscache::{CachedMetadata, FsCache};
 use crate::index_as_worktree::types::ConflictIndexEntry;
 use crate::{
     AtomicU64, EntryError, SymlinkCheck,
@@ -436,8 +436,10 @@ impl<'index> State<'_, 'index> {
         // `lstat` is already fast, so we just do the syscall directly.
         #[cfg(windows)]
         let cached = self.fscache.as_mut().and_then(|c| c.get(rela_path));
+        #[cfg(windows)]
+        let cached = cached.map(WorktreeMetadata::Cached);
         #[cfg(not(windows))]
-        let cached: Option<&gix_index::fs::Metadata> = None;
+        let cached = None;
         let live;
         let (metadata, verified_path) = if let Some(cached) = cached {
             (cached, None)
@@ -453,7 +455,7 @@ impl<'index> State<'_, 'index> {
                 }
                 Err(err) => return Err(err.and_raise_typed(failure("read worktree metadata"))),
             };
-            (&live, Some(path))
+            (WorktreeMetadata::Live(&live), Some(path))
         };
 
         // Handle directory: index entries are normally only for files/symlinks.
@@ -492,14 +494,12 @@ impl<'index> State<'_, 'index> {
             return Ok(Some(EntryStatus::IntentToAdd));
         }
 
-        let new_stat = gix_index::entry::Stat::from_fs(metadata)
+        let new_stat = metadata
+            .stat()
             .or_raise(|| message("The clock was off when reading file metadata"))
             .or_raise_typed(|| failure("read worktree timestamp"))?;
 
-        let mode_change =
-            entry
-                .mode
-                .change_to_match_fs(metadata, self.options.fs.symlink, self.options.fs.executable_bit);
+        let mode_change = metadata.mode_change(entry.mode, &self.options.fs);
         let executable_bit_changed = match mode_change {
             Some(gix_index::entry::mode::Change::Type { new_mode }) => {
                 return Ok(Some(
@@ -595,6 +595,65 @@ impl<'index> State<'_, 'index> {
         } else {
             self.entries_to_update.fetch_add(1, Ordering::Relaxed);
             Ok(Some(EntryStatus::NeedsUpdate(new_stat)))
+        }
+    }
+}
+
+enum WorktreeMetadata<'a> {
+    Live(&'a gix_index::fs::Metadata),
+    #[cfg(windows)]
+    Cached(&'a CachedMetadata),
+}
+
+impl WorktreeMetadata<'_> {
+    fn is_dir(&self) -> bool {
+        match self {
+            Self::Live(metadata) => metadata.is_dir(),
+            #[cfg(windows)]
+            Self::Cached(metadata) => metadata.file_type.is_dir(),
+        }
+    }
+
+    fn is_symlink(&self) -> bool {
+        match self {
+            Self::Live(metadata) => metadata.is_symlink(),
+            #[cfg(windows)]
+            Self::Cached(metadata) => metadata.file_type.is_symlink(),
+        }
+    }
+
+    fn len(&self) -> u64 {
+        match self {
+            Self::Live(metadata) => metadata.len(),
+            #[cfg(windows)]
+            Self::Cached(metadata) => metadata.size,
+        }
+    }
+
+    fn stat(&self) -> std::result::Result<gix_index::entry::Stat, std::time::SystemTimeError> {
+        match self {
+            Self::Live(metadata) => gix_index::entry::Stat::from_fs(metadata),
+            #[cfg(windows)]
+            Self::Cached(metadata) => Ok(metadata.stat),
+        }
+    }
+
+    fn mode_change(
+        &self,
+        mode: gix_index::entry::Mode,
+        caps: &gix_fs::Capabilities,
+    ) -> Option<gix_index::entry::mode::Change> {
+        match self {
+            Self::Live(metadata) => mode.change_to_match_fs(metadata, caps.symlink, caps.executable_bit),
+            #[cfg(windows)]
+            Self::Cached(metadata) => mode.change_to_match_fs_with_values(
+                metadata.file_type.is_file(),
+                metadata.file_type.is_dir(),
+                metadata.file_type.is_symlink(),
+                false,
+                caps.symlink,
+                caps.executable_bit,
+            ),
         }
     }
 }
