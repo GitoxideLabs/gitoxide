@@ -599,6 +599,34 @@ mod into_iter {
     }
 
     #[test]
+    fn content_check_with_identical_stat_needs_no_index_write() -> TestResult {
+        let root = gix_testtools::scripted_fixture_read_only("status-identical-stat.sh")?;
+        let repo = gix::open_opts(root, gix::open::Options::isolated())?;
+        let index = repo.index()?;
+        let entry = index
+            .entry_by_path("empty".into())
+            .expect("the fixture tracks the filtered file");
+        assert_eq!(entry.stat.size, 0, "the worktree file is empty");
+        assert!(!entry.id.is_empty_blob(), "the clean filter supplies content");
+
+        let mut status = repo
+            .status(gix::progress::Discard)?
+            .untracked_files(gix::status::UntrackedFiles::None)
+            .into_index_worktree_iter(None)?;
+        assert!(
+            status.next().transpose()?.is_none(),
+            "the filtered content matches the index"
+        );
+        let outcome = status.into_outcome().expect("status completed");
+        assert_eq!(
+            outcome.index_worktree.tracked_file_modification.worktree_files_read, 1,
+            "a zero cached size still requires checking the contents of a nonempty blob"
+        );
+        assert!(!outcome.has_changes(), "identical stat data needs no index write");
+        Ok(())
+    }
+
+    #[test]
     fn conflict_paths_are_reported_once_like_git() -> TestResult {
         use gix::status::{
             UntrackedFiles, index_worktree::Item as WorktreeItem, plumbing::index_as_worktree::EntryStatus,

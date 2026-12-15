@@ -592,9 +592,11 @@ impl<'index> State<'_, 'index> {
                 }
                 .into(),
             ))
-        } else {
+        } else if racy_clean || new_stat != entry.stat {
             self.entries_to_update.fetch_add(1, Ordering::Relaxed);
             Ok(Some(EntryStatus::NeedsUpdate(new_stat)))
+        } else {
+            Ok(None)
         }
     }
 }
