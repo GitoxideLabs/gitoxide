@@ -236,11 +236,7 @@ pub(super) mod function {
                                 move || {
                                     let prepared = if let Some((rx, prepare)) = stats_rx.zip(prepare_cached_listing) {
                                         let Ok(stats) = rx.recv() else { return Ok(None) };
-                                        let prepared = prepare(&stats)?;
-                                        if prepared.is_some() {
-                                            collect.observer = None;
-                                        }
-                                        prepared
+                                        prepare(&stats)?
                                     } else {
                                         None
                                     };
@@ -907,6 +903,12 @@ pub(super) mod function {
 
             fn can_omit_tracked_directories(&self) -> bool {
                 true
+            }
+
+            fn will_read_directory(&mut self, entry: EntryRef<'_>) {
+                if let Some(observer) = self.observer.as_mut() {
+                    observer.will_read_directory(entry);
+                }
             }
 
             fn can_recurse(&mut self, entry: EntryRef<'_>, default: bool) -> bool {
