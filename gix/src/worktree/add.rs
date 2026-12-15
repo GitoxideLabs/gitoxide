@@ -441,7 +441,10 @@ where
     ensure!(!should_interrupt(), Error::Interrupted);
     index
         .write(
-            Default::default(),
+            gix_index::write::Options {
+                extensions: gix_index::write::Extensions::AllUnconditionally,
+                ..Default::default()
+            },
             repo.config.shared_repository_permissions,
             repo.config.fsync.method_for(Components::INDEX),
         )
