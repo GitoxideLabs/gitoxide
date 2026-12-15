@@ -208,6 +208,47 @@ fn untracked_cache_reuses_current_directories_without_fsmonitor() -> TestResult 
     Ok(())
 }
 
+#[cfg(windows)]
+#[test]
+fn git_untracked_cache_reuses_large_windows_directories() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = fixture_with(187, |fixture| {
+        let root = fixture.join("large-directory");
+        std::fs::create_dir(&root)?;
+        gix_testtools::git(&root, "init -q")?;
+        for n in 0..256 {
+            std::fs::write(root.join(format!("tracked-entry-{n:04}")), "")?;
+        }
+        gix_testtools::git(&root, "add .")?;
+        gix_testtools::git(&root, "commit -qm initial")?;
+        std::fs::write(root.join("untracked"), "")?;
+        gix_testtools::git(&root, "config core.untrackedCache true")?;
+        prime_cache(&root)?;
+        std::fs::File::options()
+            .write(true)
+            .open(root.join(".git/index"))?
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))?;
+        Ok(())
+    })?;
+    let root = fixture.join("large-directory");
+    let repo = gix::open_opts(root, gix::open::Options::isolated())?;
+    let (paths, outcome) = collect(
+        repo.status(gix::progress::Discard)?
+            .dirwalk_options(|options| options.allow_untyped_untracked(true))
+            .into_index_worktree_iter(None)?,
+    )?;
+    assert_eq!(paths, ["untracked"]);
+    let walk = outcome
+        .index_worktree
+        .dirwalk
+        .expect("untracked status walks directories");
+    assert_eq!(walk.cached_dir_listings, 1, "Git's root listing is reused: {walk:?}");
+    assert_eq!(walk.read_dir_calls, 0, "no directory reads are needed: {walk:?}");
+    Ok(())
+}
+
 #[test]
 fn git_untracked_cache_skips_tracked_subtrees_without_collapsing_mixed_directories() -> TestResult {
     if gix_testtools::run_in_isolated_process()? {
