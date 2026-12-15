@@ -66,6 +66,39 @@ pub fn index_as_worktree<'index, T, U, Find>(
     submodule: impl SubmoduleStatus<Output = U> + Send + Clone,
     objects: Find,
     progress: &mut dyn gix_utils::progress::Progress,
+    ctx: Context<'_>,
+    should_interrupt: impl Fn() -> bool + Sync,
+    options: Options,
+) -> Result<Outcome>
+where
+    T: Send,
+    U: Send,
+    Find: gix_object::Find + Send + Clone,
+{
+    index_as_worktree_inner(
+        index,
+        worktree,
+        collector,
+        compare,
+        submodule,
+        objects,
+        progress,
+        ctx,
+        should_interrupt,
+        options,
+        None,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn index_as_worktree_inner<'index, T, U, Find>(
+    index: &'index gix_index::State,
+    worktree: &Path,
+    collector: &mut impl VisitEntry<'index, ContentChange = T, SubmoduleStatus = U>,
+    compare: impl CompareBlobs<Output = T> + Send + Clone,
+    submodule: impl SubmoduleStatus<Output = U> + Send + Clone,
+    objects: Find,
+    progress: &mut dyn gix_utils::progress::Progress,
     Context {
         pathspec,
         stack,
@@ -74,6 +107,7 @@ pub fn index_as_worktree<'index, T, U, Find>(
     }: Context<'_>,
     should_interrupt: impl Fn() -> bool + Sync,
     options: Options,
+    directory_stats: Option<&gix_parallel::Mutable<crate::DirectoryStats>>,
 ) -> Result<Outcome>
 where
     T: Send,
@@ -87,7 +121,7 @@ where
     // (modified at or after the last index update) during the index update we then set those
     // entries size to 0 (see below) to ensure they keep showing up as racy and reset the timestamp.
     let timestamp = index.timestamp();
-    let (chunk_size, thread_limit, _) = gix_parallel::optimize_chunk_size_and_thread_limit(
+    let (chunk_size, thread_limit, workers) = gix_parallel::optimize_chunk_size_and_thread_limit(
         500, // just like git
         index.entries().len().into(),
         options.thread_limit,
@@ -102,6 +136,14 @@ where
     let mut num_entries = entries.len();
     let entry_index_offset = range.start;
     let entries = &entries[range];
+    let chunk_size =
+        if cfg!(windows) && options.fscache && fsmonitor.is_none() && directory_stats.is_some() && workers > 1 {
+            // The directory walk waits for these stats. Keep neighboring paths together so a worker
+            // can reuse its directory listings and checked parents.
+            chunk_size.max(entries.len().div_ceil(workers))
+        } else {
+            chunk_size
+        };
 
     let _span = gix_trace::detail!("gix_status::index_as_worktree",
                                              num_entries = entries.len(),
@@ -138,7 +180,11 @@ where
                     options,
                     fsmonitor,
                     #[cfg(windows)]
-                    fscache: options.fscache.then(|| FsCache::new(worktree)),
+                    fscache: options.fscache.then(|| {
+                        let mut cache = FsCache::new(worktree);
+                        cache.directory_stats = directory_stats.map(|_| Vec::new());
+                        cache
+                    }),
 
                     skipped_by_pathspec,
                     skipped_by_entry_flags: 0,
@@ -233,6 +279,19 @@ where
             }
             if processed + skipped != 0 {
                 count.fetch_add(processed + skipped, Ordering::Relaxed);
+            }
+            #[cfg(windows)]
+            if let Some(directory_stats) = directory_stats
+                && let Some(observed) = state.fscache.as_mut().and_then(|cache| cache.directory_stats.as_mut())
+                && !observed.is_empty()
+            {
+                let mut stats = gix_parallel::lock(directory_stats);
+                for (path, stat) in observed.drain(..) {
+                    let previous = stats.0.entry(path).or_insert(Some(stat));
+                    if *previous != Some(stat) {
+                        *previous = None;
+                    }
+                }
             }
             out
         },
