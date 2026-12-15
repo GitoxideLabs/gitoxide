@@ -50,8 +50,9 @@ windows-sys = { version = "0.61.2", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-fsevent-sys = "4.1.0"
 dispatch2 = { version = "0.3.0", default-features = false, features = ["std"] }
 libc = "0.2.186"
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFString", "CFURL"] }
+objc2-core-services = { version = "0.3.2", default-features = false, features = ["std", "FSEvents", "dispatch2"] }
 rustix = { version = "1.1.5", features = ["fs"] }
 tempfile = "3.26.0"

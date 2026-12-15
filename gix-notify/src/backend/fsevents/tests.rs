@@ -1,6 +1,23 @@
 use super::*;
 use gix_parallel::{Mutable, lock};
 
+fn deliver(context: &Context, names: &[CString], flags: &[fs::FSEventStreamEventFlags]) {
+    assert_eq!(names.len(), flags.len(), "each event path has one set of flags");
+    let paths: Vec<_> = names.iter().map(|name| name.as_ptr()).collect();
+    let ids: Vec<fs::FSEventStreamEventId> = vec![0; paths.len()];
+    unsafe {
+        // SAFETY: the context, C strings and arrays remain live throughout the callback.
+        callback(
+            std::ptr::null(),
+            std::ptr::from_ref(context).cast_mut().cast(),
+            paths.len(),
+            NonNull::from(paths.as_slice()).cast(),
+            NonNull::from(flags).cast(),
+            NonNull::from(ids.as_slice()).cast(),
+        );
+    }
+}
+
 #[test]
 fn ambiguous_native_flags_do_not_guess_a_file_kind() {
     assert_eq!(
@@ -29,16 +46,8 @@ fn native_batches_are_published_before_the_fence_and_keep_byte_paths() {
         CString::new(b"/watched/cookie".as_slice()).expect("no NUL"),
         CString::new(b"/watched/\xff".as_slice()).expect("no NUL"),
     ];
-    let paths: Vec<_> = names.iter().map(|name| name.as_ptr()).collect();
     let flags = [fs::kFSEventStreamEventFlagItemModified; 3];
-    callback(
-        std::ptr::null_mut(),
-        std::ptr::from_ref(&context).cast_mut().cast(),
-        3,
-        paths.as_ptr().cast_mut().cast(),
-        flags.as_ptr(),
-        std::ptr::null(),
-    );
+    deliver(&context, &names, &flags);
     let fence = wait_for_fence(&receive, Instant::now() + std::time::Duration::from_secs(1))
         .expect("the callback completes the fence after observing its marker");
     assert_eq!(fence.sequence, 2, "the complete native callback precedes a fence");
@@ -101,7 +110,6 @@ fn loss_after_a_marker_and_queue_overflow_both_abort_its_fence() {
             .into_iter()
             .map(|name| CString::new(name).expect("no NUL"))
             .collect();
-        let paths: Vec<_> = names.iter().map(|name| name.as_ptr()).collect();
         let flags = [
             if case == 2 {
                 1 << 31
@@ -115,14 +123,7 @@ fn loss_after_a_marker_and_queue_overflow_both_abort_its_fence() {
                 1 << 31
             },
         ];
-        callback(
-            std::ptr::null_mut(),
-            std::ptr::from_ref(&context).cast_mut().cast(),
-            paths.len(),
-            paths.as_ptr().cast_mut().cast(),
-            flags.as_ptr(),
-            std::ptr::null(),
-        );
+        deliver(&context, &names, &flags);
         assert_eq!(
             receive.try_recv().expect("loss completes the pending request"),
             Err(SynchronizeError::CoverageLost),
@@ -150,16 +151,8 @@ fn late_marker_from_a_timed_out_request_cannot_complete_its_successor() {
         })),
     };
     let name = CString::new("/watched/old-cookie").expect("no NUL");
-    let path = name.as_ptr();
     let flags = fs::kFSEventStreamEventFlagItemCreated;
-    callback(
-        std::ptr::null_mut(),
-        std::ptr::from_ref(&context).cast_mut().cast(),
-        1,
-        std::ptr::from_ref(&path).cast_mut().cast(),
-        &flags,
-        std::ptr::null(),
-    );
+    deliver(&context, &[name], &[flags]);
     assert!(
         matches!(receive.try_recv(), Err(mpsc::TryRecvError::Empty)),
         "each fence requires its own unique marker"
@@ -177,16 +170,8 @@ fn loss_is_processed_even_for_filtered_native_paths() {
         watches: BTreeMap::from([(PathBuf::from("/watched"), false)]),
     };
     let name = CString::new("/unrelated").expect("no NUL");
-    let path = name.as_ptr();
     let flags = fs::kFSEventStreamEventFlagMustScanSubDirs | fs::kFSEventStreamEventFlagHistoryDone;
-    callback(
-        std::ptr::null_mut(),
-        std::ptr::from_ref(&context).cast_mut().cast(),
-        1,
-        std::ptr::from_ref(&path).cast_mut().cast(),
-        &flags,
-        std::ptr::null(),
-    );
+    deliver(&context, &[name], &[flags]);
     assert_eq!(
         sender.fence(0),
         Err(SynchronizeError::CoverageLost),
