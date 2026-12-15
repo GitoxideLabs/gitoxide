@@ -133,6 +133,66 @@ fn entry_closest_to_directory_or_directory_icase_with_submodule() {
 }
 
 #[test]
+fn lookups_across_disjoint_directory_spellings() {
+    use gix_index::entry::Mode;
+
+    let hash = gix_testtools::object_hash();
+    let mut index = gix_index::State::new(hash);
+    for (path, mode, stage) in [
+        ("Foo/Bar/A", Mode::FILE, Stage::Unconflicted),
+        ("Foo/Bar/same", Mode::FILE, Stage::Unconflicted),
+        ("Foo/bar/B", Mode::FILE, Stage::Unconflicted),
+        ("Other/item", Mode::FILE, Stage::Unconflicted),
+        ("foo", Mode::FILE, Stage::Unconflicted),
+        ("foo/bar/C", Mode::FILE, Stage::Theirs),
+        ("foo/bar/C", Mode::FILE, Stage::Ours),
+        ("foo/bar/SAME", Mode::FILE, Stage::Unconflicted),
+        ("foo/sparse", Mode::DIR, Stage::Unconflicted),
+        ("foo/sub", Mode::COMMIT, Stage::Unconflicted),
+    ] {
+        index.dangerously_push_entry(Default::default(), hash.null(), stage.into(), mode, path.into());
+    }
+    index.sort_entries();
+    let lookup = index.prepare_icase_backing();
+    std::thread::scope(|scope| {
+        for path in ["foo/bar/C", "Foo/Bar/A", "Foo/bar/B"] {
+            let (index, lookup) = (&index, &lookup);
+            scope.spawn(move || {
+                let entry = index
+                    .entry_by_path_icase(path.to_ascii_uppercase().as_str().into(), true, lookup)
+                    .expect("all spellings contribute children");
+                assert_eq!(entry.path(index), path);
+                assert_eq!(index.entry_by_path_icase(path.into(), false, lookup), Some(entry));
+            });
+        }
+    });
+    let file = |path: &str, fold| index.entry_by_path_icase(path.into(), fold, &lookup);
+    assert_eq!(file("FOO/bar/c", true).expect("conflict").stage(), Stage::Ours);
+    assert_eq!(
+        file("foo/bar/SAME", true).expect("first spelling").path(&index),
+        "Foo/Bar/same"
+    );
+    assert_eq!(
+        file("foo/bar/SAME", false).expect("exact spelling").path(&index),
+        "foo/bar/SAME"
+    );
+    assert!(
+        file("Foo/bar/C", false).is_none(),
+        "exact searches include all ancestors"
+    );
+    assert!(file("foo/bar/missing", true).is_none());
+    assert!(
+        file("FOO", true).is_some(),
+        "a file can coexist with a folded directory"
+    );
+    for dir in ["FOO", "FOO/BAR", "FOO/SUB", "FOO/SPARSE"] {
+        assert!(index.path_is_directory_icase(dir.into(), true, &lookup));
+        assert!(!index.path_is_directory_icase(dir.into(), false, &lookup));
+    }
+    assert!(index.path_is_directory_icase("foo/bar".into(), false, &lookup));
+}
+
+#[test]
 fn ignorecase_clashes_and_order() {
     let file = icase_fixture();
     let icase = file.prepare_icase_backing();

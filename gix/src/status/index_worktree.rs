@@ -135,7 +135,8 @@ impl Repository {
             .with_lenient_default(self.config.lenient_config)?
             // if unset, default to enabled on Windows. Good for missing Git installations that would turn it on by installation config
             .unwrap_or(cfg!(windows));
-        let accelerate_lookup = fs_caps.ignore_case.then(|| index.prepare_icase_backing());
+        let accelerate_lookup =
+            (fs_caps.ignore_case && options.dirwalk_options.is_some()).then(|| index.prepare_icase_backing());
         let mut resource_cache = crate::diff::resource_cache(
             self,
             gix_diff::blob::pipeline::Mode::ToGit,
