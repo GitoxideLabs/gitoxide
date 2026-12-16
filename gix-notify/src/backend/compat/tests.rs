@@ -18,7 +18,7 @@ fn kqueue_topology_changes_require_registration_before_a_new_baseline() {
     ] {
         let state = OwnShared::new(Mutable::new(queue::State::new(crate::Options::default())));
         let sender = queue::Sender::new(state.clone(), 0);
-        receive(&sender, Ok(notify::Event::new(kind).add_path("/watched/file".into())));
+        publish_event(&sender, Ok(notify::Event::new(kind).add_path("/watched/file".into())));
         let batch = lock(&state).drain(crate::Budget::default());
         assert_eq!(
             batch.loss,
@@ -59,7 +59,7 @@ fn rescan_precedes_access_filtering_and_missing_paths_invalidate() {
 
     let state = OwnShared::new(Mutable::new(queue::State::new(crate::Options::default())));
     let sender = queue::Sender::new(state.clone(), 0);
-    receive(
+    publish_event(
         &sender,
         Ok(notify::Event::new(Kind::Access(AccessKind::Read)).set_flag(notify::event::Flag::Rescan)),
     );
@@ -74,7 +74,7 @@ fn rescan_precedes_access_filtering_and_missing_paths_invalidate() {
         batch.error.is_none(),
         "rescan alone is not a classified backend failure"
     );
-    receive(&sender, Ok(notify::Event::new(Kind::Any)));
+    publish_event(&sender, Ok(notify::Event::new(Kind::Any)));
     assert_eq!(
         lock(&state).drain(crate::Budget::default()).loss,
         Some(Loss::Rescan),
@@ -96,7 +96,7 @@ fn backend_failure_classifies_lost_coverage_without_reinterpreting_the_cause() -
         notify::Error::generic("opaque backend failure"),
         notify::Error::io(native),
     ] {
-        receive(&sender, Err(cause.add_path(path.clone())));
+        publish_event(&sender, Err(cause.add_path(path.clone())));
         let batch = lock(&state).drain(crate::Budget::default());
         assert_eq!(
             batch.loss,
@@ -138,6 +138,55 @@ fn backend_failure_classifies_lost_coverage_without_reinterpreting_the_cause() -
         }
     }
     Ok(())
+}
+
+#[test]
+fn only_errors_for_the_active_watch_are_registration_failures() {
+    let state = OwnShared::new(Mutable::new(queue::State::new(crate::Options::default())));
+    let receiver = Receiver {
+        sender: queue::Sender::new(state.clone(), 0),
+        registration: OwnShared::new(Mutable::new(Registration {
+            id: 2,
+            active: true,
+            error: None,
+        })),
+    };
+
+    receive(
+        &receiver,
+        Err(notify::Error::generic("existing watch").set_user_data(1)),
+    );
+    receive(&receiver, Err(notify::Error::generic("watcher-wide failure")));
+    assert!(
+        lock(&receiver.registration).error.is_none(),
+        "errors from other watches and unattributed errors cannot fail this registration"
+    );
+    assert_eq!(
+        lock(&state).drain(crate::Budget::default()).loss,
+        Some(Loss::BackendError),
+        "unrelated backend failures remain observable through the queue"
+    );
+
+    receive(
+        &receiver,
+        Err(notify::Error::generic("recursive walk").set_user_data(2)),
+    );
+    assert!(
+        lock(&receiver.registration).error.is_some(),
+        "the active watch's error is returned to the registration caller"
+    );
+    assert!(
+        lock(&state).drain(crate::Budget::default()).loss.is_none(),
+        "a captured registration error is reported through the return value"
+    );
+
+    lock(&receiver.registration).active = false;
+    receive(&receiver, Err(notify::Error::generic("later failure").set_user_data(2)));
+    assert_eq!(
+        lock(&state).drain(crate::Budget::default()).loss,
+        Some(Loss::BackendError),
+        "after registration, errors for that watch are runtime diagnostics"
+    );
 }
 
 #[test]

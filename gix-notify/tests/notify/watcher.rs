@@ -253,6 +253,96 @@ fn failed_registration_is_retried_for_the_same_set() -> TestResult {
     Ok(())
 }
 
+#[cfg(any(
+    target_os = "android",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "ios",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+#[test]
+fn failed_recursive_registration_can_be_retried() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().canonicalize()?;
+    let existing = Watch {
+        path: base.join("existing"),
+        recursive: false,
+    };
+    fs::create_dir(&existing.path)?;
+    let root = Watch {
+        path: base.join("watched"),
+        recursive: true,
+    };
+    let child = root.path.join("child");
+    fs::create_dir_all(&child)?;
+    let changed = child.join("file");
+    fs::write(&changed, "initial")?;
+    let cycle = root.path.join("cycle");
+
+    for reuse_backend in [false, true] {
+        // Both notify backends report a link back to an ancestor during their recursive walk.
+        std::os::unix::fs::symlink(".", &cycle)?;
+        let mut watcher = Watcher::new(Options::default())?;
+        if reuse_backend {
+            watcher.replace([existing.clone()])?;
+            let baseline = watcher.drain(Budget::default());
+            assert!(
+                baseline.error.is_none(),
+                "the existing watch is healthy before replacement"
+            );
+        }
+        let desired = [existing.clone(), root.clone()];
+        let error = watcher
+            .replace(desired.clone())
+            .expect_err("a failure to walk a descendant must fail the replacement");
+        let cause = error
+            .downcast_any_ref::<notify::Error>()
+            .expect("the registration error retains notify's diagnostic");
+        assert_eq!(
+            cause.paths.as_slice(),
+            std::slice::from_ref(&cycle),
+            "the error identifies the descendant"
+        );
+
+        let failed = watcher.drain(Budget::default());
+        assert_eq!(
+            watcher.synchronize_at(&root.path, Instant::now()),
+            Err(SynchronizeError::CoverageLost),
+            "a failed registration leaves no usable coverage"
+        );
+        fs::remove_file(&cycle)?;
+        watcher.replace(desired)?;
+        let recovered = watcher.drain(Budget::default());
+        assert_eq!(
+            recovered.loss,
+            Some(Loss::WatchSetChanged),
+            "a retry establishes a baseline"
+        );
+        assert!(
+            recovered.generation > failed.generation,
+            "the retry starts a fresh generation"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            fs::write(&changed, "updated after retry")?;
+            std::thread::sleep(Duration::from_millis(25));
+            let batch = watcher.drain(Budget::default());
+            assert!(
+                batch.error.is_none(),
+                "the retried watch set is healthy: {:?}",
+                batch.error
+            );
+            if batch.events.iter().any(|event| event.paths.contains(&changed)) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the retried watch reports descendant writes");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn root_check_interval_must_be_nonzero_or_disabled() -> TestResult {
     assert_eq!(
