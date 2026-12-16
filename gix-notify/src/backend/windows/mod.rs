@@ -23,7 +23,6 @@ mod decode;
 mod native;
 
 const MAX_READY_COMPLETIONS: usize = 1024;
-const MAX_READY_DURATION: Duration = Duration::from_millis(20);
 
 struct Replace {
     watches: Vec<Watch>,
@@ -182,7 +181,6 @@ fn collect_ready(
     mut receive: impl FnMut(Duration) -> Result<Option<Completion>>,
 ) -> Result<(Vec<Event>, Option<Loss>)> {
     let mut completion = receive(timeout)?;
-    let deadline = Instant::now() + MAX_READY_DURATION;
     let mut events = Vec::new();
     let mut bytes = 0usize;
     for _ in 0..MAX_READY_COMPLETIONS {
@@ -204,14 +202,12 @@ fn collect_ready(
         // buffered on another handle. Include the immediately ready completions from reads
         // rearmed while draining, as Git's Windows listener does for its worktree watch.
         completion = receive(Duration::ZERO)?;
-        if completion.is_some() && Instant::now() >= deadline {
-            return Ok((Vec::new(), Some(Loss::Rescan)));
-        }
     }
     if completion.is_none() {
         Ok((events, None))
     } else {
-        // Persistent activity must not delay commands indefinitely or certify a partial burst.
+        // Bound sustained activity by the number of completions. Slow decoding or a
+        // descheduled worker can take longer even when only a few completions are ready.
         Ok((Vec::new(), Some(Loss::Rescan)))
     }
 }
@@ -451,6 +447,25 @@ mod tests {
             received <= MAX_READY_COMPLETIONS + 1,
             "control wakeups also obey the completion bound"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_slow_completion_does_not_lose_a_finite_burst() -> gix_error::TestResult {
+        let events = [change("worktree-change"), change("cookie")];
+        let mut completions = events.iter().cloned().enumerate();
+        let (published, loss) = collect_ready(Duration::ZERO, crate::Options::default(), |timeout| {
+            assert_eq!(timeout, Duration::ZERO, "draining ready completions never blocks");
+            Ok(completions.next().map(|(index, event)| {
+                if index == 1 {
+                    // Simulate a preempted worker or a slow filesystem lookup during decoding.
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Completion::Events(vec![event])
+            }))
+        })?;
+        assert_eq!(loss, None, "processing latency does not imply lost notifications");
+        assert_eq!(published, events, "the entire native burst is published in order");
         Ok(())
     }
 
