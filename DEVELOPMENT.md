@@ -258,7 +258,8 @@ unstaged and untracked changes. Fetch your intended base before comparing. Selec
 owning crates and reverse normal/build workspace dependencies, including optional and
 platform-specific dependencies. Their dev consumers are selected too, without propagating
 further through those dev-only edges. Known root prose files and Markdown documents under `etc/plan/`
-select no Rust work; crate documentation is a crate input because it can appear in rustdoc.
+select no Rust packages, as do the GitHub settings for Dependabot, funding, issue templates, and
+zizmor. Crate documentation is a crate input because it can appear in rustdoc.
 Manifests, lockfiles, fuzzers, shared tests, CI/build configuration, unclassified paths and a
 missing base conservatively select exhaustive coverage. The plan explains each fallback.
 An unchanged checkout still checks licenses, dependency policy, advisories, workflow policy,
@@ -358,6 +359,8 @@ All PRs request fast mode. Pushes to `main` or `run-ci/**`, and manual workflow 
 request exhaustive mode. Exhaustive checks on landed commits provide feedback for forward
 fixes when fast selection misses an undeclared dependency. CI cancels obsolete PR runs but
 keeps landed-commit runs. The `Tests pass` gate requires the planner and all required jobs.
+PRs that only change the GitHub settings listed above still run QA policy and housekeeping. CodeQL
+skips those PRs. Within `.github/`, CIFuzz watches its own workflow file.
 Runs on `main` select only blocking QA jobs and the dependency advisory check. The advisory
 check runs there because its failures usually come from advisories against dependencies
 already locked on `main`, not from the change under test. Dependency advisories, package-size

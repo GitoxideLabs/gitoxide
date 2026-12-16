@@ -20,6 +20,11 @@ on:
   pull_request:
     branches:
       - main
+    paths-ignore:
+      - '.github/FUNDING.yml'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/dependabot.yml'
+      - '.github/zizmor.yml'
   schedule:
     - cron: '32 3 * * 6'
   workflow_dispatch:

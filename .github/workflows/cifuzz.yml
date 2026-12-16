@@ -5,7 +5,8 @@ on:
     branches:
       - main
     paths:
-      - '.github/**'
+      - '.github/workflows/cifuzz.yml'
+      - '.cargo/**'
       - 'ci/**'
       - 'etc/**'
       - 'src/**'
@@ -13,6 +14,7 @@ on:
       - 'cargo-*/**'
       - 'gix*/**'
       - '*.toml'
+      - Cargo.lock
       - Makefile
   workflow_dispatch:
 
