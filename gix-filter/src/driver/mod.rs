@@ -68,7 +68,10 @@ pub struct State {
     ///
     /// These processes are expected to shut down once their stdin/stdout are dropped.
     running: ProcessMap,
-
+    /// Report clean filter failures even for optional drivers, instead of falling back to unfiltered input.
+    ///
+    /// Defaults to `false` and does not affect smudge filters.
+    pub(crate) fail_on_clean_filter_error: bool,
     /// The context to pass to spawned filter programs, with `worktree_dir` as their working directory if set.
     pub context: gix_command::Context,
 }
@@ -78,8 +81,8 @@ impl State {
     /// Create a new instance using `context` to inform launched processes about their environment.
     pub fn new(context: gix_command::Context) -> Self {
         Self {
-            running: Default::default(),
             context,
+            ..Default::default()
         }
     }
 }
@@ -87,8 +90,9 @@ impl State {
 impl Clone for State {
     fn clone(&self) -> Self {
         State {
-            running: Default::default(),
             context: self.context.clone(),
+            fail_on_clean_filter_error: self.fail_on_clean_filter_error,
+            ..Default::default()
         }
     }
 }
@@ -119,6 +123,12 @@ struct RunningProcess {
 /// Reaps all tracked filter processes on drop as a best-effort fallback to [`State::shutdown()`].
 #[derive(Default)]
 struct ProcessMap(HashMap<BString, RunningProcess>);
+
+impl ProcessMap {
+    fn get_mut(&mut self, process: &BString) -> Option<&mut RunningProcess> {
+        self.0.get_mut(process).filter(|process| !process.client.has_failed())
+    }
+}
 
 impl std::ops::Deref for ProcessMap {
     type Target = HashMap<BString, RunningProcess>;

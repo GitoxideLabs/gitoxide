@@ -27,8 +27,8 @@ impl State {
         match driver.process.as_ref() {
             Some(process) => {
                 let running = match self.running.remove(process) {
-                    Some(running) => running,
-                    None => {
+                    Some(running) if !running.client.has_failed() => running,
+                    _ => {
                         let (child, command) = spawn_driver(process.clone(), &self.context)?;
                         use gix_error::{ResultExt, message};
                         let client =
@@ -38,7 +38,7 @@ impl State {
                     }
                 };
 
-                // TODO: find a way to not have to do this 'borrow-dance'.
+                // TODO(borrowchk): find a way to not have to do this 'borrow-dance'.
                 // this strangeness is to workaround the borrowchecker, who otherwise won't let us return a reader. Quite sad :/.
                 // One would want to `get_mut()` or insert essentially, but it won't work.
                 self.running.insert(process.clone(), running);

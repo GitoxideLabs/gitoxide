@@ -67,9 +67,18 @@ mod process {
             let child = helper_command(temp.path())
                 .args(["handshake-response", response.as_str()])
                 .spawn()?;
+            #[cfg(unix)]
+            let pid = child.id().to_string();
             let err = gix_filter::driver::process::Client::handshake(child, "git-filter", &[2], &["clean"])
                 .err()
                 .expect("the peer response must fail the handshake");
+            #[cfg(unix)]
+            {
+                let probe = Command::new("sh")
+                    .args(["-c", "kill -0 \"$1\" 2>/dev/null", "sh", &pid])
+                    .status()?;
+                assert!(!probe.success(), "failed handshake must reap the child {pid}");
+            }
             assert_eq!(err.to_string(), expected, "the protocol diagnostic remains unchanged");
             assert_eq!(
                 err.classify().map(|class| class.class()).collect::<Vec<_>>(),
@@ -576,6 +585,44 @@ pub(crate) mod apply {
     }
 
     #[test]
+    fn a_process_that_truncates_its_output_restarts_for_the_next_file() -> TestResult {
+        let mut state = gix_filter::driver::State::default();
+        let driver = driver_with_process();
+        let mut buf = Vec::new();
+        {
+            let mut filtered = state
+                .apply(
+                    &driver,
+                    &mut &b"hi\n"[..],
+                    Operation::Clean,
+                    context_from_path("truncated-output"),
+                )?
+                .expect("the process reported initial success");
+            let err = filtered
+                .read_to_end(&mut buf)
+                .expect_err("the output stream ended before a flush packet");
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::UnexpectedEof,
+                "retain the protocol read error"
+            );
+        }
+
+        buf.clear();
+        state
+            .apply(
+                &driver,
+                &mut "➡hi\n".as_bytes(),
+                Operation::Clean,
+                context_from_path("next"),
+            )?
+            .expect("the next file starts a fresh process")
+            .read_to_end(&mut buf)?;
+        assert_eq!(buf, b"hi\n", "the next file is filtered by the replacement process");
+        Ok(())
+    }
+
+    #[test]
     fn process_status_abort_disables_capability() -> TestResult {
         let mut state = gix_filter::driver::State::default();
         let driver = driver_with_process();
@@ -1060,7 +1107,7 @@ pub(crate) mod apply {
     }
 }
 
-fn driver_path() -> BString {
+pub(crate) fn driver_path() -> BString {
     fn quote_driver_path(path: &str) -> BString {
         let path = gix_path::to_unix_separators_on_windows(BStr::new(path));
         gix_quote::single(path.as_ref())

@@ -9,8 +9,12 @@ pub type Capabilities = HashSet<String>;
 pub struct Client {
     /// The child process we are communicating with.
     child: std::process::Child,
-    /// The names of the obtained capabilities after the handshake.
+    /// Whether the child was stopped after a protocol failure.
+    failed: bool,
+    /// The advertised capabilities that have not been aborted.
     capabilities: Capabilities,
+    /// Capabilities that were advertised in the handshake but have since been aborted.
+    aborted_capabilities: Capabilities,
     /// The negotiated version of the protocol.
     version: usize,
     /// A way to send packet-line encoded information to the process.

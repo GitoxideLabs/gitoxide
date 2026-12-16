@@ -65,10 +65,10 @@ impl Pipeline {
             apply_ident_filter,
         } = Configuration::at_path(
             bstr_rela_path.as_ref(),
-            &self.options.drivers,
+            &self.options,
             &mut self.attrs,
             attributes,
-            self.options.eol_config,
+            self.processes.fail_on_clean_filter_error,
             false,
             &self.options.encodings_with_roundtrip_check,
         )?;
@@ -87,12 +87,9 @@ impl Pipeline {
         )?;
 
         if let Some(driver) = driver
-            && let Some(mut read) = self.processes.apply(
-                driver,
-                &mut src,
-                driver::Operation::Clean,
-                self.context.with_path(bstr_rela_path.as_ref()),
-            )?
+            && let Some(mut read) =
+                self.processes
+                    .apply_clean(driver, &mut src, self.context.with_path(bstr_rela_path.as_ref()))?
         {
             if !apply_ident_filter && encoding.is_none() && !would_convert_eol {
                 // Note that this is not typically a benefit in terms of saving memory as most filters
@@ -177,10 +174,10 @@ impl Pipeline {
             apply_ident_filter,
         } = Configuration::at_path(
             rela_path,
-            &self.options.drivers,
+            &self.options,
             &mut self.attrs,
             attributes,
-            self.options.eol_config,
+            false,
             unknown_encoding == to_worktree::UnknownEncoding::Ignore,
             &[],
         )?;
