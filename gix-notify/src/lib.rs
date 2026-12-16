@@ -98,6 +98,8 @@ use gix_parallel::{Mutable, OwnShared, lock};
 
 mod backend;
 mod queue;
+#[cfg(test)]
+mod tests;
 
 /// Runtime-independent asynchronous operations using the same native backends and bounded queue.
 #[cfg(feature = "async")]
@@ -344,7 +346,8 @@ impl Watcher {
 
     /// Replace the desired watch set, reporting any registration failure with its cause.
     ///
-    /// Repeating a healthy set is a no-op; repeating a failed set retries it. Duplicates are
+    /// Repeating a healthy set is a no-op; repeating a failed set retries it. Coverage loss
+    /// reported by a retained backend during replacement still requires a retry. Duplicates are
     /// combined, preferring recursive coverage; descendants of recursive roots are redundant.
     /// A change invalidates the previous generation
     /// before any native registration changes. Success requires a new baseline scan; it does not
@@ -369,21 +372,19 @@ impl Watcher {
                 recursive: *recursive,
             })
             .collect();
-        let reuse_backend = {
-            let state = lock(&self.state);
+        let (reuse_backend, registration) = {
+            // A callback cannot request a restart between the reuse decision and this transition.
+            let mut state = lock(&self.state);
             if desired == self.desired && !state.needs_restart {
                 return Ok(());
             }
-            self.backend.is_some() && !state.needs_restart && !desired.is_empty()
-        };
-        let registration = {
-            let mut state = lock(&self.state);
+            let reuse_backend = self.backend.is_some() && !state.needs_restart && !desired.is_empty();
             if !reuse_backend {
                 state.registration = state.registration.wrapping_add(1);
+                state.needs_restart = false;
             }
             state.invalidate(Loss::WatchSetChanged);
-            state.needs_restart = false;
-            state.registration
+            (reuse_backend, state.registration)
         };
         self.desired = desired;
         if !reuse_backend {
