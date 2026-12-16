@@ -459,6 +459,66 @@ fn basic_proxy_credentials_do_not_authenticate_the_origin() -> gix_testtools::Re
     Ok(())
 }
 
+/// Record each request until a `DONE` request, answering each on its own connection with a `407` offering
+/// `challenge`, or with `answer` as status and body if it carries `Proxy-Authorization`.
+/// If `final_trailer` is set, the authorized response ends with a chunked trailer and has no body.
+#[cfg(feature = "http-client-curl")]
+fn serve_proxy_challenge(
+    listener: TcpListener,
+    challenge: &'static str,
+    answer: (u16, &'static str),
+    final_trailer: Option<&'static str>,
+) -> std::thread::JoinHandle<io::Result<Vec<Vec<String>>>> {
+    std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        loop {
+            let mut reader = io::BufReader::new(accept(listener.try_clone()?)?);
+            let mut lines = read_request_lines(&mut reader);
+            if lines.first().is_some_and(|line| line == "DONE") {
+                return Ok(requests);
+            }
+            let body_len = lines
+                .iter()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")?
+                        .trim()
+                        .parse()
+                        .ok()
+                })
+                .unwrap_or(0);
+            if body_len > 0 {
+                let mut body = vec![0; body_len];
+                reader.read_exact(&mut body)?;
+                lines.push(String::from_utf8_lossy(&body).into_owned());
+            }
+            let authorized = lines
+                .iter()
+                .any(|line| line.to_ascii_lowercase().starts_with("proxy-authorization:"));
+            requests.push(lines);
+            let (status, body) = if authorized { answer } else { (407, "denied") };
+            let challenge = if status == 407 {
+                format!("Proxy-Authenticate: {challenge}\r\n")
+            } else {
+                String::new()
+            };
+            if authorized && let Some(trailer) = final_trailer {
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 {status} Status\r\n{challenge}Transfer-Encoding: chunked\r\n\
+                     Trailer: X-Proxy-Result\r\nConnection: close\r\n\r\n0\r\n{trailer}\r\n\r\n"
+                )?;
+                continue;
+            }
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 {status} Status\r\n{challenge}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )?;
+        }
+    })
+}
+
 /// Request with proxy credentials through a proxy that answers every request with `407` and `challenge`,
 /// and return the `Proxy-Authorization` headers it received.
 #[cfg(feature = "http-client-curl")]
@@ -468,22 +528,7 @@ fn curl_proxy_authorization_headers(
 ) -> gix_testtools::TestResult<Vec<String>> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
-    let proxy = std::thread::spawn(move || -> io::Result<Vec<String>> {
-        let mut lines = Vec::new();
-        loop {
-            let mut reader = io::BufReader::new(accept(listener.try_clone()?)?);
-            let request = read_request_lines(&mut reader);
-            if request.first().is_some_and(|line| line == "DONE") {
-                return Ok(lines);
-            }
-            lines.extend(request);
-            write!(
-                reader.get_mut(),
-                "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: {challenge}\r\n\
-                 Content-Length: 0\r\nConnection: close\r\n\r\n"
-            )?;
-        }
-    });
+    let proxy = serve_proxy_challenge(listener, challenge, (407, ""), None);
     let mut remote = http::curl::Curl::default();
     remote.configure(&http::Options {
         proxy: Some(format!("http://user:secret@{address}")),
@@ -492,13 +537,13 @@ fn curl_proxy_authorization_headers(
     })?;
     let url = "http://git.invalid/repo";
     // Errors are expected, as the proxy rejects every request.
-    // Each 407 queues an error in `response.headers`, so read it to EOF to let curl finish all attempts.
+    // Read headers to EOF so curl, which writes them into a one-message pipe, can finish.
     if let Ok(mut response) = remote.get(url, url, ["Accept: */*"]) {
         while !matches!(response.headers.read(&mut [0; 64]), Ok(0)) {}
         io::copy(&mut response.body, &mut io::sink()).ok();
     }
     std::net::TcpStream::connect(address)?.write_all(b"DONE\r\n\r\n")?;
-    let lines = proxy.join().expect("recording proxy must not panic")?;
+    let lines = proxy.join().expect("recording proxy must not panic")?.concat();
     assert_eq!(
         lines.first(),
         Some(&format!("GET {url} HTTP/1.1")),
@@ -508,6 +553,293 @@ fn curl_proxy_authorization_headers(
         .into_iter()
         .filter(|line| line.to_ascii_lowercase().starts_with("proxy-authorization:"))
         .collect())
+}
+
+#[cfg(feature = "http-client-curl")]
+#[test]
+fn curl_answers_proxy_challenges_with_credentials() -> gix_testtools::Result {
+    use std::sync::{Arc, Mutex};
+
+    use gix_credentials::{helper::Action, protocol::Context};
+    use http::options::ProxyAuthMethod;
+
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let _env = proxy_environment();
+    let basic = r#"Basic realm="gix""#;
+    let digest = r#"Digest realm="gix", nonce="gix-nonce", qop="auth""#;
+    for (method, challenge, answer, trailer) in [
+        (ProxyAuthMethod::AnyAuth, basic, (200, "ok"), None),
+        (ProxyAuthMethod::AnyAuth, digest, (200, "ok"), None),
+        (ProxyAuthMethod::Digest, digest, (200, "ok"), None),
+        // A final 407 is reported whether or not it has a body.
+        (ProxyAuthMethod::AnyAuth, basic, (407, "denied"), None),
+        (ProxyAuthMethod::Digest, digest, (407, ""), None),
+        // A numeric trailer value cannot start a new response.
+        (ProxyAuthMethod::Digest, digest, (407, ""), Some("X-Proxy-Result: 200")),
+        // Some libcurl versions deliver a malformed trailer that looks like a status line.
+        (
+            ProxyAuthMethod::Digest,
+            digest,
+            (407, ""),
+            Some("HTTP/1.1 200 X-Proxy-Result: denied"),
+        ),
+    ] {
+        let accepted = answer.0 == 200;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let proxy = format!("http://user@{address}");
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let recorded = actions.clone();
+        let mut remote = http::curl::Curl::default();
+        remote.configure(&http::Options {
+            proxy_authenticate: Some((
+                Action::get_for_url(proxy.as_str()),
+                Arc::new(Mutex::new(move |action: Action| {
+                    recorded.lock().expect("no panics").push(action.as_arg(true).to_owned());
+                    Ok(
+                        matches!(action, Action::Get(_)).then(|| gix_credentials::protocol::Outcome {
+                            credentials: gix_sec::identity::Credentials::UsernamePassword {
+                                username: "user".into(),
+                                password: "pass".into(),
+                                oauth_refresh_token: None,
+                            },
+                            next: Context {
+                                username: Some("user".into()),
+                                password: Some("pass".into()),
+                                ..Default::default()
+                            }
+                            .into(),
+                        }),
+                    )
+                })),
+            )),
+            proxy: Some(proxy),
+            proxy_auth_method: method,
+            no_proxy: Some(String::new()),
+            ..Default::default()
+        })?;
+        let server = serve_proxy_challenge(listener, challenge, answer, trailer);
+        let url = "http://git.invalid/repo";
+        let mut response = remote.get(url, url, ["Accept: */*"])?;
+        let mut header_text = String::new();
+        let headers = response.headers.read_to_string(&mut header_text);
+        // Like real callers, stop reading headers after an error, so curl can't block on the header pipe.
+        drop(response.headers);
+        let mut body = String::new();
+        response.body.read_to_string(&mut body)?;
+        std::net::TcpStream::connect(address)?.write_all(b"DONE\r\n\r\n")?;
+        let requests = server.join().expect("recording proxy must not panic")?;
+
+        let scheme = challenge.split(' ').next().expect("challenges start with a scheme");
+        let proxy_auth = requests
+            .iter()
+            .map(|lines| {
+                lines.iter().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("proxy-authorization").then_some(())?;
+                    value.split_whitespace().next()
+                })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            proxy_auth,
+            [None, Some(scheme)],
+            "curl answers the challenge with credentials for the offered scheme: {method:?}"
+        );
+        if accepted {
+            headers?;
+            assert_eq!(
+                header_text, "Content-Length: 2\r\nConnection: close\r\n\r\n",
+                "only the final response's headers reach the caller: {method:?}"
+            );
+            assert_eq!(body, "ok", "the response after the challenge is the result: {method:?}");
+        } else {
+            let err = headers.expect_err("a 407 to credentials is final");
+            assert!(
+                err.to_string().contains("407"),
+                "the final 407 is reported: {method:?}: {err}"
+            );
+        }
+        assert_eq!(
+            *actions.lock().expect("no panics"),
+            ["get", if accepted { "store" } else { "erase" }],
+            "only credentials that the proxy rejected are erased: {method:?}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "http-client-curl")]
+#[test]
+fn curl_keeps_authenticated_connect_headers_out_of_the_origin_response() -> gix_testtools::Result {
+    if !curl::Version::get().feature_ssl() || gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let _env = proxy_environment();
+    for status in [200, 407] {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let proxy = serve_proxy_challenge(listener, r#"Basic realm="gix""#, (status, ""), None);
+        let mut remote = http::curl::Curl::default();
+        remote.configure(&http::Options {
+            proxy: Some(format!("http://user:secret@{address}")),
+            no_proxy: Some(String::new()),
+            ..Default::default()
+        })?;
+        let url = "https://git.invalid/repo";
+        let mut response = remote.get(url, url, ["Accept: */*"])?;
+        let mut headers = Vec::new();
+        let error = response.headers.read_to_end(&mut headers);
+        drop(response);
+        std::net::TcpStream::connect(address)?.write_all(b"DONE\r\n\r\n")?;
+        let requests = proxy.join().expect("recording proxy must not panic")?;
+        assert_eq!(requests.len(), 2, "curl retries CONNECT after the proxy challenge");
+        assert!(
+            requests
+                .iter()
+                .all(|lines| lines[0].starts_with("CONNECT git.invalid:443 ")),
+            "both requests negotiate the tunnel"
+        );
+        assert!(
+            headers.is_empty(),
+            "CONNECT headers must stay out of the origin header stream"
+        );
+        let error = error.expect_err("the fixture closes before the origin can respond");
+        assert_eq!(
+            error.to_string().contains("HTTP status 407"),
+            status == 407,
+            "only a final proxy rejection is reported as a 407: {error}"
+        );
+    }
+    Ok(())
+}
+
+/// Smart HTTP fetches `POST` after the initial `GET`, so curl must resend the body after a `407`.
+#[cfg(feature = "http-client-curl")]
+#[test]
+fn curl_resends_post_bodies_after_proxy_challenges() -> gix_testtools::Result {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let _env = proxy_environment();
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let server = serve_proxy_challenge(listener, r#"Basic realm="gix""#, (200, "ok"), None);
+    let mut remote = http::curl::Curl::default();
+    remote.configure(&http::Options {
+        proxy: Some(format!("http://user:secret@{address}")),
+        no_proxy: Some(String::new()),
+        ..Default::default()
+    })?;
+    let url = "http://git.invalid/repo/git-upload-pack";
+    let mut response = remote.post(
+        url,
+        url,
+        ["Accept: */*"],
+        http::PostBodyDataKind::BoundedAndFitsIntoMemory,
+    )?;
+    response.post_body.write_all(b"pack")?;
+    drop(response.post_body);
+    let headers = io::copy(&mut response.headers, &mut io::sink());
+    drop(response.headers);
+    let mut body = String::new();
+    let body_result = response.body.read_to_string(&mut body);
+    std::net::TcpStream::connect(address)?.write_all(b"DONE\r\n\r\n")?;
+    let requests = server.join().expect("recording proxy must not panic")?;
+    headers?;
+    body_result?;
+    assert_eq!(body, "ok", "the response after the challenge is the result");
+    assert_eq!(
+        requests.iter().map(|lines| lines.last().cloned()).collect::<Vec<_>>(),
+        [Some("pack".into()), Some("pack".into())],
+        "the retry carries the whole body again"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "http-client-curl")]
+#[test]
+fn curl_does_not_replay_a_post_to_a_redirect_after_proxy_authentication() -> gix_testtools::Result {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let _env = proxy_environment();
+    let proxy = TcpListener::bind("127.0.0.1:0")?;
+    let proxy_address = proxy.local_addr()?;
+    let destination = TcpListener::bind("127.0.0.1:0")?;
+    let destination_address = destination.local_addr()?;
+    let proxy = std::thread::spawn(move || -> io::Result<()> {
+        let mut first = io::BufReader::new(accept(proxy.try_clone()?)?);
+        read_request_lines(&mut first);
+        let mut body = [0; 4];
+        first.read_exact(&mut body)?;
+        first.get_mut().write_all(
+            b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"gix\"\r\n\
+              Content-Length: 0\r\nConnection: close\r\n\r\n",
+        )?;
+        drop(first);
+
+        let mut retry = io::BufReader::new(accept(proxy)?);
+        let headers = read_request_lines(&mut retry);
+        assert!(
+            headers
+                .iter()
+                .any(|line| line.to_ascii_lowercase().starts_with("proxy-authorization:")),
+            "curl should answer the proxy challenge"
+        );
+        retry.read_exact(&mut body)?;
+        assert_eq!(&body, b"pack", "the auth retry may replay the body to the proxy");
+        write!(
+            retry.get_mut(),
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{destination_address}/repo\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+    });
+    let destination = std::thread::spawn(move || -> io::Result<usize> {
+        let stream = match accept(destination) {
+            Ok(stream) => stream,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(0),
+            Err(err) => return Err(err),
+        };
+        let mut reader = io::BufReader::new(stream);
+        read_request_lines(&mut reader);
+        let len = reader.read(&mut [0; 4])?;
+        if len > 0 {
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        }
+        Ok(len)
+    });
+    let mut remote = http::curl::Curl::default();
+    remote.configure(&http::Options {
+        proxy: Some(format!("http://user:secret@{proxy_address}")),
+        no_proxy: Some("127.0.0.1".into()),
+        follow_redirects: http::options::FollowRedirects::All,
+        ..Default::default()
+    })?;
+    let url = "http://git.invalid/repo";
+    let mut response = remote.post(
+        url,
+        url,
+        ["Accept: */*"],
+        http::PostBodyDataKind::BoundedAndFitsIntoMemory,
+    )?;
+    response.post_body.write_all(b"pack")?;
+    drop(response.post_body);
+    let headers = io::copy(&mut response.headers, &mut io::sink());
+    drop(response.headers);
+    let body = io::copy(&mut response.body, &mut io::sink());
+    proxy.join().expect("proxy worker must not panic")?;
+    assert_eq!(
+        destination.join().expect("destination worker must not panic")?,
+        0,
+        "the redirect target must not receive the POST body"
+    );
+    assert!(headers.is_err() || body.is_err(), "curl must report the refused rewind");
+    Ok(())
 }
 
 /// Keep direct requests working when `libcurl` rejects the configured
