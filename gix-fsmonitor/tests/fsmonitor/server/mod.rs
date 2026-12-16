@@ -488,6 +488,26 @@ fn wait_for_idle_exit(handle: server::Handle) -> gix_error::TestResult {
 }
 
 #[cfg(windows)]
+#[test]
+fn a_busy_pipe_still_indicates_a_running_daemon() -> TestResult {
+    let fixture = Fixture::new()?;
+    let handle = server::spawn(fixture.context(), Default::default())?;
+    let connection = connect_pipe(handle.endpoint())?;
+    let started = Instant::now();
+    assert!(
+        server::ipc::is_running(handle.endpoint())?,
+        "a client can occupy the daemon's only pipe instance"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "a status probe does not wait for the client to disconnect"
+    );
+    drop(connection);
+    handle.shutdown()?;
+    Ok(())
+}
+
+#[cfg(windows)]
 fn connect_pipe(endpoint: &std::path::Path) -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new()
         .read(true)
