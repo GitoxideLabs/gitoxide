@@ -26,20 +26,32 @@ use crate::{
 /// Iteration continues with the other entries. An incomplete scan suppresses index refresh so
 /// advancing its timestamp cannot hide a racily clean file.
 ///
+/// ### Deviation
+///
+/// If a named clean filter cannot be applied when checking a tracked file or initially hashing a
+/// rewrite candidate, the iterator yields an error with [`gix_status::EntryError`] as its root context
+/// and continues. For a tracked file, the error replaces the modification item even when its
+/// executable bit changed. Git can compare unfiltered contents when an optional filter fails.
+/// See [`Repository::index_worktree_status()`](crate::Repository::index_worktree_status).
+///
+/// Errors during rewrite similarity scoring, including clean-filter failures, fail the scan
+/// without an outcome. With `parallel`, the iterator yields a final error and does not emit any buffered,
+/// sorted worktree changes. Without `parallel`, constructing the iterator returns the error.
+///
+/// The above limitations can be removed if there is demand.
+///
 /// ### Cancellation
 ///
 /// To interrupt a scan, have the predicate supplied through [`should_interrupt()`](crate::status::Platform::should_interrupt)
-/// return `true` until cancellation is reported.
-/// A cancelled scan reports a cancellation error and produces no outcome.
+/// return `true` until the scan stops. An interrupted scan produces no outcome.
 ///
-/// With `parallel`, [`next()`](Iterator::next) reports the error once and then returns `None` on subsequent calls.
-/// Items already yielded before cancellation do not represent a complete scan. Dropping the iterator requests
-/// cancellation of its own workers without waiting for them to finish.
-/// The scan can finish while the workers are still cleaning up.
+/// With `parallel`, [`next()`](Iterator::next) reports an error once when interrupted and then returns `None`.
+/// An already observed scan failure takes precedence over a cancellation error. The iterator stops without waiting
+/// for workers or reading further results. Previously yielded items do not represent a complete scan.
+/// Dropping the iterator also requests worker cancellation without waiting for them to finish.
 ///
-/// Without `parallel`, the scan runs in [`Platform::into_iter()`](crate::status::Platform::into_iter), which returns the
-/// error instead of an iterator. If a tree or worktree scan also fails, the cancellation error retains the failure as
-/// a cause.
+/// Without `parallel`, the scan runs in [`Platform::into_iter()`](crate::status::Platform::into_iter), which
+/// propagates scan failures directly and checks for cancellation after each successful scan.
 pub struct Iter {
     #[cfg(feature = "parallel")]
     pub(super) pending: Option<super::Pending>,

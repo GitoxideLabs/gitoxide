@@ -65,7 +65,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             );
         }
         "process" => {
-            let disallow_delay = next_arg.as_deref() == Some("disallow-delay");
             let fail_on_shutdown = next_arg.as_deref() == Some("fail-on-shutdown");
             let forget_delayed = next_arg.as_deref() == Some("forget-delayed");
             let force_delay = next_arg.as_deref() == Some("force-delay");
@@ -74,10 +73,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 stdout(),
                 "git-filter",
                 &mut |versions| versions.contains(&2).then_some(2),
-                if disallow_delay {
-                    &["clean", "smudge"]
-                } else {
-                    &["clean", "smudge", "delay"]
+                match next_arg.as_deref() {
+                    Some("smudge-only") => &["smudge"],
+                    Some("disallow-delay") => &["clean", "smudge"],
+                    _ => &["clean", "smudge", "delay"],
                 },
             )?;
 
@@ -106,11 +105,18 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     "clean" => {
                         let mut buf = Vec::new();
                         request.as_read().read_to_end(&mut buf)?;
+                        if pathname.as_ref().is_some_and(|path| path == "abort-clean") {
+                            request.write_status(process::Status::abort())?;
+                            continue;
+                        }
                         request.write_status(if can_delay {
                             process::Status::delayed()
                         } else {
                             process::Status::success()
                         })?;
+                        if pathname.as_ref().is_some_and(|path| path == "truncated-output") {
+                            return Ok(());
+                        }
 
                         let lines = if let Some(delayed_lines) = buf
                             .is_empty()

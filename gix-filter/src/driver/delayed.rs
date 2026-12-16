@@ -107,7 +107,7 @@ impl State {
             let message = status.message().unwrap_or_default();
             match message {
                 "abort" => {
-                    client.capabilities_mut().remove(operation.as_str());
+                    client.abort_capability(operation.as_str());
                 }
                 "error" => {}
                 _strange => {

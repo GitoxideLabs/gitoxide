@@ -35,6 +35,11 @@ pub trait SubmoduleStatus {
 
 /// Lazy borrowed access to worktree or blob data, with streaming support for worktree files.
 pub trait ReadData<'a> {
+    /// Whether worktree contents must be compared even when the worktree and cached stat sizes differ.
+    fn requires_content_comparison(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Returns the contents of this blob.
     ///
     /// This potentially performs IO and other expensive operations
@@ -180,8 +185,7 @@ pub mod read_data {
     }
 }
 
-/// Compares to blobs by comparing their size and oid, and only looks at the file if
-/// the size matches, therefore it's very fast.
+/// Compares blobs by size and object ID, skipping the content check when a size difference is conclusive.
 #[derive(Clone)]
 pub struct FastEq;
 
@@ -193,13 +197,16 @@ impl CompareBlobs for FastEq {
         &mut self,
         entry: &Entry,
         worktree_file_size: u64,
-        data: impl ReadData<'a>,
+        mut data: impl ReadData<'a>,
         buf: &mut Vec<u8>,
     ) -> Result<Option<Self::Output>> {
         // make sure to account for racily smudged entries here so that they don't always keep
         // showing up as modified even after their contents have changed again, to a potentially
         // unmodified state. That means that we want to ignore stat.size == 0 for non_empty_blobs.
-        if u64::from(entry.stat.size) != worktree_file_size && (entry.id.is_empty_blob() || entry.stat.size != 0) {
+        if u64::from(entry.stat.size) != worktree_file_size
+            && (entry.id.is_empty_blob() || entry.stat.size != 0)
+            && !data.requires_content_comparison()?
+        {
             return Ok(Some(()));
         }
         let mut stream = data.stream_worktree_file()?;

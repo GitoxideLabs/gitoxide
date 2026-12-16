@@ -1,7 +1,7 @@
-use gix_error::{Result, bail};
+use gix_error::{ErrorExt, Result, ResultExt, bail};
 use std::{io::Read, sync::Arc};
 
-use bstr::BStr;
+use bstr::{BStr, BString};
 
 use crate::{
     Driver, driver,
@@ -41,8 +41,65 @@ pub struct Context<'a, 'b> {
     pub blob: Option<gix_hash::ObjectId>,
 }
 
+/// A selected clean filter could not produce output while strict clean filtering was enabled.
+/// The enclosing error retains any underlying program or I/O failure.
+#[derive(Debug)]
+pub struct CleanFilterError {
+    /// The name selected by the `filter` attribute.
+    pub name: BString,
+}
+
+impl std::fmt::Display for CleanFilterError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Could not apply clean filter '{}'", self.name)
+    }
+}
+
+impl std::error::Error for CleanFilterError {}
+
+struct StrictCleanOutput<'a> {
+    read: Box<dyn Read + 'a>,
+    name: &'a BString,
+}
+
+impl Read for StrictCleanOutput<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.read.read(buf).map_err(|err| {
+            std::io::Error::new(
+                err.kind(),
+                err.and_raise(CleanFilterError {
+                    name: self.name.clone(),
+                }),
+            )
+        })
+    }
+}
+
 /// Apply operations to filter programs.
 impl State {
+    pub(crate) fn apply_clean<'a>(
+        &'a mut self,
+        driver: &'a Driver,
+        src: &mut impl Read,
+        ctx: Context<'_, '_>,
+    ) -> Result<Option<Box<dyn Read + 'a>>> {
+        let fail_on_error = self.fail_on_clean_filter_error;
+        let read = self.apply(driver, src, Operation::Clean, ctx);
+        if !fail_on_error {
+            return read;
+        }
+        let Some(read) = read.or_raise(|| CleanFilterError {
+            name: driver.name.clone(),
+        })?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Box::new(StrictCleanOutput {
+            read,
+            name: &driver.name,
+        })))
+    }
+
     /// Apply `operation` of `driver` to the bytes read from `src` and return a reader to immediately consume the output
     /// produced by the filter. `rela_path` is the repo-relative path of the entry to handle.
     /// It's possible that the filter stays inactive, in which case the `src` isn't consumed and has to be used by the caller.
@@ -50,7 +107,7 @@ impl State {
     /// Each call to this method will cause the corresponding filter to be invoked unless `driver` indicates a `process` filter,
     /// which is only launched once and maintained using this state.
     ///
-    /// Note that it's not an error if there is no filter process for `operation` or if a long-running process doesn't support
+    /// Note that it's not an error if there is no filter process for `operation` or if a long-running process didn't advertise
     /// the desired capability.
     ///
     /// Spawn and handshake errors provide the metadata documented in [`Self::maybe_launch_process()`].
@@ -93,8 +150,10 @@ impl State {
         delay: Delay,
         ctx: Context<'_, '_>,
     ) -> Result<Option<MaybeDelayed<'a>>> {
-        use gix_error::{ErrorExt, ResultExt, corruption, message};
+        use gix_error::{corruption, message};
 
+        let strict_clean = self.fail_on_clean_filter_error && matches!(operation, Operation::Clean);
+        let required = driver.required || strict_clean;
         match self.maybe_launch_process(driver, operation, ctx.rela_path)? {
             Some(Process::SingleFile { mut child, command }) => {
                 // To avoid deadlock when the filter immediately echoes input to output (like `cat`),
@@ -119,7 +178,7 @@ impl State {
 
                 let stdin = child.stdin.take().expect("configured");
                 let input_data: Arc<[u8]> = input_data.into();
-                let fallback = (!driver.required).then(|| Arc::clone(&input_data));
+                let fallback = (!required).then(|| Arc::clone(&input_data));
                 let write_thread = WriterThread::write_all_in_background(input_data, stdin)
                     .or_raise(|| message("Could not write entire object to driver"))?;
 
@@ -134,6 +193,9 @@ impl State {
             Some(Process::MultiFile { client, key }) => {
                 let command = operation.as_str();
                 if !client.capabilities().contains(command) {
+                    if strict_clean && client.capability_was_aborted(command) {
+                        bail!(message("The filter process previously aborted its clean capability"));
+                    }
                     return Ok(None);
                 }
 
@@ -184,7 +246,7 @@ impl State {
                     let message = status.message().unwrap_or_default();
                     match message {
                         "abort" => {
-                            client.capabilities_mut().remove(command);
+                            client.abort_capability(command);
                         }
                         "error" => {}
                         _strange => {
@@ -379,7 +441,12 @@ impl std::io::Read for ReadFilterOutput {
                         }
                     }
 
-                    write_result?;
+                    // A successful filter may deliberately stop reading after producing its output.
+                    if let Err(err) = write_result
+                        && err.kind() != std::io::ErrorKind::BrokenPipe
+                    {
+                        return Err(err);
+                    }
                 }
                 Ok(num_read)
             }

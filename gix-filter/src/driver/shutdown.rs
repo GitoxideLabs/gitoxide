@@ -55,6 +55,9 @@ impl State {
     pub fn shutdown(&mut self, mode: Mode) -> std::result::Result<Outcome, std::io::Error> {
         let mut out = Vec::with_capacity(self.running.len());
         for (_, process) in self.running.drain() {
+            if process.client.has_failed() {
+                continue;
+            }
             match mode {
                 Mode::WaitForProcesses => {
                     let mut child = process.client.into_child();

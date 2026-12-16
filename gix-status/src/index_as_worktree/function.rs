@@ -41,8 +41,9 @@ use crate::{
 ///
 /// `objects` is used to access the version of an object in the object database for direct comparison.
 /// `should_interrupt` requests cancellation when it returns `true`. The outcome counts the entries
-/// processed so far. Worktree access failures go to [`VisitEntry::visit_entry_error`]. A collector
-/// that continues after a failure must preserve the index timestamp to keep racy entries detectable.
+/// processed so far. Worktree access failures and strict clean-filter failures go to [`VisitEntry::visit_entry_error`],
+/// or are returned directly if cancellation has been requested. A collector that continues after a failure must preserve
+/// the index timestamp to keep racy entries detectable.
 ///
 /// **It's important to note that the `index` should have its [timestamp updated](gix_index::State::set_timestamp()) with a timestamp
 /// from just before making this call *if* [entries were updated](Outcome::entries_to_update)**
@@ -215,6 +216,7 @@ where
         ReduceChange {
             collector,
             entries: index.entries(),
+            interrupted,
         },
     )?;
 
@@ -519,11 +521,19 @@ impl<'index> State<'_, 'index> {
         let content_change = diff
             .compare_blobs(entry, file_size_bytes, fetch_data, &mut self.buf2)
             .map_err(|err| {
-                if !err.is_cancelled() && err.downcast_any_ref::<super::traits::read_data::ReadError>().is_some() {
-                    err.and_raise(crate::EntryError::new(worktree_path, "read worktree file"))
+                let operation = if err.is_cancelled() {
+                    return err;
+                } else if err.downcast_any_ref::<traits::read_data::ReadError>().is_some() {
+                    "read worktree file"
+                } else if err
+                    .downcast_any_ref::<gix_filter::driver::apply::CleanFilterError>()
+                    .is_some()
+                {
+                    "apply clean filter"
                 } else {
-                    err
-                }
+                    return err;
+                };
+                err.and_raise(crate::EntryError::new(worktree_path, operation))
             })?;
         // This file is racy clean! Set the size to 0 so we keep detecting this as the file is updated.
         if content_change.is_some() || executable_bit_changed {
@@ -546,6 +556,7 @@ impl<'index> State<'_, 'index> {
 struct ReduceChange<'a, 'index, T: VisitEntry<'index>> {
     collector: &'a mut T,
     entries: &'index [gix_index::Entry],
+    interrupted: &'a dyn Fn() -> bool,
 }
 
 impl<'index, T, U, C: VisitEntry<'index, ContentChange = T, SubmoduleStatus = U>> Reduce
@@ -563,7 +574,7 @@ impl<'index, T, U, C: VisitEntry<'index, ContentChange = T, SubmoduleStatus = U>
         for item in items {
             let (entry, entry_index, path, status) = match item {
                 Ok(record) => record,
-                Err(err) if err.error().is::<crate::EntryError>() => {
+                Err(err) if err.error().is::<crate::EntryError>() && !(self.interrupted)() => {
                     self.collector.visit_entry_error(err)?;
                     continue;
                 }
@@ -604,6 +615,23 @@ impl<'a, Find> traits::ReadData<'a> for ReadDataImpl<'a, Find>
 where
     Find: gix_object::Find,
 {
+    fn requires_content_comparison(&mut self) -> Result<bool> {
+        if self.core_symlinks && self.entry.mode == gix_index::entry::Mode::SYMLINK {
+            return Ok(false);
+        }
+        self.filter.must_apply_clean_filter(|attrs| {
+            load_attributes(
+                self.attr_stack,
+                self.rela_path,
+                self.entry.mode,
+                &self.objects,
+                self.path,
+            )?
+            .matching_attributes(attrs);
+            Ok(())
+        })
+    }
+
     fn read_blob(self) -> Result<&'a [u8]> {
         self.objects
             .find_blob(self.id, self.buf)
@@ -635,16 +663,13 @@ where
             }
         } else {
             self.buf.clear();
-            let platform = self
-                .attr_stack
-                .at_entry(self.rela_path, Some(self.entry.mode), &self.objects)
-                .map_err(|err| {
-                    if err.raw_os_error().is_some() {
-                        err.and_raise(crate::EntryError::new(self.path, "load attributes for worktree file"))
-                    } else {
-                        err.raise()
-                    }
-                })?;
+            let platform = load_attributes(
+                self.attr_stack,
+                self.rela_path,
+                self.entry.mode,
+                &self.objects,
+                self.path,
+            )?;
             let file =
                 std::fs::File::open(self.path).or_raise(|| crate::EntryError::new(self.path, "open worktree file"))?;
             let out = self
@@ -672,6 +697,22 @@ where
         self.worktree_reads.fetch_add(1, Ordering::Relaxed);
         Ok(out)
     }
+}
+
+fn load_attributes<'a>(
+    stack: &'a mut gix_worktree::Stack,
+    rela_path: &BStr,
+    mode: gix_index::entry::Mode,
+    objects: &dyn gix_object::Find,
+    path: &Path,
+) -> Result<gix_worktree::stack::Platform<'a>> {
+    stack.at_entry(rela_path, Some(mode), objects).map_err(|err| {
+        if err.raw_os_error().is_some() {
+            err.and_raise(crate::EntryError::new(path, "load attributes for worktree file"))
+        } else {
+            err.raise()
+        }
+    })
 }
 
 struct OffsetIter<'a, T> {

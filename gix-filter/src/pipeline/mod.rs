@@ -1,4 +1,5 @@
 use bstr::BString;
+use gix_error::Result;
 
 use crate::{Driver, Pipeline, driver, eol};
 
@@ -50,6 +51,7 @@ pub struct Context {
 }
 
 const ATTRS: [&str; 6] = ["crlf", "ident", "filter", "eol", "text", "working-tree-encoding"];
+const FILTER_ATTR: usize = 2;
 
 /// Lifecycle
 impl Pipeline {
@@ -104,9 +106,54 @@ impl Pipeline {
         &mut self.options
     }
 
+    /// Check whether [reporting clean-filter failures](Self::set_fail_on_clean_filter_error)
+    /// requires running [`convert_to_git()`](Self::convert_to_git) for a path.
+    ///
+    /// Return `false` without loading attributes if the option is disabled. Otherwise, return `true`
+    /// if the path names an unresolved driver or a driver with a `clean` command or `process`.
+    /// Process capabilities are only checked during conversion.
+    pub fn must_apply_clean_filter(
+        &mut self,
+        attributes: impl FnOnce(&mut gix_attributes::search::Outcome) -> Result<()>,
+    ) -> Result<bool> {
+        if !self.processes.fail_on_clean_filter_error {
+            return Ok(false);
+        }
+        attributes(&mut self.attrs)?;
+        Ok(self
+            .attrs
+            .iter_selected()
+            .nth(FILTER_ATTR)
+            .and_then(|attr| util::filter_name(attr.assignment.state))
+            .is_some_and(|name| {
+                self.options
+                    .drivers
+                    .iter()
+                    .find(|driver| driver.name == name)
+                    .is_none_or(|driver| driver.clean.is_some() || driver.process.is_some())
+            }))
+    }
+
     /// Return our double-buffers for reuse by the caller.
     pub fn buffers_mut(&mut self) -> &mut gix_utils::Buffers {
         &mut self.bufs
+    }
+}
+
+/// Mutable Access
+impl Pipeline {
+    /// Report clean-filter failures during [`convert_to_git()`](Self::convert_to_git) instead of using unfiltered input.
+    ///
+    /// A configured driver with neither a `clean` command nor a `process` is skipped, as is a process
+    /// that completes its handshake without advertising `clean`. A `filter=<name>` assignment that
+    /// cannot be resolved to a configured driver is still an error.
+    ///
+    /// Disabled by default. When enabled, a [`driver::apply::CleanFilterError`] identifies the
+    /// failed filter in the error chain of the conversion or of its returned reader.
+    /// Use [`must_apply_clean_filter()`](Self::must_apply_clean_filter) before taking a shortcut
+    /// that would skip conversion.
+    pub fn set_fail_on_clean_filter_error(&mut self, enabled: bool) {
+        self.processes.fail_on_clean_filter_error = enabled;
     }
 }
 

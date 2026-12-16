@@ -8,8 +8,15 @@ use smallvec::SmallVec;
 use crate::{
     Driver, driver, eol,
     eol::AttributesDigest,
-    pipeline::{Context, CrlfRoundTripCheck},
+    pipeline::{Context, CrlfRoundTripCheck, FILTER_ATTR, Options},
 };
+
+pub(super) fn filter_name(state: StateRef<'_>) -> Option<&BStr> {
+    match state {
+        StateRef::Value(name) => Some(name.as_bstr()),
+        _ => None,
+    }
+}
 
 pub(crate) struct Configuration<'a> {
     pub(crate) driver: Option<&'a Driver>,
@@ -26,21 +33,13 @@ pub(crate) struct Configuration<'a> {
 impl<'driver> Configuration<'driver> {
     pub(crate) fn at_path(
         rela_path: &BStr,
-        drivers: &'driver [Driver],
+        options: &'driver Options,
         attrs: &mut gix_attributes::search::Outcome,
         attributes: &mut dyn FnMut(&BStr, &mut gix_attributes::search::Outcome),
-        config: eol::Configuration,
+        fail_on_clean_filter_error: bool,
         ignore_unknown_encoding: bool,
         roundtrip_encodings: &[BString],
     ) -> Result<Configuration<'driver>> {
-        fn extract_driver<'a>(drivers: &'a [Driver], attr: &gix_attributes::search::Match<'_>) -> Option<&'a Driver> {
-            if let StateRef::Value(name) = attr.assignment.state {
-                drivers.iter().find(|d| d.name == name.as_bstr())
-            } else {
-                None
-            }
-        }
-
         fn extract_encoding(
             attr: &gix_attributes::search::Match<'_>,
             ignore_unknown: bool,
@@ -105,7 +104,15 @@ impl<'driver> Configuration<'driver> {
         attributes(rela_path, attrs);
         let attrs: SmallVec<[_; crate::pipeline::ATTRS.len()]> = attrs.iter_selected().collect();
         let apply_ident_filter = attrs[1].assignment.state.is_set();
-        let driver = extract_driver(drivers, &attrs[2]);
+        let driver = if let Some(name) = filter_name(attrs[FILTER_ATTR].assignment.state) {
+            let driver = options.drivers.iter().find(|driver| driver.name == name);
+            if fail_on_clean_filter_error && driver.is_none() {
+                return Err(driver::apply::CleanFilterError { name: name.to_owned() }.raise());
+            }
+            driver
+        } else {
+            None
+        };
         let encoding = extract_encoding(&attrs[5], ignore_unknown_encoding)?;
         let check_roundtrip_encoding = match attrs[5].assignment.state {
             StateRef::Value(name) => roundtrip_encodings
@@ -114,6 +121,7 @@ impl<'driver> Configuration<'driver> {
             _ => false,
         };
 
+        let config = options.eol_config;
         let mut digest = extract_crlf(&attrs[4]);
         if digest.is_none() {
             digest = extract_crlf(&attrs[0]);

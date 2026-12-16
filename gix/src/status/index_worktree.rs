@@ -82,6 +82,19 @@ impl Repository {
     /// * `options`
     ///     - Additional configuration for all parts of the operation.
     ///
+    /// ### Deviation
+    ///
+    /// When an optional clean filter cannot be applied, `git status` compares without it and can
+    /// report a file as modified even if the filtered contents would match the index. A required
+    /// clean-filter failure aborts `git status` instead.
+    ///
+    /// If a named clean filter cannot be applied when checking a tracked file or initially hashing a rewrite
+    /// candidate, this method reports the failure to
+    /// [`VisitEntry::visit_entry_error()`](gix_status::index_as_worktree_with_renames::VisitEntry::visit_entry_error).
+    /// The [`status`](Repository::status()) iterator yields an error item rather than a modification,
+    /// leaving it to the caller to decide how to handle the path. A failure during rewrite similarity
+    /// scoring is instead returned as a scan error.
+    ///
     /// ### Note
     ///
     /// This is a lower-level method, prefer the [`status`](Repository::status()) method for greater ease of use.
@@ -126,7 +139,7 @@ impl Repository {
             // if unset, default to enabled on Windows. Good for missing Git installations that would turn it on by installation config
             .unwrap_or(cfg!(windows));
         let accelerate_lookup = fs_caps.ignore_case.then(|| index.prepare_icase_backing());
-        let resource_cache = crate::diff::resource_cache(
+        let mut resource_cache = crate::diff::resource_cache(
             self,
             gix_diff::blob::pipeline::Mode::ToGit,
             attrs_and_excludes.inner,
@@ -135,6 +148,10 @@ impl Repository {
                 new_root: Some(workdir.to_owned()),
             },
         )?;
+        resource_cache
+            .filter
+            .worktree_filter
+            .set_fail_on_clean_filter_error(true);
 
         let out = gix_status::index_as_worktree_with_renames(
             index,
