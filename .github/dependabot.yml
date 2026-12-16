@@ -35,6 +35,12 @@ updates:
           - imara-diff
     cooldown:
       default-days: 7
+    # After https://github.com/dependabot/dependabot-core/pull/17239, Dependabot fetches the root
+    # `Cargo.toml` a second time via the path `../Cargo.toml`, which it resolves to the same file.
+    # It keeps only that second entry, then looks for the file by its usual path `Cargo.toml`,
+    # finds nothing, and fails grouped updates with "No Cargo.toml!". So exclude `../Cargo.toml`.
+    exclude-paths:
+      - '.[.]/Cargo.toml'
 
   - package-ecosystem: github-actions
     directory: '/'
