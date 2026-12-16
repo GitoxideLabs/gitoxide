@@ -45,8 +45,8 @@
 //! owned `ReadDirectoryChangesW` backend; other platforms use `notify`. macOS and Linux support
 //! marker-based delivery fences on the filesystems described by [`Watcher::synchronize_at()`];
 //! other backends return [`SynchronizeError::Unsupported`].
-//! BSD kqueue topology changes require re-registration and a fresh baseline, as descendant
-//! watch installation and unpaired rename notifications cannot certify complete incremental coverage.
+//! BSD kqueue topology changes require re-registration and a fresh baseline. Kqueue can drop
+//! watches when roots are removed or renamed, and its rename events lack a destination path.
 //! On FreeBSD with inotify, a create event for a confirmed regular file can be handled
 //! incrementally. Other topology events still request re-registration and a fresh baseline.
 //! [`Watcher::supports_native_recursive_watches()`] reports whether recursive coverage is provided

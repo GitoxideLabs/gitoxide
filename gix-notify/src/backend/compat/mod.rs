@@ -136,8 +136,8 @@ fn publish_event(sender: &queue::Sender, event: notify::Result<notify::Event>, f
     match event {
         Ok(event) => {
             // Loss flags are meaningful even on events whose paths or access kind we ignore.
-            // Both BSD backends can publish topology changes before installing descendant
-            // watches. Removals and renames can also end coverage of a directly watched root.
+            // Inotify can report a directory arrival before installing descendant watches.
+            // Removals and renames can also end coverage of a directly watched root.
             let repair = cfg!(any(
                 target_os = "freebsd",
                 target_os = "openbsd",

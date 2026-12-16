@@ -151,10 +151,30 @@ fn inotify_repairs_subtrees_after_the_first_notification() -> TestResult {
             "recovery must finish watch installation before the scan"
         );
         watcher.replace([root])?;
+        let recovered = watcher.drain(Budget::default());
+        assert_eq!(
+            recovered.loss,
+            Some(Loss::WatchSetChanged),
+            "retrying installs the replacement watch set"
+        );
+        assert!(recovered.error.is_none(), "the replacement watch set is healthy");
         assert_eq!(
             fs::read_to_string(early)?,
             "early write",
             "the new baseline includes the early write"
+        );
+
+        let late = child.join("late");
+        fs::write(&late, "written after registration")?;
+        let created = wait_for(&mut watcher, |batch| {
+            batch
+                .events
+                .iter()
+                .any(|event| event.kind == EventKind::Create && event.paths.contains(&late))
+        });
+        assert!(
+            created.loss.is_none() && created.error.is_none(),
+            "the descendant watch reports later file creation incrementally"
         );
     }
     Ok(())
