@@ -14,7 +14,7 @@ use gix_imara_diff::{Algorithm, Diff, UnifiedDiffConfig};
 const ALL_ALGORITHMS: [Algorithm; 2] = [Algorithm::Histogram, Algorithm::Myers];
 
 mod fuzzed {
-    use std::time::{Duration, Instant};
+    use std::{sync::mpsc, time::Duration};
 
     use arbitrary::Arbitrary;
     use gix_imara_diff::{Algorithm, Diff, InternedInput};
@@ -75,15 +75,15 @@ mod fuzzed {
         )))
         .expect("testcase matches the historical fuzz target input layout");
 
-        let start = Instant::now();
-        run_comprehensive_diff_fuzz_case(input);
-        let elapsed = start.elapsed();
-
-        let expected = Duration::from_secs(3);
-        assert!(
-            elapsed < expected,
-            "clusterfuzz regression took {elapsed:?}, expected less than {expected:?}"
-        );
+        // This input used to loop indefinitely. Leave time for coverage instrumentation and runner load.
+        let (finished, completion) = mpsc::channel();
+        std::thread::spawn(move || {
+            run_comprehensive_diff_fuzz_case(input);
+            let _ = finished.send(());
+        });
+        completion
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the clusterfuzz regression must complete within ten seconds");
     }
 }
 
