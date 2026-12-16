@@ -413,9 +413,6 @@ fn value(backing: &[u8], i: &mut &[u8], dispatch: &mut dyn FnMut(Event)) -> Pars
 }
 
 /// Parse one or more Git whitespace bytes without consuming LF or CRLF line endings.
-///
-/// Unlike [`take_spaces1()`], this accepts a carriage return that isn't part of a line ending, which Git skips
-/// between lines, after section headers and around values, but not between a key and its `=`.
 fn take_git_whitespace1<'i>(i: &mut &'i [u8]) -> ParseResult<&'i BStr> {
     let input = *i;
     let mut remaining = input;

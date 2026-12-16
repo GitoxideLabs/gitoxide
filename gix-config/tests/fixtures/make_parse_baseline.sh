@@ -1,12 +1,7 @@
 #!/usr/bin/env bash
 set -eu -o pipefail
 
-# Bare keys end at the line boundary. Git must reject extra tokens instead of reading them as
-# additional settings, which could otherwise override a URL in untrusted `.gitmodules` content.
-# A continuation at EOF still requires the value's quotes to be closed.
-# A carriage return that isn't part of a line ending, as left behind by converting line endings twice, is whitespace
-# between lines, after headers and around values, but not between a key and its separator.
-# Record description, config, exit status, and winning URL as NUL-terminated fields.
+# Record a baseline with Git to test gix-config against.
 unset GIT_CONFIG_COUNT
 : >baseline.git
 
