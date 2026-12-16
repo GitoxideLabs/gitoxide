@@ -7219,7 +7219,7 @@ fn draw(
                     *worktree_changes = Some((WORKTREE_STATUS_CURRENT, loaded));
                 }
                 Err(err) => {
-                    tracing::warn!(error = %err, "could not load worktree changes");
+                    logging::worktree_status_failed(repository.git_dir(), full, started.elapsed(), &err);
                     app.worktree_changes.error = Some(format!("status: {err:#}"));
                     *status_retry = Some(Instant::now() + Duration::from_secs(5));
                     // A presentation failure may follow a successful snapshot refresh. Force a

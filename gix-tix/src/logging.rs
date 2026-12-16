@@ -19,6 +19,16 @@ use tracing_subscriber::{
 const FILE_PREFIX: &str = "tix.log";
 const RETENTION: Duration = Duration::from_hours(7 * 24);
 
+pub(crate) fn worktree_status_failed(git_dir: &Path, full: bool, elapsed: Duration, error: &gix::Error) {
+    tracing::warn!(
+        ?git_dir,
+        full,
+        elapsed_ms = elapsed.as_millis(),
+        error = %format_args!("{error:#}"),
+        "could not load worktree changes"
+    );
+}
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Trigger {
     Index,
@@ -632,6 +642,35 @@ mod tests {
             !output.contains("filtered event"),
             "the selected level still filters: {output}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn worktree_status_warning_includes_the_cause_and_attempt_details() -> gix::error::TestResult {
+        use gix::error::ErrorExt;
+
+        let error = std::io::Error::new(std::io::ErrorKind::NotFound, "worktree entry disappeared")
+            .and_raise(message("could not collect worktree status"));
+        let output = SharedTraceBuffer::default();
+        let subscriber = trace_subscriber(3, output.clone())?;
+        tracing::subscriber::with_default(subscriber, || {
+            worktree_status_failed(Path::new("checkout.git"), false, Duration::from_millis(12), &error);
+        });
+        let output = lock(&output.0);
+        let output = String::from_utf8_lossy(&output);
+        for detail in [
+            "could not load worktree changes",
+            "could not collect worktree status",
+            "worktree entry disappeared",
+            "git_dir=\"checkout.git\"",
+            "full=false",
+            "elapsed_ms=12",
+        ] {
+            assert!(
+                output.contains(detail),
+                "the status warning retains {detail:?}: {output}"
+            );
+        }
         Ok(())
     }
 

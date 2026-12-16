@@ -3118,6 +3118,8 @@ views.
   file and untracked directory remain separate rows; deletion line counts do not
   attempt to read the replacement directory. Failed or cancelled
   refreshes retain the previous displayed snapshot and retry after five seconds.
+  The status warning logs the full error chain, the checkout's private Git
+  directory, whether Tix requested a full refresh, and how long the attempt ran.
   Hidden changes panes, loading history, and the ref-tree overview keep servicing
   notifications without scheduling redraws for status they cannot display.
   Returning to the combined view refreshes accumulated invalidations.
