@@ -63,22 +63,39 @@ async fn both_frontends_preserve_tokens_paths_and_native_client_interoperability
             baseline.ends_with(b"\0/\0"),
             "unknown tokens request a full baseline on both frontends"
         );
-        let previous = token(&baseline)?.to_vec();
-        std::fs::write(fixture.worktree.join("changed"), b"data")?;
-        let response = client::daemon::query_async(
-            &endpoint,
-            previous.as_bstr(),
-            async || {
-                panic!("ready servers never require startup");
-            },
-            Default::default(),
-        )
-        .await?;
-        if cfg!(any(target_os = "macos", target_os = "linux", windows)) {
+        let mut previous = baseline;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for attempt in 0.. {
+            let changed = format!("changed-{attempt}");
+            std::fs::write(fixture.worktree.join(&changed), b"data")?;
+            let response = client::daemon::query_async(
+                &endpoint,
+                token(&previous)?.as_bstr(),
+                async || {
+                    panic!("ready servers never require startup");
+                },
+                Default::default(),
+            )
+            .await?;
+            if !cfg!(any(target_os = "macos", target_os = "linux", windows)) {
+                break;
+            }
+            if !response.ends_with(b"\0/\0") {
+                assert!(
+                    response.split(|byte| *byte == 0).any(|path| path == changed.as_bytes()),
+                    "a same-stream fence publishes preceding worktree writes (async server: {asynchronous}): {:?}",
+                    response.as_bstr()
+                );
+                break;
+            }
+            // Startup events can invalidate the baseline before the first incremental query.
             assert!(
-                response.split(|byte| *byte == 0).any(|path| path == b"changed"),
-                "a same-stream fence publishes preceding worktree writes"
+                Instant::now() < deadline,
+                "native synchronization must produce an incremental reply (async server: {asynchronous}): {:?}",
+                response.as_bstr()
             );
+            previous = response;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let path = endpoint.clone();
         let reply = tokio::task::spawn_blocking(move || ipc::query(&path, Request::Message(b""))).await??;
