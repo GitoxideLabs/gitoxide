@@ -374,15 +374,14 @@ impl Watcher {
             .collect();
         let (reuse_backend, registration) = {
             // A callback cannot request a restart between the reuse decision and this transition.
+            #[cfg(not(test))]
             let mut state = lock(&self.state);
+            #[cfg(test)]
+            let mut state = tests::lock_for_reuse(&self.state);
             if desired == self.desired && !state.needs_restart {
                 return Ok(());
             }
             let reuse_backend = self.backend.is_some() && !state.needs_restart && !desired.is_empty();
-            #[cfg(test)]
-            if reuse_backend {
-                tests::after_reuse_decision();
-            }
             if !reuse_backend {
                 state.registration = state.registration.wrapping_add(1);
                 state.needs_restart = false;
