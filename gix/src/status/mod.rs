@@ -87,6 +87,7 @@ impl Repository {
     /// Set `gitoxide.fsmonitor.allowExternalCommands=false` to limit status to running daemons.
     /// Compatible whole-worktree walks reuse Git's existing untracked cache after validating worktree identity
     /// and ignore rules. Without a usable filesystem monitor checkpoint, status checks directory metadata.
+    /// Status can resolve the types of a few untracked files directly while reusing their cached directory.
     /// On Windows, this check ignores directory lengths to match Git for Windows.
     /// Precious-file parsing permits reuse when the ignore patterns have the same meaning as in Git.
     /// `core.untrackedCache=false` removes the cache on writeback. `GIT_DISABLE_UNTRACKED_CACHE` bypasses reuse.
