@@ -385,8 +385,9 @@ and CI reports the container state on failure.
 
 FreeBSD x86-64 runs baseline Cargo tests for packages that opt in with `qa.extra-platforms`.
 Both fast and exhaustive plans restrict this job to opted-in packages; fast plans also require
-them to be affected. `gix-notify` opts in to exercise its `notify` kqueue backend. The job runs
-the shared QA runner inside a FreeBSD VM, with sources copied onto its local filesystem.
+them to be affected. `gix-notify` opts in to exercise its `notify` backend, with both the watcher
+`notify` recommends and kqueue. The job runs the shared QA runner inside a FreeBSD VM, with
+sources copied onto its local filesystem.
 Its result participates in the ordinary `Tests pass` gate.
 
 Linux feature compilation checks and feature tests run in separate jobs, retaining every

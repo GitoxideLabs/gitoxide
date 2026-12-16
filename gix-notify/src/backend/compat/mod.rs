@@ -1,11 +1,12 @@
 use gix_error::{ErrorExt, Result, ResultExt, message};
 use gix_parallel::{Mutable, OwnShared, lock};
-use notify::{EventKind as Kind, Watcher as _};
+use notify::EventKind as Kind;
 
 use crate::{Event, EventKind, Loss, PathKind, Watch, queue};
 
-pub(crate) struct Backend {
-    watcher: notify::RecommendedWatcher,
+/// Tests can select a watcher independently of `RecommendedWatcher`.
+pub(crate) struct Backend<W = notify::RecommendedWatcher> {
+    watcher: W,
     watches: Vec<Watch>,
     registration: OwnShared<Mutable<Registration>>,
 }
@@ -22,7 +23,7 @@ struct Receiver {
     registration: OwnShared<Mutable<Registration>>,
 }
 
-impl Backend {
+impl<W: notify::Watcher> Backend<W> {
     pub(crate) fn synchronize_at(
         &mut self,
         _: &std::path::Path,
@@ -38,7 +39,7 @@ impl Backend {
             sender,
             registration: registration.clone(),
         };
-        let watcher = notify::recommended_watcher(move |event| receive(&sender, event))
+        let watcher = W::new(move |event| receive(&sender, event), notify::Config::default())
             .or_raise(|| message("could not create filesystem notification backend"))?;
         let mut out = Self {
             watcher,
