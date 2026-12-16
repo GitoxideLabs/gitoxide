@@ -3,11 +3,11 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::mpsc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use gix_error::{Class, ErrorExt, TestResult, message};
-use gix_notify::{Budget, Loss, Options, SynchronizeError, Watch, Watcher};
+use gix_notify::{BackendMode, Budget, Loss, Options, SynchronizeError, Watch, WatchPool, Watcher};
 
 #[test]
 fn native_recursive_capability_is_available_before_registration() {
@@ -17,6 +17,106 @@ fn native_recursive_capability_is_available_before_registration() {
         cfg!(any(target_os = "macos", windows)),
         "only FSEvents and ReadDirectoryChangesW provide native subtree coverage"
     );
+}
+
+#[test]
+fn shared_watches_route_events_without_replacing_overlapping_coverage() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let disjoint = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let child = root.join("child");
+    fs::create_dir(&child)?;
+    for backend in [BackendMode::Auto, BackendMode::Poll] {
+        // kqueue requires a fresh baseline after topology changes.
+        let outside = root.join(format!("{backend:?}-outside"));
+        let inside = child.join(format!("{backend:?}-inside"));
+        fs::File::create(&outside)?.set_modified(SystemTime::UNIX_EPOCH)?;
+        fs::File::create(&inside)?.set_modified(SystemTime::UNIX_EPOCH)?;
+
+        let pool = WatchPool::new(Options {
+            backend,
+            poll_interval: Duration::from_millis(20),
+            ..Options::default()
+        })?;
+        let mut broad = pool.watcher();
+        let mut narrow = pool.watcher();
+        broad.replace([Watch {
+            path: root.clone(),
+            recursive: true,
+        }])?;
+        let baseline = broad.drain(Budget::default());
+        narrow.replace([Watch {
+            path: child.clone(),
+            recursive: true,
+        }])?;
+        assert_eq!(
+            broad.drain(Budget::default()).generation,
+            baseline.generation,
+            "a subscriber under an existing recursive root needs no physical replacement"
+        );
+        assert_eq!(
+            narrow.drain(Budget::default()).loss,
+            Some(Loss::WatchSetChanged),
+            "a new subscriber still needs to establish a baseline"
+        );
+
+        fs::write(&outside, "parent only")?;
+        fs::write(&inside, "both subscribers")?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut broad_paths = Vec::new();
+        let mut narrow_paths = Vec::new();
+        loop {
+            for (watcher, paths) in [(&mut broad, &mut broad_paths), (&mut narrow, &mut narrow_paths)] {
+                let batch = watcher.drain(Budget::default());
+                assert!(
+                    batch.error.is_none(),
+                    "shared watch registration stays healthy: {batch:?}"
+                );
+                paths.extend(batch.events.into_iter().flat_map(|event| event.paths));
+            }
+            if broad_paths.contains(&outside) && broad_paths.contains(&inside) && narrow_paths.contains(&inside) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "both consumers should receive changes to their paths"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !narrow_paths.contains(&outside),
+            "siblings outside a subscriber's scope are filtered"
+        );
+        drop(narrow);
+        assert_eq!(
+            broad.drain(Budget::default()).generation,
+            baseline.generation,
+            "dropping the redundant subscription retains the shared coverage"
+        );
+
+        let mut other = pool.watcher();
+        other.replace([Watch {
+            path: disjoint.path().canonicalize()?,
+            recursive: true,
+        }])?;
+        assert_eq!(
+            other.drain(Budget::default()).loss,
+            Some(Loss::WatchSetChanged),
+            "a subscriber sees its own replacement even when it changes physical coverage"
+        );
+        assert_eq!(
+            broad.drain(Budget::default()).loss,
+            Some(Loss::Rescan),
+            "adding a disjoint root invalidates the existing subscriber's baseline"
+        );
+        drop(other);
+        assert_eq!(
+            broad.drain(Budget::default()).loss,
+            Some(Loss::Rescan),
+            "dropping a disjoint root also invalidates the existing subscriber's baseline"
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -113,16 +213,25 @@ fn synchronization_errors_retain_their_classification_and_concrete_type() {
 
 #[test]
 fn native_delivery_and_unchanged_registration() -> TestResult {
+    delivery_and_unchanged_registration(Options::default())
+}
+
+#[test]
+fn polling_delivery_and_unchanged_registration() -> TestResult {
+    delivery_and_unchanged_registration(polling_options())
+}
+
+fn delivery_and_unchanged_registration(options: Options) -> TestResult {
     let dir = tempfile::tempdir()?;
     let root = dir.path().canonicalize()?;
     let changed = root.join("changed");
     let (send, receive) = mpsc::sync_channel(1);
-    let mut watcher = Watcher::new(Options::default())?;
+    let mut watcher = Watcher::new(options)?;
     watcher.set_waker(move || {
         let _ = send.try_send(());
     });
     let watch = Watch {
-        path: dir.path().to_path_buf(),
+        path: root,
         recursive: true,
     };
     watcher.replace([watch.clone()])?;
@@ -136,7 +245,7 @@ fn native_delivery_and_unchanged_registration() -> TestResult {
     let repeated = watcher.drain(Budget::default());
     assert_eq!(
         repeated.generation, initial.generation,
-        "unchanged coverage must not restart native streams"
+        "unchanged coverage must not restart the backend"
     );
     assert!(
         repeated.loss.is_none(),
@@ -152,7 +261,7 @@ fn native_delivery_and_unchanged_registration() -> TestResult {
     assert_eq!(
         watcher.drain(Budget::default()).generation,
         repeated.generation,
-        "a child of a recursive root needs no independent native registration"
+        "a child of a recursive root needs no independent registration"
     );
 
     let extra = tempfile::tempdir()?;
@@ -193,7 +302,7 @@ fn native_delivery_and_unchanged_registration() -> TestResult {
                 .error
                 .as_ref()
                 .is_none_or(|error| batch.loss == Some(Loss::Rescan) && error.is_conflict()),
-            "native delivery may require coverage recovery, but unrelated failures remain errors: {:?}",
+            "delivery may require coverage recovery, but unrelated failures remain errors: {:?}",
             batch.error
         );
         if batch.loss == Some(Loss::Rescan) || batch.events.iter().any(|event| event.paths.contains(&changed)) {
@@ -201,7 +310,7 @@ fn native_delivery_and_unchanged_registration() -> TestResult {
         }
         assert!(
             Instant::now() < deadline,
-            "native watcher did not report a changing file within five seconds"
+            "watcher did not report a changing file within five seconds"
         );
     }
     watcher.replace([])?;
@@ -215,25 +324,31 @@ fn native_delivery_and_unchanged_registration() -> TestResult {
 
 #[test]
 fn failed_registration_is_retried_for_the_same_set() -> TestResult {
+    retry_failed_registration(Options::default())
+}
+
+#[test]
+fn failed_polling_registration_is_retried_for_the_same_set() -> TestResult {
+    retry_failed_registration(polling_options())
+}
+
+fn retry_failed_registration(options: Options) -> TestResult {
     let dir = tempfile::tempdir()?;
     let missing = dir.path().canonicalize()?.join("missing");
     let watch = Watch {
         path: missing.clone(),
         recursive: true,
     };
-    let mut watcher = Watcher::new(Options::default())?;
+    let mut watcher = Watcher::new(options)?;
     let error = watcher
         .replace([watch.clone()])
         .expect_err("missing roots require a registration error");
-    assert!(
-        error.is_not_found(),
-        "the native missing-path classification survives context"
-    );
+    assert!(error.is_not_found(), "the missing-path classification survives context");
     assert!(!error.is_validation(), "a missing resource is not malformed input");
     assert_eq!(
         error
             .downcast_any_ref::<std::io::Error>()
-            .expect("the native cause is retained")
+            .expect("the I/O cause is retained")
             .kind(),
         std::io::ErrorKind::NotFound,
         "classification must preserve the original I/O error"
@@ -372,6 +487,52 @@ fn root_check_interval_must_be_nonzero_or_disabled() -> TestResult {
 #[test]
 fn application_reconciles_one_shot_changes_and_recovers_from_loss() -> TestResult {
     exercise_application(Options::default())
+}
+
+#[test]
+fn application_can_select_polling_for_a_local_directory() -> TestResult {
+    exercise_application(polling_options())
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn forced_polling_does_not_offer_a_native_delivery_fence() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let watch = Watch {
+        path: root.clone(),
+        recursive: false,
+    };
+    let deadline = || Instant::now() + Duration::from_secs(5);
+    let mut native = Watcher::new(Options {
+        backend: BackendMode::Native,
+        ..Options::default()
+    })?;
+    native.replace([watch.clone()])?;
+    native.synchronize_at(&root, deadline())?;
+
+    let mut polling = Watcher::new(polling_options())?;
+    polling.replace([watch])?;
+    assert_eq!(
+        polling.synchronize_at(&root, deadline()),
+        Err(SynchronizeError::Unsupported),
+        "forcing polling must not install a native watcher even on a local filesystem"
+    );
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        polling.verify_coverage(deadline()),
+        Err(SynchronizeError::Unsupported),
+        "polling does not offer inotify coverage verification"
+    );
+    Ok(())
+}
+
+fn polling_options() -> Options {
+    Options {
+        backend: BackendMode::Poll,
+        poll_interval: Duration::from_millis(20),
+        ..Options::default()
+    }
 }
 
 #[test]
