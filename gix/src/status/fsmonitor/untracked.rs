@@ -854,7 +854,7 @@ impl<'index> Builder<'index> {
         let config = &repo.config.resolved;
         let trusted = repo.filter_config_section();
         let configured = config.boolean_filter(Core::UNTRACKED_CACHE, trusted).ok().flatten();
-        let create = allow_create && configured == Some(true);
+        let create = allow_create && (configured == Some(true) || index.untracked().is_some());
         if configured == Some(false)
             || !create && previous.is_none()
             || config

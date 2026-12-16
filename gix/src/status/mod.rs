@@ -86,8 +86,8 @@ impl Repository {
     /// On Windows, this check ignores directory lengths to match Git for Windows.
     /// Precious-file parsing permits reuse when the ignore patterns have the same meaning as in Git.
     /// `core.untrackedCache=false` removes the cache on writeback. `GIT_DISABLE_UNTRACKED_CACHE` bypasses reuse.
-    /// With `core.untrackedCache=true`, compatible full scans can create and repopulate the cache,
-    /// including when an unusable monitor response requires a fresh checkpoint.
+    /// Compatible full scans repopulate an existing untracked cache, including when an unusable
+    /// monitor response requires a fresh checkpoint. Set `core.untrackedCache=true` to create one.
     /// Other walk modes read directories normally.
     /// Like Git, an existing cache assumes `core.ignoreCase` has not changed since it was populated.
     /// After changing that setting, remove the cache with `git update-index --no-untracked-cache` before warming it again.

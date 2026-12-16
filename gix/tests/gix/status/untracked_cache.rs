@@ -1393,6 +1393,7 @@ fn full_monitor_response_rebuilds_the_untracked_cache_for_writeback() -> TestRes
     let fixture = writable_fixture()?;
     let root = fixture.path();
     gix_testtools::git(root, "-c core.fsmonitor=false status --porcelain")?;
+    gix_testtools::git(root, "config --unset core.untrackedCache")?;
     let repo = gix::open_opts(root, gix::open::Options::isolated())?;
     let index = repo.open_index()?;
     assert!(index.fs_monitor().is_none(), "the monitor has no saved checkpoint");
