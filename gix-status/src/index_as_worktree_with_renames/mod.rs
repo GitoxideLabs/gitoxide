@@ -15,7 +15,7 @@ pub(super) mod function {
     };
 
     use bstr::ByteSlice;
-    use gix_error::{ErrorExt, ResultExt, ThreadResultExt, bail, cancelled, message};
+    use gix_error::{Class, Error, ErrorExt, Message, ResultExt, ThreadResultExt, bail, cancelled, message};
     use gix_worktree::stack::State;
 
     use crate::{
@@ -51,6 +51,7 @@ pub(super) mod function {
     ///    -  Additional information that will be accessed during index modification checks and traversal.
     /// * `should_interrupt`
     ///    - Requests scan cancellation when it returns `true`. Results already collected may still be delivered.
+    ///      If the scan returns a cancellation error, it retains any concurrent failures as causes.
     /// * `options`
     ///    - a way to configure both paths of the operation.
     #[expect(clippy::too_many_arguments)]
@@ -198,11 +199,10 @@ pub(super) mod function {
                 Ok(handle) => handle,
                 Err(err) => {
                     drop(rx);
-                    // Preserve the spawn error without leaving the directory worker for the scope to join.
-                    if let Some(handle) = walk_outcome {
-                        let _ = handle.join().or_panic_error("Directory walk worker");
-                    }
-                    return Err(err);
+                    // Join here so a directory worker panic is reported alongside the spawn error.
+                    let walk_error =
+                        walk_outcome.and_then(|handle| handle.join().or_panic_error("Directory walk worker").err());
+                    return Err(combine_scan_errors([Some(err), walk_error, None], interrupted()));
                 }
             };
 
@@ -215,33 +215,50 @@ pub(super) mod function {
                     let mut entries_for_sorting = options.sorting.map(|_| Vec::new());
                     let mut buf = Vec::new();
                     for event in rx {
-                        if interrupted() {
-                            return Ok(ControlFlow::Break(()));
-                        }
                         let (change, location) = match event {
                             Event::EntryError(err) => {
+                                if interrupted() {
+                                    return Err(err.and_raise(cancelled("Interrupted")));
+                                }
                                 collector.visit_entry_error(err)?;
                                 continue;
                             }
+                            _ if interrupted() => bail!(cancelled("Interrupted")),
                             Event::IndexEntry(record) => {
                                 let location = Cow::Borrowed(record.relative_path);
                                 (ModificationOrDirwalkEntry::Modification(record), location)
                             }
                             Event::DirEntry(entry, collapsed_directory_status) => {
+                                let id = match rewrite::calculate_worktree_id(
+                                    index.object_hash(),
+                                    worktree,
+                                    entry.disk_kind,
+                                    entry.rela_path.as_bstr(),
+                                    &mut filter,
+                                    &mut attrs,
+                                    &objects,
+                                    &mut buf,
+                                    interrupted,
+                                ) {
+                                    Err(err)
+                                        if err
+                                            .downcast_any_ref::<gix_filter::driver::apply::CleanFilterError>()
+                                            .is_some() =>
+                                    {
+                                        let path = worktree.join(gix_path::from_bstr(entry.rela_path.as_bstr())?);
+                                        let err = err.and_raise(crate::EntryError::new(&path, "apply clean filter"));
+                                        if interrupted() {
+                                            return Err(err.and_raise(cancelled("Interrupted")));
+                                        }
+                                        collector.visit_entry_error(err)?;
+                                        continue;
+                                    }
+                                    result => result?,
+                                };
                                 let location = Cow::Owned(entry.rela_path.clone());
                                 (
                                     ModificationOrDirwalkEntry::DirwalkEntry {
-                                        id: rewrite::calculate_worktree_id(
-                                            index.object_hash(),
-                                            worktree,
-                                            entry.disk_kind,
-                                            entry.rela_path.as_bstr(),
-                                            &mut filter,
-                                            &mut attrs,
-                                            &objects,
-                                            &mut buf,
-                                            interrupted,
-                                        )?,
+                                        id,
                                         entry,
                                         collapsed_directory_status,
                                     },
@@ -259,7 +276,7 @@ pub(super) mod function {
                     }
 
                     if interrupted() {
-                        return Ok(ControlFlow::Break(()));
+                        bail!(cancelled("Interrupted"));
                     }
 
                     let mut entries_for_sorting = entries_for_sorting.map(|mut v| {
@@ -342,13 +359,16 @@ pub(super) mod function {
                         )
                         .or_raise(|| message("Could not track worktree rewrites"))?;
 
-                    Ok(ControlFlow::Continue((Some(outcome), entries_for_sorting)))
+                    Ok((Some(outcome), entries_for_sorting))
                 }
                 None => {
                     let mut entries_for_sorting = options.sorting.map(|_| Vec::new());
                     for event in rx {
                         let entry = match event {
                             Event::EntryError(err) => {
+                                if interrupted() {
+                                    return Err(err.and_raise(cancelled("Interrupted")));
+                                }
                                 collector.visit_entry_error(err)?;
                                 continue;
                             }
@@ -372,7 +392,7 @@ pub(super) mod function {
                         }
                     }
 
-                    Ok(ControlFlow::Continue((None, entries_for_sorting)))
+                    Ok((None, entries_for_sorting))
                 }
             })();
 
@@ -383,15 +403,16 @@ pub(super) mod function {
             let tracked_modifications_outcome = tracked_modifications_outcome
                 .join()
                 .or_panic_error("Tracked-file status worker");
-            let ControlFlow::Continue((rewrites, entries_for_sorting)) = rewrite_outcome? else {
-                let reason = cancelled("Interrupted");
-                return Err(match (walk_outcome.err(), tracked_modifications_outcome.err()) {
-                    (None, None) => reason.raise(),
-                    (Some(err), None) | (None, Some(err)) if err.is_cancelled() => err,
-                    (Some(err), None) | (None, Some(err)) => err.and_raise(reason),
-                    (Some(walk), Some(tracked)) => reason.raise_all([walk.into_exn(), tracked.into_exn()]).into_error(),
-                });
-            };
+            let ((rewrites, entries_for_sorting), walk_outcome, tracked_modifications_outcome) =
+                match (rewrite_outcome, walk_outcome, tracked_modifications_outcome) {
+                    (Ok(rewrite), Ok(walk), Ok(tracked)) => (rewrite, walk, tracked),
+                    (rewrite, walk, tracked) => {
+                        return Err(combine_scan_errors(
+                            [rewrite.err(), walk.err(), tracked.err()],
+                            interrupted(),
+                        ));
+                    }
+                };
 
             if collector_stopped.load(Ordering::Relaxed) {
                 bail!(cancelled("Interrupted"));
@@ -406,11 +427,102 @@ pub(super) mod function {
             }
 
             Ok(Outcome {
-                dirwalk: walk_outcome?.map(|t| t.0),
-                tracked_file_modification: tracked_modifications_outcome?,
+                dirwalk: walk_outcome.map(|t| t.0),
+                tracked_file_modification: tracked_modifications_outcome,
                 rewrites,
             })
         })
+    }
+
+    fn combine_scan_errors(mut errors: [Option<Error>; 3], interrupted: bool) -> Error {
+        if let Some(root) = errors
+            .iter_mut()
+            .find(|slot| {
+                slot.as_ref()
+                    .and_then(|err| err.error().downcast_ref::<Message>())
+                    .is_some_and(|msg| msg.class == Some(Class::Cancelled))
+            })
+            .and_then(Option::take)
+        {
+            return root
+                .into_exn()
+                .chain_all(errors.into_iter().flatten().map(Error::into_exn))
+                .into_error();
+        }
+
+        let interrupted = interrupted || errors.iter().flatten().any(Error::is_cancelled);
+        let mut errors = errors.into_iter().flatten();
+        let first = errors.next().expect("at least one part of worktree status failed");
+        match (errors.next(), interrupted) {
+            (None, false) => first,
+            (None, true) => first.and_raise(cancelled("Interrupted")),
+            (Some(second), interrupted) => {
+                let root = if interrupted {
+                    cancelled("Interrupted")
+                } else {
+                    message("Worktree status failed")
+                };
+                root.raise_all([first, second].into_iter().chain(errors).map(Error::into_exn))
+                    .into_error()
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn simultaneous_scan_errors_are_all_retained() {
+            let errors = || {
+                ["rewrite failed", "directory walk failed", "tracked-file status failed"]
+                    .map(|cause| Some(message(cause).raise()))
+            };
+            let err = combine_scan_errors(errors(), false);
+            assert!(!err.is_cancelled(), "independent failures do not imply cancellation");
+            insta::assert_debug_snapshot!(err.into_exn(), "independent failures share a neutral root", @"
+            Worktree status failed
+
+            Caused by:
+                ├─0: rewrite failed
+                ├─1: directory walk failed
+                └─2: tracked-file status failed
+            ");
+
+            let err = combine_scan_errors(errors(), true);
+            assert!(
+                err.is_cancelled(),
+                "the aggregate retains its cancellation classification"
+            );
+            insta::assert_debug_snapshot!(err.into_exn(), "cancellation is the root of all three failures", @"
+            Interrupted
+
+            Caused by:
+                ├─0: rewrite failed
+                ├─1: directory walk failed
+                └─2: tracked-file status failed
+            ");
+        }
+
+        #[test]
+        fn existing_cancellation_remains_the_root_with_its_causes() {
+            let rewrite = message("rewrite failed").and_raise(cancelled("rewrite interrupted"));
+            let walk = message("directory walk failed").raise();
+            let tracked = message("tracked-file status failed").raise();
+            let err = combine_scan_errors([Some(rewrite), Some(walk), Some(tracked)], false);
+            assert!(
+                err.is_cancelled(),
+                "reusing the root preserves the cancellation classification"
+            );
+            insta::assert_debug_snapshot!(err.into_exn(), "the existing cancellation root keeps its cause and gains the worker failures", @"
+            rewrite interrupted
+
+            Caused by:
+                ├─0: rewrite failed
+                ├─1: directory walk failed
+                └─2: tracked-file status failed
+            ");
+        }
     }
 
     enum Event<'index, T, U> {
