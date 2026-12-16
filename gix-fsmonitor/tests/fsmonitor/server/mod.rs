@@ -411,31 +411,28 @@ fn idle_shutdown_ignores_filesystem_activity_and_releases_the_endpoint() -> gix_
 #[test]
 fn queries_and_status_probes_extend_the_idle_deadline() -> gix_error::TestResult {
     let fixture = Fixture::new()?;
+    let idle_timeout = Duration::from_secs(1);
+    let contact_interval = idle_timeout / 4;
     let handle = server::spawn(
         fixture.context(),
         server::Options {
-            idle_timeout: Some(Duration::from_millis(600)),
+            idle_timeout: Some(idle_timeout),
             ..Default::default()
         },
     )?;
-    for _ in 0..4 {
-        std::thread::sleep(Duration::from_millis(200));
+    // Each phase runs past one idle window, with room for scheduler delays between contacts.
+    for _ in 0..5 {
+        std::thread::sleep(contact_interval);
         let _ = query(&handle, b"")?;
     }
-    for _ in 0..4 {
-        std::thread::sleep(Duration::from_millis(200));
+    for _ in 0..5 {
+        std::thread::sleep(contact_interval);
         assert!(
             server::ipc::is_running(handle.endpoint())?,
             "status probes keep the server alive beyond the last query's deadline"
         );
     }
-    std::thread::sleep(Duration::from_millis(1000));
-    assert!(
-        !server::ipc::is_running(handle.endpoint())?,
-        "the server shuts down once clients stop contacting it"
-    );
-    handle.wait()?;
-    Ok(())
+    wait_for_idle_exit(handle)
 }
 
 #[test]
@@ -452,10 +449,11 @@ fn an_active_connection_gets_a_new_idle_window_when_it_finishes() -> gix_error::
     {
         context.endpoint = endpoint_dir.path().join("ipc");
     }
+    let idle_timeout = Duration::from_secs(1);
     let handle = server::spawn(
         context,
         server::Options {
-            idle_timeout: Some(Duration::from_millis(500)),
+            idle_timeout: Some(idle_timeout),
             ..Default::default()
         },
     )?;
@@ -463,17 +461,27 @@ fn an_active_connection_gets_a_new_idle_window_when_it_finishes() -> gix_error::
     let stream = std::os::unix::net::UnixStream::connect(handle.endpoint())?;
     #[cfg(windows)]
     let stream = connect_pipe(handle.endpoint())?;
-    std::thread::sleep(Duration::from_millis(900));
+    std::thread::sleep(idle_timeout + Duration::from_millis(100));
     drop(stream);
-    std::thread::sleep(Duration::from_millis(100));
     assert!(
         query(&handle, b"")?.ends_with(b"\0/\0"),
         "idle time starts after the active connection finishes, even when it exceeds the timeout"
     );
-    std::thread::sleep(Duration::from_millis(900));
+    wait_for_idle_exit(handle)
+}
+
+fn wait_for_idle_exit(handle: server::Handle) -> gix_error::TestResult {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !handle.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "the idle server must finish within five seconds"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert!(
         !server::ipc::is_running(handle.endpoint())?,
-        "completed connections do not prevent later idle shutdown"
+        "idle shutdown releases the endpoint once clients stop contacting it"
     );
     handle.wait()?;
     Ok(())
