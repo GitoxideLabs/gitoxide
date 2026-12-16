@@ -8,4 +8,4 @@ mod windows;
 mod windows_security;
 
 #[cfg(windows)]
-pub(super) use windows::{Listener, Wake, connect};
+pub(super) use windows::{Listener, Wake, connect, probe};

@@ -8,12 +8,16 @@ pub(crate) const REFRESH_STATUS: &[u8] = b"gix:refresh-status";
 pub(crate) const STATUS_REFRESH_QUEUED: &[u8] = b"gix:status-refresh-queued";
 
 /// Probe `endpoint` without requesting filesystem changes or starting a server.
-/// The connection has a five-second I/O deadline. Missing endpoints and refused connections return
-/// `false`; other connection errors are reported.
+/// Missing endpoints and refused connections return `false`; other connection errors are reported.
+/// On Windows, a busy named pipe is considered running without waiting for it to become available.
 /// Windows resolves the endpoint's parent directory before deriving Git's named-pipe name.
 pub fn is_running(endpoint: &Path) -> Result<bool> {
-    match transport::connect(endpoint) {
-        Ok(_) => Ok(true),
+    #[cfg(windows)]
+    let probe = transport::probe(endpoint);
+    #[cfg(unix)]
+    let probe = transport::connect(endpoint).map(drop);
+    match probe {
+        Ok(()) => Ok(true),
         Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => Ok(false),
         Err(err) => Err(err).or_raise(|| message("probing the filesystem monitor endpoint")),
     }
