@@ -1,4 +1,5 @@
 use gix_error::{ErrorExt, Result, ResultExt, message};
+use gix_parallel::{Mutable, OwnShared, lock};
 use notify::{EventKind as Kind, Watcher as _};
 
 use crate::{Event, EventKind, Loss, PathKind, Watch, queue};
@@ -6,6 +7,19 @@ use crate::{Event, EventKind, Loss, PathKind, Watch, queue};
 pub(crate) struct Backend {
     watcher: notify::RecommendedWatcher,
     watches: Vec<Watch>,
+    registration: OwnShared<Mutable<Registration>>,
+}
+
+#[derive(Default)]
+struct Registration {
+    id: u64,
+    active: bool,
+    error: Option<notify::Error>,
+}
+
+struct Receiver {
+    sender: queue::Sender,
+    registration: OwnShared<Mutable<Registration>>,
 }
 
 impl Backend {
@@ -19,11 +33,17 @@ impl Backend {
     }
 
     pub(crate) fn new(watches: &[Watch], sender: queue::Sender, _options: crate::Options) -> Result<Self> {
+        let registration = OwnShared::new(Mutable::new(Registration::default()));
+        let sender = Receiver {
+            sender,
+            registration: registration.clone(),
+        };
         let watcher = notify::recommended_watcher(move |event| receive(&sender, event))
             .or_raise(|| message("could not create filesystem notification backend"))?;
         let mut out = Self {
             watcher,
             watches: Vec::new(),
+            registration,
         };
         out.replace(watches)?;
         Ok(out)
@@ -62,23 +82,54 @@ impl Backend {
             if self.watches.binary_search(watch).is_ok() {
                 continue;
             }
-            self.watcher
-                .watch(
-                    &watch.path,
-                    if watch.recursive {
-                        notify::RecursiveMode::Recursive
-                    } else {
-                        notify::RecursiveMode::NonRecursive
-                    },
-                )
+            self.register(watch)
                 .or_raise(|| message!("could not watch {}", watch.path.display()))?;
         }
         self.watches = watches;
         Ok(())
     }
+
+    fn register(&mut self, watch: &Watch) -> notify::Result<()> {
+        let mode = if watch.recursive {
+            notify::RecursiveMode::Recursive
+        } else {
+            notify::RecursiveMode::NonRecursive
+        };
+        let id = {
+            let mut registration = lock(&self.registration);
+            registration.id = registration.id.wrapping_add(1);
+            registration.active = true;
+            registration.id
+        };
+        let result = self
+            .watcher
+            .watch_with(&watch.path, notify::WatchPathConfig::new(mode).with_user_data(id));
+        let reported = {
+            let mut registration = lock(&self.registration);
+            registration.active = false;
+            registration.error.take()
+        };
+        result.and(reported.map_or(Ok(()), Err))
+    }
 }
 
-fn receive(sender: &queue::Sender, event: notify::Result<notify::Event>) {
+fn receive(receiver: &Receiver, event: notify::Result<notify::Event>) {
+    // A recursive walk can report its errors through the handler before watch_with() returns.
+    // The watch ID keeps errors from existing watches on the normal notification path.
+    if let Err(error) = event {
+        let mut registration = lock(&receiver.registration);
+        if registration.active && error.user_data() == Some(registration.id) {
+            registration.error.get_or_insert(error);
+            return;
+        }
+        drop(registration);
+        publish_event(&receiver.sender, Err(error));
+    } else {
+        publish_event(&receiver.sender, event);
+    }
+}
+
+fn publish_event(sender: &queue::Sender, event: notify::Result<notify::Event>) {
     match event {
         Ok(event) => {
             // Loss flags are meaningful even on events whose paths or access kind we ignore.
