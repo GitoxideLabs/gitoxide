@@ -124,7 +124,10 @@ fn query_with_delayed_io(
                 }
                 if let Err(error) = stream.write_all(&[*byte]) {
                     return match error.kind() {
-                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => Ok(()),
+                        // A late write can see a disconnected peer after the client deadline on macOS.
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::NotConnected => {
+                            Ok(())
+                        }
                         _ => Err(error),
                     };
                 }

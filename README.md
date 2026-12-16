@@ -55,6 +55,8 @@ What follows is a high-level list of features and those which are planned:
 * [ ] rebase
 * [x] worktree checkout and worktree stream
 * [ ] reset
+* [x] discard selected worktree changes
+* [x] clean untracked worktree entries
 * [x] reading and writing of objects
 * [x] reading and writing of refs
 * [x] reading and writing of `.git/index`
