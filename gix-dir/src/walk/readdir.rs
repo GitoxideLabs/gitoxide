@@ -179,7 +179,7 @@ fn visit(
                             disk_kind,
                             opts.symlinks_to_directories_are_ignored_like_directories,
                         )?
-                        .is_some_and(|kind| !opts.can_delete_ignored(kind))
+                        .is_some_and(|kind| !opts.ignored_for_deletion.contains(kind))
                 || pathspec
                     && ctx
                         .walk
@@ -230,14 +230,7 @@ fn visit(
 
         let descend = match &mut mode {
             Mode::Entries { state, .. } => {
-                let recurse = can_recurse(
-                    current_bstr.as_bstr(),
-                    None,
-                    &mut info,
-                    opts.for_deletion,
-                    false,
-                    delegate,
-                );
+                let recurse = can_recurse(current_bstr.as_bstr(), None, &mut info, opts, false, delegate);
                 recurse.then(|| Mode::Entries {
                     info,
                     mark: state.mark(!info.is_current_dir),
@@ -299,7 +292,7 @@ fn visit(
     Ok((action, prevent_collapse))
 }
 
-/// Check the contents of an opaque directory before emitting it or using it as a collapse candidate.
+/// Check a directory skipped by the main walk before emitting it or using it as a collapse candidate.
 pub(super) fn inspect_opaque_directory(
     path: &mut PathBuf,
     relative_path: &mut BString,
@@ -334,13 +327,12 @@ pub(super) fn inspect_opaque_directory(
         && info.disk_kind == Some(entry::Kind::Repository)
         && match info.status {
             Status::Untracked => true,
-            Status::Ignored(kind) => opts.can_delete_ignored(kind),
+            Status::Ignored(kind) => opts.ignored_for_deletion.contains(kind),
             _ => false,
         }
     {
         let pathspec = !ctx.walk.pathspec.covers_directory(relative_path.as_bstr());
-        let ignored = ctx.walk.excludes.is_some()
-            && (opts.emit_ignored.is_none() || opts.ignored_for_deletion != IgnoredForDeletion::All);
+        let ignored = ctx.walk.excludes.is_some() && opts.ignored_for_deletion != IgnoredForDeletion::All;
         let (action, _) = visit(
             Mode::CheckDeletion { pathspec, ignored },
             path,
@@ -353,11 +345,7 @@ pub(super) fn inspect_opaque_directory(
         if action.is_break() {
             info.status = Status::Pruned;
         }
-    } else if opts.hide_empty_ignored_directories()
-        && !opts.skip_ignored_directory_checks
-        && info.disk_kind == Some(entry::Kind::Directory)
-        && matches!(info.status, Status::Ignored(_))
-    {
+    } else if info.ignored_directory == classify::IgnoredDirectoryAction::CheckForContent {
         let (action, read_failed) = visit(Mode::CheckForContent, path, relative_path, ctx, opts, delegate, out)?;
         if read_failed {
             return Ok(None);
@@ -615,8 +603,8 @@ impl Mark {
         }
 
         let ignored_can_collapse_for_deletion = (expendable == 0
-            || opts.can_delete_ignored(gix_ignore::Kind::Expendable))
-            && (precious == 0 || opts.can_delete_ignored(gix_ignore::Kind::Precious));
+            || opts.ignored_for_deletion.contains(gix_ignore::Kind::Expendable))
+            && (precious == 0 || opts.ignored_for_deletion.contains(gix_ignore::Kind::Precious));
         let collapse_untracked = opts.emit_untracked == CollapseDirectory
             && untracked != 0
             && untracked + expendable + precious == entries
@@ -712,10 +700,6 @@ impl Mark {
 }
 
 impl Options<'_> {
-    fn can_delete_ignored(&self, kind: gix_ignore::Kind) -> bool {
-        self.emit_ignored.is_some() && self.ignored_for_deletion.contains(kind)
-    }
-
     pub(super) fn is_linked_worktree(&self, path: &BStr) -> bool {
         self.worktree_relative_worktree_dirs
             .is_some_and(|worktrees| self.path_set_contains(worktrees, path))
@@ -749,7 +733,7 @@ impl Options<'_> {
             })
     }
 
-    pub(super) fn hide_empty_ignored_directories(&self) -> bool {
+    fn hide_empty_ignored_directories(&self) -> bool {
         self.emit_ignored == Some(CollapseDirectory) && !self.emit_empty_directories && self.for_deletion.is_none()
     }
 

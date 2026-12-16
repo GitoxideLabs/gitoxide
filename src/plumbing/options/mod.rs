@@ -622,7 +622,7 @@ pub mod status {
 pub mod dirwalk {
     use gix::{
         bstr::BString,
-        dir::walk::{EmissionMode, ForDeletionMode, IgnoredForDeletion},
+        dir::walk::{EmissionMode, ForDeletionMode, IgnoredDirectories, IgnoredForDeletion},
         dirwalk::Options,
     };
 
@@ -731,7 +731,7 @@ pub mod dirwalk {
         /// Probe a deletion walk using the given repository-search mode.
         #[clap(long, value_enum, require_equals = true, num_args = 0..=1, default_missing_value = "checked")]
         for_deletion: Option<DeletionMode>,
-        /// Select the ignored entries eligible for deletion when ignored emission is enabled.
+        /// Select the ignored entries eligible for deletion.
         #[clap(long, value_enum, default_value = "none")]
         ignored_for_deletion: IgnoredDeletionScope,
         /// Limit implicit pathspec matches to the current directory within the repository.
@@ -754,6 +754,12 @@ pub mod dirwalk {
             defaults: Options,
             output_format: gitoxide_core::OutputFormat,
         ) -> gitoxide_core::repository::dirwalk::Options {
+            let ignored = self.ignored.map(EmissionMode::from);
+            let ignored_directories = ignored.map_or(IgnoredDirectories::Opaque, |mode| IgnoredDirectories::Inspect {
+                check_empty: mode == EmissionMode::CollapseDirectory
+                    && !self.emit_empty_directories
+                    && !self.skip_ignored_directory_checks,
+            });
             gitoxide_core::repository::dirwalk::Options {
                 output_format,
                 statistics: self.statistics,
@@ -763,13 +769,13 @@ pub mod dirwalk {
                 pathspec_matches_result: self.pathspec_matches_result,
                 dirwalk: defaults
                     .emit_untracked(self.untracked.into())
-                    .emit_ignored(self.ignored.map(Into::into))
+                    .emit_ignored(ignored)
+                    .ignored_directories(ignored_directories)
                     .emit_tracked(self.emit_tracked)
                     .emit_empty_directories(self.emit_empty_directories)
                     .emit_collapsed(self.emit_collapsed)
                     .recurse_repositories(self.recurse_repositories)
                     .classify_untracked_bare_repositories(self.classify_untracked_bare_repositories)
-                    .skip_ignored_directory_checks(self.skip_ignored_directory_checks)
                     .for_deletion(self.for_deletion.map(Into::into))
                     .ignored_for_deletion(self.ignored_for_deletion.into())
                     .symlinks_to_directories_are_ignored_like_directories(

@@ -112,6 +112,7 @@ fn skipped_ignored_directory_removed_before_inspection_prevents_collapse() -> Te
         walk::Options {
             emit_untracked: walk::EmissionMode::CollapseDirectory,
             emit_ignored: Some(walk::EmissionMode::CollapseDirectory),
+            ignored_directories: walk::IgnoredDirectories::Inspect { check_empty: true },
             ..options()
         },
         |path| std::fs::remove_dir_all(path),
