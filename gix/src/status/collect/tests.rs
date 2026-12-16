@@ -142,6 +142,7 @@ fn submodule_collection_observes_its_callers_borrowed_interrupt() -> TestResult 
                 interrupt.store(true, Ordering::Relaxed);
                 platform
             },
+            None,
             Some(&|| interrupt.load(Ordering::Relaxed)),
         )
         .expect_err("cancellation before nested collection must fail instead of returning partial status");

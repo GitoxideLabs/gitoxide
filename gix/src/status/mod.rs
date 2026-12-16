@@ -95,6 +95,7 @@ impl Repository {
     /// After changing that setting, remove the cache with `git update-index --no-untracked-cache` before warming it again.
     /// Call [`Outcome::write_changes()`] after consuming the iterator to save the refreshed monitor
     /// checkpoint, entry validity, and invalidated directory listings when a write is warranted.
+    /// Full submodule scans add their index updates to the same outcome.
     /// Optional writes honor `gitoxide.core.optionalLocks` (overridden by `GIT_OPTIONAL_LOCKS` at open)
     /// and skip the refresh if the index is locked or has changed since the scan.
     /// Token-only updates retain the old checkpoint on disk; `gitoxide.fsmonitor.forceUpdateThreshold`
@@ -246,6 +247,7 @@ pub mod index_worktree;
 pub mod tree_index;
 
 mod iter;
+pub(crate) use iter::types::IndexUpdate;
 pub use iter::types::{Item, Iter, Outcome};
 
 /// Synchronous status collection for [`Platform::into_vec()`], without background producer threads.
