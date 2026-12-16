@@ -21,6 +21,7 @@ struct Registration {
 struct Receiver {
     sender: queue::Sender,
     registration: OwnShared<Mutable<Registration>>,
+    freebsd_inotify: bool,
 }
 
 impl<W: notify::Watcher> Backend<W> {
@@ -38,6 +39,7 @@ impl<W: notify::Watcher> Backend<W> {
         let sender = Receiver {
             sender,
             registration: registration.clone(),
+            freebsd_inotify: cfg!(target_os = "freebsd") && W::kind() == notify::WatcherKind::Inotify,
         };
         let watcher = W::new(move |event| receive(&sender, event), notify::Config::default())
             .or_raise(|| message("could not create filesystem notification backend"))?;
@@ -124,17 +126,18 @@ fn receive(receiver: &Receiver, event: notify::Result<notify::Event>) {
             return;
         }
         drop(registration);
-        publish_event(&receiver.sender, Err(error));
+        publish_event(&receiver.sender, Err(error), receiver.freebsd_inotify);
     } else {
-        publish_event(&receiver.sender, event);
+        publish_event(&receiver.sender, event, receiver.freebsd_inotify);
     }
 }
 
-fn publish_event(sender: &queue::Sender, event: notify::Result<notify::Event>) {
+fn publish_event(sender: &queue::Sender, event: notify::Result<notify::Event>, freebsd_inotify: bool) {
     match event {
         Ok(event) => {
             // Loss flags are meaningful even on events whose paths or access kind we ignore.
-            // kqueue publishes creates before installing descendant watches and cannot pair renames.
+            // Both BSD backends can publish topology changes before installing descendant
+            // watches. Removals and renames can also end coverage of a directly watched root.
             let repair = cfg!(any(
                 target_os = "freebsd",
                 target_os = "openbsd",
@@ -143,7 +146,7 @@ fn publish_event(sender: &queue::Sender, event: notify::Result<notify::Event>) {
             )) && matches!(
                 event.kind,
                 Kind::Create(_) | Kind::Remove(_) | Kind::Modify(notify::event::ModifyKind::Name(_))
-            );
+            ) && !(freebsd_inotify && is_regular_file_create(&event));
             let loss = (event.need_rescan() || repair).then_some(Loss::Rescan);
             let error = repair.then(|| {
                 gix_error::conflict("filesystem notification topology changed; re-register compatibility watches")
@@ -165,6 +168,15 @@ fn publish_event(sender: &queue::Sender, event: notify::Result<notify::Event>) {
             Some(error.and_raise(message("filesystem notification backend failed").conflict())),
         ),
     }
+}
+
+fn is_regular_file_create(event: &notify::Event) -> bool {
+    // inotify does not install watches for newly created regular files. It also reports
+    // symlinks as file creates, but a recursive registration can follow them to directories.
+    !event.need_rescan()
+        && matches!(event.kind, Kind::Create(notify::event::CreateKind::File))
+        && matches!(event.paths.as_slice(), [path] if path.is_absolute()
+            && path.symlink_metadata().is_ok_and(|metadata| metadata.is_file()))
 }
 
 fn translate(event: notify::Event) -> Option<Event> {
