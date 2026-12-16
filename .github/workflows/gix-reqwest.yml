@@ -221,6 +221,10 @@ jobs:
           persist-credentials: false
       - name: Install Rust
         run: rustup update stable && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: gix-reqwest-unstable
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run HTTP/3 tests and doctests
         env:
           RUSTFLAGS: --cfg reqwest_unstable
@@ -316,6 +320,10 @@ jobs:
           persist-credentials: false
       - name: Install Rust
         run: rustup update stable && rustup default stable && rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: gix-reqwest-wasm
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: wasm-pack@0.15.1
