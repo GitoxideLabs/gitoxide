@@ -1,14 +1,19 @@
+use std::{collections::BTreeSet, path::PathBuf};
+
 use gix_error::{ErrorExt, Result, ResultExt, message};
 use gix_parallel::{Mutable, OwnShared, lock};
 use notify::EventKind as Kind;
 
 use crate::{Event, EventKind, Loss, PathKind, Watch, queue};
 
+type WatchedRoots = Mutable<BTreeSet<PathBuf>>;
+
 /// Tests can select a watcher independently of `RecommendedWatcher`.
 pub(crate) struct Backend<W = notify::RecommendedWatcher> {
     watcher: W,
     watches: Vec<Watch>,
     registration: OwnShared<Mutable<Registration>>,
+    roots: Option<OwnShared<WatchedRoots>>,
 }
 
 #[derive(Default)]
@@ -21,6 +26,7 @@ struct Registration {
 struct Receiver {
     sender: queue::Sender,
     registration: OwnShared<Mutable<Registration>>,
+    roots: Option<OwnShared<WatchedRoots>>,
 }
 
 impl<W: notify::Watcher> Backend<W> {
@@ -35,9 +41,12 @@ impl<W: notify::Watcher> Backend<W> {
 
     pub(crate) fn new(watches: &[Watch], sender: queue::Sender, _options: crate::Options) -> Result<Self> {
         let registration = OwnShared::new(Mutable::new(Registration::default()));
+        let roots = (cfg!(target_os = "ios") && W::kind() == notify::WatcherKind::Kqueue)
+            .then(|| OwnShared::new(Mutable::new(BTreeSet::new())));
         let sender = Receiver {
             sender,
             registration: registration.clone(),
+            roots: roots.clone(),
         };
         let watcher = W::new(move |event| receive(&sender, event), notify::Config::default())
             .or_raise(|| message("could not create filesystem notification backend"))?;
@@ -45,6 +54,7 @@ impl<W: notify::Watcher> Backend<W> {
             watcher,
             watches: Vec::new(),
             registration,
+            roots,
         };
         out.replace(watches)?;
         Ok(out)
@@ -71,6 +81,10 @@ impl<W: notify::Watcher> Backend<W> {
                 recursive: *recursive,
             })
             .collect();
+        if let Some(roots) = &self.roots {
+            // Publish the canonical roots before native calls can deliver events for them.
+            *lock(roots) = watches.iter().map(|watch| watch.path.clone()).collect();
+        }
         for watch in &self.watches {
             if watches.binary_search(watch).is_err() {
                 match self.watcher.unwatch(&watch.path) {
@@ -124,17 +138,16 @@ fn receive(receiver: &Receiver, event: notify::Result<notify::Event>) {
             return;
         }
         drop(registration);
-        publish_event(&receiver.sender, Err(error));
+        publish_event(&receiver.sender, Err(error), receiver.roots.as_deref());
     } else {
-        publish_event(&receiver.sender, event);
+        publish_event(&receiver.sender, event, receiver.roots.as_deref());
     }
 }
 
-fn publish_event(sender: &queue::Sender, event: notify::Result<notify::Event>) {
+fn publish_event(sender: &queue::Sender, event: notify::Result<notify::Event>, roots: Option<&WatchedRoots>) {
     match event {
         Ok(event) => {
             // Loss flags are meaningful even on events whose paths or access kind we ignore.
-            // kqueue publishes creates before installing descendant watches and cannot pair renames.
             let repair = cfg!(any(
                 target_os = "freebsd",
                 target_os = "openbsd",
@@ -144,6 +157,15 @@ fn publish_event(sender: &queue::Sender, event: notify::Result<notify::Event>) {
                 event.kind,
                 Kind::Create(_) | Kind::Remove(_) | Kind::Modify(notify::event::ModifyKind::Name(_))
             );
+            // On iOS, kqueue can drop a root's native watch on removal or rename.
+            let lost_root = matches!(
+                event.kind,
+                Kind::Remove(_) | Kind::Modify(notify::event::ModifyKind::Name(_))
+            ) && roots.is_some_and(|roots| {
+                let roots = lock(roots);
+                event.paths.iter().any(|path| roots.contains(path))
+            });
+            let repair = repair || lost_root;
             let loss = (event.need_rescan() || repair).then_some(Loss::Rescan);
             let error = repair.then(|| {
                 gix_error::conflict("filesystem notification topology changed; re-register compatibility watches")
