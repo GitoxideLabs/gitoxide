@@ -47,6 +47,8 @@
 //! other backends return [`SynchronizeError::Unsupported`].
 //! BSD kqueue topology changes require re-registration and a fresh baseline, as descendant
 //! watch installation and unpaired rename notifications cannot certify complete incremental coverage.
+//! On iOS, kqueue removal or rename of a registered root also requires re-registration
+//! and a fresh baseline.
 //! [`Watcher::supports_native_recursive_watches()`] reports whether recursive coverage is provided
 //! by the operating system. Callers already enumerating directories can use this to avoid a second
 //! traversal for emulated recursive watches.

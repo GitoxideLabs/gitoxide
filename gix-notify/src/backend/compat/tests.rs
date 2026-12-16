@@ -18,7 +18,11 @@ fn kqueue_topology_changes_require_registration_before_a_new_baseline() {
     ] {
         let state = OwnShared::new(Mutable::new(queue::State::new(crate::Options::default())));
         let sender = queue::Sender::new(state.clone(), 0);
-        publish_event(&sender, Ok(notify::Event::new(kind).add_path("/watched/file".into())));
+        publish_event(
+            &sender,
+            Ok(notify::Event::new(kind).add_path("/watched/file".into())),
+            None,
+        );
         let batch = lock(&state).drain(crate::Budget::default());
         assert_eq!(
             batch.loss,
@@ -62,6 +66,7 @@ fn rescan_precedes_access_filtering_and_missing_paths_invalidate() {
     publish_event(
         &sender,
         Ok(notify::Event::new(Kind::Access(AccessKind::Read)).set_flag(notify::event::Flag::Rescan)),
+        None,
     );
     let batch = lock(&state).drain(crate::Budget::default());
     assert_eq!(
@@ -74,7 +79,7 @@ fn rescan_precedes_access_filtering_and_missing_paths_invalidate() {
         batch.error.is_none(),
         "rescan alone is not a classified backend failure"
     );
-    publish_event(&sender, Ok(notify::Event::new(Kind::Any)));
+    publish_event(&sender, Ok(notify::Event::new(Kind::Any)), None);
     assert_eq!(
         lock(&state).drain(crate::Budget::default()).loss,
         Some(Loss::Rescan),
@@ -96,7 +101,7 @@ fn backend_failure_classifies_lost_coverage_without_reinterpreting_the_cause() -
         notify::Error::generic("opaque backend failure"),
         notify::Error::io(native),
     ] {
-        publish_event(&sender, Err(cause.add_path(path.clone())));
+        publish_event(&sender, Err(cause.add_path(path.clone())), None);
         let batch = lock(&state).drain(crate::Budget::default());
         assert_eq!(
             batch.loss,
@@ -150,6 +155,7 @@ fn only_errors_for_the_active_watch_are_registration_failures() {
             active: true,
             error: None,
         })),
+        roots: None,
     };
 
     receive(
