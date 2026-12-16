@@ -96,38 +96,60 @@ pub struct Outcome {
     pub(super) shared_repository_permissions: gix_fs::SharedPermissions,
     pub(super) changes: Option<Vec<(usize, ApplyChange)>>,
     pub(in crate::status) fsmonitor: Option<crate::status::fsmonitor::Refresh>,
+    pub(super) submodule_index_updates: Vec<IndexUpdate>,
 }
 
 impl Outcome {
-    /// Returns `true` if the index has received currently unapplied changes that *should* be written back.
+    /// Returns `true` if an index has received currently unapplied changes that *should* be written back.
     ///
     /// If they are not written back, subsequent `status` operations will take longer to complete, whereas the
-    /// additional work can be prevented by writing the changes back to the index.
+    /// additional work can be prevented by writing the changes back to the affected indexes.
     /// Filesystem-monitor token changes alone do not request a write unless the reported path count exceeds
     /// `gitoxide.fsmonitor.forceUpdateThreshold` (100 by default, matching Git).
     /// Returns `false` when `gitoxide.core.optionalLocks` disables optional writes.
     /// An index expanded in memory for sparse worktree status also suppresses writes.
     /// An eligible staged comparison can provide a missing cache-tree even when no stat data changed.
     pub fn has_changes(&self) -> bool {
-        self.optional_locks
-            && (self.cache_tree_to_write().is_some()
-                || self.changes.as_ref().is_some_and(|changes| !changes.is_empty())
-                || self
-                    .fsmonitor
-                    .as_ref()
-                    .is_some_and(super::super::fsmonitor::Refresh::has_changes))
+        self.optional_locks && (self.has_index_changes() || !self.submodule_index_updates.is_empty())
+    }
+
+    fn has_index_changes(&self) -> bool {
+        self.cache_tree_to_write().is_some()
+            || self.changes.as_ref().is_some_and(|changes| !changes.is_empty())
+            || self
+                .fsmonitor
+                .as_ref()
+                .is_some_and(super::super::fsmonitor::Refresh::has_changes)
     }
 
     fn cache_tree_to_write(&self) -> Option<&gix_index::extension::Tree> {
         self.tree_index.as_ref()?.tree_index.tree()
     }
 
-    /// Write the changes if there are any back to the index file.
+    /// Write pending index changes, including those from full submodule scans.
     /// This can only be done once as the changes are consumed in the process, if there were any.
-    /// Returns `None` when optional writes are disabled, the index is busy, or its original snapshot is no longer current.
+    /// Each write requires an available lock and a current index snapshot.
+    /// Returns `None` if optional writes are disabled or no index can be updated.
     pub fn write_changes(&mut self) -> Option<Result> {
         let _span = gix_trace::coarse!("gix::status::index_worktree::Outcome::write_changes()");
-        if !self.has_changes() {
+        let mut written = false;
+        for result in self.take_index_updates().filter_map(IndexUpdate::write) {
+            if result.is_err() {
+                return Some(result);
+            }
+            written = true;
+        }
+        written.then_some(Ok(()))
+    }
+
+    pub(crate) fn take_index_updates(&mut self) -> impl Iterator<Item = IndexUpdate> + use<> {
+        self.take_index_update()
+            .into_iter()
+            .chain(std::mem::take(&mut self.submodule_index_updates))
+    }
+
+    fn take_index_update(&mut self) -> Option<IndexUpdate> {
+        if !self.optional_locks || !self.has_index_changes() {
             self.changes = None;
             self.fsmonitor = None;
             return None;
@@ -176,7 +198,23 @@ impl Outcome {
 
         // Status only updates stat data and monitor flags, leaving cached tree contents unchanged.
         index.set_tree(tree);
-        match index.write_if_unchanged(
+        Some(IndexUpdate {
+            index,
+            skip_hash: self.skip_hash,
+            shared_repository_permissions: self.shared_repository_permissions,
+        })
+    }
+}
+
+pub(crate) struct IndexUpdate {
+    index: gix_index::File,
+    skip_hash: bool,
+    shared_repository_permissions: gix_fs::SharedPermissions,
+}
+
+impl IndexUpdate {
+    fn write(mut self) -> Option<Result> {
+        match self.index.write_if_unchanged(
             crate::index::write::Options {
                 extensions: crate::index::write::Extensions::AllUnconditionally,
                 skip_hash: self.skip_hash,

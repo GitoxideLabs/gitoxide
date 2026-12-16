@@ -1,3 +1,5 @@
+use std::sync::mpsc;
+
 use crate::error::message;
 
 use crate::{
@@ -295,6 +297,7 @@ impl Repository {
 /// using [Submodule::status()](crate::Submodule::status()).
 pub struct BuiltinSubmoduleStatus {
     mode: crate::status::Submodule,
+    index_updates: Option<mpsc::Sender<super::IndexUpdate>>,
     #[cfg(feature = "parallel")]
     repo: crate::ThreadSafeRepository,
     #[cfg(not(feature = "parallel"))]
@@ -316,6 +319,7 @@ impl Clone for BuiltinSubmoduleStatus {
     fn clone(&self) -> Self {
         Self {
             mode: self.mode,
+            index_updates: self.index_updates.clone(),
             #[cfg(feature = "parallel")]
             repo: self.repo.clone(),
             #[cfg(not(feature = "parallel"))]
@@ -345,17 +349,35 @@ pub(crate) struct SynchronousSubmoduleStatus<'a> {
 
 ///
 mod submodule_status {
-    use std::ops::ControlFlow;
+    use std::{ops::ControlFlow, sync::mpsc};
 
     use crate::{Result, config::cache::util::ApplyLeniency};
     use crate::{
         bstr,
         bstr::BStr,
         config,
-        status::{Submodule, index_worktree::BuiltinSubmoduleStatus},
+        status::{IndexUpdate, Submodule, index_worktree::BuiltinSubmoduleStatus},
+        submodule::config::Ignore,
     };
 
     impl BuiltinSubmoduleStatus {
+        pub(in crate::status) fn collect_index_updates(&mut self) -> Option<mpsc::Receiver<IndexUpdate>> {
+            if matches!(
+                self.mode,
+                Submodule::AsConfigured { check_dirty: true }
+                    | Submodule::Given { check_dirty: true, .. }
+                    | Submodule::Given {
+                        ignore: Ignore::All | Ignore::Dirty,
+                        ..
+                    }
+            ) {
+                return None;
+            }
+            let (send, receive) = mpsc::channel();
+            self.index_updates = Some(send);
+            Some(receive)
+        }
+
         #[cfg(feature = "status-monitor")]
         pub(crate) fn synchronous(
             self,
@@ -381,6 +403,7 @@ mod submodule_status {
             };
             Ok(Self {
                 mode,
+                index_updates: None,
                 #[cfg(feature = "parallel")]
                 repo,
                 #[cfg(not(feature = "parallel"))]
@@ -504,6 +527,7 @@ mod submodule_status {
                     ignore,
                     check_dirty,
                     &mut |status| status,
+                    self.index_updates.as_ref(),
                     #[cfg(feature = "status-monitor")]
                     should_interrupt,
                 )?,
@@ -537,6 +561,7 @@ mod submodule_status {
                         ignore,
                         check_dirty,
                         &mut |s| s,
+                        self.index_updates.as_ref(),
                         #[cfg(feature = "status-monitor")]
                         should_interrupt,
                     )?
