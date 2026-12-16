@@ -82,6 +82,14 @@ pub(super) fn refresh<'a>(
         .resolved
         .string_implicit_filter(Core::FS_MONITOR, repo.filter_config_section());
     let previous = index.fs_monitor().map(gix_index::extension::FsMonitor::token);
+    let allow_external_commands = FsMonitor::ALLOW_EXTERNAL_COMMANDS
+        .enrich_error(
+            repo.config
+                .resolved
+                .boolean_filter(FsMonitor::ALLOW_EXTERNAL_COMMANDS, repo.filter_config_section()),
+        )
+        .with_leniency(repo.config.lenient_config)?
+        .unwrap_or(true);
     let discovered = if cfg!(any(unix, windows))
         && configured.is_none()
         && repo.git_dir_trust() == gix_sec::Trust::Full
@@ -97,7 +105,9 @@ pub(super) fn refresh<'a>(
     let enabled = match configured.as_ref() {
         None => discovered.is_some(),
         Some(None) => true,
-        Some(Some(value)) => gix_config::Boolean::try_from(value.as_bstr()).map_or(true, |value| value.0),
+        Some(Some(value)) => {
+            gix_config::Boolean::try_from(value.as_bstr()).map_or(allow_external_commands, |value| value.0)
+        }
     };
     let discard_untracked = repo
         .config
@@ -147,14 +157,17 @@ pub(super) fn refresh<'a>(
         has_previous_token = previous.is_some(),
         "selected filesystem monitor"
     );
-    let reuse_checkpoint = discovered
-        .as_ref()
-        .is_none_or(|(_, reuse_checkpoint)| *reuse_checkpoint);
+    let reuse_checkpoint = discovered.as_ref().map_or_else(
+        || allow_external_commands || previous.and_then(daemon::checkpoint).is_some(),
+        |(_, reuse_checkpoint)| *reuse_checkpoint,
+    );
     let response = if let Some((response, _)) = discovered {
         Some(response)
     } else if builtin {
-        let token = previous.map_or_else(|| "builtin:fake".into(), |token| token_bytes(Some(token)));
-        daemon::query(repo, token.as_bstr(), true)?.and_then(parse_v2)
+        let token = previous
+            .filter(|_| reuse_checkpoint)
+            .map_or_else(|| "builtin:fake".into(), |token| token_bytes(Some(token)));
+        daemon::query(repo, token.as_bstr(), allow_external_commands)?.and_then(parse_v2)
     } else {
         let version = repo
             .config
