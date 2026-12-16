@@ -1,10 +1,7 @@
 #!/usr/bin/env bash
 set -eu -o pipefail
 
-# Bare keys end at the line boundary. Git must reject extra tokens instead of reading them as
-# additional settings, which could otherwise override a URL in untrusted `.gitmodules` content.
-# A continuation at EOF still requires the value's quotes to be closed.
-# Record description, config, exit status, and winning URL as NUL-terminated fields.
+# Record a baseline with Git to test gix-config against.
 unset GIT_CONFIG_COUNT
 : >baseline.git
 
@@ -47,3 +44,9 @@ baseline 0 explicit-attached-comment "${module}url = ../good#comment\n"
 baseline 0 explicit-quoted-comment "${module}url = \"../good\";comment\n"
 baseline 0 explicit-continuation "${module}url = ../\\\ngood\n"
 baseline 128 unterminated-quote-at-eof "${module}branch = \"main\\"
+baseline 0 doubled-cr-line-endings '[submodule "module"]\r\r\n\turl = ../good\r\r\n\r\r\n\tbranch = main\r\r\n'
+baseline 0 cr-after-value-at-eof '[submodule "module"]\nurl = ../good\r'
+baseline 0 cr-before-first-header '\r[submodule "module"]\nurl = ../good\n'
+baseline 0 cr-before-key '[submodule "module"]\n\rurl = ../good\n'
+baseline 0 cr-before-comment "${module}\r# comment\n"
+baseline 128 cr-before-separator "${module}branch\r= main\n"
