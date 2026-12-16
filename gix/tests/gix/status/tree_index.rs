@@ -117,6 +117,39 @@ fn skipping_an_unchanged_tree_preserves_git_staged_changes() -> TestResult {
 }
 
 #[test]
+fn status_writes_a_missing_cache_tree_only_when_the_entire_index_matches() -> TestResult {
+    let source = gix_testtools::scripted_fixture_read_only("make_status_repos.sh")?;
+    for (name, matches_head) in [("untracked-only", true), ("index-changed-outside-subdir", false)] {
+        let fixture = gix_testtools::tempfile::tempdir()?;
+        gix_testtools::copy_recursively_into_existing_dir(source.join(name), fixture.path())?;
+        let repo = gix::open_opts(fixture.path(), gix::open::Options::isolated())?;
+        let mut index = repo.open_index()?;
+        index.remove_tree();
+        index.write(Default::default(), Default::default())?;
+
+        let mut iter = repo
+            .status(gix::progress::Discard)?
+            .skip_tree_index_if_unchanged(true)
+            .into_iter(Some("subdir/".into()))?;
+        for item in iter.by_ref() {
+            item?;
+        }
+        let mut outcome = iter.into_outcome().expect("the status scan completed");
+        if matches_head {
+            assert!(outcome.has_changes(), "a missing cache-tree is pending");
+        }
+        outcome.write_changes().transpose()?;
+        let written = repo.open_index()?;
+        assert_eq!(
+            written.tree().map(|tree| tree.id),
+            matches_head.then(|| repo.head_tree_id().expect("test has HEAD").detach()),
+            "{name}: only a cache-tree for the entire index can be written back"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn matching_root_cache_tree_avoids_object_reads() -> TestResult {
     let mut repo = super::repo("untracked-only")?;
     let index = repo.open_index()?;

@@ -107,13 +107,19 @@ impl Outcome {
     /// `gitoxide.fsmonitor.forceUpdateThreshold` (100 by default, matching Git).
     /// Returns `false` when `gitoxide.core.optionalLocks` disables optional writes.
     /// An index expanded in memory for sparse worktree status also suppresses writes.
+    /// An eligible staged comparison can provide a missing cache-tree even when no stat data changed.
     pub fn has_changes(&self) -> bool {
         self.optional_locks
-            && (self.changes.as_ref().is_some_and(|changes| !changes.is_empty())
+            && (self.cache_tree_to_write().is_some()
+                || self.changes.as_ref().is_some_and(|changes| !changes.is_empty())
                 || self
                     .fsmonitor
                     .as_ref()
                     .is_some_and(super::super::fsmonitor::Refresh::has_changes))
+    }
+
+    fn cache_tree_to_write(&self) -> Option<&gix_index::extension::Tree> {
+        self.tree_index.as_ref()?.tree_index.tree()
     }
 
     /// Write the changes if there are any back to the index file.
@@ -132,7 +138,7 @@ impl Outcome {
             IndexPersistedOrInMemory::InMemory(index) => index.clone(),
         };
 
-        let tree = index.remove_tree();
+        let tree = index.remove_tree().or_else(|| self.cache_tree_to_write().cloned());
         let untracked = index.set_untracked(None);
         let timestamp = index.timestamp();
         let entries = index.entries_mut();

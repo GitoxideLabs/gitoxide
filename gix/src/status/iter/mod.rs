@@ -84,6 +84,11 @@ where
             .with_lenient_default(repo.config.lenient_config)?
             .unwrap_or(true)
             && !expanded_for_worktree;
+        let cache_tree = match (self.skip_tree_index_if_unchanged, optional_locks) {
+            (false, _) => super::tree_index::CacheTree::Compare,
+            (true, false) => super::tree_index::CacheTree::SkipUnchanged,
+            (true, true) => super::tree_index::CacheTree::PopulateIfMissing,
+        };
         let skip_hash = repo.index_skip_hash()?;
         let should_interrupt = self.should_interrupt;
         let submodule = BuiltinSubmoduleStatus::new(repo.clone().into_sync(), self.submodules)?;
@@ -101,7 +106,6 @@ where
                         let stop_workers = Arc::clone(&stop_workers);
                         let tx = tx.clone();
                         let tree_index_renames = self.tree_index_renames;
-                        let skip_if_unchanged = self.skip_tree_index_if_unchanged;
                         let index = index.clone();
                         let crate::Pathspec { repo: _, stack, search } = repo.index_worktree_status_pathspec(
                             &patterns,
@@ -127,7 +131,7 @@ where
                                 &index,
                                 Some(&mut pathspec),
                                 tree_index_renames,
-                                skip_if_unchanged,
+                                cache_tree,
                                 |change, _, _| {
                                     let action = if interrupted()
                                         || tx.send(Event::Item(Ok(change.into_owned().into()))).is_err()
@@ -229,7 +233,7 @@ where
                     &index,
                     Some(&mut pathspec),
                     self.tree_index_renames,
-                    self.skip_tree_index_if_unchanged,
+                    cache_tree,
                     |change, _, _| {
                         items.push(Ok(change.into_owned().into()));
                         let action = if interrupted() {
