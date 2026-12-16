@@ -114,6 +114,13 @@ mod subsections {
         /// The default maximum combined daemon response payload, in bytes.
         pub const MAX_RESPONSE_SIZE_DEFAULT: usize = 64 * 1024 * 1024;
 
+        /// The `gitoxide.fsmonitor.allowExternalCommands` key.
+        ///
+        /// Set to false to use only already-running daemons for status. Defaults to true,
+        /// permitting configured hooks and daemon startup.
+        pub const ALLOW_EXTERNAL_COMMANDS: keys::Boolean =
+            keys::Boolean::new_boolean("allowExternalCommands", &Gitoxide::FS_MONITOR).with_default(b"true");
+
         /// The `gitoxide.fsmonitor.connectRetries` key.
         ///
         /// Retry at most this many times after starting the daemon or finding a busy Windows pipe.
@@ -161,6 +168,7 @@ mod subsections {
 
         fn keys(&self) -> &[&dyn Key] {
             &[
+                &Self::ALLOW_EXTERNAL_COMMANDS,
                 &Self::CONNECT_RETRIES,
                 &Self::CONNECT_RETRY_DELAY,
                 &Self::SOCKET_TIMEOUT,
