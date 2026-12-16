@@ -51,6 +51,7 @@ fn git_dir_flags(index: &gix_index::State, options: gix_dir::walk::Options<'_>, 
 }
 
 const MIN_DIRS_FOR_PARALLEL_VALIDATION: usize = 1024;
+const MAX_UNTRACKED_TYPE_PROBES_PER_DIRECTORY: usize = 8;
 
 fn has_only_root_untracked_files(dirs: &[Directory]) -> bool {
     dirs.iter().enumerate().all(|(pos, dir)| {
@@ -280,7 +281,7 @@ fn listing<'index>(
     let mut deferred_spelling_checks = Vec::new();
     let mut parents = Vec::new();
     let mut pending = vec![(0, BString::default())];
-    while let Some((position, path)) = pending.pop() {
+    'directories: while let Some((position, path)) = pending.pop() {
         let dir = &dirs[position];
         if let Some(lookup) = lookup {
             if only_root_files {
@@ -343,9 +344,17 @@ fn listing<'index>(
             }
             pending.push((child, join(path.as_bstr(), name)));
         }
-        if !valid
-            || dir.check_only()
-            || (!dirwalk.allow_untyped_untracked && dir.untracked_entries().iter().any(|name| !name.ends_with(b"/")))
+        if !valid || dir.check_only() {
+            continue;
+        }
+        // Use one directory read when there are many unknown types to resolve.
+        if !dirwalk.allow_untyped_untracked
+            && dir
+                .untracked_entries()
+                .iter()
+                .filter(|name| !name.ends_with(b"/"))
+                .nth(MAX_UNTRACKED_TYPE_PROBES_PER_DIRECTORY)
+                .is_some()
         {
             continue;
         }
@@ -361,9 +370,19 @@ fn listing<'index>(
             .sub_directories()
             .iter()
             .map(|&child| (dirs[child].name(), Kind::Directory.into()));
-        for (name, kind) in untracked.chain(children) {
+        for (name, mut kind) in untracked.chain(children) {
             if !component(name) {
                 bail!(message("invalid cached entry name"));
+            }
+            if !dirwalk.allow_untyped_untracked && kind == CachedEntryKind::FileOrSymlink {
+                let Ok(metadata) = disk_path()?.join(crate::path::from_bstr(name)?).symlink_metadata() else {
+                    continue 'directories;
+                };
+                let actual = Kind::from(metadata.file_type());
+                if !matches!(actual, Kind::File | Kind::Symlink) {
+                    continue 'directories;
+                }
+                kind = actual.into();
             }
             entries.push((name.to_owned(), kind));
         }
@@ -388,7 +407,12 @@ fn listing<'index>(
         root.entries.sort_unstable();
         root.entries.dedup();
         if root.entries.windows(2).all(|pair| pair[0].0 != pair[1].0) {
-            root.entries.retain(|(_, kind)| *kind == CachedEntryKind::FileOrSymlink);
+            root.entries.retain(|(_, kind)| {
+                matches!(
+                    kind,
+                    CachedEntryKind::FileOrSymlink | CachedEntryKind::Known(Kind::File | Kind::Symlink)
+                )
+            });
             root.omitted_tracked = true;
             out.directories.retain(|path, _| path.is_empty());
             gix_trace::debug!(
@@ -780,7 +804,36 @@ fn cache_identity(repo: &Repository) -> Result<(PathBuf, BString)> {
 }
 
 fn component(name: &BStr) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains(&b'/') && !name.contains(&b'\\')
+    if cfg!(windows) {
+        // Cached names are joined to native paths for stat and file-type checks.
+        gix_validate::path::component(
+            name,
+            None,
+            gix_validate::path::component::Options {
+                protect_windows: true,
+                protect_hfs: false,
+                protect_ntfs: true,
+            },
+        )
+        .is_ok()
+    } else {
+        !name.is_empty() && name != "." && name != ".." && !name.contains(&b'/') && !name.contains(&b'\\')
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    #[test]
+    fn cached_names_are_windows_path_components() -> gix_error::TestResult {
+        assert!(super::component("entry".into()), "a bare filename can be reused");
+        for name in ["C:entry", "entry:stream"] {
+            assert!(
+                !super::component(name.into()),
+                "{name} must be a plain filename before a metadata lookup"
+            );
+        }
+        Ok(())
+    }
 }
 
 fn join(parent: &BStr, name: &BStr) -> BString {
