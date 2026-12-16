@@ -28,6 +28,25 @@ fn normal_quit_restores_the_terminal() -> gix_error::TestResult {
 }
 
 #[test]
+fn an_idle_session_recovers_when_its_working_directory_is_replaced() -> gix_error::TestResult {
+    let repository = fixture()?;
+    let cwd = repository.path().join("ignored-cwd");
+    std::fs::write(repository.path().join(".git/info/exclude"), "/ignored-cwd/\n")?;
+    std::fs::create_dir(&cwd)?;
+    let (mut terminal, _) = Pty::spawn(&cwd, true)?;
+    terminal.wait_for(|output| contains(output, b"second"))?;
+
+    let before_removal = terminal.output.len();
+    std::fs::remove_dir_all(&cwd)?;
+    std::fs::create_dir(&cwd)?;
+    terminal.wait_for(|output| contains(&output[before_removal..], b"worktree removed"))?;
+
+    terminal.master.write_all(b"qqq")?;
+    assert!(terminal.wait_for_exit()?.success(), "the recovered view remains usable");
+    Ok(())
+}
+
+#[test]
 fn deleting_an_inferred_hidden_branch_refreshes_the_history() -> gix_error::TestResult {
     let repository = fixture()?;
     let path = repository.path();

@@ -423,8 +423,9 @@ without trading responsiveness for metadata that is not visible.
 - `SIGTERM`, `SIGINT`, and Unix `SIGHUP`/`SIGQUIT` request shutdown through
   `gix`'s shared interrupt flag. The UI exits successfully through normal quit
   bookkeeping and terminal cleanup, including removal of its Kitty images.
-  Idle input waits, including the built-in diff viewer, check for shutdown at
-  least every 250 ms. History loading, graph refresh, line-count batches,
+  On Unix the main UI wakes on shutdown signals. On other platforms and in the
+  built-in diff viewer, input waits check for shutdown at least every 250 ms.
+  History loading, graph refresh, line-count batches,
   worktree status, and supported `gix` operations observe shared cancellation;
   standalone commands also install the `gix` signal handler. Existing host
   handlers retain their callback and grace count. A repeated signal can force
@@ -3180,7 +3181,11 @@ views.
   ignored and never prevents either command-line or interactive operation.
 - After every event-loop wait, tix assumes that the original worktree and process
   working directory may have disappeared. Before processing filesystem events or
-  redrawing, it lexically normalizes and enters the common repository, reopens it
+  redrawing, it resolves the CWD and checks that the worktree is still available.
+  The Unix UI watches the actual CWD non-recursively, including when it is an
+  ignored directory, the changes pane is closed, or the worktrunk picker is open.
+  Failed registration schedules a retry and another recovery check.
+  On removal, tix lexically normalizes and enters the common repository, reopens it
   as bare, drops worktree state, keeps tree/history views live, and reports recovery
   in the attention notice. Missing administrative `HEAD`, `commondir`, or `gitdir`
   files count as removal even while the checkout and administration directories
@@ -3231,6 +3236,12 @@ views.
 - Redraw is reactive and capped at approximately 60 frames per second while
   streaming. Mouse events are drained and coalesced in bounded batches so input
   storms cannot starve the main loop.
+- On Unix the interactive UI waits for terminal input, resize or shutdown
+  signals, filesystem readiness, or a scheduled application deadline. A terminal
+  read-close notification ends the wait with an input error before decoding. Active
+  background work can schedule a timed wait. A settled UI has no periodic main
+  loop wake to service filesystem notifications. Native watcher identity checks
+  can still run while the UI sleeps.
 - An open menu retains one terminal-sized background buffer of detached display
   cells. Full redraws replace it, resizing invalidates it, and closing the menu
   releases it. Menu redraws still pass through the event-loop lifecycle boundary

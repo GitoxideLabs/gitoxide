@@ -25,6 +25,8 @@ mod structural_diff;
 #[cfg(unix)]
 mod terminal_palette;
 mod terminal_reply;
+#[cfg(unix)]
+mod terminal_wait;
 #[cfg(test)]
 mod test_repository;
 mod ui;
@@ -1684,6 +1686,14 @@ fn event_loop(
     let mut pending_todo_rebase_conflict: Option<edit::rebase::PlanConflict> = None;
     let mut pending_todo_operation = "rebase";
     let mut normal_quit = false;
+    #[cfg(unix)]
+    let mut terminal_wait = (!quit_on_finish && tokio::runtime::Handle::try_current().is_err())
+        .then(terminal_wait::Wait::new)
+        .transpose()?;
+    #[cfg(unix)]
+    let reactive_wait = terminal_wait.is_some();
+    #[cfg(not(unix))]
+    let reactive_wait = false;
     let result: Result<EventLoopExit> = (|| loop {
         if interrupt::requested() {
             return Ok(EventLoopExit::Quit(None));
@@ -1695,9 +1705,15 @@ fn event_loop(
         if let Some(pool) = line_diff_pool.as_mut() {
             pool.expire(Instant::now());
         }
-        if let Some(mut recovered) =
-            recover_event_loop_repository(&mut repository_path, &common_dir, &mut repository_is_bare)?
-        {
+        let cwd = (!repository_is_bare)
+            .then(std::env::current_dir)
+            .and_then(io::Result::ok);
+        if let Some(mut recovered) = recover_event_loop_repository(
+            &mut repository_path,
+            &common_dir,
+            &mut repository_is_bare,
+            cwd.as_deref(),
+        )? {
             recovered.object_cache_size(None);
             mailmap = recovered.open_mailmap();
             app.set_configured_author(configured_author_identity(&recovered));
@@ -2098,6 +2114,10 @@ fn event_loop(
                     dirty = true;
                     if quit_on_finish {
                         urgent = true;
+                    }
+                    if activated_worktree.is_some() {
+                        // Resolve the new working directory before the next wait.
+                        continue;
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -2794,14 +2814,14 @@ fn event_loop(
             continue;
         }
         let repeat_timeout = repeat_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-        let watcher_timeout = repository_monitor.as_ref().and_then(|monitor| {
-            worktree_monitor_timeout(
-                monitor,
-                worktree_status_visible(&app, ref_tree.is_active()),
-                worktree_status_retry,
-                Instant::now(),
-            )
-        });
+        let status_visible = worktree_status_visible(&app, ref_tree.is_active());
+        let watcher_timeout = (!reactive_wait)
+            .then(|| {
+                repository_monitor.as_ref().and_then(|monitor| {
+                    worktree_monitor_timeout(monitor, status_visible, worktree_status_retry, Instant::now())
+                })
+            })
+            .flatten();
         let history_status_timeout =
             history_status_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
         let line_diff_timeout = line_diff_pool
@@ -2838,16 +2858,29 @@ fn event_loop(
                     || requested_worktree_preview.is_some(),
             ) {
                 Some(key) => (Some(TerminalEvent::Key(key)), true),
-                None => (
-                    match poll_timeout(streaming, events, dirty, last_draw.elapsed(), wake_after) {
+                None => {
+                    let timeout = poll_timeout(streaming, events, dirty, last_draw.elapsed(), wake_after);
+                    #[cfg(unix)]
+                    if let Some(wait) = terminal_wait.as_mut() {
+                        wait.watch_cwd(cwd.as_deref().filter(|_| !repository_is_bare));
+                        pending_terminal_event = wait
+                            .wait(
+                                repository_monitor.as_ref(),
+                                status_visible && worktree_status_retry.is_none() && !streaming,
+                                timeout,
+                            )
+                            .or_error()?;
+                        continue;
+                    }
+                    let event = match timeout {
                         Some(timeout) if event::poll(timeout.min(REF_EVENT_INTERVAL)).or_error()? => {
                             read_terminal_event().or_error()?
                         }
                         Some(_) => None,
                         None => read_terminal_event().or_error()?,
-                    },
-                    false,
-                ),
+                    };
+                    (event, false)
+                }
             },
         };
         let Some(terminal_event) = terminal_event else {
@@ -5582,7 +5615,12 @@ fn event_loop(
         }
     })();
     if normal_quit || interrupt::requested() {
-        if let Err(err) = recover_event_loop_repository(&mut repository_path, &common_dir, &mut repository_is_bare) {
+        if let Err(err) = recover_event_loop_repository(
+            &mut repository_path,
+            &common_dir,
+            &mut repository_is_bare,
+            std::env::current_dir().ok().as_deref(),
+        ) {
             tracing::warn!(error = %err, "could not recover repository before exit bookkeeping");
         }
         if let Some(conflict) = pending_rebase_conflict.take() {
@@ -7350,8 +7388,9 @@ fn recover_event_loop_repository(
     repository_path: &mut PathBuf,
     common_dir: &Path,
     bare: &mut bool,
+    cwd: Option<&Path>,
 ) -> Result<Option<gix::Repository>> {
-    if *bare || !worktree_repository_is_gone(repository_path, common_dir) {
+    if *bare || cwd.is_some_and(|cwd| !worktree_administration_is_gone(repository_path, common_dir, cwd)) {
         return Ok(None);
     }
     let repository = recover_common_repository(common_dir)
@@ -7369,14 +7408,17 @@ fn normalize_common_dir(common_dir: PathBuf) -> Result<PathBuf> {
 }
 
 fn worktree_repository_is_gone(repository_path: &Path, common_dir: &Path) -> bool {
-    let Ok(current_dir) = std::env::current_dir() else {
-        return true;
-    };
+    std::env::current_dir().map_or(true, |cwd| {
+        worktree_administration_is_gone(repository_path, common_dir, &cwd)
+    })
+}
+
+fn worktree_administration_is_gone(repository_path: &Path, common_dir: &Path, cwd: &Path) -> bool {
     let missing = |name| {
         std::fs::symlink_metadata(repository_path.join(name))
             .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
     };
-    let linked = gix::path::normalize(repository_path.into(), &current_dir).as_deref() != Some(common_dir);
+    let linked = gix::path::normalize(repository_path.into(), cwd).as_deref() != Some(common_dir);
     missing("HEAD") || linked && (missing("commondir") || missing("gitdir"))
 }
 
@@ -13190,8 +13232,9 @@ mod tests {
             let mut repository_path = test_repository::open(&worktree)?.git_dir().to_owned();
             std::env::set_current_dir(&worktree)?;
             let mut bare = false;
+            let cwd = std::env::current_dir()?;
             assert!(
-                recover_event_loop_repository(&mut repository_path, &common_dir, &mut bare)?.is_none(),
+                recover_event_loop_repository(&mut repository_path, &common_dir, &mut bare, Some(&cwd))?.is_none(),
                 "an intact linked worktree stays active"
             );
 
@@ -13203,7 +13246,7 @@ mod tests {
                 "{removed} is needed to reopen the repository"
             );
 
-            let recovered = recover_event_loop_repository(&mut repository_path, &common_dir, &mut bare)?
+            let recovered = recover_event_loop_repository(&mut repository_path, &common_dir, &mut bare, Some(&cwd))?
                 .expect("partial removal must recover before the next view load");
             assert!(
                 bare && recovered.workdir().is_none(),
@@ -13323,8 +13366,13 @@ mod tests {
         );
 
         let mut bare = false;
-        let recovered = recover_event_loop_repository(&mut repository_path, &common_dir, &mut bare)?
-            .expect("the boundary recovers before queued results are consumed");
+        let recovered = recover_event_loop_repository(
+            &mut repository_path,
+            &common_dir,
+            &mut bare,
+            Some(&std::env::current_dir()?),
+        )?
+        .expect("the boundary recovers before queued results are consumed");
         assert!(
             retry_after_worktree_removal(initial_result, &repository_path, &common_dir, false, bare)?.is_none(),
             "late initial-history errors also retry"
@@ -13388,7 +13436,13 @@ mod tests {
             let mut stale_git_dir = git_dir.join("worktrees/deleted-during-event-loop");
             let mut bare = false;
             assert!(
-                recover_event_loop_repository(&mut stale_git_dir, &git_dir, &mut bare)?.is_some(),
+                recover_event_loop_repository(
+                    &mut stale_git_dir,
+                    &git_dir,
+                    &mut bare,
+                    Some(&std::env::current_dir()?)
+                )?
+                .is_some(),
                 "the event-loop boundary recovers before its next action"
             );
             assert_eq!(

@@ -2883,6 +2883,7 @@ dependencies = [
  "serde_json",
  "signal-hook 0.4.6",
  "terminal-colorsaurus",
+ "tokio",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
