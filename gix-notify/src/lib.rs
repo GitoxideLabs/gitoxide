@@ -379,6 +379,10 @@ impl Watcher {
                 return Ok(());
             }
             let reuse_backend = self.backend.is_some() && !state.needs_restart && !desired.is_empty();
+            #[cfg(test)]
+            if reuse_backend {
+                tests::after_reuse_decision();
+            }
             if !reuse_backend {
                 state.registration = state.registration.wrapping_add(1);
                 state.needs_restart = false;
