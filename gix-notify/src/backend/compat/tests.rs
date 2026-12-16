@@ -158,20 +158,24 @@ fn only_errors_for_the_active_watch_are_registration_failures() {
         roots: None,
     };
 
-    receive(
-        &receiver,
-        Err(notify::Error::generic("existing watch").set_user_data(1)),
-    );
-    receive(&receiver, Err(notify::Error::generic("watcher-wide failure")));
-    assert!(
-        lock(&receiver.registration).error.is_none(),
-        "errors from other watches and unattributed errors cannot fail this registration"
-    );
-    assert_eq!(
-        lock(&state).drain(crate::Budget::default()).loss,
-        Some(Loss::BackendError),
-        "unrelated backend failures remain observable through the queue"
-    );
+    for (error, case) in [
+        (
+            notify::Error::generic("existing watch").set_user_data(1),
+            "an error from another watch",
+        ),
+        (notify::Error::generic("watcher-wide failure"), "an unattributed error"),
+    ] {
+        receive(&receiver, Err(error));
+        assert!(
+            lock(&receiver.registration).error.is_none(),
+            "{case} cannot fail this registration"
+        );
+        assert_eq!(
+            lock(&state).drain(crate::Budget::default()).loss,
+            Some(Loss::BackendError),
+            "{case} remains observable through the queue"
+        );
+    }
 
     receive(
         &receiver,
