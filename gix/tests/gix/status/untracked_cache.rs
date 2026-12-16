@@ -265,7 +265,6 @@ fn fresh_cache_with_only_root_untracked_files_skips_tracked_subdirectories() -> 
         let (paths, outcome) = collect(
             repo.status(gix::progress::Discard)?
                 .index_worktree_options_mut(|options| options.thread_limit = Some(thread_limit))
-                .dirwalk_options(|options| options.allow_untyped_untracked(true))
                 .into_index_worktree_iter(None)?,
         )?;
         assert_eq!(paths, ["untracked"], "cached root files are still reported");
@@ -913,17 +912,10 @@ fn cached_untracked_names_only_need_types_for_typed_status_and_rewrites() -> Tes
             .dirwalk
             .expect("dirwalk is enabled");
         let typed = !allow_untyped || rewrites;
-        if typed {
-            assert!(
-                walk.read_dir_calls >= 4,
-                "exact types come from directory reads: {walk:?}"
-            );
-        } else {
-            assert!(
-                walk.read_dir_calls <= 1,
-                "only the collapsed untracked directory may need a disk listing: {walk:?}"
-            );
-        }
+        assert!(
+            walk.read_dir_calls <= 1,
+            "resolving a few untracked file types can reuse their directory listings: {walk:?}"
+        );
         assert_eq!(
             entries["stable/visible"],
             typed.then_some(Kind::File),

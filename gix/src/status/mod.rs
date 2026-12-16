@@ -84,6 +84,7 @@ impl Repository {
     /// Set `gitoxide.fsmonitor.allowExternalCommands=false` to limit status to running daemons.
     /// Compatible whole-worktree walks reuse Git's existing untracked cache after validating worktree identity
     /// and ignore rules. Without a usable filesystem monitor checkpoint, status checks directory metadata.
+    /// Status can resolve the types of a few untracked files directly while reusing their cached directory.
     /// On Windows, this check ignores directory lengths to match Git for Windows.
     /// With a native Windows monitor and literal filenames, status can reuse ASCII listings outside
     /// directories that contain non-ASCII tracked filenames.
