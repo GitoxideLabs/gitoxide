@@ -339,6 +339,23 @@ fn unconfigured_status_uses_a_running_daemon_and_falls_back_when_it_stops() -> T
         "an unset core.fsmonitor can reuse a running daemon's checkpoint"
     );
 
+    let running_only = gix::open_opts(
+        root,
+        gix::open::Options::isolated()
+            .config_overrides(["core.fsmonitor=true", "gitoxide.fsmonitor.allowExternalCommands=false"]),
+    )?;
+    assert_eq!(
+        mock_status(
+            &running_only,
+            root,
+            b"gix:0123456789abcdef0123456789abcdef-0:1",
+            b"002dgix:0123456789abcdef0123456789abcdef-0:2\x000000",
+            false,
+        )?,
+        full_scan,
+        "restricted status can still reuse a native daemon checkpoint"
+    );
+
     let (_alias, listener) = mock_listener(root)?;
     for options in [
         gix::open::Options::isolated()

@@ -52,6 +52,24 @@ fn hook_skips_unreported_files_but_keeps_dirty_entries_and_untracked_files() -> 
 }
 
 #[test]
+fn external_commands_can_be_disabled_for_status() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let root = gix_testtools::scripted_fixture_read_only("make_status_fsmonitor.sh")?;
+    let repo = gix::open_opts(
+        &root,
+        gix::open::Options::isolated().config_overrides(["gitoxide.fsmonitor.allowExternalCommands=false"]),
+    )?;
+    assert_eq!(
+        paths(&repo)?,
+        ["dir/a", "directory", "dirty", "reported", "unreported", "untracked"],
+        "a hook present in the repository configuration must not prune the scan"
+    );
+    Ok(())
+}
+
+#[test]
 fn disabled_failed_and_malformed_hooks_fall_back_to_full_status() -> TestResult {
     if gix_testtools::run_in_isolated_process()? {
         return Ok(());
