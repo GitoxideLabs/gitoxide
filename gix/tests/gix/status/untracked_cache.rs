@@ -438,6 +438,91 @@ fn large_cache_rechecks_only_directories_with_older_cached_timestamps() -> TestR
     Ok(())
 }
 
+#[cfg(all(windows, feature = "parallel"))]
+#[test]
+fn large_unmonitored_cache_checks_non_ascii_tracked_spellings() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let tracked = "two/tracked-dir-0000/café";
+    let renamed = "two/tracked-dir-0000/cafe\u{301}";
+    for (version, changed) in [(312, false), (313, true)] {
+        let root = complete_cache_fixture(version, |root| {
+            std::fs::write(root.join(tracked), "tracked\n")?;
+            gix_testtools::git(root, "add two/tracked-dir-0000")?;
+            gix_testtools::git(root, "commit -qm unicode")?;
+            prime_cache(root)?;
+            if changed {
+                std::fs::rename(root.join(tracked), root.join(renamed))?;
+                // Keep the directory stat current to test name validation independent of mtimes.
+                let current = gix::index::fs::Metadata::from_path_no_follow(&root.join("two/tracked-dir-0000"))?;
+                let mut stat = gix::index::entry::Stat::from_fs(&current)?;
+                stat.size = 0;
+                let repo = gix::open_opts(root, gix::open::Options::isolated())?;
+                let mut index = repo.open_index()?;
+                let cache = index.set_untracked(None).expect("Git primed the cache");
+                let mut directories = cache.directories().to_vec();
+                directories
+                    .iter_mut()
+                    .find(|directory| directory.name() == "tracked-dir-0000")
+                    .expect("the directory is cached")
+                    .stat = Some(stat);
+                index.set_untracked(Some(gix::index::extension::UntrackedCache::new(
+                    cache.identifier().to_owned(),
+                    cache.info_exclude().cloned(),
+                    cache.excludes_file().cloned(),
+                    cache.dir_flags(),
+                    directories,
+                )));
+                index.write(
+                    gix::index::write::Options {
+                        extensions: gix::index::write::Extensions::AllUnconditionally,
+                        ..Default::default()
+                    },
+                    Default::default(),
+                )?;
+            }
+            Ok(())
+        })?;
+        let repo = gix::open_opts(
+            &root,
+            gix::open::Options::isolated().config_overrides(["core.fscache=true", "core.precomposeUnicode=false"]),
+        )?;
+        let (paths, outcome) = collect(
+            repo.status(gix::progress::Discard)?
+                .index_worktree_options_mut(|options| options.thread_limit = Some(4))
+                .into_index_worktree_iter(None)?,
+        )?;
+        let walk = outcome
+            .index_worktree
+            .dirwalk
+            .expect("status checks for untracked files");
+        if changed {
+            assert_eq!(
+                paths,
+                [renamed, tracked, "untracked"],
+                "status reports both literal spellings"
+            );
+            assert!(
+                walk.read_dir_calls > 0,
+                "the different spelling needs a live listing: {walk:?}"
+            );
+            assert!(
+                walk.cached_dir_listings > 0,
+                "unaffected directories still use the cache: {walk:?}"
+            );
+        } else {
+            assert_eq!(paths, ["untracked"], "the tracked Unicode file contributes no change");
+            assert_eq!(
+                walk.cached_dir_listings, 1,
+                "the full cache reduces to the root: {walk:?}"
+            );
+            assert_eq!(walk.read_dir_calls, 0, "the walk can use the verified cache: {walk:?}");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 #[test]
 fn large_cache_revalidates_directories_and_ignore_rules_after_tracked_checks() -> TestResult {
