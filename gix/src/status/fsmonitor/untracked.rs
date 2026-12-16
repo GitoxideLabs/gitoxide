@@ -836,7 +836,36 @@ fn cache_identity(repo: &Repository) -> Result<(PathBuf, BString)> {
 }
 
 fn component(name: &BStr) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains(&b'/') && !name.contains(&b'\\')
+    if cfg!(windows) {
+        // Cached names are joined to native paths for stat and file-type checks.
+        gix_validate::path::component(
+            name,
+            None,
+            gix_validate::path::component::Options {
+                protect_windows: true,
+                protect_hfs: false,
+                protect_ntfs: true,
+            },
+        )
+        .is_ok()
+    } else {
+        !name.is_empty() && name != "." && name != ".." && !name.contains(&b'/') && !name.contains(&b'\\')
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    #[test]
+    fn cached_names_are_windows_path_components() -> gix_error::TestResult {
+        assert!(super::component("entry".into()), "a bare filename can be reused");
+        for name in ["C:entry", "entry:stream"] {
+            assert!(
+                !super::component(name.into()),
+                "{name} must be a plain filename before a metadata lookup"
+            );
+        }
+        Ok(())
+    }
 }
 
 fn join(parent: &BStr, name: &BStr) -> BString {
