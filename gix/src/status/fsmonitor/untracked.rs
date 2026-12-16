@@ -134,6 +134,7 @@ impl super::Refresh {
                     || entry
                         .flags
                         .intersects(gix_index::entry::Flags::SKIP_WORKTREE | gix_index::entry::Flags::ASSUME_VALID)
+                    || (monitor.recheck_non_ascii_tracked && !entry.path(index).is_ascii())
                 {
                     cache.for_each_affected_directory(entry.path(index), lookup.is_some(), |position| {
                         valid_listings[position] = false;
@@ -186,13 +187,23 @@ impl super::Refresh {
     }
 }
 
-pub(super) fn supported_names(index: &gix_index::State, cache: &UntrackedCache) -> bool {
+fn supported_names(index: &gix_index::State, cache: &UntrackedCache) -> bool {
     // shortcut: UNTR does not record filename composition, reuse non-ASCII names once that policy can be validated.
-    index.path_backing().is_ascii()
-        && cache
-            .directories()
-            .iter()
-            .all(|dir| dir.name().is_ascii() && dir.untracked_entries().iter().all(|name| name.is_ascii()))
+    index.path_backing().is_ascii() && has_ascii_names(cache)
+}
+
+pub(super) fn has_ascii_names(cache: &UntrackedCache) -> bool {
+    cache
+        .directories()
+        .iter()
+        .all(|dir| dir.name().is_ascii() && dir.untracked_entries().iter().all(|name| name.is_ascii()))
+}
+
+pub(super) fn non_ascii_paths_are_regular_entries_in_ascii_directories(index: &gix_index::State) -> bool {
+    index.entries().iter().all(|entry| {
+        let path = entry.path(index);
+        path.is_ascii() || (!entry.mode.is_submodule() && split_path(path).0.is_ascii())
+    })
 }
 
 #[expect(clippy::too_many_arguments)]

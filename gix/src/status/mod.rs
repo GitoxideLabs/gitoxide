@@ -85,6 +85,8 @@ impl Repository {
     /// Compatible whole-worktree walks reuse Git's existing untracked cache after validating worktree identity
     /// and ignore rules. Without a usable filesystem monitor checkpoint, status checks directory metadata.
     /// On Windows, this check ignores directory lengths to match Git for Windows.
+    /// With a native Windows monitor and literal filenames, status can reuse ASCII listings outside
+    /// directories that contain non-ASCII tracked filenames.
     /// Precious-file parsing permits reuse when the ignore patterns have the same meaning as in Git.
     /// `core.untrackedCache=false` removes the cache on writeback. `GIT_DISABLE_UNTRACKED_CACHE` bypasses reuse.
     /// Compatible full scans repopulate an existing untracked cache, including when an unusable

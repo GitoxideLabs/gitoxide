@@ -19,6 +19,7 @@ pub(super) struct Refresh {
     pub(super) valid: Vec<AtomicBool>,
     untracked: Option<gix_index::extension::UntrackedCache>,
     use_untracked: bool,
+    recheck_non_ascii_tracked: bool,
     fresh_untracked: bool,
     pub(super) changed: AtomicBool,
 }
@@ -30,6 +31,7 @@ impl Refresh {
             valid: Vec::new(),
             untracked: None,
             use_untracked: false,
+            recheck_non_ascii_tracked: false,
             fresh_untracked: true,
             changed: AtomicBool::new(false),
         });
@@ -74,6 +76,7 @@ pub(super) fn refresh<'a>(
     repo: &Repository,
     index: &'a gix_index::State,
     lookup: Option<&gix_index::AccelerateLookup<'a>>,
+    precompose_unicode: bool,
     progress: &dyn gix_utils::progress::Progress,
 ) -> Result<Option<Refresh>> {
     let _span = gix_trace::coarse!("gix::status::fsmonitor::refresh", index_entries = index.entries().len());
@@ -134,6 +137,7 @@ pub(super) fn refresh<'a>(
             valid: (0..index.entries().len()).map(|_| AtomicBool::new(false)).collect(),
             untracked,
             use_untracked: false,
+            recheck_non_ascii_tracked: false,
             fresh_untracked: false,
             changed: AtomicBool::new(changed || (previous.is_some() && !has_unused_daemon_checkpoint)),
         }));
@@ -233,13 +237,22 @@ pub(super) fn refresh<'a>(
     } else {
         previous.is_some()
     };
-    if use_untracked
-        && untracked
-            .as_ref()
-            .is_some_and(|cache| !untracked::supported_names(index, cache))
-    {
-        gix_trace::debug!("untracked cache filename composition is uncertain; scanning directories");
-        use_untracked = false;
+    let mut recheck_non_ascii_tracked = false;
+    if use_untracked && let Some(cache) = &untracked {
+        let ascii_index_paths = index.path_backing().is_ascii();
+        let ascii_cache_names = untracked::has_ascii_names(cache);
+        // Native Windows monitors use literal names. If only tracked filenames are non-ASCII,
+        // read the directories containing them and keep the unrelated ASCII listings.
+        recheck_non_ascii_tracked = !ascii_index_paths
+            && ascii_cache_names
+            && cfg!(windows)
+            && builtin
+            && !precompose_unicode
+            && untracked::non_ascii_paths_are_regular_entries_in_ascii_directories(index);
+        if !ascii_cache_names || !(ascii_index_paths || recheck_non_ascii_tracked) {
+            gix_trace::debug!("untracked cache filename composition is uncertain; scanning directories");
+            use_untracked = false;
+        }
     }
     for (entry, valid) in index.entries().iter().zip(&mut valid) {
         if entry.mode.is_submodule() || entry.stage_raw() != 0 || entry.flags.contains(Flags::INTENT_TO_ADD) {
@@ -256,6 +269,7 @@ pub(super) fn refresh<'a>(
         valid: valid.into_iter().map(AtomicBool::new).collect(),
         untracked,
         use_untracked,
+        recheck_non_ascii_tracked,
         fresh_untracked: false,
         changed: AtomicBool::new(changed),
     }))

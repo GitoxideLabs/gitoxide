@@ -1030,6 +1030,67 @@ fn uncertain_unicode_composition_falls_back_to_disk_names() -> TestResult {
     Ok(())
 }
 
+#[cfg(all(windows, feature = "fsmonitor-server"))]
+#[test]
+fn windows_monitor_reuses_listings_outside_directories_with_non_ascii_tracked_names() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = writable_fixture()?;
+    let root = fixture.path();
+    gix_testtools::git(root, "config core.fsmonitor false")?;
+    let name = "tracked-only/deep/café";
+    std::fs::write(root.join(name), "tracked\n")?;
+    let staged = gix_testtools::git_command(root).args(["add", "--", name]).output()?;
+    assert!(
+        staged.status.success(),
+        "Git stages the Unicode filename: {:?}",
+        staged.stderr
+    );
+    gix_testtools::git(root, "commit -qm unicode")?;
+    let expected = status(&gix::open_opts(root, gix::open::Options::isolated())?)?.0;
+
+    let repo = gix::open_opts(
+        root,
+        gix::open::Options::isolated().config_overrides([
+            "core.fsmonitor=true",
+            "core.precomposeUnicode=false",
+            "gitoxide.fsmonitor.allowExternalCommands=false",
+        ]),
+    )?;
+    let server = repo.fsmonitor_server(Default::default())?;
+    status(&repo)?.1.write_changes().transpose()?;
+    let index = repo.index()?;
+    let token = index.fs_monitor().map(gix::index::extension::FsMonitor::token);
+    assert!(
+        matches!(token, Some(gix::index::extension::fs_monitor::Token::V2 { token }) if token.starts_with(b"gix:")),
+        "writeback saves the running monitor's checkpoint: {token:?}"
+    );
+    let (paths, outcome) = status(&repo)?;
+    assert_eq!(
+        paths, expected,
+        "monitor reuse preserves status for ASCII directory names"
+    );
+    assert!(
+        outcome
+            .index_worktree
+            .dirwalk
+            .expect("untracked files are requested")
+            .cached_dir_listings
+            > 0,
+        "the Unicode filename does not discard unaffected cached listings"
+    );
+
+    std::fs::write(root.join(name), "edited tracked file\n")?;
+    let (paths, _) = status(&repo)?;
+    assert!(
+        paths.iter().any(|path| path == name),
+        "the monitor still reports Unicode edits"
+    );
+    server.shutdown()?;
+    Ok(())
+}
+
 #[test]
 fn restricted_status_invalidates_uncertain_unicode_before_writeback() -> TestResult {
     if gix_testtools::run_in_isolated_process()? {
