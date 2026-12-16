@@ -2910,8 +2910,14 @@ views.
   or `FETCH_HEAD`. Explicit leases from cached PR heads are also retained across
   the prompt, so a background cache refresh cannot change their expectation.
 - Before each push attempt, including a force-with-lease retry, Tix checks the
-  visible history of the branch being pushed through every merge parent,
-  independently of the current checkout. The active view's hidden tips and all
+  outgoing visible history of the branch through every merge parent,
+  independently of the current checkout. When the visible history contains a
+  pending commit, Git's dry run identifies the destination and its current tip.
+  For a single destination update with a known tip, Tix excludes that tip and
+  its ancestors. An explicit lease requires the same tip for the actual push,
+  so a remote rewrite or deletion cannot invalidate the check. An initial
+  push still requires confirmation if Git rejects it as non-fast-forward.
+  The active view's hidden tips and all
   their ancestors are excluded, including hidden boundary commits. Showing
   hidden history or having no known hidden tips disables this check completely,
   including its source locks. A retry retains the original view's hidden tips.
