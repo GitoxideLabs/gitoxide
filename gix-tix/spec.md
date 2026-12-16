@@ -2524,9 +2524,10 @@ views.
 - Checkout-path validation considers only the current edit scope: visible
   commits and their displayed hidden boundary, or the frozen scope of a
   self-contained rebase plan. Cached commits below that boundary do not block
-  edits in the visible stack. For metadata-only edits such as rewording, this
-  check visits only commits the operation can rewrite. Older pending history
-  outside the rewrite is used as-is, even when visible.
+  edits in the visible stack. Direct edits check the commits they can rewrite
+  and, for content edits, the edited commit's immediate parents. Metadata-only
+  edits such as rewording use the recorded parent snapshots. Older pending
+  history outside these inputs is used as-is, even when visible.
 - `Signature::RedoIfNeeded` signs every rewritten commit when signing is
   configured and otherwise removes stale signature headers.
   `InvalidateExisting` empties existing signature values when signing is
