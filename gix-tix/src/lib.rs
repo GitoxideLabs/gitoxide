@@ -5881,7 +5881,7 @@ fn push_branch(
     hidden_tips: &[gix::ObjectId],
     force_lease: Option<&BStr>,
 ) -> Result<PushOutcome> {
-    let (refspec, cached_lease, destination) = {
+    let (mut refspec, cached_lease, destination) = {
         let repository = open_repository(repository_path, false, false)?;
         let branch_name = gix::refs::Category::LocalBranch.to_full_name(branch).or_error()?;
         let upstream = (repository
@@ -5905,11 +5905,7 @@ fn push_branch(
                     .filter(|name| name.starts_with(b"refs/tix/github/"))
                     .map(|name| {
                         let mut reference = repository.find_reference(name.as_bstr())?;
-                        let mut lease = BString::from("--force-with-lease=");
-                        lease.extend_from_slice(upstream.as_bstr());
-                        lease.push(b':');
-                        lease.extend_from_slice(reference.peel_to_id()?.to_hex().to_string().as_bytes());
-                        Ok::<_, Error>(lease)
+                        Ok::<_, Error>(push_lease(upstream.as_bstr(), Some(reference.peel_to_id()?.detach())))
                     })
                     .transpose()?
             } else {
@@ -5920,6 +5916,23 @@ fn push_branch(
             (branch.to_owned(), None, branch_name.as_bstr().to_owned())
         }
     };
+    let retry_lease = || -> Result<BString> {
+        if let Some(lease) = cached_lease.as_ref() {
+            return Ok(lease.clone());
+        }
+        let repository = open_repository(repository_path, false, false)?;
+        let push_remote = repository.find_fetch_remote(Some(remote))?;
+        if push_remote.name().is_none() {
+            let url = push_remote
+                .url(gix::remote::Direction::Push)
+                .ok_or_raise(|| message("the push remote has no URL"))?
+                .to_bstring();
+            observe_push_lease(repository_path, url.as_bstr(), destination.as_bstr())
+        } else {
+            Ok("--force-with-lease".into())
+        }
+    };
+    let mut validated_lease = None;
     let _source_locks = if hidden_tips.is_empty() {
         Vec::new()
     } else {
@@ -5969,55 +5982,38 @@ fn push_branch(
                 gix::refs::TargetRef::Object(_) => break reference.peel_to_id()?,
             }
         };
-        for info in repository
-            .rev_walk([commit_id])
-            .with_hidden(hidden_tips.iter().copied())
-            .all()?
-        {
-            let info = info.or_raise(|| message("could not traverse the branch being pushed"))?;
-            let commit = info.object()?.decode()?.into_owned()?;
-            gix::error::ensure!(
-                edit::auto_merge::is_auto_merge(&commit) || !edit::rebase::is_pending(&commit),
-                "cannot push {branch}: commit {} is not finalized; finish its rebase or conflict resolution before pushing",
-                info.id.to_hex_with_len(7)
-            );
+        if let Some(pending_commit_id) = pending_push_commit(&repository, commit_id.detach(), hidden_tips, None)? {
+            let lease_for_retry = force_lease.is_none().then(&retry_lease);
+            let preview = run_git_push(repository_path, remote, refspec.as_bstr(), force_lease, true)?;
+            if let Some(lease) = lease_for_retry
+                && retryable_push_rejection(false, &preview.stdout)
+            {
+                return Ok(PushOutcome::NeedsForce(lease?));
+            }
+            let (mapping, destination, remote_commit_id) = preview
+                .status
+                .success()
+                .then(|| preview_push_update(&preview.stdout, branch, commit_id.detach()))
+                .flatten()
+                .ok_or_raise(|| unfinished_push(branch, pending_commit_id))?;
+            if let Some(pending_commit_id) =
+                pending_push_commit(&repository, commit_id.detach(), hidden_tips, Some(remote_commit_id))?
+            {
+                bail!(unfinished_push(branch, pending_commit_id));
+            }
+            // Bind the exclusion to the same ref and tip that Git used in the dry run.
+            refspec = mapping.into();
+            validated_lease = Some(push_lease(destination, Some(remote_commit_id)));
         }
         locks
     };
-    let lease = if let Some(lease) = force_lease {
-        lease.to_owned()
-    } else if let Some(lease) = cached_lease {
-        lease
-    } else {
-        let repository = open_repository(repository_path, false, false)?;
-        let push_remote = repository.find_fetch_remote(Some(remote))?;
-        if push_remote.name().is_none() {
-            let url = push_remote
-                .url(gix::remote::Direction::Push)
-                .ok_or_raise(|| message("the push remote has no URL"))?
-                .to_bstring();
-            observe_push_lease(repository_path, url.as_bstr(), destination.as_bstr())?
-        } else {
-            "--force-with-lease".into()
-        }
-    };
-    let mut command = git_command(repository_path);
-    command.arg("push").arg("--porcelain");
-    if force_lease.is_some() {
-        command.arg(gix::path::from_bstr(&lease)?.as_ref());
-    }
-    let output = command
-        .arg("--")
-        .arg(gix::path::from_bstr(remote)?.as_ref())
-        .arg(gix::path::from_bstr(&refspec)?.as_ref())
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .or_raise(|| message("could not launch git push"))?;
+    let active_lease = validated_lease.as_ref().map(|lease| lease.as_bstr()).or(force_lease);
+    let lease_for_retry = active_lease.is_none().then(retry_lease).transpose()?;
+    let output = run_git_push(repository_path, remote, refspec.as_bstr(), active_lease, false)?;
     if !output.status.success() {
-        if retryable_push_rejection(force_lease.is_some(), &output.stdout) {
+        if let Some(lease) = lease_for_retry
+            && retryable_push_rejection(false, &output.stdout)
+        {
             return Ok(PushOutcome::NeedsForce(lease));
         }
         let stdout = output.stdout.trim();
@@ -6037,6 +6033,97 @@ fn push_branch(
     Ok(PushOutcome::Pushed(format!("pushed {branch} to {remote}")))
 }
 
+fn pending_push_commit(
+    repository: &gix::Repository,
+    commit_id: gix::ObjectId,
+    hidden_tips: &[gix::ObjectId],
+    remote_commit_id: Option<gix::ObjectId>,
+) -> Result<Option<gix::ObjectId>> {
+    for info in repository
+        .rev_walk([commit_id])
+        .with_hidden(hidden_tips.iter().copied().chain(remote_commit_id))
+        .all()?
+    {
+        let info = info.or_raise(|| message("could not traverse the branch being pushed"))?;
+        let commit = info.object()?.decode()?.into_owned()?;
+        if !edit::auto_merge::is_auto_merge(&commit) && edit::rebase::is_pending(&commit) {
+            return Ok(Some(info.id));
+        }
+    }
+    Ok(None)
+}
+
+fn unfinished_push(branch: &BStr, pending_commit_id: gix::ObjectId) -> gix::error::Message {
+    message!(
+        "cannot push {branch}: commit {} is not finalized; finish its rebase or conflict resolution before pushing",
+        pending_commit_id.to_hex_with_len(7)
+    )
+}
+
+fn run_git_push(
+    repository_path: &Path,
+    remote: &BStr,
+    refspec: &BStr,
+    lease: Option<&BStr>,
+    dry_run: bool,
+) -> Result<std::process::Output> {
+    let mut command = git_command(repository_path);
+    if dry_run {
+        command.args(["-c", "core.abbrev=no"]);
+    }
+    command.args(["push", "--porcelain"]);
+    if dry_run {
+        command.args(["--dry-run", "--no-verify", "--recurse-submodules=no"]);
+    }
+    if let Some(lease) = lease {
+        command.arg(gix::path::from_bstr(lease)?.as_ref());
+    }
+    command
+        .arg("--")
+        .arg(gix::path::from_bstr(remote)?.as_ref())
+        .arg(gix::path::from_bstr(refspec)?.as_ref())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output()
+        .or_raise(|| message("could not launch git push"))
+}
+
+fn preview_push_update<'a>(
+    output: &'a [u8],
+    branch: &BStr,
+    commit_id: gix::ObjectId,
+) -> Option<(&'a BStr, &'a BStr, gix::ObjectId)> {
+    // shortcut: require one destination update, validate each update if multi-ref pushes need this exemption.
+    let mut updates = output.lines().filter(|line| line.get(1) == Some(&b'\t'));
+    let update = updates.next()?;
+    if updates.next().is_some() {
+        return None;
+    }
+    let (flag, rest) = update.split_once_str("\t")?;
+    let (mapping, summary) = rest.split_once_str("\t")?;
+    let (source, destination) = mapping.split_once_str(":")?;
+    if source.strip_prefix(b"refs/heads/")? != branch
+        || !destination.starts_with(b"refs/heads/")
+        || <&gix::refs::FullNameRef>::try_from(destination.as_bstr()).is_err()
+    {
+        return None;
+    }
+    let remote_commit_id = match flag {
+        b"=" => commit_id,
+        b" " | b"+" => {
+            let (old_id, summary) = summary.split_once_str("..")?;
+            let new_id = summary.strip_prefix(b".").unwrap_or(summary);
+            let new_id = new_id.split_str(" ").next()?;
+            if gix::ObjectId::from_hex(new_id).ok()? != commit_id {
+                return None;
+            }
+            gix::ObjectId::from_hex(old_id).ok()?
+        }
+        _ => return None,
+    };
+    Some((mapping.as_bstr(), destination.as_bstr(), remote_commit_id))
+}
+
 fn observe_push_lease(repository_path: &Path, remote: &BStr, destination: &BStr) -> Result<BString> {
     let output = git_command(repository_path)
         .args(["ls-remote", "--refs", "--"])
@@ -6052,10 +6139,7 @@ fn observe_push_lease(repository_path: &Path, remote: &BStr, destination: &BStr)
         output.stderr.to_str_lossy().trim()
     );
     let mut lines = output.stdout.lines();
-    let mut lease = BString::from("--force-with-lease=");
-    lease.extend_from_slice(destination);
-    lease.push(b':');
-    if let Some(line) = lines.next() {
+    let commit_id = if let Some(line) = lines.next() {
         let (commit_id, name) = line
             .split_once_str("\t")
             .ok_or_raise(|| message("invalid ls-remote response"))?;
@@ -6063,15 +6147,21 @@ fn observe_push_lease(repository_path: &Path, remote: &BStr, destination: &BStr)
             name == destination && lines.next().is_none(),
             "ambiguous ls-remote response"
         );
-        lease.extend_from_slice(
-            gix::ObjectId::from_hex(commit_id)
-                .or_error()?
-                .to_hex()
-                .to_string()
-                .as_bytes(),
-        );
+        Some(gix::ObjectId::from_hex(commit_id).or_error()?)
+    } else {
+        None
+    };
+    Ok(push_lease(destination, commit_id))
+}
+
+fn push_lease(destination: &BStr, commit_id: Option<gix::ObjectId>) -> BString {
+    let mut lease = BString::from("--force-with-lease=");
+    lease.extend_from_slice(destination);
+    lease.push(b':');
+    if let Some(commit_id) = commit_id {
+        lease.extend_from_slice(commit_id.to_hex().to_string().as_bytes());
     }
-    Ok(lease)
+    lease
 }
 
 fn retryable_push_rejection(force_with_lease: bool, stdout: &[u8]) -> bool {
@@ -11204,7 +11294,9 @@ mod tests {
                     )
                     .err()
                     .ok_or_raise(|| {
-                        gix::error::message("unfinished history must fail before Git tries to contact the remote")
+                        gix::error::message(
+                            "the push must fail when Git cannot confirm the pending history is published",
+                        )
                     })?;
                     let message = format!("{err:#}");
                     assert!(message.contains("not finalized"), "{name}: {message}");
@@ -11303,6 +11395,137 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn push_ignores_pending_commits_already_on_the_destination() -> gix::error::TestResult {
+        let fixture = gix_testtools::scripted_fixture_writable("history.sh")?;
+        let remote = gix_testtools::tempfile::tempdir()?;
+        gix_testtools::git(remote.path(), "init -q --bare")?;
+        let repository = test_repository::open(fixture.path())?;
+        let mut commit = repository.head_commit()?.decode()?.into_owned()?;
+        let hidden_commit_id = commit.parents[0];
+        commit
+            .extra_headers
+            .push(("tix-rebase-parent".into(), hidden_commit_id.to_string().into()));
+        let pending_commit_id = repository.write_object(&commit)?.detach();
+        commit.extra_headers.clear();
+        commit.parents = vec![pending_commit_id].into();
+        let published_commit_id = repository.write_object(&commit)?.detach();
+        commit.parents = vec![published_commit_id].into();
+        let outgoing_commit_id = repository.write_object(&commit)?.detach();
+
+        repository.reference(
+            "refs/heads/outgoing",
+            outgoing_commit_id,
+            gix::refs::transaction::PreviousValue::MustNotExist,
+            "test push validation",
+        )?;
+        assert!(
+            gix_testtools::git_command(fixture.path())
+                .args(["remote", "add", "origin"])
+                .arg(remote.path())
+                .status()?
+                .success(),
+            "fixture configures the named push remote"
+        );
+        gix_testtools::git(
+            fixture.path(),
+            &format!("push -q origin {published_commit_id}:refs/heads/published"),
+        )?;
+        gix_testtools::git(
+            fixture.path(),
+            "config remote.origin.push refs/heads/outgoing:refs/heads/published",
+        )?;
+
+        let push = |lease| {
+            push_branch(
+                fixture.path(),
+                "origin".into(),
+                "outgoing".into(),
+                &[hidden_commit_id],
+                lease,
+            )
+        };
+        assert!(
+            matches!(push(None)?, PushOutcome::Pushed(_)),
+            "the pending ancestor is already part of the destination's history"
+        );
+        let remote_repository = test_repository::open(remote.path())?;
+        assert_eq!(
+            remote_repository.find_reference("refs/heads/published")?.id(),
+            outgoing_commit_id,
+            "the push updates the mapped destination"
+        );
+
+        gix_testtools::git(
+            fixture.path(),
+            &format!("update-ref refs/heads/outgoing {published_commit_id}"),
+        )?;
+        let PushOutcome::NeedsForce(lease) = push(None)? else {
+            panic!("the dry run must not authorize a non-fast-forward push");
+        };
+        assert!(
+            matches!(push(Some(lease.as_bstr()))?, PushOutcome::Pushed(_)),
+            "the confirmed force retry excludes history already on the destination"
+        );
+        assert_eq!(
+            remote_repository.find_reference("refs/heads/published")?.id(),
+            published_commit_id,
+            "the confirmed retry updates the mapped destination"
+        );
+
+        #[cfg(unix)]
+        {
+            gix_testtools::git(
+                fixture.path(),
+                &format!("update-ref refs/heads/outgoing {outgoing_commit_id}"),
+            )?;
+            // Change the destination after the dry run and before the actual push sees it.
+            std::fs::write(
+                repository.git_dir().join("test-receive-pack"),
+                "#!/bin/sh
+if test -f .git/push-preview-ran; then
+    git -C \"$1\" update-ref -d refs/heads/published || exit 1
+else
+    touch .git/push-preview-ran || exit 1
+fi
+exec git receive-pack \"$1\"
+",
+            )?;
+            gix_testtools::git(
+                fixture.path(),
+                "config remote.origin.receivepack 'sh .git/test-receive-pack'",
+            )?;
+            let err = push(None)
+                .err()
+                .ok_or_raise(|| message("the lease must reject a destination deleted after the dry run"))?;
+            assert!(
+                format!("{err:#}").contains("[rejected] (stale info)"),
+                "Git rejects the now-stale explicit lease: {err:#}"
+            );
+            assert!(
+                remote_repository.try_find_reference("refs/heads/published")?.is_none(),
+                "the push did not recreate the deleted branch"
+            );
+            gix_testtools::git(fixture.path(), "config --unset remote.origin.receivepack")?;
+        }
+        gix_testtools::git(remote.path(), "update-ref -d refs/heads/published")?;
+        let err = push(None)
+            .err()
+            .ok_or_raise(|| message("a deleted destination no longer supplies a validation boundary"))?;
+        assert!(
+            format!("{err:#}").contains(&format!(
+                "commit {} is not finalized",
+                pending_commit_id.to_hex_with_len(7)
+            )),
+            "the stale tracking ref must not exempt the pending commit: {err:#}"
+        );
+        assert!(
+            remote_repository.try_find_reference("refs/heads/published")?.is_none(),
+            "the push must not republish the pending history"
+        );
         Ok(())
     }
 
