@@ -198,7 +198,7 @@ mod is_dirty {
                     &*repo.index_or_empty()?,
                     Some(&mut pathspec),
                     crate::status::tree_index::TrackRenames::Disabled,
-                    true,
+                    crate::status::tree_index::CacheTree::SkipUnchanged,
                     |_, _, _| {
                         index_is_dirty = true;
                         Ok(std::ops::ControlFlow::Break(()))
