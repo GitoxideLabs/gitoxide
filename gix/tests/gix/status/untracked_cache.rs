@@ -265,7 +265,6 @@ fn fresh_cache_with_only_root_untracked_files_skips_tracked_subdirectories() -> 
         let (paths, outcome) = collect(
             repo.status(gix::progress::Discard)?
                 .index_worktree_options_mut(|options| options.thread_limit = Some(thread_limit))
-                .dirwalk_options(|options| options.allow_untyped_untracked(true))
                 .into_index_worktree_iter(None)?,
         )?;
         assert_eq!(paths, ["untracked"], "cached root files are still reported");
@@ -913,17 +912,10 @@ fn cached_untracked_names_only_need_types_for_typed_status_and_rewrites() -> Tes
             .dirwalk
             .expect("dirwalk is enabled");
         let typed = !allow_untyped || rewrites;
-        if typed {
-            assert!(
-                walk.read_dir_calls >= 4,
-                "exact types come from directory reads: {walk:?}"
-            );
-        } else {
-            assert!(
-                walk.read_dir_calls <= 1,
-                "only the collapsed untracked directory may need a disk listing: {walk:?}"
-            );
-        }
+        assert!(
+            walk.read_dir_calls <= 1,
+            "resolving a few untracked file types can reuse their directory listings: {walk:?}"
+        );
         assert_eq!(
             entries["stable/visible"],
             typed.then_some(Kind::File),
@@ -943,6 +935,50 @@ fn cached_untracked_names_only_need_types_for_typed_status_and_rewrites() -> Tes
             "collapsed directories retain their trailing slash in status"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn typed_status_reopens_a_listing_when_a_cached_file_is_missing_or_is_now_a_directory() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let root = fixture_with(314, |root| {
+        // The fixture's hook reports no changes, so the cached names still refer to files.
+        std::fs::remove_file(root.join("mixed/visible"))?;
+        std::fs::remove_file(root.join("stable/visible"))?;
+        std::fs::create_dir(root.join("stable/visible"))?;
+        std::fs::write(root.join("stable/visible/child"), "untracked\n")?;
+        Ok(())
+    })?;
+    let repo = gix::open_opts(root, gix::open::Options::isolated())?;
+    let mut status = repo.status(gix::progress::Discard)?.into_index_worktree_iter(None)?;
+    let mut entries = std::collections::BTreeMap::new();
+    for item in status.by_ref() {
+        if let gix::status::index_worktree::Item::DirectoryContents { entry, .. } = item? {
+            entries.insert(entry.rela_path.to_string(), entry.disk_kind);
+        }
+    }
+    assert_eq!(
+        entries.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["mixed/deep/visible", "stable/visible", "untracked"],
+        "the live walk omits the removed file and includes the replacement directory"
+    );
+    assert_eq!(
+        entries["stable/visible"],
+        Some(gix::dir::entry::Kind::Directory),
+        "a formerly cached file can become a collapsed directory"
+    );
+    let walk = status
+        .into_outcome()
+        .expect("status has a complete outcome")
+        .index_worktree
+        .dirwalk
+        .expect("status checks for untracked files");
+    assert!(
+        walk.cached_dir_listings > 0,
+        "other cached listings remain usable: {walk:?}"
+    );
     Ok(())
 }
 
