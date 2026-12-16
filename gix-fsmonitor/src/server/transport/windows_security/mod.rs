@@ -118,24 +118,5 @@ impl Security {
     }
 }
 
-#[cfg(feature = "async-tokio")]
-pub(in crate::server) fn create_async_pipe(
-    name: &std::ffi::OsStr,
-) -> io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
-    use tokio::net::windows::named_pipe::ServerOptions;
-
-    let security = Security::new().map_err(io::Error::other)?;
-    let attributes = std::ptr::from_ref(security.attributes());
-    // SAFETY: Tokio forwards these live attributes to CreateNamedPipeW, which does not mutate them.
-    // The descriptor and its allocations remain owned through creation and are never held across await.
-    unsafe {
-        ServerOptions::new()
-            .first_pipe_instance(true)
-            .max_instances(1)
-            .reject_remote_clients(true)
-            .create_with_security_attributes_raw(name, attributes.cast_mut().cast())
-    }
-}
-
 #[cfg(test)]
 mod tests;

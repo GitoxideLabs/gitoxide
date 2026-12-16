@@ -137,6 +137,10 @@ pub(crate) struct Stream {
     server: bool,
 }
 impl Stream {
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
     pub fn finish(&mut self) -> io::Result<()> {
         // DisconnectNamedPipe discards unread output. Wait for the one-request client to close,
         // bounded by the exchange deadline, rather than using an unbounded FlushFileBuffers.

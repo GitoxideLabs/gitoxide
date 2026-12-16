@@ -306,52 +306,40 @@ fn native_clients_need_gits_everyone_read_write_policy() -> gix_testtools::TestR
 }
 
 #[cfg(feature = "async-tokio")]
-#[test]
-fn native_async_clients_need_gits_everyone_read_write_policy() -> gix_testtools::TestResult {
-    let directory = gix_testtools::tempfile::tempdir()?;
-    let path = directory.path().canonicalize()?.join("async-ipc");
-    let worker_path = path.clone();
-    let (ready, receive) = mpsc::sync_channel(1);
-    let worker = std::thread::spawn(move || -> io::Result<()> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[tokio::test(flavor = "current_thread")]
+async fn async_server_grants_restricted_clients_read_and_write_access() -> gix_testtools::TestResult {
+    use crate::server::{Context, asynchronous, protocol};
 
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        let pipe_name = crate::pipe::name(&worker_path)?;
-        let mut stream = {
-            let _entered = runtime.enter();
-            super::create_async_pipe(&pipe_name)?
-        };
-        ready.send(()).map_err(io::Error::other)?;
-        runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                stream.connect().await?;
-                let mut request = [0; 7];
-                stream.read_exact(&mut request).await?;
-                assert_eq!(
-                    &request, b"request",
-                    "the restricted client can write to the Tokio pipe"
-                );
-                stream.write_all(b"response").await?;
-                match stream.read(&mut [0]).await {
-                    Ok(0) => Ok(()),
-                    Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-                    Err(error) => Err(error),
-                    Ok(_) => Err(io::Error::other("the client sent unexpected data after its request")),
-                }
-            })
-            .await
-            .map_err(io::Error::other)?
-        })
-    });
-    let result = (|| -> gix_testtools::TestResult {
-        receive.recv_timeout(Duration::from_secs(5))?;
-        exchange(&path)
-    })();
-    let worker_result = worker
-        .join()
-        .map_err(|_| "explicit-security Tokio server thread panicked")?;
-    result?;
-    worker_result?;
+    let directory = gix_testtools::tempfile::tempdir()?;
+    let worktree = directory.path().canonicalize()?.join("worktree");
+    let git_dir = worktree.join(".git");
+    std::fs::create_dir_all(&git_dir)?;
+    let handle = asynchronous::spawn(
+        Context {
+            worktree,
+            endpoint: git_dir.join("async-ipc"),
+            common_dir: git_dir.clone(),
+            git_dir,
+            precompose_unicode: false,
+            ignore_case: false,
+        },
+        Default::default(),
+    )
+    .await?;
+    let path = handle.endpoint().to_owned();
+    tokio::task::spawn_blocking(move || -> gix_testtools::TestResult {
+        let mut client = open_restricted_client(&path)?;
+        assert_native_read_write_policy(&client)?;
+        protocol::write_message(&mut client, b"")?;
+        let response = protocol::read_message(&mut client, 1024)?.expect("the server sends a baseline");
+        assert!(
+            response.ends_with(b"\0/\0"),
+            "the restricted client exchanges a complete message with the async server"
+        );
+        Ok(())
+    })
+    .await??;
+    handle.shutdown().await?;
     Ok(())
 }
 

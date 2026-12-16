@@ -33,7 +33,7 @@ async fn ipc_helpers_wait_for_a_busy_pipe_without_blocking_the_executor() -> Tes
         );
         drop(held);
         tokio::time::timeout(Duration::from_secs(2), &mut request).await??;
-        handle.shutdown()?;
+        tokio::task::spawn_blocking(move || handle.shutdown()).await??;
     }
     Ok(())
 }
@@ -92,6 +92,10 @@ async fn both_frontends_preserve_tokens_paths_and_native_client_interoperability
             "flush invalidates journal history in both frontends"
         );
         assert!(
+            ipc::is_running_async(&endpoint).await?,
+            "a connect-and-close probe also works after a completed exchange"
+        );
+        assert!(
             ipc::query_async(&endpoint, Request::Quit).await?.is_empty(),
             "quit acknowledges cleanup"
         );
@@ -99,7 +103,7 @@ async fn both_frontends_preserve_tokens_paths_and_native_client_interoperability
             handle.wait().await?;
         }
         if let Some(handle) = blocking {
-            handle.wait()?;
+            tokio::task::spawn_blocking(move || handle.wait()).await??;
         }
         assert!(!ipc::is_running_async(&endpoint).await?, "quit releases the endpoint");
     }

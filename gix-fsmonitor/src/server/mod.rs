@@ -284,47 +284,18 @@ fn spawn_with_source<S: EventSource + 'static>(
     options: Options,
     make_source: impl FnOnce(&Context) -> Result<S> + Send + 'static,
 ) -> Result<Handle> {
-    options.validate()?;
-    let endpoint = context.endpoint.clone();
-    let shutdown = OwnShared::new(AtomicBool::new(false));
-    let stop = OwnShared::clone(&shutdown);
-    let wake =
-        OwnShared::new(transport::Wake::new().or_raise(|| message("creating the filesystem monitor wake signal"))?);
-    let worker_wake = OwnShared::clone(&wake);
     let (ready, receive) = mpsc::sync_channel(1);
-    let worker = std::thread::Builder::new()
-        .name("gix-fsmonitor".into())
-        .spawn(gix_trace::in_thread(move || {
-            let context = context.normalize()?;
-            context.check_worktree(options.allow_remote)?;
-            let listener = transport::Listener::bind(&context.endpoint)
-                .or_raise(|| message("acquiring the native IPC endpoint"))?;
-            let mut source = make_source(&context)?;
-            let thread = std::thread::current();
-            let source_wake = OwnShared::clone(&worker_wake);
-            source.set_waker(Box::new(move || {
-                thread.unpark();
-                source_wake.wake();
-            }));
-            let monitor = Monitor::new(Layout::from_context(context), source, options)?;
+    let mut handle = start_worker(
+        context,
+        options,
+        make_source,
+        move |endpoint| {
             ready
-                .send(monitor.layout.endpoint.clone())
-                .or_raise(|| message("reporting filesystem monitor readiness"))?;
-            run(
-                listener,
-                monitor,
-                || stop.load(Ordering::Relaxed),
-                options,
-                &worker_wake,
-            )
-        }))
-        .or_raise(|| message("starting the filesystem monitor thread"))?;
-    let mut handle = Handle {
-        endpoint,
-        shutdown,
-        wake,
-        worker: Some(worker),
-    };
+                .send(endpoint)
+                .or_raise(|| message("reporting filesystem monitor readiness"))
+        },
+        || {},
+    )?;
     match receive.recv() {
         Ok(endpoint) => handle.endpoint = endpoint,
         Err(_) => {
@@ -333,6 +304,57 @@ fn spawn_with_source<S: EventSource + 'static>(
         }
     }
     Ok(handle)
+}
+
+fn start_worker<S: EventSource + 'static>(
+    context: Context,
+    options: Options,
+    make_source: impl FnOnce(&Context) -> Result<S> + Send + 'static,
+    ready: impl FnOnce(PathBuf) -> Result + Send + 'static,
+    finished: impl FnOnce() + Send + 'static,
+) -> Result<Handle> {
+    options.validate()?;
+    let endpoint = context.endpoint.clone();
+    let shutdown = OwnShared::new(AtomicBool::new(false));
+    let stop = OwnShared::clone(&shutdown);
+    let wake =
+        OwnShared::new(transport::Wake::new().or_raise(|| message("creating the filesystem monitor wake signal"))?);
+    let worker_wake = OwnShared::clone(&wake);
+    let worker = std::thread::Builder::new()
+        .name("gix-fsmonitor".into())
+        .spawn(gix_trace::in_thread(move || {
+            let result = (|| {
+                let context = context.normalize()?;
+                context.check_worktree(options.allow_remote)?;
+                let listener = transport::Listener::bind(&context.endpoint)
+                    .or_raise(|| message("acquiring the native IPC endpoint"))?;
+                let mut source = make_source(&context)?;
+                let thread = std::thread::current();
+                let source_wake = OwnShared::clone(&worker_wake);
+                source.set_waker(Box::new(move || {
+                    thread.unpark();
+                    source_wake.wake();
+                }));
+                let monitor = Monitor::new(Layout::from_context(context), source, options)?;
+                ready(monitor.layout.endpoint.clone())?;
+                run(
+                    listener,
+                    monitor,
+                    || stop.load(Ordering::Relaxed),
+                    options,
+                    &worker_wake,
+                )
+            })();
+            finished();
+            result
+        }))
+        .or_raise(|| message("starting the filesystem monitor thread"))?;
+    Ok(Handle {
+        endpoint,
+        shutdown,
+        wake,
+        worker: Some(worker),
+    })
 }
 
 #[derive(Clone)]
@@ -618,7 +640,11 @@ fn run<S: EventSource>(
         if request == b"flush" {
             monitor.journal.reset();
         }
-        let response = monitor.response(&request, Instant::now());
+        #[cfg(windows)]
+        let exchange_deadline = Some(stream.deadline());
+        #[cfg(unix)]
+        let exchange_deadline = None;
+        let response = monitor.response(&request, Instant::now(), exchange_deadline);
         if protocol::write_message(&mut stream, &response).is_ok() {
             let _ = stream.finish();
         }

@@ -3,11 +3,11 @@
 
 pub(super) struct Monitor<S> {
     pub(super) watcher: S,
-    state: super::state::State,
+    state: crate::server::state::State,
 }
 
 impl<S> std::ops::Deref for Monitor<S> {
-    type Target = super::state::State;
+    type Target = crate::server::state::State;
     fn deref(&self) -> &Self::Target {
         &self.state
     }
@@ -23,7 +23,7 @@ impl<S: EventSource> Monitor<S> {
     pub(super) async fn new(layout: Layout, watcher: S, options: Options) -> Result<Self> {
         let mut monitor = Self {
             watcher,
-            state: super::state::State::new(layout, options)?,
+            state: crate::server::state::State::new(layout, options)?,
         };
         monitor.register().await?;
         monitor.healthy = true;
@@ -97,9 +97,15 @@ impl<S: EventSource> Monitor<S> {
         more
     }
 
-    pub(super) async fn response(&mut self, requested: &[u8], now: Instant) -> Vec<u8> {
+    pub(super) async fn response(
+        &mut self,
+        requested: &[u8],
+        now: Instant,
+        exchange_deadline: Option<Instant>,
+    ) -> Vec<u8> {
         self.maintenance(now).await;
         let deadline = Instant::now() + self.state.options.fence_timeout;
+        let deadline = exchange_deadline.map_or(deadline, |exchange| deadline.min(exchange));
         if self.state.journal.retained_sequence(requested).is_none() {
             // The full scan follows this reply, and any pending notifications will be recorded after its token.
             return self.full_scan_response(now, deadline).await;
@@ -166,7 +172,7 @@ impl<S: EventSource> Monitor<S> {
                 }
             }
         }
-        super::journal::UNVERIFIED_RESPONSE.to_vec()
+        crate::server::journal::UNVERIFIED_RESPONSE.to_vec()
     }
 
     pub(super) async fn synchronize_cookie(&mut self, now: Instant, deadline: Instant) -> io::Result<bool> {
