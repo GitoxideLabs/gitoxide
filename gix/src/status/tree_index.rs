@@ -30,6 +30,13 @@ pub struct Outcome {
     pub tree_index: gix_index::State,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum CacheTree {
+    Compare,
+    SkipUnchanged,
+    PopulateIfMissing,
+}
+
 impl Repository {
     /// Produce the `git status` portion that shows the difference between `tree_id` (usually `HEAD^{tree}`) and the `worktree_index`
     /// (typically the current `.git/index`), and pass all changes to `cb(change, tree_index, worktree_index)` with
@@ -57,7 +64,7 @@ impl Repository {
         ) -> Result<gix_diff::index::Action>,
     ) -> Result<Outcome> {
         Ok(self
-            .tree_index_status_inner(tree_id, worktree_index, pathspec, renames, false, cb)?
+            .tree_index_status_inner(tree_id, worktree_index, pathspec, renames, CacheTree::Compare, cb)?
             .expect("the complete tree index was requested"))
     }
 
@@ -67,7 +74,7 @@ impl Repository {
         worktree_index: &gix_index::State,
         pathspec: Option<&mut crate::Pathspec<'repo>>,
         renames: TrackRenames,
-        skip_if_unchanged: bool,
+        cache_tree: CacheTree,
         cb: impl FnMut(
             gix_diff::index::ChangeRef<'_, '_>,
             &gix_index::State,
@@ -76,16 +83,46 @@ impl Repository {
     ) -> Result<Option<Outcome>> {
         let _span = gix_trace::coarse!("gix::tree_index_status");
         let validate = self.config.protect_options()?;
-        let tree_index = if skip_if_unchanged && worktree_index.tree_is_known_equal(tree_id, validate) {
-            None
+        if !matches!(cache_tree, CacheTree::Compare) && worktree_index.tree_is_known_equal(tree_id, validate) {
+            self.tree_index_status_from_index(None, worktree_index, pathspec, renames, cb)?;
+            return Ok(None);
+        }
+        let populate = matches!(cache_tree, CacheTree::PopulateIfMissing)
+            && worktree_index.tree().is_none()
+            && !worktree_index.is_sparse();
+        let mut tree_index = if populate {
+            gix_index::State::from_tree(tree_id, self, validate)
         } else {
-            Some(
-                gix_index::State::from_tree_with_cache(tree_id, self, validate, worktree_index)
-                    .or_raise(|| message!("Could not create index from tree at {tree_id}"))?,
-            )
-        };
-        let rewrite = self.tree_index_status_from_index(tree_index.as_ref(), worktree_index, pathspec, renames, cb)?;
-        Ok(tree_index.map(|tree_index| Outcome { rewrite, tree_index }))
+            gix_index::State::from_tree_with_cache(tree_id, self, validate, worktree_index)
+        }
+        .or_raise(|| message!("Could not create index from tree at {tree_id}"))?;
+        if tree_index.tree().is_some() {
+            // A pathspec can hide staged changes. Compare all entries before publishing a cache-tree.
+            use gix_index::entry::Flags;
+            let matches_index = tree_index.entries().len() == worktree_index.entries().len()
+                && tree_index
+                    .entries()
+                    .iter()
+                    .zip(worktree_index.entries())
+                    .all(|(tree, index)| {
+                        tree.id == index.id
+                            && tree.mode == index.mode
+                            && tree.path(&tree_index) == index.path(worktree_index)
+                            && !index
+                                .flags
+                                .intersects(Flags::STAGE_MASK | Flags::INTENT_TO_ADD | Flags::REMOVE)
+                    });
+            if matches_index {
+                self.tree_index_status_from_index(None, worktree_index, pathspec, renames, cb)?;
+                return Ok(Some(Outcome {
+                    rewrite: None,
+                    tree_index,
+                }));
+            }
+            tree_index.remove_tree();
+        }
+        let rewrite = self.tree_index_status_from_index(Some(&tree_index), worktree_index, pathspec, renames, cb)?;
+        Ok(Some(Outcome { rewrite, tree_index }))
     }
 
     pub(crate) fn tree_index_status_from_index<'repo>(
@@ -105,14 +142,14 @@ impl Repository {
             TrackRenames::Given(rewrites) => Some(rewrites),
             TrackRenames::Disabled => None,
         };
-        let mut resource_cache = None;
-        if rewrites.is_some() {
-            resource_cache = Some(self.diff_resource_cache_for_tree_diff()?);
-        }
         let Some(tree_index) = tree_index else {
             gix_trace::debug!("matching root cache-tree; skipping staged comparison");
             return Ok(None);
         };
+        let mut resource_cache = None;
+        if rewrites.is_some() {
+            resource_cache = Some(self.diff_resource_cache_for_tree_diff()?);
+        }
         let mut pathspec_storage = None;
         if pathspec.is_none() {
             pathspec_storage = self

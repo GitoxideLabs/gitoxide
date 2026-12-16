@@ -131,6 +131,7 @@ where
     /// Skip constructing a second index when a validated cache-tree proves there are no staged changes.
     /// The iterator still produces all status items. Its [`tree_index`](crate::status::Outcome::tree_index)
     /// outcome is `None` when this shortcut is taken.
+    /// With optional writes enabled, a full match can also supply a missing cache-tree for writeback.
     pub fn skip_tree_index_if_unchanged(mut self, enable: bool) -> Self {
         self.skip_tree_index_if_unchanged = enable;
         self
