@@ -43,7 +43,7 @@ impl Core {
         keys::UnsignedInteger::new_unsigned_integer("fsmonitorHookVersion", &config::Tree::CORE);
     /// The `core.untrackedCache` boolean, or `keep` to retain an existing cache.
     pub const UNTRACKED_CACHE: keys::Any = keys::Any::new("untrackedCache", &config::Tree::CORE)
-        .with_note("status reuses existing Git caches; it does not create or populate them");
+        .with_note("status reuses and repopulates existing Git caches; true also creates a missing cache");
     /// The `core.ignoreCase` key.
     pub const IGNORE_CASE: keys::Boolean = keys::Boolean::new_boolean("ignoreCase", &config::Tree::CORE);
     /// The `core.configLockTimeout` key.
