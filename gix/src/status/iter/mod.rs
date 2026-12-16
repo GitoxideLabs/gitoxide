@@ -54,6 +54,14 @@ where
     /// degrading performance for everyone who isn't order-dependent.
     #[doc(alias = "diff_index_to_workdir", alias = "git2")]
     pub fn into_iter(self, patterns: impl IntoIterator<Item = BString>) -> Result<Iter> {
+        self.into_iter_inner(patterns, true)
+    }
+
+    pub(crate) fn into_iter_inner(
+        self,
+        patterns: impl IntoIterator<Item = BString>,
+        collect_submodule_index_updates: bool,
+    ) -> Result<Iter> {
         let status_repository = self.status_repository();
         let repo = status_repository.as_ref().unwrap_or(self.repo);
         let index = match self.index {
@@ -90,7 +98,10 @@ where
         };
         let skip_hash = repo.index_skip_hash()?;
         let should_interrupt = self.should_interrupt;
-        let submodule = BuiltinSubmoduleStatus::new(repo.clone().into_sync(), self.submodules)?;
+        let mut submodule = BuiltinSubmoduleStatus::new(repo.clone().into_sync(), self.submodules)?;
+        let submodule_index_updates = (optional_locks && collect_submodule_index_updates)
+            .then(|| submodule.collect_index_updates())
+            .flatten();
         #[cfg(feature = "parallel")]
         {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -184,6 +195,9 @@ where
                                 optional_locks,
                                 shared_repository_permissions: repo.config.shared_repository_permissions,
                                 fsmonitor,
+                                submodule_index_updates: submodule_index_updates
+                                    .map(|updates| updates.try_iter().collect())
+                                    .unwrap_or_default(),
                             })
                         });
                         // Publish the result and drop the sender before user-provided progress cleanup.
@@ -272,6 +286,9 @@ where
                 optional_locks,
                 shared_repository_permissions: repo.config.shared_repository_permissions,
                 fsmonitor,
+                submodule_index_updates: submodule_index_updates
+                    .map(|updates| updates.try_iter().collect())
+                    .unwrap_or_default(),
             };
             items.extend(
                 collect

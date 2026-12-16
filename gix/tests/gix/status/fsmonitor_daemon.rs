@@ -86,6 +86,95 @@ fn windows_status_discovers_an_unconfigured_named_pipe() -> TestResult {
 }
 
 #[test]
+#[cfg(all(any(unix, windows), feature = "fsmonitor-server"))]
+fn status_saves_discovered_monitor_checkpoints_in_nested_submodules() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = gix_testtools::scripted_fixture_writable("make_status_monitor_submodules.sh")?;
+    let root = fixture.path().join("root");
+    let repo = gix::open_opts(&root, gix::open::Options::isolated())?;
+    let mut root_status = repo
+        .status(gix::progress::Discard)?
+        .index_worktree_submodules(gix::status::Submodule::Given {
+            ignore: gix::submodule::config::Ignore::All,
+            check_dirty: false,
+        })
+        .into_index_worktree_iter(None)?;
+    assert!(root_status.next().is_none(), "the superproject itself is clean");
+    root_status
+        .into_outcome()
+        .expect("consuming status produces an outcome")
+        .write_changes()
+        .transpose()?;
+    let root_index = std::fs::read(repo.index_path())?;
+    let mut submodules = Vec::new();
+    let mut servers = Vec::new();
+    gix_testtools::git(&root.join("outer/inner"), "config core.untrackedCache true")?;
+    for path in [root.join("outer"), root.join("outer/inner")] {
+        let submodule = gix::open_opts(&path, gix::open::Options::isolated())?;
+        assert!(
+            submodule.open_index()?.fs_monitor().is_none(),
+            "the submodule starts cold"
+        );
+        servers.push(gix::fsmonitor::server::spawn(
+            submodule.fsmonitor_server_context()?,
+            Default::default(),
+        )?);
+        submodules.push(submodule);
+    }
+
+    let locked = gix::open_opts(
+        &root,
+        gix::open::Options::isolated().config_overrides(["gitoxide.core.optionalLocks=false"]),
+    )?;
+    assert_eq!(
+        paths(&locked, true)?,
+        ["outer"],
+        "status reports the dirty nested submodule"
+    );
+    let mut status = repo.status(gix::progress::Discard)?.into_index_worktree_iter(None)?;
+    assert_eq!(
+        status
+            .by_ref()
+            .map(|item| item.map(|item| item.rela_path().to_string()))
+            .collect::<gix::Result<Vec<_>>>()?,
+        ["outer"],
+        "only the submodule is dirty"
+    );
+    for submodule in &submodules {
+        assert!(
+            submodule.open_index()?.fs_monitor().is_none(),
+            "status leaves the submodule index alone until the caller permits writeback"
+        );
+    }
+    let mut outcome = status.into_outcome().expect("consuming status produces an outcome");
+    assert!(outcome.has_changes(), "submodule refreshes warrant an index write");
+    outcome.write_changes().expect("a submodule index can be written")?;
+    assert_eq!(
+        std::fs::read(repo.index_path())?,
+        root_index,
+        "writing submodule changes does not require a superproject index write"
+    );
+    for submodule in &submodules {
+        let index = submodule.open_index()?;
+        assert!(
+            matches!(index.fs_monitor().map(gix::index::extension::FsMonitor::token),
+                Some(gix::index::extension::fs_monitor::Token::V2 { token }) if token.starts_with(b"gix:")),
+            "the same writeback saves the detected daemon's checkpoint in every submodule"
+        );
+    }
+    assert!(
+        submodules[1].open_index()?.untracked().is_some(),
+        "writeback also saves the innermost submodule's untracked cache"
+    );
+    for server in servers {
+        server.shutdown()?;
+    }
+    Ok(())
+}
+
+#[test]
 #[cfg(any(target_os = "macos", windows))]
 fn git_daemon_starts_in_deep_repositories_and_observes_changes_after_writeback() -> TestResult {
     if gix_testtools::run_in_isolated_process()? {
