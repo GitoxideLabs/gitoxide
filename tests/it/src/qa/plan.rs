@@ -200,7 +200,7 @@ fn select(packages: &[Package], paths: &BTreeSet<PathBuf>) -> Value {
         }
         if known {
             reasons.push(format!("Changed input: {}", path.display()));
-        } else if !prose_only(path) {
+        } else if !non_build_input(path) {
             return exhaustive(packages, &format!("Unclassified input changed: {}", path.display()));
         }
     }
@@ -247,7 +247,7 @@ fn global_input(path: &Path) -> bool {
         Some("Cargo.toml" | "Cargo.lock")
     ) || path.components().any(|part| part.as_os_str() == "fuzz")
         || [
-            ".github",
+            ".github/workflows",
             ".config",
             ".cargo",
             "etc/scripts",
@@ -259,11 +259,14 @@ fn global_input(path: &Path) -> bool {
         || matches!(path.to_str(), Some("justfile" | "tests/it/src/qa.rs"))
 }
 
-fn prose_only(path: &Path) -> bool {
+fn non_build_input(path: &Path) -> bool {
     matches!(
         path.to_str(),
         Some(
-            "AGENTS.md"
+            ".github/FUNDING.yml"
+                | ".github/dependabot.yml"
+                | ".github/zizmor.yml"
+                | "AGENTS.md"
                 | "CHANGELOG.md"
                 | "CODE_OF_CONDUCT.md"
                 | "COLLABORATING.md"
@@ -277,7 +280,8 @@ fn prose_only(path: &Path) -> bool {
                 | "general-tasks.md"
                 | "tasks.md"
         )
-    ) || (path.starts_with("etc/plan") && path.extension().is_some_and(|ext| ext == "md"))
+    ) || path.starts_with(".github/ISSUE_TEMPLATE")
+        || (path.starts_with("etc/plan") && path.extension().is_some_and(|ext| ext == "md"))
 }
 
 #[cfg(test)]
@@ -393,6 +397,9 @@ mod tests {
             "Cargo.lock",
             "leaf/Cargo.toml",
             "justfile",
+            ".github/workflows/ci.yml",
+            ".github/actions/new-action/action.yml",
+            ".github/unclassified.yml",
             ".config/nextest.toml",
             "leaf/fuzz/fuzz_targets/parse.rs",
             "tests/it/src/qa/plan.rs",
@@ -419,6 +426,33 @@ mod tests {
             assert_eq!(plan["mode"], "fast", "Known prose {path} keeps fast selection");
             assert_eq!(plan["packages"], json!([]), "Known prose {path} needs no Rust builds");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn repository_metadata_does_not_widen_fast_selection() -> TestResult {
+        let packages = workspace()?;
+        let mut paths = BTreeSet::from([".github/dependabot.yml".into()]);
+        let plan = select(&packages, &paths);
+        assert_eq!(plan["mode"], "fast", "Dependabot settings keep fast selection");
+        assert_eq!(
+            plan["packages"],
+            json!([]),
+            "Dependabot settings affect no Rust packages"
+        );
+
+        paths.extend(
+            [
+                ".github/FUNDING.yml",
+                ".github/ISSUE_TEMPLATE/bug_report.yml",
+                ".github/zizmor.yml",
+                "unrelated/src/lib.rs",
+            ]
+            .map(PathBuf::from),
+        );
+        let plan = select(&packages, &paths);
+        assert_eq!(plan["mode"], "fast", "Repository metadata keeps mixed changes scoped");
+        assert_eq!(plan["packages"], json!(["unrelated"]), "The changed crate still runs");
         Ok(())
     }
 
