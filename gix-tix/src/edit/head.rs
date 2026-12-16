@@ -832,6 +832,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn amend_preserves_pending_history_behind_a_final_parent() -> gix::error::TestResult {
+        let fixture = gix_testtools::scripted_fixture_writable("rebase_edit.sh")?;
+        let repo = open(fixture.path())?;
+        let mut parent = repo
+            .find_commit(repo.rev_parse_single("HEAD~1")?)?
+            .decode()?
+            .into_owned()?;
+        let mut pending = parent.clone();
+        pending
+            .extra_headers
+            .push(("tix-rebase-parent".into(), pending.parents[0].to_string().into()));
+        let pending_commit_id = repo.write_object(&pending)?.detach();
+        parent.parents = [pending_commit_id].into_iter().collect();
+        let parent_commit_id = repo.write_object(&parent)?.detach();
+        let mut tip = repo.head_commit()?.decode()?.into_owned()?;
+        tip.parents = [parent_commit_id].into_iter().collect();
+        let tip_commit_id = repo.write_object(&tip)?.detach();
+        repo.find_reference("refs/heads/main")?
+            .set_target_id(tip_commit_id, "prepare a final checkout above older pending history")?;
+        std::fs::write(fixture.path().join("tip"), b"amended\n")?;
+        git(fixture.path(), &["add", "tip"])?;
+        let graph = super::super::loaded_graph(&repo)?;
+
+        let amended = amend_index(repo, &graph)?
+            .ok_or_raise(|| message("an amend must succeed above the unchanged final parent"))?;
+        let repo = open(fixture.path())?;
+        let commit = repo.find_commit(amended)?.decode()?.into_owned()?;
+        assert_eq!(
+            commit.parents.as_slice(),
+            &[parent_commit_id],
+            "the amend keeps the recorded parent"
+        );
+        assert_ne!(commit.tree, tip.tree, "the staged content reaches the amended commit");
+        assert!(!rebase::is_pending(&commit), "the amended commit is finalized");
+        Ok(())
+    }
+
+    #[test]
     fn amend_rejects_an_unmarked_head_above_pending_ancestry() -> gix_testtools::Result {
         let fixture = gix_testtools::scripted_fixture_writable("rebase_edit.sh")?;
         let repo = open(fixture.path())?;
