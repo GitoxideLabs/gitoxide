@@ -194,7 +194,13 @@ impl Repository {
         } else {
             gix_index::accelerate::Mode::Lazy
         };
-        let mut fsmonitor = super::fsmonitor::refresh(self, index, accelerate_lookup.as_ref(), progress)?;
+        let mut fsmonitor = super::fsmonitor::refresh(
+            self,
+            index,
+            accelerate_lookup.as_ref(),
+            fs_caps.precompose_unicode,
+            progress,
+        )?;
         if collect_untracked_cache && let Some(monitor) = &mut fsmonitor {
             // Rebuild invalidated listings during the walk that establishes the new checkpoint.
             monitor.prepare_untracked_writeback();

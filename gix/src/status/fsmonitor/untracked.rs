@@ -80,7 +80,7 @@ pub(in crate::status) fn can_reuse_tracked_directory_stats(
             cache.directories().len() >= MIN_DIRS_FOR_PARALLEL_VALIDATION
                 && git_dir_flags(index, dirwalk, has_pathspec) == Some(cache.dir_flags())
                 && has_only_root_untracked_files(cache.directories())
-                && supported_names(index, cache)
+                && supported_names(index, cache, dirwalk.precompose_unicode)
         })
 }
 
@@ -127,7 +127,7 @@ impl super::Refresh {
         }
         let monitor = refresh.as_deref().filter(|refresh| refresh.use_untracked);
         let trust_monitor = monitor.is_some();
-        if !trust_monitor && !supported_names(index, cache) {
+        if !trust_monitor && !supported_names(index, cache, dirwalk.precompose_unicode) {
             return Ok(None);
         }
         // Skip listings we cannot reconstruct from the index while preserving Git's cache for writeback.
@@ -138,6 +138,7 @@ impl super::Refresh {
                     || entry
                         .flags
                         .intersects(gix_index::entry::Flags::SKIP_WORKTREE | gix_index::entry::Flags::ASSUME_VALID)
+                    || (monitor.recheck_non_ascii_tracked && !entry.path(index).is_ascii())
                 {
                     cache.for_each_affected_directory(entry.path(index), lookup.is_some(), |position| {
                         valid_listings[position] = false;
@@ -190,13 +191,26 @@ impl super::Refresh {
     }
 }
 
-pub(super) fn supported_names(index: &gix_index::State, cache: &UntrackedCache) -> bool {
-    // shortcut: UNTR does not record filename composition, reuse non-ASCII names once that policy can be validated.
-    index.path_backing().is_ascii()
-        && cache
-            .directories()
-            .iter()
-            .all(|dir| dir.name().is_ascii() && dir.untracked_entries().iter().all(|name| name.is_ascii()))
+fn supported_names(index: &gix_index::State, cache: &UntrackedCache, precompose_unicode: bool) -> bool {
+    // UNTR has no record of the filename composition policy. On Windows, re-read
+    // directories whose tracked leaf names are non-ASCII when using literal paths.
+    (index.path_backing().is_ascii()
+        || (cfg!(windows) && !precompose_unicode && non_ascii_paths_are_regular_entries_in_ascii_directories(index)))
+        && has_ascii_names(cache)
+}
+
+pub(super) fn has_ascii_names(cache: &UntrackedCache) -> bool {
+    cache
+        .directories()
+        .iter()
+        .all(|dir| dir.name().is_ascii() && dir.untracked_entries().iter().all(|name| name.is_ascii()))
+}
+
+pub(super) fn non_ascii_paths_are_regular_entries_in_ascii_directories(index: &gix_index::State) -> bool {
+    index.entries().iter().all(|entry| {
+        let path = entry.path(index);
+        path.is_ascii() || (!entry.mode.is_submodule() && split_path(path).0.is_ascii())
+    })
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -244,6 +258,17 @@ fn listing<'index>(
     } {
         return Ok(None);
     }
+    let directories_with_non_ascii_files: HashSet<_> = if !trust_monitor && !index.path_backing().is_ascii() {
+        index
+            .entries()
+            .iter()
+            .map(|entry| entry.path(index))
+            .filter(|path| !path.is_ascii())
+            .map(|path| split_path(path).0)
+            .collect()
+    } else {
+        HashSet::new()
+    };
     // Parents precede their children in UNTR. An invalid parent may still supply ignore rules to a valid child.
     let dirs = cache.directories();
     let mut needed = vec![false; dirs.len()];
@@ -271,6 +296,7 @@ fn listing<'index>(
                     support_precious,
                     threads,
                     directory_stats,
+                    &directories_with_non_ascii_files,
                 )
         });
     let root_metadata = if fscache && only_root_files && !all_directories_valid && directory_stats.is_none() {
@@ -344,7 +370,10 @@ fn listing<'index>(
             }
             pending.push((child, join(path.as_bstr(), name)));
         }
-        if !valid || dir.check_only() {
+        if !valid
+            || dir.check_only()
+            || (!all_directories_valid && directories_with_non_ascii_files.contains(path.as_bstr()))
+        {
             continue;
         }
         // Use one directory read when there are many unknown types to resolve.
@@ -546,6 +575,7 @@ fn validate_complete_cache(
     support_precious: bool,
     threads: usize,
     directory_stats: Option<&gix_status::DirectoryStats>,
+    directories_with_non_ascii_files: &HashSet<&BStr>,
 ) -> bool {
     let timestamp = index.timestamp();
     let live_lookups = std::sync::atomic::AtomicUsize::default();
@@ -568,24 +598,29 @@ fn validate_complete_cache(
                 });
             actual.is_some_and(|actual| {
                 let cached = normalize_directory_stat(*cached);
-                cached.matches(&actual, options)
+                let stat_matches = cached.matches(&actual, options);
+                if stat_matches && !directories_with_non_ascii_files.contains(path) {
+                    return true;
+                }
+                let can_recheck = stat_matches
                     || (directory_stats.is_some()
                         && !path.is_empty()
                         && cached.ctime == actual.ctime
                         && cached.mtime < actual.mtime
                         && !actual.is_racy(timestamp, options)
-                        && rechecked_listings.fetch_add(1, Ordering::Relaxed) < 8
-                        && disk_path().is_some_and(|disk_path| {
-                            recheck_tracked_listing(&disk_path, path, dir, dirs, index).is_some()
-                                && directory_stat(&disk_path) == Some(actual)
-                                && validate_ignore(
-                                    &disk_path.join(".gitignore"),
-                                    dir.exclude_file_oid(),
-                                    hash,
-                                    support_precious,
-                                )
-                                .is_ok_and(|matches| matches)
-                        }))
+                        && rechecked_listings.fetch_add(1, Ordering::Relaxed) < 8);
+                can_recheck
+                    && disk_path().is_some_and(|disk_path| {
+                        recheck_tracked_listing(&disk_path, path, dir, dirs, index).is_some()
+                            && directory_stat(&disk_path) == Some(actual)
+                            && validate_ignore(
+                                &disk_path.join(".gitignore"),
+                                dir.exclude_file_oid(),
+                                hash,
+                                support_precious,
+                            )
+                            .is_ok_and(|matches| matches)
+                    })
             })
         }) && (dir.exclude_file_oid().is_none()
             || disk_path().is_some_and(|disk_path| {
@@ -667,7 +702,7 @@ fn recheck_tracked_listing(
         let kind = entry.file_type().ok()?;
         let name = entry.file_name().into_string().ok()?;
         let name = name.as_bytes().as_bstr();
-        if !name.is_ascii() || !component(name) || name.eq_ignore_ascii_case(b".git") {
+        if !component(name) || name.eq_ignore_ascii_case(b".git") {
             return None;
         }
         if kind.is_dir() {
