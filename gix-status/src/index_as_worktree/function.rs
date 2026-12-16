@@ -121,13 +121,6 @@ where
     // (modified at or after the last index update) during the index update we then set those
     // entries size to 0 (see below) to ensure they keep showing up as racy and reset the timestamp.
     let timestamp = index.timestamp();
-    let (chunk_size, thread_limit, workers) = gix_parallel::optimize_chunk_size_and_thread_limit(
-        500, // just like git
-        index.entries().len().into(),
-        options.thread_limit,
-        None,
-    );
-
     let range = index
         .prefixed_entries_range(pathspec.common_prefix())
         .unwrap_or(0..index.entries().len());
@@ -136,6 +129,16 @@ where
     let mut num_entries = entries.len();
     let entry_index_offset = range.start;
     let entries = &entries[range];
+    // Small indexes and pathspec ranges are common in submodules. Avoid starting a full
+    // pool for them, retaining Git's target of at least 500 entries per worker.
+    const ENTRIES_PER_WORKER: usize = 500;
+    let worker_limit = gix_parallel::num_threads(options.thread_limit).min((entries.len() / ENTRIES_PER_WORKER).max(1));
+    let (chunk_size, thread_limit, workers) = gix_parallel::optimize_chunk_size_and_thread_limit(
+        ENTRIES_PER_WORKER,
+        entries.len().into(),
+        Some(worker_limit),
+        None,
+    );
     let chunk_size =
         if cfg!(windows) && options.fscache && fsmonitor.is_none() && directory_stats.is_some() && workers > 1 {
             // The directory walk waits for these stats. Keep neighboring paths together so a worker
