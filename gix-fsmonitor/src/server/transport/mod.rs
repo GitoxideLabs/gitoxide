@@ -9,5 +9,3 @@ mod windows_security;
 
 #[cfg(windows)]
 pub(super) use windows::{Listener, Wake, connect};
-#[cfg(all(windows, feature = "async-tokio"))]
-pub(super) use windows_security::create_async_pipe;

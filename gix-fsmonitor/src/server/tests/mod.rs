@@ -90,7 +90,7 @@ fn idle_maintenance_preserves_history_until_loss_is_reported() -> gix_error::Tes
         "native failures schedule recovery with the configured retry interval"
     );
     assert!(
-        monitor.response(token, later).ends_with(b"\0/\0"),
+        monitor.response(token, later, None).ends_with(b"\0/\0"),
         "native failure still requires full verification"
     );
     Ok(())

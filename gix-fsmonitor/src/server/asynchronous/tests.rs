@@ -227,7 +227,7 @@ async fn async_responses_use_the_shared_loss_generation_and_deadline_rules() -> 
         };
         let mut monitor = Monitor::new(layout, source, Default::default()).await?;
         let now = Instant::now();
-        let baseline = monitor.response(b"", now).await;
+        let baseline = monitor.response(b"", now, None).await;
         assert!(baseline.ends_with(b"\0/\0"), "a new client needs a full scan");
         assert_eq!(monitor.watcher.fence_attempts, 0, "a full scan needs no delivery fence");
         let previous = baseline
@@ -246,7 +246,7 @@ async fn async_responses_use_the_shared_loss_generation_and_deadline_rules() -> 
             sequence: 42,
             more: false,
         });
-        let response = monitor.response(previous, now).await;
+        let response = monitor.response(previous, now, None).await;
         if loss.is_none()
             && fence
                 == Ok(Fence {
@@ -279,7 +279,7 @@ async fn async_responses_use_the_shared_loss_generation_and_deadline_rules() -> 
             );
             for _ in 0..5 {
                 assert_eq!(
-                    monitor.response(previous, now).await,
+                    monitor.response(previous, now, None).await,
                     response,
                     "queued clients with invalidated tokens receive the current full-scan baseline"
                 );
@@ -292,7 +292,7 @@ async fn async_responses_use_the_shared_loss_generation_and_deadline_rules() -> 
                 generation: 7,
                 sequence: 42,
             });
-            let next = monitor.response(full_scan_token, now).await;
+            let next = monitor.response(full_scan_token, now, None).await;
             assert!(
                 !next.ends_with(b"\0/\0"),
                 "the next query can certify incremental delivery within the recovery interval"
@@ -336,7 +336,7 @@ async fn full_scan_tokens_require_verified_coverage() -> gix_error::TestResult {
     let options = Options::default();
     let mut monitor = Monitor::new(layout, source, options).await?;
     let now = Instant::now();
-    let baseline = monitor.response(b"", now).await;
+    let baseline = monitor.response(b"", now, None).await;
     let previous = baseline.strip_suffix(b"\0/\0").expect("a new client needs a full scan");
 
     for error in [
@@ -345,7 +345,7 @@ async fn full_scan_tokens_require_verified_coverage() -> gix_error::TestResult {
         SynchronizeError::CoverageLost,
     ] {
         monitor.watcher.coverage = Err(error);
-        let response = monitor.response(b"foreign", now).await;
+        let response = monitor.response(b"foreign", now, None).await;
         let token = response
             .strip_suffix(b"\0/\0")
             .expect("coverage failure requires a full scan");
@@ -362,7 +362,7 @@ async fn full_scan_tokens_require_verified_coverage() -> gix_error::TestResult {
     assert!(monitor.retry.is_some(), "reported loss schedules watch repair");
 
     monitor.watcher.coverage = Ok(());
-    let recovered = monitor.response(b"foreign", now + options.retry_interval).await;
+    let recovered = monitor.response(b"foreign", now + options.retry_interval, None).await;
     let token = recovered
         .strip_suffix(b"\0/\0")
         .expect("recovery starts with a full scan");
@@ -377,14 +377,14 @@ async fn full_scan_tokens_require_verified_coverage() -> gix_error::TestResult {
         sequence: 42,
     });
     assert_eq!(
-        monitor.response(token, now + options.retry_interval).await,
+        monitor.response(token, now + options.retry_interval, None).await,
         [token, b"\0"].concat(),
         "the first baseline after repair is reusable on the next query"
     );
 
     monitor.watcher.fence = Err(SynchronizeError::TimedOut);
     monitor.watcher.coverage = Err(SynchronizeError::TimedOut);
-    let fallback = monitor.response(token, now + options.retry_interval).await;
+    let fallback = monitor.response(token, now + options.retry_interval, None).await;
     let token = fallback
         .strip_suffix(b"\0/\0")
         .expect("a timed-out fence needs a full scan");
