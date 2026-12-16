@@ -33,7 +33,7 @@ tempfile = "3.26.0"
 futures-lite = "2.6.1"
 
 [target.'cfg(not(any(target_os = "macos", target_os = "linux", windows)))'.dependencies]
-notify = "8.2.0"
+notify = "9.0.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 inotify = { version = "0.11.5", default-features = false }
