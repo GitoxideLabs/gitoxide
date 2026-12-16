@@ -510,6 +510,22 @@ fn curl_proxy_authorization_headers(
         .collect())
 }
 
+/// The tests of proxy auth methods missing from `libcurl` need it to lack NTLM and SPNEGO to catch all their
+/// regressions. The QA entry that builds the bundled `libcurl` sets `GIX_TEST_EXPECT_CURL_WITHOUT_NTLM_AND_SPNEGO`,
+/// so if a build change adds either method, these tests fail instead of silently checking less.
+#[cfg(feature = "http-client-curl")]
+fn check_expected_curl_proxy_auth_methods() {
+    if std::env::var_os("GIX_TEST_EXPECT_CURL_WITHOUT_NTLM_AND_SPNEGO").is_some() {
+        let version = curl::Version::get();
+        assert!(
+            !version.feature_ntlm() && !version.feature_spnego(),
+            "`libcurl` must lack NTLM and SPNEGO: ntlm={}, spnego={}",
+            version.feature_ntlm(),
+            version.feature_spnego()
+        );
+    }
+}
+
 /// Keep direct requests working when `libcurl` rejects the configured
 /// proxy auth method. Avoid a Basic fallback because it could send a
 /// password using a method the user did not select.
@@ -518,6 +534,7 @@ fn curl_proxy_authorization_headers(
 fn curl_proxy_auth_method_missing_from_libcurl_is_tolerated() -> gix_testtools::TestResult {
     use http::options::ProxyAuthMethod;
 
+    check_expected_curl_proxy_auth_methods();
     if gix_testtools::run_in_isolated_process()? {
         return Ok(());
     }
@@ -550,6 +567,7 @@ fn curl_unavailable_http_proxy_auth_does_not_update_credentials() -> gix_testtoo
 
     use gix_credentials::{helper::Action, protocol::Context};
 
+    check_expected_curl_proxy_auth_methods();
     if curl::Version::get().feature_ntlm() || gix_testtools::run_in_isolated_process()? {
         return Ok(());
     }

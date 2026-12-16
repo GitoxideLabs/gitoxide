@@ -185,7 +185,9 @@ checks = [
 ]
 tests = [
     { args = ["--features", "http-client-curl"] },
-    { args = ["--features", "http-client-curl,http-client-insecure-credentials", "--test", "blocking-transport-http-only"] },
+    # Some curl proxy auth tests need a `libcurl` lacking NTLM and SPNEGO to catch all their regressions.
+    # The bundled one does, so build it on every platform and have the tests check that it still does.
+    { args = ["--features", "http-client-curl,http-client-insecure-credentials,curl/static-curl", "--test", "blocking-transport-http-only"], env = { GIX_TEST_EXPECT_CURL_WITHOUT_NTLM_AND_SPNEGO = "1" } },
     { args = ["--features", "http-client-curl-rust-tls", "--test", "blocking-transport-http-curl-rust-tls"] },
     { args = ["--features", "http-client-reqwest"] },
     { args = ["--no-default-features", "--features", "blocking-client,http-client-reqwest,http-client-insecure-credentials", "--test", "blocking-transport"] },
