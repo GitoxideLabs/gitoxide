@@ -32,7 +32,7 @@ pub(crate) fn from_bytes(mut input: &[u8], dispatch: &mut dyn FnMut(Event)) -> R
         let before = input;
         if let Ok(comment) = comment(backing, &mut input) {
             dispatch(Event::Comment(comment));
-        } else if let Ok(whitespace) = take_spaces1(&mut input) {
+        } else if let Ok(whitespace) = take_git_whitespace1(&mut input) {
             dispatch(Event::Whitespace(Span::new(backing, whitespace)));
         } else if let Ok(newline) = take_newlines1(&mut input) {
             dispatch(Event::Newline(Span::new(backing, newline)));
@@ -113,7 +113,7 @@ fn section(backing: &[u8], i: &mut &[u8], node: &mut ParseNode, dispatch: &mut d
     loop {
         let before = *i;
 
-        if let Ok(v) = take_spaces1(i) {
+        if let Ok(v) = take_git_whitespace1(i) {
             dispatch(Event::Whitespace(Span::new(backing, v)));
         }
         if let Ok(v) = take_newlines1(i) {
@@ -413,6 +413,9 @@ fn value(backing: &[u8], i: &mut &[u8], dispatch: &mut dyn FnMut(Event)) -> Pars
 }
 
 /// Parse one or more Git whitespace bytes without consuming LF or CRLF line endings.
+///
+/// Unlike [`take_spaces1()`], this accepts a carriage return that isn't part of a line ending, which Git skips
+/// between lines, after section headers and around values, but not between a key and its `=`.
 fn take_git_whitespace1<'i>(i: &mut &'i [u8]) -> ParseResult<&'i BStr> {
     let input = *i;
     let mut remaining = input;
