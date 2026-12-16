@@ -3,6 +3,7 @@ use std::{io, path::Path};
 use gix::{
     Result,
     bstr::{BStr, BString, ByteSlice},
+    dir::walk::{EmissionMode, IgnoredDirectories},
     error::{ResultExt, bail, message, unsupported},
     status::{
         self, index_worktree,
@@ -92,26 +93,27 @@ pub fn show(
     }
     let mut iter = status
         .index_worktree_options_mut(|opts| {
-            if let Some((opts, ignored)) = opts.dirwalk_options.as_mut().zip(ignored) {
-                opts.set_skip_ignored_directory_checks(skip_ignored_directory_checks);
-                opts.set_emit_ignored(Some(match ignored {
-                    Ignored::Collapsed => gix::dir::walk::EmissionMode::CollapseDirectory,
-                    Ignored::Matching => gix::dir::walk::EmissionMode::Matching,
-                }));
-            }
             opts.rewrites = index_worktree_renames.map(|percentage| gix::diff::Rewrites {
                 copies: None,
                 percentage: Some(percentage),
                 limit: 0,
                 track_empty: false,
             });
-            if opts.rewrites.is_some() {
-                opts.dirwalk_options.iter_mut().for_each(|opts| {
-                    opts.set_emit_untracked(gix::dir::walk::EmissionMode::Matching);
-                    if ignored.is_some() {
-                        opts.set_emit_ignored(Some(gix::dir::walk::EmissionMode::Matching));
-                    }
-                });
+            if let Some(dirwalk) = opts.dirwalk_options.as_mut() {
+                if opts.rewrites.is_some() {
+                    dirwalk.set_emit_untracked(EmissionMode::Matching);
+                }
+                if let Some(ignored) = ignored {
+                    let emission = match ignored {
+                        Ignored::Collapsed if opts.rewrites.is_none() => EmissionMode::CollapseDirectory,
+                        Ignored::Collapsed | Ignored::Matching => EmissionMode::Matching,
+                    };
+                    dirwalk
+                        .set_ignored_directories(IgnoredDirectories::Inspect {
+                            check_empty: emission == EmissionMode::CollapseDirectory && !skip_ignored_directory_checks,
+                        })
+                        .set_emit_ignored(Some(emission));
+                }
             }
             opts.thread_limit = thread_limit.or(opts.thread_limit);
             opts.sorting = Some(gix::status::plumbing::index_as_worktree_with_renames::Sorting::ByPathCaseSensitive);
