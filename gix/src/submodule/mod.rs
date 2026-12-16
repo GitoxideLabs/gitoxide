@@ -664,12 +664,15 @@ pub mod status {
             if !self.state.worktree_checkout {
                 return Ok(self);
             }
-            let platform =
-                adjust_options(repo.status(gix_utils::progress::Discard)?).index_worktree_options_mut(|opts| {
-                    if ignore == config::Ignore::Untracked {
-                        opts.dirwalk_options = None;
-                    }
-                });
+            let platform = adjust_options(
+                repo.status(gix_utils::progress::Discard)?
+                    .skip_tree_index_if_unchanged(true),
+            )
+            .index_worktree_options_mut(|opts| {
+                if ignore == config::Ignore::Untracked {
+                    opts.dirwalk_options = None;
+                }
+            });
             #[cfg(feature = "status-monitor")]
             if let Some(should_interrupt) = should_interrupt {
                 // Fully collect even when `check_dirty` is `true`: dropping the iterator early
