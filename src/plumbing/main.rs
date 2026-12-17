@@ -142,19 +142,28 @@ pub fn main() -> Result<()> {
                 untracked,
                 pool,
                 additional_repos,
+                worktrees,
             }) = subcommand
             {
                 use core::repository::watch::PoolMode;
 
+                if should_interrupt() {
+                    return Ok(());
+                }
                 let out = std::io::stdout().lock();
                 let color = status_color();
+                let repo = repository(Mode::Lenient)?;
+                let thread_pool = repo.status_thread_pool(thread_limit, Some(std::time::Duration::from_secs(5)))?;
                 return core::repository::watch::status(
+                    repo,
                     || repository(Mode::Lenient),
                     &additional_repos,
                     core::repository::watch::StatusOptions {
-                        thread_limit,
+                        worktrees,
+                        thread_pool: &thread_pool,
                         poll_interval: options.poll_interval,
                         retry_interval: options.retry_interval,
+                        color,
                         pool: match pool {
                             watch::Pool::None => PoolMode::None,
                             watch::Pool::PerRepository => PoolMode::PerRepository,
@@ -165,7 +174,6 @@ pub fn main() -> Result<()> {
                     },
                     out,
                     std::io::stderr().lock(),
-                    color,
                     should_interrupt,
                 );
             }
@@ -411,7 +419,7 @@ pub fn main() -> Result<()> {
             index_worktree_renames,
         }) => {
             use crate::plumbing::options::status::{Format, Submodules, Untracked};
-            let options = core::repository::status::Options {
+            let mut options = core::repository::status::Options {
                 skip_ignored_directory_checks,
                 stdout_is_terminal: std::io::stdout().is_terminal(),
                 format: match status_format.unwrap_or(if nul { Format::PorcelainV2 } else { Format::Pretty }) {
@@ -435,7 +443,7 @@ pub fn main() -> Result<()> {
                 statistics,
                 color: status_color(),
                 ahead_behind,
-                thread_limit,
+                thread_pool: None,
                 allow_write: !no_write,
                 index_worktree_renames: index_worktree_renames.map(|percentage| percentage.unwrap_or(0.5)),
                 submodules: submodules.map(|submodules| match submodules {
@@ -446,6 +454,10 @@ pub fn main() -> Result<()> {
                 }),
             };
             if monitor {
+                options.thread_pool = Some(
+                    repository(Mode::Lenient)?
+                        .status_thread_pool(thread_limit, Some(std::time::Duration::from_secs(5)))?,
+                );
                 let out = std::io::stdout();
                 core::repository::status::monitor(
                     || repository(Mode::Lenient),
@@ -457,7 +469,9 @@ pub fn main() -> Result<()> {
                 )
             } else {
                 prepare_and_run("status", verbose, None, move |progress, out, err| {
-                    core::repository::status::show(repository(Mode::Lenient)?, pathspec, out, err, progress, options)
+                    let repo = repository(Mode::Lenient)?;
+                    options.thread_pool = Some(repo.status_thread_pool(thread_limit, None)?);
+                    core::repository::status::show(repo, pathspec, out, err, progress, options)
                 })
             }
         }
@@ -1694,8 +1708,17 @@ mod tests {
         };
         use watch::Subcommand::Status;
         assert!(
-            matches!(platform.cmd, Some(Status { interactive: false, pool: watch::Pool::PerRepository, additional_repos, untracked: None }) if additional_repos.is_empty()),
-            "status uses one pool per repository by default"
+            matches!(
+                platform.cmd,
+                Some(Status {
+                    interactive: false,
+                    untracked: None,
+                    pool: watch::Pool::PerRepository,
+                    worktrees: None,
+                    additional_repos,
+                }) if additional_repos.is_empty()
+            ),
+            "status watches the selected repository using the default watch pool and checkout concurrency"
         );
         assert_eq!(platform.poll_ms, 250, "the default idle wait stays at 250 ms");
         for (value, expected) in [
@@ -1711,6 +1734,8 @@ mod tests {
                 "--untracked=normal",
                 "../one",
                 "../two",
+                "--worktrees",
+                "2",
                 "--retry-ms",
                 "20",
                 "--pool",
@@ -1721,15 +1746,28 @@ mod tests {
                 panic!("watch status selects the repository monitor")
             };
             assert!(
-                matches!(custom.cmd, Some(Status { interactive: true, pool, additional_repos, untracked: Some(Some(Untracked::Normal)) })
-                    if pool == expected && additional_repos == [PathBuf::from("../one"), PathBuf::from("../two")]),
-                "interactive status accepts collapsed untracked directories and multiple repository paths with --pool {value}"
+                matches!(
+                    custom.cmd,
+                    Some(Status {
+                        interactive: true,
+                        untracked: Some(Some(Untracked::Normal)),
+                        pool,
+                        worktrees: Some(limit),
+                        additional_repos,
+                    }) if pool == expected && limit.get() == 2
+                        && additional_repos == [PathBuf::from("../one"), PathBuf::from("../two")]
+                ),
+                "interactive status accepts collapsed untracked directories, multiple repositories and a worktree limit with --pool {value}"
             );
             assert_eq!(
                 custom.retry_ms, 20,
                 "pool selection leaves the retry interval available"
             );
         }
+        assert!(
+            Args::try_parse_from(["gix", "watch", "status", "--worktrees", "0"]).is_err(),
+            "a worktree limit must allow a checkout to run"
+        );
         for args in [
             vec!["gix", "watch", "status", "--poll-ms", "800"],
             vec!["gix", "watch", "--poll-ms", "800"],

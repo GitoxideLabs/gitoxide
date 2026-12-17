@@ -75,6 +75,31 @@ impl Default for Submodule {
 
 /// Status
 impl Repository {
+    /// Prepare a pool to share across status calls. Its workers start when work is submitted,
+    /// after loading the index for a standalone status call. An explicit `threads` overrides trusted
+    /// `gitoxide.core.ioThreads`. Zero selects all logical cores. By default use four on
+    /// macOS to limit metadata contention, and all logical cores elsewhere.
+    ///
+    /// Set `idle_timeout` to let idle workers exit and restart on demand, or use
+    /// `None` to keep them until the last pool handle is dropped.
+    pub fn status_thread_pool(
+        &self,
+        threads: Option<usize>,
+        idle_timeout: Option<std::time::Duration>,
+    ) -> Result<gix_parallel::ThreadPool> {
+        use crate::config::cache::util::ApplyLeniency;
+        use gix_error::{ResultExt, message};
+        let key = &config::tree::gitoxide::Core::IO_THREADS;
+        let threads = match threads {
+            Some(n) => n,
+            None => key
+                .try_into_usize(self.config.resolved.integer_filter(key, self.filter_config_section()))
+                .with_leniency(self.config.lenient_config)?
+                .unwrap_or(if cfg!(target_os = "macos") { 4 } else { 0 }),
+        };
+        gix_parallel::ThreadPool::new(threads, idle_timeout).or_raise(|| message("Could not prepare status workers"))
+    }
+
     /// Obtain a platform for configuring iterators for traversing git repository status information.
     ///
     /// Like `git status`, loading the default index for status decodes it without verifying its trailing checksum.
@@ -123,16 +148,16 @@ impl Repository {
     /// Pass `progress` to receive progress information on file modifications on this repository.
     /// Use [`progress::Discard`](crate::progress::Discard) to discard all progress information.
     ///
+    /// Pass a clone of the same [`Self::status_thread_pool()`] to share workers across
+    /// checkouts, the tracked scan, directory walk, staged comparison and submodules.
+    /// With `None` the scans run on the calling thread. Index decoding uses
+    /// `index.threads` independently of the pool.
+    ///
     /// ### Deviation
     /// On Unix and Windows, an unset `core.fsmonitor` lets status query an already-running daemon in
     /// a fully trusted repository when its socket or named pipe is owned by the current user. If the
     /// query fails, status checks tracked files directly. `core.fsmonitor=true` enables native on-demand startup.
-    ///
-    ///
-    /// Whereas Git runs the index-modified check before the directory walk to set entries
-    /// as up-to-date to (potentially) safe some disk-access, we run both in parallel which
-    /// ultimately is much faster.
-    pub fn status<P>(&self, progress: P) -> Result<Platform<'_, P>>
+    pub fn status<P>(&self, progress: P, thread_pool: Option<gix_parallel::ThreadPool>) -> Result<Platform<'_, P>>
     where
         P: gix_utils::progress::Progress + 'static,
     {
@@ -147,6 +172,7 @@ impl Repository {
             tree_index_renames: Default::default(),
             skip_dirwalk: false,
             index_worktree_options: index_worktree::Options {
+                thread_pool,
                 dirwalk_options: Some(self.dirwalk_options()?),
                 ..Default::default()
             },
@@ -223,7 +249,7 @@ mod is_dirty {
                 }
             }
             let iter = repo
-                .status(gix_utils::progress::Discard)?
+                .status(gix_utils::progress::Discard, Some(repo.status_thread_pool(None, None)?))?
                 .index_worktree_rewrites(None)
                 .index_worktree_submodules(crate::status::Submodule::AsConfigured { check_dirty: true })
                 .index_worktree_options_mut(|opts| {

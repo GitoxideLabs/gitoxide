@@ -42,7 +42,7 @@ fn on_nested_symlink() -> gix_testtools::TestResult {
         repo.current_dir().join("../../m1").canonicalize()?
     );
 
-    for item in repo.status(gix::progress::Discard)?.into_iter(None)? {
+    for item in repo.status(gix::progress::Discard, None)?.into_iter(None)? {
         assert!(
             item.is_ok(),
             "{item:?}: if there was no worktree, the changed submodule changed would fail the status computation"
