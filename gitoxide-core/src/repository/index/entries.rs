@@ -53,6 +53,8 @@ pub(crate) mod function {
         let mut all_attrs = statistics.then(BTreeSet::new);
 
         #[cfg(feature = "serde")]
+        let mut json_needs_separator = false;
+        #[cfg(feature = "serde")]
         if let OutputFormat::Json = format {
             out.write_all(b"[\n").or_error()?;
         }
@@ -66,11 +68,16 @@ pub(crate) mod function {
             simple,
             "".into(),
             recurse_submodules,
+            #[cfg(feature = "serde")]
+            &mut json_needs_separator,
             &mut out,
         )?;
 
         #[cfg(feature = "serde")]
         if format == OutputFormat::Json {
+            if json_needs_separator {
+                out.write_all(b"\n").or_error()?;
+            }
             out.write_all(b"]\n").or_error()?;
             out.flush().or_error()?;
             if statistics {
@@ -100,6 +107,7 @@ pub(crate) mod function {
         simple: bool,
         prefix: &BStr,
         recurse_submodules: bool,
+        #[cfg(feature = "serde")] json_needs_separator: &mut bool,
         out: &mut impl std::io::Write,
     ) -> Result<Statistics> {
         let _span = gix::trace::coarse!("print_entries()", git_dir = ?repo.git_dir());
@@ -126,11 +134,10 @@ pub(crate) mod function {
         };
         if let Some(entries) = index.prefixed_entries(pathspec.common_prefix()) {
             stats.entries_after_prune = entries.len();
-            let mut entries = entries.iter().peekable();
             let mut path = prefix.to_owned();
             let prefix_len = path.len();
             let mut buf = Vec::new();
-            while let Some(entry) = entries.next() {
+            for entry in entries {
                 let mut resolved_attributes = false;
                 let attrs = cache
                     .as_mut()
@@ -212,6 +219,8 @@ pub(crate) mod function {
                         simple,
                         prefix.as_ref(),
                         recurse_submodules,
+                        #[cfg(feature = "serde")]
+                        json_needs_separator,
                         out,
                     )?;
                     stats.submodule.push((sm_path.into_owned(), sm_stats));
@@ -234,7 +243,7 @@ pub(crate) mod function {
                             .or_error()?;
                         }
                         #[cfg(feature = "serde")]
-                        OutputFormat::Json => to_json(out, &index, entry, attrs, entries.peek().is_none(), prefix)?,
+                        OutputFormat::Json => to_json(out, &index, entry, attrs, json_needs_separator, prefix)?,
                     }
                 }
             }
@@ -329,7 +338,7 @@ pub(crate) mod function {
         index: &gix::index::File,
         entry: &gix::index::Entry,
         attrs: Option<Attrs>,
-        is_last: bool,
+        needs_separator: &mut bool,
         prefix: &BStr,
     ) -> Result<()> {
         use gix::bstr::ByteSlice;
@@ -343,6 +352,9 @@ pub(crate) mod function {
             meta: Option<Attrs>,
         }
 
+        if *needs_separator {
+            out.write_all(b",\n").or_error()?;
+        }
         serde_json::to_writer(
             &mut *out,
             &Entry {
@@ -362,11 +374,7 @@ pub(crate) mod function {
         )
         .or_error()?;
 
-        if is_last {
-            out.write_all(b"\n").or_error()?;
-        } else {
-            out.write_all(b",\n").or_error()?;
-        }
+        *needs_separator = true;
         Ok(())
     }
 
