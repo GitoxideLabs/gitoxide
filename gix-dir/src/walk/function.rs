@@ -27,6 +27,7 @@ use crate::{
 /// Returns `(outcome, traversal_root)`, with the `traversal_root` actually being used for the traversal,
 /// useful to transform the paths returned for the user. It starts with `worktree_root`, but it can resolve
 /// outside of it when [`Options::junctions`] allows following junctions.
+/// A pathspec-derived root that crosses a symlink returns an empty walk with `worktree_root` as the root.
 ///
 /// Directory-open and iteration errors abort walks configured with [`Options::for_deletion`].
 /// Other walks pass listing and entry access failures to [`Delegate::visit_error`]. If it continues,
@@ -73,8 +74,19 @@ pub fn walk(
             None => worktree_root.to_owned(),
         },
     };
+    let Some((current, worktree_root_relative)) = validate_traversal_root(
+        worktree_root,
+        &root,
+        options.junctions,
+        ctx.explicit_traversal_root.is_none(),
+    )?
+    else {
+        if delegate.should_interrupt() {
+            bail!(cancelled("Interrupted"));
+        }
+        return Ok((Outcome::default(), worktree_root.to_owned()));
+    };
     let _span = gix_trace::coarse!("walk", root = ?root, worktree_root = ?worktree_root, options = ?options);
-    let (current, worktree_root_relative) = assure_no_symlink_in_root(worktree_root, &root, options.junctions)?;
     let resolved_worktree_root = options
         .for_deletion
         .map(|_| {
@@ -199,11 +211,14 @@ pub fn walk(
 /// Note that we only check symlinks on the way from `worktree_root` to `root`,
 /// so `worktree_root` may go through a symlink.
 /// Returns the traversal root and its normalized worktree-relative path.
-fn assure_no_symlink_in_root<'root>(
+/// `inferred` means the walk chose `root` instead of receiving an explicit traversal root.
+/// If `root` crosses a symlink, returns `None` when `inferred` is true and an error otherwise.
+fn validate_traversal_root<'root>(
     worktree_root: &Path,
     root: &'root Path,
     junctions: Junctions,
-) -> Result<(PathBuf, Cow<'root, Path>)> {
+    inferred: bool,
+) -> Result<Option<(PathBuf, Cow<'root, Path>)>> {
     let mut current = worktree_root.to_owned();
     let worktree_relative = root
         .strip_prefix(worktree_root)
@@ -217,10 +232,13 @@ fn assure_no_symlink_in_root<'root>(
             .is_symlink(&current)
             .or_raise(|| message("Could not obtain symlink metadata").with("path", current.as_path()))?;
         if is_symlink {
+            if inferred {
+                return Ok(None);
+            }
             bail!(validation("A symlink was found in the traversal root").with("path", current.as_path()));
         }
     }
-    Ok((current, worktree_relative))
+    Ok(Some((current, worktree_relative)))
 }
 
 pub(super) fn can_recurse(

@@ -43,6 +43,15 @@ EOF
 
 ln -s excluded-symlinks-to-dir worktree-root-is-symlink
 
+git init -q inferred-traversal-root
+(cd inferred-traversal-root
+  mkdir -p target/child
+  touch target/child/untracked
+  ln -s target link
+  git clean -nd -- link/ >.git/clean-link
+  git clean -nd -- link/child/ >.git/clean-child
+)
+
 git init -q module
 (cd module
   touch this
