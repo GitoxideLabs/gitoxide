@@ -155,7 +155,7 @@ impl Target<'_> {
                         .or_raise(|| message("Could not prepare the linked worktree directory walk"))?;
                     let status = validation.add_child("status");
                     let mut iter = linked_repo
-                        .status(status)
+                        .status(status, Some(linked_repo.status_thread_pool(None, None)?))
                         .or_raise(|| message("Could not prepare status for the linked worktree"))?
                         .index_worktree_options_mut(|opts| {
                             // Restore the walk even if status.showUntrackedFiles=no disabled it.

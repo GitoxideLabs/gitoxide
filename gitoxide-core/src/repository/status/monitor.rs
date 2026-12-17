@@ -41,7 +41,10 @@ pub fn monitor(
             "Monitored status does not support ignored files or scan statistics"
         ));
     }
-    let mut project = open()?.monitor(Default::default())?;
+    let mut project = open()?.monitor(gix::notify::Options {
+        thread_pool: options.thread_pool.clone(),
+        ..Default::default()
+    })?;
     if project.layout().worktree.is_none() {
         bail!(unsupported("Monitored status requires a working tree"));
     }
@@ -190,7 +193,6 @@ impl Options {
             untracked_files,
             submodules: self.submodules(),
             worktree_rewrites: self.rewrites(),
-            thread_limit: self.thread_limit,
             ..Default::default()
         }
     }

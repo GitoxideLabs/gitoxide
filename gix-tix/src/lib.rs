@@ -192,19 +192,13 @@ fn worktree_watcher_needed(repository_is_bare: bool, mode: Option<ChangesMode>) 
 struct FilesystemMonitor {
     repository: gix::notify::RepositoryMonitor,
     status: Option<gix::status::WorktreeStatusHandle>,
-    status_options: gix::status::monitor::Options,
 }
 
 impl FilesystemMonitor {
-    fn new(
-        repo: &gix::Repository,
-        notifications: gix::notify::Options,
-        status_options: gix::status::monitor::Options,
-    ) -> Result<Self> {
+    fn new(repo: &gix::Repository, notifications: gix::notify::Options) -> Result<Self> {
         Ok(Self {
             repository: repo.monitor(notifications)?,
             status: None,
-            status_options,
         })
     }
 
@@ -228,7 +222,7 @@ impl FilesystemMonitor {
             Some(status) => status,
             None => self
                 .status
-                .insert(self.repository.worktree_status(repo, self.status_options)?),
+                .insert(self.repository.worktree_status(repo, Default::default())?),
         };
         if full {
             status.invalidate();
@@ -258,11 +252,10 @@ fn sync_worktree_monitor(
         worktree_coverage: enabled.then(|| current.repository.options().worktree_coverage.unwrap_or_default()),
         ..current.repository.options().clone()
     };
-    let status_options = current.status_options;
     let repository = open().or_raise(|| message("could not reopen repository for filesystem monitoring"))?;
     drop(monitor.take());
     *monitor = Some(
-        FilesystemMonitor::new(&repository, notifications, status_options)
+        FilesystemMonitor::new(&repository, notifications)
             .or_raise(|| message("could not create replacement filesystem monitor"))?,
     );
     Ok(())
@@ -1229,11 +1222,7 @@ fn event_loop(
             gix::notify::Options {
                 worktree_coverage: worktree_watcher_needed(view_repository.workdir().is_none(), app.changes_mode)
                     .then_some(Default::default()),
-                ..Default::default()
-            },
-            gix::status::monitor::Options {
-                // Match `gix status`: concurrent metadata checks scale poorly on macOS.
-                thread_limit: cfg!(target_os = "macos").then_some(3),
+                thread_pool: Some(view_repository.status_thread_pool(None, None)?),
                 ..Default::default()
             },
         )?;
@@ -8269,7 +8258,7 @@ fn load_worktree_changes_without_lines(
     untracked: gix::status::UntrackedFiles,
 ) -> Result<Changes> {
     let items = repository
-        .status(gix::progress::Discard)?
+        .status(gix::progress::Discard, Some(repository.status_thread_pool(None, None)?))?
         .untracked_files(untracked)
         .index_worktree_options_mut(|options| {
             options.sorting = Some(gix::status::plumbing::index_as_worktree_with_renames::Sorting::ByPathCaseSensitive);
@@ -8324,7 +8313,7 @@ fn add_worktree_line_counts(mut out: Changes, line_diff_pool: &mut LineDiffPool)
 
 fn load_worktree_changes(repository: &gix::Repository, line_diff_pool: &mut LineDiffPool) -> Result<Changes> {
     let status = repository
-        .status(gix::progress::Discard)
+        .status(gix::progress::Discard, Some(repository.status_thread_pool(None, None)?))
         .or_raise(|| message("could not initialize worktree status"))?
         .untracked_files(gix::status::UntrackedFiles::Collapsed)
         .index_worktree_options_mut(|options| {
@@ -14185,7 +14174,7 @@ added
         gix_testtools::git(root, "-c protocol.file.allow=always submodule add -q ./ child")?;
         gix_testtools::git(root, "commit -qm 'record submodule' -- .gitmodules child")?;
         let repo = test_repository::open(root)?;
-        let mut monitor = FilesystemMonitor::new(&repo, Default::default(), Default::default())?;
+        let mut monitor = FilesystemMonitor::new(&repo, Default::default())?;
         let startup = monitor.service(Instant::now(), || Ok(repo.clone()));
         assert!(startup.errors.is_empty(), "project watches start: {:?}", startup.errors);
         let mut pool = LineDiffPool::new(root, false, 1);
@@ -14265,16 +14254,10 @@ added
                 metadata_debounce: Duration::from_millis(42),
                 max_latency: Duration::from_millis(84),
                 retry_interval: Duration::from_secs(2),
+                thread_pool: Some(gix::parallel::ThreadPool::new(2, None)?),
                 ..Default::default()
             };
-            let initial = FilesystemMonitor::new(
-                &test_repository::open(&fixture)?,
-                options,
-                gix::status::monitor::Options {
-                    thread_limit: Some(2),
-                    ..Default::default()
-                },
-            )?;
+            let initial = FilesystemMonitor::new(&test_repository::open(&fixture)?, options)?;
             let options = initial.repository.options().clone();
             let mut monitor = Some(initial);
             sync_worktree_monitor(&mut monitor, true, false, || {
@@ -14302,13 +14285,9 @@ added
                     .repository
                     .options();
                 assert_eq!(
-                    monitor
-                        .as_ref()
-                        .expect("monitoring was restored")
-                        .status_options
-                        .thread_limit,
+                    actual.thread_pool.as_ref().map(gix::parallel::ThreadPool::size),
                     Some(2),
-                    "coverage transitions preserve the tracked-worker limit"
+                    "coverage transitions preserve the shared worker budget"
                 );
                 assert_eq!(
                     actual.worktree_coverage,
@@ -14348,11 +14327,7 @@ added
     #[test]
     fn worktree_monitor_keeps_coverage_when_reopening_fails() -> gix_error::TestResult {
         let fixture = gix_testtools::scripted_fixture_read_only("history.sh")?;
-        let initial = FilesystemMonitor::new(
-            &test_repository::open(&fixture)?,
-            Default::default(),
-            Default::default(),
-        )?;
+        let initial = FilesystemMonitor::new(&test_repository::open(&fixture)?, Default::default())?;
         let layout = initial.repository.layout().clone();
         let mut monitor = Some(initial);
         let err = sync_worktree_monitor(&mut monitor, false, false, || bail!(message("repository unavailable")))
@@ -14395,7 +14370,6 @@ added
         let mut monitor = Some(FilesystemMonitor::new(
             &test_repository::open(&fixture)?,
             Default::default(),
-            Default::default(),
         )?);
         // Isolated opens cannot expand '~': dependency discovery fails only when constructing the monitor.
         let repository = test_repository::open_with(&fixture, ["core.excludesFile=~/ignore"])?;
@@ -14423,7 +14397,6 @@ added
                     worktree_coverage,
                     ..Default::default()
                 },
-                Default::default(),
             )?);
             let mut recovered = test_repository::open_with(repository.common_dir(), ["core.bare=true"])?;
             recovered.set_workdir(None)?;
@@ -14478,7 +14451,7 @@ added
     fn hidden_status_and_presentation_retries_preserve_monitor_service_deadlines() -> gix_testtools::Result {
         let fixture = gix_testtools::scripted_fixture_writable("history.sh")?;
         let repository = test_repository::open(fixture.path())?;
-        let mut monitor = FilesystemMonitor::new(&repository, Default::default(), Default::default())?;
+        let mut monitor = FilesystemMonitor::new(&repository, Default::default())?;
         monitor.status = Some(monitor.repository.worktree_status(&repository, Default::default())?);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {

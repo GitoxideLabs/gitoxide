@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use gix_testtools::TestResult;
 
 fn paths(repo: &gix::Repository, write_back: bool) -> TestResult<Vec<String>> {
-    let mut iter = repo.status(gix::progress::Discard)?.into_index_worktree_iter(None)?;
+    let mut iter = repo
+        .status(gix::progress::Discard, None)?
+        .into_index_worktree_iter(None)?;
     let mut paths = iter
         .by_ref()
         .map(|item| item.map(|item| item.rela_path().to_string()))
@@ -95,7 +97,7 @@ fn status_saves_discovered_monitor_checkpoints_in_nested_submodules() -> TestRes
     let root = fixture.path().join("root");
     let repo = gix::open_opts(&root, gix::open::Options::isolated())?;
     let mut root_status = repo
-        .status(gix::progress::Discard)?
+        .status(gix::progress::Discard, None)?
         .index_worktree_submodules(gix::status::Submodule::Given {
             ignore: gix::submodule::config::Ignore::All,
             check_dirty: false,
@@ -133,7 +135,9 @@ fn status_saves_discovered_monitor_checkpoints_in_nested_submodules() -> TestRes
         ["outer"],
         "status reports the dirty nested submodule"
     );
-    let mut status = repo.status(gix::progress::Discard)?.into_index_worktree_iter(None)?;
+    let mut status = repo
+        .status(gix::progress::Discard, None)?
+        .into_index_worktree_iter(None)?;
     assert_eq!(
         status
             .by_ref()

@@ -9,7 +9,7 @@ use crate::{
 
 fn configured(repo: &crate::Repository) -> TestResult<Platform<'_, crate::progress::Discard>> {
     Ok(repo
-        .status(crate::progress::Discard)?
+        .status(crate::progress::Discard, Some(repo.status_thread_pool(None, None)?))?
         .index_worktree_options_mut(|opts| {
             opts.sorting = Some(gix_status::index_as_worktree_with_renames::Sorting::ByPathCaseSensitive);
         }))

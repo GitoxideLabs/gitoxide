@@ -41,7 +41,7 @@ where
     ///
     /// ### Important: Undefined ordering
     ///
-    /// When compiled with the `parallel` feature, three operations are run at once:
+    /// With a pool, three operations can run concurrently:
     ///
     /// * a dirwalk to find untracked and possibly ignored files
     /// * an entry-by-entry check to see which of the tracked files changed, and how
@@ -104,108 +104,102 @@ where
             .flatten();
         #[cfg(feature = "parallel")]
         {
+            let pool = self.index_worktree_options.thread_pool.clone();
+            // A nested iterator may be drained by the only worker in this pool.
+            let pool = pool.as_ref().filter(|pool| !pool.is_current());
             let (tx, rx) = std::sync::mpsc::channel();
             let stop_workers = Arc::new(AtomicBool::new(false));
             let patterns: Vec<_> = patterns.into_iter().collect();
             let tree = if let Some(tree_id) = obtain_tree_id()? {
-                std::thread::Builder::new()
-                    .name("gix::status::tree_index::producer".into())
-                    .spawn(crate::trace::in_thread({
-                        let sync_repo = repo.clone().into_sync();
-                        let should_interrupt = should_interrupt.clone();
-                        let stop_workers = Arc::clone(&stop_workers);
-                        let tx = tx.clone();
-                        let tree_index_renames = self.tree_index_renames;
-                        let index = index.clone();
-                        let crate::Pathspec { repo: _, stack, search } = repo.index_worktree_status_pathspec(
-                            &patterns,
+                schedule(pool, {
+                    let sync_repo = repo.clone().into_sync();
+                    let should_interrupt = should_interrupt.clone();
+                    let stop_workers = Arc::clone(&stop_workers);
+                    let tx = tx.clone();
+                    let tree_index_renames = self.tree_index_renames;
+                    let index = index.clone();
+                    let crate::Pathspec { repo: _, stack, search } = repo.index_worktree_status_pathspec(
+                        &patterns,
+                        &index,
+                        self.index_worktree_options.dirwalk_options.as_ref(),
+                    )?;
+                    move || {
+                        let interrupted =
+                            || stop_workers.load(Ordering::Relaxed) || caller_interrupted(should_interrupt.as_deref());
+                        if interrupted() {
+                            tx.send(Event::TreeFinished(Err(cancelled("Interrupted").raise()))).ok();
+                            return;
+                        }
+                        let repo = sync_repo.to_thread_local();
+                        let mut pathspec = crate::Pathspec {
+                            repo: &repo,
+                            stack,
+                            search,
+                        };
+                        let result = repo.tree_index_status_inner(
+                            &tree_id,
                             &index,
-                            self.index_worktree_options.dirwalk_options.as_ref(),
-                        )?;
-                        move || {
-                            let interrupted = || {
-                                stop_workers.load(Ordering::Relaxed) || caller_interrupted(should_interrupt.as_deref())
-                            };
-                            if interrupted() {
-                                tx.send(Event::TreeFinished(Err(cancelled("Interrupted").raise()))).ok();
-                                return;
-                            }
-                            let repo = sync_repo.to_thread_local();
-                            let mut pathspec = crate::Pathspec {
-                                repo: &repo,
-                                stack,
-                                search,
-                            };
-                            let result = repo.tree_index_status_inner(
-                                &tree_id,
-                                &index,
-                                Some(&mut pathspec),
-                                tree_index_renames,
-                                cache_tree,
-                                |change, _, _| {
-                                    let action = if interrupted()
-                                        || tx.send(Event::Item(Ok(change.into_owned().into()))).is_err()
-                                    {
+                            Some(&mut pathspec),
+                            tree_index_renames,
+                            cache_tree,
+                            |change, _, _| {
+                                let action =
+                                    if interrupted() || tx.send(Event::Item(Ok(change.into_owned().into()))).is_err() {
                                         std::ops::ControlFlow::Break(())
                                     } else {
                                         std::ops::ControlFlow::Continue(())
                                     };
-                                    Ok(action)
-                                },
-                            );
-                            tx.send(Event::TreeFinished(result)).ok();
-                        }
-                    }))
-                    .or_raise(|| message("Failed to spawn producer thread"))?;
+                                Ok(action)
+                            },
+                        );
+                        tx.send(Event::TreeFinished(result)).ok();
+                    }
+                });
                 None
             } else {
                 Some(Ok(None))
             };
-            std::thread::Builder::new()
-                .name("gix::status::index_worktree::producer".into())
-                .spawn(crate::trace::in_thread({
-                    let repo = repo.clone().into_sync();
-                    let options = self.index_worktree_options;
-                    let should_interrupt = should_interrupt.clone();
-                    let stop_workers = Arc::clone(&stop_workers);
-                    let progress = self.progress;
-                    move || {
-                        let mut progress = progress;
-                        let mut collect = Collect { tx };
-                        let repo = repo.to_thread_local();
-                        let out = repo.index_worktree_status_inner(
-                            &index,
-                            patterns,
-                            &mut collect,
-                            gix_status::index_as_worktree::traits::FastEq,
-                            submodule,
-                            &mut progress,
-                            || stop_workers.load(Ordering::Relaxed) || caller_interrupted(should_interrupt.as_deref()),
-                            options,
+            schedule(pool, {
+                let repo = repo.clone().into_sync();
+                let options = self.index_worktree_options;
+                let should_interrupt = should_interrupt.clone();
+                let stop_workers = Arc::clone(&stop_workers);
+                let progress = self.progress;
+                move || {
+                    let mut progress = progress;
+                    let mut collect = Collect { tx };
+                    let repo = repo.to_thread_local();
+                    let out = repo.index_worktree_status_inner(
+                        &index,
+                        patterns,
+                        &mut collect,
+                        gix_status::index_as_worktree::traits::FastEq,
+                        submodule,
+                        &mut progress,
+                        || stop_workers.load(Ordering::Relaxed) || caller_interrupted(should_interrupt.as_deref()),
+                        options,
+                        optional_locks,
+                    );
+                    let result = out.map(|(index_worktree, fsmonitor)| {
+                        Box::new(Outcome {
+                            index_worktree,
+                            tree_index: None,
+                            worktree_index: index,
+                            changes: None,
+                            skip_hash,
+                            stat_options,
                             optional_locks,
-                        );
-                        let result = out.map(|(index_worktree, fsmonitor)| {
-                            Box::new(Outcome {
-                                index_worktree,
-                                tree_index: None,
-                                worktree_index: index,
-                                changes: None,
-                                skip_hash,
-                                stat_options,
-                                optional_locks,
-                                shared_repository_permissions: repo.config.shared_repository_permissions,
-                                fsmonitor,
-                                submodule_index_updates: submodule_index_updates
-                                    .map(|updates| updates.try_iter().collect())
-                                    .unwrap_or_default(),
-                            })
-                        });
-                        // Publish the result and drop the sender before user-provided progress cleanup.
-                        collect.tx.send(Event::WorktreeFinished(result)).ok();
-                    }
-                }))
-                .or_raise(|| message("Failed to spawn producer thread"))
-                .inspect_err(|_| stop_workers.store(true, Ordering::Relaxed))?;
+                            shared_repository_permissions: repo.config.shared_repository_permissions,
+                            fsmonitor,
+                            submodule_index_updates: submodule_index_updates
+                                .map(|updates| updates.try_iter().collect())
+                                .unwrap_or_default(),
+                        })
+                    });
+                    // Publish the result and drop the sender before user-provided progress cleanup.
+                    collect.tx.send(Event::WorktreeFinished(result)).ok();
+                }
+            });
 
             Ok(Iter {
                 pending: Some(Pending {
@@ -301,6 +295,18 @@ where
             iter.out = Some(out);
             Ok(iter)
         }
+    }
+}
+
+#[cfg(feature = "parallel")]
+fn schedule(pool: Option<&gix_parallel::ThreadPool>, job: impl FnOnce() + Send + 'static) {
+    if let Some(pool) = pool {
+        pool.spawn(move || {
+            // Dropping the sender without a result reports producer failure to the iterator.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        });
+    } else {
+        job();
     }
 }
 
