@@ -133,6 +133,8 @@ pub(crate) struct Spec {
     /// A copy of the compiled glob with a trailing `/` appended, stored only for directory-only wildcard pathspecs.
     /// Used for files and directory paths that already end in `/`.
     pub slash_terminated_glob: Option<gix_glob::Pattern>,
+    /// Git's exact directory match for gitlinks uses the original spelling of top pathspecs.
+    pub top_directory_spelling_changed: bool,
 }
 
 impl Spec {

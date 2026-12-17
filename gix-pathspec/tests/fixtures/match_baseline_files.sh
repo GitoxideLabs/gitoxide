@@ -15,9 +15,9 @@ function baseline() {
 
   {
       echo "$specs"
-      git ls-files "$@"
+      git ls-files --full-name -- "$@"
       echo -n ';'
-  } >> baseline.git
+  } >> "${baseline_file:-baseline.git}"
 }
 
 : >goo
@@ -35,6 +35,12 @@ done
 git -c core.protectNTFS=false update-index --add --cacheinfo 100644 "$(git rev-parse HEAD:goo)" "    " # 4 x space
 git -c core.protectNTFS=false update-index --add --cacheinfo 100644 "$(git rev-parse HEAD:goo)" "  hi  " # 2 x space hi 2 x space
 
+# Use an index-only gitlink and a regular file to compare directory-only matching.
+# The empty directory lets Git compute the `module` prefix without entering a submodule repository.
+mkdir module
+git update-index --add --cacheinfo 160000 "$(git rev-parse HEAD)" module
+git update-index --add --cacheinfo 100644 "$(git rev-parse HEAD:goo)" module-file
+git ls-files --stage | awk -F '\t' '$1 ~ /^160000 / { print $2 }' > gitlinks
 git ls-files > paths
 
 baseline ':(attr:a)goo'
@@ -105,3 +111,17 @@ baseline ':(icase)foo'
 baseline ':(icase)foo/*'
 baseline ':(icase)foo*'
 baseline ':(icase)foo/bar'
+
+baseline 'module/'
+baseline 'module-file/'
+baseline ':(top)module/'
+baseline ':(top)module//'
+baseline 'mo*'
+baseline 'mo*/'
+baseline ':(exclude)module/'
+baseline ':(exclude)mo*/'
+(cd module
+  baseline_file=../baseline-module.git
+  baseline './'
+  baseline ':(icase)./'
+)

@@ -15,6 +15,10 @@ fn mapping_from_pattern(
     } else {
         0
     };
+    let top_directory = pathspec
+        .signature
+        .contains(MagicSignature::TOP | MagicSignature::MUST_BE_DIR)
+        .then(|| pathspec.path.clone());
     pathspec.normalize(prefix, root)?;
     let suffix = &pathspec.path[pathspec.prefix_len..];
     let suffix = suffix.strip_prefix(b"/").unwrap_or(suffix);
@@ -45,6 +49,7 @@ fn mapping_from_pattern(
         value: Spec {
             wildcard_pos,
             slash_terminated_glob,
+            top_directory_spelling_changed: top_directory.is_some_and(|path| path != pathspec.path),
             attrs_match: {
                 (!pathspec.attributes.is_empty()).then(|| {
                     let mut out = gix_attributes::search::Outcome::default();
