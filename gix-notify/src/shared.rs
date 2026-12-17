@@ -4,10 +4,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use gix_error::{Result, ResultExt, message};
+use gix_error::{ErrorExt, Result, ResultExt, message};
 use gix_parallel::{Mutable, OwnShared, lock};
 
-use crate::{Budget, EventKind, Loss, Options, PathKind, Watch, Watcher, queue};
+use crate::{Budget, EventKind, Loss, Options, PathKind, Watch, Watcher, WatcherBackend, queue};
 
 type Queue = OwnShared<Mutable<queue::State>>;
 type Subscribers = OwnShared<Mutable<BTreeMap<usize, Subscriber>>>;
@@ -21,8 +21,16 @@ type Subscribers = OwnShared<Mutable<BTreeMap<usize, Subscriber>>>;
 #[derive(Clone)]
 pub struct WatchPool {
     options: Options,
+    directories: Registrations,
+    #[cfg(target_os = "macos")]
+    files: Registrations,
+}
+
+#[derive(Clone)]
+struct Registrations {
     watcher: OwnShared<Mutable<Watcher>>,
     subscribers: Subscribers,
+    files_only: bool,
 }
 
 impl fmt::Debug for WatchPool {
@@ -48,20 +56,11 @@ impl WatchPool {
     }
 
     fn with_options(options: Options) -> Self {
-        let state = OwnShared::new(Mutable::new(queue::State::new(options)));
-        let subscribers = Subscribers::default();
-        let mut watcher = Watcher::with_state(options, state.clone());
-        let source = OwnShared::downgrade(&state);
-        let routes = OwnShared::downgrade(&subscribers);
-        watcher.set_waker(move || {
-            if let (Some(source), Some(routes)) = (source.upgrade(), routes.upgrade()) {
-                distribute(&source, &routes);
-            }
-        });
         Self {
             options,
-            watcher: OwnShared::new(Mutable::new(watcher)),
-            subscribers,
+            directories: Registrations::new(options, WatcherBackend::Directory(None)),
+            #[cfg(target_os = "macos")]
+            files: Registrations::new(options, WatcherBackend::Files(None)),
         }
     }
 
@@ -71,19 +70,57 @@ impl WatchPool {
     /// paths. Synchronization fences are unsupported for a subscriber. Wake callbacks may
     /// inspect readiness but must not change watch registrations.
     pub fn watcher(&self) -> Watcher {
-        let state = OwnShared::new(Mutable::new(queue::State::new(self.options)));
-        let mut watcher = Watcher::with_state(self.options, state.clone());
-        watcher.subscription = Some(Subscription {
-            pool: self.clone(),
-            state,
-        });
-        watcher
+        self.directories.subscribe(self.options)
+    }
+
+    /// Subscribe to individual file names as with [`Watcher::new_for_files()`], including
+    /// symlinks and absent files. These subscribers share a vnode worker independently of
+    /// directory subscriptions. Changing the set of distinct names can invalidate other file subscribers.
+    #[cfg(target_os = "macos")]
+    pub fn watcher_for_files(&self) -> Watcher {
+        self.files.subscribe(self.options)
     }
 
     /// Create a subscriber whose registrations and release run off the executor thread.
     #[cfg(feature = "async")]
     pub fn watcher_async(&self) -> Result<crate::asynchronous::Watcher> {
         crate::asynchronous::Watcher::from_watcher(self.watcher())
+    }
+}
+
+impl Registrations {
+    fn new(options: Options, backend: WatcherBackend) -> Self {
+        let files_only = match backend {
+            WatcherBackend::Directory(_) => false,
+            #[cfg(target_os = "macos")]
+            WatcherBackend::Files(_) => true,
+        };
+        let state = OwnShared::new(Mutable::new(queue::State::new(options)));
+        let subscribers = Subscribers::default();
+        let mut watcher = Watcher::with_state(options, state.clone());
+        watcher.backend = backend;
+        let source = OwnShared::downgrade(&state);
+        let routes = OwnShared::downgrade(&subscribers);
+        watcher.set_waker(move || {
+            if let (Some(source), Some(routes)) = (source.upgrade(), routes.upgrade()) {
+                distribute(&source, &routes, files_only);
+            }
+        });
+        Self {
+            watcher: OwnShared::new(Mutable::new(watcher)),
+            subscribers,
+            files_only,
+        }
+    }
+
+    fn subscribe(&self, options: Options) -> Watcher {
+        let state = OwnShared::new(Mutable::new(queue::State::new(options)));
+        let mut watcher = Watcher::with_state(options, state.clone());
+        watcher.subscription = Some(Subscription {
+            pool: self.clone(),
+            state,
+        });
+        watcher
     }
 
     fn replace_union(&self, watcher: &mut Watcher) -> Result {
@@ -102,6 +139,10 @@ impl WatchPool {
         };
         let mut replace = |paths: &_| watcher.replace_paths(paths, crate::backend::polling::requires_polling, true);
         replace(&union).or_else(|error| {
+            if self.files_only {
+                // Missing names are valid vnode registrations.
+                return Err(error);
+            }
             // A stale root from another subscriber must not prevent unrelated roots from recovering.
             let surviving: BTreeMap<_, _> = union
                 .iter()
@@ -155,7 +196,7 @@ impl Subscriber {
 }
 
 pub(crate) struct Subscription {
-    pool: WatchPool,
+    pool: Registrations,
     state: Queue,
 }
 
@@ -193,6 +234,13 @@ impl Subscription {
         for Watch { path, recursive } in watches {
             if !path.is_absolute() {
                 return Err(message!("watched path must be absolute: {}", path.display()).validation_error());
+            }
+            if self.pool.files_only {
+                if recursive {
+                    return Err(gix_error::validation("file path watches must be non-recursive").raise());
+                }
+                paths.insert(path, false);
+                continue;
             }
             let physical = path
                 .canonicalize()
@@ -283,7 +331,7 @@ fn report_loss(queue: &Queue, error: &crate::Error) {
     queue::wake(queue);
 }
 
-fn distribute(source: &Queue, subscribers: &Subscribers) {
+fn distribute(source: &Queue, subscribers: &Subscribers, files_only: bool) {
     let queues = {
         let subscribers = lock(subscribers);
         let batch = lock(source).drain(Budget {
@@ -307,6 +355,9 @@ fn distribute(source: &Queue, subscribers: &Subscribers) {
                     .events
                     .iter()
                     .filter(|event| {
+                        if files_only {
+                            return event.paths.iter().any(|path| subscriber.paths.contains_key(path));
+                        }
                         let may_affect_descendants = event.path_kind != PathKind::File
                             && matches!(
                                 event.kind,
