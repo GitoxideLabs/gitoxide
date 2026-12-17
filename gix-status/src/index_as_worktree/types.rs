@@ -1,5 +1,5 @@
 use bstr::BStr;
-use gix_error::Result;
+use gix_error::{Exn, Result};
 use gix_index::entry;
 
 /// Options that control how the index status with a worktree is computed.
@@ -237,10 +237,8 @@ pub trait VisitEntry<'index> {
     /// Data obtained when checking the submodule status.
     type SubmoduleStatus;
     /// Handle a failure local to one worktree entry. Return `Ok(())` to continue without a
-    /// status or index update for that entry. The default propagates the error.
-    fn visit_entry_error(&mut self, error: gix_error::Error) -> Result<()> {
-        Err(error)
-    }
+    /// status or index update for that entry. Return `Err(error.into())` to abort the scan.
+    fn visit_entry_error(&mut self, error: Exn<crate::EntryError>) -> Result<()>;
 
     /// Observe the `status` of `entry` at the repository-relative `rela_path` at `entry_index`
     /// (for accessing `entry` and surrounding in the complete list of `entries`).

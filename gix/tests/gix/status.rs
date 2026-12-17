@@ -138,7 +138,7 @@ mod into_iter {
 
     #[cfg(unix)]
     #[test]
-    fn filter_failure_during_similarity_scoring_fails_the_scan() -> TestResult {
+    fn filter_failure_during_similarity_scoring_only_skips_the_candidate() -> TestResult {
         use gix::{filter::plumbing::driver::apply::CleanFilterError, status::plumbing::EntryError};
 
         let fixture = gix_testtools::scripted_fixture_read_only("status-clean-filter-rewrite.sh")?;
@@ -150,34 +150,38 @@ mod into_iter {
             &fixture,
             gix::open::Options::isolated().config_overrides([format!("filter.retry.clean={clean}")]),
         )?;
-        let iter = repo
+        let mut iter = repo
             .status(gix::progress::Discard)?
             .untracked_files(gix::status::UntrackedFiles::Files)
             .index_worktree_rewrites(Some(Rewrites::default()))
             .index_worktree_options_mut(|opts| opts.sorting = Some(Default::default()))
-            .into_index_worktree_iter(None);
-        #[cfg(feature = "parallel")]
-        let err = {
-            let mut iter = iter?;
-            let err = iter
-                .next()
-                .expect("status reports the similarity-scoring failure")
-                .expect_err("the sorted scan does not emit buffered changes");
-            assert!(iter.next().is_none(), "the failure ends iteration");
-            assert!(iter.into_outcome().is_none(), "a failed scan has no outcome");
-            err
-        };
-        #[cfg(not(feature = "parallel"))]
-        let err = iter.err().expect("a failed scan does not produce an iterator");
-        assert!(
-            !err.error().is::<EntryError>(),
-            "a similarity-scoring failure is not a recoverable entry error"
+            .into_index_worktree_iter(None)?;
+        let err = iter
+            .next()
+            .expect("candidate failure")
+            .expect_err("errors precede sorted entries");
+        let entry = err
+            .error()
+            .downcast_ref::<EntryError>()
+            .expect("failure belongs to one candidate");
+        assert_eq!(entry.path, fixture.join("candidate"));
+        assert_eq!(entry.relative_path, Some("candidate".into()));
+        assert_eq!(entry.entry_index, None, "the failed destination is untracked");
+        let paths = iter
+            .by_ref()
+            .map(|item| item.map(|item| item.rela_path().to_string()))
+            .collect::<gix::Result<Vec<_>>>()?;
+        assert_eq!(
+            paths,
+            ["sibling", "source"],
+            "the sibling and unmatched deletion remain visible"
         );
+        assert!(iter.into_outcome().is_some(), "the scan finishes");
         assert_eq!(
             err.downcast_any_ref::<CleanFilterError>()
                 .map(|err| err.name.as_slice()),
             Some(b"retry".as_slice()),
-            "the scan error retains the clean-filter failure"
+            "the entry error retains the clean-filter failure"
         );
         Ok(())
     }
@@ -265,7 +269,16 @@ mod into_iter {
                     }
                 }
             }
-            for name in ["attrs/file.txt", "candidate", "removed", "top", "untracked"] {
+            assert_eq!(
+                changes.iter().any(|path| path == "candidate"),
+                rewrites.is_none(),
+                "only rename tracking needs to read the untracked candidate"
+            );
+            assert_eq!(
+                failures.iter().any(|path| path == std::path::Path::new("candidate")),
+                rewrites.is_some()
+            );
+            for name in ["attrs/file.txt", "removed", "top", "untracked"] {
                 assert!(
                     baseline.lines().any(|l| l.ends_with(name)) && changes.iter().any(|c| c == name),
                     "both Git and gix report {name}: {changes:?}"
@@ -353,6 +366,7 @@ mod into_iter {
                             .error()
                             .downcast_ref::<EntryError>()
                             .expect("recoverable native path");
+                        assert_eq!(error.relative_path, None, "the native name has no Git spelling");
                         failures.push(error.path.strip_prefix(&fixture)?.to_owned());
                     }
                 }
@@ -1522,7 +1536,7 @@ mod into_iter {
                 Interrupted
 
                 Caused by:
-                    0: Could not apply clean filter at "<worktree>/file"
+                    0: Could not compare worktree file at "<worktree>/file"
                     1: I/O error (Other)
                     2: Could not apply clean filter 'gate'
                     3: I/O error (Other)

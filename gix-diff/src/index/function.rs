@@ -229,6 +229,7 @@ where
             },
             Default::default(),
             None,
+            |_, _, err| Err(err),
         )?;
 
         if let Some(err) = cb_err {

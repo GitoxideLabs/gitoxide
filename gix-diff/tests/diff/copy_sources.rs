@@ -207,6 +207,7 @@ five
             |_| Ok::<_, std::convert::Infallible>(()),
             Default::default(),
             None,
+            |_, _, err| Err(err),
         )?;
         if deleted {
             assert!(
@@ -295,6 +296,7 @@ fn incompatible_sizes_skip_payloads() -> TestResult {
         |_| Ok::<_, std::convert::Infallible>(()),
         Default::default(),
         None,
+        |_, _, err| Err(err),
     )?;
     assert_eq!(changes, 5, "all additions and deletions remain visible");
     assert_eq!(

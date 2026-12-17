@@ -30,7 +30,7 @@ use crate::{
 /// A pathspec-derived root that crosses a symlink returns an empty walk with `worktree_root` as the root.
 ///
 /// Directory-open and iteration errors abort walks configured with [`Options::for_deletion`].
-/// Other walks pass listing and entry access failures to [`Delegate::visit_error`]. If it continues,
+/// Other walks pass listing and entry classification failures to [`Delegate::visit_error`]. If it continues,
 /// the walk retains entries already seen and counts the skipped failure in [`Outcome::read_dir_errors`].
 /// An unreadable directory and its ancestors won't be collapsed, even if no entries could be read.
 /// These errors carry the native entry or directory as `path` metadata, including when a deletion walk

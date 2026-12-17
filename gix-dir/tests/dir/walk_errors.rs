@@ -12,7 +12,7 @@ use crate::walk_utils::{entry, try_collect_filtered_opts};
 #[derive(Default)]
 struct CollectErrors {
     entries: walk::delegate::Collect,
-    errors: Vec<(PathBuf, walk::Operation, gix_error::Error)>,
+    errors: Vec<(PathBuf, Option<bstr::BString>, &'static str, gix_error::Error)>,
     reject: bool,
 }
 
@@ -29,8 +29,13 @@ impl walk::Delegate for CollectErrors {
         default
     }
 
-    fn visit_error(&mut self, path: &Path, operation: walk::Operation, error: gix_error::Error) -> Result<()> {
-        self.errors.push((path.to_owned(), operation, error));
+    fn visit_error(&mut self, path: &Path, operation: walk::Operation<'_>, error: gix_error::Error) -> Result<()> {
+        self.errors.push((
+            path.to_owned(),
+            operation.relative_path().map(ToOwned::to_owned),
+            operation.as_str(),
+            error,
+        ));
         if self.reject {
             bail!(message("the delegate declined to skip a failure"));
         }
@@ -79,10 +84,10 @@ fn delegates_control_recovery_from_walk_errors_except_during_deletion() -> TestR
     }
 
     for (repo, operation, failed_paths) in [
-        ("listing", walk::Operation::ReadDirectory, &["parent/blocked"][..]),
+        ("listing", "read the directory", &["parent/blocked"][..]),
         (
             "classification",
-            walk::Operation::ClassifyEntry,
+            "classify worktree entry",
             &["parent/rules/.gitignore", "parent/rules/candidate"][..],
         ),
     ] {
@@ -90,7 +95,7 @@ fn delegates_control_recovery_from_walk_errors_except_during_deletion() -> TestR
         let run = |delegate: &mut dyn walk::Delegate, for_deletion| walk_with_collapse(&root, delegate, for_deletion);
 
         let default = run(&mut walk::delegate::Collect::default(), None);
-        if operation == walk::Operation::ReadDirectory {
+        if repo == "listing" {
             assert_eq!(default?.read_dir_errors, 1, "the default skips a failed directory read");
         } else {
             assert!(
@@ -116,7 +121,13 @@ fn delegates_control_recovery_from_walk_errors_except_during_deletion() -> TestR
         let mut failures = delegate
             .errors
             .into_iter()
-            .map(|(path, actual, err)| {
+            .map(|(path, relative_path, actual, err)| {
+                let relative_path = relative_path.expect("the walker already has a Git path");
+                assert_eq!(
+                    path,
+                    root.join(gix_path::from_byte_slice(&relative_path).expect("Unix path")),
+                    "both paths identify the same entry"
+                );
                 assert_eq!(actual, operation, "the callback distinguishes the failed operations");
                 assert!(
                     err.downcast_any_ref::<io::Error>().is_some_and(|err| {
@@ -186,12 +197,11 @@ fn unencodable_names_can_be_skipped_without_aliasing_or_collapsing() -> TestResu
     let mut delegate = CollectErrors::default();
     let out = walk_with_collapse(&root, &mut delegate, None)?;
     assert_eq!(out.read_dir_errors, 1, "one skipped name makes the walk incomplete");
-    let [(path, operation, err)] = delegate.errors.as_slice() else {
+    let [(path, None, operation, err)] = delegate.errors.as_slice() else {
         panic!("expected exactly one encoding diagnostic, got {:?}", delegate.errors);
     };
     assert_eq!(
-        *operation,
-        walk::Operation::EncodeName,
+        *operation, "encode worktree name as a Git path",
         "the callback identifies the failed operation"
     );
     assert_eq!(

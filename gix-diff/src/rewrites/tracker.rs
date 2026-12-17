@@ -200,6 +200,11 @@ impl<T: Change> Tracker<T> {
     ///
     /// `hints` lets merge callers disambiguate basenames and filter similarity candidates. Pass `None`
     /// for ordinary diffs. Filtered sources are emitted as deletions. Copy tracking bypasses the hints.
+    ///
+    /// If loading a candidate for similarity scoring fails, `on_error(path, change, error)` receives
+    /// its repository-relative path, the original change and the cause. Return `Ok(())` to skip the
+    /// candidate for all further comparisons and emission, or `Err(error)` to abort before emission.
+    #[expect(clippy::too_many_arguments)]
     pub fn emit<PushSourceTreeFn, E>(
         &mut self,
         mut cb: impl FnMut(visit::Destination<'_, T>, Option<visit::Source<'_, T>>) -> Action,
@@ -208,6 +213,7 @@ impl<T: Change> Tracker<T> {
         mut push_source_tree: PushSourceTreeFn,
         context: Context<'_>,
         hints: Option<&dyn RenameHints>,
+        mut on_error: impl FnMut(&BStr, &T, gix_error::Error) -> Result<()>,
     ) -> Result<Outcome>
     where
         PushSourceTreeFn: FnMut(&mut dyn FnMut(T, &BStr)) -> std::result::Result<(), E>,
@@ -256,7 +262,7 @@ impl<T: Change> Tracker<T> {
                 })?;
             }
             self.sort_items_by_id_and_location();
-            let pairs = self.find_file_renames(&mut out, diff_cache, objects, context, hints)?;
+            let pairs = self.find_file_renames(&mut out, diff_cache, objects, context, hints, &mut on_error)?;
             if self.emit_pairs(&pairs, &mut cb).is_break() {
                 self.items.clear();
                 self.path_backing.clear();
@@ -358,12 +364,13 @@ impl<T: Change> Tracker<T> {
     }
 
     fn find_file_renames(
-        &self,
+        &mut self,
         out: &mut Outcome,
         diff_cache: &mut crate::blob::Platform,
         objects: &impl gix_object::FindObjectOrHeader,
         context: Context<'_>,
         hints: Option<&dyn RenameHints>,
+        on_error: &mut impl FnMut(&BStr, &T, gix_error::Error) -> Result<()>,
     ) -> Result<Vec<Candidate>> {
         let copies = self.rewrites.copies.is_some();
         let mut sources: Vec<_> = self
@@ -480,6 +487,7 @@ impl<T: Change> Tracker<T> {
                             dst,
                             basename_score,
                             &mut signatures,
+                            on_error,
                             out,
                             diff_cache,
                             objects,
@@ -561,8 +569,16 @@ impl<T: Change> Tracker<T> {
                         } else {
                             rename_score
                         };
-                        let score =
-                            self.estimate_similarity(src, dst, threshold, &mut signatures, out, diff_cache, objects)?;
+                        let score = self.estimate_similarity(
+                            src,
+                            dst,
+                            threshold,
+                            &mut signatures,
+                            on_error,
+                            out,
+                            diff_cache,
+                            objects,
+                        )?;
                         // Git inserts even rejected (zero-score) and below-threshold comparisons. They affect
                         // which slots later candidates replace, and thus the stable ordering of equal scores.
                         let candidate = Candidate {
@@ -605,6 +621,9 @@ impl<T: Change> Tracker<T> {
                     }
                 }
             }
+            for (item, data) in self.items.iter_mut().zip(signatures) {
+                item.emitted |= data.failed;
+            }
         }
         Ok(destinations.into_iter().filter_map(|dst| matches[dst]).collect())
     }
@@ -630,6 +649,7 @@ impl<T: Change> Tracker<T> {
         dst: usize,
         minimum_score: u16,
         signatures: &mut [SimilarityData],
+        on_error: &mut impl FnMut(&BStr, &T, gix_error::Error) -> Result<()>,
         out: &mut Outcome,
         diff_cache: &mut crate::blob::Platform,
         objects: &impl gix_object::FindObjectOrHeader,
@@ -638,26 +658,24 @@ impl<T: Change> Tracker<T> {
             return Ok(None);
         }
         out.num_similarity_checks += 1;
-        for (idx, kind) in [(src, ResourceKind::OldOrSource), (dst, ResourceKind::NewOrDestination)] {
-            let cached = &mut signatures[idx];
-            if cached.size.is_none() && cached.signature.is_none() {
-                let item = &self.items[idx];
-                cached.size = diff_cache.similarity_size(item.change.id(), kind, objects)?;
-                // Worktree sizes are only comparable after applying clean filters.
-                if cached.size.is_none() {
-                    cached.signature = Some(diff_cache.similarity_signature(
-                        item.change.id(),
-                        item.change.entry_mode().kind(),
-                        item.location(&self.path_backing),
-                        kind,
-                        objects,
-                    )?);
-                    cached.size = cached
-                        .signature
-                        .as_ref()
-                        .and_then(Option::as_ref)
-                        .map(|s| s.size() as u64);
-                }
+        let mut load = |idx: usize, kind, need_signature, cached: &mut SimilarityData| -> Result<()> {
+            if cached.failed || cached.signature.is_some() {
+                return Ok(());
+            }
+            let item = &self.items[idx];
+            let path = item.location(&self.path_backing);
+            let result = cached.load(&item.change, path, kind, need_signature, diff_cache, objects);
+            if let Err(err) = result {
+                on_error(path, &item.change, err)?;
+                cached.failed = true;
+            }
+            Ok(())
+        };
+        let pair = [(src, ResourceKind::OldOrSource), (dst, ResourceKind::NewOrDestination)];
+        for (idx, kind) in pair {
+            load(idx, kind, false, &mut signatures[idx])?;
+            if signatures[idx].failed {
+                return Ok(None);
             }
         }
         let (Some(source_size), Some(destination_size)) = (signatures[src].size, signatures[dst].size) else {
@@ -671,17 +689,8 @@ impl<T: Change> Tracker<T> {
         if max_size * u128::from(MAX_SCORE - minimum_score) < delta * u128::from(MAX_SCORE) {
             return Ok(None);
         }
-        for (idx, kind) in [(src, ResourceKind::OldOrSource), (dst, ResourceKind::NewOrDestination)] {
-            if signatures[idx].signature.is_none() {
-                let item = &self.items[idx];
-                signatures[idx].signature = Some(diff_cache.similarity_signature(
-                    item.change.id(),
-                    item.change.entry_mode().kind(),
-                    item.location(&self.path_backing),
-                    kind,
-                    objects,
-                )?);
-            }
+        for (idx, kind) in pair {
+            load(idx, kind, true, &mut signatures[idx])?;
         }
         let (Some(source), Some(destination)) = (
             signatures[src].signature.as_ref().and_then(Option::as_ref),
@@ -779,8 +788,33 @@ fn minimum_score(percentage: Option<f32>) -> u16 {
 
 #[derive(Default)]
 struct SimilarityData {
+    failed: bool,
     size: Option<u64>,
     signature: Option<Option<Signature>>,
+}
+
+impl SimilarityData {
+    fn load(
+        &mut self,
+        change: &impl Change,
+        path: &BStr,
+        kind: ResourceKind,
+        need_signature: bool,
+        diff_cache: &mut crate::blob::Platform,
+        objects: &impl gix_object::FindObjectOrHeader,
+    ) -> Result<()> {
+        if self.size.is_none() {
+            self.size = diff_cache.similarity_size(change.id(), kind, objects)?;
+        }
+        // Worktree sizes are only comparable after applying clean filters.
+        if need_signature || self.size.is_none() {
+            let signature =
+                diff_cache.similarity_signature(change.id(), change.entry_mode().kind(), path, kind, objects)?;
+            self.size = signature.as_ref().map(|s| s.size() as u64);
+            self.signature = Some(signature);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]

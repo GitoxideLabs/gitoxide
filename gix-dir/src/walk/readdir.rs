@@ -83,6 +83,7 @@ fn visit(
     let Some(entries) = read_dir_result(
         gix_fs::read_dir(current, false),
         current,
+        current_bstr.as_bstr(),
         opts.for_deletion,
         out,
         delegate,
@@ -99,7 +100,8 @@ fn visit(
         if delegate.should_interrupt() {
             bail!(cancelled("Interrupted"));
         }
-        let Some(entry) = read_dir_result(entry, current, opts.for_deletion, out, delegate)? else {
+        let Some(entry) = read_dir_result(entry, current, current_bstr.as_bstr(), opts.for_deletion, out, delegate)?
+        else {
             // Preserve earlier entries without treating the unreadable directory as empty or collapsible.
             let action = match &mut mode {
                 Mode::Entries { mark, state, .. } => mark.emit_all_held(state, opts, out, delegate)?,
@@ -122,7 +124,7 @@ fn visit(
                 Err(err) => {
                     handle_error(
                         &entry.path(),
-                        Operation::ClassifyEntry,
+                        Operation::ClassifyEntry { relative_path: None },
                         err.raise(),
                         opts.for_deletion,
                         out,
@@ -207,13 +209,17 @@ fn visit(
             ctx,
         ) {
             Ok(info) => info,
-            Err(err)
-                if !err.is_cancelled()
-                    && err
-                        .downcast_any_ref::<io::Error>()
-                        .is_some_and(|io| io.raw_os_error().is_some()) =>
-            {
-                handle_error(current, Operation::ClassifyEntry, err, opts.for_deletion, out, delegate)?;
+            Err(err) if !err.is_cancelled() => {
+                handle_error(
+                    current,
+                    Operation::ClassifyEntry {
+                        relative_path: Some(current_bstr.as_bstr()),
+                    },
+                    err,
+                    opts.for_deletion,
+                    out,
+                    delegate,
+                )?;
                 current_bstr.truncate(prev_len);
                 current.pop();
                 prevent_collapse = true;
@@ -366,6 +372,7 @@ pub(super) fn inspect_opaque_directory(
 fn read_dir_result<T>(
     result: io::Result<T>,
     directory: &Path,
+    relative_path: &BStr,
     for_deletion: Option<ForDeletionMode>,
     out: &mut Outcome,
     delegate: &mut dyn Delegate,
@@ -375,7 +382,7 @@ fn read_dir_result<T>(
         Err(err) => {
             handle_error(
                 directory,
-                Operation::ReadDirectory,
+                Operation::ReadDirectory { relative_path },
                 err.raise(),
                 for_deletion,
                 out,
@@ -388,7 +395,7 @@ fn read_dir_result<T>(
 
 fn handle_error(
     path: &Path,
-    operation: Operation,
+    operation: Operation<'_>,
     error: gix_error::Error,
     for_deletion: Option<ForDeletionMode>,
     out: &mut Outcome,
@@ -764,7 +771,14 @@ mod tests {
             let mut out = Outcome::default();
             let mut delegate = walk::delegate::Collect::default();
             assert_eq!(
-                read_dir_result(Ok(42), Path::new("directory"), for_deletion, &mut out, &mut delegate)?,
+                read_dir_result(
+                    Ok(42),
+                    Path::new("directory"),
+                    "directory".into(),
+                    for_deletion,
+                    &mut out,
+                    &mut delegate
+                )?,
                 Some(42),
                 "successful reads retain their value in either mode"
             );
@@ -780,6 +794,7 @@ mod tests {
                 let result = read_dir_result::<()>(
                     Err(io::Error::from(kind)),
                     Path::new("directory"),
+                    "directory".into(),
                     for_deletion,
                     &mut out,
                     &mut delegate,

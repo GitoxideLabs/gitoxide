@@ -1,10 +1,7 @@
 use std::collections::HashMap;
 
 use gix_hash::ObjectId;
-use gix_testtools::Creation;
-pub use gix_testtools::{
-    Result, scripted_fixture_read_only, scripted_fixture_writable, scripted_fixture_writable_with_args_single_archive,
-};
+pub use gix_testtools::{Result, scripted_fixture_read_only, scripted_fixture_writable};
 
 mod index_as_worktree;
 #[cfg(feature = "worktree-rewrites")]
@@ -14,15 +11,6 @@ mod stack;
 
 pub fn fixture_path(name: &str) -> std::path::PathBuf {
     crate::scripted_fixture_read_only(std::path::Path::new(name).with_extension("sh")).expect("script works")
-}
-
-pub fn fixture_path_rw_slow(name: &str) -> gix_testtools::tempfile::TempDir {
-    crate::scripted_fixture_writable_with_args_single_archive(
-        std::path::Path::new(name).with_extension("sh"),
-        None::<String>,
-        Creation::Execute,
-    )
-    .expect("script works")
 }
 
 fn odb_at(git_dir: &std::path::Path, object_hash: gix_hash::Kind) -> gix_odb::HandleArc {

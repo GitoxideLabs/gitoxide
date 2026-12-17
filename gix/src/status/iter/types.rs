@@ -20,25 +20,20 @@ use crate::{
 /// Changes to the index are collected, and it's possible to write the index back using [Outcome::write_changes()].
 /// Note that these changes are not observable, they will always be kept.
 ///
-/// An inaccessible worktree entry yields an error with [`gix_status::EntryError`] as its root
+/// A failure while checking a worktree entry yields an error with [`gix_status::EntryError`] as its root
 /// context. This also applies to discovered names that cannot be converted to Git path bytes.
 /// The error carries the original native path, including any unpaired UTF-16 surrogate.
+/// Use [`gix_status::EntryError::relative_path`] for the Git spelling when available.
+/// [`gix_status::EntryError::entry_index`] identifies the entry in the input index for tracked checks.
 /// Iteration continues with the other entries. An incomplete scan suppresses index refresh so
 /// advancing its timestamp cannot hide a racily clean file.
 ///
 /// ### Deviation
 ///
-/// If a named clean filter cannot be applied when checking a tracked file or initially hashing a
-/// rewrite candidate, the iterator yields an error with [`gix_status::EntryError`] as its root context
-/// and continues. For a tracked file, the error replaces the modification item even when its
-/// executable bit changed. Git can compare unfiltered contents when an optional filter fails.
+/// Git can compare unfiltered contents when an optional filter fails. Here, a failed comparison
+/// replaces the modification item even when the executable bit changed. This also applies to
+/// candidates that fail hashing or similarity scoring during rewrite detection.
 /// See [`Repository::index_worktree_status()`](crate::Repository::index_worktree_status).
-///
-/// Errors during rewrite similarity scoring, including clean-filter failures, fail the scan
-/// without an outcome. With `parallel`, the iterator yields a final error and does not emit any buffered,
-/// sorted worktree changes. Without `parallel`, constructing the iterator returns the error.
-///
-/// The above limitations can be removed if there is demand.
 ///
 /// ### Cancellation
 ///

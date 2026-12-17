@@ -60,6 +60,7 @@ fn explicit_destination_order_preserves_the_generic_default() -> TestResult {
                         destination_order: &["flat".into(), "dst/name".into()],
                     },
                     None,
+                    |_, _, err| Err(err),
                 )?;
             } else {
                 tracker.emit(
@@ -69,6 +70,7 @@ fn explicit_destination_order_preserves_the_generic_default() -> TestResult {
                     |_| Ok::<_, std::io::Error>(()),
                     Default::default(),
                     None,
+                    |_, _, err| Err(err),
                 )?;
             }
             pairs.sort();
@@ -142,10 +144,66 @@ fn optional_ids_require_content_to_match() -> TestResult {
                         |_| Ok::<_, std::io::Error>(()),
                         Default::default(),
                         None,
+                        |_, _, err| Err(err),
                     )?;
                     assert_eq!(emitted, if expect_match { 1 } else { 2 });
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_similarity_sources_are_reported_once_and_only_skipped_on_request() -> TestResult {
+    for recover in [false, true] {
+        let mut tracker = util::new_tracker(Rewrites::default());
+        tracker.try_push_change(Change::deletion(), "source".into());
+        for path in ["one", "two"] {
+            tracker.try_push_change(
+                Change {
+                    id: crate::fixture_hash_kind().null(),
+                    ..Change::addition()
+                },
+                path.into(),
+            );
+        }
+        let mut failures = Vec::new();
+        let mut paths = Vec::new();
+        let result = tracker.emit(
+            |dest, _| {
+                paths.push(dest.location.to_string());
+                std::ops::ControlFlow::Continue(())
+            },
+            &mut util::new_platform_no_worktree(),
+            &gix_object::find::Never,
+            |_| Ok::<_, std::io::Error>(()),
+            Default::default(),
+            None,
+            |path, change, err| {
+                if !recover {
+                    return Err(err);
+                }
+                assert_eq!(
+                    *change,
+                    Change::deletion(),
+                    "the failed source is available to the caller"
+                );
+                failures.push(path.to_string());
+                Ok(())
+            },
+        );
+        if recover {
+            result?;
+            assert_eq!(
+                failures,
+                ["source"],
+                "a missing source fails once across both destinations"
+            );
+            assert_eq!(paths, ["one", "two"], "the remaining additions are still reported");
+        } else {
+            assert!(result.is_err(), "ordinary diffs still require complete data");
+            assert!(paths.is_empty(), "aborting prevents partial output");
         }
     }
     Ok(())
@@ -222,6 +280,7 @@ fn unavailable_destination_id_can_match_only_with_available_content() -> TestRes
             |_push| Ok::<_, std::io::Error>(()),
             Default::default(),
             None,
+            |_, _, err| Err(err),
         )?;
         assert_eq!(
             emitted,
@@ -299,6 +358,7 @@ fn unavailable_empty_ids_respect_track_empty_and_missing_resources() -> TestResu
                     |_push| Ok::<_, std::io::Error>(()),
                     Default::default(),
                     None,
+                    |_, _, err| Err(err),
                 )?;
                 assert_eq!(
                     emitted,
@@ -1320,6 +1380,7 @@ mod util {
                 },
                 Default::default(),
                 None,
+                |_, _, err| Err(err),
             )
             .expect("emit doesn't fail")
     }

@@ -573,6 +573,7 @@ fn run_tracker(scenario: &Scenario) -> Outcome {
             },
             Default::default(),
             None,
+            |_, _, err| Err(err),
         )
         .expect("benchmark rewrite tracking should succeed");
 

@@ -54,21 +54,36 @@ pub mod delegate {
 /// An operation on a discovered filesystem path that can fail locally during a walk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum Operation {
+pub enum Operation<'a> {
     /// Open a directory or obtain its next entry.
-    ReadDirectory,
+    ReadDirectory {
+        /// The repository-relative Git path of the directory being read.
+        relative_path: &'a BStr,
+    },
     /// Determine an entry's type, ignore status or pathspec match.
-    ClassifyEntry,
+    ClassifyEntry {
+        /// The repository-relative Git path of the entry, or `None` if determining its type failed before the path was built.
+        relative_path: Option<&'a BStr>,
+    },
     /// Convert a native filename to lossless Git path bytes. The entry has no usable Git path.
     EncodeName,
 }
 
-impl Operation {
+impl<'a> Operation<'a> {
+    /// Return the affected entry or directory's repository-relative Git path, if available.
+    pub fn relative_path(self) -> Option<&'a BStr> {
+        match self {
+            Self::ReadDirectory { relative_path } => Some(relative_path),
+            Self::ClassifyEntry { relative_path } => relative_path,
+            Self::EncodeName => None,
+        }
+    }
+
     /// Describe the attempted operation for diagnostics.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::ReadDirectory => "read the directory",
-            Self::ClassifyEntry => "classify worktree entry",
+            Self::ReadDirectory { .. } => "read the directory",
+            Self::ClassifyEntry { .. } => "classify worktree entry",
             Self::EncodeName => "encode worktree name as a Git path",
         }
     }
@@ -82,14 +97,20 @@ pub trait Delegate {
 
     /// Handle a failure at the native on-disk `path`. Returning `Ok(())` skips the affected entry
     /// or listing, counts it in [`Outcome::read_dir_errors`], and prevents ancestor collapse.
+    /// Use [`Operation::relative_path`] to obtain the repository-relative Git path, if available.
     /// By default, directory reads are skipped and classification or encoding failures propagate.
     /// For [`Operation::EncodeName`], `path` retains the original OS spelling. A lossy rendering
     /// can name a different file and must not be used to stage, match, or remove this entry.
     /// A deletion walk propagates the error without calling this method.
-    fn visit_error(&mut self, _path: &std::path::Path, operation: Operation, error: gix_error::Error) -> Result<()> {
+    fn visit_error(
+        &mut self,
+        _path: &std::path::Path,
+        operation: Operation<'_>,
+        error: gix_error::Error,
+    ) -> Result<()> {
         match operation {
-            Operation::ReadDirectory => Ok(()),
-            Operation::ClassifyEntry | Operation::EncodeName => Err(error),
+            Operation::ReadDirectory { .. } => Ok(()),
+            Operation::ClassifyEntry { .. } | Operation::EncodeName => Err(error),
         }
     }
 

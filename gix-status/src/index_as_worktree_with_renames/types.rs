@@ -1,7 +1,7 @@
 use std::ops::ControlFlow;
 
 use bstr::{BStr, ByteSlice};
-use gix_error::Result;
+use gix_error::{Exn, Result};
 
 use crate::index_as_worktree::{Change, EntryStatus};
 
@@ -103,7 +103,7 @@ pub enum Entry<'index, ContentChange, SubmoduleStatus> {
         /// [`gix_dir::walk::Options::emit_collapsed`] is `true`, or `None` if `dirwalk_entry` wasn't collapsed.
         dirwalk_entry_collapsed_directory_status: Option<gix_dir::entry::Status>,
         /// The object id as it would appear if the entry was written to the object database, specifically hashed in order to determine equality.
-        /// Note that it doesn't (necessarily) exist in the object database, and is `None` if hashing was not performed or the file could not be read.
+        /// Note that it doesn't (necessarily) exist in the object database, and is `None` if hashing was not performed.
         /// Unavailable IDs do not establish identity.
         dirwalk_entry_id: Option<gix_hash::ObjectId>,
         /// The content similarity used to match entries with different object IDs.
@@ -342,10 +342,8 @@ pub trait VisitEntry<'a> {
     /// Data obtained when checking the submodule status.
     type SubmoduleStatus;
     /// Handle a failure local to one worktree entry. Return `Ok(())` to continue without a
-    /// status or index update for that entry. The default propagates the error.
-    fn visit_entry_error(&mut self, error: gix_error::Error) -> Result<()> {
-        Err(error)
-    }
+    /// status or index update for that entry. Return `Err(error.into())` to abort the scan.
+    fn visit_entry_error(&mut self, error: Exn<crate::EntryError>) -> Result<()>;
 
     /// Observe the `status` of `entry` at the repository-relative `rela_path` at `entry_index`
     /// (for accessing `entry` and surrounding in the complete list of `entries`).

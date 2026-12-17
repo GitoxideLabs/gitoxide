@@ -88,12 +88,9 @@ impl Repository {
     /// report a file as modified even if the filtered contents would match the index. A required
     /// clean-filter failure aborts `git status` instead.
     ///
-    /// If a named clean filter cannot be applied when checking a tracked file or initially hashing a rewrite
-    /// candidate, this method reports the failure to
-    /// [`VisitEntry::visit_entry_error()`](gix_status::index_as_worktree_with_renames::VisitEntry::visit_entry_error).
-    /// The [`status`](Repository::status()) iterator yields an error item rather than a modification,
-    /// leaving it to the caller to decide how to handle the path. A failure during rewrite similarity
-    /// scoring is instead returned as a scan error.
+    /// Failures while checking a path, including clean filtering and rewrite similarity scoring,
+    /// go to [`VisitEntry::visit_entry_error()`](gix_status::index_as_worktree_with_renames::VisitEntry::visit_entry_error).
+    /// The [`status`](Repository::status()) iterator yields an error for the affected path and continues.
     ///
     /// ### Note
     ///
