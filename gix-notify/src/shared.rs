@@ -100,9 +100,8 @@ impl WatchPool {
             }
             union
         };
-        let watches =
-            |entries: BTreeMap<PathBuf, bool>| entries.into_iter().map(|(path, recursive)| Watch { path, recursive });
-        watcher.replace(watches(union.clone())).or_else(|error| {
+        let mut replace = |paths: &_| watcher.replace_paths(paths, crate::backend::polling::requires_polling, true);
+        replace(&union).or_else(|error| {
             // A stale root from another subscriber must not prevent unrelated roots from recovering.
             let surviving: BTreeMap<_, _> = union
                 .iter()
@@ -120,7 +119,7 @@ impl WatchPool {
             if surviving.len() == union.len() {
                 return Err(error);
             }
-            watcher.replace(watches(surviving.clone()))?;
+            replace(&surviving)?;
             let queues: Vec<_> = lock(&self.subscribers)
                 .values()
                 .filter(|subscriber| subscriber.paths.keys().any(|path| !surviving.contains_key(path)))

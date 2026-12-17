@@ -144,6 +144,30 @@ impl Backend {
         Ok(())
     }
 
+    /// The pool supplies canonical paths and invalidates changed subscribers itself.
+    pub(crate) fn update_filter(&self, requested: &[Watch]) -> bool {
+        let Some(context) = self.context.upgrade() else {
+            return false;
+        };
+        // Both lists are sorted by path. Each retained root must precede all its descendants.
+        let mut watches = requested.iter().peekable();
+        for root in &context.roots {
+            if watches.next().is_none_or(|watch| watch.path != root.path) {
+                return false;
+            }
+            while watches.next_if(|watch| watch.path.starts_with(&root.path)).is_some() {}
+        }
+        if watches.next().is_some() || context.verify_roots().is_err() {
+            return false;
+        }
+        let logical = requested
+            .iter()
+            .map(|watch| (watch.path.clone(), watch.recursive))
+            .collect();
+        *get_mut(&context.watches) = logical;
+        true
+    }
+
     pub(crate) fn remove_subtree(&self, requested: &[Watch], path: &Path) -> bool {
         let Some(context) = self.context.upgrade() else {
             return false;
@@ -216,7 +240,7 @@ fn wait_for_fence(
 
 fn check_roots(stream: &mut Option<Stream>, sender: &queue::Sender) -> std::result::Result<(), SynchronizeError> {
     let current = stream.as_ref().ok_or(SynchronizeError::CoverageLost)?;
-    if let Err(error) = current.verify_roots() {
+    if let Err(error) = current.context.verify_roots() {
         // Drain callbacks before reporting loss, and retain the worker's sender until replacement.
         *stream = None;
         sender.publish(Vec::new(), Some(Loss::BackendError), Some(error));
@@ -232,6 +256,7 @@ struct PendingFence {
 }
 
 struct Context {
+    roots: Vec<Root>,
     pending: Mutable<Option<PendingFence>>,
     sender: OwnShared<queue::Sender>,
     watches: MutableOnDemand<BTreeMap<PathBuf, bool>>,
@@ -276,7 +301,6 @@ struct Stream {
     stream: fs::FSEventStreamRef,
     callback_queue: DispatchRetained<DispatchQueue>,
     context: OwnShared<Context>,
-    roots: Vec<Root>,
     local: bool,
     started: bool,
     _paths: CFRetained<CFMutableArray>,
@@ -331,6 +355,7 @@ impl Stream {
             });
         }
         let context = OwnShared::new(Context {
+            roots,
             pending: Mutable::new(None),
             sender,
             watches: MutableOnDemand::new(logical),
@@ -366,7 +391,6 @@ impl Stream {
             stream,
             callback_queue,
             context,
-            roots,
             local,
             started: false,
             _paths: paths,
@@ -395,7 +419,7 @@ impl Stream {
         }
         self.context.sender.fence(generation)?;
         let directory = directory.canonicalize().map_err(|error| self.marker_error(error))?;
-        if !self.roots.iter().any(|root| directory.starts_with(&root.path)) {
+        if !self.context.roots.iter().any(|root| directory.starts_with(&root.path)) {
             return Err(SynchronizeError::Unsupported);
         }
         if !is_local(&directory).map_err(|error| {
@@ -450,7 +474,9 @@ impl Stream {
         );
         SynchronizeError::CoverageLost
     }
+}
 
+impl Context {
     fn verify_roots(&self) -> Result {
         for root in &self.roots {
             match identity(&root.path) {

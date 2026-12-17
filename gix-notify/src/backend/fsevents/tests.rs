@@ -36,6 +36,7 @@ fn native_batches_are_published_before_the_fence_and_keep_byte_paths() {
     let sender = OwnShared::new(queue::Sender::new(state.clone(), 0));
     let (reply, receive) = mpsc::sync_channel(1);
     let context = Context {
+        roots: Vec::new(),
         pending: Mutable::new(Some(PendingFence {
             path: PathBuf::from("/watched/cookie"),
             generation: 0,
@@ -100,6 +101,7 @@ fn loss_after_a_marker_and_queue_overflow_both_abort_its_fence() {
         })));
         let (reply, receive) = mpsc::sync_channel(1);
         let context = Context {
+            roots: Vec::new(),
             sender: OwnShared::new(queue::Sender::new(state.clone(), 0)),
             watches: MutableOnDemand::new(BTreeMap::from([(PathBuf::from("/watched"), true)])),
             pending: Mutable::new(Some(PendingFence {
@@ -145,6 +147,7 @@ fn late_marker_from_a_timed_out_request_cannot_complete_its_successor() {
     let state = OwnShared::new(Mutable::new(queue::State::new(crate::Options::default())));
     let (reply, receive) = mpsc::sync_channel(1);
     let context = Context {
+        roots: Vec::new(),
         sender: OwnShared::new(queue::Sender::new(state, 0)),
         watches: MutableOnDemand::new(BTreeMap::from([(PathBuf::from("/watched"), true)])),
         pending: Mutable::new(Some(PendingFence {
@@ -168,6 +171,7 @@ fn stream_wide_loss_is_processed_even_for_filtered_native_paths() {
     let state = OwnShared::new(Mutable::new(queue::State::new(crate::Options::default())));
     let sender = OwnShared::new(queue::Sender::new(state.clone(), 0));
     let context = Context {
+        roots: Vec::new(),
         pending: Mutable::new(None),
         sender: sender.clone(),
         watches: MutableOnDemand::new(BTreeMap::from([(PathBuf::from("/watched"), false)])),
@@ -203,6 +207,7 @@ fn coalesced_subtrees_preserve_coverage_only_when_disjoint_from_the_logical_watc
         let state = OwnShared::new(Mutable::new(queue::State::new(crate::Options::default())));
         let sender = OwnShared::new(queue::Sender::new(state.clone(), 0));
         let context = Context {
+            roots: Vec::new(),
             pending: Mutable::new(None),
             sender: sender.clone(),
             watches: MutableOnDemand::new(BTreeMap::from([
@@ -337,23 +342,29 @@ fn identity_checks_cover_reduced_native_roots() -> gix_error::TestResult {
         ],
         sender,
     )?;
-    assert_eq!(stream.roots.len(), 1, "nested logical watches share one native root");
     assert_eq!(
-        stream.roots[0].path, root,
+        stream.context.roots.len(),
+        1,
+        "nested logical watches share one native root"
+    );
+    assert_eq!(
+        stream.context.roots[0].path, root,
         "aliased logical paths reduce to the canonical outer directory"
     );
     std::fs::rename(&child, root.join("old-child"))?;
     std::fs::create_dir(&child)?;
-    stream.verify_roots()?;
+    stream.context.verify_roots()?;
     std::fs::rename(&root, parent.join("old-root"))?;
     std::fs::create_dir(&root)?;
     let error = stream
+        .context
         .verify_roots()
         .expect_err("replacing a native root loses coverage");
     assert!(error.is_conflict(), "root replacement requires coverage reconciliation");
     std::fs::remove_dir(&root)?;
     std::os::unix::fs::symlink(parent.join("old-root"), &root)?;
     let error = stream
+        .context
         .verify_roots()
         .expect_err("a symlink to the moved original directory must not hide native root replacement");
     assert!(
