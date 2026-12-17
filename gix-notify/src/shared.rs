@@ -73,6 +73,21 @@ impl WatchPool {
         self.directories.subscribe(self.options)
     }
 
+    /// Create one subscriber per watch set, in input order, installing their union in one update.
+    ///
+    /// Each nonempty set starts with [`Loss::WatchSetChanged`]. Existing subscribers can receive
+    /// [`Loss::Rescan`] if physical coverage changes. Paths follow the rules of [`Self::watcher()`].
+    pub fn watchers(&self, sets: impl IntoIterator<Item = impl IntoIterator<Item = Watch>>) -> Result<Vec<Watcher>> {
+        let paths = sets
+            .into_iter()
+            .map(|set| self.directories.paths(set))
+            .collect::<Result<Vec<_>>>()?;
+        let watchers: Vec<_> = paths.iter().map(|_| self.watcher()).collect();
+        self.directories
+            .replace(watchers.iter().map(|watcher| &watcher.state).zip(paths))?;
+        Ok(watchers)
+    }
+
     /// Subscribe to individual file names as with [`Watcher::new_for_files()`], including
     /// symlinks and absent files. These subscribers share a vnode worker independently of
     /// directory subscriptions. Changing the set of distinct names can invalidate other file subscribers.
@@ -230,12 +245,20 @@ impl Subscription {
     }
 
     pub(crate) fn replace(&mut self, watches: impl IntoIterator<Item = Watch>) -> Result {
+        self.pool.replace([(&self.state, self.pool.paths(watches)?)])?;
+        queue::wake(&self.state);
+        Ok(())
+    }
+}
+
+impl Registrations {
+    fn paths(&self, watches: impl IntoIterator<Item = Watch>) -> Result<BTreeMap<PathBuf, bool>> {
         let mut paths = BTreeMap::<PathBuf, bool>::new();
         for Watch { path, recursive } in watches {
             if !path.is_absolute() {
                 return Err(message!("watched path must be absolute: {}", path.display()).validation_error());
             }
-            if self.pool.files_only {
+            if self.files_only {
                 if recursive {
                     return Err(gix_error::validation("file path watches must be non-recursive").raise());
                 }
@@ -251,46 +274,53 @@ impl Subscription {
                 .or_insert(recursive);
         }
 
-        let mut watcher = lock(&self.pool.watcher);
-        let key = self.key();
-        let previous = {
-            let mut subscribers = lock(&self.pool.subscribers);
-            match subscribers.get_mut(&key) {
-                Some(subscriber) if subscriber.paths == paths => None,
-                Some(subscriber) => {
-                    subscriber.replacing = true;
-                    Some(std::mem::replace(&mut subscriber.paths, paths))
+        Ok(paths)
+    }
+
+    fn replace<'a>(&self, updates: impl IntoIterator<Item = (&'a Queue, BTreeMap<PathBuf, bool>)>) -> Result {
+        let mut watcher = lock(&self.watcher);
+        let mut previous = Vec::new();
+        {
+            let mut subscribers = lock(&self.subscribers);
+            for (state, paths) in updates {
+                let key = OwnShared::as_ptr(state) as usize;
+                if subscribers
+                    .get(&key)
+                    .map_or_else(|| paths.is_empty(), |existing| existing.paths == paths)
+                {
+                    continue;
                 }
-                None if paths.is_empty() => return Ok(()),
-                None => {
-                    subscribers.insert(
-                        key,
-                        Subscriber {
-                            paths,
-                            state: self.state.clone(),
-                            replacing: true,
-                        },
-                    );
-                    Some(BTreeMap::new())
-                }
+                lock(state).invalidate(Loss::WatchSetChanged);
+                let old = subscribers.insert(
+                    key,
+                    Subscriber {
+                        paths,
+                        state: state.clone(),
+                        replacing: true,
+                    },
+                );
+                previous.push((key, old));
             }
-        };
-        if previous.is_some() {
-            lock(&self.state).invalidate(Loss::WatchSetChanged);
         }
-        let replacement = self.pool.replace_union(&mut watcher);
-        if let Some(previous) = previous {
-            if let Some(subscriber) = lock(&self.pool.subscribers).get_mut(&key) {
-                // Physical replacement wakes the router synchronously before returning.
-                subscriber.replacing = false;
-                if replacement.is_err() {
-                    subscriber.paths = previous;
+        let replacement = self.replace_union(&mut watcher);
+        if !previous.is_empty() {
+            {
+                let mut subscribers = lock(&self.subscribers);
+                for (key, old) in previous {
+                    if replacement.is_ok() {
+                        // Physical replacement wakes the router synchronously before returning.
+                        subscribers.get_mut(&key).expect("registration is locked").replacing = false;
+                    } else if let Some(old) = old {
+                        subscribers.insert(key, old);
+                    } else {
+                        subscribers.remove(&key);
+                    }
                 }
             }
             if replacement.is_err()
-                && let Err(recovery_error) = self.pool.replace_union(&mut watcher)
+                && let Err(recovery_error) = self.replace_union(&mut watcher)
             {
-                let queues: Vec<_> = lock(&self.pool.subscribers)
+                let queues: Vec<_> = lock(&self.subscribers)
                     .values()
                     .map(|subscriber| subscriber.state.clone())
                     .collect();
@@ -299,9 +329,7 @@ impl Subscription {
                 }
             }
         }
-        replacement?;
-        queue::wake(&self.state);
-        Ok(())
+        replacement
     }
 }
 
