@@ -78,7 +78,9 @@ impl Repository {
     /// Prepare a pool to share across status calls. Its workers start when work is submitted,
     /// after loading the index for a standalone status call. An explicit `threads` overrides trusted
     /// `gitoxide.core.ioThreads`. Zero selects all logical cores. By default use four on
-    /// macOS to limit metadata contention, and all logical cores elsewhere.
+    /// macOS and all logical cores elsewhere. Even in larger pools, macOS shares four
+    /// slots for tracked-file metadata lookups across worktrees and submodules.
+    /// Directory walks and content comparisons can use the full pool.
     ///
     /// Set `idle_timeout` to let idle workers exit and restart on demand, or use
     /// `None` to keep them until the last pool handle is dropped.

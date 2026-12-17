@@ -50,7 +50,7 @@
 #![deny(missing_docs)]
 
 mod pool;
-pub use pool::ThreadPool;
+pub use pool::{MetadataPermit, ThreadPool};
 
 mod threading;
 pub use threading::*;
