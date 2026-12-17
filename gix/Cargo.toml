@@ -354,10 +354,6 @@ pack-cache-lru-dynamic = ["gix-pack/pack-cache-lru-dynamic"]
 ## Enable all features required for performance.
 max-performance = ["max-control"]
 
-## Decompress and compress objects with [`sirocco`](https://docs.rs/sirocco), which is faster than the
-## default `zlib-rs` at both.
-zlib-sirocco = ["gix-zlib/sirocco"]
-
 #! #### Other
 #!
 #! The catch-all of feature toggles.
@@ -808,7 +804,6 @@ exclude = [
     "blocking-http-transport-reqwest-rust-tls-trust-dns",
     "blocking-http-transport-reqwest-native-tls",
     "document-features",
-    "zlib-sirocco",
     # Direct dependency switches are exercised through their component features.
     "async-std",
     "gix-archive",

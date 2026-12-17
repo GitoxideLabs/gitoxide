@@ -162,8 +162,8 @@ mod new_from_header {
     }
 
     #[test]
-    fn restore_missing_trailer() -> gix_testtools::TestResult {
-        let pack = fs::read(fixture_path(SMALL_PACK))?;
+    fn verify_and_restore_with_missing_or_invalid_trailers() -> gix_testtools::TestResult {
+        let mut pack = fs::read(fixture_path(SMALL_PACK))?;
         let pack_end = pack.len() - gix_hash::Kind::Sha1.len_in_bytes();
         let mut iter = pack::data::input::BytesToEntriesIter::new_from_header(
             std::io::BufReader::new(&pack[..pack_end]),
@@ -190,6 +190,51 @@ mod new_from_header {
             num_objects - 1,
             "the last entry is not recoverable when its own zlib trailer is incomplete"
         );
+
+        pack[pack_end - 1] ^= 0xff;
+        let iter = pack::data::input::BytesToEntriesIter::new_from_header(
+            std::io::BufReader::new(pack.as_slice()),
+            Mode::Restore,
+            EntryDataMode::Ignore,
+            gix_hash::Kind::Sha1,
+        )?;
+        assert_eq!(
+            iter.collect::<gix_error::Result<Vec<_>>>()?.len(),
+            num_objects - 1,
+            "the last entry is not recoverable when its zlib checksum is invalid"
+        );
+
+        let mut hash = gix_hash::hasher(gix_hash::Kind::Sha1);
+        hash.update(&pack[..pack_end]);
+        pack[pack_end..].copy_from_slice(hash.try_finalize()?.as_slice());
+        let iter = pack::data::input::BytesToEntriesIter::new_from_header(
+            pack.as_slice(),
+            Mode::Verify,
+            EntryDataMode::Ignore,
+            gix_hash::Kind::Sha1,
+        )?;
+        let err = iter
+            .collect::<gix_error::Result<Vec<_>>>()
+            .expect_err("a valid pack hash cannot make an entry with a bad checksum valid");
+        assert!(err.is_corrupted(), "an invalid member checksum counts as corruption");
+
+        #[cfg(not(feature = "wasm"))]
+        {
+            let err = pack::Bundle::write_to_directory(
+                &mut pack.as_slice(),
+                None::<&std::path::Path>,
+                &mut gix_utils::progress::Discard,
+                &|| false,
+                None::<gix_object::find::Never>,
+                gix_hash::Kind::Sha1,
+                pack::bundle::write::Options::default(),
+            )
+            .expect_err("pack indexing must reject a bad member checksum during decoding");
+            assert!(
+                err.is_corrupted(),
+                "pack indexing identifies corruption during decoding"
+            );
+        }
         Ok(())
     }
 

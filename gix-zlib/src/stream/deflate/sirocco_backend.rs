@@ -1,4 +1,4 @@
-//! The writer's backend with the `sirocco` feature.
+//! The Sirocco encoder and buffer pool.
 
 use std::cell::RefCell;
 use std::io;
@@ -116,7 +116,6 @@ impl Backend {
             return Ok(0);
         }
         if self.finished {
-            // As `zlib-rs` does.
             return Err(io::Error::other(message("stream error").raise_erased()));
         }
         if self.state()?.input.len() == MAX_INPUT {

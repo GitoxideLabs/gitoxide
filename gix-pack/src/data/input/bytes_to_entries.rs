@@ -55,18 +55,43 @@ where
     ///
     /// Note that `read` is expected at the beginning of a valid pack data file with a header, entries and a trailer.
     pub fn new_from_header(
+        read: BR,
+        mode: input::Mode,
+        compressed: input::EntryDataMode,
+        object_hash: gix_hash::Kind,
+    ) -> Result<Self> {
+        Self::from_header(read, mode, compressed, object_hash, mode != input::Mode::AsIs)
+    }
+
+    /// Pack indexing validates checksums during decoding. Recovery must still stop at the first damaged entry.
+    #[cfg(not(feature = "wasm"))]
+    pub(crate) fn new_for_indexing(
+        read: BR,
+        mode: input::Mode,
+        compressed: input::EntryDataMode,
+        object_hash: gix_hash::Kind,
+    ) -> Result<Self> {
+        Self::from_header(read, mode, compressed, object_hash, mode == input::Mode::Restore)
+    }
+
+    fn from_header(
         mut read: BR,
         mode: input::Mode,
         compressed: input::EntryDataMode,
         object_hash: gix_hash::Kind,
-    ) -> Result<BytesToEntriesIter<BR>> {
+        check_member_checksums: bool,
+    ) -> Result<Self> {
         let mut header_data = [0u8; crate::data::header::SIZE];
         read.read_exact(&mut header_data).map_err(io_error)?;
 
         let (version, num_objects) = crate::data::header::decode(&header_data)?;
         let mut entries = BytesToEntriesIter {
             read,
-            measure: inflate::Measure::default(),
+            measure: if check_member_checksums {
+                inflate::Measure::with_checksum()
+            } else {
+                inflate::Measure::default()
+            },
             compressed,
             offset: crate::data::header::SIZE as u64,
             had_error: false,

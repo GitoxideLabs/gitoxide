@@ -677,6 +677,7 @@ cjHJZXWmV4CcRfmLsXzU8s2cR9A0DBvOxhPD1TlKC2JhBFXigjuL9U4Rbq9tdegB
             ("unrepresentable size", &body[..], u64::MAX, Tail::Valid),
             ("long body", &body[..], 64, Tail::Valid),
             ("missing checksum", &body[..], body.len() as u64, Tail::MissingChecksum),
+            ("short stream missing checksum", &body[..1], 128, Tail::MissingChecksum),
             ("trailing bytes after prefix", &body[..1], 1, Tail::TrailingBytes),
             (
                 "trailing bytes after rest",
@@ -686,7 +687,7 @@ cjHJZXWmV4CcRfmLsXzU8s2cR9A0DBvOxhPD1TlKC2JhBFXigjuL9U4Rbq9tdegB
             ),
         ];
         let (fixture, ()) =
-            gix_testtools::scripted_fixture_read_only_with_post("repo_with_loose_objects.sh", 6, |fixture| {
+            gix_testtools::scripted_fixture_read_only_with_post("repo_with_loose_objects.sh", 7, |fixture| {
                 if let gix_testtools::FixtureState::Uninitialized(path) = fixture {
                     for (name, body, size, tail) in cases {
                         let objects = path.join(name);
@@ -741,6 +742,10 @@ cjHJZXWmV4CcRfmLsXzU8s2cR9A0DBvOxhPD1TlKC2JhBFXigjuL9U4Rbq9tdegB
                 continue;
             }
             assert!(err.is_corrupted(), "{name}: invalid loose objects are corrupt");
+            if matches!(tail, Tail::MissingChecksum) && body.len() == 1 {
+                assert_eq!(buf.capacity(), 0, "a short truncated stream fails before allocation");
+                continue;
+            }
             if matches!(tail, Tail::TrailingBytes) {
                 let expected = std::fs::read_to_string(objects.join("fsck.error"))?;
                 assert_eq!(

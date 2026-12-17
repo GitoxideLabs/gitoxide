@@ -6,12 +6,14 @@ pub enum Mode {
     AsIs,
     /// Generate an own hash and trigger an error on the last iterated object
     /// if it does not match the hash provided with the pack.
+    /// Iterating entries directly also verifies each entry's zlib checksum.
     ///
     /// This way the one iterating the data cannot miss corruption as long as
     /// the iteration is continued through to the end.
     Verify,
     /// Generate an own hash and if there was an error or the objects are depleted early
     /// due to partial packs, return the last valid entry and with our own hash thus far.
+    /// Each entry's zlib checksum is checked before yielding it.
     /// Note that the existing pack hash, if present, will be ignored.
     /// As we won't know which objects fails, every object will have the hash obtained thus far.
     /// This also means that algorithms must know about this possibility, or else might wrongfully

@@ -8,7 +8,7 @@ license = "MIT OR Apache-2.0"
 description = "Strict, streaming character encodings for Git"
 authors = ["Sebastian Thiel <sebastian.thiel@icloud.com>"]
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 include = [
     "/src/**/*",
     "/build.rs",

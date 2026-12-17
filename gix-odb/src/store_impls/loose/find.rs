@@ -100,7 +100,7 @@ impl Store {
         };
         let mut header = [0_u8; HEADER_MAX_SIZE];
         let mut inflate = gix_zlib::Inflate::default();
-        let (status, _consumed_in, consumed_out) = inflate.prefix(&map, &mut header).or_raise(context)?;
+        let (status, _consumed_in, consumed_out) = inflate.once(&map, &mut header).or_raise(context)?;
 
         if status == gix_zlib::Status::BufError {
             bail!(
@@ -124,9 +124,12 @@ impl Store {
         let mut header = [0_u8; HEADER_MAX_SIZE];
 
         let mut inflate = gix_zlib::Inflate::default();
-        let (status, consumed_in, consumed_out) = inflate.prefix(&map, &mut header)?;
+        let (status, consumed_in, consumed_out) = inflate.once(&map, &mut header)?;
         if status == gix_zlib::Status::BufError {
             bail!(corruption("The zlib status indicated an error, status was 'BufError'"));
+        }
+        if status != gix_zlib::Status::StreamEnd && consumed_out < header.len() {
+            bail!(corruption("Zlib stream did not reach its end"));
         }
 
         let (kind, size, header_size) = gix_object::decode::loose_header(&header[..consumed_out])?;
@@ -149,7 +152,7 @@ impl Store {
             out.extend_from_slice(body_prefix);
         } else {
             let body_len = usize::try_from(size).or_raise(allocation_error)?;
-            // The sirocco backend needs the header in its output buffer to resume inflation.
+            // The decoder needs the header in its output buffer to resume inflation.
             let buffer_len = body_len.checked_add(header_size).ok_or_raise(allocation_error)?;
             out.try_reserve(buffer_len).or_raise(allocation_error)?;
             let actual = inflate.rest(&mut input, &header[..consumed_out], header_size, out, body_len)?;

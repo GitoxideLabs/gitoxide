@@ -17,7 +17,6 @@
             "gix/serde",
             "gix/sha256",
             "gix/tracing-detail",
-            "gix/zlib-sirocco",
           ],
         },
       },
