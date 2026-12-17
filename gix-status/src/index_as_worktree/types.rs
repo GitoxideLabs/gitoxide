@@ -10,6 +10,8 @@ pub struct Options {
     /// Capabilities of the file system which affect the status computation.
     pub fs: gix_fs::Capabilities,
     /// Shared workers for status, or `None` to run on the caller.
+    /// On macOS the pool limits concurrent batches of tracked-file metadata
+    /// lookups to four across all scans, including submodules.
     pub thread_pool: Option<gix_parallel::ThreadPool>,
     /// Options that control how stat comparisons are made when checking if a file is fresh.
     pub stat: gix_index::entry::stat::Options,

@@ -11,7 +11,43 @@ mod scheduler;
 #[derive(Clone, Debug)]
 pub struct ThreadPool(#[cfg(feature = "parallel")] std::sync::Arc<scheduler::Pool>);
 
+/// A reservation for a burst of filesystem metadata calls. Dropping it
+/// lets another worker of the same pool use its slot.
+#[must_use = "hold the permit until the metadata calls are done"]
+pub struct MetadataPermit<'a> {
+    #[cfg(feature = "parallel")]
+    release: Option<&'a crossbeam_channel::Receiver<()>>,
+    #[cfg(not(feature = "parallel"))]
+    _pool: &'a ThreadPool,
+}
+
+impl Drop for MetadataPermit<'_> {
+    fn drop(&mut self) {
+        #[cfg(feature = "parallel")]
+        if let Some(release) = self.release {
+            release.recv().expect("the permit owns one slot");
+        }
+    }
+}
+
 impl ThreadPool {
+    /// Reserve a metadata slot for this worker. On macOS at most four workers
+    /// across all clones can issue bursts of `lstat` calls concurrently. Elsewhere
+    /// metadata uses the full worker budget.
+    ///
+    /// Release the permit before submitting or waiting for other work.
+    pub fn acquire_metadata(&self) -> MetadataPermit<'_> {
+        MetadataPermit {
+            #[cfg(feature = "parallel")]
+            release: self.0.metadata.as_ref().map(|(acquire, release)| {
+                acquire.send(()).expect("the pool owns the receiver");
+                release
+            }),
+            #[cfg(not(feature = "parallel"))]
+            _pool: self,
+        }
+    }
+
     /// Prepare a pool for `threads` workers, or one per logical core if zero.
     ///
     /// With `idle_timeout`, each worker exits after waiting that long without work.

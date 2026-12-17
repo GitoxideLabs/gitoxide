@@ -178,6 +178,7 @@ impl Local {
 
 pub(super) struct Pool {
     shared: Arc<Shared>,
+    pub(super) metadata: Option<(Sender<()>, Receiver<()>)>,
     submit: Sender<Job>,
 }
 
@@ -192,6 +193,9 @@ impl Pool {
         let mut queues = Vec::new();
         queues.try_reserve_exact(size).map_err(std::io::Error::other)?;
         queues.extend((0..size).map(|_| Worker::new_lifo()));
+        // More concurrent lstat calls on macOS cost substantially more kernel time
+        // without improving throughput. Keep the rest of the pool available for I/O.
+        const METADATA_LIMIT: usize = 4;
         let (wake, ready) = bounded(1);
         let (submit, roots) = unbounded();
         Ok(Self {
@@ -206,6 +210,7 @@ impl Pool {
                     queues: queues.into_iter().map(Some).collect(),
                 }),
             }),
+            metadata: (cfg!(target_os = "macos") && size > METADATA_LIMIT).then(|| bounded(METADATA_LIMIT)),
             submit,
         })
     }
