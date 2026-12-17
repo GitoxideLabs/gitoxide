@@ -26,10 +26,16 @@ fn shared_watches_route_events_without_replacing_overlapping_coverage() -> TestR
     let root = directory.path().canonicalize()?;
     let child = root.join("child");
     fs::create_dir(&child)?;
-    for backend in [BackendMode::Auto, BackendMode::Poll] {
+    for (backend, recursive) in [
+        (BackendMode::Auto, true),
+        (BackendMode::Poll, true),
+        // FSEvents covers the entire subtree even for a shallow subscription.
+        #[cfg(target_os = "macos")]
+        (BackendMode::Auto, false),
+    ] {
         // kqueue requires a fresh baseline after topology changes.
-        let outside = root.join(format!("{backend:?}-outside"));
-        let inside = child.join(format!("{backend:?}-inside"));
+        let outside = root.join(format!("{backend:?}-{recursive}-outside"));
+        let inside = child.join(format!("{backend:?}-{recursive}-inside"));
         fs::File::create(&outside)?.set_modified(SystemTime::UNIX_EPOCH)?;
         fs::File::create(&inside)?.set_modified(SystemTime::UNIX_EPOCH)?;
 
@@ -42,7 +48,7 @@ fn shared_watches_route_events_without_replacing_overlapping_coverage() -> TestR
         let mut narrow = pool.watcher();
         broad.replace([Watch {
             path: root.clone(),
-            recursive: true,
+            recursive,
         }])?;
         let baseline = broad.drain(Budget::default());
         narrow.replace([Watch {
@@ -52,7 +58,7 @@ fn shared_watches_route_events_without_replacing_overlapping_coverage() -> TestR
         assert_eq!(
             broad.drain(Budget::default()).generation,
             baseline.generation,
-            "a subscriber under an existing recursive root needs no physical replacement"
+            "a subscriber under an existing native root needs no physical replacement"
         );
         assert_eq!(
             narrow.drain(Budget::default()).loss,
@@ -61,7 +67,7 @@ fn shared_watches_route_events_without_replacing_overlapping_coverage() -> TestR
         );
 
         fs::write(&outside, "parent only")?;
-        fs::write(&inside, "both subscribers")?;
+        fs::write(&inside, "nested change")?;
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut broad_paths = Vec::new();
         let mut narrow_paths = Vec::new();
@@ -74,7 +80,10 @@ fn shared_watches_route_events_without_replacing_overlapping_coverage() -> TestR
                 );
                 paths.extend(batch.events.into_iter().flat_map(|event| event.paths));
             }
-            if broad_paths.contains(&outside) && broad_paths.contains(&inside) && narrow_paths.contains(&inside) {
+            if broad_paths.contains(&outside)
+                && (!recursive || broad_paths.contains(&inside))
+                && narrow_paths.contains(&inside)
+            {
                 break;
             }
             assert!(
@@ -86,6 +95,11 @@ fn shared_watches_route_events_without_replacing_overlapping_coverage() -> TestR
         assert!(
             !narrow_paths.contains(&outside),
             "siblings outside a subscriber's scope are filtered"
+        );
+        assert_eq!(
+            broad_paths.contains(&inside),
+            recursive,
+            "a shallow subscriber retains its depth limit"
         );
         drop(narrow);
         assert_eq!(

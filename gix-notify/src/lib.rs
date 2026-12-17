@@ -37,7 +37,9 @@
 //! - **macOS (FSEvents):** share one stream, dispatch queue, control worker, and set of root
 //!   identity checks. With separate watchers, a change on an overlapping path can reach each
 //!   stream's callback; a pool uses one stream for its subscribers. FSEvents already covers
-//!   subtrees without a registration for each directory.
+//!   subtrees without a registration for each directory. Adding or removing subscriptions
+//!   beneath retained directory roots updates the stream's filter in place, even when the
+//!   parent subscribes only to direct children.
 //! - **Linux (inotify):** share one instance and avoid walking and registering overlapping directory
 //!   trees twice. This saves entries against the per-user inotify watch limit.
 //! - **Windows (`ReadDirectoryChangesW`):** share one completion port and worker. Avoid duplicate
@@ -518,6 +520,15 @@ impl Watcher {
                 .and_modify(|recursive| *recursive |= watch.recursive)
                 .or_insert(watch.recursive);
         }
+        self.replace_paths(&paths, needs_polling, false)
+    }
+
+    fn replace_paths(
+        &mut self,
+        paths: &std::collections::BTreeMap<PathBuf, bool>,
+        needs_polling: impl Fn(&Path) -> bool,
+        _pooled: bool,
+    ) -> Result {
         let backend_mode = self.options.backend;
         #[cfg(target_os = "macos")]
         let backend_mode = if matches!(self.backend, WatcherBackend::Files(_)) {
@@ -552,8 +563,18 @@ impl Watcher {
             let mut state = lock(&self.state);
             #[cfg(test)]
             let mut state = tests::lock_for_reuse(&self.state);
-            if desired == self.desired && polled == self.polled && !state.needs_restart {
-                return Ok(());
+            if !state.needs_restart && polled == self.polled {
+                if desired == self.desired {
+                    return Ok(());
+                }
+                #[cfg(target_os = "macos")]
+                if _pooled
+                    && let WatcherBackend::Directory(Some(backend)) = &self.backend
+                    && backend.update_filter(&desired)
+                {
+                    self.desired = desired;
+                    return Ok(());
+                }
             }
             let reuse_native = match &self.backend {
                 WatcherBackend::Directory(backend) => backend.is_none() == desired.is_empty(),
