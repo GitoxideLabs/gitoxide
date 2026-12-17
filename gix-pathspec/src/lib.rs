@@ -139,6 +139,7 @@ bitflags! {
     #[derive(Default, PartialEq, Eq, Debug, Hash, Ord, PartialOrd, Clone, Copy)]
     pub struct MagicSignature: u32 {
         /// Matches patterns from the root of the repository
+        /// and preserves the spelling of relative patterns during matching.
         const TOP = 1 << 0;
         /// Request ASCII case-insensitive matching (`:(icase)`).
         ///

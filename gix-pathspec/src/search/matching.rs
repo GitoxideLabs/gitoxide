@@ -307,6 +307,7 @@ impl Spec {
             }
         };
         let must_be_dir = self.pattern.signature.contains(MagicSignature::MUST_BE_DIR);
+        let pattern_path = self.match_path();
         if let Some(pos) = self.wildcard_pos
             && let Some((head, suffix)) = path.split_at_checked(pos)
         {
@@ -323,18 +324,18 @@ impl Spec {
                 glob
             };
             let start = prefix.len() + usize::from(!prefix.is_empty());
-            if matches_literal(&self.pattern.path[start..pos], &head[start..]) && glob.matches(suffix.as_bstr(), mode) {
+            if matches_literal(&pattern_path[start..pos], &head[start..]) && glob.matches(suffix.as_bstr(), mode) {
                 return Some(WildcardMatch);
             }
         }
 
-        let (head, rest) = path.split_at_checked(self.pattern.path.len())?;
-        if !matches_literal(&self.pattern.path, head) {
+        let (head, rest) = path.split_at_checked(pattern_path.len())?;
+        if !matches_literal(pattern_path, head) {
             return None;
         }
         match rest.first() {
             Some(b'/') => Some(Prefix),
-            None if is_dir || is_gitlink && !self.top_directory_spelling_changed || !must_be_dir => Some(Verbatim),
+            None if is_dir || is_gitlink || !must_be_dir => Some(Verbatim),
             _ => None,
         }
     }
@@ -344,20 +345,21 @@ impl Spec {
             return true;
         }
         let pattern = &self.pattern;
-        let prefix_len = self.wildcard_pos.unwrap_or(pattern.path.len());
+        let pattern_path = self.match_path();
+        let prefix_len = self.wildcard_pos.unwrap_or(pattern_path.len());
         let len = prefix_len.min(path.len());
         let same_prefix = if pattern.signature.contains(MagicSignature::ICASE) {
             let fixed_len = len.min(pattern.prefix_len);
-            path[..fixed_len] == pattern.path[..fixed_len]
-                && path[fixed_len..len].eq_ignore_ascii_case(&pattern.path[fixed_len..len])
+            path[..fixed_len] == pattern_path[..fixed_len]
+                && path[fixed_len..len].eq_ignore_ascii_case(&pattern_path[fixed_len..len])
         } else {
-            path[..len] == pattern.path[..len]
+            path[..len] == pattern_path[..len]
         };
         if !same_prefix {
             return false;
         }
         if len < prefix_len {
-            return is_dir != Some(false) && pattern.path[len] == b'/';
+            return is_dir != Some(false) && pattern_path[len] == b'/';
         }
         if self.wildcard_pos.is_some() {
             return true;

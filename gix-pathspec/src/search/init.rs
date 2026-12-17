@@ -1,3 +1,4 @@
+use bstr::ByteSlice;
 use gix_error::Result;
 use std::path::Path;
 
@@ -10,17 +11,21 @@ fn mapping_from_pattern(
     root: &Path,
     sequence_number: usize,
 ) -> Result<gix_glob::search::pattern::Mapping<Spec>> {
-    let extra_top_slashes = if pathspec.signature.contains(MagicSignature::TOP) {
-        pathspec.path.iter().rev().take_while(|&&byte| byte == b'/').count()
+    let original_top_path = if pathspec.signature.contains(MagicSignature::TOP)
+        && !gix_path::is_absolute(gix_path::from_bstr(pathspec.path.as_bstr())?.as_ref())
+    {
+        Some(pathspec.path.clone())
     } else {
-        0
+        None
     };
-    let top_directory = pathspec
-        .signature
-        .contains(MagicSignature::TOP | MagicSignature::MUST_BE_DIR)
-        .then(|| pathspec.path.clone());
     pathspec.normalize(prefix, root)?;
-    let suffix = &pathspec.path[pathspec.prefix_len..];
+    let original_top_path = original_top_path.filter(|original| *original != pathspec.path);
+    if original_top_path.is_some() {
+        pathspec.nil = false;
+        pathspec.prefix_len = 0;
+    }
+    let match_path = original_top_path.as_ref().unwrap_or(&pathspec.path);
+    let suffix = &match_path[pathspec.prefix_len..];
     let suffix = suffix.strip_prefix(b"/").unwrap_or(suffix);
     let mut glob = gix_glob::Pattern::from_bytes_without_negation(suffix).unwrap_or_else(|| gix_glob::Pattern {
         text: suffix.into(),
@@ -34,14 +39,16 @@ fn mapping_from_pattern(
         .map(|pos| {
             // Pathspec wildmatch starts at the first wildcard, so a leading `**` can span `/`.
             glob.text.drain(..pos);
+            if original_top_path.is_some() && suffix.ends_with(b"/") {
+                glob.text.push(b'/');
+            }
             glob.first_wildcard_pos = Some(0);
-            pathspec.path.len() - suffix.len() + pos
+            match_path.len() - suffix.len() + pos
         });
     let slash_terminated_glob = (wildcard_pos.is_some() && pathspec.signature.contains(MagicSignature::MUST_BE_DIR))
         .then(|| {
             let mut glob = glob.clone();
-            // Top magic keeps the original slash spelling, including slashes removed by normalization.
-            glob.text.extend(std::iter::repeat_n(b'/', 1 + extra_top_slashes));
+            glob.text.push(b'/');
             glob
         });
     Ok(gix_glob::search::pattern::Mapping {
@@ -49,7 +56,7 @@ fn mapping_from_pattern(
         value: Spec {
             wildcard_pos,
             slash_terminated_glob,
-            top_directory_spelling_changed: top_directory.is_some_and(|path| path != pathspec.path),
+            original_top_path,
             attrs_match: {
                 (!pathspec.attributes.is_empty()).then(|| {
                     let mut out = gix_attributes::search::Outcome::default();
