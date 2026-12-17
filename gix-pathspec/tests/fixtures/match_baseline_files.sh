@@ -29,7 +29,7 @@ git add . && git commit -m init
 # this is to avoid issues on windows, which might not be able to manifest these files.
 git -c core.protectNTFS=false update-index --add --cacheinfo 100644 "$(git rev-parse HEAD:goo)" "g*"
 git update-index --add --cacheinfo 100644 "$(git rev-parse HEAD:goo)" "!a"
-for p in bar bAr BAR foo/bar foo/bAr foo/BAR fOo/bar fOo/bAr fOo/BAR FOO/bar FOO/bAr FOO/BAR; do
+for p in bar bAr BAR foo/bar foo/bAr foo/BAR fOo/bar fOo/bAr fOo/BAR FOO/bar FOO/bAr FOO/BAR sub/deep/bar; do
   git -c core.ignoreCase=false update-index --add --cacheinfo 100644 "$(git rev-parse HEAD:goo)" "$p"
 done
 git -c core.protectNTFS=false update-index --add --cacheinfo 100644 "$(git rev-parse HEAD:goo)" "    " # 4 x space
@@ -69,6 +69,12 @@ baseline ':(literal,icase)G[o][O]'
 baseline ':(glob)g[o][o]'
 baseline ':(glob,icase)g[o][O]'
 baseline ':(glob)**/bar'
+# A leading ** in the wildcard portion of a pathspec can span slashes.
+baseline ':(glob)su**'
+baseline ':(glob)su**/bar'
+baseline ':(glob,icase)SU**/bar'
+baseline ':(glob)su?**/bar'
+baseline ':(glob)sub/*'
 baseline ':(literal)**/bar'
 baseline '**/bar'
 baseline '*/bar'

@@ -123,7 +123,7 @@ fn directory_matching_uses_a_trailing_slash() -> TestResult {
         (":(glob)dir/sub/**", (Some(WildcardMatch), false), None, None),
         (
             ":(glob)dir/s**",
-            (None, false),
+            (Some(WildcardMatch), false),
             Some(WildcardMatch),
             Some(WildcardMatch),
         ),

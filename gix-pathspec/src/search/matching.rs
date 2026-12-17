@@ -270,38 +270,42 @@ impl Spec {
             return Some(Always);
         }
 
-        let case = if ignore_case { Case::Fold } else { Case::Sensitive };
-        let glob_mode = match self.pattern.search_mode {
-            SearchMode::ShellGlob => Some(Mode::empty()),
-            SearchMode::Literal => None,
-            SearchMode::PathAwareGlob => Some(Mode::NO_MATCH_SLASH_LITERAL),
+        let matches_literal = |pattern: &[u8], value: &[u8]| {
+            if ignore_case {
+                pattern.eq_ignore_ascii_case(value)
+            } else {
+                pattern == value
+            }
         };
-        if let Some(mode) = glob_mode.filter(|_| self.wildcard_pos.is_some()) {
+        let must_be_dir = self.pattern.signature.contains(MagicSignature::MUST_BE_DIR);
+        if let Some(pos) = self.wildcard_pos
+            && (is_dir || !must_be_dir)
+            && let Some((head, suffix)) = path.split_at_checked(pos)
+        {
+            let mut mode = Mode::empty();
+            mode.set(
+                Mode::NO_MATCH_SLASH_LITERAL,
+                self.pattern.search_mode == SearchMode::PathAwareGlob,
+            );
+            mode.set(Mode::IGNORE_CASE, ignore_case);
             let glob = if is_dir && path.ends_with(b"/") {
                 self.slash_terminated_glob.as_ref().unwrap_or(glob)
             } else {
                 glob
             };
             let start = prefix.len() + usize::from(!prefix.is_empty());
-            if path
-                .get(start..)
-                .is_some_and(|suffix| glob.matches_repo_relative_path(suffix.as_bstr(), None, Some(is_dir), case, mode))
-            {
+            if matches_literal(&self.pattern.path[start..pos], &head[start..]) && glob.matches(suffix.as_bstr(), mode) {
                 return Some(WildcardMatch);
             }
         }
 
         let (head, rest) = path.split_at_checked(self.pattern.path.len())?;
-        let matched = match case {
-            Case::Sensitive => self.pattern.path == head,
-            Case::Fold => self.pattern.path.eq_ignore_ascii_case(head),
-        };
-        if !matched {
+        if !matches_literal(&self.pattern.path, head) {
             return None;
         }
         match rest.first() {
             Some(b'/') => Some(Prefix),
-            None if is_dir || !self.pattern.signature.contains(MagicSignature::MUST_BE_DIR) => Some(Verbatim),
+            None if is_dir || !must_be_dir => Some(Verbatim),
             _ => None,
         }
     }

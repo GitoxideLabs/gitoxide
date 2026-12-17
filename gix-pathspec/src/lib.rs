@@ -165,7 +165,8 @@ pub enum SearchMode {
     ShellGlob,
     /// Special characters in the pattern, like `*` or `?`, are treated literally, effectively turning off globbing.
     Literal,
-    /// A single `*` will not match a `/` in the pattern, but a `**` will
+    /// A single `*` does not match `/`. A run of two or more stars can match `/` at a
+    /// directory boundary or when it begins the wildcard portion of the pathspec.
     PathAwareGlob,
 }
 
