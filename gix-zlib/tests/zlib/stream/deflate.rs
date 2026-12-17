@@ -208,6 +208,31 @@ fn writer_clone_and_reset() -> gix_error::TestResult {
 }
 
 #[test]
+fn writer_can_be_created_during_thread_shutdown() {
+    struct FinalWrite;
+
+    impl Drop for FinalWrite {
+        fn drop(&mut self) {
+            let data = b"write during thread shutdown";
+            let output = compressed(data, Compression::BEST_SPEED);
+            assert_deflate_buffer(output, data).expect("the final stream can be decoded");
+        }
+    }
+
+    std::thread_local! {
+        static FINAL_WRITE: FinalWrite = const { FinalWrite };
+    }
+
+    std::thread::spawn(|| {
+        // Register this destructor first so it can run after the writer's encoder cache is dropped.
+        FINAL_WRITE.with(|_| {});
+        drop(deflate::Write::new(io::sink(), Compression::BEST_SPEED));
+    })
+    .join()
+    .expect("the writer works during thread-local destruction");
+}
+
+#[test]
 fn writes_after_finishing_fail_until_reset() -> gix_error::TestResult {
     let mut writer = deflate::Write::new(Vec::new(), Compression::BEST_SPEED);
     writer.write_all(b"first")?;

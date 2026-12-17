@@ -39,11 +39,14 @@ thread_local! {
 impl State {
     /// A state for `level` from this thread's pool, or a new one.
     fn take(level: Level) -> State {
-        let pooled = POOL.with(|pool| {
-            let mut pool = pool.borrow_mut();
-            let i = pool.iter().position(|s| s.encoder.level() == level)?;
-            Some(pool.swap_remove(i))
-        });
+        let pooled = POOL
+            .try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                let i = pool.iter().position(|s| s.encoder.level() == level)?;
+                Some(pool.swap_remove(i))
+            })
+            .ok()
+            .flatten();
         pooled.unwrap_or_else(|| State {
             encoder: Encoder::new(sirocco::Format::Zlib, level),
             input: Vec::new(),
