@@ -30,7 +30,7 @@ baseline ':(literal,literal)'
 baseline ':(top,top)'
 baseline ':(icase,icase)'
 baseline ':(attr,attr)'
-baseline ':!^(exclude,exclude)'
+baseline ':(exclude,exclude)'
 
 # empty_signatures
 baseline '.'
@@ -61,6 +61,11 @@ baseline ':!some/path'
 baseline ':!!some/path'
 baseline ':/!some/path'
 baseline ':!/^/:some/path'
+# Only `:(` at the start of the input introduces long magic.
+baseline ':/(build)'
+baseline ':/:(icase)file'
+baseline ':!^(exclude,exclude)'
+baseline ':!(literal)some/*path'
 
 # signatures_and_searchmodes
 baseline ':(top)'
@@ -71,7 +76,7 @@ baseline ':(literal)'
 baseline ':(glob)'
 baseline ':(top,exclude)'
 baseline ':(icase,literal)'
-baseline ':!(literal)some/*path'
+baseline ':(exclude,literal)some/*path'
 baseline ':(top,literal,icase,attr,exclude)some/path'
 baseline ':(top,glob,icase,attr,exclude)some/path'
 

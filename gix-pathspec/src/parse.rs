@@ -7,6 +7,7 @@ use crate::{Defaults, MagicSignature, Pattern, SearchMode};
 
 impl Pattern {
     /// Try to parse a path-spec pattern from the given `input` bytes.
+    /// Long magic starts with `:(`. After short magic such as `:/`, parentheses belong to the path.
     /// Errors store the offending input, keyword, or attribute value bytes as `input`
     /// [metadata](gix_error::Error::metadata()).
     pub fn from_bytes(
@@ -37,13 +38,12 @@ impl Pattern {
         };
 
         let mut cursor = 0;
-        if input.first() == Some(&b':') {
-            cursor += 1;
+        if input.starts_with(b":(") {
+            cursor = 2;
+            parse_long_keywords(input, &mut p, &mut cursor)?;
+        } else if input.first() == Some(&b':') {
+            cursor = 1;
             p.signature |= parse_short_keywords(input, &mut cursor)?;
-            if let Some(b'(') = input.get(cursor) {
-                cursor += 1;
-                parse_long_keywords(input, &mut p, &mut cursor)?;
-            }
         }
 
         if search_mode != Default::default() && p.search_mode == Default::default() {
