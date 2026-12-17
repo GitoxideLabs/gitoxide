@@ -91,3 +91,13 @@ baseline ':(icase)foo'
 baseline ':(icase)foo/*'
 baseline ':(icase)foo*'
 baseline ':(icase)foo/bar'
+# A `**` right behind the literal part of a `:(glob)` pathspec may match `/`: Git compares that part as it is and
+# passes only the rest to `wildmatch()`, where the `**` is at the start. So `:(glob)sub**` selects everything below
+# `sub/`, as `:(glob)sub/**` does, while a single `*` stays in one directory.
+baseline ':(glob)sub**'
+baseline ':(glob)sub/**'
+baseline ':(glob)su**/bar'
+baseline ':(glob)sub*'
+baseline ':(glob)sub/b*'
+baseline ':(glob)foo**'
+baseline ':(glob,icase)FOO**'

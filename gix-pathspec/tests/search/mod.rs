@@ -122,8 +122,9 @@ fn directory_matching_uses_a_trailing_slash() -> TestResult {
         ("dir/sub?", (Some(WildcardMatch), false), None, None),
         (":(glob)dir/sub/**", (Some(WildcardMatch), false), None, None),
         (
+            // Like Git, this selects everything below `dir/s`, so the directory itself is selected as well.
             ":(glob)dir/s**",
-            (None, false),
+            (Some(WildcardMatch), false),
             Some(WildcardMatch),
             Some(WildcardMatch),
         ),
@@ -147,6 +148,68 @@ fn directory_matching_uses_a_trailing_slash() -> TestResult {
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn glob_double_star_behind_a_literal_part_may_match_slashes() -> TestResult {
+    // Git compares the part of a `:(glob)` pathspec before the first wildcard as it is and passes only the rest
+    // to `wildmatch()` (`git_fnmatch()` in `dir.c`). A `**` right behind that part is at the start of what
+    // `wildmatch()` sees then, so it may match `/` although the documentation only says so of a leading `**/`,
+    // `/**/` and a trailing `/**`. These are the answers of `git ls-files` for a working tree holding the paths
+    // below, given by Git 2.43.0, 2.53.0 and 2.54.0 alike:
+    for (spec, matched) in [
+        (
+            ":(glob)dir**",
+            &["dir/file", "dir/other", "dir/sub/file", "dir/sub/sub2/file"] as &[_],
+        ),
+        (":(glob)dir/s**", &["dir/sub/file", "dir/sub/sub2/file"]),
+        (
+            ":(glob,icase)DIR**",
+            &["dir/file", "dir/other", "dir/sub/file", "dir/sub/sub2/file"],
+        ),
+        // The documented spelling gives the same answer.
+        (":(glob)dir/**/file", &["dir/file", "dir/sub/file", "dir/sub/sub2/file"]),
+        (":(glob)x**/z", &["x/y/z", "x/z"]),
+        // A single `*` behind the literal part stays within one directory, and so does a `**` that is followed by
+        // more than a slash. A `**` that is not right behind the literal part does not cross `/` either.
+        (":(glob)dir/*", &["dir/file", "dir/other"]),
+        (":(glob)dir/s*ic", &[]),
+        (":(glob)dir?**", &[]),
+    ] {
+        let mut search = gix_pathspec::Search::from_specs(pathspecs(&[spec]), None, Path::new(""))?;
+        for path in [
+            "dir/file",
+            "dir/other",
+            "dir/sub/file",
+            "dir/sub/sub2/file",
+            "x/y/z",
+            "x/z",
+        ] {
+            assert_eq!(
+                search
+                    .pattern_matching_relative_path(path.into(), Some(false), &mut no_attrs)?
+                    .is_some(),
+                matched.contains(&path),
+                "{spec} and {path}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn glob_double_star_behind_a_literal_part_selects_directories() -> TestResult {
+    // Everything below `dir/` is selected by `:(glob)dir**`, so a walk may take each of these directories as a whole.
+    let mut search = gix_pathspec::Search::from_specs(pathspecs(&[":(glob)dir**"]), None, Path::new(""))?;
+    for directory in ["dir", "dir/sub", "dir/sub/x"] {
+        let matched = search
+            .match_directory(directory.into(), &mut no_attrs)?
+            .matched
+            .expect("the directory is selected");
+        assert_eq!(matched.kind, WildcardMatch, "{directory}");
+    }
+    assert!(search.match_directory("other".into(), &mut no_attrs)?.matched.is_none());
     Ok(())
 }
 

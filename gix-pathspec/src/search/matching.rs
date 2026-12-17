@@ -283,10 +283,15 @@ impl Spec {
                 glob
             };
             let start = prefix.len() + usize::from(!prefix.is_empty());
-            if path
-                .get(start..)
-                .is_some_and(|suffix| glob.matches_repo_relative_path(suffix.as_bstr(), None, Some(is_dir), case, mode))
-            {
+            let matched = path.get(start..).is_some_and(|suffix| {
+                let suffix = suffix.as_bstr();
+                if self.pattern.search_mode == SearchMode::PathAwareGlob {
+                    glob_matches_like_git(glob, suffix, is_dir, case, mode)
+                } else {
+                    glob.matches_repo_relative_path(suffix, None, Some(is_dir), case, mode)
+                }
+            });
+            if matched {
                 return Some(WildcardMatch);
             }
         }
@@ -335,4 +340,37 @@ impl Spec {
             _ => false,
         }
     }
+}
+
+/// Match a `:(glob)` pathspec like Git's `git_fnmatch()` in `dir.c` does: the part before the first wildcard is
+/// compared as it is, and only the rest goes through `wildmatch()`.
+///
+/// A `**` right behind that part is then at the start of what `wildmatch()` sees and may match `/`, although the
+/// documentation only says so of a leading `**/`, `/**/` and a trailing `/**`: `:(glob)dir**` selects everything
+/// below `dir/`, and `:(glob)src**/gen` also finds `src/a/gen`. Git 2.43.0 to 2.54.0 agree on that.
+///
+/// The pattern matching of `gix-glob` keeps one byte of that part instead, which is what Git does for ignore
+/// patterns. That difference stays: pathspecs are the only place where Git cuts the whole part off.
+fn glob_matches_like_git(glob: &gix_glob::Pattern, path: &BStr, is_dir: bool, case: Case, mode: Mode) -> bool {
+    if !is_dir && glob.mode.contains(gix_glob::pattern::Mode::MUST_BE_DIR) {
+        return false;
+    }
+    let literal_len = glob.first_wildcard_pos.unwrap_or(glob.text.len());
+    let literal: &[u8] = &glob.text[..literal_len];
+    path.split_at_checked(literal_len)
+        .filter(|&(head, _)| match case {
+            Case::Sensitive => head == literal,
+            Case::Fold => head.eq_ignore_ascii_case(literal),
+        })
+        .is_some_and(|(_, rest)| {
+            gix_glob::wildmatch(
+                glob.text[literal_len..].as_bstr(),
+                rest.as_bstr(),
+                mode | if case == Case::Fold {
+                    Mode::IGNORE_CASE
+                } else {
+                    Mode::empty()
+                },
+            )
+        })
 }
