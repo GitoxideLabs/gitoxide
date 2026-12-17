@@ -97,9 +97,12 @@ impl Core {
     /// The `core.excludesFile` key.
     pub const EXCLUDES_FILE: keys::Path = keys::Path::new_path("excludesFile", &config::Tree::CORE);
     /// The `core.attributesFile` key.
-    pub const ATTRIBUTES_FILE: keys::Path =
-        keys::Path::new_path("attributesFile", &config::Tree::CORE)
-            .with_deviation("for checkout - it's already queried but needs building of attributes group, and of course support during checkout");
+    pub const ATTRIBUTES_FILE: keys::Path = keys::Path::new_path("attributesFile", &config::Tree::CORE).with_deviation(
+        "During the initial clone checkout, Gitoxide checks and reads a relative `:(optional)` path \
+             from the destination worktree root. Git checks from the invocation directory before entering \
+             the worktree, then reads the selected path from the worktree root. Use an absolute path to \
+             avoid this difference.",
+    );
     /// The `core.sshCommand` key.
     pub const SSH_COMMAND: keys::Executable = keys::Executable::new_executable("sshCommand", &config::Tree::CORE)
         .with_environment_override("GIT_SSH_COMMAND");

@@ -489,8 +489,7 @@ impl Cache {
         let attribute_files = self
             .attribute_global_paths(attributes, Some(base_dir), &mut |_| {})?
             .into_iter()
-            .flatten()
-            .map(|path| base_dir.join(path));
+            .flatten();
         let info_attributes_path = common_dir.join("info").join("attributes");
         let mut buf = Vec::new();
         let mut collection = gix_attributes::search::MetadataCollection::default();
@@ -505,6 +504,7 @@ impl Cache {
     }
 
     /// Select attribute files in precedence order, observing candidates before optional-file checks and any fallback.
+    /// Resolve relative paths against `base_dir`, when given, before observing or returning them.
     #[cfg(feature = "attributes")]
     pub(crate) fn attribute_global_paths(
         &self,
@@ -513,6 +513,10 @@ impl Cache {
         observe: &mut dyn FnMut(&std::path::Path),
     ) -> Result<[Option<PathBuf>; 3]> {
         use gix_attributes::Source;
+        let with_base = |path| match base_dir {
+            Some(base) => base.join(path),
+            None => path,
+        };
         let configured_or_user_attributes = match trusted_file_path_with_observer(
             &self.resolved,
             Core::ATTRIBUTES_FILE,
@@ -526,13 +530,8 @@ impl Cache {
             gix_error::message("Failed to interpolate the attribute file configured at `core.attributesFile`")
         })? {
             Some(attributes) => Some(attributes),
-            None => {
-                if attributes.git {
-                    self.xdg_config_path("attributes").ok().flatten()
-                } else {
-                    None
-                }
-            }
+            None if attributes.git => self.xdg_config_path("attributes").ok().flatten().map(with_base),
+            None => None,
         };
         let [installation, system] = [Source::GitInstallation, Source::System].map(|source| {
             let allowed = match source {
@@ -543,6 +542,7 @@ impl Cache {
             allowed
                 .then(|| source.storage_location(&mut Self::make_source_env(self.environment)))
                 .flatten()
+                .map(with_base)
         });
         let paths = [installation, system, configured_or_user_attributes];
         for path in paths.iter().flatten() {

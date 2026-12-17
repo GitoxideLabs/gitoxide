@@ -389,11 +389,8 @@ fn pattern_dependencies_include_optional_candidates_and_selected_fallbacks() -> 
     }
     let root = gix_testtools::scripted_fixture_read_only_with_args("make_notify_repo.sh", ["pattern-dependencies"])?
         .canonicalize()?;
-    let _cwd = gix_testtools::set_current_dir(&root)?;
-    let _env = gix_testtools::Env::new().set(
-        "XDG_CONFIG_HOME",
-        root.join("xdg").to_str().expect("UTF-8 fixture path"),
-    );
+    let _cwd = gix_testtools::set_current_dir(root.join("ignored"))?;
+    let _env = gix_testtools::Env::new().set("XDG_CONFIG_HOME", "xdg");
     let mut repo = gix::open_opts(&root, pattern_options())?;
     let _elsewhere = gix_testtools::set_current_dir(root.join("xdg"))?;
     assert!(
@@ -431,9 +428,22 @@ fn pattern_dependencies_include_optional_candidates_and_selected_fallbacks() -> 
         }
     }
 
+    assert_eq!(
+        repo.attribute_global_paths()?,
+        [root.join("xdg/git/attributes")],
+        "attribute path reporting selects the same worktree-relative fallback as monitoring"
+    );
+    let index = repo.index_or_empty()?;
+    let mut attributes = repo.attributes_only(&index, gix_worktree::stack::state::attributes::Source::IdMapping)?;
+    let mut matches = attributes.selected_attribute_matches(["fallback"]);
+    assert!(
+        attributes
+            .at_entry("this", Some(gix_index::entry::Mode::FILE))?
+            .matching_attributes(&mut matches),
+        "attribute loading reads the same fallback that monitoring observes"
+    );
     repo.config_snapshot_mut()
         .set_raw_value("core.excludesFile", "xdg/git/ignore")?;
-    let index = repo.index_or_empty()?;
     assert!(
         repo.excludes(
             &index,
@@ -455,7 +465,7 @@ fn pattern_dependencies_include_optional_candidates_and_selected_fallbacks() -> 
         assert!(
             has_dependency(monitor.layout(), &root.join("this"), kind)
                 && !has_dependency(monitor.layout(), &root.join("xdg/git").join(name), kind),
-            "existing optional candidates use the repository's captured CWD and suppress fallback selection: {kind:?}"
+            "existing optional candidates use the worktree root and suppress fallback selection: {kind:?}"
         );
     }
     Ok(())
