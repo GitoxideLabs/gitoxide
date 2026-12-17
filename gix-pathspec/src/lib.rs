@@ -148,8 +148,9 @@ bitflags! {
         const ICASE = 1 << 1;
         /// Excludes the matching patterns from the previous results
         const EXCLUDE = 1 << 2;
-        /// The pattern must match a directory, and not a file.
-        /// This is equivalent to how it's handled in `gix-glob`
+        /// A trailing slash prevents an exact literal match against a file. Wildcard matching
+        /// keeps the slash when matching a file: `:(glob)file**/` matches the file `file`
+        /// because `**/` can match zero directory components, consuming no slash.
         const MUST_BE_DIR = 1 << 3;
     }
 }

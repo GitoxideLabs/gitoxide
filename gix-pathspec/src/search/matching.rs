@@ -279,7 +279,6 @@ impl Spec {
         };
         let must_be_dir = self.pattern.signature.contains(MagicSignature::MUST_BE_DIR);
         if let Some(pos) = self.wildcard_pos
-            && (is_dir || !must_be_dir)
             && let Some((head, suffix)) = path.split_at_checked(pos)
         {
             let mut mode = Mode::empty();
@@ -288,7 +287,8 @@ impl Spec {
                 self.pattern.search_mode == SearchMode::PathAwareGlob,
             );
             mode.set(Mode::IGNORE_CASE, ignore_case);
-            let glob = if is_dir && path.ends_with(b"/") {
+            // For a file, keep the pattern's slash. A path-aware `**/` can match it without consuming a slash.
+            let glob = if !is_dir || path.ends_with(b"/") {
                 self.slash_terminated_glob.as_ref().unwrap_or(glob)
             } else {
                 glob

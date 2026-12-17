@@ -131,7 +131,7 @@ pub(crate) struct Spec {
     pub wildcard_pos: Option<usize>,
     pub attrs_match: Option<gix_attributes::search::Outcome>,
     /// A copy of the compiled glob with a trailing `/` appended, stored only for directory-only wildcard pathspecs.
-    /// Used when the directory path also ends in `/`, so `:(glob)dir/*/` can match `dir/sub/`.
+    /// Used for files and directory paths that already end in `/`.
     pub slash_terminated_glob: Option<gix_glob::Pattern>,
 }
 

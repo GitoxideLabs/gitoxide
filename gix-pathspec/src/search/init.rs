@@ -10,6 +10,11 @@ fn mapping_from_pattern(
     root: &Path,
     sequence_number: usize,
 ) -> Result<gix_glob::search::pattern::Mapping<Spec>> {
+    let extra_top_slashes = if pathspec.signature.contains(MagicSignature::TOP) {
+        pathspec.path.iter().rev().take_while(|&&byte| byte == b'/').count()
+    } else {
+        0
+    };
     pathspec.normalize(prefix, root)?;
     let suffix = &pathspec.path[pathspec.prefix_len..];
     let suffix = suffix.strip_prefix(b"/").unwrap_or(suffix);
@@ -31,7 +36,8 @@ fn mapping_from_pattern(
     let slash_terminated_glob = (wildcard_pos.is_some() && pathspec.signature.contains(MagicSignature::MUST_BE_DIR))
         .then(|| {
             let mut glob = glob.clone();
-            glob.text.push(b'/');
+            // Top magic keeps the original slash spelling, including slashes removed by normalization.
+            glob.text.extend(std::iter::repeat_n(b'/', 1 + extra_top_slashes));
             glob
         });
     Ok(gix_glob::search::pattern::Mapping {
