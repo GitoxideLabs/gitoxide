@@ -8,6 +8,10 @@
 //! span and subscriber. When spawning threads directly with [`threads()`] or [`build_thread()`],
 //! wrap their closures with [`gix_trace::in_thread()`] to propagate that context.
 //!
+//! Use [`ThreadPool`] to share a fixed number of workers across I/O operations.
+//! [`ThreadPool::for_each()`] can further limit the number of concurrent outer jobs
+//! while leaving any spare workers available for nested work.
+//!
 //! ### `in_parallel`(…)
 //!
 //! The [`in_parallel(…)`][in_parallel()] is the typical fan-out-fan-in mode of parallelism, with thread local storage
@@ -44,6 +48,9 @@
 #![cfg_attr(all(doc, feature = "document-features"), doc = ::document_features::document_features!())]
 #![cfg_attr(all(doc, feature = "document-features"), feature(doc_cfg))]
 #![deny(missing_docs)]
+
+mod pool;
+pub use pool::ThreadPool;
 
 mod threading;
 pub use threading::*;
