@@ -19,7 +19,7 @@ fn options() -> status::Options {
         ignored: None,
         skip_ignored_directory_checks: false,
         submodules: None,
-        thread_limit: None,
+        thread_pool: None,
         statistics: false,
         ahead_behind: false,
         allow_write: false,

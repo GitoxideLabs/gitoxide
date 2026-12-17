@@ -221,6 +221,11 @@ mod subsections {
             keys::Boolean::new_boolean("disableUntrackedCache", &Gitoxide::CORE)
                 .with_environment_override("GIT_DISABLE_UNTRACKED_CACHE");
 
+        /// The `gitoxide.core.ioThreads` key limits shared status workers. Zero uses the logical core count.
+        /// Index decoding uses `index.threads` independently.
+        pub const IO_THREADS: keys::UnsignedInteger =
+            keys::UnsignedInteger::new_unsigned_integer("ioThreads", &Gitoxide::CORE);
+
         /// The `gitoxide.core.optionalLocks` key controls optional writes such as refreshing the index during status.
         pub const OPTIONAL_LOCKS: keys::Boolean = keys::Boolean::new_boolean("optionalLocks", &Gitoxide::CORE)
             .with_default(b"true")
@@ -294,6 +299,7 @@ mod subsections {
                 &Self::USE_NSEC,
                 &Self::USE_STDEV,
                 &Self::DISABLE_UNTRACKED_CACHE,
+                &Self::IO_THREADS,
                 &Self::OPTIONAL_LOCKS,
                 &Self::SHALLOW_FILE,
                 &Self::INDEX_FILE,

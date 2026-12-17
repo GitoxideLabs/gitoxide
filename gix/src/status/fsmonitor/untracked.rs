@@ -68,7 +68,7 @@ fn has_only_root_untracked_files(dirs: &[Directory]) -> bool {
 #[cfg(feature = "parallel")]
 pub(in crate::status) fn can_reuse_tracked_directory_stats(
     index: &gix_index::State,
-    options: crate::status::index_worktree::Options,
+    options: &crate::status::index_worktree::Options,
     has_pathspec: bool,
 ) -> bool {
     let Some(dirwalk) = options.dirwalk_options.map(gix_dir::walk::Options::from) else {
@@ -101,7 +101,7 @@ impl super::Refresh {
         repo: &Repository,
         index: &'index gix_index::State,
         lookup: Option<&gix_index::AccelerateLookup<'index>>,
-        options: crate::status::index_worktree::Options,
+        options: &crate::status::index_worktree::Options,
         has_pathspec: bool,
         fscache: bool,
         directory_stats: Option<&gix_status::DirectoryStats>,
@@ -160,7 +160,7 @@ impl super::Refresh {
             trust_monitor,
             dirwalk,
             fscache,
-            options.thread_limit,
+            options.thread_pool.as_ref(),
             directory_stats,
         );
         match listing {
@@ -223,7 +223,7 @@ fn listing<'index>(
     trust_monitor: bool,
     dirwalk: gix_dir::walk::Options<'_>,
     fscache: bool,
-    thread_limit: Option<usize>,
+    pool: Option<&gix_parallel::ThreadPool>,
     directory_stats: Option<&gix_status::DirectoryStats>,
 ) -> Result<Option<CachedListing>> {
     let stat_options = (!trust_monitor)
@@ -285,8 +285,8 @@ fn listing<'index>(
         && only_root_files
         && dirs.len() >= MIN_DIRS_FOR_PARALLEL_VALIDATION
         && stat_options.is_some_and(|options| {
-            let threads = gix_parallel::num_threads(thread_limit).min(8);
-            threads > 1
+            let Some(pool) = pool else { return false };
+            pool.size() > 1
                 && validate_complete_cache(
                     &root,
                     dirs,
@@ -294,7 +294,7 @@ fn listing<'index>(
                     options,
                     repo.object_hash(),
                     support_precious,
-                    threads,
+                    pool,
                     directory_stats,
                     &directories_with_non_ascii_files,
                 )
@@ -573,7 +573,7 @@ fn validate_complete_cache(
     options: gix_index::entry::stat::Options,
     hash: gix_hash::Kind,
     support_precious: bool,
-    threads: usize,
+    pool: &gix_parallel::ThreadPool,
     directory_stats: Option<&gix_status::DirectoryStats>,
     directories_with_non_ascii_files: &HashSet<&BStr>,
 ) -> bool {
@@ -642,7 +642,7 @@ fn validate_complete_cache(
     // A few subtrees per worker give the scheduler work even when most of the
     // directories are under just one of the worktree's top-level directories.
     let mut frontier = VecDeque::from([(0, BString::default())]);
-    while frontier.len() < threads * 8 {
+    while frontier.len() < pool.size() * 8 {
         let Some((position, path)) = frontier.pop_front() else {
             return true;
         };
@@ -654,26 +654,23 @@ fn validate_complete_cache(
             frontier.push_back(child);
         }
     }
-    let valid = gix_parallel::in_parallel_with_slice(
-        frontier.make_contiguous(),
-        Some(threads),
-        |_| Vec::new(),
-        |subtree, pending, _, stopped, _| {
-            pending.push(std::mem::take(subtree));
-            while let Some((position, path)) = pending.pop() {
-                if stopped() || !validate(position, path.as_bstr()) {
-                    return Err(());
-                }
-                for child in children(position, path) {
-                    pending.push(child?);
-                }
+    let valid = std::sync::atomic::AtomicBool::new(true);
+    pool.for_each(frontier.make_contiguous(), pool.size(), |subtree| {
+        let mut pending = vec![std::mem::take(subtree)];
+        while let Some((position, path)) = pending.pop() {
+            if !valid.load(Ordering::Relaxed) || !validate(position, path.as_bstr()) {
+                valid.store(false, Ordering::Relaxed);
+                return;
             }
-            Ok(())
-        },
-        || Some(std::time::Duration::from_secs(1)),
-        |_| (),
-    )
-    .is_ok();
+            for child in children(position, path) {
+                let Ok(child) = child else {
+                    valid.store(false, Ordering::Relaxed);
+                    return;
+                };
+                pending.push(child);
+            }
+        }
+    });
     if directory_stats.is_some() {
         gix_trace::debug!(
             live_directory_lookups = live_lookups.load(Ordering::Relaxed),
@@ -681,7 +678,7 @@ fn validate_complete_cache(
             "validated directory metadata"
         );
     }
-    valid
+    valid.into_inner()
 }
 
 // Windows enumeration used by Git's fscache may return an older mtime than a direct stat.
@@ -937,7 +934,7 @@ impl<'index> Builder<'index> {
     pub(in crate::status) fn new(
         repo: &Repository,
         index: &gix_index::State,
-        options: crate::status::index_worktree::Options,
+        options: &crate::status::index_worktree::Options,
         has_pathspec: bool,
         allow_create: bool,
         previous: Option<&'index UntrackedCache>,

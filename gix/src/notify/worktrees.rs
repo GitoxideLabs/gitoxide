@@ -170,11 +170,12 @@ impl RepositoryMonitor {
             .worktrees()
             .or_raise(|| message("could not enumerate worktrees for monitoring"))?;
         let mut seen = HashSet::new();
+        let mut pending = Vec::new();
         let main_git_dir = absolute_path(repo.common_dir(), repo.current_dir(), self.precompose_unicode)?;
         if !same_path(&main_git_dir, &self.layout.git_dir, self.ignore_case) && self.includes_worktree(&main_git_dir) {
             seen.insert(main_git_dir.clone());
             if self.other_needs_maintenance(&main_git_dir, now) {
-                self.maintain_other(main_git_dir, repo.main_repo(), now, statistics, errors);
+                pending.push((main_git_dir, repo.main_repo()));
             }
         }
         for proxy in linked {
@@ -188,7 +189,43 @@ impl RepositoryMonitor {
                 let other = proxy
                     .base()
                     .and_then(|_| proxy.into_repo_with_possibly_inaccessible_worktree());
-                self.maintain_other(git_dir, other, now, statistics, errors);
+                pending.push((git_dir, other));
+            }
+        }
+        let mut jobs = Vec::new();
+        for (git_dir, repo) in pending {
+            match self.prepare_other(&git_dir, repo) {
+                Ok(Some(repo)) => {
+                    let other = self.other_worktrees.remove(&git_dir).expect("prepared checkout");
+                    jobs.push((git_dir, repo, other, Statistics::default(), Vec::new(), Ok(())));
+                }
+                Ok(None) => {
+                    self.undiscovered_worktrees.remove(&git_dir);
+                }
+                Err(err) => self.other_failed(git_dir, now, err, errors),
+            }
+        }
+        let maintain = |(_, repo, other, stats, errs, result): &mut (_, Repository, RepositoryMonitor, _, _, _)| {
+            *result = other.maintain(repo, now, stats, errs);
+        };
+        if let Some(pool) = &self.options.thread_pool {
+            pool.for_each(
+                &mut jobs,
+                self.options.worktree_limit.map_or(pool.size(), Into::into),
+                maintain,
+            );
+        } else {
+            jobs.iter_mut().for_each(maintain);
+        }
+        for (git_dir, _, other, stats, errs, result) in jobs {
+            self.other_worktrees.insert(git_dir.clone(), other);
+            statistics.merge(stats);
+            errors.extend(errs);
+            match result {
+                Ok(()) => {
+                    self.undiscovered_worktrees.remove(&git_dir);
+                }
+                Err(err) => self.other_failed(git_dir, now, err, errors),
             }
         }
         let missing: Vec<_> = self
@@ -284,65 +321,54 @@ impl RepositoryMonitor {
         self.maintenance = Some(now + self.options.retry_interval);
     }
 
-    fn maintain_other(
-        &mut self,
-        git_dir: PathBuf,
-        repo: Result<Repository>,
-        now: Instant,
-        statistics: &mut Statistics,
-        errors: &mut Vec<Error>,
-    ) {
-        let result = (|| -> Result<()> {
-            let repo = repo?;
-            if repo.workdir().is_none() {
-                if self.other_worktrees.contains_key(&git_dir)
-                    || !same_path(&git_dir, &self.layout.common_dir, self.ignore_case)
-                {
-                    return Err(message!("could not resolve the checkout for {}", git_dir.display()).raise());
-                }
-                self.undiscovered_worktrees.remove(&git_dir);
-                return Ok(());
+    fn prepare_other(&mut self, git_dir: &Path, repo: Result<Repository>) -> Result<Option<Repository>> {
+        let repo = repo?;
+        if repo.workdir().is_none() {
+            if self.other_worktrees.contains_key(git_dir)
+                || !same_path(git_dir, &self.layout.common_dir, self.ignore_case)
+            {
+                return Err(message!("could not resolve the checkout for {}", git_dir.display()).raise());
             }
-            let other = match self.other_worktrees.entry(git_dir.clone()) {
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    let mut other = repo.monitor(Options {
-                        all_worktrees: false,
-                        worktree_filter: None,
-                        additional_paths: Vec::new(),
-                        ..self.options.clone()
-                    })?;
-                    other.started = self.started;
-                    other.shared_metadata = true;
-                    other.worktree_transition = Some(WorktreeChange::Added);
-                    entry.insert(other)
-                }
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            };
-            let layout = Layout::for_options(&repo, &other.options)?;
-            if other.layout.worktree != layout.worktree {
-                if let Some(previous_worktree) = other.layout.worktree.clone() {
-                    other.worktree_transition = Some(WorktreeChange::Moved { previous_worktree });
-                }
-                // Do not relabel pending old-root paths as paths in the new checkout.
-                other.pending_metadata = super::Pending::default();
-                other.pending_worktree = Changes::default();
+            return Ok(None);
+        }
+        let other = match self.other_worktrees.entry(git_dir.to_owned()) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let mut other = repo.monitor(Options {
+                    all_worktrees: false,
+                    worktree_filter: None,
+                    additional_paths: Vec::new(),
+                    ..self.options.clone()
+                })?;
+                other.started = self.started;
+                other.shared_metadata = true;
+                other.worktree_transition = Some(WorktreeChange::Added);
+                entry.insert(other)
             }
-            other.maintenance = None;
-            other.maintain(&repo, now, statistics, errors)?;
-            self.undiscovered_worktrees.remove(&git_dir);
-            Ok(())
-        })();
-        if let Err(error) = result {
-            errors.push(error.and_raise(message!(
-                "could not maintain worktree monitoring for {}",
-                git_dir.display()
-            )));
-            if let Some(other) = self.other_worktrees.get_mut(&git_dir) {
-                other.degrade_metadata(now);
-            } else {
-                self.undiscovered_worktrees
-                    .insert(git_dir, now + self.options.retry_interval);
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+        };
+        let layout = Layout::for_options(&repo, &other.options)?;
+        if other.layout.worktree != layout.worktree {
+            if let Some(previous_worktree) = other.layout.worktree.clone() {
+                other.worktree_transition = Some(WorktreeChange::Moved { previous_worktree });
             }
+            // Do not relabel pending old-root paths as paths in the new checkout.
+            other.pending_metadata = super::Pending::default();
+            other.pending_worktree = Changes::default();
+        }
+        other.maintenance = None;
+        Ok(Some(repo))
+    }
+
+    fn other_failed(&mut self, git_dir: PathBuf, now: Instant, error: Error, errors: &mut Vec<Error>) {
+        errors.push(error.and_raise(message!(
+            "could not maintain worktree monitoring for {}",
+            git_dir.display()
+        )));
+        if let Some(other) = self.other_worktrees.get_mut(&git_dir) {
+            other.degrade_metadata(now);
+        } else {
+            self.undiscovered_worktrees
+                .insert(git_dir, now + self.options.retry_interval);
         }
     }
 }

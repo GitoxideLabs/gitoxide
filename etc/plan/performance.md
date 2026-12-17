@@ -43,14 +43,13 @@ These workflows define the impact ordering:
 - [ ] **status-refresh-heuristics**: Close the status refresh heuristic gap.
   - Source TODOs:
     - `gix-status/src/index_as_worktree/function.rs:144`: decide when parallelization is not worth it; Git uses about 500 entries per thread, capped at 20 preload threads.
-    - `src/plumbing/main.rs:433`: make thread-limit tuning configurable; macOS and Linux scale differently.
     - `gix/src/status/mod.rs:165`: make `Repository::is_dirty()` a dedicated early-stop implementation with parallelism.
   - Workflow impact: very high for prompts, IDEs, `git status`, and dirty checks in automation.
   - Git comparison: Git's `preload-index.c` uses `MAX_PARALLEL = 20`, `THREAD_COST = 500`, skips staged/submodule/up-to-date/skip-worktree/fsmonitor-valid entries, and marks entries up to date after `lstat`.
   - Plan:
     - Measure the current chunk heuristic against Git-like thresholds on Linux and macOS.
     - Add a dedicated `is_dirty()` path that stops after the first tree/index or index/worktree change.
-    - Make thread policy configurable through repository/config options rather than command-specific constants.
+    - [x] Share status workers across checkouts and configure the pool with `gitoxide.core.ioThreads`.
 
 - [ ] **untracked-fsmonitor-cache**: Use untracked-cache and fsmonitor data aggressively where valid.
   - Source TODOs:

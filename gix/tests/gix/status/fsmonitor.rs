@@ -2,7 +2,7 @@ use gix_testtools::TestResult;
 
 fn paths(repo: &gix::Repository) -> gix::Result<Vec<String>> {
     let mut paths = repo
-        .status(gix::progress::Discard)?
+        .status(gix::progress::Discard, None)?
         .into_index_worktree_iter(None)?
         .map(|item| item.map(|item| item.rela_path().to_string()))
         .collect::<gix::Result<Vec<_>>>()?;
@@ -11,7 +11,9 @@ fn paths(repo: &gix::Repository) -> gix::Result<Vec<String>> {
 }
 
 fn status_outcome(repo: &gix::Repository) -> gix::Result<gix::status::Outcome> {
-    let mut iter = repo.status(gix::progress::Discard)?.into_index_worktree_iter(None)?;
+    let mut iter = repo
+        .status(gix::progress::Discard, None)?
+        .into_index_worktree_iter(None)?;
     iter.by_ref().collect::<gix::Result<Vec<_>>>()?;
     Ok(iter.into_outcome().expect("fully consumed status has an outcome"))
 }
@@ -207,7 +209,7 @@ fn persisted_tokens_and_partial_status_keep_unvisited_dirty_entries() -> TestRes
     set_hook_token(root, "after-partial-status")?;
     std::fs::write(root.join(".git/fsmonitor-paths"), b"reported\0dir\0unreported\0")?;
     let mut iter = repo
-        .status(gix::progress::Discard)?
+        .status(gix::progress::Discard, None)?
         .into_index_worktree_iter(["reported".into(), "dir/b".into()])?;
     assert_eq!(iter.by_ref().collect::<gix::Result<Vec<_>>>()?.len(), 1);
     let mut outcome = iter.into_outcome().expect("fully consumed iterator has an outcome");
@@ -332,7 +334,7 @@ fn partial_status_keeps_a_same_size_edit_outside_the_pathspec_visible() -> TestR
         "the same-size edit is visible initially"
     );
     let mut iter = repo
-        .status(gix::progress::Discard)?
+        .status(gix::progress::Discard, None)?
         .into_index_worktree_iter(["dir/b".into()])?;
     iter.by_ref().collect::<gix::Result<Vec<_>>>()?;
     iter.into_outcome()
@@ -480,7 +482,7 @@ fn first_query_primes_clean_entries_and_persists_checkpoint() -> TestResult {
     index.set_fs_monitor_token(None);
     index.write(Default::default(), Default::default())?;
     let mut iter = repo
-        .status(gix::progress::Discard)?
+        .status(gix::progress::Discard, None)?
         .into_index_worktree_iter(["dir/b".into()])?;
     assert!(iter.by_ref().collect::<gix::Result<Vec<_>>>()?.is_empty());
     let mut outcome = iter.into_outcome().expect("fully consumed status has an outcome");

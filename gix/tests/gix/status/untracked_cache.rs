@@ -3,7 +3,10 @@ use std::path::{Path, PathBuf};
 use gix_testtools::TestResult;
 
 fn status(repo: &gix::Repository) -> gix::Result<(Vec<String>, gix::status::Outcome)> {
-    collect(repo.status(gix::progress::Discard)?.into_index_worktree_iter(None)?)
+    collect(
+        repo.status(gix::progress::Discard, None)?
+            .into_index_worktree_iter(None)?,
+    )
 }
 
 fn collect(mut iter: gix::status::index_worktree::Iter) -> gix::Result<(Vec<String>, gix::status::Outcome)> {
@@ -263,9 +266,11 @@ fn fresh_cache_with_only_root_untracked_files_skips_tracked_subdirectories() -> 
     let repo = gix::open_opts(&root, gix::open::Options::isolated())?;
     for thread_limit in [1, 4] {
         let (paths, outcome) = collect(
-            repo.status(gix::progress::Discard)?
-                .index_worktree_options_mut(|options| options.thread_limit = Some(thread_limit))
-                .into_index_worktree_iter(None)?,
+            repo.status(
+                gix::progress::Discard,
+                Some(gix::parallel::ThreadPool::new(thread_limit, None)?),
+            )?
+            .into_index_worktree_iter(None)?,
         )?;
         assert_eq!(paths, ["untracked"], "cached root files are still reported");
         let walk = outcome
@@ -328,7 +333,7 @@ fn status_repairs_a_missing_root_listing_in_an_existing_untracked_cache() -> Tes
     )?;
     let scan = || {
         collect(
-            repo.status(gix::progress::Discard)?
+            repo.status(gix::progress::Discard, None)?
                 .dirwalk_options(|options| options.allow_untyped_untracked(true))
                 .into_index_worktree_iter(None)?,
         )
@@ -412,8 +417,7 @@ fn large_cache_rechecks_only_directories_with_older_cached_timestamps() -> TestR
         gix::open::Options::isolated().config_overrides(["core.fscache=true"]),
     )?;
     let (paths, outcome) = collect(
-        repo.status(gix::progress::Discard)?
-            .index_worktree_options_mut(|options| options.thread_limit = Some(4))
+        repo.status(gix::progress::Discard, Some(gix::parallel::ThreadPool::new(4, None)?))?
             .dirwalk_options(|options| options.allow_untyped_untracked(true))
             .into_index_worktree_iter(None)?,
     )?;
@@ -489,8 +493,7 @@ fn large_unmonitored_cache_checks_non_ascii_tracked_spellings() -> TestResult {
             gix::open::Options::isolated().config_overrides(["core.fscache=true", "core.precomposeUnicode=false"]),
         )?;
         let (paths, outcome) = collect(
-            repo.status(gix::progress::Discard)?
-                .index_worktree_options_mut(|options| options.thread_limit = Some(4))
+            repo.status(gix::progress::Discard, Some(gix::parallel::ThreadPool::new(4, None)?))?
                 .into_index_worktree_iter(None)?,
         )?;
         let walk = outcome
@@ -563,8 +566,7 @@ fn large_cache_revalidates_directories_and_ignore_rules_after_tracked_checks() -
             .collect();
         expected.sort();
         let (paths, _) = collect(
-            repo.status(gix::progress::Discard)?
-                .index_worktree_options_mut(|options| options.thread_limit = Some(4))
+            repo.status(gix::progress::Discard, Some(gix::parallel::ThreadPool::new(4, None)?))?
                 .dirwalk_options(|options| options.allow_untyped_untracked(true))
                 .into_index_worktree_iter(None)?,
         )?;
@@ -600,7 +602,7 @@ fn git_untracked_cache_reuses_large_windows_directories() -> TestResult {
     let root = fixture.join("large-directory");
     let repo = gix::open_opts(root, gix::open::Options::isolated())?;
     let (paths, outcome) = collect(
-        repo.status(gix::progress::Discard)?
+        repo.status(gix::progress::Discard, None)?
             .dirwalk_options(|options| options.allow_untyped_untracked(true))
             .into_index_worktree_iter(None)?,
     )?;
@@ -975,7 +977,7 @@ fn cached_untracked_names_only_need_types_for_typed_status_and_rewrites() -> Tes
     let expected = git_paths(&root, &[], false)?;
     for (allow_untyped, rewrites) in [(false, false), (true, false), (true, true)] {
         let mut iter = repo
-            .status(gix::progress::Discard)?
+            .status(gix::progress::Discard, None)?
             .dirwalk_options(|opts| opts.allow_untyped_untracked(allow_untyped))
             .index_worktree_rewrites(rewrites.then(gix::diff::Rewrites::default))
             .into_index_worktree_iter(None)?;
@@ -1037,7 +1039,9 @@ fn typed_status_reopens_a_listing_when_a_cached_file_is_missing_or_is_now_a_dire
         Ok(())
     })?;
     let repo = gix::open_opts(root, gix::open::Options::isolated())?;
-    let mut status = repo.status(gix::progress::Discard)?.into_index_worktree_iter(None)?;
+    let mut status = repo
+        .status(gix::progress::Discard, None)?
+        .into_index_worktree_iter(None)?;
     let mut entries = std::collections::BTreeMap::new();
     for item in status.by_ref() {
         if let gix::status::index_worktree::Item::DirectoryContents { entry, .. } = item? {
@@ -1082,7 +1086,7 @@ fn cached_untracked_file_replacing_indexed_descendants_is_reported() -> TestResu
     })?;
     let repo = gix::open_opts(&root, gix::open::Options::isolated())?;
     let (actual, _) = collect(
-        repo.status(gix::progress::Discard)?
+        repo.status(gix::progress::Discard, None)?
             .dirwalk_options(|opts| opts.allow_untyped_untracked(true))
             .into_index_worktree_iter(None)?,
     )?;
@@ -1224,7 +1228,7 @@ fn restricted_status_invalidates_uncertain_unicode_before_writeback() -> TestRes
         prime_cache(root)?;
         std::fs::write(root.join(".git/fsmonitor-token"), b"after-unicode-change")?;
         let repo = gix::open_opts(root, gix::open::Options::isolated())?;
-        let mut platform = repo.status(gix::progress::Discard)?;
+        let mut platform = repo.status(gix::progress::Discard, None)?;
         if !partial {
             platform = platform.untracked_files(gix::status::UntrackedFiles::None);
         }
@@ -1804,7 +1808,7 @@ fn ignored_output_and_pathspecs_bypass_partial_listings() -> TestResult {
     let root = gix_testtools::scripted_fixture_read_only("make_status_untracked_cache.sh")?;
     let repo = gix::open_opts(&root, gix::open::Options::isolated())?;
     let (actual, outcome) = collect(
-        repo.status(gix::progress::Discard)?
+        repo.status(gix::progress::Discard, None)?
             .dirwalk_options(|options| options.emit_ignored(Some(gix::dir::walk::EmissionMode::Matching)))
             .into_index_worktree_iter(None)?,
     )?;
@@ -1818,7 +1822,7 @@ fn ignored_output_and_pathspecs_bypass_partial_listings() -> TestResult {
         0
     );
     let (actual, outcome) = collect(
-        repo.status(gix::progress::Discard)?
+        repo.status(gix::progress::Discard, None)?
             .into_index_worktree_iter(Some("mixed/".into()))?,
     )?;
     assert_eq!(actual, git_paths(&root, &["--", "mixed/"], false)?);

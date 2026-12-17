@@ -1234,7 +1234,7 @@ mod add {
             "persisted skip-worktree flags match Git"
         );
         let items = created
-            .status(gix::progress::Discard)?
+            .status(gix::progress::Discard, None)?
             .into_iter(None)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         assert!(items.is_empty(), "gix recognizes a clean sparse checkout: {items:?}");

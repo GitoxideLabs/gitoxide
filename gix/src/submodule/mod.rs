@@ -669,7 +669,7 @@ pub mod status {
                 return Ok(self);
             }
             let platform = adjust_options(
-                repo.status(gix_utils::progress::Discard)?
+                repo.status(gix_utils::progress::Discard, None)?
                     .skip_tree_index_if_unchanged(true),
             )
             .index_worktree_options_mut(|opts| {

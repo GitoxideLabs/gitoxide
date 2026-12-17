@@ -34,7 +34,7 @@ fn on_nested_symlink() -> gix_testtools::TestResult {
         p("../../m1")
     );
 
-    for item in repo.status(gix::progress::Discard)?.into_iter(None)? {
+    for item in repo.status(gix::progress::Discard, None)?.into_iter(None)? {
         assert!(
             item.is_ok(),
             "{item:?}: if there was no worktree, the changed submodule changed would fail the status computation"
