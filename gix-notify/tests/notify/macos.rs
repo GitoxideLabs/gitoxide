@@ -226,6 +226,56 @@ fn file_scope_filters_siblings_and_rejects_uncovered_marker_directories() -> Tes
 }
 
 #[test]
+fn pooled_file_watches_share_missing_names_and_keep_independent_queues() -> gix_error::TestResult {
+    let fixture = tempfile::tempdir()?;
+    let name = fixture.path().canonicalize()?.join("ignore");
+    let pool = gix_notify::WatchPool::default();
+    let mut first = pool.watcher_for_files();
+    let mut second = pool.watcher_for_files();
+    let mut other = pool.watcher_for_files();
+    other.replace([Watch {
+        path: name.with_file_name("other"),
+        recursive: false,
+    }])?;
+    let watch = Watch {
+        path: name.clone(),
+        recursive: false,
+    };
+    first.replace([watch.clone()])?;
+    assert_eq!(other.drain(Budget::default()).loss, Some(Loss::Rescan));
+    let baseline = first.drain(Budget::default());
+    assert!(
+        second
+            .replace([Watch {
+                recursive: true,
+                ..watch.clone()
+            }])
+            .is_err(),
+        "vnode subscriptions only support individual names"
+    );
+    second.replace([watch])?;
+    assert_eq!(second.drain(Budget::default()).loss, Some(Loss::WatchSetChanged));
+    std::fs::write(&name, "rules")?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !first.is_ready() || !second.is_ready() {
+        assert!(Instant::now() < deadline, "both subscriptions observe file creation");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(second);
+    assert!(!other.is_ready(), "unrelated file subscribers stay idle");
+    let batch = first.drain(Budget::default());
+    assert_eq!(
+        batch.generation, baseline.generation,
+        "duplicate watches preserve queued changes"
+    );
+    assert!(
+        batch.events.iter().any(|event| event.paths.contains(&name)),
+        "{batch:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn file_path_watches_follow_replacement_and_symlink_retargeting() -> gix_error::TestResult {
     let fixture = tempfile::tempdir()?;
     let scratch = fixture.path().canonicalize()?;
