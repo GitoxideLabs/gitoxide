@@ -74,7 +74,8 @@ impl Default for Submodule {
 
 /// Status
 impl Repository {
-    /// Create a pool to share across status calls. An explicit `threads` overrides trusted
+    /// Prepare a pool to share across status calls. Its workers start when work is submitted,
+    /// after loading the index for a standalone status call. An explicit `threads` overrides trusted
     /// `gitoxide.core.ioThreads`. Zero selects all logical cores. By default use four on
     /// macOS to limit metadata contention, and all logical cores elsewhere.
     ///
@@ -95,7 +96,7 @@ impl Repository {
                 .with_leniency(self.config.lenient_config)?
                 .unwrap_or(if cfg!(target_os = "macos") { 4 } else { 0 }),
         };
-        gix_parallel::ThreadPool::new(threads, idle_timeout).or_raise(|| message("Could not start status workers"))
+        gix_parallel::ThreadPool::new(threads, idle_timeout).or_raise(|| message("Could not prepare status workers"))
     }
 
     /// Obtain a platform for configuring iterators for traversing git repository status information.

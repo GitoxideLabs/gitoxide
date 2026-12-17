@@ -1,19 +1,21 @@
 #[cfg(feature = "parallel")]
 mod scheduler;
 
-/// A fixed worker budget shared by all clones. Nested jobs use the same
-/// crossbeam-deque work-stealing queues.
+/// A fixed worker budget shared by all clones. Workers start on first submission,
+/// and nested jobs use the same crossbeam-deque work-stealing queues.
+/// If worker startup fails, jobs run on the calling thread. Use [`Self::start()`] to
+/// check for startup errors before submitting work that requires concurrency.
 /// Without the `parallel` feature all work runs on the calling thread.
 #[derive(Clone, Debug)]
 pub struct ThreadPool(#[cfg(feature = "parallel")] std::sync::Arc<scheduler::Pool>);
 
 impl ThreadPool {
-    /// Start `threads` workers, or one per logical core if zero.
+    /// Prepare a pool for `threads` workers, or one per logical core if zero.
     ///
     /// With `idle_timeout`, each worker exits after waiting that long without work.
     /// Submitting a job through any clone restores the configured capacity, even
     /// when the submission comes from a busy worker. Use `None` to retain workers
-    /// until the last pool handle is dropped. If a restart fails, the caller runs the job.
+    /// until the last pool handle is dropped.
     pub fn new(threads: usize, idle_timeout: Option<std::time::Duration>) -> std::io::Result<Self> {
         #[cfg(feature = "parallel")]
         {
@@ -26,6 +28,14 @@ impl ThreadPool {
             let _ = (threads, idle_timeout);
             Ok(Self())
         }
+    }
+
+    /// Start all workers now, including any that have retired, and report startup errors.
+    pub fn start(&self) -> std::io::Result<()> {
+        #[cfg(feature = "parallel")]
+        return self.0.start();
+        #[cfg(not(feature = "parallel"))]
+        Ok(())
     }
 
     /// Configured worker budget for all operations combined, including retired workers.

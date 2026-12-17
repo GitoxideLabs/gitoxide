@@ -2,7 +2,11 @@ use std::{
     cell::RefCell,
     marker::PhantomData,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -80,20 +84,33 @@ impl Local {
 
 impl Shared {
     fn start(self: &Arc<Self>, workers: &mut Workers) -> std::io::Result<()> {
-        while let Some(&id) = workers.vacant.last() {
+        if workers.vacant.is_empty() {
+            return Ok(());
+        }
+        // Only transfer queues after the entire batch starts. On spawn failure
+        // the new threads exit without touching their slots and a retry is safe.
+        let started = Arc::new(AtomicBool::new(false));
+        for &id in &workers.vacant {
             let shared = Arc::clone(self);
+            let started = Arc::clone(&started);
             thread::Builder::new()
                 .name(format!("gix-worker-{id}"))
-                .spawn(move || shared.work(id))?;
-            workers.vacant.pop();
+                .spawn(move || shared.work(id, started))?;
         }
+        workers.vacant.clear();
+        started.store(true, Ordering::Relaxed);
         Ok(())
     }
 
-    fn work(self: Arc<Self>, id: usize) {
-        let queue = self.workers.lock().queues[id]
-            .take()
-            .expect("each worker owns one queue");
+    fn work(self: Arc<Self>, id: usize, started: Arc<AtomicBool>) {
+        let queue = {
+            let mut workers = self.workers.lock();
+            if !started.load(Ordering::Relaxed) {
+                return;
+            }
+            workers.queues[id].take().expect("each worker owns one queue")
+        };
+        drop(started);
         LOCAL.set(Some(Local {
             shared: Arc::clone(&self),
             queue,
@@ -145,19 +162,21 @@ impl Pool {
         let mut queues = Vec::new();
         queues.try_reserve_exact(size).map_err(std::io::Error::other)?;
         queues.extend((0..size).map(|_| Worker::new_lifo()));
-        let pool = Self(Arc::new(Shared {
+        Ok(Self(Arc::new(Shared {
             roots: Injector::new(),
             peers: queues.iter().map(Worker::stealer).collect(),
             idle_timeout,
             workers: crate::Mutable::new(Workers {
                 shutdown: false,
-                vacant: (0..size).rev().collect(),
+                vacant: (0..size).collect(),
                 queues: queues.into_iter().map(Some).collect(),
             }),
             ready: Condvar::new(),
-        }));
-        pool.0.start(&mut pool.0.workers.lock())?;
-        Ok(pool)
+        })))
+    }
+
+    pub(super) fn start(&self) -> std::io::Result<()> {
+        self.0.start(&mut self.0.workers.lock())
     }
 
     pub(super) fn size(&self) -> usize {

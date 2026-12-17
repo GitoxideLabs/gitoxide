@@ -154,7 +154,7 @@ where
                         );
                         tx.send(Event::TreeFinished(result)).ok();
                     }
-                });
+                })?;
                 None
             } else {
                 Some(Ok(None))
@@ -199,7 +199,7 @@ where
                     // Publish the result and drop the sender before user-provided progress cleanup.
                     collect.tx.send(Event::WorktreeFinished(result)).ok();
                 }
-            });
+            })?;
 
             Ok(Iter {
                 pending: Some(Pending {
@@ -299,8 +299,9 @@ where
 }
 
 #[cfg(feature = "parallel")]
-fn schedule(pool: Option<&gix_parallel::ThreadPool>, job: impl FnOnce() + Send + 'static) {
+fn schedule(pool: Option<&gix_parallel::ThreadPool>, job: impl FnOnce() + Send + 'static) -> Result {
     if let Some(pool) = pool {
+        pool.start().or_raise(|| message("Could not start status workers"))?;
         pool.spawn(move || {
             // Dropping the sender without a result reports producer failure to the iterator.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
@@ -308,6 +309,7 @@ fn schedule(pool: Option<&gix_parallel::ThreadPool>, job: impl FnOnce() + Send +
     } else {
         job();
     }
+    Ok(())
 }
 
 fn caller_interrupted(should_interrupt: Option<&(impl Fn() -> bool + ?Sized)>) -> bool {

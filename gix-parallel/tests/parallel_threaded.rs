@@ -324,3 +324,52 @@ fn submissions_racing_immediate_retirement_are_drained() -> gix_testtools::TestR
     assert_eq!(seen, (0..64).collect::<Vec<_>>(), "each submitted job ran exactly once");
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workers_start_on_the_first_submission() -> gix_testtools::TestResult {
+    use gix_parallel::ThreadPool;
+    use std::{
+        sync::{Barrier, mpsc},
+        thread,
+    };
+
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let thread_count = || {
+        std::fs::read_dir("/proc/self/task")
+            .and_then(|mut tasks| tasks.try_fold(0, |count, task| task.map(|_| count + 1)))
+    };
+    let initial = thread_count()?;
+    let pool = ThreadPool::new(2, None)?;
+    let clone = pool.clone();
+    assert_eq!(pool.size(), 2, "the configured size is available before startup");
+    assert!(!pool.is_current(), "the caller is outside the pool");
+    pool.for_each::<()>(&mut [], 2, |_| unreachable!("no jobs to run"));
+    assert_eq!(thread_count()?, initial, "idle pools allocate no worker threads");
+
+    let start = Barrier::new(2);
+    let (count, first, second) = thread::scope(|scope| {
+        let (release, wait) = mpsc::channel::<()>();
+        let submitter = scope.spawn({
+            let start = &start;
+            move || {
+                start.wait();
+                let result = clone.join(|| 1, || 2);
+                let _ = wait.recv();
+                result
+            }
+        });
+        start.wait();
+        let first = pool.join(|| 3, || 4);
+        let count = thread_count();
+        drop(release);
+        let second = submitter.join().expect("the second submitter finishes");
+        (count, first, second)
+    });
+    assert_eq!(first, (3, 4), "the original handle submits work");
+    assert_eq!(second, (1, 2), "jobs submitted through a clone finish");
+    assert_eq!(count?, initial + 3, "the two submitters share two workers");
+    Ok(())
+}
