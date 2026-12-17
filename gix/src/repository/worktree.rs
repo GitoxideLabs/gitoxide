@@ -171,6 +171,8 @@ impl crate::Repository {
     ///
     /// The entries will look exactly like they would if one would check them out, with filters applied.
     /// The `export-ignore` attribute is used to skip blobs or directories to which it applies.
+    /// Like `git archive`, resolve a relative `core.attributesFile` against the worktree root when started
+    /// inside it, or against the repository's [captured current directory][Self::current_dir()] otherwise.
     #[cfg(feature = "worktree-stream")]
     pub fn worktree_stream(
         &self,
@@ -190,8 +192,17 @@ impl crate::Repository {
         // TODO(perf): when loading a non-HEAD tree, we effectively traverse the tree twice. This is usually fast though, and sharing
         //             an object cache between the copies of the ODB handles isn't trivial and needs a lock.
         let index = self.index_from_tree(&id)?;
+        let attributes_base = if self.prefix()?.is_some() {
+            self.pattern_file_base()
+        } else {
+            self.current_dir().to_owned()
+        };
         let mut cache = self
-            .attributes_only(&index, gix_worktree::stack::state::attributes::Source::IdMapping)?
+            .attributes_only_with_base(
+                &index,
+                gix_worktree::stack::state::attributes::Source::IdMapping,
+                &attributes_base,
+            )?
             .detach();
         let pipeline = gix_filter::Pipeline::new(
             self.command_context()?,

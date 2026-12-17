@@ -2808,6 +2808,39 @@ fn stream() -> TestResult {
 }
 
 #[test]
+#[cfg(feature = "worktree-stream")]
+fn stream_resolves_relative_attributes_file_like_git_archive() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let root =
+        gix_testtools::scripted_fixture_read_only("make_archive_with_relative_attributes_file.sh")?.canonicalize()?;
+    for (cwd, repo_path, baseline, retained_path) in [
+        ("", "repo", "outside.baseline", "sub/ignored-by-worktree"),
+        ("repo/sub", "..", "inside.baseline", "sub/ignored-by-invocation"),
+    ] {
+        let _cwd = gix_testtools::set_current_dir(root.join(cwd))?;
+        let repo = gix::open_opts(repo_path, crate::restricted())?;
+        let (mut stream, _) = repo.worktree_stream(repo.head_commit()?.tree_id()?)?;
+        let mut paths = Vec::new();
+        while let Some(mut entry) = stream.next_entry()? {
+            paths.push(entry.relative_path().to_owned());
+            std::io::copy(&mut entry, &mut std::io::sink())?;
+        }
+
+        let git_listing = std::fs::read_to_string(root.join(baseline))?;
+        let git_paths: Vec<_> = git_listing.lines().filter(|path| !path.ends_with('/')).collect();
+        assert_eq!(
+            git_paths,
+            [retained_path],
+            "Git selects the expected attributes file ({baseline})"
+        );
+        assert_eq!(paths, git_paths, "the stream keeps the same files as Git ({baseline})");
+    }
+    Ok(())
+}
+
+#[test]
 #[cfg(feature = "worktree-archive")]
 fn archive() -> TestResult {
     let repo = crate::named_repo("make_packed_and_loose.sh")?;

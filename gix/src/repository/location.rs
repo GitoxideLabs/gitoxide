@@ -130,7 +130,8 @@ impl crate::Repository {
 
     /// Return the path to the repository itself, containing objects, references, configuration, and more.
     ///
-    /// Synonymous to [`path()`][crate::Repository::path()].
+    /// Synonymous to [`path()`][crate::Repository::path()]. Join a relative result to the captured
+    /// [`current_dir()`](Self::current_dir).
     pub fn git_dir(&self) -> &std::path::Path {
         self.refs.git_dir()
     }
@@ -143,6 +144,11 @@ impl crate::Repository {
 
     /// Return the current working directory as present during the instantiation of this repository.
     ///
+    /// If the repository was opened with relative paths, accessors such as [`git_dir()`](Self::git_dir)
+    /// and [`workdir()`](Self::workdir) may still return relative paths. Join them to this directory,
+    /// not the process's current working directory, or call [`make_paths_absolute()`](Self::make_paths_absolute)
+    /// to anchor them in place.
+    ///
     /// On Windows, the captured path uses its on-disk spelling when it can be resolved.
     /// The path also reflects `core.precomposeUnicode`.
     pub fn current_dir(&self) -> &Path {
@@ -153,6 +159,8 @@ impl crate::Repository {
     }
 
     /// Returns the main git repository if this is a repository on a linked work-tree, or the `git_dir` itself.
+    ///
+    /// Join a relative result to the captured [`current_dir()`](Self::current_dir).
     pub fn common_dir(&self) -> &std::path::Path {
         self.common_dir.as_deref().unwrap_or_else(|| self.git_dir())
     }
@@ -169,17 +177,23 @@ impl crate::Repository {
     }
 
     /// The path to the `.gitmodules` file in the worktree, if a worktree is available.
+    ///
+    /// Join a relative result to the captured [`current_dir()`](Self::current_dir).
     #[cfg(feature = "attributes")]
     pub fn modules_path(&self) -> Option<PathBuf> {
         self.workdir().map(|wtd| wtd.join(crate::submodule::MODULES_FILE))
     }
 
     /// The path to the `.git` directory itself, or equivalent if this is a bare repository.
+    ///
+    /// Join a relative result to the captured [`current_dir()`](Self::current_dir).
     pub fn path(&self) -> &std::path::Path {
         self.git_dir()
     }
 
     /// Return the work tree containing all checked out files, if there is one.
+    ///
+    /// Join a relative result to the captured [`current_dir()`](Self::current_dir).
     #[deprecated = "Use `workdir()` instead"]
     #[doc(alias = "workdir", alias = "git2")]
     pub fn work_dir(&self) -> Option<&std::path::Path> {
@@ -217,12 +231,16 @@ impl crate::Repository {
     }
 
     /// Return the work tree containing all checked out files, if there is one.
+    ///
+    /// Join a relative result to the captured [`current_dir()`](Self::current_dir).
     pub fn workdir(&self) -> Option<&std::path::Path> {
         self.work_tree.as_deref()
     }
 
     /// Turn the repository-relative Git path `rela_path` into a filesystem path qualified with the
     /// [`workdir()`](Self::workdir()) of this instance, if one is available.
+    ///
+    /// Join a relative result to the captured [`current_dir()`](Self::current_dir).
     ///
     /// This is useful for accessing a path obtained from repository data, such as an index or tree entry, in the
     /// worktree. It performs no normalization or containment checks. Use [`normalize_path()`](Self::normalize_path)
@@ -299,7 +317,7 @@ impl crate::Repository {
     /// Returns the relative path which is the components between the working tree and the current working dir (CWD).
     /// Note that it may be `None` if there is no work tree, or if CWD isn't inside of the working tree directory.
     ///
-    /// Note that the CWD is obtained once upon instantiation of the repository.
+    /// Here, CWD means the repository's captured [`current_dir()`](Self::current_dir).
     // TODO: tests, details - there is a lot about environment variables to change things around.
     pub fn prefix(&self) -> Result<Option<&Path>> {
         let (root, current_dir) = match self.workdir().zip(self.options.current_dir.as_deref()) {
