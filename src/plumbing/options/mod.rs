@@ -120,7 +120,7 @@ pub enum Subcommands {
     Fsck(fsck::Platform),
     /// Print raw filesystem notifications for paths until interrupted.
     Notify(notify::Platform),
-    /// Print repository and worktree invalidations until interrupted.
+    /// Watch repository changes. Without a subcommand, print raw invalidations.
     Watch(watch::Platform),
     /// Serve and control a self-spawning filesystem monitor daemon for Git.
     Fsmonitor(fsmonitor::Platform),
@@ -327,11 +327,34 @@ pub mod watch {
         None,
     }
 
+    #[derive(Debug, clap::Subcommand)]
+    pub enum Subcommand {
+        /// Log status, refs and layout changes across all worktrees until interrupted.
+        ///
+        /// Follow new worktrees, unignored nested repositories and initialized submodules.
+        /// Each batch shows elapsed time, checkout and HEAD. The two file columns show
+        /// staged and unstaged status. ?? marks untracked files and .. marks paths
+        /// that left the status list. A full scan prints only changes after startup.
+        /// ! marks an entry whose status is unknown. Incomplete scans still report readable files.
+        /// Rapid changes can coalesce between observations. Press Ctrl-C to stop.
+        Status {
+            /// Automatic retries after a failed checkout refresh. Zero waits for new changes immediately.
+            #[clap(long, default_value_t = 3)]
+            max_retries: usize,
+            /// Disable the shared filesystem watch pool.
+            #[clap(long)]
+            no_pool: bool,
+        },
+    }
+
     #[derive(Debug, clap::Parser)]
     #[clap(
-        after_help = "File invalidations are hints, not an operation history. Directory scopes, full invalidations, and coverage loss require reconciliation. Other worktrees share metadata subscriptions and report lifecycle changes separately. This command logs updates without maintaining a cached baseline."
+        args_conflicts_with_subcommands = true,
+        after_help = "Without a subcommand, file invalidations are hints. Directory scopes, full invalidations and coverage loss require reconciliation. Use 'gix watch status' for a running log of status changes."
     )]
     pub struct Platform {
+        #[clap(subcommand)]
+        pub cmd: Option<Subcommand>,
         /// Report worktree invalidations without repository metadata.
         #[clap(long, conflicts_with = "all_worktrees")]
         pub no_metadata: bool,
@@ -359,16 +382,16 @@ pub mod watch {
         /// Maximum metadata burst delay in milliseconds; zero publishes immediately.
         #[clap(long, default_value_t = 250)]
         pub max_latency_ms: u64,
-        /// Failed discovery or watch-registration retry interval in milliseconds.
-        #[clap(long, default_value_t = 5000, value_parser = clap::value_parser!(u64).range(1..))]
+        /// Delay between retries for discovery, watch registration and status, in milliseconds.
+        #[clap(long, global = true, default_value_t = 5000, value_parser = clap::value_parser!(u64).range(1..))]
         pub retry_ms: u64,
-        /// Maximum idle wait in milliseconds, also bounded by the monitor's deadlines.
-        #[clap(long, default_value_t = 250, value_parser = clap::value_parser!(u64).range(1..))]
+        /// Maximum idle wait in milliseconds between notification checks. Earlier deadlines take precedence.
+        #[clap(long, global = true, default_value_t = 250, value_parser = clap::value_parser!(u64).range(1..))]
         pub poll_ms: u64,
     }
 
     impl Platform {
-        pub fn into_options(self) -> gix::Result<(gix::notify::Options, Duration)> {
+        pub fn into_options(self) -> gix::Result<gix::notify::Options> {
             use gix::error::{bail, message, validation};
 
             if self.checkout_filter.is_some() && matches!(self.worktree_coverage, Coverage::None) {
@@ -387,42 +410,40 @@ pub mod watch {
                     bail!(message!("{flag} exceeds the platform's clock range"));
                 }
             }
-            Ok((
-                gix::notify::Options {
-                    metadata: !self.no_metadata,
-                    all_worktrees: self.all_worktrees,
-                    worktree_filter: self.worktree_filter,
-                    checkout_filter: self.checkout_filter,
-                    additional_paths: self
-                        .additional_paths
-                        .into_iter()
-                        .map(|path| gix::notify::InvalidationPath {
-                            path,
-                            changes: gix::notify::Changes {
-                                references: true,
-                                index: true,
-                                configuration: true,
-                                ignores: true,
-                                attributes: true,
-                                operations: true,
-                                layout: true,
-                                worktree: Some(gix::notify::Scope::All),
-                            },
-                        })
-                        .collect(),
-                    worktree_coverage: match self.worktree_coverage {
-                        Coverage::IgnoreAware => Some(gix::notify::WorktreeCoverage::IgnoreAware),
-                        Coverage::ExcludeIgnoredFiles => Some(gix::notify::WorktreeCoverage::ExcludeIgnoredFiles),
-                        Coverage::All => Some(gix::notify::WorktreeCoverage::All),
-                        Coverage::None => None,
-                    },
-                    metadata_debounce: Duration::from_millis(self.debounce_ms),
-                    max_latency: Duration::from_millis(self.max_latency_ms),
-                    retry_interval: Duration::from_millis(self.retry_ms),
-                    ..Default::default()
+            Ok(gix::notify::Options {
+                metadata: !self.no_metadata,
+                all_worktrees: self.all_worktrees,
+                worktree_filter: self.worktree_filter,
+                checkout_filter: self.checkout_filter,
+                additional_paths: self
+                    .additional_paths
+                    .into_iter()
+                    .map(|path| gix::notify::InvalidationPath {
+                        path,
+                        changes: gix::notify::Changes {
+                            references: true,
+                            index: true,
+                            configuration: true,
+                            ignores: true,
+                            attributes: true,
+                            operations: true,
+                            layout: true,
+                            worktree: Some(gix::notify::Scope::All),
+                        },
+                    })
+                    .collect(),
+                worktree_coverage: match self.worktree_coverage {
+                    Coverage::IgnoreAware => Some(gix::notify::WorktreeCoverage::IgnoreAware),
+                    Coverage::ExcludeIgnoredFiles => Some(gix::notify::WorktreeCoverage::ExcludeIgnoredFiles),
+                    Coverage::All => Some(gix::notify::WorktreeCoverage::All),
+                    Coverage::None => None,
                 },
-                Duration::from_millis(self.poll_ms),
-            ))
+                metadata_debounce: Duration::from_millis(self.debounce_ms),
+                max_latency: Duration::from_millis(self.max_latency_ms),
+                retry_interval: Duration::from_millis(self.retry_ms),
+                poll_interval: Duration::from_millis(self.poll_ms),
+                ..Default::default()
+            })
         }
     }
 }
