@@ -832,3 +832,41 @@ fn split_index_and_regular_index_of_same_content_are_indeed_the_same() {
         assert_eq!(s.path_in(split.path_backing()), r.path_in(regular.path_backing()));
     });
 }
+
+#[test]
+fn offset_blocks_match_serial_decoding() -> gix_error::TestResult {
+    let root = gix_testtools::scripted_fixture_read_only("make_index/offset_blocks.sh")?;
+    for (name, version) in [("v2", Version::V2), ("v3", Version::V3), ("v4", Version::V4)] {
+        let read = |threads| {
+            gix_index::File::at(
+                root.join(name),
+                gix_testtools::object_hash(),
+                false,
+                gix_index::decode::Options {
+                    thread_limit: Some(threads),
+                    ..Default::default()
+                },
+            )
+        };
+        let serial = read(1)?;
+        assert_eq!(serial.version(), version, "Git wrote the requested format");
+        assert!(
+            serial.had_offset_table() && serial.had_end_of_index_marker(),
+            "Git recorded block boundaries"
+        );
+        for threads in [2, 3, 4, 8, 16] {
+            let actual = read(threads)?;
+            assert_eq!(
+                actual.entries(),
+                serial.entries(),
+                "{name} with {threads} threads preserves entry order and ranges"
+            );
+            assert_eq!(
+                actual.path_backing(),
+                serial.path_backing(),
+                "{name} with {threads} threads packs all paths contiguously"
+            );
+        }
+    }
+    Ok(())
+}
