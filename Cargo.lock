@@ -2494,6 +2494,7 @@ name = "gix-parallel"
 version = "0.50.2"
 dependencies = [
  "crossbeam-channel",
+ "crossbeam-deque",
  "document-features",
  "gix-testtools",
  "gix-trace",

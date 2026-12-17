@@ -16,6 +16,8 @@ fn workers_inherit_the_current_span_and_subscriber() {
     trace::__tracing::subscriber::with_default(tracing_subscriber::Registry::default(), || {
         let _parent = trace::coarse!("parent");
         parallel::join(assert_parent, || parallel::join(assert_parent, assert_parent));
+        let pool = parallel::ThreadPool::new(2, None).expect("two workers can start");
+        pool.join(assert_parent, || pool.join(assert_parent, assert_parent));
         parallel::in_parallel(
             (0..2).inspect(|_| assert_parent()),
             Some(2),
