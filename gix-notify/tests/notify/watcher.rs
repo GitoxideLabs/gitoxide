@@ -134,6 +134,53 @@ fn shared_watches_route_events_without_replacing_overlapping_coverage() -> TestR
 }
 
 #[test]
+fn batched_subscriptions_install_one_union_and_keep_independent_baselines() -> TestResult {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    let watch = |name: &str| Watch {
+        path: root.join(name),
+        recursive: false,
+    };
+    for name in ["existing", "one", "two"] {
+        fs::create_dir(root.join(name))?;
+    }
+    let pool = WatchPool::new(Options {
+        backend: BackendMode::Poll,
+        poll_interval: Duration::from_millis(20),
+        ..Default::default()
+    })?;
+    let mut existing = pool.watcher();
+    existing.replace([watch("existing")])?;
+    let baseline = existing.drain(Budget::default());
+    assert!(pool.watchers([[watch("one")], [watch("missing")]]).is_err());
+    assert!(!existing.is_ready(), "invalid input leaves the pool unchanged");
+    let mut watchers = pool.watchers([[watch("one")], [watch("two")]])?;
+    let batch = existing.drain(Budget::default());
+    assert_eq!(batch.loss, Some(Loss::Rescan));
+    assert_eq!(batch.generation, baseline.generation + 1, "one physical change");
+    assert_eq!(watchers.len(), 2);
+    for watcher in &mut watchers {
+        assert_eq!(watcher.drain(Budget::default()).loss, Some(Loss::WatchSetChanged));
+    }
+    let file = root.join("one/file");
+    fs::write(&file, "change")?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let batch = watchers[0].drain(Budget::default());
+        if batch.events.iter().any(|event| event.paths.contains(&file)) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the first set receives its own events: {batch:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!watchers[1].is_ready(), "the second subscription is independent");
+    Ok(())
+}
+
+#[test]
 fn empty_watch_set_and_synchronization_contract() -> TestResult {
     let mut watcher = Watcher::new(Options::default())?;
     watcher.replace([])?;
