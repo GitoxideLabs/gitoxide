@@ -1,4 +1,4 @@
-//! The writer's backend with the `sirocco` feature.
+//! The Sirocco encoder and buffer pool.
 
 use std::cell::RefCell;
 use std::io;
@@ -39,11 +39,14 @@ thread_local! {
 impl State {
     /// A state for `level` from this thread's pool, or a new one.
     fn take(level: Level) -> State {
-        let pooled = POOL.with(|pool| {
-            let mut pool = pool.borrow_mut();
-            let i = pool.iter().position(|s| s.encoder.level() == level)?;
-            Some(pool.swap_remove(i))
-        });
+        let pooled = POOL
+            .try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                let i = pool.iter().position(|s| s.encoder.level() == level)?;
+                Some(pool.swap_remove(i))
+            })
+            .ok()
+            .flatten();
         pooled.unwrap_or_else(|| State {
             encoder: Encoder::new(sirocco::Format::Zlib, level),
             input: Vec::new(),
@@ -113,7 +116,6 @@ impl Backend {
             return Ok(0);
         }
         if self.finished {
-            // As `zlib-rs` does.
             return Err(io::Error::other(message("stream error").raise_erased()));
         }
         if self.state()?.input.len() == MAX_INPUT {

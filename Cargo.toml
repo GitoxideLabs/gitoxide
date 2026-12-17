@@ -60,7 +60,7 @@ max = [
 # that compile code in other languages, and remove `aws-lc-sys` when that becomes possible. `tests/it/qa/pure-rust.sh` checks for such dependencies.
 ## Like `max`, but only Rust is allowed.
 ##
-## This is meant to be the most compatible build, needing no toolchain or libraries for other languages. Thanks to zlib-rs, you don't have to trade off between compatibility and performance.
+## This is meant to be the most compatible build. Both zlib backends are written in Rust.
 ## Currently, `aws-lc-sys`, which `rustls` uses for cryptography, compiles C, so building `max-pure` also needs a C compiler.
 ##
 ## This uses Rust's HTTP implementation, which supports only Basic authentication with HTTP and HTTPS proxies.
@@ -155,8 +155,7 @@ tix = ["dep:gix-tix"]
 
 ## Makes the crate execute as fast as possible by supporting parallel computation of otherwise long-running functions.
 ## If disabled, the binary will be visibly smaller.
-## Objects are decompressed and compressed with `sirocco`.
-fast = ["gix/max-performance", "gix/comfort", "gix/zlib-sirocco"]
+fast = ["gix/max-performance", "gix/comfort"]
 
 ## Deprecated: identical to `fast`, as all zlib backends are now pure Rust.
 fast-safe = ["fast"]
@@ -294,7 +293,6 @@ gix-actor = { opt-level = 3 }
 gix-config = { opt-level = 3 }
 gix-zlib = { opt-level = 3 }
 sha1dc = { opt-level = 3 }
-zlib-rs = { opt-level = 3 }
 sirocco = { opt-level = 3 }
 adler32furious = { opt-level = 3 }
 crc32fast = { opt-level = 3 }

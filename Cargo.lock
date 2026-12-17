@@ -3084,12 +3084,10 @@ dependencies = [
 name = "gix-zlib"
 version = "0.4.1"
 dependencies = [
- "bstr",
  "gix-error",
  "insta",
  "serde",
  "sirocco",
- "zlib-rs",
 ]
 
 [[package]]

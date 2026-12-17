@@ -1,12 +1,8 @@
 //! Rough reproduction of the per-object compression benchmark in
 //! <https://github.com/GitoxideLabs/gitoxide/pull/3127>.
 //!
-//! Run only the documented features in separate invocations: enabling `gix-zlib/sirocco` directly
-//! or through other workspace packages can otherwise select Sirocco for both configurations.
-//!
 //! ```sh
 //! cargo run --release -p gix --no-default-features --features sha1 --example gix-zlib-bench
-//! cargo run --release -p gix --no-default-features --features sha1,zlib-sirocco --example gix-zlib-bench
 //! ```
 //!
 //! Set `GIX_ZLIB_BENCH_REPOSITORY` to a repository, Git directory, or directory inside a worktree.
@@ -26,11 +22,10 @@
 //! This excludes loose-object headers, pack headers and delta encoding, filesystem I/O, and corpus
 //! loading. It does not reproduce the whole-command measurements or guarantee the PR's exact sample.
 //!
-//! Decompression uses identical zlib-rs streams at levels 1 and 6 in both configurations, prepared and
-//! round-trip checked outside timing. Each pass reuses one `Inflate` and a preallocated output buffer;
-//! resetting, decoding, and checking stream completion and byte counts are timed, not allocation or
-//! full payload comparisons. Report decoded and encoded decimal MB/s, best of three passes. Encoded
-//! input digests allow checking that both backends decoded exactly the same bytes.
+//! The decompression benchmark prepares and round-trip checks Sirocco streams at levels 1 and 6
+//! before timing. Each pass reuses one `Inflate` and a preallocated output buffer. Timing includes
+//! resetting, decoding, and checking stream completion and byte counts. The reported decoded and
+//! encoded decimal MB/s use the best of three passes. Use the encoded input digests to compare runs.
 //!
 //! Parallel passes use the same corpus and report aggregate bytes divided by wall-clock time,
 //! including thread startup and joining. Objects are distributed round-robin among workers; each
@@ -120,12 +115,7 @@ fn main() -> Result<()> {
     let mut repo = open_repository(&path)?;
     repo.object_cache_size(None);
     println!("repository: {}", repo.git_dir().display());
-    println!(
-        "gix feature zlib-sirocco: {}; platform: {}-{}",
-        cfg!(feature = "zlib-sirocco"),
-        std::env::consts::ARCH,
-        std::env::consts::OS
-    );
+    println!("platform: {}-{}", std::env::consts::ARCH, std::env::consts::OS);
     eprintln!("Loading the object sample (stride {sample_every}) into memory before timing...");
     let corpus = load_corpus(&repo, sample_every)?;
     drop(repo);
@@ -175,13 +165,13 @@ fn main() -> Result<()> {
             );
         }
     }
-    println!("decompression (identical zlib-rs inputs in both configurations):");
+    println!("decompression:");
     println!("mode      threads  source level  best seconds    aggregate decoded MB/s    aggregate encoded MB/s");
     for level in [Compression::BEST_SPEED, Compression::DEFAULT] {
         let prepare_start = Instant::now();
         let compressed = prepare_decompression(&corpus, level)?;
         println!(
-            "zlib-rs level {} input: {} bytes, digest {}, prepared and verified in {:.3} s (excluded)",
+            "Sirocco level {} input: {} bytes, digest {}, prepared and verified in {:.3} s (excluded)",
             level.level(),
             compressed.compressed_bytes,
             compressed.fingerprint,
@@ -273,7 +263,7 @@ fn measure_compression(objects: &[gix::ObjectDetached], level: Compression) -> R
     let start = Instant::now();
     let mut compressed_bytes = 0;
     for object in objects {
-        compressed_bytes += compress_object(object, level)?;
+        compressed_bytes += compress_object(object, level)?.len() as u64;
     }
     Ok(Measurement {
         elapsed: start.elapsed(),
@@ -281,7 +271,7 @@ fn measure_compression(objects: &[gix::ObjectDetached], level: Compression) -> R
     })
 }
 
-fn compress_object(object: &gix::ObjectDetached, level: Compression) -> Result<u64> {
+fn compress_object(object: &gix::ObjectDetached, level: Compression) -> Result<Vec<u8>> {
     let mut writer = deflate::Write::new(Vec::new(), level);
     writer
         .write_all(black_box(&object.data))
@@ -289,7 +279,7 @@ fn compress_object(object: &gix::ObjectDetached, level: Compression) -> Result<u
     writer
         .flush()
         .or_raise(|| message!("failed to finish benchmark object {}", object.id))?;
-    Ok(black_box(writer.into_inner()).len() as u64)
+    Ok(black_box(writer.into_inner()))
 }
 
 fn measure_parallel_compression(
@@ -297,7 +287,9 @@ fn measure_parallel_compression(
     level: Compression,
     threads: usize,
 ) -> Result<Measurement> {
-    measure_parallel(objects, vec![(); threads], |object, _| compress_object(object, level))
+    measure_parallel(objects, vec![(); threads], |object, _| {
+        Ok(compress_object(object, level)?.len() as u64)
+    })
 }
 
 fn measure_parallel_decompression(corpus: &CompressedCorpus, threads: usize) -> Result<Measurement> {
@@ -366,28 +358,6 @@ fn measure_parallel<T: Sync, S: Send>(
     })
 }
 
-/// The standalone compressor always uses zlib-rs, regardless of the selected writer backend.
-fn reference_compress(mut input: &[u8], level: Compression) -> Result<Vec<u8>> {
-    let mut compressor = deflate::Compress::new(level);
-    let mut buffer = [0; 32 * 1024];
-    let mut compressed = Vec::new();
-    loop {
-        let before_in = compressor.total_in();
-        let before_out = compressor.total_out();
-        let status = compressor.compress(input, &mut buffer, deflate::FlushCompress::Finish)?;
-        let consumed = (compressor.total_in() - before_in) as usize;
-        let written = (compressor.total_out() - before_out) as usize;
-        compressed.extend_from_slice(&buffer[..written]);
-        input = &input[consumed..];
-        if status == Status::StreamEnd {
-            return Ok(compressed);
-        }
-        if consumed == 0 && written == 0 {
-            bail!(message("the reference compressor made no progress"));
-        }
-    }
-}
-
 fn prepare_decompression(corpus: &Corpus, level: Compression) -> Result<CompressedCorpus> {
     let mut objects = Vec::with_capacity(corpus.objects.len());
     let mut compressed_bytes = 0;
@@ -395,8 +365,7 @@ fn prepare_decompression(corpus: &Corpus, level: Compression) -> Result<Compress
     let mut inflate = Inflate::default();
     let mut output = vec![0; corpus.objects.iter().map(|object| object.data.len()).max().unwrap_or(0) + 1];
     for object in &corpus.objects {
-        let compressed = reference_compress(&object.data, level)
-            .or_raise(|| message!("failed to prepare decompression input for {}", object.id))?;
+        let compressed = compress_object(object, level)?;
         compressed_bytes += compressed.len() as u64;
         fingerprint.update(&(compressed.len() as u64).to_le_bytes());
         fingerprint.update(&compressed);

@@ -139,7 +139,7 @@ where
         let input = self.entry_data(data_offset)?;
         inflate.reset();
         inflate
-            .prefix(input, out)
+            .once(input, out)
             .or_raise(|| message("Failed to decompress pack entry"))
     }
 

@@ -29,7 +29,7 @@ fn once_into_a_short_buffer_returns_the_beginning_of_the_stream() {
 }
 
 #[test]
-fn prefix_can_be_continued_with_rest() -> gix_error::TestResult {
+fn once_can_be_continued_with_rest() -> gix_error::TestResult {
     let sizes: Vec<usize> = (0..=16)
         .chain([
             31, 32, 33, 257, 258, 259, 4095, 4096, 4097, 32767, 32768, 32769, 65535, 65536, 65537, 131073,
@@ -71,7 +71,7 @@ fn prefix_can_be_continued_with_rest() -> gix_error::TestResult {
                 prefixes.sort_unstable();
                 prefixes.dedup();
                 for prefix_len in prefixes {
-                    assert_prefix_rest(
+                    assert_once_and_rest(
                         data,
                         &input,
                         prefix_len,
@@ -86,13 +86,32 @@ fn prefix_can_be_continued_with_rest() -> gix_error::TestResult {
 }
 
 #[test]
+fn once_rejects_truncated_input_when_the_output_fits() -> gix_error::TestResult {
+    let data = b"truncation before the output buffer fills";
+    let input = compressed(data, Compression::NONE);
+    let mut inflate = Inflate::default();
+    let mut out = [0; 64];
+    for split in 0..input.len() {
+        inflate.reset();
+        let err = inflate
+            .once(&input[..split], &mut out)
+            .expect_err("once receives the final input and there is enough output space");
+        assert!(
+            err.is_corrupted(),
+            "truncation at byte {split} is reported as corruption"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn rest_leaves_a_following_stream_unread() -> gix_error::TestResult {
     let data = b"complete object";
     let trailing = compressed(b"another object, not part of the first", Compression::BEST_SPEED);
     let mut input = compressed(data, Compression::BEST_SPEED);
     input.extend_from_slice(&trailing);
     for prefix_len in [1, data.len() + 1] {
-        assert_prefix_rest(
+        assert_once_and_rest(
             data,
             &input,
             prefix_len,
@@ -105,16 +124,17 @@ fn rest_leaves_a_following_stream_unread() -> gix_error::TestResult {
 
 #[test]
 fn rest_requires_the_stream_to_end() -> gix_error::TestResult {
-    let data = b"header and body";
-    let input = compressed(data, Compression::BEST_SPEED);
-    let mut prefix = [0; 7];
+    let data = [b'a'; 128];
+    let input = compressed(&data, Compression::DEFAULT);
+    let mut prefix = [0; 64];
     let mut out = Vec::new();
     for (input, len, reason) in [
         (input.as_slice(), data.len() - 1, "the output buffer is too short"),
+        (input.as_slice(), prefix.len(), "the prefix fills the output buffer"),
         (&input[..input.len() - 1], data.len(), "the trailer is incomplete"),
     ] {
         let mut inflate = Inflate::default();
-        let (status, consumed, written) = inflate.prefix(input, &mut prefix)?;
+        let (status, consumed, written) = inflate.once(input, &mut prefix)?;
         assert_ne!(status, Status::StreamEnd, "the prefix leaves work for rest");
         let err = inflate
             .rest(&mut &input[consumed..], &prefix[..written], 0, &mut out, len)
@@ -124,7 +144,7 @@ fn rest_requires_the_stream_to_end() -> gix_error::TestResult {
     Ok(())
 }
 
-fn assert_prefix_rest(
+fn assert_once_and_rest(
     data: &[u8],
     input: &[u8],
     prefix_len: usize,
@@ -149,8 +169,8 @@ fn assert_prefix_rest(
             let context = format!("{case}, prefix={prefix_len}, skip={skip}, spare={spare}");
             inflate.reset();
             let (status, consumed, written) = inflate
-                .prefix(input, &mut prefix)
-                .or_raise(|| message!("prefix: {context}"))?;
+                .once(input, &mut prefix)
+                .or_raise(|| message!("once: {context}"))?;
             assert_eq!(
                 written, expected_written,
                 "prefix fills the buffer or finishes: {context}"
