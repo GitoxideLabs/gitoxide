@@ -692,6 +692,98 @@ fn unreadable_untracked() {
     );
 }
 
+/// List the changes, followed by failed entries, in a worktree with a renamed file and one named `nul`, which is
+/// added to the index if it is `tracked`.
+#[cfg(windows)]
+fn status_with_nul_file(tracked: bool, fscache: bool) -> gix_error::TestResult<Vec<String>> {
+    with_sorted_fixture(
+        "status_untracked_race.sh",
+        "",
+        &[],
+        Some(Default::default()),
+        Some(Default::default()),
+        Fixture::WritableExecuted,
+        |index, worktree, objects, context, mut options| {
+            // `canonicalize()` returns a verbatim path, which is needed to create and remove the file.
+            // In the ordinary paths used by status, Windows resolves the name to the `NUL` device.
+            let nul = worktree.canonicalize()?.join("nul");
+            std::fs::write(&nul, "content")?;
+            let mut index = index.clone();
+            if tracked {
+                index.dangerously_push_entry(
+                    Default::default(),
+                    index.object_hash().null(),
+                    gix_index::entry::Flags::empty(),
+                    gix_index::entry::Mode::FILE,
+                    "nul".into(),
+                );
+                index.sort_entries();
+            }
+            options.fscache = fscache;
+
+            let mut visitor = EntryErrorRecorder {
+                recover: true,
+                ..Default::default()
+            };
+            let outcome = index_as_worktree_with_renames(
+                &index,
+                worktree,
+                &mut visitor,
+                FastEq,
+                crate::index_as_worktree::SubmoduleStatusMock { dirty: false },
+                objects,
+                &mut gix_utils::progress::Discard,
+                context,
+                || false,
+                options,
+            );
+            std::fs::remove_file(nul)?;
+            outcome?;
+
+            let changes = visitor.recorder.records.iter().filter_map(|entry| {
+                let summary = entry.summary()?;
+                Some(format!("{summary:?} {}", entry.destination_rela_path()))
+            });
+            let failures = visitor.failures.iter().map(|err| {
+                let entry = err
+                    .error()
+                    .downcast_ref::<gix_status::EntryError>()
+                    .expect("the failure is local to one entry");
+                let path = entry.path.strip_prefix(worktree).expect("the path is in the worktree");
+                format!("could not {} {}", entry.operation, path.display())
+            });
+            Ok(changes.chain(failures).collect())
+        },
+    )
+}
+
+#[cfg(windows)]
+#[test]
+fn untracked_nul_file_does_not_prevent_rename_tracking() -> gix_error::TestResult {
+    assert_eq!(
+        status_with_nul_file(false, false)?,
+        ["Added nul", "Renamed renamed"],
+        "`nul` is untracked like in Git, and the rename of another file is still found"
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn tracked_nul_file_does_not_hide_other_changes() -> gix_error::TestResult {
+    assert_eq!(
+        status_with_nul_file(true, true)?,
+        ["Modified nul", "Renamed renamed"],
+        "with cached metadata, the device is read and reported as modified, like in Git"
+    );
+    assert_eq!(
+        status_with_nul_file(true, false)?,
+        ["Renamed renamed", "could not read worktree metadata nul"],
+        "the existing file isn't reported as removed, even though Git without `core.fscache` does that"
+    );
+    Ok(())
+}
+
 #[test]
 fn untracked_file_removed_after_open() -> gix_testtools::TestResult {
     untracked_file_changed_after_open("bash .git/change-untracked.sh remove")
@@ -735,7 +827,6 @@ fn untracked_file_changed_after_open(process: &'static str) -> gix_testtools::Te
 enum Fixture {
     ReadOnly,
     ReadOnlyNeedsArchive,
-    #[cfg(unix)]
     WritableExecuted,
     WritableWithFilterProcess(&'static str),
 }
@@ -805,7 +896,6 @@ fn with_sorted_fixture<T>(
                 .join(subdir);
             (dir, None)
         }
-        #[cfg(unix)]
         Fixture::WritableExecuted => {
             let tmp = crate::fixture_path_rw_slow(script);
             let dir = tmp.path().join(subdir);

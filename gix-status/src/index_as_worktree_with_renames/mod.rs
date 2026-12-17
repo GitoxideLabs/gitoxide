@@ -653,7 +653,7 @@ pub(super) mod function {
             Modification(crate::index_as_worktree::Record<'index, T, U>),
             DirwalkEntry {
                 /// The blob ID of the file's filtered contents or the symlink target. The blob need not exist
-                /// in the object database. If hashing is inapplicable or a file-open failure can be skipped,
+                /// in the object database. If hashing is inapplicable or a failure to access the file can be skipped,
                 /// this is `None` and the entry is reported without rewrite tracking.
                 id: Option<gix_hash::ObjectId>,
                 entry: gix_dir::Entry,
@@ -790,12 +790,25 @@ pub(super) mod function {
                     match out {
                         ToGitOutcome::Unchanged(mut file) => {
                             // The path may have been removed or replaced since opening the file.
-                            let file_size = file
-                                .metadata()
-                                .or_raise(|| {
-                                    message!("Could not read metadata for worktree file \"{}\"", file_path.display())
-                                })?
-                                .len();
+                            let file_size = match file.metadata() {
+                                Ok(metadata) => metadata.len(),
+                                // `ERROR_INVALID_FUNCTION`: opening a file named `nul` opens the `NUL` device instead,
+                                // which has no metadata. Git lists such a file as untracked as well.
+                                Err(err) if cfg!(windows) && err.raw_os_error() == Some(1) => {
+                                    gix_trace::debug!(
+                                        ?file_path,
+                                        ?err,
+                                        "ignoring worktree file as it can't be read for hashing"
+                                    );
+                                    return Ok(None);
+                                }
+                                Err(err) => {
+                                    return Err(err.and_raise(message!(
+                                        "Could not read metadata for worktree file \"{}\"",
+                                        file_path.display()
+                                    )));
+                                }
+                            };
                             gix_object::compute_stream_hash(
                                 object_hash,
                                 gix_object::Kind::Blob,
