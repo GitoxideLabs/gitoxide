@@ -30,7 +30,13 @@ pub trait SubmoduleStatus {
     type Output;
 
     /// Compute the status of the submodule at `entry` and `rela_path`, or return `None` if no change was detected.
-    fn status(&mut self, entry: &gix_index::Entry, rela_path: &BStr) -> Result<Option<Self::Output>>;
+    /// Use `thread_pool` for nested work or run inline if it is absent.
+    fn status(
+        &mut self,
+        entry: &gix_index::Entry,
+        rela_path: &BStr,
+        thread_pool: Option<&gix_parallel::ThreadPool>,
+    ) -> Result<Option<Self::Output>>;
 }
 
 /// Lazy borrowed access to worktree or blob data, with streaming support for worktree files.

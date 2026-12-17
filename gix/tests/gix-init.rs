@@ -1156,7 +1156,7 @@ fn git_worktree_overrides_core_worktree_and_bare() -> gix_testtools::TestResult 
     {
         std::fs::write(worktree.path().join("untracked"), b"content")?;
         assert_eq!(
-            repo.status(gix::progress::Discard)?
+            repo.status(gix::progress::Discard, None)?
                 .into_index_worktree_iter(None)?
                 .count(),
             1,
@@ -1237,7 +1237,7 @@ fn git_worktree_over_root_overrides_bare() -> gix_testtools::TestResult {
     {
         std::fs::write(worktree.path().join("untracked"), b"content")?;
         assert_eq!(
-            repo.status(gix::progress::Discard)?
+            repo.status(gix::progress::Discard, None)?
                 .into_index_worktree_iter(None)?
                 .count(),
             1,

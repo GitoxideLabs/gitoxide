@@ -13,6 +13,7 @@ pub(super) mod function {
     use std::{
         borrow::Cow,
         ops::ControlFlow,
+        panic::{AssertUnwindSafe, catch_unwind},
         path::Path,
         sync::atomic::{AtomicBool, Ordering},
     };
@@ -145,156 +146,131 @@ pub(super) mod function {
         if let State::AttributesAndIgnoreStack { attributes, .. } = state {
             *state = State::AttributesStack(std::mem::take(attributes));
         }
-        gix_parallel::threads(|scope| -> Result<Outcome> {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let (stats_tx, stats_rx) = (options.dirwalk.is_some() && prepare_cached_listing.is_some())
-                .then(std::sync::mpsc::channel)
-                .unzip();
-            let entries = &index.entries()[index
-                .prefixed_entries_range(ctx.pathspec.common_prefix())
-                .unwrap_or(0..index.entries().len())];
-            let walk_pathspec = options.dirwalk.is_some().then(|| ctx.pathspec.clone());
+        let pool = tracked_file_modifications.thread_pool.clone();
+        let pool = pool.as_ref();
+        let needs_stats = options.dirwalk.is_some() && prepare_cached_listing.is_some();
+        let entries = &index.entries()[index
+            .prefixed_entries_range(ctx.pathspec.common_prefix())
+            .unwrap_or(0..index.entries().len())];
+        let walk_pathspec = options.dirwalk.is_some().then(|| ctx.pathspec.clone());
 
-            let tracked_modifications_outcome = gix_parallel::build_thread()
-                .name("gix_status::index_as_worktree".into())
-                .spawn_scoped(
-                    scope,
-                    gix_trace::in_thread({
-                        let mut collect = tracked_modifications::Delegate { tx: tx.clone() };
-                        let objects = objects.clone();
-                        let stack = ctx.resource_cache.attr_stack.clone();
-                        let filter = ctx.resource_cache.filter.worktree_filter.clone();
-                        move || {
-                            let stats = stats_tx
-                                .as_ref()
-                                .map(|_| gix_parallel::Mutable::<crate::DirectoryStats>::default());
-                            let outcome = crate::index_as_worktree::function::index_as_worktree_inner(
-                                index,
-                                worktree,
-                                &mut collect,
-                                compare,
-                                submodule,
-                                objects,
-                                progress,
-                                crate::index_as_worktree::Context {
-                                    pathspec: ctx.pathspec,
-                                    stack,
-                                    filter,
-                                    fsmonitor: ctx.fsmonitor,
-                                },
-                                interrupted,
-                                tracked_file_modifications,
-                                stats.as_ref(),
-                            )?;
-                            if let Some((tx, stats)) = stats_tx.zip(stats) {
-                                let stats = stats.into_inner();
-                                gix_trace::debug!(
-                                    observed_directories = stats.0.len(),
-                                    "collected live directory metadata during tracked status"
-                                );
-                                let _ = tx.send(stats);
-                            }
-                            Ok(outcome)
+        let tracked_objects = objects.clone();
+        let walk_objects = objects.clone();
+        let stack = ctx.resource_cache.attr_stack.clone();
+        let filter = ctx.resource_cache.filter.worktree_filter.clone();
+        let mut pathspec_attr_stack = walk_pathspec
+            .as_ref()
+            .filter(|spec| spec.patterns().any(|p| !p.attributes.is_empty()))
+            .map(|_| stack.clone());
+        let ((tracked_modifications_outcome, walk_outcome), rewrite_outcome) = gix_parallel::ThreadPool::pipeline(
+            pool,
+            |tx| {
+                let mut collect = tracked_modifications::Delegate { tx: tx.clone() };
+                let tracked = move || {
+                    catch_unwind(AssertUnwindSafe(move || {
+                        let stats = needs_stats.then(gix_parallel::Mutable::<crate::DirectoryStats>::default);
+                        let objects = tracked_objects;
+                        let outcome = crate::index_as_worktree::function::index_as_worktree_inner(
+                            index,
+                            worktree,
+                            &mut collect,
+                            compare,
+                            submodule,
+                            objects,
+                            progress,
+                            crate::index_as_worktree::Context {
+                                pathspec: ctx.pathspec,
+                                stack,
+                                filter,
+                                fsmonitor: ctx.fsmonitor,
+                            },
+                            interrupted,
+                            tracked_file_modifications,
+                            stats.as_ref(),
+                        )?;
+
+                        Ok((outcome, stats.map(gix_parallel::Mutable::into_inner)))
+                    }))
+                    .or_panic_error("Tracked-file status worker")
+                };
+                let walk = move |stats: Option<&crate::DirectoryStats>| {
+                    catch_unwind(AssertUnwindSafe(move || {
+                        let Some(mut dirwalk_options) = options.dirwalk else {
+                            return Ok(None);
+                        };
+                        if dirwalk_options.for_deletion.is_none() {
+                            dirwalk_options.junctions = gix_fs::symlink::Junctions::Allow;
                         }
-                    }),
-                )
-                .or_raise(|| message("Failed to spawn index-worktree status thread"))?;
+                        dirwalk_options.allow_untyped_untracked &=
+                            options.rewrites.is_none() || options.rewrites_tracked_only;
+                        let DirwalkContext {
+                            git_dir_realpath,
+                            current_dir,
+                            ignore_case_index_lookup,
+                            cached_listing,
+                            observer,
+                        } = ctx.dirwalk;
+                        let mut collect = dirwalk::Delegate {
+                            tx,
+                            interrupted,
+                            observer,
+                        };
 
-            let walk_outcome = options
-                .dirwalk
-                .map(|mut dirwalk_options| {
-                    if dirwalk_options.for_deletion.is_none() {
-                        dirwalk_options.junctions = gix_fs::symlink::Junctions::Allow;
-                    }
-                    dirwalk_options.allow_untyped_untracked &=
-                        options.rewrites.is_none() || options.rewrites_tracked_only;
-                    gix_parallel::build_thread()
-                        .name("gix_status::dirwalk".into())
-                        .spawn_scoped(
-                            scope,
-                            gix_trace::in_thread({
-                                let tx = tx.clone();
-                                let DirwalkContext {
-                                    git_dir_realpath,
-                                    current_dir,
-                                    ignore_case_index_lookup,
-                                    cached_listing,
-                                    observer,
-                                } = ctx.dirwalk;
-                                let mut collect = dirwalk::Delegate {
-                                    tx,
-                                    interrupted,
-                                    observer,
-                                };
-                                let objects = objects.clone();
-                                let mut excludes = excludes;
-                                let mut pathspec = walk_pathspec.expect("a directory walk needs a pathspec");
-                                let mut pathspec_attr_stack = pathspec
-                                    .patterns()
-                                    .any(|p| !p.attributes.is_empty())
-                                    .then(|| ctx.resource_cache.attr_stack.clone());
-                                move || {
-                                    let prepared = if let Some((rx, prepare)) = stats_rx.zip(prepare_cached_listing) {
-                                        let Ok(stats) = rx.recv() else { return Ok(None) };
-                                        prepare(&stats)?
-                                    } else {
-                                        None
-                                    };
-                                    gix_dir::walk(
-                                        worktree,
-                                        gix_dir::walk::Context {
-                                            git_dir_realpath,
-                                            current_dir,
-                                            index,
-                                            ignore_case_index_lookup,
-                                            pathspec: &mut pathspec,
-                                            pathspec_attributes: &mut |relative_path, _, is_dir, out| {
-                                                let stack = pathspec_attr_stack
-                                                    .as_mut()
-                                                    .expect("can only be called if attributes are used in patterns");
-                                                stack.collect_attributes(relative_path, is_dir, &objects, out)
-                                            },
-                                            excludes: excludes.as_mut(),
-                                            objects: &objects,
-                                            explicit_traversal_root: Some(worktree),
-                                            cached_listing: prepared
-                                                .as_deref()
-                                                .or(cached_listing)
-                                                .map(|cache| cache as &dyn DirectoryCache),
-                                        },
-                                        dirwalk_options,
-                                        &mut collect,
-                                    )
-                                    .map(Some)
-                                }
-                            }),
+                        let objects = walk_objects;
+                        let mut pathspec = walk_pathspec.expect("a directory walk needs a pathspec");
+                        let prepared = match prepare_cached_listing.zip(stats) {
+                            Some((prepare, stats)) => prepare(stats)?,
+                            None => None,
+                        };
+                        gix_dir::walk(
+                            worktree,
+                            gix_dir::walk::Context {
+                                git_dir_realpath,
+                                current_dir,
+                                index,
+                                ignore_case_index_lookup,
+                                pathspec: &mut pathspec,
+                                pathspec_attributes: &mut |relative_path, _, is_dir, out| {
+                                    let stack = pathspec_attr_stack
+                                        .as_mut()
+                                        .expect("can only be called if attributes are used in patterns");
+                                    stack.collect_attributes(relative_path, is_dir, &objects, out)
+                                },
+                                excludes: excludes.as_mut(),
+                                objects: &objects,
+                                explicit_traversal_root: Some(worktree),
+                                cached_listing: prepared
+                                    .as_deref()
+                                    .or(cached_listing)
+                                    .map(|cache| cache as &dyn DirectoryCache),
+                            },
+                            dirwalk_options,
+                            &mut collect,
                         )
-                        .or_raise(|| message("Failed to spawn directory-walk thread"))
-                })
-                .transpose();
-
-            let walk_outcome = match walk_outcome {
-                Ok(handle) => handle,
-                Err(err) => {
-                    collector_stopped.store(true, Ordering::Relaxed);
-                    drop(rx);
-                    let tracked_error = tracked_modifications_outcome
-                        .join()
-                        .or_panic_error("Tracked-file status worker")
-                        .err()
-                        .filter(|error| !error.is_cancelled());
-                    return Err(combine_scan_errors(
-                        [Some(err), None, tracked_error],
-                        should_interrupt(),
-                    ));
+                        .map(Some)
+                    }))
+                    .or_panic_error("Directory walk worker")
+                };
+                if needs_stats {
+                    // Never park a worker waiting for another job's directory metadata.
+                    let tracked = tracked();
+                    let result = match &tracked {
+                        Ok((_, stats)) => walk(stats.as_ref()),
+                        Err(_) => Ok(None),
+                    };
+                    (tracked, result)
+                } else if let Some(pool) = pool.filter(|pool| pool.size() > 1 && options.dirwalk.is_some()) {
+                    pool.join(tracked, || walk(None))
+                } else {
+                    // Preserve walk errors even if the tracked scan requests cancellation.
+                    let result = walk(None);
+                    (tracked(), result)
                 }
-            };
-            drop(tx);
-
-            let rewrite_outcome = match collect_rewrites(
+            },
+            |rx| match collect_rewrites(
                 index,
                 worktree,
-                rx.into_iter().map(|event| match event {
+                rx.map(|event| match event {
                     Event::EntryError(err) => Err(err),
                     Event::IndexEntry(record) => Ok(Entry::Modification {
                         entries,
@@ -323,35 +299,27 @@ pub(super) mod function {
                     Err(cancelled("Interrupted").raise())
                 }
                 Err(err) => Err(err),
+            },
+        );
+        let (rewrite_outcome, walk_outcome, tracked_modifications_outcome) =
+            match (rewrite_outcome, walk_outcome, tracked_modifications_outcome) {
+                (Ok(rewrite), Ok(walk), Ok(tracked)) => (rewrite, walk, tracked),
+                (rewrite, walk, tracked) => {
+                    return Err(combine_scan_errors(
+                        [rewrite.err(), walk.err(), tracked.err()],
+                        interrupted(),
+                    ));
+                }
             };
 
-            // Join both before returning an error so the scope cannot rethrow an unjoined worker panic.
-            let walk_outcome = walk_outcome
-                .map(|handle| handle.join().or_panic_error("Directory walk worker"))
-                .transpose();
-            let tracked_modifications_outcome = tracked_modifications_outcome
-                .join()
-                .or_panic_error("Tracked-file status worker");
-            let (rewrite_outcome, walk_outcome, tracked_modifications_outcome) =
-                match (rewrite_outcome, walk_outcome, tracked_modifications_outcome) {
-                    (Ok(rewrite), Ok(walk), Ok(tracked)) => (rewrite, walk, tracked),
-                    (rewrite, walk, tracked) => {
-                        return Err(combine_scan_errors(
-                            [rewrite.err(), walk.err(), tracked.err()],
-                            interrupted(),
-                        ));
-                    }
-                };
+        if emit_sorted(rewrite_outcome.sorted, |entry| collector.visit_entry(entry)).is_break() {
+            bail!(cancelled("Interrupted"));
+        }
 
-            if emit_sorted(rewrite_outcome.sorted, |entry| collector.visit_entry(entry)).is_break() {
-                bail!(cancelled("Interrupted"));
-            }
-
-            Ok(Outcome {
-                dirwalk: walk_outcome.flatten().map(|t| t.0),
-                tracked_file_modification: tracked_modifications_outcome,
-                rewrites: rewrite_outcome.rewrites,
-            })
+        Ok(Outcome {
+            dirwalk: walk_outcome.map(|t| t.0),
+            tracked_file_modification: tracked_modifications_outcome.0,
+            rewrites: rewrite_outcome.rewrites,
         })
     }
 

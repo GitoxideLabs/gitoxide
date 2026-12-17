@@ -94,7 +94,7 @@ fn skipping_an_unchanged_tree_preserves_git_staged_changes() -> TestResult {
         assert!(git.status.success(), "Git computes the staged baseline");
         for skip in [false, true] {
             let mut iter = repo
-                .status(gix::progress::Discard)?
+                .status(gix::progress::Discard, None)?
                 .skip_tree_index_if_unchanged(skip)
                 .into_iter(None)?;
             let mut paths = Vec::new();
@@ -128,7 +128,7 @@ fn status_writes_a_missing_cache_tree_only_when_the_entire_index_matches() -> Te
         index.write(Default::default(), Default::default())?;
 
         let mut iter = repo
-            .status(gix::progress::Discard)?
+            .status(gix::progress::Discard, None)?
             .skip_tree_index_if_unchanged(true)
             .into_iter(Some("subdir/".into()))?;
         for item in iter.by_ref() {

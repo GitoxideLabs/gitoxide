@@ -11,7 +11,7 @@ use crate::{
 use gix_status::index_as_worktree::traits::{CompareBlobs, SubmoduleStatus};
 
 /// Options for use with [Repository::index_worktree_status()].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct Options {
     /// The way all output should be sorted.
     ///
@@ -43,25 +43,8 @@ pub struct Options {
     pub rewrites: Option<gix_diff::Rewrites>,
     /// Exclude untracked paths from rewrite tracking, as Git status does.
     pub rewrites_tracked_only: bool,
-    /// The maximum number of threads for the tracked modification check. `None` and `Some(0)` use
-    /// the available logical cores.
-    ///
-    /// Defaults to `Some(3)` on macOS, where more threads mostly add system time to `lstat` calls,
-    /// and `None` elsewhere. This cap can increase elapsed time when many worktree files need to be read
-    /// and hashed. In those cases, a higher limit or `None`/`Some(0)` can improve performance.
-    pub thread_limit: Option<usize>,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Options {
-            sorting: None,
-            dirwalk_options: None,
-            rewrites: None,
-            rewrites_tracked_only: false,
-            thread_limit: gix_status::index_as_worktree::Options::default().thread_limit,
-        }
-    }
+    /// Shared status workers. Use `None` for inline execution.
+    pub thread_pool: Option<gix_parallel::ThreadPool>,
 }
 
 impl Repository {
@@ -204,7 +187,7 @@ impl Repository {
             && fscache
             && fsmonitor.is_none()
             && accelerate_lookup.is_some()
-            && super::fsmonitor::untracked::can_reuse_tracked_directory_stats(index, options, has_pathspec)
+            && super::fsmonitor::untracked::can_reuse_tracked_directory_stats(index, &options, has_pathspec)
             && self.config.resolved.boolean_filter(
                 config::tree::gitoxide::Core::DISABLE_UNTRACKED_CACHE,
                 self.filter_config_section(),
@@ -219,7 +202,7 @@ impl Repository {
                 self,
                 index,
                 accelerate_lookup.as_ref(),
-                options,
+                &options,
                 has_pathspec,
                 fscache,
                 None,
@@ -229,6 +212,7 @@ impl Repository {
         let mut prepare_cached_listing = reuse_tracked_directory_stats.then(|| {
             let repo = self.clone();
             let lookup = accelerate_lookup.as_ref();
+            let options = &options;
             move |stats: &gix_status::DirectoryStats| {
                 super::fsmonitor::Refresh::cached_listing(
                     None,
@@ -250,7 +234,7 @@ impl Repository {
             super::fsmonitor::untracked::Builder::new(
                 self,
                 index,
-                options,
+                &options,
                 has_pathspec,
                 cached_listing.is_none(),
                 previous,
@@ -303,7 +287,7 @@ impl Repository {
                 sorting: options.sorting,
                 tracked_file_modifications: gix_status::index_as_worktree::Options {
                     fs: fs_caps,
-                    thread_limit: options.thread_limit,
+                    thread_pool: options.thread_pool.clone(),
                     stat: self.stat_options()?,
                     fscache,
                 },
@@ -481,10 +465,16 @@ mod submodule_status {
     impl gix_status::index_as_worktree::traits::SubmoduleStatus for BuiltinSubmoduleStatus {
         type Output = crate::submodule::Status;
 
-        fn status(&mut self, entry: &gix_index::Entry, rela_path: &BStr) -> Result<Option<Self::Output>> {
+        fn status(
+            &mut self,
+            entry: &gix_index::Entry,
+            rela_path: &BStr,
+            thread_pool: Option<&gix_parallel::ThreadPool>,
+        ) -> Result<Option<Self::Output>> {
             self.status_inner(
                 entry,
                 rela_path,
+                thread_pool,
                 #[cfg(feature = "status-monitor")]
                 None,
             )
@@ -495,8 +485,14 @@ mod submodule_status {
     impl gix_status::index_as_worktree::traits::SubmoduleStatus for super::SynchronousSubmoduleStatus<'_> {
         type Output = crate::submodule::Status;
 
-        fn status(&mut self, entry: &gix_index::Entry, rela_path: &BStr) -> Result<Option<Self::Output>> {
-            self.inner.status_inner(entry, rela_path, Some(self.should_interrupt))
+        fn status(
+            &mut self,
+            entry: &gix_index::Entry,
+            rela_path: &BStr,
+            thread_pool: Option<&gix_parallel::ThreadPool>,
+        ) -> Result<Option<Self::Output>> {
+            self.inner
+                .status_inner(entry, rela_path, thread_pool, Some(self.should_interrupt))
         }
     }
 
@@ -505,6 +501,7 @@ mod submodule_status {
             &mut self,
             entry: &gix_index::Entry,
             rela_path: &BStr,
+            thread_pool: Option<&gix_parallel::ThreadPool>,
             #[cfg(feature = "status-monitor")] should_interrupt: Option<&(dyn Fn() -> bool + Sync)>,
         ) -> Result<Option<crate::submodule::Status>> {
             use bstr::ByteSlice;
@@ -581,7 +578,7 @@ mod submodule_status {
                 Some(sm) => sm.status_opts_inner(
                     ignore,
                     check_dirty,
-                    &mut |status| status,
+                    &mut |platform| platform.index_worktree_options_mut(|opts| opts.thread_pool = thread_pool.cloned()),
                     self.index_updates.as_ref(),
                     #[cfg(feature = "status-monitor")]
                     should_interrupt,
@@ -615,7 +612,9 @@ mod submodule_status {
                         &sm_repo,
                         ignore,
                         check_dirty,
-                        &mut |s| s,
+                        &mut |platform| {
+                            platform.index_worktree_options_mut(|opts| opts.thread_pool = thread_pool.cloned())
+                        },
                         self.index_updates.as_ref(),
                         #[cfg(feature = "status-monitor")]
                         should_interrupt,

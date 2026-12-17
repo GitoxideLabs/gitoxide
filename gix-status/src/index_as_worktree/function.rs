@@ -11,7 +11,7 @@ use gix_error::{ErrorExt, ResultExt, message};
 use gix_filter::pipeline::convert::ToGitOutcome;
 use gix_fs::symlink::Junctions;
 use gix_object::FindExt;
-use gix_parallel::{Reduce, in_parallel_if};
+use gix_parallel::{Reduce, ThreadPool};
 
 #[cfg(windows)]
 use crate::fscache::{CachedMetadata, FsCache};
@@ -129,11 +129,14 @@ where
     let mut num_entries = entries.len();
     let entry_index_offset = range.start;
     let entries = &entries[range];
-    // Small indexes and pathspec ranges are common in submodules. Avoid starting a full
-    // pool for them, retaining Git's target of at least 500 entries per worker.
+    // Small pathspec ranges are common in submodules. Aim for at least 500 entries per worker.
     const ENTRIES_PER_WORKER: usize = 500;
-    let worker_limit = gix_parallel::num_threads(options.thread_limit).min((entries.len() / ENTRIES_PER_WORKER).max(1));
-    let (chunk_size, thread_limit, workers) = gix_parallel::optimize_chunk_size_and_thread_limit(
+    let worker_limit = options
+        .thread_pool
+        .as_ref()
+        .map_or(1, ThreadPool::size)
+        .min((entries.len() / ENTRIES_PER_WORKER).max(1));
+    let (chunk_size, _, workers) = gix_parallel::optimize_chunk_size_and_thread_limit(
         ENTRIES_PER_WORKER,
         entries.len().into(),
         Some(worker_limit),
@@ -148,10 +151,12 @@ where
             chunk_size
         };
 
-    let _span = gix_trace::detail!("gix_status::index_as_worktree",
-                                             num_entries = entries.len(),
-                                             chunk_size = chunk_size,
-                                             thread_limit = ?thread_limit);
+    let _span = gix_trace::detail!(
+        "gix_status::index_as_worktree",
+        num_entries = entries.len(),
+        chunk_size = chunk_size,
+        workers = workers
+    );
 
     let entries_skipped_by_common_prefix = num_entries - entries.len();
     let (skipped_by_pathspec, entries_to_update) = Default::default();
@@ -207,14 +212,14 @@ where
         }
     };
     let interrupted = &should_interrupt;
-    in_parallel_if(
-        || true, // TODO: heuristic: when is parallelization not worth it? Git says 500 items per thread, but to 20 threads, we can be more fine-grained though.
+    ThreadPool::in_parallel(
+        options.thread_pool.as_ref(),
         OffsetIter {
             inner: entries.chunks(chunk_size),
             offset: entry_index_offset,
         }
         .take_while(|_| !interrupted()),
-        thread_limit,
+        workers,
         new_state,
         |(entry_offset, chunk_entries), (state, blobdiff, submdule, objects, pathspec)| {
             let all_entries = index.entries();
@@ -545,7 +550,7 @@ impl<'index> State<'_, 'index> {
                     return Ok(Some(Change::Removed.into()));
                 }
                 let status = submodule
-                    .status(entry, rela_path)
+                    .status(entry, rela_path, self.options.thread_pool.as_ref())
                     .or_raise_typed(|| failure("determine submodule status"))?;
                 return Ok(status.map(|status| Change::SubmoduleModification(status).into()));
             } else {

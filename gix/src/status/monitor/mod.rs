@@ -35,8 +35,10 @@
 //! # fn example(mut open: impl FnMut() -> gix::Result<gix::Repository>) -> gix::Result<()> {
 //! use std::time::Instant;
 //!
-//! let mut monitor = open()?.monitor(gix::notify::Options {
+//! let repo = open()?;
+//! let mut monitor = repo.monitor(gix::notify::Options {
 //!     all_worktrees: true,
+//!     thread_pool: Some(repo.status_thread_pool(None, Some(std::time::Duration::from_secs(5)))?),
 //!     ..Default::default()
 //! })?;
 //! let outcome = monitor.service(Instant::now(), &mut open);
@@ -295,10 +297,6 @@ pub struct Options {
     /// Scoped refreshes also cover retained candidates reconsidered for pairing. Without copies,
     /// this requires both a deletion and a destination and excludes unrelated tracked modifications.
     pub worktree_rewrites: Option<gix_diff::Rewrites>,
-    /// Limit the number of threads used for tracked worktree status.
-    ///
-    /// `None` or `Some(0)` uses all available parallelism.
-    pub thread_limit: Option<usize>,
     /// Maximum number of due submodule monitors serviced per pass. Defaults to 8.
     ///
     /// Each pass resumes after the last monitor serviced so busy submodules cannot starve others.
@@ -320,7 +318,6 @@ impl Default for Options {
             max_submodule_errors: 8,
             tree_index_track_renames: Default::default(),
             worktree_rewrites: None,
-            thread_limit: None,
         }
     }
 }
@@ -704,6 +701,7 @@ impl WorktreeStatusHandle {
             subscription,
             notifications: crate::notify::Options {
                 watch_pool: notifications.watch_pool.clone(),
+                thread_pool: notifications.thread_pool.clone(),
                 all_worktrees: false,
                 worktree_filter: None,
                 checkout_filter: None,
@@ -767,7 +765,7 @@ impl WorktreeStatusHandle {
     /// worktree rewrites or submodule policy request a full worktree scan. A submodule policy change
     /// also reconciles submodule watches on the next [`refresh()`](Self::refresh).
     ///
-    /// These changes preserve pending work and clear any retry delay. Changing only [`Options::thread_limit`],
+    /// These changes preserve pending work and clear any retry delay. Changing only
     /// [`Options::submodules_per_service`] or [`Options::max_submodule_errors`] leaves the cache and
     /// pending retries unchanged. The submodule limits take effect on the next service pass and stay
     /// in effect while the repository monitor retains this handle's watches after it is dropped.
@@ -1195,7 +1193,7 @@ impl WorktreeStatusHandle {
         let mut entry_errors = Vec::new();
         let mut collect = |patterns, staged, unstaged| {
             let mut status = repo
-                .status(gix_utils::progress::Discard)
+                .status(gix_utils::progress::Discard, self.notifications.thread_pool.clone())
                 .or_raise(|| message("could not prepare cached status"))?;
             if let Some(tree_id) = head_tree_id {
                 status = status.head_tree(tree_id);
@@ -1207,7 +1205,6 @@ impl WorktreeStatusHandle {
                 .index_worktree_submodules(self.options.submodules)
                 .index_worktree_rewrites(None)
                 .index_worktree_options_mut(|options| {
-                    options.thread_limit = self.options.thread_limit;
                     options.sorting = Some(gix_status::index_as_worktree_with_renames::Sorting::ByPathCaseSensitive);
                 })
                 .collect_internal(

@@ -55,7 +55,7 @@ pub struct Options {
     pub show_stash: bool,
     pub output_format: OutputFormat,
     pub submodules: Option<Submodules>,
-    pub thread_limit: Option<usize>,
+    pub thread_pool: Option<gix::parallel::ThreadPool>,
     pub statistics: bool,
     /// Show exact commit counts relative to the current branch's locally available fetch upstream.
     pub ahead_behind: bool,
@@ -110,7 +110,6 @@ pub fn show(
         branch,
         show_stash,
         output_format,
-        thread_limit,
         allow_write,
         statistics,
         ahead_behind,
@@ -138,16 +137,18 @@ pub fn show(
         .as_ref()
         .map_or(show_untracked, |mode| matches!(mode, Submodules::All));
     let ignore_submodules = matches!(options.submodules, Some(Submodules::None));
+    let submodule_status = options.submodules();
+    let worktree_rewrites = options.rewrites();
     let index_progress = progress.add_child("traverse index");
     let mut status = repo
-        .status(index_progress)?
+        .status(index_progress, options.thread_pool)?
         .skip_tree_index_if_unchanged(true)
         .dirwalk_options(|opts| opts.allow_untyped_untracked(true))
         .should_interrupt(gix::interrupt::is_triggered);
     if let Some(untracked) = untracked {
         status = status.untracked_files(untracked);
     }
-    status = if let Some(rewrites) = options.rewrites() {
+    status = if let Some(rewrites) = worktree_rewrites {
         status.index_worktree_rewrites(rewrites)
     } else {
         status.index_worktree_intent_to_add_renames()?
@@ -172,9 +173,8 @@ pub fn show(
                         .set_emit_ignored(Some(emission));
                 }
             }
-            opts.thread_limit = thread_limit.or(opts.thread_limit);
         })
-        .index_worktree_submodules(options.submodules())
+        .index_worktree_submodules(submodule_status)
         .into_iter(pathspecs)?;
 
     let mut items = Vec::new();

@@ -190,7 +190,7 @@ fn keeps_racy_unselected_edits_visible_after_rewriting_the_index() -> TestResult
         "the restored entry keeps its freshly collected size"
     );
     let mut modified = repo
-        .status(gix::progress::Discard)?
+        .status(gix::progress::Discard, None)?
         .into_index_worktree_iter([])?
         .map(|item| Ok(item?.rela_path().to_owned()))
         .collect::<gix::Result<Vec<_>>>()?;

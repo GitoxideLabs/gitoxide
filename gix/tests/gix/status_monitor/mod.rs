@@ -74,7 +74,7 @@ fn cached_items(monitor: &WorktreeStatusHandle) -> Vec<Item> {
 
 pub(crate) fn assert_matches_fresh_status(monitor: &WorktreeStatusHandle, root: &Path) -> TestResult {
     let mut fresh = open(root)?
-        .status(gix::progress::Discard)?
+        .status(gix::progress::Discard, None)?
         .index_worktree_options_mut(|options| {
             options.sorting = Some(gix::status::plumbing::index_as_worktree_with_renames::Sorting::ByPathCaseSensitive);
         })
@@ -1799,10 +1799,22 @@ fn bare_project_coordinator_can_select_a_linked_checkout() -> TestResult {
     let fixture = gix_testtools::scripted_fixture_read_only("make_notify_worktrees.sh")?;
     let bare = open(&fixture.join("bare.git"))?;
     let target = open(&fixture.join("bare-a"))?;
-    let project = bare.monitor(gix::notify::Options {
+    let pool = bare.status_thread_pool(Some(2), None)?;
+    let mut project = bare.monitor(gix::notify::Options {
         all_worktrees: true,
+        thread_pool: Some(pool),
         ..Default::default()
     })?;
+    let outcome = project.service(std::time::Instant::now(), || Ok(bare.clone()));
+    assert!(
+        outcome.errors.is_empty(),
+        "pooled discovery succeeds: {:?}",
+        outcome.errors
+    );
+    assert!(
+        project.other_worktrees().count() >= 2,
+        "both linked checkout inventories were installed"
+    );
     let mut monitor = project.worktree_status(&target, Default::default())?;
     assert!(
         monitor.refresh_due(std::time::Instant::now()),
@@ -1866,12 +1878,11 @@ fn live_options_preserve_pending_work_and_only_reset_retries_for_status_changes(
     );
     options.submodules_per_service = 2;
     options.max_submodule_errors = 1;
-    options.thread_limit = Some(1);
     monitor.set_options(options);
     assert_eq!(
         *monitor.options(),
         options,
-        "the handle remembers worker and submodule limits for future passes"
+        "the handle remembers submodule limits for future passes"
     );
     assert!(!monitor.needs_refresh(), "resource limits do not affect the snapshot");
 
@@ -1882,7 +1893,6 @@ fn live_options_preserve_pending_work_and_only_reset_retries_for_status_changes(
     );
     let retry_at = monitor.refresh_failure().expect("interrupted refresh").retry_at;
     monitor.set_options(options);
-    options.thread_limit = None;
     options.submodules_per_service = 1;
     options.max_submodule_errors = 0;
     monitor.set_options(options);
@@ -2032,7 +2042,6 @@ fn rewrite_monitor(
             untracked_files: gix::status::UntrackedFiles::Files,
             tree_index_track_renames: gix::status::tree_index::TrackRenames::Given(Default::default()),
             worktree_rewrites: Some(rewrites),
-            thread_limit: Some(1),
             ..Default::default()
         },
     )?;
@@ -2042,13 +2051,12 @@ fn rewrite_monitor(
 fn assert_rewrite_status_matches_full(monitor: &WorktreeStatusHandle, root: &Path) -> TestResult {
     let options = monitor.options();
     let mut fresh = open(root)?
-        .status(gix::progress::Discard)?
+        .status(gix::progress::Discard, None)?
         .untracked_files(options.untracked_files)
         .tree_index_track_renames(options.tree_index_track_renames)
         .index_worktree_submodules(options.submodules)
         .index_worktree_rewrites(options.worktree_rewrites)
         .index_worktree_options_mut(|status| {
-            status.thread_limit = options.thread_limit;
             status.sorting = Some(gix::status::plumbing::index_as_worktree_with_renames::Sorting::ByPathCaseSensitive);
         })
         .into_vec(None)?;

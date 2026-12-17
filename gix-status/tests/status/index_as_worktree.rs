@@ -41,11 +41,10 @@ type EntryStatus = WorktreeEntryStatus<(), ()>;
 type Expectation<'a> = (&'a BStr, usize, EntryStatus);
 
 #[test]
-fn default_thread_limit() {
-    assert_eq!(
-        Options::default().thread_limit,
-        cfg!(target_os = "macos").then_some(3),
-        "the default caps threads at three on macOS and leaves them unlimited elsewhere"
+fn default_runs_inline() {
+    assert!(
+        Options::default().thread_pool.is_none(),
+        "plumbing does not create workers"
     );
 }
 
@@ -288,7 +287,12 @@ pub(super) struct SubmoduleStatusMock {
 impl SubmoduleStatus for SubmoduleStatusMock {
     type Output = ();
 
-    fn status(&mut self, _entry: &Entry, _rela_path: &BStr) -> Result<Option<Self::Output>> {
+    fn status(
+        &mut self,
+        _entry: &Entry,
+        _rela_path: &BStr,
+        _thread_pool: Option<&gix_parallel::ThreadPool>,
+    ) -> Result<Option<Self::Output>> {
         Ok(self.dirty.then_some(()))
     }
 }
@@ -399,7 +403,7 @@ fn entry_errors_are_recoverable_only_if_the_visitor_continues() -> gix_error::Te
             Options {
                 stat: TEST_OPTIONS,
                 // With four entries, one worker puts the first failure and readable change in the same chunk.
-                thread_limit: Some(1),
+                thread_pool: None,
                 ..Default::default()
             },
         )
@@ -1882,7 +1886,7 @@ mod fsmonitor {
         valid: &[AtomicBool],
         patterns: &[&str],
         interrupt: bool,
-    ) -> Result<(Vec<Record<'index, (), ()>>, Outcome, bool)> {
+    ) -> gix_error::TestResult<(Vec<Record<'index, (), ()>>, Outcome, bool)> {
         let mut recorder = Recorder::default();
         let changed = AtomicBool::new(false);
         let outcome = index_as_worktree(
@@ -1905,6 +1909,7 @@ mod fsmonitor {
             || interrupt,
             Options {
                 fs: gix_fs::Capabilities::probe(&worktree.join(".git")),
+                thread_pool: Some(gix_parallel::ThreadPool::new(3, None)?),
                 stat: TEST_OPTIONS,
                 ..Default::default()
             },
@@ -2304,7 +2309,7 @@ mod windows {
             ctx,
             || false,
             Options {
-                thread_limit: Some(1),
+                thread_pool: None,
                 ..options
             },
         )?;

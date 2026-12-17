@@ -511,7 +511,7 @@ fn comparison_errors_are_local_unless_cancelled() -> gix_testtools::TestResult {
             |index, worktree, objects, context, mut options| {
                 let interrupt = AtomicBool::new(false);
                 // Panic in the status worker itself rather than in one of its chunk workers.
-                options.tracked_file_modifications.thread_limit = Some(1);
+                options.tracked_file_modifications.thread_pool = None;
                 index_as_worktree_with_renames(
                     index,
                     worktree,
@@ -645,7 +645,7 @@ fn entry_errors_reach_the_visitor_with_or_without_rewrites() -> gix_error::TestR
                     if !mode_zero_blocks_reads(worktree)? {
                         return Ok(());
                     }
-                    options.tracked_file_modifications.thread_limit = Some(1);
+                    options.tracked_file_modifications.thread_pool = None;
                     options.sorting = sorting;
 
                     let mut visitor = EntryErrorRecorder {
@@ -1185,6 +1185,7 @@ fn with_sorted_fixture<T>(
         tracked_file_modifications: gix_status::index_as_worktree::Options {
             fs: capabilities,
             stat: crate::index_as_worktree::TEST_OPTIONS,
+            thread_pool: Some(gix_parallel::ThreadPool::new(2, None).expect("start tracked and directory workers")),
             ..Default::default()
         },
         fscache: false,

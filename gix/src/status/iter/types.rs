@@ -40,6 +40,8 @@ use crate::{
 /// To interrupt a scan, have the predicate supplied through [`should_interrupt()`](crate::status::Platform::should_interrupt)
 /// return `true` until the scan stops. An interrupted scan produces no outcome.
 ///
+/// With `parallel`, using no pool or starting from a worker of the same pool runs
+/// the producers inline during iterator construction. Other callers receive items asynchronously.
 /// With `parallel`, [`next()`](Iterator::next) reports an error once when interrupted and then returns `None`.
 /// An already observed scan failure takes precedence over a cancellation error. The iterator stops without waiting
 /// for workers or reading further results. Previously yielded items do not represent a complete scan.
