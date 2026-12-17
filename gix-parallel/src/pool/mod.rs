@@ -3,13 +3,51 @@ mod scheduler;
 
 /// A fixed worker budget shared by all clones. Workers start on first submission,
 /// and nested jobs use the same crossbeam-deque work-stealing queues.
+/// Workers waiting for nested jobs can also execute jobs stolen from peers.
+/// Avoid holding locks needed by other jobs across calls into the pool.
 /// If worker startup fails, jobs run on the calling thread. Use [`Self::start()`] to
 /// check for startup errors before submitting work that requires concurrency.
 /// Without the `parallel` feature all work runs on the calling thread.
 #[derive(Clone, Debug)]
 pub struct ThreadPool(#[cfg(feature = "parallel")] std::sync::Arc<scheduler::Pool>);
 
+/// A reservation for a burst of filesystem metadata calls. Dropping it
+/// lets another worker of the same pool use its slot.
+#[must_use = "hold the permit until the metadata calls are done"]
+pub struct MetadataPermit<'a> {
+    #[cfg(feature = "parallel")]
+    release: Option<&'a crossbeam_channel::Receiver<()>>,
+    #[cfg(not(feature = "parallel"))]
+    _pool: &'a ThreadPool,
+}
+
+impl Drop for MetadataPermit<'_> {
+    fn drop(&mut self) {
+        #[cfg(feature = "parallel")]
+        if let Some(release) = self.release {
+            release.recv().expect("the permit owns one slot");
+        }
+    }
+}
+
 impl ThreadPool {
+    /// Reserve a metadata slot for this worker. On macOS at most four workers
+    /// across all clones can issue bursts of `lstat` calls concurrently. Elsewhere
+    /// metadata uses the full worker budget.
+    ///
+    /// Release the permit before submitting or waiting for other work.
+    pub fn acquire_metadata(&self) -> MetadataPermit<'_> {
+        MetadataPermit {
+            #[cfg(feature = "parallel")]
+            release: self.0.metadata.as_ref().map(|(acquire, release)| {
+                acquire.send(()).expect("the pool owns the receiver");
+                release
+            }),
+            #[cfg(not(feature = "parallel"))]
+            _pool: self,
+        }
+    }
+
     /// Prepare a pool for `threads` workers, or one per logical core if zero.
     ///
     /// With `idle_timeout`, each worker exits after waiting that long without work.
@@ -127,7 +165,8 @@ impl ThreadPool {
 
 impl ThreadPool {
     /// Run a producer on this pool and consume its output on the caller, which
-    /// can borrow non-`Send` data. With no pool the producer finishes first.
+    /// can borrow non-`Send` data. Inside this pool or without a pool the producer
+    /// finishes first, so a worker never blocks waiting for a stolen producer.
     #[cfg(feature = "parallel")]
     pub fn pipeline<T: Send, A: Send, B>(
         pool: Option<&Self>,
@@ -135,15 +174,12 @@ impl ThreadPool {
         consume: impl FnOnce(&mut dyn Iterator<Item = T>) -> B,
     ) -> (A, B) {
         let (tx, rx) = std::sync::mpsc::channel();
-        if let Some(pool) = pool {
+        if let Some(pool) = pool.filter(|pool| !pool.is_current()) {
             let mut result = None;
             let slot = &mut result;
             let run = gix_trace::in_thread(move || *slot = Some(produce(tx)));
             let consumed = pool.0.scope(|scope| {
                 scope.spawn(run);
-                // Run the producer if it hasn't been stolen. A worker must never
-                // block waiting for a job still queued on its own deque.
-                pool.0.yield_local();
                 consume(&mut rx.into_iter())
             });
             return (result.expect("scope joined the producer"), consumed);

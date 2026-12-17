@@ -373,3 +373,75 @@ fn workers_start_on_the_first_submission() -> gix_testtools::TestResult {
     assert_eq!(count?, initial + 3, "the two submitters share two workers");
     Ok(())
 }
+
+#[test]
+fn a_worker_waiting_for_a_stolen_job_can_help_its_children() -> gix_testtools::TestResult {
+    use std::{sync::mpsc, time::Duration};
+    let pool = gix_parallel::ThreadPool::new(2, None)?;
+    let timeout = Duration::from_secs(2);
+    pool.for_each(&mut [()], 1, |_| {
+        let (started, entered) = mpsc::channel();
+        let (finish, finished) = mpsc::channel();
+        let pool = &pool;
+        pool.join(
+            move || {
+                entered.recv_timeout(timeout).expect("a peer stole the outer job");
+                finish.send(()).expect("peer waits for the outer job");
+            },
+            move || {
+                started.send(()).expect("owner is active");
+                finished.recv_timeout(timeout).expect("owner finished its job");
+                let (send, receive) = mpsc::channel();
+                pool.join(
+                    move || {
+                        receive
+                            .recv_timeout(timeout)
+                            .expect("the waiting owner steals nested work");
+                    },
+                    move || send.send(()).expect("the peer is active"),
+                );
+            },
+        );
+    });
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metadata_budget_is_shared_by_worktrees() -> gix_testtools::TestResult {
+    use std::time::Duration;
+
+    let pool = gix_parallel::ThreadPool::new(8, None)?;
+    let timeout = Duration::from_secs(5);
+    let (started, starting) = crossbeam_channel::unbounded();
+    let (acquired, holders) = crossbeam_channel::unbounded();
+    let (release, wait) = crossbeam_channel::bounded(0);
+    for _ in 0..8 {
+        let worktree = pool.clone();
+        let (started, acquired, wait) = (started.clone(), acquired.clone(), wait.clone());
+        pool.spawn(move || {
+            started.send(()).expect("the caller waits for all jobs");
+            let _permit = worktree.acquire_metadata();
+            acquired.send(()).expect("the caller counts active batches");
+            wait.recv_timeout(timeout).expect("the caller releases each batch");
+        });
+    }
+    for _ in 0..8 {
+        starting.recv_timeout(timeout)?;
+    }
+    for _ in 0..4 {
+        holders.recv_timeout(timeout)?;
+    }
+    assert!(
+        holders.recv_timeout(Duration::from_millis(50)).is_err(),
+        "the other worktrees wait until a metadata slot is released"
+    );
+    for _ in 0..4 {
+        release.send_timeout((), timeout)?;
+        holders.recv_timeout(timeout)?;
+    }
+    for _ in 0..4 {
+        release.send_timeout((), timeout)?;
+    }
+    Ok(())
+}

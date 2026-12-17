@@ -197,6 +197,7 @@ where
                     skipped_by_pathspec,
                     skipped_by_entry_flags: 0,
                     symlink_metadata_calls: 0,
+                    metadata_permit: None,
                     entries_to_update,
                     racy_clean,
                     worktree_reads,
@@ -277,6 +278,7 @@ where
                     out.push(res);
                 }
             }
+            state.metadata_permit = None;
             let metadata_calls = std::mem::take(&mut state.symlink_metadata_calls);
             if metadata_calls != 0 {
                 symlink_metadata_calls.fetch_add(metadata_calls, Ordering::Relaxed);
@@ -349,6 +351,7 @@ struct State<'a, 'b> {
     skipped_by_pathspec: &'a AtomicUsize,
     skipped_by_entry_flags: usize,
     symlink_metadata_calls: usize,
+    metadata_permit: Option<gix_parallel::MetadataPermit<'a>>,
     entries_to_update: &'a AtomicUsize,
     racy_clean: &'a AtomicUsize,
     worktree_bytes: &'a AtomicU64,
@@ -511,6 +514,13 @@ impl<'index> State<'_, 'index> {
         let (metadata, verified_path) = if let Some(cached) = cached {
             (cached, None)
         } else {
+            // Amortize one reservation across consecutive live lookups in a chunk.
+            // Monitor hits require no reservation. Never hold one across nested work.
+            if self.metadata_permit.is_none()
+                && let Some(pool) = &self.options.thread_pool
+            {
+                self.metadata_permit = Some(pool.acquire_metadata());
+            }
             let Some(path) = verified_worktree_path(&mut self.path_stack, rela_path, &failure)? else {
                 return Ok(Some(Change::Removed.into()));
             };
@@ -548,6 +558,7 @@ impl<'index> State<'_, 'index> {
                 {
                     return Ok(Some(Change::Removed.into()));
                 }
+                self.metadata_permit = None;
                 let status = submodule
                     .status(entry, rela_path, self.options.thread_pool.as_ref())
                     .or_raise_typed(|| failure("determine submodule status"))?;
@@ -604,6 +615,7 @@ impl<'index> State<'_, 'index> {
             }
         }
 
+        self.metadata_permit = None;
         let worktree_path = match verified_path {
             Some(path) => path,
             None => match verified_worktree_path(&mut self.path_stack, rela_path, &failure)? {
