@@ -381,7 +381,11 @@ checks have their own CI jobs to run concurrently with native tests, retaining t
 
 The hosted runners launch the 32-bit Linux QA command directly in pinned Debian containers. Checkout,
 cache handling and coverage artifact handling run on the host. Docker logs the QA process's output
-and CI reports the container state on failure.
+and CI reports the container state on failure. ARMv7 runs under QEMU user mode if the runner cannot
+execute its 32-bit binaries. Both fixture passes still run. The `qemu-armv7` nextest profile excludes
+six tests that require the OS to report subprocess launch errors directly. Native ARMv7 runs use the
+default profile. ARMv7 skips coverage collection because its jobs only run in exhaustive plans,
+which never prune tests.
 
 FreeBSD x86-64 runs baseline Cargo tests for packages that opt in with `qa.extra-platforms`.
 Both fast and exhaustive plans restrict this job to opted-in packages; fast plans also require
