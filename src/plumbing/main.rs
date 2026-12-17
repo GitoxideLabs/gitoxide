@@ -18,7 +18,7 @@ use crate::{
     plumbing::{
         options::{
             Args, Subcommands, attributes, branch, commit, commitgraph, config, credential, exclude, free, fsck, index,
-            mailmap, merge, odb, revision, tag, tree, worktree,
+            mailmap, merge, odb, revision, tag, tree, watch, worktree,
         },
         show_progress,
     },
@@ -136,12 +136,30 @@ pub fn main() -> Result<()> {
             std::io::stderr().lock(),
             should_interrupt,
         ),
-        Subcommands::Watch(command) => {
-            let (options, poll_interval) = command.into_options()?;
+        Subcommands::Watch(mut command) => {
+            let subcommand = command.cmd.take();
+            let options = command.into_options()?;
+            if let Some(watch::Subcommand::Status { max_retries, no_pool }) = subcommand {
+                let out = std::io::stdout().lock();
+                let color = out.is_terminal() && std::env::var_os("NO_COLOR").is_none();
+                return core::repository::watch::status(
+                    || repository(Mode::Lenient),
+                    core::repository::watch::StatusOptions {
+                        thread_limit,
+                        poll_interval: options.poll_interval,
+                        retry_interval: options.retry_interval,
+                        max_retries,
+                        no_pool,
+                    },
+                    out,
+                    std::io::stderr().lock(),
+                    color,
+                    should_interrupt,
+                );
+            }
             let monitor = repository(Mode::Lenient)?.monitor(options)?;
             core::repository::watch::function(
                 monitor,
-                poll_interval,
                 || repository(Mode::Lenient),
                 std::io::stdout().lock(),
                 std::io::stderr().lock(),
@@ -1516,6 +1534,8 @@ mod tests {
             vec!["gix", "watch", "--all-worktrees", "--no-metadata"],
             vec!["gix", "watch", "--retry-ms", "0"],
             vec!["gix", "watch", "--poll-ms", "0"],
+            vec!["gix", "watch", "--no-pool"],
+            vec!["gix", "watch", "status", "--poll-ms", "0"],
             vec!["gix", "fsmonitor", "hook", "1", "token"],
             vec!["gix", "fsmonitor", "status", "--idle-timeout", "3"],
         ] {
@@ -1553,7 +1573,7 @@ mod tests {
         let Subcommands::Watch(platform) = args.cmd else {
             panic!("watch arguments select the repository monitor")
         };
-        let (options, _) = platform.into_options()?;
+        let options = platform.into_options()?;
         assert_eq!(
             options.worktree_filter,
             Some(vec!["repo/.git/worktrees/one".into(), "repo/.git/worktrees/two".into()]),
@@ -1600,6 +1620,69 @@ mod tests {
     }
 
     #[test]
+    fn watch_status_selects_its_own_coverage() -> gix::error::TestResult {
+        use clap::Parser;
+        let Subcommands::Watch(platform) = Args::try_parse_from(["gix", "watch", "status"])?.cmd else {
+            panic!("watch status selects the repository monitor")
+        };
+        use watch::Subcommand::Status;
+        assert!(
+            matches!(
+                platform.cmd,
+                Some(Status {
+                    max_retries: 3,
+                    no_pool: false,
+                })
+            ),
+            "status bounds retries and uses the watch pool by default"
+        );
+        assert_eq!(platform.poll_ms, 250, "the default idle wait stays at 250 ms");
+        let Subcommands::Watch(custom) = Args::try_parse_from([
+            "gix",
+            "watch",
+            "status",
+            "--max-retries",
+            "0",
+            "--retry-ms",
+            "20",
+            "--no-pool",
+        ])?
+        .cmd
+        else {
+            panic!("status accepts retry options and independent watchers")
+        };
+        assert!(
+            matches!(
+                custom.cmd,
+                Some(Status {
+                    max_retries: 0,
+                    no_pool: true,
+                })
+            ),
+            "status can disable retries and use independent watchers"
+        );
+        assert_eq!(custom.retry_ms, 20);
+        for args in [
+            vec!["gix", "watch", "status", "--poll-ms", "800"],
+            vec!["gix", "watch", "--poll-ms", "800"],
+        ] {
+            let Subcommands::Watch(platform) = Args::try_parse_from(args)?.cmd else {
+                panic!("watch arguments select the repository monitor")
+            };
+            assert_eq!(
+                platform.into_options()?.poll_interval,
+                std::time::Duration::from_millis(800),
+                "both watch modes allow longer idle waits"
+            );
+        }
+        assert!(
+            Args::try_parse_from(["gix", "watch", "--no-metadata", "status"]).is_err(),
+            "raw watch options cannot disable status monitoring"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn watch_checkout_filter_works_without_all_worktrees_but_requires_coverage() -> gix::error::TestResult {
         use clap::Parser;
 
@@ -1613,7 +1696,7 @@ mod tests {
             let Subcommands::Watch(platform) = Args::try_parse_from(arguments)?.cmd else {
                 panic!("watch arguments select the repository monitor")
             };
-            let (options, _) = platform.into_options()?;
+            let options = platform.into_options()?;
             assert_eq!(
                 options.checkout_filter, expected,
                 "checkout filtering is opt-in and can select the primary checkout alone"
