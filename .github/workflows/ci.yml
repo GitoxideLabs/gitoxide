@@ -76,7 +76,8 @@ jobs:
       QA_PLAN: ${{ needs.plan.outputs.plan }}
       QA_JOB: ${{ matrix.id }}
       # Main provides reusable indexes; PR cache misses run ordinary QA without collecting throwaway data.
-      GIX_QA_COVERAGE: ${{ vars.QA_COVERAGE != 'off' && (contains(matrix.tasks, 'native-tests') || contains(matrix.tasks, 'isolated-tests') || contains(matrix.tasks, 'feature-tests')) && (github.event_name == 'pull_request' && (vars.QA_COVERAGE == 'shadow' && 'shadow' || 'prune') || github.ref == 'refs/heads/main' && 'collect') || 'off' }}
+      # ARMv7 only runs in exhaustive plans, which never prune tests.
+      GIX_QA_COVERAGE: ${{ matrix.platform != 'linux-arm' && vars.QA_COVERAGE != 'off' && (contains(matrix.tasks, 'native-tests') || contains(matrix.tasks, 'isolated-tests') || contains(matrix.tasks, 'feature-tests')) && (github.event_name == 'pull_request' && (vars.QA_COVERAGE == 'shadow' && 'shadow' || 'prune') || github.ref == 'refs/heads/main' && 'collect') || 'off' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -188,6 +189,7 @@ jobs:
           [[ "$probe" == *'Exec format error'* ]] || exit "$status"
           # Some ARM64 hosts cannot execute the 32-bit container's userspace.
           docker run --rm --privileged docker.io/tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 --install arm
+          echo 'NEXTEST_PROFILE=qemu-armv7' >> "$GITHUB_ENV"
       - name: Run the selected checks in 32-bit Debian
         if: matrix.container != ''
         shell: bash
@@ -205,7 +207,7 @@ jobs:
             --mount "type=bind,src=$GITHUB_WORKSPACE,dst=$GITHUB_WORKSPACE" \
             --mount "type=bind,src=$cargo_home,dst=$cargo_home" --workdir "$GITHUB_WORKSPACE" \
             --env "CARGO_HOME=$cargo_home" --env "QA_UID=$(id -u)" --env "QA_GID=$(id -g)" \
-            --env HOST_TRIPLE --env RUNNER_ARCHITECTURE --env QA_XZ --env QA_PLAN --env QA_JOB \
+            --env HOST_TRIPLE --env RUNNER_ARCHITECTURE --env QA_XZ --env QA_PLAN --env QA_JOB --env NEXTEST_PROFILE \
             --env CI --env GITHUB_ACTIONS --env GIX_QA_COVERAGE --env CARGO_TERM_COLOR \
             --env CLICOLOR --env CARGO_INCREMENTAL --env CARGO_PROFILE_DEV_DEBUG --env CARGO_PROFILE_DEV_STRIP \
             "$QA_CONTAINER" bash tests/it/qa/run-32-bit.sh || {
