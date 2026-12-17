@@ -34,6 +34,7 @@ impl Pattern {
 impl Pattern {
     /// Normalize the pattern's path by assuring it's relative to the root of the working tree, and contains
     /// no relative path components. Further, it assures that `/` are used as path separator.
+    /// For pathspecs without top magic, a final `.` or `..` preserves directory matching after it is removed.
     ///
     /// If `self.path` is a relative path, it will be put in front of the pattern path if `self.signature` isn't indicating `TOP` already.
     /// If `self.path` is an absolute path, we will use `root` to make it worktree relative if possible.
@@ -45,19 +46,17 @@ impl Pattern {
     /// After [wrapping](gix_error::Error::from_error()), inspect them with [metadata](gix_error::Error::metadata()).
     pub fn normalize(&mut self, prefix: &Path, root: &Path) -> Result<&mut Self> {
         fn prefix_components_to_subtract(path: &Path) -> usize {
-            let parent_component_end_bound = path.components().enumerate().fold(None::<usize>, |acc, (idx, c)| {
-                matches!(c, Component::ParentDir).then_some(idx + 1).or(acc)
-            });
-            let count = path
-                .components()
-                .take(parent_component_end_bound.unwrap_or(0))
-                .map(|c| match c {
-                    Component::ParentDir => 1_isize,
-                    Component::Normal(_) => -1,
-                    _ => 0,
-                })
-                .sum::<isize>();
-            if count > 0 { count as usize } else { Default::default() }
+            let mut appended = 0;
+            let mut removed = 0;
+            for component in path.components() {
+                match component {
+                    Component::Normal(_) => appended += 1,
+                    Component::ParentDir if appended == 0 => removed += 1,
+                    Component::ParentDir => appended -= 1,
+                    _ => {}
+                }
+            }
+            removed
         }
 
         let mut path = gix_path::from_bstr(self.path.as_bstr())?;
@@ -100,6 +99,14 @@ impl Pattern {
             }
         };
 
+        let must_be_dir = self.signature.contains(MagicSignature::MUST_BE_DIR)
+            || (!self.signature.contains(MagicSignature::TOP)
+                && !self.path.is_empty()
+                && self
+                    .path
+                    .rsplit(|&byte| std::path::is_separator(char::from(byte)))
+                    .next()
+                    .is_some_and(|component| matches!(component, b"" | b"." | b"..")));
         self.path = if path == Path::new(".") {
             self.nil = true;
             BString::from(".")
@@ -107,7 +114,7 @@ impl Pattern {
             let cleaned = PathBuf::from_iter(path.components().filter(|c| !matches!(c, Component::CurDir)));
             let mut out = gix_path::to_unix_separators_on_windows(gix_path::into_bstr(cleaned)?).into_owned();
             self.prefix_len = {
-                if self.signature.contains(MagicSignature::MUST_BE_DIR) {
+                if must_be_dir {
                     out.push(b'/');
                 }
                 let len = out
@@ -115,13 +122,14 @@ impl Pattern {
                     .take(num_prefix_components)
                     .last()
                     .unwrap_or_default();
-                if self.signature.contains(MagicSignature::MUST_BE_DIR) {
+                if must_be_dir {
                     out.pop();
                 }
                 len
             };
             out
         };
+        self.signature.set(MagicSignature::MUST_BE_DIR, must_be_dir);
 
         Ok(self)
     }

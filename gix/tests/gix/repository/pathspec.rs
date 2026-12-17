@@ -134,7 +134,7 @@ fn cleanup_keeps_unselected_ignored_directories_opaque() -> TestResult {
         ("sub", &[":(exclude)keep"][..], "clean-sub", 1),
         ("sub", &[":"][..], "clean-sub-nil", 1),
         ("sub", &[":", ":!keep"][..], "clean-sub-mixed-nil", 1),
-        ("sub", &["."][..], "clean-sub-dot", 2),
+        ("sub", &["."][..], "clean-sub-dot", 1),
     ] {
         let _cwd = gix_testtools::set_current_dir(root.join(cwd))?;
         let repo = gix::open_opts(&root, crate::restricted())?;

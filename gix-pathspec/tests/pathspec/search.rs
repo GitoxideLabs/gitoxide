@@ -183,6 +183,14 @@ fn directory_matching_uses_a_trailing_slash() -> TestResult {
             );
         }
     }
+    let mut search = gix_pathspec::Search::from_specs(pathspecs(&[":(top,glob)dir/*/."]), None, Path::new(""))?;
+    assert!(
+        search
+            .match_directory("dir/sub".into(), &mut no_attrs)?
+            .matched
+            .is_none(),
+        "top magic does not turn a final dot into a directory glob"
+    );
     Ok(())
 }
 
@@ -512,6 +520,23 @@ fn working_directory_prefixes_are_literal_in_globs() -> TestResult {
                 "{spec} on {path}"
             );
         }
+    }
+    for (spec, prefix) in [(":(glob).", "project[1]"), (":(glob)..", "project[1]/nested")] {
+        let mut search = gix_pathspec::Search::from_specs(pathspecs(&[spec]), Some(Path::new(prefix)), Path::new(""))?;
+        assert!(
+            search
+                .match_directory("project1".into(), &mut no_attrs)?
+                .matched
+                .is_none(),
+            "the working-directory portion of {spec} is literal"
+        );
+        assert!(
+            search
+                .match_directory("project[1]".into(), &mut no_attrs)?
+                .matched
+                .is_some(),
+            "{spec} selects the directory reached by resolving the dot component"
+        );
     }
     Ok(())
 }

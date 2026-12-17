@@ -90,6 +90,12 @@ baseline '*bar'
 baseline '*bar*'
 baseline 'bar'
 baseline 'bar/'
+# Removing final `.` and `..` components preserves the directory boundary.
+baseline 'bar/.'
+baseline 'bar/child/..'
+baseline 'sub/.'
+baseline ':(glob)sub/*/.'
+baseline ':(glob)bar**/.'
 # Only a path-aware double star can consume the final slash with no directory component.
 baseline ':(glob)bar**/'
 baseline ':(top,glob)bar**/'
