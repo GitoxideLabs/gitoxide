@@ -20,7 +20,7 @@ sha1 = ["gix-hash/sha1"]
 ## Enable support for the SHA-256 hash by enabling the respective feature in the `gix-hash` crate.
 sha256 = ["gix-hash/sha256"]
 ## Add support for tracking rewrites along with checking for worktree modifications.
-worktree-rewrites = ["dep:gix-dir", "dep:gix-diff"]
+worktree-rewrites = ["dep:gix-dir", "dep:gix-diff", "dep:gix-validate"]
 
 [dependencies]
 gix-trace = { version = "^0.3.2", path = "../gix-trace" }
@@ -48,6 +48,7 @@ document-features = { version = "0.2.0", optional = true }
 portable-atomic = "1"
 
 [target.'cfg(windows)'.dependencies]
+gix-validate = { version = "^0.13.2", path = "../gix-validate", optional = true }
 hashbrown = "0.17.2"
 
 [dev-dependencies]

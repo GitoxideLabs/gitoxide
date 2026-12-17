@@ -744,6 +744,16 @@ pub(super) mod function {
                 return Ok(None);
             };
 
+            // Windows can enumerate a real file under a DOS device name, then resolve that name to
+            // the device on open. Keep the entry in status without hashing or filtering its contents.
+            #[cfg(windows)]
+            if rela_path
+                .split(|byte| *byte == b'/')
+                .any(|component| gix_validate::path::component_is_windows_device(component.into()))
+            {
+                return Ok(None);
+            }
+
             Ok(Some(match kind {
                 Kind::Untrackable => {
                     // Go along with unreadable files, they are passed along without rename tracking.

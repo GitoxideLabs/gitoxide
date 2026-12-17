@@ -2788,6 +2788,7 @@ dependencies = [
  "gix-testtools",
  "gix-trace",
  "gix-utils",
+ "gix-validate",
  "gix-worktree",
  "hashbrown 0.17.2",
  "insta",
