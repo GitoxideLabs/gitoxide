@@ -95,7 +95,7 @@ pub fn estimate_path_storage_requirements_in_bytes(
 /// Note that `data` must point to the beginning of the entries, right past the header.
 pub fn chunk<'a>(
     mut data: &'a [u8],
-    entries: &mut Vec<Entry>,
+    mut emit: impl FnMut(Entry),
     path_backing: &mut Vec<u8>,
     num_entries: u32,
     object_hash: gix_hash::Kind,
@@ -104,7 +104,6 @@ pub fn chunk<'a>(
     let mut is_sparse = false;
     let has_delta_paths = version == Version::V4;
     let mut prev_path = None;
-    let mut delta_buf = Vec::<u8>::with_capacity(AVERAGE_V4_DELTA_PATH_LEN_IN_BYTES);
 
     for idx in 0..num_entries {
         let (entry, remaining) = load_one(
@@ -121,22 +120,163 @@ pub fn chunk<'a>(
         // TODO: entries are actually in an intrusive collection, with path as key. Could be set for us. This affects 'ignore_case' which we
         //       also don't yet handle but probably could, maybe even smartly with the collection.
         //       For now it's unclear to me how they access the index, they could iterate quickly, and have fast access by path.
-        entries.push(entry);
-        prev_path = entries.last().map(|e| (e.path.clone(), &mut delta_buf));
+        prev_path = Some(entry.path.clone());
+        emit(entry);
     }
 
     Ok((Outcome { is_sparse }, data))
 }
 
+/// Decode contiguous groups of IEOT blocks, preserving the order of both entries and paths.
+pub(super) fn parallel(
+    data: &[u8],
+    blocks: &[crate::extension::index_entry_offset_table::Offset],
+    count: usize,
+    object_hash: gix_hash::Kind,
+    version: Version,
+    threads: usize,
+) -> Result<super::EntriesOutcome> {
+    use gix_error::{ResultExt, bail, corruption, message};
+
+    // Validate the partition before using the counts to divide uninitialized storage.
+    let offset = |idx: usize| {
+        blocks
+            .get(idx)
+            .map_or(data.len(), |b| b.from_beginning_of_file as usize)
+    };
+    let mut remaining = count;
+    let min_size = min_entry_size_in_bytes(object_hash, version);
+    for (idx, block) in blocks.iter().enumerate() {
+        let n = block.num_entries as usize;
+        if n == 0 || n > remaining {
+            bail!(corruption("Invalid index offset table entry count"));
+        }
+        if offset(idx + 1).saturating_sub(offset(idx)) / min_size < n {
+            bail!(corruption("Invalid index entry block range"));
+        }
+        remaining -= n;
+    }
+    if remaining != 0 || offset(0) != header::SIZE {
+        bail!(corruption("Index offset table does not cover all entries"));
+    }
+
+    let mut entries = super::vec_with_capacity::<Entry>(count)?;
+    const { assert!(!std::mem::needs_drop::<Entry>()) };
+    let parts = gix_parallel::threads(|scope| -> Result<Vec<_>> {
+        let mut workers = Vec::new();
+        let mut start = 0;
+        let mut slots = &mut entries.spare_capacity_mut()[..count];
+        // Keep whole blocks together. V4 restarts prefix compression at every block.
+        for id in 0..threads.min(blocks.len()) {
+            let end = start + (blocks.len() - start).div_ceil(threads - id);
+            let group = &blocks[start..end];
+            let n = group.iter().map(|b| b.num_entries as usize).sum();
+            let (records, rest) = slots.split_at_mut(n);
+            slots = rest;
+            let work = gix_trace::in_thread(move || -> Result<_> {
+                let mut records = records.iter_mut();
+                let path_capacity = match version {
+                    Version::V4 => n.saturating_mul(AVERAGE_V4_DELTA_PATH_LEN_IN_BYTES),
+                    Version::V2 | Version::V3 => offset(end) - offset(start) - n * on_disk_entry_sans_path(object_hash),
+                };
+                let mut path_backing = super::vec_with_capacity(path_capacity)?;
+                let mut is_sparse = false;
+                for (idx, block) in (start..end).zip(group) {
+                    let input = &data[offset(idx)..offset(idx + 1)];
+                    let (out, tail) = chunk(
+                        input,
+                        |entry| {
+                            records.next().expect("one slot per declared entry").write(entry);
+                        },
+                        &mut path_backing,
+                        block.num_entries,
+                        object_hash,
+                        version,
+                    )?;
+                    if !tail.is_empty() {
+                        bail!(corruption("Index entry block has trailing bytes"));
+                    }
+                    is_sparse |= out.is_sparse;
+                }
+                assert_eq!(records.len(), 0);
+                Ok((n, path_backing, is_sparse))
+            });
+            start = end;
+            workers.push(
+                gix_parallel::build_thread()
+                    .name(format!("gix-index.read-entries.{id}"))
+                    .spawn_scoped(scope, work)
+                    .or_raise(|| message("Could not start index entry decoder"))?,
+            );
+        }
+        assert!(slots.is_empty());
+        workers
+            .into_iter()
+            .map(|worker| worker.join().expect("entry decoder did not panic"))
+            .collect()
+    })?;
+    // SAFETY: the workers exhausted their entry slots and all returned successfully.
+    #[allow(unsafe_code)]
+    unsafe {
+        entries.set_len(count);
+    }
+    // Only now do we know the exact expanded lengths. Copy paths and rebase
+    // each worker's entries concurrently, keeping a single packed path buffer.
+    let size = parts
+        .iter()
+        .try_fold(0usize, |len, (_, paths, _)| len.checked_add(paths.len()))
+        .ok_or_raise(|| corruption("Index paths exceed address space"))?;
+    let mut path_backing = super::vec_with_capacity::<u8>(size)?;
+    let mut is_sparse = false;
+    gix_parallel::threads(|scope| -> Result<()> {
+        let mut records = entries.as_mut_slice();
+        let mut paths = &mut path_backing.spare_capacity_mut()[..size];
+        for (n, bytes, sparse) in parts {
+            let offset = size - paths.len();
+            let (dst, rest) = paths.split_at_mut(bytes.len());
+            paths = rest;
+            let (slots, rest) = records.split_at_mut(n);
+            records = rest;
+            is_sparse |= sparse;
+            gix_parallel::build_thread()
+                .spawn_scoped(
+                    scope,
+                    gix_trace::in_thread(move || {
+                        dst.write_copy_of_slice(&bytes);
+                        if offset != 0 {
+                            for entry in slots {
+                                entry.path.start += offset;
+                                entry.path.end += offset;
+                            }
+                        }
+                    }),
+                )
+                .or_raise(|| message("Could not start index entry merge"))?;
+        }
+        assert!(records.is_empty() && paths.is_empty());
+        Ok(())
+    })?;
+    // SAFETY: both output slices were partitioned exactly and every worker filled its slices.
+    #[allow(unsafe_code)]
+    unsafe {
+        path_backing.set_len(size);
+    }
+    Ok(super::EntriesOutcome {
+        entries,
+        path_backing,
+        is_sparse,
+    })
+}
+
 /// Try decoding separately validated V2 records in parallel when their encoded
 /// widths and path lengths permit writing the output into disjoint slices.
-pub(super) fn uniform_v2<'a>(
-    data: &'a [u8],
+pub(super) fn uniform_v2(
+    data: &[u8],
     num_entries: usize,
     hash_len: usize,
     expected_entries_bytes: Option<usize>,
     num_threads: usize,
-) -> Option<(super::EntriesOutcome, &'a [u8])> {
+) -> Option<(super::EntriesOutcome, &[u8])> {
     let mut first_path = Vec::new();
     let (_, rest) = load_one(data, &mut first_path, hash_len, false, None)?;
     let name_len = first_path.len();
@@ -232,7 +372,7 @@ fn load_one<'a>(
     path_backing: &mut Vec<u8>,
     hash_len: usize,
     has_delta_paths: bool,
-    prev_path_and_buf: Option<(Range<usize>, &mut Vec<u8>)>,
+    prev_path: Option<Range<usize>>,
 ) -> Option<(Entry, &'a [u8])> {
     let input_len = data.len();
     let (ctime_secs, data) = read_u32(data)?;
@@ -260,14 +400,12 @@ fn load_one<'a>(
     let start = path_backing.len();
     let data = if has_delta_paths {
         let (strip_len, data) = var_int(data)?;
-        if let Some((prev_path, buf)) = prev_path_and_buf {
+        if let Some(prev_path) = prev_path {
             let end = prev_path.end.checked_sub(strip_len.try_into().ok()?)?;
-            let copy_len = end.checked_sub(prev_path.start)?;
-            if copy_len > 0 {
-                buf.resize(copy_len, 0);
-                buf.copy_from_slice(&path_backing[prev_path.start..end]);
-                path_backing.extend_from_slice(buf);
+            if end < prev_path.start {
+                return None;
             }
+            path_backing.extend_from_within(prev_path.start..end);
         }
 
         let (path, data) = split_at_byte_exclusive(data, 0)?;
@@ -330,6 +468,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_offset_tables_cannot_leave_uninitialized_entries() {
+        use crate::extension::index_entry_offset_table::Offset;
+
+        let hash = gix_testtools::object_hash();
+        let width = min_entry_size_in_bytes(hash, Version::V2);
+        let data = vec![0; header::SIZE + 2 * width + 1];
+        let block = |start: usize, num_entries| Offset {
+            from_beginning_of_file: start as u32,
+            num_entries,
+        };
+        let first = block(header::SIZE, 1);
+        let second = header::SIZE + width;
+        for invalid in [
+            block(second, 0),
+            block(second, u32::MAX),
+            block(second - 1, 1),
+            block(second + 1, 1),
+            block(data.len() + 1, 1),
+        ] {
+            assert!(
+                parallel(&data, &[first, invalid], 2, hash, Version::V2, 2).is_err(),
+                "reject {invalid:?}"
+            );
+        }
+        assert!(
+            parallel(&data, &[first, block(second, 1)], 3, hash, Version::V2, 2).is_err(),
+            "all declared entries need a block"
+        );
+    }
+
+    #[test]
     fn uniform_records_match_serial_decoding_and_reject_mixed_paths() -> gix_testtools::TestResult {
         let object_hash = gix_testtools::object_hash();
         let hash_len = object_hash.len_in_bytes();
@@ -355,7 +524,7 @@ mod tests {
         let mut serial_paths = Vec::new();
         let (serial, serial_trailing) = chunk(
             &sample,
-            &mut serial_entries,
+            |e| serial_entries.push(e),
             &mut serial_paths,
             5,
             object_hash,
