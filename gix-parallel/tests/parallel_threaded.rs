@@ -120,3 +120,207 @@ mod optimize_chunk_size_and_thread_limit {
         }
     }
 }
+
+#[test]
+fn nested_work_shares_the_pool() -> gix_testtools::TestResult {
+    use gix_parallel::ThreadPool;
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        thread,
+    };
+    for size in [1, 3] {
+        let pool = ThreadPool::new(size, None)?;
+        let active = AtomicUsize::new(0);
+        let mut ids = [None; 12];
+        pool.for_each(&mut ids, 2, |id| {
+            assert!(
+                active.fetch_add(1, Ordering::Relaxed) < 2,
+                "the outer concurrency limit is independent of pool size"
+            );
+            let (pair, sum) = ThreadPool::pipeline(
+                Some(&pool),
+                |tx| {
+                    tx.send(1).expect("the nested consumer is waiting");
+                    pool.join(|| thread::current().id(), || thread::current().id())
+                },
+                |items| items.sum::<usize>(),
+            );
+            assert_eq!(sum, 1, "nested producers finish even on one worker");
+            *id = Some(pair);
+            active.fetch_sub(1, Ordering::Relaxed);
+        });
+        assert!(ids.iter().all(Option::is_some), "every job was visited");
+        let workers: std::collections::HashSet<_> = ids.into_iter().flatten().flat_map(|(a, b)| [a, b]).collect();
+        assert!(
+            !workers.contains(&thread::current().id()),
+            "the submitting thread performs no I/O"
+        );
+        assert!(
+            (1..=size).contains(&workers.len()),
+            "nested joins cannot increase the worker budget"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn borrowed_jobs_finish_before_unwinding() -> gix_testtools::TestResult {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let pool = gix_parallel::ThreadPool::new(2, None)?;
+    let mut count = 0;
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        pool.join(|| panic!("left"), || count += 1);
+    }));
+    assert!(result.is_err(), "the caller observes worker panics");
+    assert_eq!(count, 1, "the other job finished before the panic propagated");
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        gix_parallel::ThreadPool::pipeline(
+            Some(&pool),
+            |_: std::sync::mpsc::Sender<()>| count += 1,
+            |_| panic!("consumer"),
+        );
+    }));
+    assert!(result.is_err(), "the caller observes consumer panics");
+    assert_eq!(count, 2, "producer borrows end before the consumer unwinds");
+    assert_eq!(pool.join(|| 1, || 2), (1, 2), "the pool remains usable");
+    Ok(())
+}
+
+#[test]
+fn nested_jobs_can_be_stolen_when_the_owner_is_busy() -> gix_testtools::TestResult {
+    use std::{sync::mpsc, thread, time::Duration};
+    let pool = gix_parallel::ThreadPool::new(2, None)?;
+    pool.for_each(&mut [()], 1, |_| {
+        let (send, receive) = mpsc::channel();
+        let (left, right) = pool.join(
+            move || {
+                receive
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("a peer steals the queued half of the join");
+                thread::current().id()
+            },
+            move || {
+                send.send(()).expect("the other worker is waiting");
+                thread::current().id()
+            },
+        );
+        assert_ne!(left, right, "a peer runs one half of the nested join");
+    });
+    Ok(())
+}
+
+#[test]
+fn detached_jobs_drain_when_a_worker_drops_the_last_pool_handle() -> gix_testtools::TestResult {
+    use std::{sync::mpsc, time::Duration};
+    let pool = gix_parallel::ThreadPool::new(1, None)?;
+    let last = pool.clone();
+    let (release, wait) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
+    pool.spawn(move || {
+        wait.recv().expect("the submitting thread releases this job");
+        drop(last);
+    });
+    pool.spawn(move || done.send(()).expect("the receiver waits for shutdown"));
+    drop(pool);
+    release.send(())?;
+    finished.recv_timeout(Duration::from_secs(5))?;
+    Ok(())
+}
+
+#[test]
+fn invalid_pool_size_is_reported() {
+    assert!(
+        gix_parallel::ThreadPool::new(usize::MAX, None).is_err(),
+        "an impossible queue allocation fails before starting workers"
+    );
+}
+
+#[test]
+fn idle_workers_retire_and_return_for_nested_work() -> gix_testtools::TestResult {
+    use std::{cell::OnceCell, sync::mpsc, thread, time::Duration};
+
+    struct OnExit(mpsc::Sender<thread::ThreadId>);
+    impl Drop for OnExit {
+        fn drop(&mut self) {
+            let _ = self.0.send(thread::current().id());
+        }
+    }
+    thread_local! {
+        static ON_EXIT: OnceCell<OnExit> = const { OnceCell::new() };
+    }
+
+    let pool = gix_parallel::ThreadPool::new(2, Some(Duration::from_millis(30)))?;
+    let timeout = Duration::from_secs(5);
+    let (exited, exits) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
+    let clone = pool.clone();
+    pool.spawn(move || {
+        let register = || {
+            ON_EXIT.with(|slot| {
+                slot.get_or_init(|| OnExit(exited.clone()));
+            });
+            thread::current().id()
+        };
+        let owner = register();
+        let peer = || {
+            let (tx, rx) = mpsc::channel();
+            clone
+                .join(
+                    move || rx.recv_timeout(timeout).expect("a peer steals the nested job"),
+                    move || tx.send(register()).expect("the owner waits for the peer"),
+                )
+                .0
+        };
+        let first = peer();
+        assert_eq!(exits.recv_timeout(timeout).expect("idle peer exits"), first);
+        let second = peer();
+        assert_ne!(first, second, "the busy owner restarted its retired peer");
+        done.send((owner, second, exits))
+            .expect("the caller waits for both workers");
+    });
+    let (owner, peer, exits) = finished.recv_timeout(timeout)?;
+    let retired = [exits.recv_timeout(timeout)?, exits.recv_timeout(timeout)?];
+    assert!(
+        retired.contains(&owner) && retired.contains(&peer),
+        "all idle workers exit"
+    );
+    assert_eq!(pool.size(), 2, "retirement preserves the worker budget");
+    let (tx, rx) = mpsc::channel();
+    pool.clone()
+        .spawn(move || tx.send(thread::current().id()).expect("the caller is waiting"));
+    assert!(
+        !retired.contains(&rx.recv_timeout(timeout)?),
+        "a clone can restart an idle pool"
+    );
+    Ok(())
+}
+
+#[test]
+fn submissions_racing_immediate_retirement_are_drained() -> gix_testtools::TestResult {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let pool = gix_parallel::ThreadPool::new(2, Some(Duration::ZERO))?;
+    let (send, recv) = mpsc::channel();
+    thread::scope(|scope| {
+        for batch in 0..4 {
+            let pool = pool.clone();
+            let send = send.clone();
+            scope.spawn(move || {
+                for i in 0..16 {
+                    let send = send.clone();
+                    pool.spawn(move || {
+                        send.send(batch * 16 + i).expect("the caller collects all submissions");
+                    });
+                    thread::yield_now();
+                }
+            });
+        }
+    });
+    drop(send);
+    let mut seen = (0..64)
+        .map(|_| recv.recv_timeout(Duration::from_secs(5)))
+        .collect::<Result<Vec<_>, _>>()?;
+    seen.sort_unstable();
+    assert_eq!(seen, (0..64).collect::<Vec<_>>(), "each submitted job ran exactly once");
+    Ok(())
+}
