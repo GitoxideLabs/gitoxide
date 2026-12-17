@@ -239,11 +239,11 @@ impl Cache {
     }
 
     /// Select the global excludes file, observing configured candidates before optional-file checks and any fallback.
-    /// Resolve both configured and fallback paths against `current_dir`, when given, before observation.
+    /// Resolve both configured and fallback paths against `base_dir` (the worktree root, or the current directory in bare repositories), when given, before observation.
     #[cfg(feature = "excludes")]
     pub(crate) fn excludes_file(
         &self,
-        current_dir: Option<&std::path::Path>,
+        base_dir: Option<&std::path::Path>,
         observe: &mut dyn FnMut(&std::path::Path),
     ) -> Result<Option<PathBuf>> {
         match trusted_file_path_with_observer(
@@ -252,20 +252,17 @@ impl Cache {
             self.filter_config_section,
             self.lenient_config,
             self.environment,
-            current_dir,
+            base_dir,
             observe,
         )
         .or_raise(|| gix_error::message("The value for `core.excludesFile` could not be read from configuration"))?
         {
             Some(path) => Ok(Some(path)),
             None => {
-                let fallback = self
-                    .xdg_config_path("ignore")
-                    .or_error()?
-                    .map(|path| match current_dir {
-                        Some(base) => base.join(path),
-                        None => path,
-                    });
+                let fallback = self.xdg_config_path("ignore").or_error()?.map(|path| match base_dir {
+                    Some(base) => base.join(path),
+                    None => path,
+                });
                 if let Some(path) = &fallback {
                     observe(path);
                 }
@@ -434,8 +431,8 @@ impl Cache {
             filters,
             attributes: self
                 .assemble_attribute_globals(
-                    repo.common_dir(),
-                    repo.current_dir(),
+                    &repo.current_dir().join(repo.common_dir()),
+                    &repo.pattern_file_base(),
                     attributes_source,
                     self.attributes,
                 )?
@@ -456,20 +453,22 @@ impl Cache {
         })
     }
 
+    /// Assemble global excludes, including `$GIT_COMMON_DIR/info/exclude`, with `common_dir` used as is.
+    /// Relative global exclude files are resolved against `base_dir`.
     #[cfg(feature = "excludes")]
     pub(crate) fn assemble_exclude_globals(
         &self,
-        git_dir: &std::path::Path,
-        current_dir: &std::path::Path,
+        common_dir: &std::path::Path,
+        base_dir: &std::path::Path,
         overrides: Option<gix_ignore::Search>,
         source: gix_worktree::stack::state::ignore::Source,
         buf: &mut Vec<u8>,
     ) -> Result<gix_worktree::stack::state::Ignore> {
-        let excludes_file = self.excludes_file(Some(current_dir), &mut |_| {})?;
+        let excludes_file = self.excludes_file(Some(base_dir), &mut |_| {})?;
         let parse_ignore = self.ignore_pattern_parser()?;
         Ok(gix_worktree::stack::state::Ignore::new(
             overrides.unwrap_or_default(),
-            gix_ignore::Search::from_git_dir(&current_dir.join(git_dir), excludes_file, buf, parse_ignore)
+            gix_ignore::Search::from_git_dir(common_dir, excludes_file, buf, parse_ignore)
                 .or_raise(|| gix_error::message("Could not read repository exclude"))?,
             None,
             source,
@@ -477,21 +476,22 @@ impl Cache {
         ))
     }
 
-    /// Assemble global attributes, including `$GIT_COMMON_DIR/info/attributes`.
+    /// Assemble global attributes, including `$GIT_COMMON_DIR/info/attributes`, with `common_dir` used as is.
+    /// Relative global attribute files are resolved against `base_dir`.
     #[cfg(feature = "attributes")]
     pub(crate) fn assemble_attribute_globals(
         &self,
         common_dir: &std::path::Path,
-        current_dir: &std::path::Path,
+        base_dir: &std::path::Path,
         source: gix_worktree::stack::state::attributes::Source,
         attributes: crate::open::permissions::Attributes,
     ) -> Result<(gix_worktree::stack::state::Attributes, Vec<u8>)> {
         let attribute_files = self
-            .attribute_global_paths(attributes, Some(current_dir), &mut |_| {})?
+            .attribute_global_paths(attributes, Some(base_dir), &mut |_| {})?
             .into_iter()
             .flatten()
-            .map(|path| current_dir.join(path));
-        let info_attributes_path = current_dir.join(common_dir).join("info").join("attributes");
+            .map(|path| base_dir.join(path));
+        let info_attributes_path = common_dir.join("info").join("attributes");
         let mut buf = Vec::new();
         let mut collection = gix_attributes::search::MetadataCollection::default();
         let state = gix_worktree::stack::state::Attributes::new(
@@ -509,7 +509,7 @@ impl Cache {
     pub(crate) fn attribute_global_paths(
         &self,
         attributes: crate::open::permissions::Attributes,
-        current_dir: Option<&std::path::Path>,
+        base_dir: Option<&std::path::Path>,
         observe: &mut dyn FnMut(&std::path::Path),
     ) -> Result<[Option<PathBuf>; 3]> {
         use gix_attributes::Source;
@@ -519,7 +519,7 @@ impl Cache {
             self.filter_config_section,
             self.lenient_config,
             self.environment,
-            current_dir,
+            base_dir,
             observe,
         )
         .or_raise(|| {

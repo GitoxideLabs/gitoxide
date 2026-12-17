@@ -135,3 +135,34 @@ fn worktree_info_exclude_from_common_dir() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn relative_core_excludes_file_resolves_against_the_worktree_root() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let root = gix_testtools::scripted_fixture_read_only("make_relative_pattern_files.sh")?.canonicalize()?;
+    let git_baseline = std::fs::read_to_string(root.join(".git/check-ignore.baseline"))?;
+    assert_eq!(
+        git_baseline.trim(),
+        "../sub/secret",
+        "Git, invoked from `sub/`, reads the relative `core.excludesFile` from the worktree root"
+    );
+
+    let _cwd = gix_testtools::set_current_dir(root.join("sub"))?;
+    let repo = gix::open_opts(&root, crate::restricted())?;
+    assert_eq!(
+        repo.current_dir(),
+        root.join("sub"),
+        "the repository is opened from a subdirectory"
+    );
+    let index = repo.index_or_empty()?;
+    let mut excludes = repo.excludes(&index, None, Source::WorktreeThenIdMappingIfNotSkipped)?;
+    assert!(
+        excludes
+            .at_entry("sub/secret", Some(gix::index::entry::Mode::FILE))?
+            .is_excluded(),
+        "like Git, the relative `core.excludesFile` is found in the worktree root, not the current directory"
+    );
+    Ok(())
+}
