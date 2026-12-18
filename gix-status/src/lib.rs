@@ -57,20 +57,37 @@ pub struct SymlinkCheck {
 
 mod stack;
 
-/// The native path and operation for a worktree entry whose status could not be determined.
-/// The underlying cause is retained in the enclosing [`gix_error::Error`].
+/// A worktree entry whose status could not be determined.
+/// The enclosing [`gix_error::Exn`] retains the underlying cause.
 #[derive(Debug)]
 pub struct EntryError {
-    /// The on-disk path, including the worktree root.
+    /// The on-disk path, including the worktree root. An index path that cannot be
+    /// represented on this platform is shown as escaped bytes below the root.
     pub path: std::path::PathBuf,
+    /// The repository-relative Git path, including the original bytes for unrepresentable index paths.
+    /// Absent if the directory walk failed before it could construct a Git path.
+    pub relative_path: Option<bstr::BString>,
+    /// Position in the input index if the failed check was for an index entry.
+    pub entry_index: Option<usize>,
     /// The operation that could not be completed.
     pub operation: &'static str,
 }
 
 impl EntryError {
-    pub(crate) fn new(path: &std::path::Path, operation: &'static str) -> Self {
+    pub(crate) fn at(
+        root: &std::path::Path,
+        relative: &bstr::BStr,
+        entry_index: Option<usize>,
+        operation: &'static str,
+    ) -> Self {
+        let path = match gix_path::from_byte_slice(relative) {
+            Ok(path) => root.join(path),
+            Err(_) => root.join(format!("{relative:?}")),
+        };
         Self {
-            path: path.to_owned(),
+            path,
+            relative_path: Some(relative.to_owned()),
+            entry_index,
             operation,
         }
     }

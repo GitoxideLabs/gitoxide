@@ -453,8 +453,8 @@ impl<'index> gix_status::index_as_worktree_with_renames::VisitEntry<'index> for 
         <gix_status::index_as_worktree::traits::FastEq as gix_status::index_as_worktree::traits::CompareBlobs>::Output;
     type SubmoduleStatus = <BuiltinSubmoduleStatus as gix_status::index_as_worktree::traits::SubmoduleStatus>::Output;
 
-    fn visit_entry_error(&mut self, error: crate::Error) -> Result<()> {
-        let _ = self.send(Err(error));
+    fn visit_entry_error(&mut self, error: crate::Exn<gix_status::EntryError>) -> Result<()> {
+        let _ = self.send(Err(error.into()));
         Ok(())
     }
 

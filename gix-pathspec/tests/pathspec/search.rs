@@ -111,6 +111,42 @@ fn directory_only_globs_match_slash_terminated_paths() -> TestResult {
 }
 
 #[test]
+fn index_entry_matching_distinguishes_gitlinks_from_files_and_directories() -> TestResult {
+    for (spec, prefix, is_gitlink, expected) in [
+        ("module/", None, true, Some((Verbatim, false))),
+        ("module/", None, false, None),
+        (":(top)module/", None, true, Some((Verbatim, false))),
+        (":(top)module//", None, true, None),
+        ("mo*", None, true, Some((WildcardMatch, false))),
+        ("mo*/", None, true, None),
+        (":(exclude)module/", None, true, Some((Verbatim, true))),
+        (":(exclude)mo*/", None, true, Some((Always, false))),
+        ("./", Some("module"), true, Some((Verbatim, false))),
+        (":(icase)./", Some("module"), true, None),
+    ] {
+        let mut search = gix_pathspec::Search::from_specs(pathspecs(&[spec]), prefix.map(Path::new), Path::new(""))?;
+        assert_eq!(
+            search
+                .pattern_matching_index_entry("module".into(), is_gitlink, &mut no_attrs)?
+                .map(|matched| (matched.kind, matched.is_excluded())),
+            expected,
+            "index matching for {spec:?}, prefix {prefix:?}, gitlink {is_gitlink}"
+        );
+    }
+
+    let mut search = gix_pathspec::Search::from_specs(pathspecs(&[":(attr:marker)module/"]), None, Path::new(""))?;
+    let mut queried = false;
+    search.pattern_matching_index_entry("module".into(), true, &mut |path, _, is_dir, _| {
+        queried = true;
+        assert_eq!(path, "module", "attributes use the slashless index path");
+        assert!(!is_dir, "attributes see a gitlink as a leaf");
+        Ok(())
+    })?;
+    assert!(queried, "the literal directory pathspec reaches attribute lookup");
+    Ok(())
+}
+
+#[test]
 fn directory_matching_uses_a_trailing_slash() -> TestResult {
     for (spec, directory, repository, other) in [
         (
@@ -123,7 +159,7 @@ fn directory_matching_uses_a_trailing_slash() -> TestResult {
         (":(glob)dir/sub/**", (Some(WildcardMatch), false), None, None),
         (
             ":(glob)dir/s**",
-            (None, false),
+            (Some(WildcardMatch), false),
             Some(WildcardMatch),
             Some(WildcardMatch),
         ),
@@ -147,6 +183,14 @@ fn directory_matching_uses_a_trailing_slash() -> TestResult {
             );
         }
     }
+    let mut search = gix_pathspec::Search::from_specs(pathspecs(&[":(top,glob)dir/*/."]), None, Path::new(""))?;
+    assert!(
+        search
+            .match_directory("dir/sub".into(), &mut no_attrs)?
+            .matched
+            .is_none(),
+        "top magic does not turn a final dot into a directory glob"
+    );
     Ok(())
 }
 
@@ -477,6 +521,23 @@ fn working_directory_prefixes_are_literal_in_globs() -> TestResult {
             );
         }
     }
+    for (spec, prefix) in [(":(glob).", "project[1]"), (":(glob)..", "project[1]/nested")] {
+        let mut search = gix_pathspec::Search::from_specs(pathspecs(&[spec]), Some(Path::new(prefix)), Path::new(""))?;
+        assert!(
+            search
+                .match_directory("project1".into(), &mut no_attrs)?
+                .matched
+                .is_none(),
+            "the working-directory portion of {spec} is literal"
+        );
+        assert!(
+            search
+                .match_directory("project[1]".into(), &mut no_attrs)?
+                .matched
+                .is_some(),
+            "{spec} selects the directory reached by resolving the dot component"
+        );
+    }
     Ok(())
 }
 
@@ -700,10 +761,15 @@ mod baseline {
 
     use bstr::{BString, ByteSlice};
 
+    pub struct Item {
+        path: String,
+        is_gitlink: bool,
+    }
+
     pub fn run(
         name: &str,
         items_are_dirs: bool,
-        init: impl FnOnce() -> Result<(PathBuf, Vec<String>, Vec<Expected>)>,
+        init: impl FnOnce() -> Result<(PathBuf, Vec<Item>, Vec<Expected>)>,
     ) -> Result {
         let (root, items, expected) = init()?;
         let mut collection = Default::default();
@@ -711,31 +777,33 @@ mod baseline {
             gix_attributes::Search::new_globals(Some(root.join(".gitattributes")), &mut Vec::new(), &mut collection)?;
         let tests = expected.len();
         for expected in expected {
-            let mut search = gix_pathspec::Search::from_specs(expected.pathspecs, None, Path::new(""))?;
-            let actual: Vec<_> = items
-                .iter()
-                .filter(|path| {
-                    search
-                        .pattern_matching_relative_path(
-                            path.as_str().into(),
-                            Some(items_are_dirs),
-                            &mut |rela_path, case, is_dir, out| {
-                                out.initialize(&collection);
-                                attrs.pattern_matching_relative_path(rela_path, case, Some(is_dir), out);
-                                Ok(())
-                            },
-                        )
-                        .expect("attributes are already loaded from the fixture")
-                        .is_some_and(|m| !m.is_excluded())
-                })
-                .cloned()
-                .collect();
+            let mut search =
+                gix_pathspec::Search::from_specs(expected.pathspecs, expected.prefix.map(Path::new), Path::new(""))?;
+            let mut actual = Vec::new();
+            for item in &items {
+                let path = item.path.as_str().into();
+                let mut attributes =
+                    |rela_path: &bstr::BStr, case, is_dir, out: &mut gix_attributes::search::Outcome| {
+                        out.initialize(&collection);
+                        attrs.pattern_matching_relative_path(rela_path, case, Some(is_dir), out);
+                        Ok(())
+                    };
+                let matched = if items_are_dirs {
+                    search.pattern_matching_relative_path(path, Some(true), &mut attributes)?
+                } else {
+                    search.pattern_matching_index_entry(path, item.is_gitlink, &mut attributes)?
+                };
+                if matched.is_some_and(|m| !m.is_excluded()) {
+                    actual.push(item.path.clone());
+                }
+            }
             let matches_expectation = actual == expected.matches;
             assert_eq!(
                 matches_expectation,
                 expected.is_consistent,
-                "{} - {actual:?} == {:?}",
+                "{} (prefix {:?}) - {actual:?} == {:?}",
                 search.patterns().map(|p| format!("{p}")).collect::<Vec<_>>().join(", "),
+                expected.prefix,
                 expected.matches
             );
         }
@@ -747,6 +815,7 @@ mod baseline {
     pub struct Expected {
         pub pathspecs: Vec<gix_pathspec::Pattern>,
         pub matches: Vec<String>,
+        pub prefix: Option<&'static str>,
         /// If true, this means that the baseline is different from what we get, and that our solution is consistent with the rules.
         pub is_consistent: bool,
     }
@@ -777,6 +846,7 @@ mod baseline {
                 Expected {
                     pathspecs,
                     matches: parse_matches(lines.as_bytes()),
+                    prefix: None,
                     is_consistent: !is_inconsistent,
                 }
             })
@@ -814,20 +884,38 @@ mod baseline {
         }
     }
 
-    pub fn directories() -> Result<(PathBuf, Vec<String>, Vec<Expected>)> {
+    pub fn directories() -> Result<(PathBuf, Vec<Item>, Vec<Expected>)> {
         let root = gix_testtools::scripted_fixture_read_only("match_baseline_dirs.sh")?.join("parent");
         let buf = std::fs::read(root.join("paths"))?;
         let items = submodule::matches_from_status(&buf)
-            .map(|(_matches, path)| path)
+            .map(|(_matches, path)| Item {
+                path,
+                is_gitlink: false,
+            })
             .collect();
         let expected = submodule::parse_expected(&std::fs::read(root.join("baseline.git"))?);
         Ok((root, items, expected))
     }
 
-    pub fn files() -> Result<(PathBuf, Vec<String>, Vec<Expected>)> {
+    pub fn files() -> Result<(PathBuf, Vec<Item>, Vec<Expected>)> {
         let root = gix_testtools::scripted_fixture_read_only("match_baseline_files.sh")?;
-        let items = parse_paths(root.join("paths"))?;
-        let expected = files::parse_expected(&std::fs::read(root.join("baseline.git"))?);
+        let gitlinks = parse_paths(root.join("gitlinks"))?;
+        let items = parse_paths(root.join("paths"))?
+            .into_iter()
+            .map(|path| Item {
+                is_gitlink: gitlinks.contains(&path),
+                path,
+            })
+            .collect();
+        let mut expected = files::parse_expected(&std::fs::read(root.join("baseline.git"))?);
+        expected.extend(
+            files::parse_expected(&std::fs::read(root.join("baseline-module.git"))?)
+                .into_iter()
+                .map(|case| Expected {
+                    prefix: Some("module"),
+                    ..case
+                }),
+        );
         Ok((root, items, expected))
     }
 }

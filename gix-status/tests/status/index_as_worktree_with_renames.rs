@@ -2,6 +2,7 @@ use std::{ops::ControlFlow, path::Path};
 
 use bstr::ByteSlice;
 use gix_diff::{blob::pipeline::WorktreeRoots, rewrites::CopySource};
+use gix_error::ExnResult;
 use gix_status::{
     index_as_worktree::{Change, EntryStatus, traits::FastEq},
     index_as_worktree_with_renames,
@@ -288,10 +289,7 @@ fn strict_clean_filters_control_tracked_comparison_and_rewrite_candidates() -> g
                 Fixture::ReadOnly,
                 |index, worktree, objects, mut context, options| -> gix_error::TestResult {
                     configure_clean_filter(&mut context, command, worktree);
-                    let mut visitor = EntryErrorRecorder {
-                        recover: true,
-                        ..Default::default()
-                    };
+                    let mut visitor = Recorder::default();
                     index_as_worktree_with_renames(
                         index,
                         worktree,
@@ -305,14 +303,13 @@ fn strict_clean_filters_control_tracked_comparison_and_rewrite_candidates() -> g
                         options,
                     )?;
 
-                    let records = &visitor.recorder.records;
+                    let records = visitor.records.iter().filter_map(|record| record.as_ref().ok());
                     assert_eq!(
-                        records.iter().any(|entry| matches!(entry, Entry::Modification { rela_path, status: EntryStatus::NeedsUpdate(_), .. } if *rela_path == "tracked.filtered")),
+                        records.clone().any(|entry| matches!(entry, Entry::Modification { rela_path, status: EntryStatus::NeedsUpdate(_), .. } if *rela_path == "tracked.filtered")),
                         succeeds,
                         "only successful cleaning makes the differently sized tracked file eligible for a stat update"
                     );
                     let changes: Vec<_> = records
-                        .iter()
                         .filter_map(|entry| {
                             let summary = entry.summary()?;
                             let path = entry.destination_rela_path().to_str().expect("fixture paths are UTF-8");
@@ -334,15 +331,16 @@ fn strict_clean_filters_control_tracked_comparison_and_rewrite_candidates() -> g
                     );
 
                     let mut failed_paths = Vec::new();
-                    for err in &visitor.failures {
-                        let entry = err
-                            .error()
-                            .downcast_ref::<gix_status::EntryError>()
-                            .expect("the failure is local to one entry");
+                    for err in visitor.records.iter().filter_map(|record| record.as_ref().err()) {
+                        let entry = err.error();
+                        let path = entry.relative_path.as_ref().expect("both sources have Git paths");
+                        let expected_index =
+                            index.entry_index_by_path_and_stage(path.as_bstr(), gix_index::entry::Stage::Unconflicted);
                         assert_eq!(
-                            entry.operation, "apply clean filter",
-                            "the entry error identifies the failed operation"
+                            entry.entry_index, expected_index,
+                            "only the tracked file has an index position"
                         );
+                        assert_eq!(entry.path, worktree.join(gix_path::from_byte_slice(path)?));
                         let cause = err
                             .downcast_any_ref::<CleanFilterError>()
                             .expect("the filter failure is retained");
@@ -391,10 +389,7 @@ fn cancellation_retains_in_flight_clean_filter_failure() -> gix_error::TestResul
                     Some("cat >/dev/null; : >started; exit 7"),
                     filter_dir.path(),
                 );
-                let mut visitor = EntryErrorRecorder {
-                    recover: true,
-                    ..Default::default()
-                };
+                let mut visitor = Recorder::default();
                 let result = index_as_worktree_with_renames(
                     index,
                     worktree,
@@ -408,7 +403,7 @@ fn cancellation_retains_in_flight_clean_filter_failure() -> gix_error::TestResul
                     options,
                 );
                 assert!(
-                    visitor.failures.is_empty(),
+                    visitor.records.iter().all(Result::is_ok),
                     "cancellation is not delivered as a recoverable entry error for {path}"
                 );
                 result
@@ -431,7 +426,7 @@ fn cancellation_retains_in_flight_clean_filter_failure() -> gix_error::TestResul
 }
 
 #[test]
-fn cancelled_rewrite_scan_retains_tracked_file_failure() -> gix_testtools::TestResult {
+fn comparison_errors_are_local_unless_cancelled() -> gix_testtools::TestResult {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use gix_error::{bail, message};
@@ -460,6 +455,43 @@ fn cancelled_rewrite_scan_retains_tracked_file_failure() -> gix_testtools::TestR
             bail!(message("tracked file comparison failed"));
         }
     }
+
+    with_sorted_fixture(
+        CLEAN_FILTER_FIXTURE,
+        "",
+        &["tracked.filtered", "source"],
+        None,
+        None,
+        Fixture::ReadOnly,
+        |index, worktree, objects, context, options| -> gix_error::TestResult {
+            let mut visitor = Recorder::default();
+            index_as_worktree_with_renames(
+                index,
+                worktree,
+                &mut visitor,
+                CancelAndFail {
+                    interrupt: &AtomicBool::new(false),
+                    panics: false,
+                },
+                crate::index_as_worktree::SubmoduleStatusMock { dirty: false },
+                objects,
+                &mut gix_utils::progress::Discard,
+                context,
+                || false,
+                options,
+            )?;
+            let [Err(error), Ok(deletion)] = visitor.records.as_slice() else {
+                panic!("the entry error precedes the sorted deletion");
+            };
+            assert_eq!(deletion.destination_rela_path(), "source");
+            assert_eq!(error.error().path, worktree.join("tracked.filtered"));
+            assert!(
+                format!("{error:#}").contains("comparison failed"),
+                "the cause is retained"
+            );
+            Ok(())
+        },
+    )?;
 
     for (panics, expected) in [
         (false, "tracked file comparison failed"),
@@ -520,6 +552,10 @@ fn visitor_can_stop_streamed_and_sorted_emission() {
         type ContentChange = ();
         type SubmoduleStatus = ();
 
+        fn visit_entry_error(&mut self, error: gix_error::Exn<gix_status::EntryError>) -> gix_error::Result<()> {
+            Err(error.into())
+        }
+
         fn visit_entry(&mut self, _: Entry<'index, (), ()>) -> ControlFlow<()> {
             self.0 += 1;
             ControlFlow::Break(())
@@ -569,7 +605,6 @@ fn visitor_can_stop_streamed_and_sorted_emission() {
 #[derive(Default)]
 struct EntryErrorRecorder<'index> {
     recover: bool,
-    failures: Vec<gix_error::Error>,
     recorder: Recorder<'index>,
 }
 
@@ -577,12 +612,11 @@ impl<'index> index_as_worktree_with_renames::VisitEntry<'index> for EntryErrorRe
     type ContentChange = ();
     type SubmoduleStatus = ();
 
-    fn visit_entry_error(&mut self, error: gix_error::Error) -> gix_error::Result<()> {
+    fn visit_entry_error(&mut self, error: gix_error::Exn<gix_status::EntryError>) -> gix_error::Result<()> {
         if !self.recover {
-            return self.recorder.visit_entry_error(error);
+            return Err(error.into());
         }
-        self.failures.push(error);
-        Ok(())
+        self.recorder.visit_entry_error(error)
     }
 
     fn visit_entry(&mut self, entry: Entry<'index, (), ()>) -> ControlFlow<()> {
@@ -594,7 +628,7 @@ impl<'index> index_as_worktree_with_renames::VisitEntry<'index> for EntryErrorRe
 #[test]
 fn entry_errors_reach_the_visitor_with_or_without_rewrites() -> gix_error::TestResult {
     use crate::index_as_worktree::{
-        INACCESSIBLE_FIXTURE, SubmoduleStatusMock, assert_entry_failures, entry_failure, mode_zero_blocks_reads,
+        INACCESSIBLE_FIXTURE, SubmoduleStatusMock, assert_entry_failures, assert_first_failure, mode_zero_blocks_reads,
     };
 
     for rewrites in [None, Some(Default::default())] {
@@ -635,20 +669,20 @@ fn entry_errors_reach_the_visitor_with_or_without_rewrites() -> gix_error::TestR
                             rewrites.is_some(),
                             "the requested scan mode ran"
                         );
-                        assert_entry_failures(&visitor.failures, worktree);
+                        let (errors, change) = match visitor.recorder.records.as_slice() {
+                            [Err(a), Ok(change), Err(c), Err(d)] if sorting.is_none() => ([a, c, d], change),
+                            [Err(a), Err(c), Err(d), Ok(change)] if sorting.is_some() => ([a, c, d], change),
+                            _ => panic!("only successful entries are buffered for sorting"),
+                        };
+                        assert_entry_failures(errors, worktree);
                         assert!(
-                            matches!(visitor.recorder.records.as_slice(), [Entry::Modification { rela_path, status: EntryStatus::Change(Change::Modification { .. }), .. }] if *rela_path == "b-changed"),
+                            matches!(change, Entry::Modification { rela_path, status: EntryStatus::Change(Change::Modification { .. }), .. } if *rela_path == "b-changed"),
                             "accepting errors preserves the readable sibling without reporting a failed entry (sorting={sorting:?}, rewrites={})",
                             rewrites.is_some(),
                         );
                     } else {
-                        let err =
-                            outcome.expect_err("the default outer visitor aborts on the first tracked entry error");
-                        assert_eq!(
-                            entry_failure(&err, worktree),
-                            (Path::new("a-content"), "open worktree file"),
-                            "the outer scan propagates the original first entry failure"
-                        );
+                        let err = outcome.expect_err("the strict visitor aborts on the first tracked entry error");
+                        assert_first_failure(&err, worktree);
                         assert!(
                             visitor.recorder.records.is_empty(),
                             "no changes are visited after the first error"
@@ -664,32 +698,143 @@ fn entry_errors_reach_the_visitor_with_or_without_rewrites() -> gix_error::TestR
 
 #[cfg(unix)]
 #[test]
-fn unreadable_untracked() {
-    let expectations_with_dirwalk = [Expectation::DirwalkEntry {
-        rela_path: "unreadable",
-        status: gix_dir::entry::Status::Untracked,
-        disk_kind: Some(gix_dir::entry::Kind::File),
-    }];
-    let out = fixture_filtered_detailed(
+fn unreadable_untracked() -> gix_error::TestResult {
+    with_sorted_fixture(
         "unreadable_untracked.sh",
         "",
         &[],
-        &expectations_with_dirwalk,
         Some(Default::default()),
-        Some(gix_dir::walk::Options::default()),
-        Fixture::WritableExecuted,
-    );
+        Some(Default::default()),
+        Fixture::ReadOnly,
+        |index, worktree, objects, context, options| -> gix_error::TestResult {
+            if std::fs::File::open(worktree.join("unreadable")).is_ok() {
+                return Ok(()); // Privileged users can read mode-000 files.
+            }
+            let mut visitor = Recorder::default();
+            let out = index_as_worktree_with_renames(
+                index,
+                worktree,
+                &mut visitor,
+                FastEq,
+                crate::index_as_worktree::SubmoduleStatusMock { dirty: false },
+                objects,
+                &mut gix_utils::progress::Discard,
+                context,
+                || false,
+                options,
+            )?;
+            assert_eq!(
+                out.dirwalk.expect("dirwalk enabled").returned_entries,
+                1,
+                "the walk found the candidate"
+            );
+            let [Err(error), rest @ ..] = visitor.records.as_slice() else {
+                panic!("the unreadable candidate is recorded as an error");
+            };
+            assert!(
+                rest.iter()
+                    .all(|record| record.as_ref().is_ok_and(|entry| entry.summary().is_none())),
+                "only index stat updates may follow the failure"
+            );
+            assert!(error.is_permission_denied(), "the OS cause is retained");
+            assert_eq!(error.error().path.strip_prefix(worktree)?, Path::new("unreadable"));
+            Ok(())
+        },
+    )
+}
 
-    let dirwalk = out.dirwalk.expect("configured thus has output");
-    assert_eq!(
-        dirwalk,
-        gix_dir::walk::Outcome {
-            read_dir_calls: 1,
-            read_dir_errors: 0,
-            returned_entries: 1,
-            seen_entries: 3,
+#[test]
+fn windows_device_names_stay_untracked_with_renames() -> gix_error::TestResult {
+    use gix_filter::eol::AutoCrlf;
+
+    for auto_crlf in [AutoCrlf::Disabled, AutoCrlf::Enabled] {
+        for sorting in [None, Some(Sorting::ByPathCaseSensitive)] {
+            with_sorted_fixture(
+                "status_windows_device_names.sh",
+                "",
+                &[],
+                Some(gix_diff::Rewrites {
+                    track_empty: true,
+                    ..Default::default()
+                }),
+                Some(Default::default()),
+                Fixture::ReadOnly,
+                |index, worktree, objects, mut context, mut options| -> gix_error::TestResult {
+                    let git_status = std::fs::read_to_string(worktree.join(".git/status.baseline"))?;
+                    assert_eq!(
+                        git_status
+                            .lines()
+                            .filter_map(|line| line.strip_prefix("?? "))
+                            .collect::<Vec<_>>(),
+                        ["nested/NuL.txt", "nul", "renamed"],
+                        "Git reports the reserved names and the rename destination as untracked"
+                    );
+
+                    context
+                        .resource_cache
+                        .filter
+                        .worktree_filter
+                        .options_mut()
+                        .eol_config
+                        .auto_crlf = auto_crlf;
+                    options.sorting = sorting;
+                    // A reserved name is a valid untracked entry even for a visitor that aborts on errors.
+                    let mut visitor = EntryErrorRecorder::default();
+                    let outcome = index_as_worktree_with_renames(
+                        index,
+                        worktree,
+                        &mut visitor,
+                        FastEq,
+                        crate::index_as_worktree::SubmoduleStatusMock { dirty: false },
+                        objects,
+                        &mut gix_utils::progress::Discard,
+                        context,
+                        || false,
+                        options,
+                    )?;
+
+                    assert_eq!(
+                        outcome.rewrites.expect("rewrites enabled").num_similarity_checks,
+                        if cfg!(windows) { 0 } else { 2 },
+                        "only on Windows must scoring skip both device names"
+                    );
+                    let mut records = visitor.recorder.records.into_iter().collect::<ExnResult<Vec<_>, _>>()?;
+                    if sorting.is_none() {
+                        records.sort_by(|a, b| a.destination_rela_path().cmp(b.destination_rela_path()));
+                    }
+                    assert_eq!(
+                        records_to_expectations(&records),
+                        [
+                            Expectation::Modification {
+                                rela_path: "empty-source",
+                                status: Change::Removed.into(),
+                            },
+                            Expectation::DirwalkEntry {
+                                rela_path: "nested/NuL.txt",
+                                status: gix_dir::entry::Status::Untracked,
+                                disk_kind: Some(gix_dir::entry::Kind::File),
+                            },
+                            Expectation::DirwalkEntry {
+                                rela_path: "nul",
+                                status: gix_dir::entry::Status::Untracked,
+                                disk_kind: Some(gix_dir::entry::Kind::File),
+                            },
+                            Expectation::Rewrite {
+                                source_rela_path: "source",
+                                dest_rela_path: "renamed",
+                                dest_dirwalk_status: gix_dir::entry::Status::Untracked,
+                                similarity: None,
+                                copy: false,
+                            },
+                        ],
+                        "device paths stay untracked and the ordinary rename is detected with {auto_crlf:?}"
+                    );
+                    Ok(())
+                },
+            )?;
         }
-    );
+    }
+    Ok(())
 }
 
 #[test]
@@ -735,8 +880,6 @@ fn untracked_file_changed_after_open(process: &'static str) -> gix_testtools::Te
 enum Fixture {
     ReadOnly,
     ReadOnlyNeedsArchive,
-    #[cfg(unix)]
-    WritableExecuted,
     WritableWithFilterProcess(&'static str),
 }
 
@@ -772,9 +915,14 @@ fn fixture_filtered_detailed(
             )
             .expect("the sorted fixture scan succeeds");
 
-            let actual = records_to_expectations(&recorder.records);
+            let records = recorder
+                .records
+                .into_iter()
+                .collect::<ExnResult<Vec<_>, _>>()
+                .expect("each fixture entry can be checked");
+            let actual = records_to_expectations(&records);
             assert_eq!(actual, expected);
-            assert_summary(&recorder.records, expected);
+            assert_summary(&records, expected);
             outcome.tracked_file_modification.worktree_bytes = 0;
             outcome.tracked_file_modification.worktree_files_read = 0;
             outcome.tracked_file_modification.entries_to_update = 0;
@@ -804,12 +952,6 @@ fn with_sorted_fixture<T>(
                 .expect("script works")
                 .join(subdir);
             (dir, None)
-        }
-        #[cfg(unix)]
-        Fixture::WritableExecuted => {
-            let tmp = crate::fixture_path_rw_slow(script);
-            let dir = tmp.path().join(subdir);
-            (dir, Some(tmp))
         }
         Fixture::WritableWithFilterProcess(process) => {
             filter_process = Some(process);

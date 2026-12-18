@@ -1,6 +1,6 @@
 use std::{borrow::Cow, path::Path};
 
-use bstr::{BStr, ByteSlice};
+use bstr::{BStr, BString, ByteSlice};
 use gix_error::Result;
 
 use crate::{MagicSignature, Pattern, Search};
@@ -125,19 +125,25 @@ impl Search {
 #[derive(Default, Clone, Debug)]
 pub(crate) struct Spec {
     pub pattern: Pattern,
-    /// Byte offset of the first wildcard in the normalized path, counting the literal working-directory prefix.
+    /// Byte offset of the first wildcard in the match path, counting the literal working-directory prefix.
     /// For example, `*.tmp` from `project[1]/` normalizes to `project[1]/*.tmp`. The `*` is at byte `11`;
     /// the `[` in the prefix is literal.
     pub wildcard_pos: Option<usize>,
     pub attrs_match: Option<gix_attributes::search::Outcome>,
     /// A copy of the compiled glob with a trailing `/` appended, stored only for directory-only wildcard pathspecs.
-    /// Used when the directory path also ends in `/`, so `:(glob)dir/*/` can match `dir/sub/`.
+    /// Used for files and directory paths that already end in `/`.
     pub slash_terminated_glob: Option<gix_glob::Pattern>,
+    /// Relative top pathspec spelling when normalization changed it for worktree traversal.
+    pub original_top_path: Option<BString>,
 }
 
 impl Spec {
+    fn match_path(&self) -> &BStr {
+        self.original_top_path.as_ref().unwrap_or(&self.pattern.path).as_bstr()
+    }
+
     fn case_sensitive_prefix_len(&self) -> usize {
-        if self.pattern.always_matches() {
+        if self.pattern.always_matches() || self.original_top_path.is_some() {
             0
         } else if self.pattern.signature.contains(MagicSignature::ICASE) {
             self.pattern.prefix_len

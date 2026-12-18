@@ -156,6 +156,7 @@ where
             },
             Default::default(),
             None,
+            |_, _, err| Err(err),
         )?;
         if !cancelled {
             let _ = self

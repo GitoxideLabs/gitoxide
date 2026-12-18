@@ -1,4 +1,4 @@
-use gix_error::Result;
+use gix_error::{ExnResult, Result};
 use std::{
     sync::{
         Arc,
@@ -238,18 +238,20 @@ fn fixture_filtered_detailed(
             options,
         )
     }
-    .unwrap();
-    recorder.records.sort_unstable_by_key(|r| r.relative_path);
-    assert_eq!(records_to_tuple(recorder.records), expected_status);
+    .expect("the fixture scan succeeds");
+    let mut records = records_to_tuple(recorder.records);
+    records.sort_unstable_by_key(|r| r.0);
+    assert_eq!(records, expected_status);
     ignore_racyclean(ignore_updated(ignore_worktree_stats(outcome)))
 }
 
 /// Note that we also reset certain information to assure there is no flakiness - everything regarding race-detection otherwise can cause failures.
 pub(super) fn records_to_tuple<'index>(
-    records: impl IntoIterator<Item = Record<'index, (), ()>>,
+    records: impl IntoIterator<Item = ExnResult<Record<'index, (), ()>, gix_status::EntryError>>,
 ) -> Vec<Expectation<'index>> {
     records
         .into_iter()
+        .map(|record| record.expect("each fixture entry can be checked"))
         .filter_map(|r| deracify_status(r.status).map(|status| (r.relative_path, r.entry_index, status)))
         .collect()
 }
@@ -314,37 +316,38 @@ pub(super) fn mode_zero_blocks_reads(worktree: &std::path::Path) -> std::io::Res
 }
 
 #[cfg(unix)]
-pub(super) fn entry_failure<'a>(
-    err: &'a gix_error::Error,
-    worktree: &std::path::Path,
-) -> (&'a std::path::Path, &'static str) {
+pub(super) fn assert_first_failure(err: &gix_error::Error, worktree: &std::path::Path) {
     assert!(err.is_permission_denied(), "the OS cause is retained: {err:#}");
     let entry = err
         .error()
         .downcast_ref::<gix_status::EntryError>()
-        .expect("the top-level error identifies a recoverable worktree entry failure");
-    (
-        entry
-            .path
-            .strip_prefix(worktree)
-            .expect("the native path starts at the worktree root"),
-        entry.operation,
-    )
+        .expect("aborting propagates the entry error");
+    assert_eq!(entry.path, worktree.join("a-content"));
+    assert_eq!(entry.entry_index, Some(0));
+    assert!(
+        format!("{err:#}").contains("Could not open worktree file"),
+        "the specific file operation is retained"
+    );
 }
 
 #[cfg(unix)]
-pub(super) fn assert_entry_failures(errors: &[gix_error::Error], worktree: &std::path::Path) {
+pub(super) fn assert_entry_failures(errors: [&gix_error::Exn<gix_status::EntryError>; 3], worktree: &std::path::Path) {
     use std::path::Path;
 
     assert_eq!(
-        errors
-            .iter()
-            .map(|err| entry_failure(err, worktree))
-            .collect::<Vec<_>>(),
+        errors.map(|err| {
+            assert!(err.is_permission_denied(), "the OS cause is retained: {err:#}");
+            let entry = err.error();
+            (
+                entry.path.strip_prefix(worktree).expect("worktree path"),
+                entry.operation,
+                entry.entry_index,
+            )
+        }),
         [
-            (Path::new("a-content"), "open worktree file"),
-            (Path::new("c-metadata/file"), "read worktree metadata"),
-            (Path::new("d-parent/nested/file"), "access worktree path"),
+            (Path::new("a-content"), "compare worktree file", Some(0)),
+            (Path::new("c-metadata/file"), "read worktree metadata", Some(2)),
+            (Path::new("d-parent/nested/file"), "access worktree path", Some(3)),
         ],
         "each failure identifies the affected index path and the operation that failed"
     );
@@ -357,30 +360,18 @@ fn entry_errors_are_recoverable_only_if_the_visitor_continues() -> gix_error::Te
 
     use index_as_worktree::VisitEntry;
 
-    #[derive(Default)]
-    struct Collect<'index> {
-        failures: Vec<gix_error::Error>,
-        entries: Vec<(&'index BStr, EntryStatus)>,
-    }
+    struct Abort;
 
-    impl<'index> VisitEntry<'index> for Collect<'index> {
+    impl VisitEntry<'_> for Abort {
         type ContentChange = ();
         type SubmoduleStatus = ();
 
-        fn visit_entry_error(&mut self, error: gix_error::Error) -> Result<()> {
-            self.failures.push(error);
-            Ok(())
+        fn visit_entry_error(&mut self, error: gix_error::Exn<gix_status::EntryError>) -> Result<()> {
+            Err(error.into())
         }
 
-        fn visit_entry(
-            &mut self,
-            _: &'index [Entry],
-            _: &'index Entry,
-            _: usize,
-            path: &'index BStr,
-            status: EntryStatus,
-        ) {
-            self.entries.push((path, status));
+        fn visit_entry(&mut self, _: &[Entry], _: &Entry, _: usize, _: &BStr, _: EntryStatus) {
+            panic!("no records may follow the first error");
         }
     }
 
@@ -422,31 +413,23 @@ fn entry_errors_are_recoverable_only_if_the_visitor_continues() -> gix_error::Te
         false,
         Default::default(),
     )?;
-    let mut strict = Recorder::default();
-    let err = scan(&index, &worktree, &mut strict).expect_err("the default visitor propagates the first failure");
-    assert_eq!(
-        entry_failure(&err, &worktree),
-        (Path::new("a-content"), "open worktree file"),
-        "the default visitor returns the original first entry failure"
-    );
-    assert!(
-        strict.records.is_empty(),
-        "the default visitor does not receive later records"
-    );
-
-    let mut visitor = Collect::default();
-    let outcome = scan(&index, &worktree, &mut visitor)?;
+    let mut recorder = Recorder::default();
+    let outcome = scan(&index, &worktree, &mut recorder)?;
+    let [Err(a), Ok(change), Err(c), Err(d)] = recorder.records.as_slice() else {
+        panic!("the recorder must preserve the visit order of failures and changes");
+    };
+    assert_entry_failures([a, c, d], &worktree);
     assert_eq!(
         outcome.entries_processed,
         index.entries().len(),
-        "accepting errors allows the scan to finish"
+        "the recorder completes the scan"
     );
     assert!(
-        matches!(visitor.entries.as_slice(), [(path, EntryStatus::Change(Change::Modification { .. }))] if *path == "b-changed"),
-        "the readable sibling is modified; failed entries yield neither changes nor stat updates: {:?}",
-        visitor.entries
+        matches!(change, Record { relative_path, status: EntryStatus::Change(Change::Modification { .. }), .. } if *relative_path == "b-changed"),
+        "only the readable sibling produces a record"
     );
-    assert_entry_failures(&visitor.failures, &worktree);
+    let err = scan(&index, &worktree, &mut Abort).expect_err("the visitor aborts on the first failure");
+    assert_first_failure(&err, &worktree);
     Ok(())
 }
 
@@ -1790,7 +1773,11 @@ where
         content.len() as u64,
         "a short read reports a modification without reading the file again"
     );
-    Ok(recorder.records.into_iter().map(|record| record.status).collect())
+    Ok(recorder
+        .records
+        .into_iter()
+        .map(|record| record.map(|r| r.status))
+        .collect::<ExnResult<_, _>>()?)
 }
 
 #[test]
@@ -2033,15 +2020,13 @@ mod windows {
                 ..options
             },
         )?;
-        recorder.records.sort_unstable_by_key(|record| record.relative_path);
-        Ok((
-            recorder
-                .records
-                .into_iter()
-                .map(|record| (record.relative_path, record.entry_index, record.status))
-                .collect(),
-            outcome,
-        ))
+        let mut records = recorder
+            .records
+            .into_iter()
+            .map(|record| record.map(|r| (r.relative_path, r.entry_index, r.status)))
+            .collect::<ExnResult<Vec<_>, _>>()?;
+        records.sort_unstable_by_key(|r| r.0);
+        Ok((records, outcome))
     }
 
     #[test]
@@ -2164,7 +2149,8 @@ mod windows {
                 if flags.is_empty() {
                     let err = result.expect_err("pre-epoch metadata must fail status");
                     assert!(
-                        err.to_string().contains("The clock was off when reading file metadata"),
+                        err.error().is::<gix_status::EntryError>()
+                            && format!("{err:#}").contains("The clock was off when reading file metadata"),
                         "status preserves timestamp error context"
                     );
                     let cause = err

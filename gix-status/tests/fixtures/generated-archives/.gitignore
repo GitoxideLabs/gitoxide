@@ -25,3 +25,6 @@ unreadable_untracked_sha256.tar
 # Contains a mode-000 file and directories that cannot be archived.
 status_inaccessible.tar
 status_inaccessible_sha256.tar
+# Contains Windows device names that need to be created by Git Bash.
+status_windows_device_names.tar
+status_windows_device_names_sha256.tar

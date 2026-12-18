@@ -8,8 +8,10 @@ use crate::{
 };
 
 enum Subject {
-    /// An ordinary entry that has passed the common-prefix check.
+    /// An ordinary entry.
     Entry { is_dir: bool },
+    /// A submodule's index entry, spelled without a trailing slash.
+    Gitlink,
     /// An ordinary directory encountered during a walk. Match with a trailing `/` except for
     /// result-style exclusions, and record whether a directory glob allows summarizing its immediate files.
     Directory,
@@ -36,24 +38,41 @@ impl Search {
         is_dir: Option<bool>,
         attributes: &mut dyn FnMut(&BStr, Case, bool, &mut gix_attributes::search::Outcome) -> Result<()>,
     ) -> Result<Option<Match<'_>>> {
-        if relative_path.is_empty() || self.patterns.is_empty() {
-            return Ok(Some(Match {
-                pattern: &self.match_all,
-                sequence_number: 0,
-                kind: Always,
-            }));
-        }
-        if self.common_prefix_len != 0 && !relative_path.starts_with(self.common_prefix()) {
-            return Ok(None);
-        }
-        self.match_path(
+        self.match_entry(
             relative_path,
             Subject::Entry {
                 is_dir: is_dir.unwrap_or(false),
             },
             attributes,
         )
-        .map(|result| result.matched)
+    }
+
+    /// Match a repository-relative `path` from the index. A gitlink can match a literal directory
+    /// pathspec. Wildcards and attribute rules use the slashless spelling stored in the index.
+    pub fn pattern_matching_index_entry(
+        &mut self,
+        path: &BStr,
+        is_gitlink: bool,
+        attributes: &mut dyn FnMut(&BStr, Case, bool, &mut gix_attributes::search::Outcome) -> Result<()>,
+    ) -> Result<Option<Match<'_>>> {
+        let subject = if is_gitlink {
+            Subject::Gitlink
+        } else {
+            Subject::Entry { is_dir: false }
+        };
+        self.match_entry(path, subject, attributes)
+    }
+
+    fn match_entry(
+        &mut self,
+        path: &BStr,
+        subject: Subject,
+        attributes: &mut dyn FnMut(&BStr, Case, bool, &mut gix_attributes::search::Outcome) -> Result<()>,
+    ) -> Result<Option<Match<'_>>> {
+        if self.common_prefix_len != 0 && !path.is_empty() && !path.starts_with(self.common_prefix()) {
+            return Ok(None);
+        }
+        self.match_path(path, subject, attributes).map(|result| result.matched)
     }
 
     /// Match an ordinary directory with a trailing slash. Pass `relative_path` without the slash,
@@ -104,7 +123,8 @@ impl Search {
             });
         }
         let directory = matches!(subject, Subject::Directory);
-        let exclusion_applies_independently = !matches!(subject, Subject::Entry { .. });
+        let exclusion_applies_independently = matches!(subject, Subject::Directory | Subject::FileForCollapse);
+        let is_gitlink = matches!(subject, Subject::Gitlink);
         let is_dir = matches!(subject, Subject::Directory | Subject::Entry { is_dir: true });
         let spelled_path = if directory {
             self.traversal_path.clear();
@@ -139,7 +159,7 @@ impl Search {
             } else {
                 spelled_path
             };
-            let Some(kind) = spec.match_lexically(&mapping.pattern, match_path, is_dir) else {
+            let Some(kind) = spec.match_lexically(&mapping.pattern, match_path, is_dir, is_gitlink) else {
                 continue;
             };
             if let Some(attrs) = spec.attrs_match.as_mut() {
@@ -210,7 +230,7 @@ impl Search {
                     !spec.pattern.is_excluded()
                         && spec.attrs_match.is_none()
                         && spec.wildcard_pos.is_none()
-                        && spec.match_lexically(&mapping.pattern, directory, true).is_some()
+                        && spec.match_lexically(&mapping.pattern, directory, true, false).is_some()
                 }))
     }
 
@@ -256,12 +276,21 @@ impl Search {
 }
 
 impl Spec {
-    fn match_lexically(&self, glob: &gix_glob::Pattern, path: &BStr, is_dir: bool) -> Option<MatchKind> {
+    fn match_lexically(
+        &self,
+        glob: &gix_glob::Pattern,
+        path: &BStr,
+        is_dir: bool,
+        is_gitlink: bool,
+    ) -> Option<MatchKind> {
         let ignore_case = self.pattern.signature.contains(MagicSignature::ICASE);
         let prefix = self.pattern.prefix_directory();
         let always = self.pattern.always_matches();
         if (ignore_case || !always) && !prefix.is_empty() {
-            let at_boundary = path.get(prefix.len()).map_or(is_dir, |b| *b == b'/');
+            // Git compares the working-directory prefix of an icase pathspec with its slash.
+            let at_boundary = path
+                .get(prefix.len())
+                .map_or(is_dir || is_gitlink && !ignore_case, |b| *b == b'/');
             if !at_boundary || !path.starts_with(prefix) {
                 return None;
             }
@@ -270,38 +299,43 @@ impl Spec {
             return Some(Always);
         }
 
-        let case = if ignore_case { Case::Fold } else { Case::Sensitive };
-        let glob_mode = match self.pattern.search_mode {
-            SearchMode::ShellGlob => Some(Mode::empty()),
-            SearchMode::Literal => None,
-            SearchMode::PathAwareGlob => Some(Mode::NO_MATCH_SLASH_LITERAL),
+        let matches_literal = |pattern: &[u8], value: &[u8]| {
+            if ignore_case {
+                pattern.eq_ignore_ascii_case(value)
+            } else {
+                pattern == value
+            }
         };
-        if let Some(mode) = glob_mode.filter(|_| self.wildcard_pos.is_some()) {
-            let glob = if is_dir && path.ends_with(b"/") {
+        let must_be_dir = self.pattern.signature.contains(MagicSignature::MUST_BE_DIR);
+        let pattern_path = self.match_path();
+        if let Some(pos) = self.wildcard_pos
+            && let Some((head, suffix)) = path.split_at_checked(pos)
+        {
+            let mut mode = Mode::empty();
+            mode.set(
+                Mode::NO_MATCH_SLASH_LITERAL,
+                self.pattern.search_mode == SearchMode::PathAwareGlob,
+            );
+            mode.set(Mode::IGNORE_CASE, ignore_case);
+            // For a file, keep the pattern's slash. A path-aware `**/` can match it without consuming a slash.
+            let glob = if !is_dir || path.ends_with(b"/") {
                 self.slash_terminated_glob.as_ref().unwrap_or(glob)
             } else {
                 glob
             };
             let start = prefix.len() + usize::from(!prefix.is_empty());
-            if path
-                .get(start..)
-                .is_some_and(|suffix| glob.matches_repo_relative_path(suffix.as_bstr(), None, Some(is_dir), case, mode))
-            {
+            if matches_literal(&pattern_path[start..pos], &head[start..]) && glob.matches(suffix.as_bstr(), mode) {
                 return Some(WildcardMatch);
             }
         }
 
-        let (head, rest) = path.split_at_checked(self.pattern.path.len())?;
-        let matched = match case {
-            Case::Sensitive => self.pattern.path == head,
-            Case::Fold => self.pattern.path.eq_ignore_ascii_case(head),
-        };
-        if !matched {
+        let (head, rest) = path.split_at_checked(pattern_path.len())?;
+        if !matches_literal(pattern_path, head) {
             return None;
         }
         match rest.first() {
             Some(b'/') => Some(Prefix),
-            None if is_dir || !self.pattern.signature.contains(MagicSignature::MUST_BE_DIR) => Some(Verbatim),
+            None if is_dir || is_gitlink || !must_be_dir => Some(Verbatim),
             _ => None,
         }
     }
@@ -311,20 +345,21 @@ impl Spec {
             return true;
         }
         let pattern = &self.pattern;
-        let prefix_len = self.wildcard_pos.unwrap_or(pattern.path.len());
+        let pattern_path = self.match_path();
+        let prefix_len = self.wildcard_pos.unwrap_or(pattern_path.len());
         let len = prefix_len.min(path.len());
         let same_prefix = if pattern.signature.contains(MagicSignature::ICASE) {
             let fixed_len = len.min(pattern.prefix_len);
-            path[..fixed_len] == pattern.path[..fixed_len]
-                && path[fixed_len..len].eq_ignore_ascii_case(&pattern.path[fixed_len..len])
+            path[..fixed_len] == pattern_path[..fixed_len]
+                && path[fixed_len..len].eq_ignore_ascii_case(&pattern_path[fixed_len..len])
         } else {
-            path[..len] == pattern.path[..len]
+            path[..len] == pattern_path[..len]
         };
         if !same_prefix {
             return false;
         }
         if len < prefix_len {
-            return is_dir != Some(false) && pattern.path[len] == b'/';
+            return is_dir != Some(false) && pattern_path[len] == b'/';
         }
         if self.wildcard_pos.is_some() {
             return true;

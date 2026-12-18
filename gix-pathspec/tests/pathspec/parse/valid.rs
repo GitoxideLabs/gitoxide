@@ -12,7 +12,7 @@ fn repeated_matcher_keywords() {
         (":(top,top)", pat_with_sig(MagicSignature::TOP)),
         (":(icase,icase)", pat_with_sig(MagicSignature::ICASE)),
         (":(attr,attr)", pat_with_attrs(vec![])),
-        (":!^(exclude,exclude)", pat_with_sig(MagicSignature::EXCLUDE)),
+        (":(exclude,exclude)", pat_with_sig(MagicSignature::EXCLUDE)),
     ];
 
     check_valid_inputs(input);
@@ -222,6 +222,19 @@ fn short_signatures() {
             ":!/^/:some/path",
             pat_with_path_and_sig("some/path", MagicSignature::TOP | MagicSignature::EXCLUDE),
         ),
+        (":/(build)", pat_with_path_and_sig("(build)", MagicSignature::TOP)),
+        (
+            ":/:(icase)file",
+            pat_with_path_and_sig("(icase)file", MagicSignature::TOP),
+        ),
+        (
+            ":!^(exclude,exclude)",
+            pat_with_path_and_sig("(exclude,exclude)", MagicSignature::EXCLUDE),
+        ),
+        (
+            ":!(literal)some/*path",
+            pat_with_path_and_sig("(literal)some/*path", MagicSignature::EXCLUDE),
+        ),
     ];
 
     check_valid_inputs(inputs);
@@ -253,7 +266,7 @@ fn signatures_and_searchmodes() {
             pat("", MagicSignature::ICASE, SearchMode::Literal, vec![]),
         ),
         (
-            ":!(literal)some/*path",
+            ":(exclude,literal)some/*path",
             pat("some/*path", MagicSignature::EXCLUDE, SearchMode::Literal, vec![]),
         ),
         (

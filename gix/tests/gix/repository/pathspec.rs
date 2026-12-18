@@ -65,6 +65,21 @@ fn filesystem_case_folding_is_opt_in() -> TestResult {
 }
 
 #[test]
+fn index_entries_with_paths_selects_gitlinks_for_literal_directory_pathspecs() -> TestResult {
+    let repo = named_repo("make_tree_path_revspecs.sh")?;
+    let index = repo.index()?;
+    let mut pathspec = repo.pathspec(["sub/", "file/"], &index, Source::IdMapping, Options::default())?;
+    let mut entries = pathspec
+        .index_entries_with_paths(&index)
+        .expect("the pathspec can match entries in the index");
+    let (path, entry) = entries.next().expect("sub/ selects the gitlink without a checkout")?;
+    assert_eq!(path, "sub", "the match retains the index pathname");
+    assert!(entry.mode.is_submodule(), "the selected entry is a gitlink");
+    assert!(entries.next().is_none(), "file/ does not select a regular file");
+    Ok(())
+}
+
+#[test]
 fn implicit_pathspecs_use_the_requested_prefix_scope() -> TestResult {
     if gix_testtools::run_in_isolated_process()? {
         return Ok(());
@@ -119,7 +134,7 @@ fn cleanup_keeps_unselected_ignored_directories_opaque() -> TestResult {
         ("sub", &[":(exclude)keep"][..], "clean-sub", 1),
         ("sub", &[":"][..], "clean-sub-nil", 1),
         ("sub", &[":", ":!keep"][..], "clean-sub-mixed-nil", 1),
-        ("sub", &["."][..], "clean-sub-dot", 2),
+        ("sub", &["."][..], "clean-sub-dot", 1),
     ] {
         let _cwd = gix_testtools::set_current_dir(root.join(cwd))?;
         let repo = gix::open_opts(&root, crate::restricted())?;

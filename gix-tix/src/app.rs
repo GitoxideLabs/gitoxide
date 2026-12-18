@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     ops::Range,
     sync::Arc,
     time::{Duration, Instant},
@@ -210,6 +210,8 @@ pub(crate) struct Changes {
     pub lines_added: u64,
     pub lines_removed: u64,
     pub has_tracked_changes: bool,
+    /// Relative Git path when representable, and a one-line diagnostic.
+    pub status_errors: BTreeSet<(Option<BString>, String)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -221,6 +223,10 @@ pub(crate) struct ComparedRange {
 impl Changes {
     pub(crate) fn is_visible(&self) -> bool {
         self.parent.is_some() || self.range.is_some() || !self.paths.is_empty()
+    }
+
+    pub(crate) fn is_clean(&self) -> bool {
+        self.paths.is_empty() && self.status_errors.is_empty()
     }
 }
 

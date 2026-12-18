@@ -139,6 +139,7 @@ bitflags! {
     #[derive(Default, PartialEq, Eq, Debug, Hash, Ord, PartialOrd, Clone, Copy)]
     pub struct MagicSignature: u32 {
         /// Matches patterns from the root of the repository
+        /// and preserves the spelling of relative patterns during matching.
         const TOP = 1 << 0;
         /// Request ASCII case-insensitive matching (`:(icase)`).
         ///
@@ -148,8 +149,9 @@ bitflags! {
         const ICASE = 1 << 1;
         /// Excludes the matching patterns from the previous results
         const EXCLUDE = 1 << 2;
-        /// The pattern must match a directory, and not a file.
-        /// This is equivalent to how it's handled in `gix-glob`
+        /// A trailing slash prevents an exact literal match against a file. Wildcard matching
+        /// keeps the slash when matching a file: `:(glob)file**/` matches the file `file`
+        /// because `**/` can match zero directory components, consuming no slash.
         const MUST_BE_DIR = 1 << 3;
     }
 }
@@ -165,7 +167,8 @@ pub enum SearchMode {
     ShellGlob,
     /// Special characters in the pattern, like `*` or `?`, are treated literally, effectively turning off globbing.
     Literal,
-    /// A single `*` will not match a `/` in the pattern, but a `**` will
+    /// A single `*` does not match `/`. A run of two or more stars can match `/` at a
+    /// directory boundary or when it begins the wildcard portion of the pathspec.
     PathAwareGlob,
 }
 

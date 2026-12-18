@@ -522,7 +522,7 @@ pub(crate) fn draw_with_worktree(
         stashable,
         selected_is_head && selected_has_stash,
         selected_is_head && worktree_path_amend,
-        worktree_changes.is_some_and(|changes| changes.paths.is_empty()),
+        worktree_changes.is_some_and(Changes::is_clean),
         selected_is_head && tree_changes.is_some_and(|changes| !changes.paths.is_empty()),
         selected_is_head
             && worktree_changes.is_some_and(|changes| {
@@ -1299,7 +1299,10 @@ pub(crate) fn draw_with_worktree(
         frame.render_widget(Clear, *underlay);
         frame.render_widget(Block::new().borders(Borders::TOP).title(summary), outer);
         render_changes(frame, area, changes, pane, app);
-        if app.changes_focus == Some(pane) || (pane == ChangePane::Worktree && app.worktree_watch_error.is_some()) {
+        if app.changes_focus == Some(pane)
+            || (pane == ChangePane::Worktree
+                && (app.worktree_watch_error.is_some() || !changes.status_errors.is_empty()))
+        {
             let status = Rect::new(
                 outer.x.saturating_add(2),
                 outer.bottom().saturating_sub(1),
@@ -1327,6 +1330,8 @@ pub(crate) fn draw_with_worktree(
             }
             if let Some(error) = app.changes_error(pane) {
                 spans.push(Span::styled(format!("diff: {error}"), color(Color::LightRed)));
+            } else if let Some((_, error)) = changes.status_errors.first() {
+                spans.push(Span::styled(format!("status: {error}"), color(Color::LightYellow)));
             } else {
                 spans.push(Span::raw("↑↓/jk move · h/l pan · <enter> diff"));
             }
@@ -1566,7 +1571,7 @@ fn time_travel_shortcuts(
         .any(|decoration| decoration.kind == DecorationKind::Pin);
     let clean = app.changes_mode == Some(ChangesMode::Both)
         && app.changes_error(ChangePane::Worktree).is_none()
-        && worktree_changes.is_some_and(|changes| changes.paths.is_empty());
+        && worktree_changes.is_some_and(Changes::is_clean);
     let mut spans = Vec::new();
     if !clean {
         spans.push(Span::raw(" · "));
@@ -2023,7 +2028,7 @@ fn changes_summary(pane: ChangePane, app: &App, changes: &Changes) -> Line<'stat
             spans.push(Span::raw("── "));
             spans
         }
-        ChangePane::Worktree if changes.paths.is_empty() => vec![
+        ChangePane::Worktree if changes.is_clean() => vec![
             Span::raw("─ Worktree "),
             Span::styled("clean", color(Color::Green)),
             Span::raw(" ── "),
@@ -2055,6 +2060,16 @@ fn changes_summary(pane: ChangePane, app: &App, changes: &Changes) -> Line<'stat
         changes.lines_added,
         changes.lines_removed,
     );
+    if !changes.status_errors.is_empty() {
+        spans.push(Span::styled(
+            format!(
+                " · {} status error{}",
+                changes.status_errors.len(),
+                if changes.status_errors.len() == 1 { "" } else { "s" }
+            ),
+            color(Color::LightYellow),
+        ));
+    }
     Line::from(spans)
 }
 
@@ -5790,6 +5805,21 @@ mod tests {
             );
         }
         app.changes_mode = Some(ChangesMode::Both);
+        let partial = Changes {
+            status_errors: [(Some("bad".into()), "failed to check bad".into())].into(),
+            ..Changes::default()
+        };
+        let summary = changes_summary(ChangePane::Worktree, &app, &partial).to_string();
+        assert!(
+            summary.contains("1 status error") && !summary.contains("clean"),
+            "an incomplete scan cannot certify a clean worktree"
+        );
+        assert!(
+            Line::from(time_travel_shortcuts(&app, &decorations, Some(&partial)))
+                .to_string()
+                .contains("2 stash"),
+            "entry errors retain the stash option"
+        );
         app.worktree_changes.error = Some("status failed".into());
         assert!(
             Line::from(time_travel_shortcuts(&app, &decorations, Some(&clean)))
@@ -7796,6 +7826,7 @@ mod tests {
         let changes = Changes {
             parent: None,
             range: None,
+            status_errors: Default::default(),
             paths: vec![
                 crate::app::PathChange {
                     kind: ChangeKind::Added,
@@ -8561,7 +8592,10 @@ mod tests {
             path: "tree-file-2".into(),
             lines: Some((0, 0)),
         });
-        let worktree = path(ChangeGroup::Staged, "worktree-file");
+        let mut worktree = path(ChangeGroup::Staged, "worktree-file");
+        worktree
+            .status_errors
+            .insert((Some("bad".into()), "bad · filter failed".into()));
         let mut terminal = Terminal::new(TestBackend::new(120, 10))?;
         terminal.draw(|frame| {
             let area = frame.area();
@@ -8595,6 +8629,14 @@ mod tests {
         assert_eq!(buffer[(60, 6)].symbol(), "│");
         assert_eq!(buffer[(60, 7)].symbol(), "│");
         assert_eq!(buffer[(60, 8)].symbol(), "│");
+        assert!(
+            rendered_line(&terminal, 5).contains("1 status error"),
+            "the pane counts failed paths"
+        );
+        assert!(
+            rendered_line(&terminal, 8).contains("bad · filter failed"),
+            "the unfocused pane shows the warning alongside readable rows"
+        );
 
         app.leave_success(
             "success success success success success success success success success success success success",

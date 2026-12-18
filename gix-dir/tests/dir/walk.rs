@@ -401,6 +401,62 @@ fn root_may_not_lead_through_symlinks() -> TestResult {
 }
 
 #[test]
+fn inferred_root_through_a_symlink_selects_nothing() -> TestResult {
+    let root = fixture_in("many-symlinks", "inferred-traversal-root");
+    for (spec, baseline) in [("link/", "clean-link"), ("link/child/", "clean-child")] {
+        let ((_, traversal_root), entries) = try_collect_filtered(
+            &root,
+            None,
+            |keep, ctx| {
+                walk(
+                    &root,
+                    ctx,
+                    walk::Options {
+                        for_deletion: Some(ForDeletionMode::default()),
+                        ..options()
+                    },
+                    keep,
+                )
+            },
+            [spec],
+        )?;
+        let baseline = std::fs::read_to_string(root.join(".git").join(baseline))?;
+        assert_eq!(traversal_root, root, "the inferred root is only an optimization");
+        assert_eq!(
+            entries.len(),
+            baseline.lines().count(),
+            "Git cleans no paths for {spec}"
+        );
+    }
+    let root = fixture_in("many-symlinks", "cached-directory-symlink");
+    let ((out, _), entries) = try_collect_filtered(
+        &root,
+        None,
+        |keep, ctx| {
+            walk(
+                &root,
+                ctx,
+                walk::Options {
+                    emit_tracked: true,
+                    ..options()
+                },
+                keep,
+            )
+        },
+        ["cached/"],
+    )?;
+    assert_eq!(
+        out.read_dir_calls, 0,
+        "the index cannot turn a rejected symlink into a directory"
+    );
+    assert!(
+        entries.is_empty(),
+        "the ordinary walk emits nothing through the symlink"
+    );
+    Ok(())
+}
+
+#[test]
 fn traversal_root_setup_errors_preserve_the_native_path() -> TestResult {
     let root = fixture("empty");
     let outside = root.join("../outside");
@@ -513,11 +569,13 @@ fn walks_honor_the_selected_junction_mode_even_for_deletion() -> TestResult {
             [entry("junction", Untracked, Symlink)],
             "junctions are leaves by default (for_deletion={for_deletion:?})"
         );
-        for (traversal_root, pathspec) in [(Some(junction.as_path()), None), (None, nested_pathspec)] {
-            let err =
-                collect(traversal_root, pathspec, opts).expect_err("strict walks reject traversal through a junction");
-            assert!(err.is_validation(), "the traversal root fails validation: {err:?}");
-        }
+        let err = collect(Some(junction.as_path()), None, opts)
+            .expect_err("strict walks reject an explicit root through a junction");
+        assert!(err.is_validation(), "the traversal root fails validation: {err:?}");
+        assert!(
+            collect(None, nested_pathspec, opts)?.1.is_empty(),
+            "an inferred root through a rejected junction selects nothing"
+        );
 
         let follow = walk::Options {
             junctions: gix_fs::symlink::Junctions::Allow,
@@ -693,24 +751,27 @@ fn should_interrupt_works_even_in_empty_directories() {
         }
     }
 
-    let root = fixture("empty");
-    let err = try_collect_filtered_opts(
-        &root,
-        None,
-        None,
-        None,
-        |delegate, ctx| walk(&root, ctx, options(), delegate),
-        None::<&str>,
-        &mut Interrupt(AtomicBool::new(true)),
-        Options::default(),
-    )
-    .expect_err("the interrupt flag stops walking even an empty directory");
-    insta::assert_debug_snapshot!(err, "should interrupt works even in empty directories", @"Interrupted");
-    assert!(err.is_cancelled(), "the caller requested cancellation");
-    assert!(
-        !err.is_retryable() && !err.can_retry(),
-        "cancellation stops rather than retries"
-    );
+    for (root, pathspec) in [
+        (fixture("empty"), None),
+        (fixture_in("many-symlinks", "inferred-traversal-root"), Some("link/")),
+    ] {
+        let err = try_collect_filtered_opts(
+            &root,
+            None,
+            None,
+            None,
+            |delegate, ctx| walk(&root, ctx, options(), delegate),
+            pathspec,
+            &mut Interrupt(AtomicBool::new(true)),
+            Options::default(),
+        )
+        .expect_err("the interrupt flag stops a walk before it returns any entries");
+        assert!(err.is_cancelled(), "the caller requested cancellation");
+        assert!(
+            !err.is_retryable() && !err.can_retry(),
+            "cancellation stops rather than retries"
+        );
+    }
 }
 
 #[test]

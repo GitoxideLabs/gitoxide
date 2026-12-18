@@ -1,3 +1,4 @@
+use bstr::ByteSlice;
 use gix_error::Result;
 use std::path::Path;
 
@@ -10,26 +11,40 @@ fn mapping_from_pattern(
     root: &Path,
     sequence_number: usize,
 ) -> Result<gix_glob::search::pattern::Mapping<Spec>> {
-    pathspec.normalize(prefix, root)?;
-    let suffix = &pathspec.path[pathspec.prefix_len..];
-    let suffix = suffix.strip_prefix(b"/").unwrap_or(suffix);
-    let glob = {
-        let mut g = gix_glob::Pattern::from_bytes_without_negation(suffix).unwrap_or_else(|| gix_glob::Pattern {
-            text: suffix.into(),
-            mode: gix_glob::pattern::Mode::empty(),
-            first_wildcard_pos: None,
-        });
-        g.mode |= gix_glob::pattern::Mode::ABSOLUTE;
-        if pathspec.signature.contains(MagicSignature::MUST_BE_DIR) {
-            g.mode |= gix_glob::pattern::Mode::MUST_BE_DIR;
-        }
-        g
+    let original_top_path = if pathspec.signature.contains(MagicSignature::TOP)
+        && !gix_path::is_absolute(gix_path::from_bstr(pathspec.path.as_bstr())?.as_ref())
+    {
+        Some(pathspec.path.clone())
+    } else {
+        None
     };
+    pathspec.normalize(prefix, root)?;
+    let original_top_path = original_top_path.filter(|original| *original != pathspec.path);
+    if original_top_path.is_some() {
+        pathspec.nil = false;
+        pathspec.prefix_len = 0;
+    }
+    let match_path = original_top_path.as_ref().unwrap_or(&pathspec.path);
+    let suffix = &match_path[pathspec.prefix_len..];
+    let suffix = suffix.strip_prefix(b"/").unwrap_or(suffix);
+    let mut glob = gix_glob::Pattern::from_bytes_without_negation(suffix).unwrap_or_else(|| gix_glob::Pattern {
+        text: suffix.into(),
+        mode: gix_glob::pattern::Mode::empty(),
+        first_wildcard_pos: None,
+    });
 
     let wildcard_pos = glob
         .first_wildcard_pos
         .filter(|_| pathspec.search_mode != SearchMode::Literal)
-        .map(|pos| pathspec.path.len() - suffix.len() + pos);
+        .map(|pos| {
+            // Pathspec wildmatch starts at the first wildcard, so a leading `**` can span `/`.
+            glob.text.drain(..pos);
+            if original_top_path.is_some() && suffix.ends_with(b"/") {
+                glob.text.push(b'/');
+            }
+            glob.first_wildcard_pos = Some(0);
+            match_path.len() - suffix.len() + pos
+        });
     let slash_terminated_glob = (wildcard_pos.is_some() && pathspec.signature.contains(MagicSignature::MUST_BE_DIR))
         .then(|| {
             let mut glob = glob.clone();
@@ -41,6 +56,7 @@ fn mapping_from_pattern(
         value: Spec {
             wildcard_pos,
             slash_terminated_glob,
+            original_top_path,
             attrs_match: {
                 (!pathspec.attributes.is_empty()).then(|| {
                     let mut out = gix_attributes::search::Outcome::default();

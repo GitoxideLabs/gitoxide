@@ -20,10 +20,12 @@ fn consuming_the_entire_prefix_does_not_lead_to_a_single_dot() -> TestResult {
 #[test]
 fn removes_relative_path_components() -> TestResult {
     for (input_path, expected_path, expected_prefix) in [
-        ("..", "a", ""),
+        (".", "a/b", "a/b"),
+        ("..", "a", "a"),
         ("c", "a/b/c", "a/b"),
         ("../c", "a/c", "a"),
         ("../b/c", "a/b/c", "a"), // this is a feature - prefix components once consumed by .. are lost. Important as paths can contain globs
+        ("../c/child/..", "a/c", "a"),
         ("../*c/d", "a/*c/d", "a"),
         ("../../c/d", "c/d", ""),
         ("../../c/d/", "c/d", ""),

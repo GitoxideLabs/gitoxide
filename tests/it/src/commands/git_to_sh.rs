@@ -101,7 +101,7 @@ pub(super) mod function {
 
         for item in specs.index_entries_with_paths(index).into_iter().flatten() {
             let (rela_path, entry) = item?;
-            if rela_path.contains(&b'\n') {
+            if !entry.mode.is_submodule() && rela_path.contains(&b'\n') {
                 bail!(
                     "Entry at \"{rela_path}\" contained a newline, which currently can't be encoded. Preferred newlines over NULL separation."
                 )
