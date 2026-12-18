@@ -159,8 +159,8 @@ impl<'repo> Pathspec<'repo> {
 
     /// Return an iterator over all entries along with their path if the path matches the pathspec, or `None` if the pathspec is
     /// known to match no entry.
+    /// Literal directory pathspecs can select gitlinks.
     /// An item can be an error if attributes for that entry could not be loaded.
-    // TODO: tests
     pub fn index_entries_with_paths<'s: 'repo, 'a: 'repo>(
         &'s mut self,
         index: &'a gix_index::State,
@@ -168,8 +168,12 @@ impl<'repo> Pathspec<'repo> {
         index.prefixed_entries(self.search.common_prefix()).map(|entries| {
             entries.iter().filter_map(move |entry| {
                 let path = entry.path(index);
-                self.is_included(path, Some(false))
-                    .map(|included| included.then_some((path, entry)))
+                self.search
+                    .pattern_matching_index_entry(path, entry.mode.is_submodule(), &mut |path, _, is_dir, out| {
+                        let stack = self.stack.as_mut().expect("initialized in advance");
+                        stack.collect_attributes(path, is_dir, &self.repo.objects, out)
+                    })
+                    .map(|matched| matched.is_some_and(|m| !m.is_excluded()).then_some((path, entry)))
                     .transpose()
             })
         })

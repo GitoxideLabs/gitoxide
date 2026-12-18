@@ -33,7 +33,10 @@ pub(super) mod function {
             .index_entries_with_paths(&index)
             .ok_or_raise(|| message("Didn't find a single entry to copy"))?
         {
-            let (rela_path, _entry) = item?;
+            let (rela_path, entry) = item?;
+            if entry.mode.is_submodule() {
+                continue;
+            }
             let rela_path = gix::path::from_bstr(rela_path)?;
             let src = worktree_dir.join(&rela_path);
             stack
