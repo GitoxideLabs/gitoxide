@@ -2335,6 +2335,12 @@ views.
   notifications remain relevant. Completed atomic
   renames, index/HEAD updates, relevant worktree paths, and backend rescan requests
   invalidate the appropriate cache.
+- When status fails for individual paths, the Worktree pane keeps readable
+  changes visible and shows the error count and first diagnostic. Scoped
+  refreshes match warnings by the Git path reported by status. If status
+  supplies only a native path, the next path refresh scans the full worktree.
+  A known change establishes dirtiness in the picker. An incomplete scan
+  cannot establish a clean worktree or supply the snapshot for an edit.
 - Incremental status refreshes untracked child events from their top-level path
   so collapsed directories appear and disappear consistently with a full status.
   Tracked file events retain their precise path scopes. Watcher event-kind and

@@ -8213,7 +8213,11 @@ fn load_worktree_changes_without_lines(
     repository: &gix::Repository,
     untracked: gix::status::UntrackedFiles,
 ) -> Result<Changes> {
-    let mut status = repository
+    status_rows(repository, worktree_status(repository, untracked)?, false)
+}
+
+fn worktree_status(repository: &gix::Repository, untracked: gix::status::UntrackedFiles) -> Result<gix::status::Iter> {
+    repository
         .status(gix::progress::Discard)
         .or_raise(|| message("could not initialize worktree status"))?
         .untracked_files(untracked)
@@ -8221,17 +8225,39 @@ fn load_worktree_changes_without_lines(
             options.sorting = Some(gix::status::plumbing::index_as_worktree_with_renames::Sorting::ByPathCaseSensitive);
         })
         .into_iter(Vec::<BString>::new())
-        .or_raise(|| message("could not start worktree status"))?;
+        .or_raise(|| message("could not start worktree status"))
+}
+
+fn status_rows(
+    repository: &gix::Repository,
+    status: impl Iterator<Item = Result<gix::status::Item>>,
+    allow_partial: bool,
+) -> Result<Changes> {
     let mut staged = Vec::new();
     let mut unstaged = Vec::new();
     let mut has_tracked_changes = false;
-    for item in status.by_ref() {
-        match item.or_raise(|| message("could not obtain worktree status"))? {
-            gix::status::Item::TreeIndex(change) => {
+    let mut status_errors = std::collections::BTreeSet::new();
+    for item in status {
+        match item {
+            Err(err) => {
+                let Some(entry) = err
+                    .error()
+                    .downcast_ref::<gix::status::plumbing::EntryError>()
+                    .filter(|_| allow_partial)
+                else {
+                    return Err(err.and_raise(message("could not obtain worktree status")));
+                };
+                let diagnostic = match &entry.relative_path {
+                    Some(path) => format!("{path:?} · {}", err.probable_cause()),
+                    None => format!("{err:#}"),
+                };
+                status_errors.insert((entry.relative_path.clone(), diagnostic));
+            }
+            Ok(gix::status::Item::TreeIndex(change)) => {
                 has_tracked_changes = true;
                 staged.push(staged_change(change)?);
             }
-            gix::status::Item::IndexWorktree(item) => {
+            Ok(gix::status::Item::IndexWorktree(item)) => {
                 if let Some((path, diff, tracked)) = unstaged_change(item, repository.object_hash())? {
                     has_tracked_changes |= tracked;
                     unstaged.push((path, diff));
@@ -8239,7 +8265,6 @@ fn load_worktree_changes_without_lines(
             }
         }
     }
-    drop(status);
     staged.sort_by(|(a, _), (b, _)| a.path.cmp(&b.path));
     unstaged.sort_by(|(a, _), (b, _)| a.path.cmp(&b.path));
     staged.extend(unstaged);
@@ -8249,35 +8274,7 @@ fn load_worktree_changes_without_lines(
         paths,
         diffs,
         has_tracked_changes,
-        ..Changes::default()
-    })
-}
-
-fn load_unstaged_changes_without_lines(repository: &gix::Repository, patterns: Vec<BString>) -> Result<Changes> {
-    let mut status = repository
-        .status(gix::progress::Discard)
-        .or_raise(|| message("could not initialize incremental worktree status"))?
-        .untracked_files(gix::status::UntrackedFiles::Collapsed)
-        .into_index_worktree_iter(patterns)
-        .or_raise(|| message("could not start incremental worktree status"))?;
-    let mut unstaged = Vec::new();
-    let mut has_tracked_changes = false;
-    for item in status.by_ref() {
-        if let Some((path, diff, tracked)) = unstaged_change(
-            item.or_raise(|| message("could not obtain incremental worktree status"))?,
-            repository.object_hash(),
-        )? {
-            has_tracked_changes |= tracked;
-            unstaged.push((path, diff));
-        }
-    }
-    drop(status);
-    unstaged.sort_by(|(a, _), (b, _)| a.path.cmp(&b.path));
-    let (paths, diffs) = unstaged.into_iter().unzip();
-    Ok(Changes {
-        paths,
-        diffs,
-        has_tracked_changes,
+        status_errors,
         ..Changes::default()
     })
 }
@@ -8336,10 +8333,8 @@ fn add_worktree_line_counts(mut out: Changes, line_diff_pool: &mut LineDiffPool)
 }
 
 fn load_worktree_changes(repository: &gix::Repository, line_diff_pool: &mut LineDiffPool) -> Result<Changes> {
-    add_worktree_line_counts(
-        load_worktree_changes_without_lines(repository, gix::status::UntrackedFiles::Collapsed)?,
-        line_diff_pool,
-    )
+    let status = worktree_status(repository, gix::status::UntrackedFiles::Collapsed)?;
+    add_worktree_line_counts(status_rows(repository, status, true)?, line_diff_pool)
 }
 
 fn literal_status_patterns(repository: &gix::Repository, scopes: &HashSet<BString>) -> Result<Option<Vec<BString>>> {
@@ -8442,23 +8437,35 @@ fn update_worktree_changes(
                 scope
             })
             .collect();
-        let Some(patterns) = literal_status_patterns(repository, &scopes)? else {
+        let Some(patterns) = literal_status_patterns(repository, &scopes)?
+            .filter(|_| cached.status_errors.iter().all(|(path, _)| path.is_some()))
+        else {
             *cached = load_worktree_changes(repository, line_diff_pool)?;
             return Ok(true);
         };
-        let unstaged = add_worktree_line_counts(
-            load_unstaged_changes_without_lines(repository, patterns)?,
-            line_diff_pool,
-        )?;
+        let status = repository
+            .status(gix::progress::Discard)
+            .or_raise(|| message("could not initialize incremental worktree status"))?
+            .untracked_files(gix::status::UntrackedFiles::Collapsed)
+            .into_index_worktree_iter(patterns)
+            .or_raise(|| message("could not start incremental worktree status"))?
+            .map(|item| item.map(gix::status::Item::IndexWorktree));
+        let mut unstaged = add_worktree_line_counts(status_rows(repository, status, true)?, line_diff_pool)?;
         let ignore_case = repository
             .config_snapshot()
             .boolean("core.ignoreCase")
             .unwrap_or_default();
+        let in_scope = |path: &BString| {
+            scopes
+                .iter()
+                .any(|scope| path_is_in_status_scope(path, scope, ignore_case))
+        };
+        cached
+            .status_errors
+            .retain(|(path, _)| !path.as_ref().is_some_and(in_scope));
+        cached.status_errors.append(&mut unstaged.status_errors);
         replace_cached_changes(repository, cached, unstaged, |change| {
-            change.group == ChangeGroup::Unstaged
-                && scopes
-                    .iter()
-                    .any(|scope| path_is_in_status_scope(&change.path, scope, ignore_case))
+            change.group == ChangeGroup::Unstaged && in_scope(&change.path)
         })?;
     }
     Ok(false)
@@ -12273,6 +12280,65 @@ added
             before,
             "refreshing the changes pane must not create temporary entries that invalidate the monitor"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn worktree_status_keeps_readable_changes_alongside_entry_errors() -> TestResult {
+        let root = gix_testtools::scripted_fixture_read_only("worktree-status-entry-error.sh")?;
+        let repository = test_repository::open(&root)?;
+        let mut pool = LineDiffPool::new(&root, false, 1);
+        let mut changes = load_worktree_changes(&repository, &mut pool)?;
+        assert_eq!(changes.paths.len(), 1);
+        assert_eq!(changes.paths[0].path, "sibling", "the readable sibling remains visible");
+        assert_eq!(changes.status_errors.len(), 1);
+        let (_, warning) = changes.status_errors.first().expect("one entry failed");
+        assert!(
+            warning.contains("bad") && warning.contains("missing"),
+            "the warning names the path and filter"
+        );
+        assert!(
+            load_worktree_changes_without_lines(&repository, gix::status::UntrackedFiles::Files).is_err(),
+            "edits require a complete scan"
+        );
+
+        let refresh = |path: &str| WorktreeStatusParts {
+            scopes: HashSet::from([BString::from(path)]),
+            ..Default::default()
+        };
+        let expected = changes.clone();
+        for path in ["sibling", "bad"] {
+            assert!(
+                !update_worktree_changes(&repository, &mut changes, &refresh(path), &mut pool)?,
+                "refresh stays scoped"
+            );
+            assert_eq!(
+                changes, expected,
+                "refreshing {path} neither loses nor duplicates the warning"
+            );
+        }
+        let available = test_repository::open_with(&root, ["filter.missing.clean=cat"])?;
+        update_worktree_changes(&available, &mut changes, &refresh("bad"), &mut pool)?;
+        assert!(
+            changes.status_errors.is_empty(),
+            "a successful check clears the warning"
+        );
+        assert_eq!(changes.paths.len(), 2, "the recovered path rejoins the worktree");
+        update_worktree_changes(&repository, &mut changes, &refresh("bad"), &mut pool)?;
+        assert_eq!(changes, expected, "a new failure replaces the previously readable row");
+
+        let error = gix::status::plumbing::EntryError {
+            path: root.join("diagnostic"),
+            relative_path: None,
+            entry_index: None,
+            operation: "classify worktree entry",
+        };
+        let mut partial = status_rows(&repository, std::iter::once(Err(error.raise())), true)?;
+        assert!(
+            update_worktree_changes(&repository, &mut partial, &refresh("sibling"), &mut pool)?,
+            "a native path alone cannot identify a Git path for scoped refresh"
+        );
+        assert_eq!(partial, expected, "a full scan replaces the unscoped warning");
         Ok(())
     }
 

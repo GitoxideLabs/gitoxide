@@ -671,20 +671,25 @@ fn logical_head(repository: &gix::Repository) -> Result<LogicalHead> {
 
 fn is_dirty(repository: &gix::Repository, mut should_interrupt: impl FnMut() -> bool) -> Result<bool> {
     gix::error::ensure!(!should_interrupt(), "worktree loading was cancelled");
-    let mut status = repository
+    let status = repository
         .status(gix::progress::Discard)
         .or_raise(|| message("could not initialize worktree status"))?
         .untracked_files(gix::status::UntrackedFiles::Files)
         .into_iter(Vec::<BString>::new())
         .or_raise(|| message("could not start worktree status"))?;
-    let dirty = status
-        .next()
-        .transpose()
-        .or_raise(|| message("could not obtain worktree status"))
-        .map(|item| item.is_some())?;
-    drop(status);
+    let mut entry_error = None;
+    for item in status {
+        gix::error::ensure!(!should_interrupt(), "worktree loading was cancelled");
+        match item {
+            Ok(_) => return Ok(true),
+            Err(error) if error.error().is::<gix::status::plumbing::EntryError>() => {
+                entry_error.get_or_insert(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
     gix::error::ensure!(!should_interrupt(), "worktree loading was cancelled");
-    Ok(dirty)
+    entry_error.map_or(Ok(false), Err)
 }
 
 fn relation(
@@ -2135,6 +2140,23 @@ mod tests {
             relation(&repository, &graph, &head, &[other_id, head_id])?,
             None,
             "unrelated hidden tips don't become one synthetic comparison base"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_status_entry_cannot_prove_a_worktree_clean() -> gix_error::TestResult {
+        let script = "worktree-status-entry-error.sh";
+        let root = gix_testtools::scripted_fixture_read_only(script)?;
+        assert!(
+            is_dirty(&crate::test_repository::open(root)?, || false)?,
+            "a readable change establishes dirtiness"
+        );
+        let root = gix_testtools::scripted_fixture_read_only_with_args(script, ["only-error"])?;
+        let err = is_dirty(&crate::test_repository::open(root)?, || false).expect_err("no change could be established");
+        assert!(
+            err.error().is::<gix::status::plumbing::EntryError>(),
+            "the picker preserves the failed check"
         );
         Ok(())
     }
