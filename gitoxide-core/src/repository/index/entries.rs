@@ -168,12 +168,13 @@ pub(crate) mod function {
                     })
                     .transpose()?;
 
+                let entry_is_submodule = entry.mode.is_submodule();
                 // Note that we intentionally ignore `_case` so that we act like git does, attribute matching case is determined
                 // by the repository, not the pathspec.
                 let entry_is_excluded = pathspec
-                    .pattern_matching_relative_path(
+                    .pattern_matching_index_entry(
                         entry.path(&index),
-                        Some(false),
+                        entry_is_submodule,
                         &mut |rela_path, _case, is_dir, out| {
                             let (attrs, cache) = cache.as_mut().expect("initialized for attribute pathspecs");
                             if resolved_attributes {
@@ -188,7 +189,6 @@ pub(crate) mod function {
                     )?
                     .is_none_or(|m| m.is_excluded());
 
-                let entry_is_submodule = entry.mode.is_submodule();
                 if entry_is_excluded && (!entry_is_submodule || !recurse_submodules) {
                     continue;
                 }
