@@ -172,7 +172,9 @@ fn section_header(backing: &[u8], i: &mut &[u8]) -> ParseResult<section::HeaderD
         };
     }
 
-    let whitespace = take_spaces1(&mut c)?;
+    // Git skips every whitespace byte but a line ending here, so a carriage return that is not part
+    // of one may separate the name from a quoted subsection: `[section\r"subsection"]`.
+    let whitespace = take_git_whitespace1(&mut c)?;
     let Some(rest) = c.strip_prefix(b"\"") else {
         return Err(());
     };

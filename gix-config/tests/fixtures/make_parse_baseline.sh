@@ -50,3 +50,11 @@ baseline 0 cr-before-first-header '\r[submodule "module"]\nurl = ../good\n'
 baseline 0 cr-before-key '[submodule "module"]\n\rurl = ../good\n'
 baseline 0 cr-before-comment "${module}\r# comment\n"
 baseline 128 cr-before-separator "${module}branch\r= main\n"
+# Git takes a carriage return that is not part of a line ending for whitespace between the section name and
+# a quoted subsection. A line ending there, or one before the closing bracket, is still an error.
+baseline 0 cr-before-quoted-subsection '[submodule\r"module"]\nurl = ../good\n'
+baseline 0 cr-after-space-before-quoted-subsection '[submodule \r"module"]\nurl = ../good\n'
+baseline 0 cr-before-quoted-subsection-in-crlf-file '[submodule\r"module"]\r\nurl = ../good\r\n'
+baseline 128 crlf-before-quoted-subsection '[submodule\r\n"module"]\nurl = ../good\n'
+baseline 128 cr-before-closing-bracket '[submodule "module"\r]\nurl = ../good\n'
+baseline 128 cr-before-unquoted-name '[submodule\rmodule]\nurl = ../good\n'
