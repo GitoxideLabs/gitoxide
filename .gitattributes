@@ -1,4 +1,4 @@
-**/generated-archives/*.tar* filter=lfs-disabled diff=lfs merge=lfs -text
+**/generated-archives/*.tar* -filter diff=lfs merge=lfs -text
 
 # assure line feeds don't interfere with our working copy hash
 *.sh text eol=lf
