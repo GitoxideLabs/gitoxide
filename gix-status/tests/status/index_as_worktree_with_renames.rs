@@ -744,6 +744,100 @@ fn unreadable_untracked() -> gix_error::TestResult {
 }
 
 #[test]
+fn windows_device_names_stay_untracked_with_renames() -> gix_error::TestResult {
+    use gix_filter::eol::AutoCrlf;
+
+    for auto_crlf in [AutoCrlf::Disabled, AutoCrlf::Enabled] {
+        for sorting in [None, Some(Sorting::ByPathCaseSensitive)] {
+            with_sorted_fixture(
+                "status_windows_device_names.sh",
+                "",
+                &[],
+                Some(gix_diff::Rewrites {
+                    track_empty: true,
+                    ..Default::default()
+                }),
+                Some(Default::default()),
+                Fixture::ReadOnly,
+                |index, worktree, objects, mut context, mut options| -> gix_error::TestResult {
+                    let git_status = std::fs::read_to_string(worktree.join(".git/status.baseline"))?;
+                    assert_eq!(
+                        git_status
+                            .lines()
+                            .filter_map(|line| line.strip_prefix("?? "))
+                            .collect::<Vec<_>>(),
+                        ["nested/NuL.txt", "nul", "renamed"],
+                        "Git reports the reserved names and the rename destination as untracked"
+                    );
+
+                    context
+                        .resource_cache
+                        .filter
+                        .worktree_filter
+                        .options_mut()
+                        .eol_config
+                        .auto_crlf = auto_crlf;
+                    options.sorting = sorting;
+                    // A reserved name is a valid untracked entry even for a visitor that aborts on errors.
+                    let mut visitor = EntryErrorRecorder::default();
+                    let outcome = index_as_worktree_with_renames(
+                        index,
+                        worktree,
+                        &mut visitor,
+                        FastEq,
+                        crate::index_as_worktree::SubmoduleStatusMock { dirty: false },
+                        objects,
+                        &mut gix_utils::progress::Discard,
+                        context,
+                        || false,
+                        options,
+                    )?;
+
+                    assert_eq!(
+                        outcome.rewrites.expect("rewrites enabled").num_similarity_checks,
+                        if cfg!(windows) { 0 } else { 2 },
+                        "only on Windows must scoring skip both device names"
+                    );
+                    let mut records = visitor.recorder.records.into_iter().collect::<ExnResult<Vec<_>, _>>()?;
+                    if sorting.is_none() {
+                        records.sort_by(|a, b| a.destination_rela_path().cmp(b.destination_rela_path()));
+                    }
+                    assert_eq!(
+                        records_to_expectations(&records),
+                        [
+                            Expectation::Modification {
+                                rela_path: "empty-source",
+                                status: Change::Removed.into(),
+                            },
+                            Expectation::DirwalkEntry {
+                                rela_path: "nested/NuL.txt",
+                                status: gix_dir::entry::Status::Untracked,
+                                disk_kind: Some(gix_dir::entry::Kind::File),
+                            },
+                            Expectation::DirwalkEntry {
+                                rela_path: "nul",
+                                status: gix_dir::entry::Status::Untracked,
+                                disk_kind: Some(gix_dir::entry::Kind::File),
+                            },
+                            Expectation::Rewrite {
+                                source_rela_path: "source",
+                                dest_rela_path: "renamed",
+                                dest_dirwalk_status: gix_dir::entry::Status::Untracked,
+                                similarity: None,
+                                copy: false,
+                            },
+                        ],
+                        "device paths stay untracked and the ordinary rename is detected with {auto_crlf:?}"
+                    );
+                    Ok(())
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn untracked_file_removed_after_open() -> gix_testtools::TestResult {
     untracked_file_changed_after_open("bash .git/change-untracked.sh remove")
 }

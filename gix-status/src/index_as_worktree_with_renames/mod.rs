@@ -222,6 +222,11 @@ pub(super) mod function {
                 .zip(filter);
             let rewrite_outcome: Result<_> = (|| match tracker {
                 Some((mut tracker, (mut filter, mut attrs))) => {
+                    let mut try_track = |change, location: &bstr::BStr| match change {
+                        // The tracker can reopen candidates without an ID for similarity scoring.
+                        ModificationOrDirwalkEntry::DirwalkEntry { id: None, .. } => Some(change),
+                        _ => tracker.try_push_change(change, location),
+                    };
                     let mut entries_for_sorting = options.sorting.map(|_| Vec::new());
                     let mut buf = Vec::new();
                     for event in rx {
@@ -272,7 +277,7 @@ pub(super) mod function {
                         };
                         if let Some(v) = entries_for_sorting.as_mut() {
                             v.push((change, location));
-                        } else if let Some(change) = tracker.try_push_change(change, location.as_ref())
+                        } else if let Some(change) = try_track(change, location.as_ref())
                             && visit_entry(collector, rewrite::change_to_entry(change, entries)).is_break()
                         {
                             break;
@@ -287,7 +292,7 @@ pub(super) mod function {
                         v.sort_by(|a, b| a.1.cmp(&b.1));
                         let mut remaining = Vec::new();
                         for (change, location) in v {
-                            if let Some(change) = tracker.try_push_change(change, location.as_ref()) {
+                            if let Some(change) = try_track(change, location.as_ref()) {
                                 remaining.push(rewrite::change_to_entry(change, entries));
                             }
                         }
@@ -664,7 +669,7 @@ pub(super) mod function {
             Modification(crate::index_as_worktree::Record<'index, T, U>),
             DirwalkEntry {
                 /// The blob ID of the file's filtered contents or the symlink target. The blob need not exist
-                /// in the object database. Directories have no blob ID.
+                /// in the object database. Entries without an ID bypass rewrite tracking.
                 id: Option<gix_hash::ObjectId>,
                 entry: gix_dir::Entry,
                 collapsed_directory_status: Option<gix_dir::entry::Status>,
@@ -722,7 +727,7 @@ pub(super) mod function {
             }
         }
 
-        /// Return `None` for entries that have no blob contents.
+        /// Return `None` for entries that must be reported without rewrite tracking.
         #[expect(clippy::too_many_arguments)]
         pub(super) fn calculate_worktree_id(
             object_hash: gix_hash::Kind,
@@ -738,6 +743,15 @@ pub(super) mod function {
             let Some(kind) = disk_kind else {
                 return Ok(None);
             };
+
+            // Windows can enumerate a real file but resolve its name to a DOS device on open.
+            #[cfg(windows)]
+            if rela_path
+                .split(|byte| *byte == b'/')
+                .any(|component| gix_worktree::validate::path::component_is_windows_device(component.into()))
+            {
+                return Ok(None);
+            }
 
             Ok(Some(match kind {
                 Kind::File => {
