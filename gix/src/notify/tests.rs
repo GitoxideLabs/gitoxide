@@ -3626,3 +3626,40 @@ fn metadata_only_all_worktree_maintenance_never_reads_checkout_indexes() -> Test
     }
     Ok(())
 }
+
+#[test]
+fn shallow_verification_revisits_only_new_subtrees() -> TestResult {
+    let fixture = fixture()?;
+    let root = fixture.path().canonicalize()?;
+    std::fs::create_dir_all(root.join("other/deep/ignored"))?;
+    std::fs::write(root.join(".gitignore"), "ignored/\n")?;
+    let repo = open(&root)?;
+    let index = repo.index_or_empty()?;
+    let mut inventory = inventory::worktree_directories(&repo, &index)?;
+    std::fs::create_dir_all(root.join("incoming/child"))?;
+    let changed = HashSet::from([root.join("incoming")]);
+    inventory.refresh_shallow(&repo, &index, &changed)?;
+    assert_eq!(
+        inventory.read_dir_calls, 3,
+        "the unrelated shallow branch was not visited"
+    );
+    std::fs::create_dir_all(root.join("incoming/child/late"))?;
+    std::fs::create_dir_all(root.join("incoming/ignored"))?;
+    inventory.refresh_shallow(&repo, &index, &changed)?;
+    assert_eq!(
+        inventory.read_dir_calls, 4,
+        "verification includes late children and respects ignores"
+    );
+    let full = inventory::worktree_directories(&repo, &index)?;
+    assert_eq!(
+        inventory.watches_for_backend(false),
+        full.watches_for_backend(false),
+        "local registration agrees with fresh discovery"
+    );
+    assert_eq!(
+        inventory.index_fingerprint(&index, false)?,
+        full.index_fingerprint(&index, false)?,
+        "both ignored boundaries are retained"
+    );
+    Ok(())
+}

@@ -59,7 +59,10 @@
 //! By default, [`WorktreeCoverage::ExcludeIgnoredFiles`](crate::notify::WorktreeCoverage::ExcludeIgnoredFiles)
 //! skips fully ignored directories that contain no tracked files and filters out events for ignored,
 //! untracked files. A notification for a directory or the entire worktree still requires a check
-//! of the full reported scope against the current repository state.
+//! of the full reported scope against the current repository state. When the backend can update
+//! coverage in place, the monitor installs new watches before reporting the affected paths and
+//! verifies newly covered branches on a subsequent service pass. Replacement or loss can still
+//! broaden the invalidation to the entire checkout.
 //!
 //! [`Options::additional_paths`](crate::notify::Options::additional_paths) extends monitoring to
 //! application files and specifies which caches their changes invalidate.
@@ -1806,6 +1809,7 @@ impl RepositoryMonitor {
         #[cfg(not(target_os = "macos"))]
         let _ = errors;
         let mut verify = false;
+        let mut verify_additions = false;
         if (self.options.metadata || self.worktree_enabled() && self.ignore_aware())
             && (self.metadata_dirty
                 || !self.shared_metadata && self.metadata.watcher.is_none()
@@ -1893,6 +1897,11 @@ impl RepositoryMonitor {
                     Some(_) if self.inventory_verify && !native_recursive => {
                         inventory::worktree_directories(repo, &index)?
                     }
+                    Some(mut directories) if !native_recursive && !changed_index && self.can_refresh_shallow() => {
+                        directories.repositories = std::mem::take(&mut self.nested_repositories);
+                        directories.refresh_shallow(repo, &index, &self.changed_directories)?;
+                        directories
+                    }
                     Some(mut directories) => {
                         if self.inventory_dirty || changed_index {
                             self.changed_directories.extend(directories.recheck(repo, &index)?);
@@ -1917,7 +1926,11 @@ impl RepositoryMonitor {
                 if !self.inventory_dirty && !changed_index && self.try_add_worktree_watches(&watches) {
                     statistics.added += watches.len() - self.worktree.registered.len();
                     self.worktree.registered = watches;
-                    verify = true;
+                    // Only new shallow watches have a discovery-to-installation gap.
+                    // Revisit the affected branches on the next pass, keeping other
+                    // directory inventories and their live watches intact.
+                    verify_additions = !native_recursive && !self.changed_directories.is_empty();
+                    verify |= !verify_additions;
                 } else if self.replace_watches(true, watches, now, statistics)? {
                     self.pending_worktree.merge(Changes::worktree_all());
                     verify = true;
@@ -1940,7 +1953,11 @@ impl RepositoryMonitor {
             self.index_dirty = false;
             self.inventory_dirty = false;
             self.inventory_verify = false;
-            self.changed_directories.clear();
+            if verify_additions && !verify {
+                self.maintenance = Some(now);
+            } else {
+                self.changed_directories.clear();
+            }
         }
         self.maintenance_recovered(now);
         if verify {
@@ -1950,6 +1967,23 @@ impl RepositoryMonitor {
             self.maintenance = Some(now);
         }
         Ok(())
+    }
+
+    fn can_refresh_shallow(&self) -> bool {
+        // A scoped merge needs unambiguous directory names and a registered parent
+        // for each outermost change. Rule and index changes need a broader recheck.
+        !self.inventory_dirty
+            && !self.ignore_case
+            && !self.precompose_unicode
+            && !self.changed_directories.is_empty()
+            && self.changed_directories.iter().all(|path| {
+                path.parent().is_some_and(|parent| {
+                    self.worktree.registered.contains_key(parent) && !self.nested_repositories.contains(parent)
+                }) || path
+                    .ancestors()
+                    .skip(1)
+                    .any(|parent| self.changed_directories.contains(parent))
+            })
     }
 
     fn try_add_worktree_watches(&mut self, watches: &BTreeMap<PathBuf, bool>) -> bool {
@@ -2117,11 +2151,13 @@ impl RepositoryMonitor {
                     })
                     .is_some();
                 let registered_directory = known_directory
-                    && self
-                        .worktree
-                        .registered
-                        .keys()
-                        .any(|directory| same_path(path, directory, self.ignore_case));
+                    && (self.worktree.registered.contains_key(path)
+                        || self.ignore_case
+                            && self
+                                .worktree
+                                .registered
+                                .keys()
+                                .any(|directory| same_path(path, directory, true)));
                 let directory = if event.path_kind == PathKind::Directory || known_directory {
                     Some(true)
                 } else {
