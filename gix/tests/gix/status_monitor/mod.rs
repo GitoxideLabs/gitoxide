@@ -1025,6 +1025,61 @@ fn staged_rename_tracking_can_override_repository_configuration() -> TestResult 
 }
 
 #[test]
+fn pooled_worktree_subscription_changes_refresh_status_without_recovery_backoff() -> TestResult {
+    use std::time::{Duration, Instant};
+
+    use gix::notify::{CoverageStatus, plumbing};
+
+    let fixture = gix_testtools::scripted_fixture_writable("make_notify_worktrees.sh")?;
+    let root = fixture.path().canonicalize()?.join("main");
+    let repo = open(&root)?;
+    let linked = vec![repo.git_dir().join("worktrees/linked-a")];
+    // Only the pool's synchronous registration changes should trigger a scan during this test.
+    let pool = plumbing::WatchPool::new(plumbing::Options {
+        backend: plumbing::BackendMode::Poll,
+        poll_interval: Duration::from_secs(60),
+        ..Default::default()
+    })?;
+    let mut project = repo.monitor(gix::notify::Options {
+        all_worktrees: true,
+        worktree_filter: Some(linked.clone()),
+        watch_pool: Some(pool.clone()),
+        ..Default::default()
+    })?;
+    let mut status = project.worktree_status(&repo, Options::default())?;
+    for selection in [linked.clone(), vec![], linked] {
+        project.update_subscriptions(Some(selection), vec![])?;
+        for _ in 0..3 {
+            let _guard = pool.defer_removals();
+            let out = project.service_with_status(Instant::now(), || open(&root), [&mut status]);
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+            assert!(
+                !matches!(out.coverage, CoverageStatus::Recovering { .. }),
+                "changing a sibling subscription must not delay the next edit: {:?}",
+                out.coverage
+            );
+        }
+        assert!(refresh(&mut status, &root)?.snapshot().is_clean());
+    }
+    // A project sharing the pool can change coverage without updating our subscriptions.
+    // Edits across either transition need a fresh snapshot even without a file event.
+    let mut other = pool.watcher();
+    let watch = plumbing::Watch {
+        path: fixture.path().join("bare.git"),
+        recursive: false,
+    };
+    for (subscription, contents, clean) in [(Some(watch), "changed\n", false), (None, "tracked\n", true)] {
+        other.replace(subscription)?;
+        std::fs::write(root.join("tracked/file"), contents)?;
+        let out = project.service_with_status(Instant::now(), || open(&root), [&mut status]);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert_eq!(out.changes.worktree, Some(Scope::All), "cover the registration gap");
+        assert_eq!(refresh(&mut status, &root)?.snapshot().is_clean(), clean);
+    }
+    Ok(())
+}
+
+#[test]
 fn live_subscriptions_preserve_snapshots_pending_refresh_and_failed_updates() -> TestResult {
     let fixture = fixture()?;
     let root = fixture.path();

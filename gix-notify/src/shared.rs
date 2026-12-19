@@ -17,7 +17,7 @@ type Subscribers = OwnShared<Mutable<BTreeMap<usize, Subscriber>>>;
 /// Subscribe with [`Self::watcher()`] and give each subscriber its own watch set. The pool
 /// installs the union, coalescing duplicate roots and paths already covered by a recursive
 /// root. Each subscriber has its own bounded event queue and receives raw events relevant
-/// to its paths. Replacing physical coverage can report [`Loss::Rescan`] to other subscribers.
+/// to its paths. Replacing physical coverage can report [`Loss::PoolChanged`] to other subscribers.
 /// Successful incremental subtree updates preserve every subscriber's queue.
 #[derive(Clone)]
 pub struct WatchPool {
@@ -119,7 +119,7 @@ impl WatchPool {
     /// Create one subscriber per watch set, in input order, installing their union in one update.
     ///
     /// Each nonempty set starts with [`Loss::WatchSetChanged`]. Existing subscribers can receive
-    /// [`Loss::Rescan`] if physical coverage changes. Paths follow the rules of [`Self::watcher()`].
+    /// [`Loss::PoolChanged`] if physical coverage changes. Paths follow the rules of [`Self::watcher()`].
     pub fn watchers(&self, sets: impl IntoIterator<Item = impl IntoIterator<Item = Watch>>) -> Result<Vec<Watcher>> {
         let paths = sets
             .into_iter()
@@ -495,7 +495,7 @@ fn distribute(source: &Queue, subscribers: &Subscribers, files_only: bool) {
             let mut state = lock(&subscriber.state);
             if let Some(loss) = batch.loss {
                 state.invalidate(match loss {
-                    Loss::WatchSetChanged if !subscriber.replacing => Loss::Rescan,
+                    Loss::WatchSetChanged if !subscriber.replacing => Loss::PoolChanged,
                     loss => loss,
                 });
             }
