@@ -316,10 +316,8 @@ pub mod watch {
 
     #[derive(Debug, Clone, Copy, Default, clap::ValueEnum)]
     pub enum Coverage {
-        /// Watch tracked and unignored directories, stopping at nested repositories.
+        /// Skip ignored paths unless tracked, and stop at nested repositories.
         #[default]
-        IgnoreAware,
-        /// Also suppress individual ignored, untracked files in watched directories.
         ExcludeIgnoredFiles,
         /// Include ignored paths and nested repositories.
         All,
@@ -336,11 +334,9 @@ pub mod watch {
         /// staged and unstaged status. ?? marks untracked files and .. marks paths
         /// that left the status list. A full scan prints only changes after startup.
         /// ! marks an entry whose status is unknown. Incomplete scans still report readable files.
+        /// Failed checkout refreshes retry at the interval set by `--retry-ms` until they succeed.
         /// Rapid changes can coalesce between observations. Press Ctrl-C to stop.
         Status {
-            /// Automatic retries after a failed checkout refresh. Zero waits for new changes immediately.
-            #[clap(long, default_value_t = 3)]
-            max_retries: usize,
             /// Disable the shared filesystem watch pool.
             #[clap(long)]
             no_pool: bool,
@@ -373,7 +369,7 @@ pub mod watch {
         /// Request full invalidations when an application file or directory changes; repeatable.
         #[clap(long = "additional-path", value_name = "PATH")]
         pub additional_paths: Vec<PathBuf>,
-        /// Select worktree coverage and whether to filter individual ignored files.
+        /// Select which worktree paths to observe.
         #[clap(long, value_enum, default_value_t = Coverage::default())]
         pub worktree_coverage: Coverage,
         /// Metadata quiet period in milliseconds; zero publishes immediately.
@@ -382,7 +378,8 @@ pub mod watch {
         /// Maximum metadata burst delay in milliseconds; zero publishes immediately.
         #[clap(long, default_value_t = 250)]
         pub max_latency_ms: u64,
-        /// Delay between retries for discovery, watch registration and status, in milliseconds.
+        /// Retry interval for discovery, watch registration and status, in milliseconds.
+        /// Also sets the cooldown between full scans after repeated event loss.
         #[clap(long, global = true, default_value_t = 5000, value_parser = clap::value_parser!(u64).range(1..))]
         pub retry_ms: u64,
         /// Maximum idle wait in milliseconds between notification checks. Earlier deadlines take precedence.
@@ -433,7 +430,6 @@ pub mod watch {
                     })
                     .collect(),
                 worktree_coverage: match self.worktree_coverage {
-                    Coverage::IgnoreAware => Some(gix::notify::WorktreeCoverage::IgnoreAware),
                     Coverage::ExcludeIgnoredFiles => Some(gix::notify::WorktreeCoverage::ExcludeIgnoredFiles),
                     Coverage::All => Some(gix::notify::WorktreeCoverage::All),
                     Coverage::None => None,
@@ -608,6 +604,13 @@ pub mod status {
     #[derive(Debug, clap::Parser)]
     #[command(about = "Compute repository status similar to `git status`")]
     pub struct Platform {
+        /// Refresh this worktree's status in place until Ctrl-C.
+        ///
+        /// Watches the whole worktree without writing the index. On a terminal, long
+        /// lines and lists are shortened to fit. Redirect output for complete snapshots
+        /// separated by a blank line whenever the displayed status changes.
+        #[clap(long, visible_alias = "watch", conflicts_with_all = ["ignored", "skip_ignored_directory_checks", "statistics", "pathspec"])]
+        pub monitor: bool,
         /// The way status data is displayed.
         #[clap(long, short = 'f')]
         pub format: Option<Format>,
@@ -638,7 +641,7 @@ pub mod status {
         /// Enable rename tracking between the index and the working tree, preventing the collapse of folders as well.
         #[clap(long, value_parser = ParseRenameFraction)]
         pub index_worktree_renames: Option<Option<f32>>,
-        /// The git path specifications to list attributes for, or unset to read from stdin one per line.
+        /// Limit status to these Git path specifications.
         #[clap(value_parser = CheckPathSpec)]
         pub pathspec: Vec<BString>,
     }
