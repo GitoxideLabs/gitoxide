@@ -39,7 +39,8 @@
 //!   stream's callback; a pool uses one stream for its subscribers. FSEvents already covers
 //!   subtrees without a registration for each directory. Adding or removing subscriptions
 //!   beneath retained directory roots updates the stream's filter in place, even when the
-//!   parent subscribes only to direct children.
+//!   parent subscribes only to direct children. New directory subscribers can extend that
+//!   filter without rebuilding the union of existing subscriptions.
 //! - **Linux (inotify):** share one instance and avoid walking and registering overlapping directory
 //!   trees twice. This saves entries against the per-user inotify watch limit. Incremental
 //!   updates retain watches still needed by another subscriber, including narrower registrations
@@ -493,7 +494,16 @@ impl Watcher {
         }
     }
 
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(target_os = "macos")]
+    fn try_expand_filter(&mut self, additions: &[Watch]) -> bool {
+        let WatcherBackend::Directory(Some(backend)) = &self.backend else {
+            return false;
+        };
+        let state = lock(&self.state);
+        !state.needs_restart && self.polled.is_empty() && backend.extend_filter(&mut self.desired, additions)
+    }
+
+    #[cfg(windows)]
     fn try_expand_filter(&mut self, additions: &[Watch]) -> bool {
         let mut paths = std::collections::BTreeMap::new();
         Self::extend_paths(&mut paths, self.desired.iter().chain(additions));
@@ -516,7 +526,7 @@ impl Watcher {
             backend.update(_additions, &desired)
         };
         #[cfg(target_os = "macos")]
-        let updated = backend.update_filter(&self.desired, &desired);
+        let updated = backend.update_filter(&desired);
         if !updated {
             return false;
         }
@@ -577,7 +587,7 @@ impl Watcher {
                 let WatcherBackend::Directory(Some(backend)) = &self.backend else {
                     return false;
                 };
-                if !backend.remove_subtree(&self.desired, path) {
+                if !backend.remove_subtree(path) {
                     return false;
                 }
                 self.desired.retain(|watch| !watch.path.starts_with(path));
@@ -688,7 +698,7 @@ impl Watcher {
                 #[cfg(target_os = "macos")]
                 if _pooled
                     && let WatcherBackend::Directory(Some(backend)) = &self.backend
-                    && backend.update_filter(&self.desired, &desired)
+                    && backend.update_filter(&desired)
                 {
                     self.desired = desired;
                     return Ok(());
