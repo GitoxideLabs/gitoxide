@@ -52,7 +52,7 @@
 //! - **Polling:** share the periodic tree walk and metadata snapshot for paths already covered by
 //!   another subscriber's recursive watch.
 //!
-//! A change in effective coverage can cause [`Loss::Rescan`] even if a subscriber's own watch set
+//! A change in effective coverage can cause [`Loss::PoolChanged`] even if a subscriber's own watch set
 //! did not change, and loss in the underlying watcher can affect every subscriber. Prefer standalone
 //! watchers when coverage changes need to be isolated or when you need a delivery fence on a
 //! supported platform.
@@ -292,7 +292,10 @@ pub struct Event {
 pub enum Loss {
     /// The desired watch set changed, or coverage is being re-established.
     WatchSetChanged,
-    /// The backend or shared watch pool requires a fresh scan of the watched paths.
+    /// The pool replaced physical coverage while this subscriber's watch set stayed the same.
+    /// Scan the watched paths again to cover the transition, even if the backend is healthy.
+    PoolChanged,
+    /// The backend requires a fresh scan of the watched paths.
     Rescan,
     /// The bounded event queue overflowed.
     Overflow,

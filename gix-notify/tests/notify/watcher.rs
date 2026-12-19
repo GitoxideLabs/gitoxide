@@ -120,13 +120,13 @@ fn shared_watches_route_events_without_replacing_overlapping_coverage() -> TestR
         );
         assert_eq!(
             broad.drain(Budget::default()).loss,
-            Some(Loss::Rescan),
+            Some(Loss::PoolChanged),
             "adding a disjoint root invalidates the existing subscriber's baseline"
         );
         drop(other);
         assert_eq!(
             broad.drain(Budget::default()).loss,
-            Some(Loss::Rescan),
+            Some(Loss::PoolChanged),
             "dropping a disjoint root also invalidates the existing subscriber's baseline"
         );
     }
@@ -156,7 +156,7 @@ fn batched_subscriptions_install_one_union_and_keep_independent_baselines() -> T
     assert!(!existing.is_ready(), "invalid input leaves the pool unchanged");
     let mut watchers = pool.watchers([[watch("one")], [watch("two")]])?;
     let batch = existing.drain(Budget::default());
-    assert_eq!(batch.loss, Some(Loss::Rescan));
+    assert_eq!(batch.loss, Some(Loss::PoolChanged));
     assert_eq!(batch.generation, baseline.generation + 1, "one physical change");
     assert_eq!(watchers.len(), 2);
     for watcher in &mut watchers {
@@ -186,7 +186,7 @@ fn batched_subscriptions_install_one_union_and_keep_independent_baselines() -> T
     assert!(!existing.is_ready(), "the outer batch still retains physical coverage");
     drop(removals);
     let removed = existing.drain(Budget::default());
-    assert_eq!(removed.loss, Some(Loss::Rescan));
+    assert_eq!(removed.loss, Some(Loss::PoolChanged));
     assert_eq!(removed.generation, batch.generation + 1, "one physical removal");
     Ok(())
 }

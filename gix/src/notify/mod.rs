@@ -306,7 +306,8 @@ pub struct Options {
     /// Share physical watches with other repository monitors and raw event consumers.
     ///
     /// The pool's backend policy and queue limits apply to shared registrations across this monitor,
-    /// linked checkouts and submodules.
+    /// linked checkouts and submodules. When another subscriber changes physical coverage,
+    /// the next service pass requests a fresh baseline without starting a loss cooldown.
     pub watch_pool: Option<plumbing::WatchPool>,
     /// Publish repository metadata invalidations, including the index when worktree coverage is enabled.
     ///
@@ -1383,6 +1384,12 @@ impl RepositoryMonitor {
         }
         if matches!(batch.loss, Some(Loss::BackendError | Loss::BackendStopped)) {
             domain.rebuild = true;
+            self.coverage_lost(worktree, now);
+            return;
+        }
+        // Another subscriber replaced shared coverage. Cover the gap immediately, without
+        // counting planned registration changes as repeated backend loss.
+        if batch.loss == Some(Loss::PoolChanged) {
             self.coverage_lost(worktree, now);
             return;
         }

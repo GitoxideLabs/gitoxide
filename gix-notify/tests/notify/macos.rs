@@ -184,7 +184,7 @@ fn pooled_file_watches_share_missing_names_and_keep_independent_queues() -> gix_
         recursive: false,
     };
     first.replace([watch.clone()])?;
-    assert_eq!(other.drain(Budget::default()).loss, Some(Loss::Rescan));
+    assert_eq!(other.drain(Budget::default()).loss, Some(Loss::PoolChanged));
     let baseline = first.drain(Budget::default());
     assert!(
         second

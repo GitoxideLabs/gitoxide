@@ -971,11 +971,18 @@ fn repeated_loss_recovers_at_a_fixed_deadline_without_delaying_other_streams() {
     monitor.options.retry_interval = interval;
     monitor.options.metadata_debounce = Duration::ZERO;
     let deadline = now + interval;
+    monitor.process_batch(true, batch(Some(Loss::PoolChanged), vec![]), now, &mut out);
+    assert_eq!(
+        monitor.take_changes(now),
+        Changes::worktree_all(),
+        "recheck shared coverage"
+    );
+    assert_eq!(monitor.maintenance.take(), Some(now));
     monitor.process_batch(true, batch(Some(Loss::Rescan), vec![]), now, &mut out);
     assert_eq!(
         monitor.take_changes(now),
         Changes::worktree_all(),
-        "first loss is immediate"
+        "a pool change does not consume the first immediate recovery"
     );
     assert_eq!(monitor.maintenance.take(), Some(now));
     assert_eq!(
