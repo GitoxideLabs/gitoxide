@@ -105,10 +105,11 @@
 //!
 //! Windows retains a 64 KiB read buffer per native directory registration, in addition to the
 //! bounded application queue. File watches share their parent's registration and filter sibling
-//! events. Vanished names that cannot be resolved from native aliases widen to their nearest
-//! surviving parent directory as modifications, including for file watches. Root identity checks
-//! detect moved or replaced directories before publishing their notifications and periodically
-//! while idle, using [`Options::root_check_interval`]; losing a root requires registration to be retried.
+//! events. Shallow and outer directory reads remember immediate child directory names so that
+//! removal can invalidate just that subtree. Unresolved names, including possible short aliases,
+//! widen to a parent directory modification. Identity checks run before delivery and periodically
+//! while idle using [`Options::root_check_interval`]. A retained parent read can observe a missing
+//! child and rearm it on return. Losing an outer root still requires re-registration.
 //!
 //! # Async integration (`async` feature)
 //!
@@ -458,15 +459,15 @@ impl Watcher {
     /// On success, scan the added subtrees **after** this call to establish their baseline. No
     /// [`Loss::WatchSetChanged`] is queued. Existing events and loss reports still need processing.
     /// Returns `false` without changing coverage if ordinary [replacement](Self::replace) is needed.
-    /// Currently only FSEvents can do this beneath retained roots, including for [`WatchPool`] subscribers.
+    /// Supported beneath retained native roots on macOS and Windows, including for [`WatchPool`] subscribers.
     #[must_use]
     pub fn try_add_subtrees(&mut self, additions: &[Watch]) -> bool {
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             let _ = additions;
             false
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         {
             if additions.iter().any(|watch| {
                 !watch.path.is_dir()
@@ -482,31 +483,38 @@ impl Watcher {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn try_expand_filter(&mut self, additions: &[Watch]) -> bool {
         let mut paths = std::collections::BTreeMap::new();
         Self::extend_paths(&mut paths, self.desired.iter().chain(additions));
-        self.try_update_filter(&paths)
+        self.try_update_native(Self::reduced_watches(&paths).collect(), additions)
     }
 
-    #[cfg(target_os = "macos")]
-    fn try_update_filter(&mut self, paths: &std::collections::BTreeMap<PathBuf, bool>) -> bool {
+    #[cfg(any(target_os = "macos", windows))]
+    fn try_update_native(&mut self, desired: Vec<Watch>, _additions: &[Watch]) -> bool {
         let WatcherBackend::Directory(Some(backend)) = &self.backend else {
             return false;
         };
-        if !self.polled.is_empty() {
+        // Windows commands wait for the publisher, which also takes the queue lock.
+        let state = lock(&self.state);
+        if state.needs_restart || !self.polled.is_empty() {
             return false;
         }
-        let desired: Vec<_> = Self::reduced_watches(paths).collect();
-        let state = lock(&self.state);
-        if state.needs_restart || !backend.update_filter(&self.desired, &desired) {
+        #[cfg(windows)]
+        let updated = {
+            drop(state);
+            backend.update(_additions, &desired)
+        };
+        #[cfg(target_os = "macos")]
+        let updated = backend.update_filter(&self.desired, &desired);
+        if !updated {
             return false;
         }
         self.desired = desired;
         true
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn extend_paths<'a>(
         paths: &mut std::collections::BTreeMap<PathBuf, bool>,
         watches: impl Iterator<Item = &'a Watch>,
@@ -519,31 +527,48 @@ impl Watcher {
     /// Try to remove the watch at `path` and its descendants while preserving other coverage, generation and queue.
     ///
     /// Returns `false` without changing coverage if the path is unknown or ordinary [replacement](Self::replace)
-    /// is needed. Currently only FSEvents can do this beneath a retained root, even if its watch is shallow.
+    /// is needed. Supported beneath retained native roots on macOS and Windows, including shallow parents.
     /// Other [`WatchPool`] subscribers keep their coverage. Events already in flight for removed paths may still arrive.
     #[must_use]
     pub fn try_remove_subtree(&mut self, path: &Path) -> bool {
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             let _ = path;
             false
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         {
             if let Some(subscription) = self.subscription.as_mut() {
                 return subscription.try_remove_subtree(path);
             }
-            if lock(&self.state).needs_restart {
-                return false;
+            #[cfg(windows)]
+            {
+                if !self.desired.iter().any(|watch| watch.path == path) {
+                    return false;
+                }
+                self.try_update_native(
+                    self.desired
+                        .iter()
+                        .filter(|watch| !watch.path.starts_with(path))
+                        .cloned()
+                        .collect(),
+                    &[],
+                )
             }
-            let WatcherBackend::Directory(Some(backend)) = &self.backend else {
-                return false;
-            };
-            if !backend.remove_subtree(&self.desired, path) {
-                return false;
+            #[cfg(target_os = "macos")]
+            {
+                if lock(&self.state).needs_restart {
+                    return false;
+                }
+                let WatcherBackend::Directory(Some(backend)) = &self.backend else {
+                    return false;
+                };
+                if !backend.remove_subtree(&self.desired, path) {
+                    return false;
+                }
+                self.desired.retain(|watch| !watch.path.starts_with(path));
+                true
             }
-            self.desired.retain(|watch| !watch.path.starts_with(path));
-            true
         }
     }
 
@@ -632,6 +657,10 @@ impl Watcher {
             .collect();
         let (polled, desired): (Vec<_>, Vec<_>) =
             Self::reduced_watches(paths).partition(|watch| polling_roots.contains(watch.path.as_path()));
+        #[cfg(windows)]
+        if _pooled && polled.is_empty() && desired != self.desired && self.try_update_native(desired.clone(), &[]) {
+            return Ok(());
+        }
         let (reuse_backend, registration) = {
             // A callback cannot request a restart between the reuse decision and this transition.
             #[cfg(not(test))]
