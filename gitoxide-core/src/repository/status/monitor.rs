@@ -1,0 +1,330 @@
+use std::{
+    io::{self, Write},
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use gix::{
+    Repository, Result,
+    bstr::ByteSlice,
+    error::{ResultExt, bail, unsupported},
+    notify::{Changes, RepositoryMonitor},
+    status::{UntrackedFiles, WorktreeStatusHandle, monitor::Snapshot},
+};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use super::{Options, print_ahead_behind, print_item};
+
+/// Follow one checkout without writing its index. Return the terminal's (columns, rows)
+/// from `terminal_size`, or `None` to stream full, blank-line-separated snapshots.
+pub fn monitor(
+    mut open: impl FnMut() -> Result<Repository>,
+    mut out: impl Write,
+    mut err: impl Write,
+    options: Options,
+    terminal_size: impl Fn() -> Option<(usize, usize)>,
+    should_interrupt: impl Fn() -> bool + Sync,
+) -> Result<()> {
+    options.validate_format()?;
+    if options.ignored.is_some() || options.skip_ignored_directory_checks || options.statistics {
+        bail!(unsupported(
+            "Monitored status does not support ignored files or scan statistics"
+        ));
+    }
+    let mut project = open()?.monitor(Default::default())?;
+    if project.layout().worktree.is_none() {
+        bail!(unsupported("Monitored status requires a working tree"));
+    }
+
+    let mut checkout = Checkout::default();
+    let mut view = View::default();
+    while !should_interrupt() {
+        let outcome = project.service_with_status(Instant::now(), &mut open, checkout.handle.iter_mut());
+        if outcome.primary.is_some() || checkout.handle.as_ref().is_some_and(WorktreeStatusHandle::is_closed) {
+            checkout = Checkout::default();
+        }
+        for error in outcome.errors {
+            view.clear(&mut out).or_error()?;
+            writeln!(err, "watch: {error:#}").or_error()?;
+        }
+
+        let now = Instant::now();
+        let mut next = None;
+        if project.is_primary_missing() {
+            next = Some("Waiting for the Git directory to return\n".to_owned());
+        } else if checkout.due(now) {
+            let result = open()
+                .and_then(|repo| checkout.refresh(&project, &repo, &options, &outcome.changes, &should_interrupt));
+            if should_interrupt() {
+                break;
+            }
+            match result {
+                Ok(body) => {
+                    checkout.retry_at = None;
+                    next = body;
+                }
+                Err(error) => {
+                    // Opening and formatting can fail outside the handle's own retry schedule.
+                    checkout.retry_at = Some(
+                        checkout
+                            .handle
+                            .as_ref()
+                            .and_then(WorktreeStatusHandle::refresh_failure)
+                            .map(|failure| failure.retry_at)
+                            .filter(|at| *at > now)
+                            .unwrap_or_else(|| Instant::now() + project.options().retry_interval),
+                    );
+                    view.clear(&mut out).or_error()?;
+                    writeln!(err, "status: {error:#}").or_error()?;
+                    next = Some("Status unavailable, retrying…\n".to_owned());
+                }
+            }
+        }
+        view.update(&mut out, next, terminal_size()).or_error()?;
+
+        let now = Instant::now();
+        let wait = project
+            .next_timeout_with_status(now, checkout.handle.iter())
+            .into_iter()
+            .chain(
+                checkout
+                    .retry_at
+                    .map(|at| at.saturating_duration_since(now))
+                    .or_else(|| checkout.handle.as_ref()?.next_timeout(now)),
+            )
+            .fold(project.options().poll_interval, Duration::min);
+        if !should_interrupt() {
+            std::thread::sleep(wait);
+        }
+    }
+    // Leave the last snapshot in scrollback, with the cursor ready for the shell.
+    if view.size.is_some() {
+        out.write_all(b"\r\x1b[2K").or_error()?;
+        out.flush().or_error()?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Checkout {
+    handle: Option<WorktreeStatusHandle>,
+    retry_at: Option<Instant>,
+    header: Vec<u8>,
+}
+
+impl Checkout {
+    fn due(&self, now: Instant) -> bool {
+        if let Some(at) = self.retry_at {
+            return now >= at;
+        }
+        self.handle.as_ref().is_none_or(|handle| handle.refresh_due(now))
+    }
+
+    fn refresh(
+        &mut self,
+        project: &RepositoryMonitor,
+        repo: &Repository,
+        options: &Options,
+        changes: &Changes,
+        should_interrupt: impl Fn() -> bool + Sync,
+    ) -> Result<Option<String>> {
+        let settings = options.monitor_options(repo);
+        let handle = match &mut self.handle {
+            None => self.handle.insert(project.worktree_status(repo, settings)?),
+            Some(handle) => {
+                handle.set_options(settings);
+                handle
+            }
+        };
+        let previous = handle.snapshot();
+        let was_complete = previous.is_some_and(Snapshot::is_complete);
+        // Avoid walking history on each edit. Upstream refs can change independently of HEAD.
+        let update_header = options.ahead_behind
+            && (previous.is_none()
+                || self.retry_at.is_some()
+                || changes.references
+                || changes.configuration
+                || changes.layout);
+        let refresh = handle.refresh(repo, should_interrupt)?;
+        if update_header {
+            self.header.clear();
+            print_ahead_behind(repo, &mut self.header)?;
+        }
+        // Entry errors aren't part of the item delta.
+        if !update_header
+            && self.retry_at.is_none()
+            && was_complete
+            && refresh.snapshot().is_complete()
+            && !refresh.changed()
+        {
+            return Ok(None);
+        }
+        render(repo, refresh.snapshot(), &self.header).map(Some)
+    }
+}
+
+impl Options {
+    fn monitor_options(&self, repo: &Repository) -> gix::status::monitor::Options {
+        let mut untracked_files = self.untracked.unwrap_or_else(|| {
+            // The status platform validates this setting during collection, including in strict mode.
+            use gix::config::tree::Status;
+            repo.config_snapshot()
+                .string(Status::SHOW_UNTRACKED_FILES)
+                .and_then(|value| Status::SHOW_UNTRACKED_FILES.try_into_show_untracked_files(value).ok())
+                .unwrap_or_default()
+        });
+        if self.index_worktree_renames.is_some() && untracked_files == UntrackedFiles::Collapsed {
+            untracked_files = UntrackedFiles::Files;
+        }
+        gix::status::monitor::Options {
+            untracked_files,
+            submodules: self.submodules(),
+            worktree_rewrites: self.rewrites(),
+            thread_limit: self.thread_limit,
+            ..Default::default()
+        }
+    }
+}
+
+fn render(repo: &Repository, snapshot: &Snapshot, header: &[u8]) -> Result<String> {
+    let mut out = header.to_vec();
+    let mut quote_buf = Vec::new();
+    let prefix = repo.prefix()?.unwrap_or(Path::new(""));
+    for item in snapshot.iter().flatten() {
+        print_item(&mut out, prefix, item, Some(&mut quote_buf))?;
+    }
+    for error in snapshot.entry_errors() {
+        let warning = format!("{}: {}", error.error(), error.probable_cause());
+        writeln!(
+            out,
+            "  ! {}",
+            gix::quote::for_display(warning.as_bytes().as_bstr(), &mut quote_buf)
+        )
+        .or_error()?;
+    }
+    if snapshot.is_clean() {
+        writeln!(out, "Working tree clean").or_error()?;
+    }
+    String::from_utf8(out).or_error()
+}
+
+#[derive(Default)]
+struct View {
+    body: String,
+    size: Option<(usize, usize)>,
+    rows: usize,
+}
+
+impl View {
+    fn clear(&mut self, out: &mut dyn Write) -> io::Result<()> {
+        if self.size.take().is_some() {
+            // The cursor rests on the footer. Erase only our rows, even when the list shrinks.
+            write!(out, "\r\x1b[2K{}", "\x1b[A\x1b[2K".repeat(self.rows))?;
+            self.rows = 0;
+            out.flush()?;
+        }
+        Ok(())
+    }
+
+    fn update(&mut self, out: &mut dyn Write, next: Option<String>, size: Option<(usize, usize)>) -> io::Result<()> {
+        let changed = next.as_ref().is_some_and(|body| *body != self.body);
+        if !changed && self.size == size {
+            return Ok(());
+        }
+        let first = self.body.is_empty();
+        if let Some(body) = next {
+            self.body = body;
+        }
+        let mut frame = Vec::new();
+        self.clear(&mut frame)?;
+        self.size = size;
+        if let Some((width, height)) = size {
+            let mut lines = self.body.lines();
+            for line in lines.by_ref().take(height.saturating_sub(1)) {
+                writeln!(frame, "{}", fit(line, width))?;
+                self.rows += 1;
+            }
+            let hidden = lines.count();
+            let mut footer = String::new();
+            if hidden != 0 {
+                footer = format!("+{hidden} more · ");
+            }
+            footer.push_str("Watching · Ctrl-C to stop");
+            write!(frame, "{}", fit(&footer, width))?;
+        } else {
+            if !first {
+                writeln!(frame)?;
+            }
+            frame.extend_from_slice(self.body.as_bytes());
+        }
+        out.write_all(&frame)?;
+        out.flush()
+    }
+}
+
+// Avoid wrapping into a row we can't account for on the next redraw.
+fn fit(line: &str, width: usize) -> std::borrow::Cow<'_, str> {
+    if line.width() < width {
+        return line.into();
+    }
+    if width < 2 {
+        return "".into();
+    }
+    let mut remaining = width - 2;
+    for (idx, ch) in line.char_indices() {
+        let Some(rest) = remaining.checked_sub(ch.width().unwrap_or(0)) else {
+            return format!("{}…", &line[..idx]).into();
+        };
+        remaining = rest;
+    }
+    line.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::View;
+
+    #[test]
+    fn repaint_erases_only_the_previous_rows_and_footer() -> gix::error::TestResult {
+        let mut view = View::default();
+        let mut out = Vec::new();
+        let size = Some((80, 3));
+        let body = "  ? first
+  ? second
+  ? third
+";
+        view.update(&mut out, Some(body.into()), size)?;
+        assert_eq!(
+            String::from_utf8(std::mem::take(&mut out))?,
+            "  ? first
+  ? second
++1 more · Watching · Ctrl-C to stop",
+            "the footer reserves one row and reports omitted paths"
+        );
+        view.update(&mut out, Some(body.into()), size)?;
+        assert!(out.is_empty(), "an unchanged display doesn't repaint");
+        view.update(&mut out, Some("Working tree clean\n".into()), size)?;
+        assert_eq!(
+            String::from_utf8(out)?,
+            "\r\x1b[2K\x1b[A\x1b[2K\x1b[A\x1b[2KWorking tree clean
+Watching · Ctrl-C to stop",
+            "shrinking the list leaves no stale lines and preserves earlier terminal output"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resize_refits_the_last_snapshot_without_a_refresh() -> gix::error::TestResult {
+        let mut view = View::default();
+        let mut out = Vec::new();
+        view.update(&mut out, Some("  ? 界界界\n".into()), Some((9, 5)))?;
+        assert!(out.starts_with("  ? 界…\n".as_bytes()), "wide characters don't wrap");
+        out.clear();
+        view.update(&mut out, None, Some((80, 5)))?;
+        assert!(
+            String::from_utf8(out)?.contains("  ? 界界界\n"),
+            "the complete path is retained"
+        );
+        Ok(())
+    }
+}

@@ -185,6 +185,7 @@ mod tests {
 
     fn layout(name: &str) -> Layout {
         Layout {
+            registration: None,
             git_dir: name.into(),
             common_dir: "common".into(),
             worktree: Some(name.into()),
