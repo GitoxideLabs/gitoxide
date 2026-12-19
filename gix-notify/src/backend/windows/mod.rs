@@ -115,7 +115,7 @@ impl Backend {
         self.configure(watches, Change::Replace).map(|_| ())
     }
 
-    pub(crate) fn update(&self, watches: &[Watch]) -> bool {
+    pub(crate) fn update_filter(&self, watches: &[Watch]) -> bool {
         self.configure(watches, Change::Update).unwrap_or(false)
     }
 
@@ -366,9 +366,6 @@ impl Streams {
             if directory.recursive || root == path {
                 continue;
             }
-            if !path.is_dir() || !path.canonicalize().is_ok_and(|canonical| canonical == *path) {
-                return false;
-            }
             if watch.recursive {
                 for (child, read) in self
                     .directories
@@ -453,9 +450,6 @@ impl Streams {
                 self.verify(sender);
                 return false;
             }
-            if !path.is_dir() || !path.canonicalize().is_ok_and(|canonical| canonical == *path) {
-                return false;
-            }
             if parent.recursive {
                 invalidated.push(directory_event(path.clone(), EventKind::Modify));
             }
@@ -472,6 +466,12 @@ impl Streams {
         invalidated: Vec<Event>,
         sender: &queue::Sender,
     ) -> bool {
+        if added
+            .iter()
+            .any(|watch| !watch.path.is_dir() || !watch.path.canonicalize().is_ok_and(|path| path == watch.path))
+        {
+            return false;
+        }
         // Arm every addition before committing any removal. A failed attempt cancels
         // only speculative reads and leaves the original registrations and queue intact.
         let mut armed = Vec::new();

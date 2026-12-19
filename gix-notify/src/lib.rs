@@ -551,13 +551,8 @@ impl Watcher {
             return false;
         }
         #[cfg(windows)]
-        let updated = {
-            drop(state);
-            backend.update(&desired)
-        };
-        #[cfg(target_os = "macos")]
-        let updated = backend.update_filter(&desired);
-        if !updated {
+        drop(state);
+        if !backend.update_filter(&desired) {
             return false;
         }
         self.desired = desired;

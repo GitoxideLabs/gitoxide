@@ -79,7 +79,7 @@ fn new_pooled_subscribers_preserve_queued_events_and_cover_new_directories() -> 
     std::fs::write(&queued, "before registration")?;
     wait_until_ready(&parent, Instant::now() + Duration::from_secs(5));
 
-    let mut subscribers = pool.watchers([[watch(&child, true)], [watch(&sibling, false)]])?;
+    let mut subscribers = pool.watchers([[watch(&child, true)], [watch(&sibling, false)], [watch(&nested, true)]])?;
     let baseline = |watcher: &mut Watcher| {
         let batch = watcher.drain(Budget::default());
         assert_eq!(
@@ -91,6 +91,7 @@ fn new_pooled_subscribers_preserve_queued_events_and_cover_new_directories() -> 
     };
     let broad = baseline(&mut subscribers[0]);
     let narrow = baseline(&mut subscribers[1]);
+    let covered = baseline(&mut subscribers[2]);
     let batch = parent.drain(Budget::default());
     assert_eq!(batch.generation, generation);
     assert_eq!(batch.loss, None);
@@ -109,6 +110,8 @@ fn new_pooled_subscribers_preserve_queued_events_and_cover_new_directories() -> 
     assert!(!paths.contains(&other), "the recursive subscriber excludes its sibling");
     let paths = wait_for_paths(&mut subscribers[1], &other, narrow, deadline)?;
     assert!(!paths.contains(&inside), "the sibling has its own queue");
+    let paths = wait_for_paths(&mut subscribers[2], &inside, covered, deadline)?;
+    assert!(!paths.contains(&other), "a subsumed subscriber keeps its own scope");
     Ok(())
 }
 

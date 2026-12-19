@@ -169,16 +169,29 @@ fn nested_subscribers_extend_the_filter_without_replacing_the_union() -> TestRes
     // Even a redundant subscriber would reach the reuse check if the pool rebuilt the union.
     AFTER_REUSE_UNLOCK.set(Some(Box::new(|| {})));
     let mut redundant = pool.watcher();
-    redundant.replace([Watch {
+    let covered_watch = Watch {
         path: nested,
         recursive: false,
-    }])?;
+    };
+    redundant.replace([covered_watch.clone()])?;
     assert!(
         AFTER_REUSE_UNLOCK.take().is_some(),
         "a covered addition skips replacement"
     );
     assert_eq!(redundant.drain(Budget::default()).loss, Some(Loss::WatchSetChanged));
     assert_eq!(parent.drain(Budget::default()).generation, generation);
+
+    // The pending drop must be reconciled even if the new registration is
+    // already covered by the same recursive read.
+    let _batch = pool.defer_removals();
+    drop(redundant);
+    AFTER_REUSE_UNLOCK.set(Some(Box::new(|| {})));
+    let mut replacement = pool.watcher();
+    replacement.replace([covered_watch])?;
+    assert!(
+        AFTER_REUSE_UNLOCK.take().is_none(),
+        "a pending removal requires recomputing the union"
+    );
     Ok(())
 }
 
