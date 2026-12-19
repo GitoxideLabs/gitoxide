@@ -209,7 +209,7 @@ fn unsupported_subtree_updates_leave_registration_and_queues_intact() -> TestRes
     fs::create_dir(&added.path)?;
     for options in [
         polling_options(),
-        #[cfg(not(any(target_os = "macos", windows)))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         Options::default(),
     ] {
         let pool = WatchPool::new(options)?;

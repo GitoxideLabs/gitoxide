@@ -217,3 +217,75 @@ fn unknown_descriptors_and_removed_watches_invalidate_coverage() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn a_failed_expansion_rolls_back_even_after_installation_started() -> TestResult {
+    let (directory, mut stream, state) = setup()?;
+    let root = directory.path().canonicalize()?;
+    let child = root.join("child");
+    std::fs::create_dir(&child)?;
+    let shallow = |path: PathBuf| Watch { path, recursive: false };
+    stream = Stream::new(&[shallow(root.clone())], stream.sender.clone())?;
+    let original = stream.paths.clone();
+    assert!(
+        !stream.update(None, &[shallow(child.clone()), shallow(root.join("vanished"))]),
+        "an entry disappeared after the caller validated it"
+    );
+    assert_eq!(
+        stream.paths, original,
+        "the unsuccessful expansion left no native mapping"
+    );
+    assert_eq!(stream.roots, stream.logical, "both filters were rolled back");
+    assert!(
+        stream.update(None, &[shallow(child.clone())]),
+        "the subtree can be retried"
+    );
+    let retired = stream.paths[&child].clone();
+    assert!(stream.update(Some(&child), &[]), "the nested watch can be removed");
+    assert!(
+        stream.update(None, &[shallow(child)]),
+        "reinstall before draining the native queue"
+    );
+    let stale = |name, mask| inotify::Event {
+        wd: retired.clone(),
+        mask,
+        cookie: 0,
+        name,
+    };
+    stream.publish_batch(
+        [
+            stale(None, EventMask::IGNORED),
+            stale(Some(OsStr::new("stale")), EventMask::MODIFY),
+            event(&stream, Some("sibling"), EventMask::MODIFY),
+        ],
+        None,
+    );
+    let batch = lock(&state).drain(Budget::default());
+    assert_eq!(batch.generation, 0, "retirement does not break continuity");
+    assert_eq!(batch.events.len(), 1, "even a write racing IN_IGNORED is discarded");
+    assert_eq!(
+        batch.events[0].paths,
+        [root.join("sibling")],
+        "retained events still route"
+    );
+    Ok(())
+}
+
+#[test]
+fn descriptor_reuse_requires_a_new_stream() -> TestResult {
+    let (directory, mut stream, state) = setup()?;
+    let child = directory.path().join("child");
+    std::fs::create_dir(&child)?;
+    // Simulate wraparound by making the next ID one that was previously allocated.
+    stream.last_descriptor = i32::MAX;
+    assert!(
+        stream.add_tree(&child, false).is_err(),
+        "reuse must not assign a stale event a new path"
+    );
+    assert_eq!(
+        lock(&state).drain(Budget::default()).loss,
+        Some(Loss::Rescan),
+        "ambiguity latches coverage loss"
+    );
+    Ok(())
+}
