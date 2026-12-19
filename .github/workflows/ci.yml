@@ -77,7 +77,7 @@ jobs:
       QA_JOB: ${{ matrix.id }}
       # Main provides reusable indexes; PR cache misses run ordinary QA without collecting throwaway data.
       # ARMv7 only runs in exhaustive plans, which never prune tests.
-      GIX_QA_COVERAGE: ${{ matrix.platform != 'linux-arm' && vars.QA_COVERAGE != 'off' && (contains(matrix.tasks, 'native-tests') || contains(matrix.tasks, 'isolated-tests') || contains(matrix.tasks, 'feature-tests')) && (github.event_name == 'pull_request' && (vars.QA_COVERAGE == 'shadow' && 'shadow' || 'prune') || github.ref == 'refs/heads/main' && 'collect') || 'off' }}
+      GIX_QA_COVERAGE: ${{ matrix.platform != 'linux-arm' && vars.QA_COVERAGE != 'off' && (contains(matrix.tasks, 'native-tests') || contains(matrix.tasks, 'isolated-tests') || startsWith(matrix.id, 'feature-tests@')) && (github.event_name == 'pull_request' && (vars.QA_COVERAGE == 'shadow' && 'shadow' || 'prune') || github.ref == 'refs/heads/main' && 'collect') || 'off' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

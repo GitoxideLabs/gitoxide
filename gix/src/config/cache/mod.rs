@@ -21,7 +21,11 @@ pub(crate) use util::interpolate_context;
 #[cfg(feature = "notify")]
 impl crate::Repository {
     /// Return resolved configuration and pattern dependencies without requiring their files to exist.
-    pub(crate) fn notification_dependencies(&self, attributes: bool) -> crate::Result<Vec<crate::notify::Dependency>> {
+    /// Include attribute-file dependencies only when `attributes` is `true`.
+    pub(crate) fn collect_notification_dependencies(
+        &self,
+        attributes: bool,
+    ) -> crate::Result<Vec<crate::notify::Dependency>> {
         use crate::notify::{Dependency, DependencyKind};
 
         let mut dependencies: Vec<_> = self
@@ -33,6 +37,18 @@ impl crate::Repository {
                 kind: DependencyKind::Configuration,
             })
             .collect();
+        // Even an inactive `onbranch:` condition can become active when `HEAD` changes.
+        if self.options.permissions.config.includes
+            && let Some(sections) = self.config.resolved.sections_by_name("includeIf")
+            && sections
+                .filter_map(|section| section.header().subsection_name())
+                .any(|condition| condition.starts_with(b"onbranch:"))
+        {
+            dependencies.push(Dependency {
+                path: self.git_dir().join("HEAD"),
+                kind: DependencyKind::Configuration,
+            });
+        }
         dependencies.push(Dependency {
             path: self.common_dir().join("info/exclude"),
             kind: DependencyKind::Ignore,

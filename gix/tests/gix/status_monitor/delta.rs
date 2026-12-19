@@ -1,0 +1,357 @@
+use std::{collections::BTreeMap, path::Path};
+
+use gix::{
+    notify::{Changes, Scope},
+    status::{
+        Item, WorktreeStatusHandle,
+        index_worktree::Item as WorktreeItem,
+        monitor::{Change, ItemKey, Refresh},
+    },
+};
+use gix_error::TestResult;
+
+use super::{cached_items, snapshot_items};
+
+macro_rules! has_change {
+    ($update:expr, $pattern:pat $(if $guard:expr)? $(,)?) => {
+        ($update)
+            .changes()
+            .any(|change| matches!(change, $pattern $(if $guard)?))
+    };
+}
+
+fn fixture_rw() -> TestResult<gix_testtools::tempfile::TempDir> {
+    Ok(gix_testtools::scripted_fixture_writable(
+        "make_status_monitor_index.sh",
+    )?)
+}
+
+fn open(root: &Path) -> gix::Result<gix::Repository> {
+    gix::open_opts(root, gix::open::Options::isolated())
+}
+
+fn refresh(monitor: &mut WorktreeStatusHandle, root: &Path) -> TestResult<Refresh> {
+    Ok(monitor.refresh(&open(root)?, || false)?)
+}
+
+fn git(root: &Path, args: &[&str]) -> TestResult {
+    let output = gix_testtools::git_command(root).args(args).output()?;
+    assert!(
+        output.status.success(),
+        "Git changes the disposable delta fixture with {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+fn scope(paths: &[&str]) -> Option<Scope> {
+    Changes::worktree_paths(paths.iter().copied()).worktree
+}
+
+/// Checks that applying [`Refresh::changes()`] from `update` to `previous` reproduces the new
+/// [`snapshot`](Refresh::snapshot) exactly, including index metadata. Pass an empty slice for
+/// `previous` on the first refresh.
+///
+/// A path can have multiple status items, so each is identified by its [`ItemKey`].
+/// Deletions and replacements must match the old items exactly, and new items must not overwrite
+/// any item that remains after those removals.
+fn assert_delta_reconstructs(previous: &[Item], update: &Refresh) {
+    let mut items: BTreeMap<_, _> = previous
+        .iter()
+        .map(|item| (ItemKey::from(item), item.clone()))
+        .collect();
+    assert_eq!(
+        items.len(),
+        previous.len(),
+        "the fixture has one status item per side, path and origin"
+    );
+    for change in update.changes() {
+        let previous = match change {
+            Change::Deletion(previous) | Change::Modification { previous, .. } => previous,
+            Change::Addition(_) => continue,
+        };
+        let removed = items
+            .remove(&ItemKey::from(previous))
+            .expect("delta removals identify an existing previous item");
+        assert_eq!(
+            &removed, previous,
+            "delta previous values preserve exact owned item metadata"
+        );
+    }
+    for change in update.changes() {
+        let current = match change {
+            Change::Addition(current) | Change::Modification { current, .. } => current,
+            Change::Deletion(_) => continue,
+        };
+        assert!(
+            items.insert(ItemKey::from(current), current.clone()).is_none(),
+            "delta additions identify vacant side, path and origin keys after all removals"
+        );
+    }
+    let reconstructed: Vec<_> = items.into_values().collect();
+    assert_eq!(
+        snapshot_items(update.snapshot()),
+        reconstructed,
+        "applying the delta reconstructs the complete snapshot including index metadata"
+    );
+}
+
+#[test]
+fn initial_snapshot_reports_every_owned_item_as_an_addition() -> TestResult {
+    let fixture = fixture_rw()?;
+    let root = fixture.path();
+    std::fs::write(root.join("tracked"), "changed\n")?;
+    std::fs::write(root.join("untracked"), "new\n")?;
+    let (_project, mut monitor) = super::monitor(root)?;
+    let update = refresh(&mut monitor, root)?;
+    assert!(update.changed(), "the first snapshot introduces status items");
+    assert_eq!(
+        update.changes().count(),
+        2,
+        "the modified and untracked paths are both introduced"
+    );
+    assert!(
+        update.changes().all(|change| matches!(change, Change::Addition(_))),
+        "there are no previous values before the initial snapshot"
+    );
+    assert_delta_reconstructs(&[], &update);
+    Ok(())
+}
+
+#[test]
+fn one_refresh_reports_additions_deletions_and_modifications() -> TestResult {
+    let fixture = fixture_rw()?;
+    let root = fixture.path();
+    std::fs::write(root.join("tracked"), "changed\n")?;
+    std::fs::write(root.join("gone"), "untracked\n")?;
+    let (_project, mut monitor) = super::monitor(root)?;
+    refresh(&mut monitor, root)?;
+    let previous = cached_items(&monitor);
+
+    std::fs::remove_file(root.join("tracked"))?;
+    std::fs::remove_file(root.join("gone"))?;
+    std::fs::write(root.join("new"), "untracked\n")?;
+    monitor.invalidate_changes(&Changes {
+        worktree: scope(&["gone", "new", "tracked"]),
+        ..Default::default()
+    });
+    let update = refresh(&mut monitor, root)?;
+    assert_eq!(
+        update.changes().count(),
+        3,
+        "all three observed status transitions appear in this round"
+    );
+    assert!(
+        has_change!(update, Change::Addition(item) if item.location() == "new"),
+        "the newly untracked file adds a status item"
+    );
+    assert!(
+        has_change!(update, Change::Deletion(item) if item.location() == "gone"),
+        "removing an untracked file deletes its previous status item"
+    );
+    assert!(
+        has_change!(
+            update,
+            Change::Modification { previous, current }
+                if previous.location() == "tracked" && current.location() == "tracked"
+        ),
+        "the tracked path changes from modified to removed within the same status side"
+    );
+    assert_delta_reconstructs(&previous, &update);
+    Ok(())
+}
+
+#[test]
+fn staging_a_path_deletes_the_worktree_item_and_adds_the_staged_item() -> TestResult {
+    let fixture = fixture_rw()?;
+    let root = fixture.path();
+    std::fs::write(root.join("tracked"), "changed\n")?;
+    let (_project, mut monitor) = super::monitor(root)?;
+    refresh(&mut monitor, root)?;
+    let previous = cached_items(&monitor);
+
+    git(root, &["add", "tracked"])?;
+    monitor.invalidate_changes(&Changes {
+        index: true,
+        ..Default::default()
+    });
+    let update = refresh(&mut monitor, root)?;
+    assert_eq!(
+        update.changes().count(),
+        2,
+        "staged and worktree entries have independent keys"
+    );
+    assert!(
+        has_change!(update, Change::Deletion(Item::IndexWorktree(_))),
+        "staging deletes the previous worktree status item"
+    );
+    assert!(
+        has_change!(update, Change::Addition(Item::TreeIndex(_))),
+        "staging adds a separate HEAD-to-index status item"
+    );
+    assert_delta_reconstructs(&previous, &update);
+    Ok(())
+}
+
+#[test]
+fn file_directory_transitions_preserve_both_worktree_items_at_the_same_path() -> TestResult {
+    let fixture = fixture_rw()?;
+    let root = fixture.path();
+    std::fs::write(root.join("tracked"), "changed\n")?;
+    let (_project, mut monitor) = super::monitor(root)?;
+    refresh(&mut monitor, root)?;
+    let previous = cached_items(&monitor);
+
+    std::fs::remove_file(root.join("tracked"))?;
+    std::fs::create_dir(root.join("tracked"))?;
+    std::fs::write(root.join("tracked/child"), "untracked\n")?;
+    monitor.invalidate_changes(&Changes {
+        worktree: scope(&["tracked"]),
+        ..Default::default()
+    });
+    let update = refresh(&mut monitor, root)?;
+    let snapshot = cached_items(&monitor);
+    assert_eq!(
+        snapshot.len(),
+        2,
+        "the removed tracked file and collapsed untracked directory occupy the same path"
+    );
+    assert!(
+        snapshot.iter().all(|item| item.location() == "tracked"),
+        "the two distinct worktree origins share their complete path"
+    );
+    assert!(
+        matches!(
+            update.changes().collect::<Vec<_>>().as_slice(),
+            [
+                Change::Modification {
+                    previous: Item::IndexWorktree(WorktreeItem::Modification { .. }),
+                    current: Item::IndexWorktree(WorktreeItem::Modification { .. }),
+                },
+                Change::Addition(Item::IndexWorktree(WorktreeItem::DirectoryContents { .. })),
+            ]
+        ),
+        "the tracked origin changes classification while the directory origin is introduced"
+    );
+    assert_delta_reconstructs(&previous, &update);
+    let previous = snapshot;
+
+    std::fs::remove_dir_all(root.join("tracked"))?;
+    std::fs::write(root.join("tracked"), "changed again\n")?;
+    monitor.invalidate_changes(&Changes {
+        worktree: scope(&["tracked"]),
+        ..Default::default()
+    });
+    let update = refresh(&mut monitor, root)?;
+    assert!(
+        matches!(
+            update.changes().collect::<Vec<_>>().as_slice(),
+            [
+                Change::Modification {
+                    previous: Item::IndexWorktree(WorktreeItem::Modification { .. }),
+                    current: Item::IndexWorktree(WorktreeItem::Modification { .. }),
+                },
+                Change::Deletion(Item::IndexWorktree(WorktreeItem::DirectoryContents { .. })),
+            ]
+        ),
+        "restoring a file deletes only the directory origin and updates the tracked origin"
+    );
+    assert_eq!(
+        monitor.snapshot().expect("the restored file snapshot exists").len(),
+        1,
+        "only the modified tracked file remains after restoring the file"
+    );
+    assert_delta_reconstructs(&previous, &update);
+    Ok(())
+}
+
+#[test]
+fn stat_metadata_changes_report_exact_previous_and_current_items() -> TestResult {
+    let fixture = fixture_rw()?;
+    let root = fixture.path();
+    std::fs::write(root.join("tracked"), "changed\n")?;
+    let (_project, mut monitor) = super::monitor(root)?;
+    refresh(&mut monitor, root)?;
+    let previous = cached_items(&monitor);
+
+    let repo = open(root)?;
+    let mut index = repo.open_index()?;
+    index
+        .entry_mut_by_path_and_stage("tracked".into(), gix::index::entry::Stage::Unconflicted)
+        .expect("the fixture tracks this path")
+        .stat
+        .ctime
+        .secs ^= 1;
+    index.write(Default::default(), repo.refs.shared_repository_permissions)?;
+    monitor.invalidate_changes(&Changes {
+        index: true,
+        ..Default::default()
+    });
+    let update = refresh(&mut monitor, root)?;
+    assert!(
+        !update.coverage().staged(),
+        "stat-only changes do not refresh staged contents"
+    );
+    assert!(update.changed(), "owned entry metadata is part of the exact snapshot");
+    assert!(
+        matches!(
+            update.changes().collect::<Vec<_>>().as_slice(),
+            [Change::Modification {
+                previous: Item::IndexWorktree(WorktreeItem::Modification { entry: before, .. }),
+                current: Item::IndexWorktree(WorktreeItem::Modification { entry: after, .. }),
+            }] if before.stat != after.stat
+        ),
+        "the modification retains both distinct entry-stat values"
+    );
+    assert_delta_reconstructs(&previous, &update);
+    Ok(())
+}
+
+#[test]
+fn clean_idle_refresh_has_no_delta() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only("make_status_monitor_index.sh")?;
+    let root = fixture.as_path();
+    let (_project, mut monitor) = super::monitor(root)?;
+    refresh(&mut monitor, root)?;
+    let previous = cached_items(&monitor);
+
+    let update = refresh(&mut monitor, root)?;
+    assert!(
+        !update.changed() && !update.coverage().staged() && update.coverage().unstaged().is_none(),
+        "an idle refresh has no coverage, changed flag, or delta"
+    );
+    assert_delta_reconstructs(&previous, &update);
+    Ok(())
+}
+
+#[test]
+fn repeated_modified_classifications_keep_coverage_without_an_item_delta() -> TestResult {
+    let fixture = fixture_rw()?;
+    let root = fixture.path();
+    std::fs::write(root.join("tracked"), "change one\n")?;
+    let (_project, mut monitor) = super::monitor(root)?;
+    refresh(&mut monitor, root)?;
+    let previous = cached_items(&monitor);
+
+    std::fs::write(root.join("tracked"), "change two\n")?;
+    monitor.invalidate_changes(&Changes {
+        worktree: scope(&["tracked"]),
+        ..Default::default()
+    });
+    let update = refresh(&mut monitor, root)?;
+    assert!(
+        !update.changed(),
+        "same-sized content edits can leave owned status items equal"
+    );
+    assert!(
+        update.changes().next().is_none(),
+        "equal status items do not produce an exact item delta"
+    );
+    assert_eq!(
+        update.coverage().unstaged().cloned(),
+        scope(&["tracked"]),
+        "content-derived caches still receive refresh coverage"
+    );
+    assert_delta_reconstructs(&previous, &update);
+    Ok(())
+}

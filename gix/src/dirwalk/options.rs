@@ -1,4 +1,4 @@
-use gix_dir::walk::{EmissionMode, ForDeletionMode, IgnoredForDeletion};
+use gix_dir::walk::{EmissionMode, ForDeletionMode, IgnoredDirectories, IgnoredForDeletion};
 
 use crate::dirwalk::Options;
 
@@ -11,12 +11,13 @@ impl Options {
             recurse_repositories: false,
             emit_pruned: false,
             emit_ignored: None,
+            ignored_directories: IgnoredDirectories::Opaque,
             for_deletion: None,
             ignored_for_deletion: Default::default(),
             emit_tracked: false,
             emit_untracked: Default::default(),
+            allow_untyped_untracked: false,
             emit_empty_directories: false,
-            skip_ignored_directory_checks: false,
             classify_untracked_bare_repositories: false,
             emit_collapsed: false,
             empty_patterns_match_prefix: false,
@@ -34,13 +35,14 @@ impl From<Options> for gix_dir::walk::Options<'static> {
             junctions: gix_fs::symlink::Junctions::Reject,
             emit_pruned: v.emit_pruned,
             emit_ignored: v.emit_ignored,
+            ignored_directories: v.ignored_directories,
             for_deletion: v.for_deletion,
             preserve_pathspec_exclusions: false,
             ignored_for_deletion: v.ignored_for_deletion,
             emit_tracked: v.emit_tracked,
             emit_untracked: v.emit_untracked,
+            allow_untyped_untracked: v.allow_untyped_untracked,
             emit_empty_directories: v.emit_empty_directories,
-            skip_ignored_directory_checks: v.skip_ignored_directory_checks,
             classify_untracked_bare_repositories: v.classify_untracked_bare_repositories,
             emit_collapsed: v.emit_collapsed,
             symlinks_to_directories_are_ignored_like_directories: v
@@ -76,10 +78,16 @@ impl Options {
         self
     }
 
-    /// If `value` is `Some(mode)`, entries that are ignored will be emitted according to the given `mode`.
-    /// If `None`, ignored entries will not be emitted at all.
+    /// Emit observed ignored entries according to the given mode, or omit them when `None`.
+    /// Use [`Self::ignored_directories()`] to opt into reading their contents.
     pub fn emit_ignored(mut self, value: Option<EmissionMode>) -> Self {
         self.emit_ignored = value;
+        self
+    }
+
+    /// Control how ordinary walks inspect ignored directories. By default they treat them as leaves.
+    pub fn ignored_directories(mut self, value: IgnoredDirectories) -> Self {
+        self.ignored_directories = value;
         self
     }
 
@@ -99,7 +107,8 @@ impl Options {
 
     /// Choose which ignored directories a deletion walk inspects before offering them for deletion,
     /// and which ignored entries it can combine with untracked entries into a directory candidate.
-    /// Ignored entries must also be [enabled for emission](Self::emit_ignored).
+    /// This scope applies even with ignored emission disabled, since an emitted parent directory
+    /// can include ignored entries.
     pub fn ignored_for_deletion(mut self, value: IgnoredForDeletion) -> Self {
         self.ignored_for_deletion = value;
         self
@@ -118,30 +127,22 @@ impl Options {
         self
     }
 
-    /// If `toggle` is `true`, also emit directories marked [`EmptyDirectory`](gix_dir::entry::Property::EmptyDirectory).
-    /// In non-deletion walks, this includes collapsed untracked directories whose only untracked
-    /// contents are empty directories. Those trees can also contain ignored files or directories.
-    /// With ignored output set to collapse in a non-deletion walk, `false` also checks ignored
-    /// subtrees for contents and suppresses summaries of empty trees.
-    /// See [`Self::skip_ignored_directory_checks()`] for the faster reporting mode.
-    /// Ignored repositories count as single entries when [`Self::recurse_repositories()`] is disabled.
-    pub fn emit_empty_directories(mut self, toggle: bool) -> Self {
-        self.emit_empty_directories = toggle;
+    /// Allow monitored status to report a cached untracked file or symlink with
+    /// [`disk_kind`](gix_dir::Entry::disk_kind) set to `None`. Directories keep their types.
+    /// Defaults to `false`. Index-to-worktree rename detection always requests exact types.
+    pub fn allow_untyped_untracked(mut self, toggle: bool) -> Self {
+        self.allow_untyped_untracked = toggle;
         self
     }
 
-    /// Assume skipped ignored directories contain entries when ignored output is collapsed and
-    /// empty directories are hidden. This avoids opening those directories for a content check,
-    /// and empty ignored trees can appear in the result. Defaults to `false`.
-    /// Pathspec-driven traversal and the rules for deletion walks still apply.
-    ///
-    /// If `d/` contains only an empty `d/empty/` and an ignored `d/cache/` with an empty `leaf/`,
-    /// a walk with both modes set to collapse and no pathspec suppresses the summary for `d/` by
-    /// default. Setting `toggle` to `true` can report `d/` as ignored. This saves a scan of `cache/`,
-    /// which would need to visit its entire subtree to establish that it is empty. A `d` pathspec
-    /// can still make the walk enter `cache/`.
-    pub fn skip_ignored_directory_checks(mut self, toggle: bool) -> Self {
-        self.skip_ignored_directory_checks = toggle;
+    /// If `toggle` is `true`, also emit directories marked [`EmptyDirectory`](gix_dir::entry::Property::EmptyDirectory).
+    /// In non-deletion walks, this includes collapsed untracked directories whose only untracked
+    /// contents are empty directories. Those trees can also contain ignored files or directories.
+    /// To identify empty ignored trees without enumerating them for emission, use
+    /// [`IgnoredDirectories::Inspect`] with `check_empty` enabled.
+    /// Ignored repositories count as single entries when [`Self::recurse_repositories()`] is disabled.
+    pub fn emit_empty_directories(mut self, toggle: bool) -> Self {
+        self.emit_empty_directories = toggle;
         self
     }
 
@@ -204,6 +205,12 @@ impl Options {
         self
     }
 
+    /// Like [`ignored_directories()`](Self::ignored_directories), but mutates this instance.
+    pub fn set_ignored_directories(&mut self, value: IgnoredDirectories) -> &mut Self {
+        self.ignored_directories = value;
+        self
+    }
+
     /// Like [`for_deletion()`](Self::for_deletion), but only requires a mutably borrowed instance.
     pub fn set_for_deletion(&mut self, value: Option<ForDeletionMode>) -> &mut Self {
         self.for_deletion = value;
@@ -225,12 +232,6 @@ impl Options {
     /// Like [`emit_empty_directories()`](Self::emit_empty_directories), but only requires a mutably borrowed instance.
     pub fn set_emit_empty_directories(&mut self, toggle: bool) -> &mut Self {
         self.emit_empty_directories = toggle;
-        self
-    }
-
-    /// Like [`skip_ignored_directory_checks()`](Self::skip_ignored_directory_checks), but mutates this instance.
-    pub fn set_skip_ignored_directory_checks(&mut self, toggle: bool) -> &mut Self {
-        self.skip_ignored_directory_checks = toggle;
         self
     }
 

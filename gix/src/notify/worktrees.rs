@@ -10,8 +10,37 @@ use super::{
     Changes, Event, EventKind, Layout, Options, RepositoryMonitor, Scope, Statistics, WorktreeChange, WorktreeChanges,
     absolute_path, same_path, strip_prefix,
 };
-use crate::{Error, Repository, Result};
+use crate::{Error, Repository, Result, bstr::BStr};
 
+impl Layout {
+    /// The Git registration ID, as returned by [`crate::Worktree::id()`], or `None` for the main
+    /// repository (including a bare one). A linked worktree keeps its ID when its checkout moves,
+    /// but Git can reuse the ID after removal. The ID is local to one repository.
+    /// Returns an error if the registration name cannot be represented as Git bytes.
+    pub fn worktree_id(&self) -> Result<Option<&BStr>> {
+        self.registration.as_deref().map(gix_path::os_str_into_bstr).transpose()
+    }
+
+    pub(super) fn worktree_change(&self, kind: WorktreeChange) -> Option<WorktreeChanges> {
+        Some(WorktreeChanges {
+            registration: self.registration.clone(),
+            git_dir: self.git_dir.clone(),
+            worktree: self.worktree.clone()?,
+            kind,
+        })
+    }
+}
+
+impl WorktreeChanges {
+    /// The [`Layout::worktree_id()`] at the time of the change, even for [`WorktreeChange::Removed`].
+    /// `None` identifies the main checkout when monitoring started in a linked worktree.
+    /// Returns an error if the registration name cannot be represented as Git bytes.
+    pub fn worktree_id(&self) -> Result<Option<&BStr>> {
+        self.registration.as_deref().map(gix_path::os_str_into_bstr).transpose()
+    }
+}
+
+/// Look up monitored worktrees and inspect nested repositories.
 impl RepositoryMonitor {
     /// Layouts of additional checkouts discovered by the most recent successful maintenance.
     ///
@@ -21,17 +50,76 @@ impl RepositoryMonitor {
         self.other_worktrees.values().map(|other| &other.layout)
     }
 
+    /// Find a monitored layout by its [`Layout::worktree_id()`] without accessing the filesystem.
+    /// `None` selects the main repository, not necessarily the [primary](Self::layout) checkout.
+    /// A linked ID is compared exactly and must be representable in native spelling.
+    ///
+    /// Searches the primary and [`Self::other_worktrees()`]. An absent result can mean that a
+    /// registration is filtered out or not yet discovered. A match does not guarantee availability.
+    /// Use [`Repository::worktrees()`] to enumerate linked registrations independently of monitoring.
+    pub fn worktree_by_id(&self, id: Option<&BStr>) -> Result<Option<&Layout>> {
+        let name = id
+            .map(|id| gix_path::from_byte_slice(id).map(Path::as_os_str))
+            .transpose()?;
+        Ok(std::iter::once(self.layout())
+            .chain(self.other_worktrees())
+            .find(|layout| layout.registration.as_deref() == name))
+    }
+
+    /// Absolute checkout roots at which ignore-aware discovery stopped for a nested repository.
+    ///
+    /// Includes initialized submodules and untracked repositories in all covered worktrees.
+    /// Updated during [`Self::service()`]. A discovered `.git` entry need not still exist or be usable.
+    pub fn nested_repositories(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self)
+            .chain(self.other_worktrees.values())
+            .filter_map(|checkout| checkout.directory_inventory.as_ref())
+            .flat_map(|inventory| {
+                inventory
+                    .disk_repositories
+                    .iter()
+                    .filter(|path| inventory.watches.contains_key(*path))
+                    .map(PathBuf::as_path)
+            })
+    }
+}
+
+// Determine which metadata and checkout watches the current subscriptions require.
+impl RepositoryMonitor {
     pub(super) fn all_worktrees_enabled(&self) -> bool {
-        self.options.all_worktrees && self.options.worktree_coverage.is_some()
+        self.options.all_worktrees
     }
 
     pub(super) fn metadata_is_shared(&self) -> bool {
         self.shared_metadata || self.all_worktrees_enabled()
     }
 
+    /// Whether checkout coverage is enabled for the subscribed administrative directory `git_dir`.
+    #[cfg(feature = "status-monitor")]
+    pub(crate) fn covers_worktree(&self, git_dir: &Path) -> bool {
+        self.options.worktree_coverage.is_some()
+            && (same_path(git_dir, &self.layout.git_dir, self.ignore_case)
+                || self.all_worktrees_enabled() && self.includes_worktree(git_dir))
+            && self
+                .options
+                .checkout_filter
+                .as_ref()
+                .is_none_or(|paths| paths.iter().any(|path| same_path(path, git_dir, self.ignore_case)))
+    }
+
+    pub(super) fn includes_worktree(&self, git_dir: &Path) -> bool {
+        self.options
+            .worktree_filter
+            .as_ref()
+            .is_none_or(|paths| paths.iter().any(|path| same_path(path, git_dir, self.ignore_case)))
+    }
+}
+
+// Collect index and worktree invalidations for one checkout.
+impl RepositoryMonitor {
     pub(super) fn take_changes(&mut self, now: Instant) -> Changes {
         let mut changes = self.pending_metadata.take_due(now);
-        changes.merge(std::mem::take(&mut self.pending_worktree));
+        changes.merge_with_options(std::mem::take(&mut self.pending_worktree), &self.options);
         if !self.options.metadata {
             changes = Changes {
                 worktree: changes.worktree,
@@ -42,14 +130,6 @@ impl RepositoryMonitor {
             paths.sort_by(|a, b| a.path.cmp(&b.path));
         }
         changes
-    }
-
-    pub(super) fn worktree_change(&self, kind: WorktreeChange) -> Option<WorktreeChanges> {
-        Some(WorktreeChanges {
-            git_dir: self.layout.git_dir.clone(),
-            worktree: self.layout.worktree.clone()?,
-            kind,
-        })
     }
 
     pub(super) fn observe_index(&mut self, event: &Event, now: Instant) {
@@ -65,7 +145,8 @@ impl RepositoryMonitor {
                 path.as_path().into()
             };
             if same_path(&path, &self.layout.index, self.ignore_case)
-                || event.kind == EventKind::Rename && same_path(&path, Path::new(&index_lock), self.ignore_case)
+                || matches!(event.kind, EventKind::Rename | EventKind::Any)
+                    && same_path(&path, Path::new(&index_lock), self.ignore_case)
             {
                 self.pending_worktree.index = true;
                 self.index_dirty = true;
@@ -73,7 +154,10 @@ impl RepositoryMonitor {
             }
         }
     }
+}
 
+// Reconcile additional checkouts with Git's registrations and the worktree filter.
+impl RepositoryMonitor {
     pub(super) fn maintain_other_worktrees(
         &mut self,
         repo: &Repository,
@@ -86,11 +170,12 @@ impl RepositoryMonitor {
             .worktrees()
             .or_raise(|| message("could not enumerate worktrees for monitoring"))?;
         let mut seen = HashSet::new();
+        let mut pending = Vec::new();
         let main_git_dir = absolute_path(repo.common_dir(), repo.current_dir(), self.precompose_unicode)?;
         if !same_path(&main_git_dir, &self.layout.git_dir, self.ignore_case) && self.includes_worktree(&main_git_dir) {
             seen.insert(main_git_dir.clone());
             if self.other_needs_maintenance(&main_git_dir, now) {
-                self.maintain_other(main_git_dir, repo.main_repo(), now, statistics, errors);
+                pending.push((main_git_dir, repo.main_repo()));
             }
         }
         for proxy in linked {
@@ -104,7 +189,43 @@ impl RepositoryMonitor {
                 let other = proxy
                     .base()
                     .and_then(|_| proxy.into_repo_with_possibly_inaccessible_worktree());
-                self.maintain_other(git_dir, other, now, statistics, errors);
+                pending.push((git_dir, other));
+            }
+        }
+        let mut jobs = Vec::new();
+        for (git_dir, repo) in pending {
+            match self.prepare_other(&git_dir, repo) {
+                Ok(Some(repo)) => {
+                    let other = self.other_worktrees.remove(&git_dir).expect("prepared checkout");
+                    jobs.push((git_dir, repo, other, Statistics::default(), Vec::new(), Ok(())));
+                }
+                Ok(None) => {
+                    self.undiscovered_worktrees.remove(&git_dir);
+                }
+                Err(err) => self.other_failed(git_dir, now, err, errors),
+            }
+        }
+        let maintain = |(_, repo, other, stats, errs, result): &mut (_, Repository, RepositoryMonitor, _, _, _)| {
+            *result = other.maintain(repo, now, stats, errs);
+        };
+        if let Some(pool) = &self.options.thread_pool {
+            pool.for_each(
+                &mut jobs,
+                self.options.worktree_limit.map_or(pool.size(), Into::into),
+                maintain,
+            );
+        } else {
+            jobs.iter_mut().for_each(maintain);
+        }
+        for (git_dir, _, other, stats, errs, result) in jobs {
+            self.other_worktrees.insert(git_dir.clone(), other);
+            statistics.merge(stats);
+            errors.extend(errs);
+            match result {
+                Ok(()) => {
+                    self.undiscovered_worktrees.remove(&git_dir);
+                }
+                Err(err) => self.other_failed(git_dir, now, err, errors),
             }
         }
         let missing: Vec<_> = self
@@ -123,8 +244,12 @@ impl RepositoryMonitor {
                 Ok(false) => {
                     if let Some(other) = self.other_worktrees.remove(&git_dir) {
                         statistics.removed += other.worktree.registered.len();
+                        #[cfg(target_os = "macos")]
+                        {
+                            statistics.removed += other.external_ignores.registered_len();
+                        }
                         self.retired_worktrees
-                            .extend(other.worktree_change(WorktreeChange::Removed));
+                            .extend(other.layout.worktree_change(WorktreeChange::Removed));
                     }
                 }
                 Ok(true) => errors.push(
@@ -148,11 +273,28 @@ impl RepositoryMonitor {
         Ok(())
     }
 
-    fn includes_worktree(&self, git_dir: &Path) -> bool {
-        self.options
-            .worktree_filter
-            .as_ref()
-            .is_none_or(|paths| paths.iter().any(|path| same_path(path, git_dir, self.ignore_case)))
+    pub(super) fn retire_unselected_worktrees(&mut self, statistics: &mut Statistics) {
+        let excluded: Vec<_> = self
+            .other_worktrees
+            .keys()
+            .filter(|git_dir| !self.includes_worktree(git_dir))
+            .cloned()
+            .collect();
+        for git_dir in excluded {
+            if let Some(other) = self.other_worktrees.remove(&git_dir) {
+                statistics.removed += other.worktree.registered.len();
+                #[cfg(target_os = "macos")]
+                {
+                    statistics.removed += other.external_ignores.registered_len();
+                }
+                self.retired_worktrees
+                    .extend(other.layout.worktree_change(WorktreeChange::Removed));
+            }
+        }
+        let filter = self.options.worktree_filter.as_ref();
+        self.undiscovered_worktrees.retain(|git_dir, _| {
+            filter.is_none_or(|paths| paths.iter().any(|path| same_path(path, git_dir, self.ignore_case)))
+        });
     }
 
     fn other_needs_maintenance(&self, git_dir: &Path, now: Instant) -> bool {
@@ -179,64 +321,54 @@ impl RepositoryMonitor {
         self.maintenance = Some(now + self.options.retry_interval);
     }
 
-    fn maintain_other(
-        &mut self,
-        git_dir: PathBuf,
-        repo: Result<Repository>,
-        now: Instant,
-        statistics: &mut Statistics,
-        errors: &mut Vec<Error>,
-    ) {
-        let result = (|| -> Result<()> {
-            let repo = repo?;
-            if repo.workdir().is_none() {
-                if self.other_worktrees.contains_key(&git_dir)
-                    || !same_path(&git_dir, &self.layout.common_dir, self.ignore_case)
-                {
-                    return Err(message!("could not resolve the checkout for {}", git_dir.display()).raise());
-                }
-                self.undiscovered_worktrees.remove(&git_dir);
-                return Ok(());
+    fn prepare_other(&mut self, git_dir: &Path, repo: Result<Repository>) -> Result<Option<Repository>> {
+        let repo = repo?;
+        if repo.workdir().is_none() {
+            if self.other_worktrees.contains_key(git_dir)
+                || !same_path(git_dir, &self.layout.common_dir, self.ignore_case)
+            {
+                return Err(message!("could not resolve the checkout for {}", git_dir.display()).raise());
             }
-            let other = match self.other_worktrees.entry(git_dir.clone()) {
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    let mut other = repo.monitor(Options {
-                        all_worktrees: false,
-                        worktree_filter: None,
-                        additional_paths: Vec::new(),
-                        ..self.options.clone()
-                    })?;
-                    other.shared_metadata = true;
-                    other.worktree_transition = Some(WorktreeChange::Added);
-                    entry.insert(other)
-                }
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            };
-            let layout = Layout::for_options(&repo, &other.options)?;
-            if other.layout.worktree != layout.worktree {
-                if let Some(previous_worktree) = other.layout.worktree.clone() {
-                    other.worktree_transition = Some(WorktreeChange::Moved { previous_worktree });
-                }
-                // Do not relabel pending old-root paths as paths in the new checkout.
-                other.pending_metadata = super::Pending::default();
-                other.pending_worktree = Changes::default();
+            return Ok(None);
+        }
+        let other = match self.other_worktrees.entry(git_dir.to_owned()) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let mut other = repo.monitor(Options {
+                    all_worktrees: false,
+                    worktree_filter: None,
+                    additional_paths: Vec::new(),
+                    ..self.options.clone()
+                })?;
+                other.started = self.started;
+                other.shared_metadata = true;
+                other.worktree_transition = Some(WorktreeChange::Added);
+                entry.insert(other)
             }
-            other.maintenance = None;
-            other.maintain(&repo, now, statistics, errors)?;
-            self.undiscovered_worktrees.remove(&git_dir);
-            Ok(())
-        })();
-        if let Err(error) = result {
-            errors.push(error.and_raise(message!(
-                "could not maintain worktree monitoring for {}",
-                git_dir.display()
-            )));
-            if let Some(other) = self.other_worktrees.get_mut(&git_dir) {
-                other.degrade_metadata(now);
-            } else {
-                self.undiscovered_worktrees
-                    .insert(git_dir, now + self.options.retry_interval);
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+        };
+        let layout = Layout::for_options(&repo, &other.options)?;
+        if other.layout.worktree != layout.worktree {
+            if let Some(previous_worktree) = other.layout.worktree.clone() {
+                other.worktree_transition = Some(WorktreeChange::Moved { previous_worktree });
             }
+            // Do not relabel pending old-root paths as paths in the new checkout.
+            other.pending_metadata = super::Pending::default();
+            other.pending_worktree = Changes::default();
+        }
+        other.maintenance = None;
+        Ok(Some(repo))
+    }
+
+    fn other_failed(&mut self, git_dir: PathBuf, now: Instant, error: Error, errors: &mut Vec<Error>) {
+        errors.push(error.and_raise(message!(
+            "could not maintain worktree monitoring for {}",
+            git_dir.display()
+        )));
+        if let Some(other) = self.other_worktrees.get_mut(&git_dir) {
+            other.degrade_metadata(now);
+        } else {
+            self.undiscovered_worktrees
+                .insert(git_dir, now + self.options.retry_interval);
         }
     }
 }

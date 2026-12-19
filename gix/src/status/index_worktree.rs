@@ -1,3 +1,5 @@
+use std::sync::mpsc;
+
 use crate::error::message;
 
 use crate::{
@@ -9,7 +11,7 @@ use crate::{
 use gix_status::index_as_worktree::traits::{CompareBlobs, SubmoduleStatus};
 
 /// Options for use with [Repository::index_worktree_status()].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct Options {
     /// The way all output should be sorted.
     ///
@@ -36,29 +38,13 @@ pub struct Options {
     ///
     /// For cleanup, use [`Repository::clean()`] rather than treating status output as a list of paths to remove.
     pub dirwalk_options: Option<crate::dirwalk::Options>,
-    /// If `Some(_)`, along with `Some(_)` in `dirwalk_options`, rewrite tracking will be performed between the
-    /// index and the working tree.
-    /// Note that there is no git-configuration specific to index-worktree rename tracking.
+    /// If set, track rewrites from index entries to intent-to-add files and optionally untracked files.
     /// When rewrite tracking is enabled, there will be a delay for some entries as they partake in the rename-analysis.
     pub rewrites: Option<gix_diff::Rewrites>,
-    /// The maximum number of threads for the tracked modification check. `None` and `Some(0)` use
-    /// the available logical cores.
-    ///
-    /// Defaults to `Some(3)` on macOS, where more threads mostly add system time to `lstat` calls,
-    /// and `None` elsewhere. This cap can increase elapsed time when many worktree files need to be read
-    /// and hashed. In those cases, a higher limit or `None`/`Some(0)` can improve performance.
-    pub thread_limit: Option<usize>,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Options {
-            sorting: None,
-            dirwalk_options: None,
-            rewrites: None,
-            thread_limit: gix_status::index_as_worktree::Options::default().thread_limit,
-        }
-    }
+    /// Exclude untracked paths from rewrite tracking, as Git status does.
+    pub rewrites_tracked_only: bool,
+    /// Shared status workers. Use `None` for inline execution.
+    pub thread_pool: Option<gix_parallel::ThreadPool>,
 }
 
 impl Repository {
@@ -95,6 +81,8 @@ impl Repository {
     /// ### Note
     ///
     /// This is a lower-level method, prefer the [`status`](Repository::status()) method for greater ease of use.
+    /// Configured filesystem monitor hooks are queried for every call. To persist their refreshed checkpoint
+    /// and avoid repeated work, use the status iterator and its [`write_changes()`](crate::status::Outcome::write_changes).
     #[expect(clippy::too_many_arguments)]
     pub fn index_worktree_status<'index, T, U>(
         &self,
@@ -115,16 +103,62 @@ impl Repository {
         T: Send + Clone,
         U: Send + Clone,
     {
+        self.index_worktree_status_inner(
+            index,
+            patterns,
+            delegate,
+            compare,
+            submodule,
+            progress,
+            should_interrupt,
+            options,
+            false,
+        )
+        .map(|(out, _)| out)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(in crate::status) fn index_worktree_status_inner<'index, T, U>(
+        &self,
+        index: &'index gix_index::State,
+        patterns: impl IntoIterator<Item = impl AsRef<BStr>>,
+        delegate: &mut impl gix_status::index_as_worktree_with_renames::VisitEntry<
+            'index,
+            ContentChange = T,
+            SubmoduleStatus = U,
+        >,
+        compare: impl CompareBlobs<Output = T> + Send + Clone,
+        submodule: impl SubmoduleStatus<Output = U> + Send + Clone,
+        progress: &mut dyn gix_utils::progress::Progress,
+        should_interrupt: impl Fn() -> bool + Sync,
+        options: Options,
+        collect_untracked_cache: bool,
+    ) -> Result<(
+        gix_status::index_as_worktree_with_renames::Outcome,
+        Option<super::fsmonitor::Refresh>,
+    )>
+    where
+        T: Send + Clone,
+        U: Send + Clone,
+    {
         let _span = gix_trace::coarse!("gix::index_worktree_status");
+        let mut options = options;
+        if options.rewrites_tracked_only && options.rewrites.is_some() {
+            if index
+                .entries()
+                .iter()
+                .any(|entry| entry.flags.contains(gix_index::entry::Flags::INTENT_TO_ADD))
+            {
+                options
+                    .sorting
+                    .get_or_insert(gix_status::index_as_worktree_with_renames::Sorting::ByPathCaseSensitive);
+            } else {
+                options.rewrites = None;
+            }
+        }
         let workdir = self
             .workdir()
             .ok_or_else(|| Error::from_error(message("A working tree is required to perform a directory walk")))?;
-        let attrs_and_excludes = self.attributes(
-            index,
-            crate::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
-            crate::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
-            None,
-        )?;
         let pathspec = self.index_worktree_status_pathspec(patterns, index, options.dirwalk_options.as_ref())?;
 
         let cwd = self.current_dir();
@@ -136,6 +170,84 @@ impl Repository {
             // if unset, default to enabled on Windows. Good for missing Git installations that would turn it on by installation config
             .unwrap_or(cfg!(windows));
         let accelerate_lookup = fs_caps.ignore_case.then(|| index.prepare_icase_backing());
+        let mut fsmonitor = super::fsmonitor::refresh(
+            self,
+            index,
+            accelerate_lookup.as_ref(),
+            fs_caps.precompose_unicode,
+            progress,
+        )?;
+        if collect_untracked_cache && let Some(monitor) = &mut fsmonitor {
+            // Rebuild invalidated listings during the walk that establishes the new checkpoint.
+            monitor.prepare_untracked_writeback();
+        }
+        let has_pathspec = pathspec.search.patterns().len() != 0;
+        #[cfg(feature = "parallel")]
+        let reuse_tracked_directory_stats = cfg!(windows)
+            && fscache
+            && fsmonitor.is_none()
+            && accelerate_lookup.is_some()
+            && super::fsmonitor::untracked::can_reuse_tracked_directory_stats(index, &options, has_pathspec)
+            && self.config.resolved.boolean_filter(
+                config::tree::gitoxide::Core::DISABLE_UNTRACKED_CACHE,
+                self.filter_config_section(),
+            )? != Some(true);
+        #[cfg(not(feature = "parallel"))]
+        let reuse_tracked_directory_stats = false;
+        let cached_listing = if reuse_tracked_directory_stats {
+            None
+        } else {
+            super::fsmonitor::Refresh::cached_listing(
+                fsmonitor.as_mut(),
+                self,
+                index,
+                accelerate_lookup.as_ref(),
+                &options,
+                has_pathspec,
+                fscache,
+                None,
+            )?
+        };
+        #[cfg(feature = "parallel")]
+        let mut prepare_cached_listing = reuse_tracked_directory_stats.then(|| {
+            let repo = self.clone();
+            let lookup = accelerate_lookup.as_ref();
+            let options = &options;
+            move |stats: &gix_status::DirectoryStats| {
+                super::fsmonitor::Refresh::cached_listing(
+                    None,
+                    &repo,
+                    index,
+                    lookup,
+                    options,
+                    has_pathspec,
+                    fscache,
+                    Some(stats),
+                )
+            }
+        });
+        let previous = (cached_listing.is_some() || reuse_tracked_directory_stats)
+            .then_some(fsmonitor.as_ref())
+            .filter(|refresh| refresh.is_none_or(|refresh| refresh.status().is_none()))
+            .and_then(|refresh| super::fsmonitor::Refresh::cache_for_listing(refresh, index));
+        let mut untracked = if collect_untracked_cache && (cached_listing.is_none() || previous.is_some()) {
+            super::fsmonitor::untracked::Builder::new(
+                self,
+                index,
+                &options,
+                has_pathspec,
+                cached_listing.is_none(),
+                previous,
+            )
+        } else {
+            None
+        };
+        let attrs_and_excludes = self.attributes(
+            index,
+            crate::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
+            crate::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
+            None,
+        )?;
         let mut resource_cache = crate::diff::resource_cache(
             self,
             gix_diff::blob::pipeline::Mode::ToGit,
@@ -150,7 +262,7 @@ impl Repository {
             .worktree_filter
             .set_fail_on_clean_filter_error(true);
 
-        let out = gix_status::index_as_worktree_with_renames(
+        let out = gix_status::index_as_worktree_with_renames::index_as_worktree_with_dirwalk_preparation(
             index,
             workdir,
             delegate,
@@ -159,12 +271,15 @@ impl Repository {
             self.objects.clone().into_arc().expect("arc conversion always works"),
             progress,
             gix_status::index_as_worktree_with_renames::Context {
+                fsmonitor: fsmonitor.as_ref().and_then(super::fsmonitor::Refresh::status),
                 pathspec: pathspec.search,
                 resource_cache,
                 dirwalk: gix_status::index_as_worktree_with_renames::DirwalkContext {
                     git_dir_realpath: git_dir_realpath.as_path(),
                     current_dir: cwd,
                     ignore_case_index_lookup: accelerate_lookup.as_ref(),
+                    cached_listing: cached_listing.as_ref(),
+                    observer: untracked.as_mut().map(|builder| builder as &mut _),
                 },
             },
             should_interrupt,
@@ -172,16 +287,31 @@ impl Repository {
                 sorting: options.sorting,
                 tracked_file_modifications: gix_status::index_as_worktree::Options {
                     fs: fs_caps,
-                    thread_limit: options.thread_limit,
+                    thread_pool: options.thread_pool.clone(),
                     stat: self.stat_options()?,
                     fscache,
                 },
                 fscache,
                 dirwalk: options.dirwalk_options.map(Into::into),
                 rewrites: options.rewrites,
+                rewrites_tracked_only: options.rewrites_tracked_only,
             },
+            #[cfg(feature = "parallel")]
+            prepare_cached_listing.as_mut().map(|prepare| prepare as &mut _),
+            #[cfg(not(feature = "parallel"))]
+            None,
         )?;
-        Ok(out)
+        if let Some(walk) = &out.dirwalk {
+            gix_trace::debug!(
+                read_dir_calls = walk.read_dir_calls,
+                cached_dir_listings = walk.cached_dir_listings,
+                "status directory walk finished"
+            );
+            if let Some(cache) = untracked.and_then(|builder| builder.finish(walk, index)) {
+                super::fsmonitor::Refresh::set_untracked(&mut fsmonitor, cache);
+            }
+        }
+        Ok((out, fsmonitor))
     }
 
     pub(super) fn index_worktree_status_pathspec(
@@ -206,14 +336,21 @@ impl Repository {
 /// using [Submodule::status()](crate::Submodule::status()).
 pub struct BuiltinSubmoduleStatus {
     mode: crate::status::Submodule,
+    index_updates: Option<mpsc::Sender<super::IndexUpdate>>,
     #[cfg(feature = "parallel")]
     repo: crate::ThreadSafeRepository,
     #[cfg(not(feature = "parallel"))]
     git_dir: std::path::PathBuf,
     #[cfg(not(feature = "parallel"))]
-    open_options: crate::open::Options,
+    work_tree: Option<std::path::PathBuf>,
     #[cfg(not(feature = "parallel"))]
-    work_dir: Option<std::path::PathBuf>,
+    index_path: std::path::PathBuf,
+    #[cfg(not(feature = "parallel"))]
+    index_for_status: bool,
+    #[cfg(not(feature = "parallel"))]
+    namespace: Option<gix_ref::Namespace>,
+    #[cfg(not(feature = "parallel"))]
+    open_options: crate::open::Options,
     submodule_paths: Vec<BString>,
 }
 
@@ -221,32 +358,76 @@ impl Clone for BuiltinSubmoduleStatus {
     fn clone(&self) -> Self {
         Self {
             mode: self.mode,
+            index_updates: self.index_updates.clone(),
             #[cfg(feature = "parallel")]
             repo: self.repo.clone(),
             #[cfg(not(feature = "parallel"))]
             git_dir: self.git_dir.clone(),
             #[cfg(not(feature = "parallel"))]
-            open_options: self.open_options.clone_with_trust(),
+            work_tree: self.work_tree.clone(),
             #[cfg(not(feature = "parallel"))]
-            work_dir: self.work_dir.clone(),
+            index_path: self.index_path.clone(),
+            #[cfg(not(feature = "parallel"))]
+            index_for_status: self.index_for_status,
+            #[cfg(not(feature = "parallel"))]
+            namespace: self.namespace.clone(),
+            #[cfg(not(feature = "parallel"))]
+            open_options: self.open_options.clone_with_trust(),
             submodule_paths: self.submodule_paths.clone(),
         }
     }
 }
 
+/// A [`BuiltinSubmoduleStatus`] adapter that borrows its cancellation predicate and finishes nested status before returning.
+#[cfg(feature = "status-monitor")]
+#[derive(Clone)]
+pub(crate) struct SynchronousSubmoduleStatus<'a> {
+    inner: BuiltinSubmoduleStatus,
+    should_interrupt: &'a (dyn Fn() -> bool + Sync),
+}
+
 ///
 mod submodule_status {
-    use std::ops::ControlFlow;
+    use std::{ops::ControlFlow, sync::mpsc};
 
     use crate::{Result, config::cache::util::ApplyLeniency};
     use crate::{
         bstr,
         bstr::BStr,
         config,
-        status::{Submodule, index_worktree::BuiltinSubmoduleStatus},
+        status::{IndexUpdate, Submodule, index_worktree::BuiltinSubmoduleStatus},
+        submodule::config::Ignore,
     };
 
     impl BuiltinSubmoduleStatus {
+        pub(in crate::status) fn collect_index_updates(&mut self) -> Option<mpsc::Receiver<IndexUpdate>> {
+            if matches!(
+                self.mode,
+                Submodule::AsConfigured { check_dirty: true }
+                    | Submodule::Given { check_dirty: true, .. }
+                    | Submodule::Given {
+                        ignore: Ignore::All | Ignore::Dirty,
+                        ..
+                    }
+            ) {
+                return None;
+            }
+            let (send, receive) = mpsc::channel();
+            self.index_updates = Some(send);
+            Some(receive)
+        }
+
+        #[cfg(feature = "status-monitor")]
+        pub(crate) fn synchronous(
+            self,
+            should_interrupt: &(dyn Fn() -> bool + Sync),
+        ) -> super::SynchronousSubmoduleStatus<'_> {
+            super::SynchronousSubmoduleStatus {
+                inner: self,
+                should_interrupt,
+            }
+        }
+
         /// Create a new instance from a `repo` and a `mode` to control how the submodule status will be obtained.
         pub fn new(repo: crate::ThreadSafeRepository, mode: Submodule) -> Result<Self> {
             let local_repo = repo.to_thread_local();
@@ -261,14 +442,21 @@ mod submodule_status {
             };
             Ok(Self {
                 mode,
+                index_updates: None,
                 #[cfg(feature = "parallel")]
                 repo,
                 #[cfg(not(feature = "parallel"))]
                 git_dir: local_repo.git_dir().to_owned(),
                 #[cfg(not(feature = "parallel"))]
-                open_options: local_repo.open_options().clone_with_trust(),
+                work_tree: local_repo.work_tree.clone(),
                 #[cfg(not(feature = "parallel"))]
-                work_dir: local_repo.workdir().map(ToOwned::to_owned),
+                index_path: local_repo.index_path.clone(),
+                #[cfg(not(feature = "parallel"))]
+                index_for_status: local_repo.index.for_status,
+                #[cfg(not(feature = "parallel"))]
+                namespace: local_repo.namespace().cloned(),
+                #[cfg(not(feature = "parallel"))]
+                open_options: local_repo.open_options().clone_with_trust(),
                 submodule_paths,
             })
         }
@@ -277,7 +465,45 @@ mod submodule_status {
     impl gix_status::index_as_worktree::traits::SubmoduleStatus for BuiltinSubmoduleStatus {
         type Output = crate::submodule::Status;
 
-        fn status(&mut self, entry: &gix_index::Entry, rela_path: &BStr) -> Result<Option<Self::Output>> {
+        fn status(
+            &mut self,
+            entry: &gix_index::Entry,
+            rela_path: &BStr,
+            thread_pool: Option<&gix_parallel::ThreadPool>,
+        ) -> Result<Option<Self::Output>> {
+            self.status_inner(
+                entry,
+                rela_path,
+                thread_pool,
+                #[cfg(feature = "status-monitor")]
+                None,
+            )
+        }
+    }
+
+    #[cfg(feature = "status-monitor")]
+    impl gix_status::index_as_worktree::traits::SubmoduleStatus for super::SynchronousSubmoduleStatus<'_> {
+        type Output = crate::submodule::Status;
+
+        fn status(
+            &mut self,
+            entry: &gix_index::Entry,
+            rela_path: &BStr,
+            thread_pool: Option<&gix_parallel::ThreadPool>,
+        ) -> Result<Option<Self::Output>> {
+            self.inner
+                .status_inner(entry, rela_path, thread_pool, Some(self.should_interrupt))
+        }
+    }
+
+    impl BuiltinSubmoduleStatus {
+        fn status_inner(
+            &mut self,
+            entry: &gix_index::Entry,
+            rela_path: &BStr,
+            thread_pool: Option<&gix_parallel::ThreadPool>,
+            #[cfg(feature = "status-monitor")] should_interrupt: Option<&(dyn Fn() -> bool + Sync)>,
+        ) -> Result<Option<crate::submodule::Status>> {
             use bstr::ByteSlice;
             if matches!(
                 self.mode,
@@ -296,8 +522,11 @@ mod submodule_status {
             };
             #[cfg(not(feature = "parallel"))]
             {
-                // Preserve the captured state without requiring its checkout directory to still exist.
-                repo.work_tree.clone_from(&self.work_dir);
+                // Preserve the captured worktree/index without requiring its checkout directory to still exist.
+                repo.work_tree.clone_from(&self.work_tree);
+                repo.index_path.clone_from(&self.index_path);
+                repo.index.for_status = self.index_for_status;
+                repo.refs.namespace.clone_from(&self.namespace);
             }
             let sm = if self
                 .submodule_paths
@@ -343,7 +572,14 @@ mod submodule_status {
                 Submodule::Given { ignore, check_dirty } => (ignore, check_dirty),
             };
             let status = match sm {
-                Some(sm) => sm.status(ignore, check_dirty)?,
+                Some(sm) => sm.status_opts_inner(
+                    ignore,
+                    check_dirty,
+                    &mut |platform| platform.index_worktree_options_mut(|opts| opts.thread_pool = thread_pool.cloned()),
+                    self.index_updates.as_ref(),
+                    #[cfg(feature = "status-monitor")]
+                    should_interrupt,
+                )?,
                 None => {
                     if ignore == crate::submodule::config::Ignore::All {
                         return Ok(None);
@@ -369,7 +605,17 @@ mod submodule_status {
                         index_id: Some(entry.id),
                         ..Default::default()
                     }
-                    .with_worktree_status(&sm_repo, ignore, check_dirty, &mut |s| s)?
+                    .with_worktree_status(
+                        &sm_repo,
+                        ignore,
+                        check_dirty,
+                        &mut |platform| {
+                            platform.index_worktree_options_mut(|opts| opts.thread_pool = thread_pool.cloned())
+                        },
+                        self.index_updates.as_ref(),
+                        #[cfg(feature = "status-monitor")]
+                        should_interrupt,
+                    )?
                 }
             };
             Ok(status.is_dirty().and_then(|dirty| dirty.then_some(status)))

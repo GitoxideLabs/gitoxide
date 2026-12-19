@@ -57,6 +57,7 @@ pub async fn spawn(context: Context, options: Options) -> Result<Handle> {
     let inner = server::start_worker(
         context,
         options,
+        false,
         |_| gix_notify::Watcher::new(Default::default()),
         move |endpoint| {
             ready

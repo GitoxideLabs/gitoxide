@@ -672,7 +672,15 @@ fn file_with_conflicts() {
 }
 
 #[test]
-fn v4_with_delta_paths_and_ieot_ext() {
+fn v4_with_delta_paths_and_ieot_ext() -> gix_error::TestResult {
+    let bytes = std::fs::read(crate::fixture_index_path("v4_more_files_IEOT"))?;
+    let extensions = gix_index::extension::end_of_index_entry::decode(&bytes, gix_testtools::object_hash())?
+        .expect("the EOIE marker locates the extensions before entry decoding");
+    assert!(
+        bytes[extensions..].starts_with(b"IEOT"),
+        "the offset table is available for parallel decoding"
+    );
+
     let file = file("v4_more_files_IEOT");
     assert_eq!(file.version(), Version::V4);
     assert!(file.had_end_of_index_marker());
@@ -700,6 +708,7 @@ fn v4_with_delta_paths_and_ieot_ext() {
         assert_eq!(e.mode, entry::Mode::FILE);
         assert_eq!(e.id, hex_to_id("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"));
     }
+    Ok(())
 }
 
 #[test]
@@ -822,4 +831,42 @@ fn split_index_and_regular_index_of_same_content_are_indeed_the_same() {
         assert_eq!(s.flags, r.flags);
         assert_eq!(s.path_in(split.path_backing()), r.path_in(regular.path_backing()));
     });
+}
+
+#[test]
+fn offset_blocks_match_serial_decoding() -> gix_error::TestResult {
+    let root = gix_testtools::scripted_fixture_read_only("make_index/offset_blocks.sh")?;
+    for (name, version) in [("v2", Version::V2), ("v3", Version::V3), ("v4", Version::V4)] {
+        let read = |threads| {
+            gix_index::File::at(
+                root.join(name),
+                gix_testtools::object_hash(),
+                false,
+                gix_index::decode::Options {
+                    thread_limit: Some(threads),
+                    ..Default::default()
+                },
+            )
+        };
+        let serial = read(1)?;
+        assert_eq!(serial.version(), version, "Git wrote the requested format");
+        assert!(
+            serial.had_offset_table() && serial.had_end_of_index_marker(),
+            "Git recorded block boundaries"
+        );
+        for threads in [2, 3, 4, 8, 16] {
+            let actual = read(threads)?;
+            assert_eq!(
+                actual.entries(),
+                serial.entries(),
+                "{name} with {threads} threads preserves entry order and ranges"
+            );
+            assert_eq!(
+                actual.path_backing(),
+                serial.path_backing(),
+                "{name} with {threads} threads packs all paths contiguously"
+            );
+        }
+    }
+    Ok(())
 }

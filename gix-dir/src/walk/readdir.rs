@@ -1,18 +1,19 @@
 use std::{
     borrow::Cow,
+    ffi::OsStr,
     io,
     path::{Path, PathBuf},
 };
 
 use bstr::{BStr, BString, ByteSlice};
-use gix_error::{ErrorExt, Result, bail, cancelled, message};
+use gix_error::{ErrorExt, Result, bail, cancelled, message, validation};
 
 use crate::{
     Entry, EntryRef, entry,
     entry::{PathspecMatch, Status},
     walk,
     walk::{
-        Action, Delegate,
+        Action, CachedEntryKind, Delegate,
         EmissionMode::CollapseDirectory,
         ForDeletionMode, IgnoredForDeletion, Operation, Options, Outcome, classify,
         function::{can_recurse, emit_entry},
@@ -79,21 +80,103 @@ fn visit(
     if delegate.should_interrupt() {
         bail!(cancelled("Interrupted"));
     }
-    out.read_dir_calls += 1;
-    let Some(entries) = read_dir_result(
-        gix_fs::read_dir(current, false),
-        current,
-        current_bstr.as_bstr(),
-        opts.for_deletion,
-        out,
-        delegate,
-    )?
-    else {
-        return Ok((std::ops::ControlFlow::Continue(()), true));
+    let may_collapse = matches!(&mode, Mode::Entries { mark, .. } if mark.may_collapse);
+    let cached = ctx
+        .walk
+        .cached_listing
+        .filter(|listing| {
+            listing.includes_ignored
+                || (delegate.can_omit_ignored_directories()
+                    && opts.emit_ignored.is_none()
+                    && opts.ignored_directories == walk::IgnoredDirectories::Opaque
+                    && !opts.emit_pruned
+                    && !opts.emit_empty_directories
+                    && !opts.emit_collapsed
+                    && opts.for_deletion.is_none()
+                    && ctx.walk.pathspec.patterns().len() == 0
+                    && ctx.walk.excludes.is_some())
+        })
+        .and_then(|listing| {
+            listing.directories.get(current_bstr.as_bstr()).filter(|dir| {
+                if (!opts.allow_untyped_untracked
+                    || opts.symlinks_to_directories_are_ignored_like_directories
+                    || opts.for_deletion.is_some())
+                    && dir
+                        .entries
+                        .iter()
+                        .any(|(_, kind)| *kind == CachedEntryKind::FileOrSymlink)
+                {
+                    return false;
+                }
+                if dir.omitted_tracked {
+                    return !listing.includes_ignored
+                        && !opts.emit_tracked
+                        && !opts.recurse_repositories
+                        && delegate.can_omit_tracked_directories();
+                }
+                let entries = &dir.entries;
+                listing.includes_ignored
+                    || (!entries.is_empty()
+                        && (!may_collapse
+                            || opts.emit_untracked != CollapseDirectory
+                            || entries.iter().all(|(_, kind)| !kind.is_dir())
+                            || (!opts.ignore_case
+                                && entries.iter().any(|(name, kind)| {
+                                    !kind.is_dir()
+                                        && !name.eq_ignore_ascii_case(b".git")
+                                        && ctx
+                                            .walk
+                                            .index
+                                            .entry_by_path(&gix_path::join_bstr_unix_pathsep(
+                                                current_bstr.as_bstr(),
+                                                name.as_bstr(),
+                                            ))
+                                            .is_some_and(|entry| !entry.mode.is_sparse())
+                                }))))
+            })
+        });
+    let omitted_tracked = cached.is_some_and(|dir| dir.omitted_tracked);
+    let disk = if cached.is_some() {
+        out.cached_dir_listings += 1;
+        None
+    } else {
+        if let Mode::Entries { info, .. } = mode {
+            delegate.will_read_directory(EntryRef::from_outcome(Cow::Borrowed(current_bstr.as_bstr()), info));
+        }
+        out.read_dir_calls += 1;
+        let Some(entries) = read_dir_result(
+            gix_fs::read_dir(current, false),
+            current,
+            current_bstr.as_bstr(),
+            opts.for_deletion,
+            out,
+            delegate,
+        )?
+        else {
+            return Ok((std::ops::ControlFlow::Continue(()), true));
+        };
+        Some(entries)
     };
+    let entries = cached
+        .into_iter()
+        .flat_map(|dir| &dir.entries)
+        .map(|entry| Ok(DirectoryEntry::Cached(entry)))
+        .chain(disk.into_iter().flatten().map(|entry| entry.map(DirectoryEntry::Disk)));
 
-    let mut num_entries = 0;
-    let mut prevent_collapse = false;
+    let index_entries = if opts.ignore_case || current_bstr.is_empty() {
+        ctx.walk.index.entries()
+    } else {
+        current_bstr.push(b'/');
+        let entries = ctx
+            .walk
+            .index
+            .prefixed_entries(current_bstr.as_bstr())
+            .unwrap_or_default();
+        current_bstr.pop();
+        entries
+    };
+    let mut num_entries = usize::from(omitted_tracked);
+    let mut prevent_collapse = omitted_tracked;
     let checking_content = matches!(mode, Mode::CheckForContent);
     let covers_immediate_files = matches!(&mode, Mode::Entries { info, .. } if info.covers_immediate_files);
     for entry in entries {
@@ -113,17 +196,19 @@ fn visit(
         // That is, this should be independent of the kind.
         num_entries += 1;
 
-        let file_kind = || {
-            entry
+        let file_name = entry.file_name()?;
+        let file_kind = || match &entry {
+            DirectoryEntry::Cached((_, kind)) => Ok(*kind),
+            DirectoryEntry::Disk(entry) => entry
                 .file_type()
-                .map(|file_type| classify::disk_kind(file_type, opts.junctions, || entry.path()))
+                .map(|kind| classify::disk_kind(kind, opts.junctions, || entry.path()).into()),
         };
         let disk_kind = if !matches!(mode, Mode::Entries { .. }) {
             match file_kind() {
-                Ok(kind) => Some(kind),
+                Ok(kind) => kind.known(),
                 Err(err) => {
                     handle_error(
-                        &entry.path(),
+                        &current.join(&file_name),
                         Operation::ClassifyEntry { relative_path: None },
                         err.raise(),
                         opts.for_deletion,
@@ -137,7 +222,6 @@ fn visit(
         } else {
             None
         };
-        let file_name = entry.file_name();
         // The disk path keeps the spelling read from the resolved parent.
         let repo_name = Cow::Borrowed(file_name.as_ref());
         let repo_name = if opts.precompose_unicode {
@@ -149,7 +233,7 @@ fn visit(
             Ok(name) => name,
             Err(err) => {
                 handle_error(
-                    &entry.path(),
+                    &current.join(&file_name),
                     Operation::EncodeName,
                     err,
                     opts.for_deletion,
@@ -165,6 +249,8 @@ fn visit(
             current_bstr.push(b'/');
         }
         current_bstr.extend_from_slice(repo_name.as_ref());
+        #[cfg(all(unix, not(target_os = "cygwin")))]
+        let parent_path_len = current.as_os_str().len();
         current.push(file_name);
 
         if let Mode::CheckDeletion { pathspec, ignored } = mode {
@@ -176,14 +262,14 @@ fn visit(
                         .excluded_kind(
                             current_bstr.as_bstr(),
                             current,
-                            disk_kind,
+                            disk_kind.map(Into::into),
                             opts.symlinks_to_directories_are_ignored_like_directories,
                         )?
-                        .is_some_and(|kind| !opts.can_delete_ignored(kind))
+                        .is_some_and(|kind| !opts.ignored_for_deletion.contains(kind))
                 || pathspec
                     && ctx
                         .walk
-                        .match_pathspec(current_bstr.as_bstr(), disk_kind, false)?
+                        .match_pathspec(current_bstr.as_bstr(), disk_kind.map(Into::into), false)?
                         .matched
                         .is_none_or(|m| m.is_excluded())
                 || disk_kind == Some(entry::Kind::Directory)
@@ -206,6 +292,7 @@ fn visit(
             || file_kind().map(Some),
             covers_immediate_files,
             opts,
+            index_entries,
             ctx,
         ) {
             Ok(info) => info,
@@ -230,14 +317,7 @@ fn visit(
 
         let descend = match &mut mode {
             Mode::Entries { state, .. } => {
-                let recurse = can_recurse(
-                    current_bstr.as_bstr(),
-                    None,
-                    &mut info,
-                    opts.for_deletion,
-                    false,
-                    delegate,
-                );
+                let recurse = can_recurse(current_bstr.as_bstr(), None, &mut info, opts, false, delegate);
                 recurse.then(|| Mode::Entries {
                     info,
                     mark: state.mark(!info.is_current_dir),
@@ -261,7 +341,11 @@ fn visit(
                     && info.property != Some(entry::Property::TrackedExcluded);
                 prevent_collapse |= (opts.preserve_pathspec_exclusions || opts.for_deletion.is_some())
                     && info.pathspec_match == Some(PathspecMatch::Excluded);
-                if state.held_for_directory_collapse(current_bstr.as_bstr(), info, covers_immediate_files, &opts) {
+                let hidden_tracked = info.status == Status::Tracked && !opts.emit_tracked;
+                prevent_collapse |= hidden_tracked;
+                if !hidden_tracked
+                    && state.held_for_directory_collapse(current_bstr.as_bstr(), info, covers_immediate_files, &opts)
+                {
                     std::ops::ControlFlow::Continue(())
                 } else {
                     emit_entry(Cow::Borrowed(current_bstr.as_bstr()), info, None, opts, out, delegate)?
@@ -276,6 +360,14 @@ fn visit(
             std::ops::ControlFlow::Continue(())
         };
         current_bstr.truncate(prev_len);
+        #[cfg(all(unix, not(target_os = "cygwin")))]
+        {
+            // Restore the known parent bytes without parsing the appended component again.
+            let mut path = gix_path::into_bstr(std::mem::take(current))?.into_owned();
+            path.truncate(parent_path_len);
+            *current = gix_path::from_bstring(path)?;
+        }
+        #[cfg(not(all(unix, not(target_os = "cygwin"))))]
         current.pop();
         if action.is_break() || (checking_content && prevent_collapse) {
             return Ok((action, prevent_collapse));
@@ -299,7 +391,7 @@ fn visit(
     Ok((action, prevent_collapse))
 }
 
-/// Check the contents of an opaque directory before emitting it or using it as a collapse candidate.
+/// Check a directory skipped by the main walk before emitting it or using it as a collapse candidate.
 pub(super) fn inspect_opaque_directory(
     path: &mut PathBuf,
     relative_path: &mut BString,
@@ -334,13 +426,12 @@ pub(super) fn inspect_opaque_directory(
         && info.disk_kind == Some(entry::Kind::Repository)
         && match info.status {
             Status::Untracked => true,
-            Status::Ignored(kind) => opts.can_delete_ignored(kind),
+            Status::Ignored(kind) => opts.ignored_for_deletion.contains(kind),
             _ => false,
         }
     {
         let pathspec = !ctx.walk.pathspec.covers_directory(relative_path.as_bstr());
-        let ignored = ctx.walk.excludes.is_some()
-            && (opts.emit_ignored.is_none() || opts.ignored_for_deletion != IgnoredForDeletion::All);
+        let ignored = ctx.walk.excludes.is_some() && opts.ignored_for_deletion != IgnoredForDeletion::All;
         let (action, _) = visit(
             Mode::CheckDeletion { pathspec, ignored },
             path,
@@ -353,11 +444,7 @@ pub(super) fn inspect_opaque_directory(
         if action.is_break() {
             info.status = Status::Pruned;
         }
-    } else if opts.hide_empty_ignored_directories()
-        && !opts.skip_ignored_directory_checks
-        && info.disk_kind == Some(entry::Kind::Directory)
-        && matches!(info.status, Status::Ignored(_))
-    {
+    } else if info.ignored_directory == classify::IgnoredDirectoryAction::CheckForContent {
         let (action, read_failed) = visit(Mode::CheckForContent, path, relative_path, ctx, opts, delegate, out)?;
         if read_failed {
             return Ok(None);
@@ -409,6 +496,31 @@ fn handle_error(
     delegate.visit_error(path, operation, error)?;
     out.read_dir_errors += 1;
     Ok(())
+}
+
+enum DirectoryEntry<'a> {
+    Cached(&'a (BString, CachedEntryKind)),
+    Disk(gix_fs::read_dir::DirEntry),
+}
+
+impl DirectoryEntry<'_> {
+    fn file_name(&self) -> Result<Cow<'_, OsStr>> {
+        match self {
+            Self::Cached((name, _)) => {
+                let path = gix_path::from_byte_slice(name)?;
+                if matches!(name.as_slice(), b"" | b"." | b"..")
+                    || name.find_byteset(b"/\0").is_some()
+                    || ((!cfg!(unix) || cfg!(target_os = "cygwin")) && path.file_name() != Some(path.as_os_str()))
+                {
+                    bail!(validation(format!(
+                        "Cached directory entry '{name}' is not a single file name"
+                    )));
+                }
+                Ok(Cow::Borrowed(path.as_os_str()))
+            }
+            Self::Disk(entry) => Ok(entry.file_name()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -615,8 +727,8 @@ impl Mark {
         }
 
         let ignored_can_collapse_for_deletion = (expendable == 0
-            || opts.can_delete_ignored(gix_ignore::Kind::Expendable))
-            && (precious == 0 || opts.can_delete_ignored(gix_ignore::Kind::Precious));
+            || opts.ignored_for_deletion.contains(gix_ignore::Kind::Expendable))
+            && (precious == 0 || opts.ignored_for_deletion.contains(gix_ignore::Kind::Precious));
         let collapse_untracked = opts.emit_untracked == CollapseDirectory
             && untracked != 0
             && untracked + expendable + precious == entries
@@ -712,10 +824,6 @@ impl Mark {
 }
 
 impl Options<'_> {
-    fn can_delete_ignored(&self, kind: gix_ignore::Kind) -> bool {
-        self.emit_ignored.is_some() && self.ignored_for_deletion.contains(kind)
-    }
-
     pub(super) fn is_linked_worktree(&self, path: &BStr) -> bool {
         self.worktree_relative_worktree_dirs
             .is_some_and(|worktrees| self.path_set_contains(worktrees, path))
@@ -749,7 +857,7 @@ impl Options<'_> {
             })
     }
 
-    pub(super) fn hide_empty_ignored_directories(&self) -> bool {
+    fn hide_empty_ignored_directories(&self) -> bool {
         self.emit_ignored == Some(CollapseDirectory) && !self.emit_empty_directories && self.for_deletion.is_none()
     }
 
@@ -764,6 +872,38 @@ impl Options<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_names_match_native_path_components() -> gix_error::TestResult {
+        for name in [
+            b"".as_slice(),
+            b".",
+            b"..",
+            b"...",
+            b"file",
+            b"file.",
+            b"file ",
+            b"nested/file",
+            b"/absolute",
+            b"trailing/",
+            b"nul\0",
+            b"nested\\file",
+            b"C:file",
+            b"C:\\file",
+            b"\\\\server\\file",
+            b"\xff",
+        ] {
+            let expected = gix_path::from_byte_slice(name)
+                .is_ok_and(|path| !name.contains(&0) && path.file_name() == Some(path.as_os_str()));
+            let cached = (BString::from(name), entry::Kind::File.into());
+            assert_eq!(
+                DirectoryEntry::Cached(&cached).file_name().is_ok(),
+                expected,
+                "cached name {name:?} must retain native path validation"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn directory_read_failures_follow_deletion_policy() -> gix_testtools::TestResult {

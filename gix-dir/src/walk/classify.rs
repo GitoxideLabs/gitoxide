@@ -13,7 +13,7 @@ use gix_pathspec::search::DirectoryMatch;
 use crate::{
     Entry, EntryRef, entry,
     entry::PathspecMatch,
-    walk::{self, Delegate, EmissionMode, ForDeletionMode, Options, function::can_recurse},
+    walk::{self, CachedEntryKind, Delegate, ForDeletionMode, IgnoredDirectories, Options, function::can_recurse},
 };
 
 pub(super) struct Context<'a> {
@@ -71,19 +71,22 @@ impl walk::Context<'_> {
     pub(super) fn match_pathspec(
         &mut self,
         path: &BStr,
-        kind: Option<entry::Kind>,
+        kind: Option<CachedEntryKind>,
         parent_covers_immediate_files: bool,
     ) -> Result<DirectoryMatch<'_>> {
-        if kind == Some(entry::Kind::Directory) {
+        if kind == Some(entry::Kind::Directory.into()) {
             return self.pathspec.match_directory(path, self.pathspec_attributes);
         }
-        let matched = if parent_covers_immediate_files && matches!(kind, Some(entry::Kind::File | entry::Kind::Symlink))
-        {
+        let matched = if parent_covers_immediate_files
+            && matches!(
+                kind,
+                Some(CachedEntryKind::Known(entry::Kind::File | entry::Kind::Symlink) | CachedEntryKind::FileOrSymlink)
+            ) {
             self.pathspec.match_file_for_collapse(path, self.pathspec_attributes)?
         } else {
             self.pathspec.pattern_matching_relative_path(
                 path,
-                kind.map(|kind| kind.is_dir()),
+                kind.map(CachedEntryKind::is_dir),
                 self.pathspec_attributes,
             )?
         };
@@ -97,17 +100,18 @@ impl walk::Context<'_> {
         &mut self,
         rela_path: &BStr,
         path: &Path,
-        kind: Option<entry::Kind>,
+        kind: Option<CachedEntryKind>,
         symlinks_to_directories_are_ignored_like_directories: bool,
     ) -> Result<Option<gix_ignore::Kind>> {
         let Some(stack) = self.excludes.as_mut().filter(|_| !rela_path.is_empty()) else {
             return Ok(None);
         };
-        let is_dir = if symlinks_to_directories_are_ignored_like_directories && kind == Some(entry::Kind::Symlink) {
-            path.metadata().ok().map(|md| md.is_dir())
-        } else {
-            kind.map(|ft| ft.is_dir())
-        };
+        let is_dir =
+            if symlinks_to_directories_are_ignored_like_directories && kind == Some(entry::Kind::Symlink.into()) {
+                path.metadata().ok().map(|md| md.is_dir())
+            } else {
+                kind.map(CachedEntryKind::is_dir)
+            };
         stack
             .at_entry(rela_path, is_dir.map(is_dir_to_mode), self.objects)
             .map(|platform| platform.excluded_kind())
@@ -138,7 +142,17 @@ pub fn root(
         .resolved_worktree_root
         .clone()
         .unwrap_or_else(|| worktree_root.to_owned());
-    let mut out = path(&mut path_buf, buf, 0, file_kind, || Ok(None), false, options, ctx)?;
+    let mut out = path(
+        &mut path_buf,
+        buf,
+        0,
+        file_kind,
+        || Ok(None),
+        false,
+        options,
+        ctx.walk.index.entries(),
+        ctx,
+    )?;
     if options.for_deletion.is_some() && out.status.is_pruned() {
         return Ok((out, false, path_buf));
     }
@@ -152,7 +166,7 @@ pub fn root(
                 buf.as_bstr(),
                 buf.is_empty().then_some(worktree_root),
                 &mut out,
-                options.for_deletion,
+                options,
                 worktree_root_is_repository && buf.is_empty(),
                 delegate,
             )
@@ -184,12 +198,10 @@ pub fn root(
             || Ok(None),
             out.covers_immediate_files,
             options,
+            ctx.walk.index.entries(),
             ctx,
         )?;
-        if !out.can_recurse(
-            options.for_deletion,
-            worktree_root_is_repository && options.for_deletion.is_none(),
-        ) {
+        if !out.can_recurse(worktree_root_is_repository && options.for_deletion.is_none()) {
             break;
         }
         last_length = Some(buf.len());
@@ -216,21 +228,31 @@ pub struct Outcome {
     /// A directory-only operand allows this directory to summarize its immediate files during cleanup.
     pub(super) covers_immediate_files: bool,
     pub(super) is_current_dir: bool,
-    pub(super) recurse_ignored: bool,
+    pub(super) ignored_directory: IgnoredDirectoryAction,
+}
+
+#[derive(Default, Debug, Copy, Clone, PartialEq, Eq)]
+pub(super) enum IgnoredDirectoryAction {
+    #[default]
+    Opaque,
+    CheckForContent,
+    Recurse,
 }
 
 impl Outcome {
-    pub(super) fn can_recurse(self, for_deletion: Option<ForDeletionMode>, worktree_root_is_repository: bool) -> bool {
-        if for_deletion.is_some() && matches!(self.status, entry::Status::Ignored(_)) {
-            return self.recurse_ignored;
-        }
-        self.recurse_ignored
-            || self.status.can_recurse(
-                self.disk_kind,
-                self.pathspec_match,
-                for_deletion,
-                worktree_root_is_repository,
-            )
+    pub(super) fn can_recurse(self, worktree_root_is_repository: bool) -> bool {
+        let is_dir_on_disk = self
+            .disk_kind
+            .is_some_and(|kind| kind.is_recursable_dir() || worktree_root_is_repository && kind.is_dir());
+        is_dir_on_disk
+            && match self.status {
+                entry::Status::Pruned => false,
+                // Tracked directories cannot be deletion candidates. Check their children
+                // independently, since an exclusion can match just the directory name.
+                entry::Status::Tracked => true,
+                entry::Status::Untracked => self.pathspec_match != Some(PathspecMatch::Excluded),
+                entry::Status::Ignored(_) => self.ignored_directory == IgnoredDirectoryAction::Recurse,
+            }
     }
 
     fn with_status(mut self, status: entry::Status) -> Self {
@@ -255,7 +277,7 @@ impl From<&Entry> for Outcome {
             pathspec_match: e.pathspec_match,
             covers_immediate_files: false,
             is_current_dir: false,
-            recurse_ignored: false,
+            ignored_directory: Default::default(),
         }
     }
 }
@@ -292,9 +314,10 @@ pub fn path(
     rela_path: &mut BString,
     filename_start_idx: usize,
     disk_kind: Option<entry::Kind>,
-    on_demand_disk_kind: impl FnOnce() -> io::Result<Option<entry::Kind>>,
+    on_demand_disk_kind: impl FnOnce() -> io::Result<Option<CachedEntryKind>>,
     parent_covers_immediate_files: bool,
     options: Options<'_>,
+    index_entries: &[gix_index::Entry],
     ctx: &mut Context<'_>,
 ) -> Result<Outcome> {
     let (is_protected_path, contains_protected_path) = if options.for_deletion.is_some() {
@@ -315,7 +338,6 @@ pub fn path(
     let Options {
         ignore_case,
         recurse_repositories,
-        emit_ignored,
         for_deletion,
         classify_untracked_bare_repositories,
         symlinks_to_directories_are_ignored_like_directories,
@@ -323,7 +345,7 @@ pub fn path(
     } = options;
     let disk_kind_or_read = || {
         if disk_kind.is_some() {
-            return Ok(disk_kind);
+            return Ok(disk_kind.map(Into::into));
         }
         on_demand_disk_kind().or_raise(|| message!("Could not determine the type of {path:?}"))
     };
@@ -335,7 +357,7 @@ pub fn path(
         pathspec_match: None,
         covers_immediate_files: false,
         is_current_dir: false,
-        recurse_ignored: false,
+        ignored_directory: Default::default(),
     };
     if is_protected_path {
         let kind = disk_kind_or_read()?;
@@ -343,7 +365,7 @@ pub fn path(
             .match_pathspec(rela_path.as_bstr(), kind, parent_covers_immediate_files)?
             .matched
             .map(Into::into);
-        return Ok(out.with_kind(kind, None));
+        return Ok(out.with_kind(kind.and_then(CachedEntryKind::known), None));
     }
     if is_eq(rela_path[filename_start_idx..].as_bstr(), ".git", ignore_case) {
         out.pathspec_match = ctx
@@ -356,10 +378,10 @@ pub fn path(
             .map(Into::into);
         if for_deletion.is_some()
             && let Some(excluded) = ctx
-                .excluded_kind(rela_path.as_bstr(), path, disk_kind, false)?
+                .excluded_kind(rela_path.as_bstr(), path, disk_kind.map(Into::into), false)?
                 .filter(|_| filename_start_idx > 0)
         {
-            out.disk_kind = disk_kind_or_read()?;
+            out.disk_kind = disk_kind_or_read()?.and_then(CachedEntryKind::known);
             if matches!(out.disk_kind, Some(entry::Kind::File | entry::Kind::Symlink)) {
                 out.status = entry::Status::Ignored(excluded);
             }
@@ -378,13 +400,16 @@ pub fn path(
     let (uptodate_index_kind, mut index_kind, property) = resolve_file_type_with_index(
         rela_path,
         ctx.index,
+        index_entries,
         ctx.ignore_case_index_lookup.filter(|_| ignore_case),
     );
     // The directory entry's type determines whether a deletion walk can descend.
-    let mut kind = match uptodate_index_kind.filter(|kind| for_deletion.is_none() || !kind.is_dir()) {
-        Some(kind) => Some(kind),
+    let observed = match uptodate_index_kind.filter(|kind| for_deletion.is_none() || !kind.is_dir()) {
+        Some(kind) => Some(kind.into()),
         None => disk_kind_or_read()?,
     };
+    let is_directory = observed.map(CachedEntryKind::is_dir);
+    let mut kind = observed.and_then(CachedEntryKind::known);
     let (contains_git_dir, contains_current_dir) = if (protected_git_dir.is_some() || protected_current_dir.is_some())
         && (kind.is_some_and(|kind| kind.is_dir()) || rela_path.is_empty())
     {
@@ -424,9 +449,9 @@ pub fn path(
     }
 
     let kind_for_pathspec = if kind == Some(entry::Kind::Directory) && index_kind == Some(entry::Kind::Repository) {
-        Some(entry::Kind::Repository)
+        Some(entry::Kind::Repository.into())
     } else {
-        kind
+        observed
     };
     let DirectoryMatch {
         matched,
@@ -444,7 +469,7 @@ pub fn path(
     }
 
     let maybe_status = if property.is_none() {
-        (index_kind == Some(entry::Kind::Repository) || index_kind.map(|k| k.is_dir()) == kind.map(|k| k.is_dir()))
+        (index_kind == Some(entry::Kind::Repository) || index_kind.map(|k| k.is_dir()) == is_directory)
             .then_some(entry::Status::Tracked)
     } else {
         out.property = property;
@@ -465,7 +490,7 @@ pub fn path(
     let excluded = ctx.excluded_kind(
         rela_path.as_bstr(),
         path,
-        kind,
+        observed,
         symlinks_to_directories_are_ignored_like_directories,
     )?;
     let mut maybe_upgrade_to_repository = |current_kind, find_harder: bool| {
@@ -479,59 +504,57 @@ pub fn path(
         )
     };
     let status = if let Some(excluded) = excluded {
-        if emit_ignored.is_some() && kind == Some(entry::Kind::Directory) {
-            if for_deletion == Some(ForDeletionMode::OpaqueIgnoredDirectories)
-                && emit_ignored == Some(EmissionMode::CollapseDirectory)
-                && !options.emit_collapsed
-                && options.ignored_for_deletion.contains(excluded)
-                && !contains_git_dir
-                && !contains_current_dir
-                && !contains_protected_path
-                && ctx.pathspec.covers_directory(rela_path.as_bstr())
-            {
-                return Ok(out
-                    .with_status(entry::Status::Ignored(excluded))
-                    .with_kind(kind, index_kind));
-            }
-            // Descendants of an expendable directory can still be precious.
-            let inspect_ignored_for_deletion = for_deletion.is_some()
-                && (options.ignored_for_deletion.contains(excluded)
-                    || options.ignored_for_deletion.contains(gix_ignore::Kind::Precious));
-            let find_repositories = matches!(
-                for_deletion,
-                Some(
+        if kind == Some(entry::Kind::Directory) {
+            if let Some(mode) = for_deletion {
+                if mode == ForDeletionMode::OpaqueIgnoredDirectories
+                    && options.ignored_for_deletion.contains(excluded)
+                    && !contains_git_dir
+                    && !contains_current_dir
+                    && !contains_protected_path
+                    && ctx.pathspec.covers_directory(rela_path.as_bstr())
+                {
+                    return Ok(out
+                        .with_status(entry::Status::Ignored(excluded))
+                        .with_kind(kind, index_kind));
+                }
+                // Descendants of an expendable directory can still be precious.
+                let inspect_for_deletion = options.ignored_for_deletion.contains(excluded)
+                    || options.ignored_for_deletion.contains(gix_ignore::Kind::Precious);
+                let find_repositories = matches!(
+                    mode,
                     ForDeletionMode::FindNonBareRepositoriesInIgnoredDirectories
                         | ForDeletionMode::FindRepositoriesInIgnoredDirectories
-                )
-            );
-            let find_bare = inspect_ignored_for_deletion
-                || for_deletion == Some(ForDeletionMode::FindRepositoriesInIgnoredDirectories)
-                || matches!(
-                    for_deletion,
-                    Some(
-                        ForDeletionMode::IgnoredDirectoriesCanHideNestedRepositories
-                            | ForDeletionMode::OpaqueIgnoredDirectories
-                    )
-                ) && out.pathspec_match.is_some_and(|m| m != PathspecMatch::Excluded);
-            let inspect_ignored_for_exclusions = for_deletion.is_none()
-                && options.preserve_pathspec_exclusions
+                );
+                let find_bare = inspect_for_deletion
+                    || mode == ForDeletionMode::FindRepositoriesInIgnoredDirectories
+                    || !find_repositories && out.pathspec_match.is_some_and(|m| m != PathspecMatch::Excluded);
+                if find_bare || find_repositories {
+                    kind = maybe_upgrade_to_repository(kind, find_bare);
+                }
+                if kind == Some(entry::Kind::Directory)
+                    && out.pathspec_match != Some(PathspecMatch::Excluded)
+                    && (inspect_for_deletion || find_repositories || contains_protected_path)
+                {
+                    out.ignored_directory = IgnoredDirectoryAction::Recurse;
+                }
+            } else if let IgnoredDirectories::Inspect { check_empty } = options.ignored_directories
                 && out.pathspec_match != Some(PathspecMatch::Excluded)
-                && ctx.pathspec.could_exclude_in_directory(rela_path.as_bstr());
-            if find_bare
-                || find_repositories
-                || inspect_ignored_for_exclusions
-                || options.hide_empty_ignored_directories()
-                    && (!options.skip_ignored_directory_checks || out.pathspec_match.is_none_or(|m| !m.should_ignore()))
             {
-                kind = maybe_upgrade_to_repository(kind, find_bare);
+                // A pathspec chooses what to look for once the walk permits inspection.
+                let recurse = out.pathspec_match != Some(PathspecMatch::Always)
+                    || options.preserve_pathspec_exclusions
+                        && ctx.pathspec.could_exclude_in_directory(rela_path.as_bstr());
+                if recurse || check_empty {
+                    kind = maybe_upgrade_to_repository(kind, false);
+                    if kind == Some(entry::Kind::Directory) {
+                        out.ignored_directory = if recurse {
+                            IgnoredDirectoryAction::Recurse
+                        } else {
+                            IgnoredDirectoryAction::CheckForContent
+                        };
+                    }
+                }
             }
-            out.recurse_ignored = kind.is_some_and(|d| d.is_recursable_dir())
-                && out.pathspec_match != Some(PathspecMatch::Excluded)
-                && if for_deletion.is_some() {
-                    inspect_ignored_for_deletion || find_repositories || contains_protected_path
-                } else {
-                    out.pathspec_match.is_none() || inspect_ignored_for_exclusions
-                };
         }
         entry::Status::Ignored(excluded)
     } else if kind.is_some_and(|ft| ft.is_dir()) {
@@ -552,7 +575,7 @@ pub fn path(
         return Ok(out.with_kind(kind, index_kind));
     }
     let mut out = out.with_status(status).with_kind(kind, index_kind);
-    if contains_git_dir && !rela_path.is_empty() && !out.can_recurse(for_deletion, false) {
+    if contains_git_dir && !rela_path.is_empty() && !out.can_recurse(false) {
         // An opaque directory would also remove the Git directory it contains.
         out.status = entry::Status::Pruned;
     }
@@ -612,8 +635,13 @@ pub fn maybe_upgrade_to_repository(
 fn resolve_file_type_with_index(
     rela_path: &mut BString,
     index: &gix_index::State,
+    index_entries: &[gix_index::Entry],
     ignore_case: Option<&gix_index::AccelerateLookup<'_>>,
 ) -> (Option<entry::Kind>, Option<entry::Kind>, Option<entry::Property>) {
+    // The worktree root has no index entry, so classifying it needs no path lookup.
+    if rela_path.is_empty() {
+        return (None, None, None);
+    }
     // TODO: either get this to work for icase as well, or remove the need for it. Logic is different in both branches.
     let mut special_property = None;
 
@@ -677,9 +705,15 @@ fn resolve_file_type_with_index(
             }
         }
     } else {
+        let start = index_entries.partition_point(|entry| entry.path(index) < rela_path.as_bstr());
+        let candidates = &index_entries[start..];
+        let end = candidates
+            .iter()
+            .take_while(|entry| entry.path(index) == rela_path)
+            .count();
         // Prefer our side's type, but conflicts without ours are tracked as well.
-        match index.entry_range(rela_path.as_bstr()) {
-            None => {
+        match &candidates[..end] {
+            [] => {
                 rela_path.push(b'/');
                 let res = index.prefixed_entries_range(rela_path.as_bstr());
                 rela_path.pop();
@@ -714,8 +748,7 @@ fn resolve_file_type_with_index(
                 }
                 (kind, is_tracked.then_some(entry::Kind::Directory))
             }
-            Some(range) => {
-                let entries = &index.entries()[range];
+            entries => {
                 let entry = entries
                     .iter()
                     .find(|entry| entry.stage() == gix_index::entry::Stage::Ours)

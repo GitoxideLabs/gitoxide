@@ -6,24 +6,24 @@ use std::{
 
 use gix::{
     Repository, Result,
-    error::{ResultExt, bail, validation},
+    error::ResultExt,
     notify::{Layout, RepositoryMonitor, WorktreeChange},
 };
+
+mod status;
+pub use status::{StatusOptions, status};
 
 /// Print repository invalidations until interrupted, reopening only when the monitor needs maintenance.
 /// The caller creates the detached monitor and controls repository discovery through `opener`.
 /// This logs hints; consumers still need to reconcile their baselines after loss or full invalidation.
 pub fn function(
     mut monitor: RepositoryMonitor,
-    poll_interval: Duration,
     mut opener: impl FnMut() -> Result<Repository>,
     mut out: impl Write,
     mut err: impl Write,
     mut should_interrupt: impl FnMut() -> bool,
 ) -> Result<()> {
-    if poll_interval.is_zero() {
-        bail!(validation("the maximum idle wait must be positive"));
-    }
+    let poll_interval = monitor.options().poll_interval;
     writeln!(
         out,
         "Initial selected layout (before service; selected repository only): {:#?}",
@@ -108,15 +108,23 @@ pub fn function(
         }
         out.flush().or_error()?;
         err.flush().or_error()?;
-        thread::sleep(
+        sleep(
             monitor
                 .next_timeout(Instant::now())
                 .unwrap_or(poll_interval)
-                .min(poll_interval)
-                .min(Duration::from_millis(250)),
+                .min(poll_interval),
         );
     }
     Ok(())
+}
+
+fn sleep(mut wait: Duration) {
+    // Keep Ctrl-C responsive during long idle waits without servicing the monitors.
+    while !wait.is_zero() && !gix::interrupt::is_triggered() {
+        let chunk = wait.min(Duration::from_millis(250));
+        thread::sleep(chunk);
+        wait -= chunk;
+    }
 }
 
 #[derive(Default)]
@@ -177,6 +185,7 @@ mod tests {
 
     fn layout(name: &str) -> Layout {
         Layout {
+            registration: None,
             git_dir: name.into(),
             common_dir: "common".into(),
             worktree: Some(name.into()),

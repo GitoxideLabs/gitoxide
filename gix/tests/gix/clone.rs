@@ -868,6 +868,10 @@ mod blocking_io {
         assert_remote_default_branch(&repo, "origin", "refs/remotes/origin/main", "refs/heads/main")?;
         let index = repo.index()?;
         assert_eq!(index.entries().len(), 1, "All entries are known as per HEAD tree");
+        assert!(
+            index.tree_is_known_equal(&repo.head_tree_id()?, Default::default()),
+            "the index written by clone has a valid cache-tree for HEAD"
+        );
 
         assure_index_entries_on_disk(&index, repo.workdir().expect("non-bare"))?;
         Ok(())

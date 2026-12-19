@@ -229,6 +229,7 @@ fn changed_and_untracked() {
         gix_dir::walk::Outcome {
             read_dir_calls: 3,
             read_dir_errors: 0,
+            cached_dir_listings: 0,
             returned_entries: 2,
             seen_entries: 8,
         }
@@ -510,7 +511,7 @@ fn comparison_errors_are_local_unless_cancelled() -> gix_testtools::TestResult {
             |index, worktree, objects, context, mut options| {
                 let interrupt = AtomicBool::new(false);
                 // Panic in the status worker itself rather than in one of its chunk workers.
-                options.tracked_file_modifications.thread_limit = Some(1);
+                options.tracked_file_modifications.thread_pool = None;
                 index_as_worktree_with_renames(
                     index,
                     worktree,
@@ -644,7 +645,7 @@ fn entry_errors_reach_the_visitor_with_or_without_rewrites() -> gix_error::TestR
                     if !mode_zero_blocks_reads(worktree)? {
                         return Ok(());
                     }
-                    options.tracked_file_modifications.thread_limit = Some(1);
+                    options.tracked_file_modifications.thread_pool = None;
                     options.sorting = sorting;
 
                     let mut visitor = EntryErrorRecorder {
@@ -877,8 +878,37 @@ fn untracked_file_changed_after_open(process: &'static str) -> gix_testtools::Te
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn cached_rewrites_use_the_same_clean_filter_as_streaming() {
+    fixture_filtered_detailed(
+        "status_untracked_race.sh",
+        "",
+        &[],
+        &[
+            Expectation::DirwalkEntry {
+                rela_path: "renamed",
+                status: gix_dir::entry::Status::Untracked,
+                disk_kind: Some(gix_dir::entry::Kind::File),
+            },
+            Expectation::Modification {
+                rela_path: "source",
+                status: Change::Removed.into(),
+            },
+        ],
+        Some(gix_diff::Rewrites {
+            percentage: None,
+            ..Default::default()
+        }),
+        Some(Default::default()),
+        Fixture::ReadOnlyWithCleanFilter("sed s/original/transformed/"),
+    );
+}
+
 enum Fixture {
     ReadOnly,
+    #[cfg(unix)]
+    ReadOnlyWithCleanFilter(&'static str),
     ReadOnlyNeedsArchive,
     WritableWithFilterProcess(&'static str),
 }
@@ -892,6 +922,12 @@ fn fixture_filtered_detailed(
     dirwalk: Option<gix_dir::walk::Options>,
     fixture: Fixture,
 ) -> Outcome {
+    let compare_cached_entries = match &fixture {
+        Fixture::ReadOnly | Fixture::ReadOnlyNeedsArchive => true,
+        #[cfg(unix)]
+        Fixture::ReadOnlyWithCleanFilter(_) => true,
+        _ => false,
+    };
     with_sorted_fixture(
         script,
         subdir,
@@ -900,6 +936,41 @@ fn fixture_filtered_detailed(
         dirwalk,
         fixture,
         |index, worktree, objects, context, options| {
+            let cached = if compare_cached_entries {
+                let mut raw = Recorder::default();
+                index_as_worktree_with_renames(
+                    index,
+                    worktree,
+                    &mut raw,
+                    FastEq,
+                    crate::index_as_worktree::SubmoduleStatusMock { dirty: false },
+                    objects.clone(),
+                    &mut gix_utils::progress::Discard,
+                    Context {
+                        pathspec: context.pathspec.clone(),
+                        resource_cache: context.resource_cache.clone(),
+                        fsmonitor: context.fsmonitor,
+                        dirwalk: DirwalkContext {
+                            observer: None,
+                            ..context.dirwalk
+                        },
+                    },
+                    || false,
+                    Options {
+                        rewrites: None,
+                        ..options.clone()
+                    },
+                )
+                .expect("collecting underlying entries succeeds");
+                let entries = raw
+                    .records
+                    .into_iter()
+                    .collect::<ExnResult<Vec<_>, _>>()
+                    .expect("each underlying entry can be checked");
+                Some((entries, context.resource_cache.clone()))
+            } else {
+                None
+            };
             let mut recorder = Recorder::default();
             let mut outcome = index_as_worktree_with_renames(
                 index,
@@ -907,11 +978,11 @@ fn fixture_filtered_detailed(
                 &mut recorder,
                 FastEq,
                 crate::index_as_worktree::SubmoduleStatusMock { dirty: false },
-                objects,
+                objects.clone(),
                 &mut gix_utils::progress::Discard,
                 context,
                 || false,
-                options,
+                options.clone(),
             )
             .expect("the sorted fixture scan succeeds");
 
@@ -923,6 +994,72 @@ fn fixture_filtered_detailed(
             let actual = records_to_expectations(&records);
             assert_eq!(actual, expected);
             assert_summary(&records, expected);
+            if let Some((entries, mut cache)) = cached {
+                let mut recomputed = Recorder::default();
+                let rewrite_outcome = index_as_worktree_with_renames::track_rewrites(
+                    index,
+                    worktree,
+                    entries.iter().cloned(),
+                    &mut recomputed,
+                    &mut cache,
+                    &objects,
+                    || false,
+                    options.rewrites,
+                    options.sorting,
+                )
+                .expect("cached entries use the existing rewrite engine");
+                let recomputed = recomputed
+                    .records
+                    .into_iter()
+                    .collect::<ExnResult<Vec<_>, _>>()
+                    .expect("each cached entry can be checked");
+                assert_eq!(
+                    records_to_expectations(&recomputed),
+                    actual,
+                    "cached and streaming entries produce the same rewrites and ordering"
+                );
+                assert_eq!(
+                    rewrite_outcome, outcome.rewrites,
+                    "cached and streaming tracking perform the same similarity and copy checks"
+                );
+                let mut cancelled_records = Recorder::default();
+                assert!(
+                    index_as_worktree_with_renames::track_rewrites(
+                        index,
+                        worktree,
+                        entries,
+                        &mut cancelled_records,
+                        &mut cache,
+                        &objects,
+                        || true,
+                        options.rewrites,
+                        options.sorting,
+                    )
+                    .expect_err("cached tracking honors cancellation before the first entry")
+                    .is_cancelled()
+                );
+                assert!(cancelled_records.records.is_empty(), "cancellation emits no entries");
+                if let Some(rewrite) = recomputed
+                    .into_iter()
+                    .find(|entry| matches!(entry, Entry::Rewrite { .. }))
+                {
+                    assert!(
+                        index_as_worktree_with_renames::track_rewrites(
+                            index,
+                            worktree,
+                            [rewrite],
+                            &mut Recorder::default(),
+                            &mut cache,
+                            &objects,
+                            || false,
+                            options.rewrites,
+                            options.sorting,
+                        )
+                        .expect_err("already paired rewrites are invalid input")
+                        .is_validation()
+                    );
+                }
+            }
             outcome.tracked_file_modification.worktree_bytes = 0;
             outcome.tracked_file_modification.worktree_files_read = 0;
             outcome.tracked_file_modification.entries_to_update = 0;
@@ -941,12 +1078,19 @@ fn with_sorted_fixture<T>(
     fixture: Fixture,
     run: impl FnOnce(&gix_index::State, &Path, gix_odb::HandleArc, Context<'_>, Options<'_>) -> T,
 ) -> T {
+    let clean_filter: Option<&str> = match &fixture {
+        #[cfg(unix)]
+        Fixture::ReadOnlyWithCleanFilter(clean) => Some(clean),
+        _ => None,
+    };
     let mut filter_process = None;
     let (worktree, tmp) = match fixture {
         Fixture::ReadOnly => {
             let dir = fixture_path(script).join(subdir);
             (dir, None::<gix_testtools::tempfile::TempDir>)
         }
+        #[cfg(unix)]
+        Fixture::ReadOnlyWithCleanFilter(_) => (fixture_path(script).join(subdir), None),
         Fixture::ReadOnlyNeedsArchive => {
             let dir = gix_testtools::scripted_fixture_read_only_needs_archive(script)
                 .expect("script works")
@@ -995,6 +1139,16 @@ fn with_sorted_fixture<T>(
             required: true,
         });
     }
+    if let Some(clean) = clean_filter {
+        filter.driver_state_mut().context.worktree_dir = Some(worktree.clone());
+        filter.options_mut().drivers.push(gix_filter::Driver {
+            name: "race".into(),
+            clean: Some(clean.into()),
+            smudge: None,
+            process: None,
+            required: true,
+        });
+    }
     let resource_cache = gix_diff::blob::Platform::new(
         Default::default(),
         gix_diff::blob::Pipeline::new(
@@ -1018,22 +1172,27 @@ fn with_sorted_fixture<T>(
     let context = Context {
         pathspec: search,
         resource_cache,
+        fsmonitor: None,
         dirwalk: DirwalkContext {
             git_dir_realpath: &git_dir_real,
             current_dir: &cwd,
             ignore_case_index_lookup: None,
+            cached_listing: None,
+            observer: None,
         },
     };
     let options = Options {
         tracked_file_modifications: gix_status::index_as_worktree::Options {
             fs: capabilities,
             stat: crate::index_as_worktree::TEST_OPTIONS,
+            thread_pool: Some(gix_parallel::ThreadPool::new(2, None).expect("start tracked and directory workers")),
             ..Default::default()
         },
         fscache: false,
         dirwalk,
         sorting: Some(Sorting::ByPathCaseSensitive),
         rewrites,
+        rewrites_tracked_only: false,
     };
 
     run(

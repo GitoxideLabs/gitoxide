@@ -55,12 +55,9 @@ impl File {
         })
     }
 
-    /// Open an index file at `path` with `options`, assuming `object_hash` is used throughout the file. If `skip_hash` is `true`,
-    /// we will not get or compare the checksum of the index at all, which generally increases performance of this method by a factor
-    /// of 2 or more.
-    ///
-    /// Note that the verification of the file hash depends on `options`, and even then it's performed after the file was read and not
-    /// before it is read. That way, invalid files would see a more descriptive error message as we try to parse them.
+    /// Open an index file at `path` with `options`, assuming `object_hash` is used throughout the file.
+    /// If `skip_hash` is `true`, skip hashing the file to verify its trailing checksum.
+    /// Read the checksum and compare it with `options.expected_checksum` when provided.
     pub fn at(
         path: impl Into<PathBuf>,
         object_hash: gix_hash::Kind,
@@ -94,18 +91,13 @@ impl File {
         skip_hash: bool,
         options: decode::Options,
     ) -> Result<Self> {
-        let (data, mtime) = {
-            // SAFETY: we have to take the risk of somebody changing the file underneath. Git never writes into the same file.
-            #[expect(unsafe_code)]
-            let data = unsafe { memmap2::MmapOptions::new().map_copy_read_only(&file) }
-                .or_raise(|| message("An IO error occurred while opening the index"))?;
+        let (data, mtime, file) = {
+            let data = super::map_index(&file).or_raise(|| message("An IO error occurred while opening the index"))?;
+            // Validate the minimum header and trailer size before locating the checksum.
+            decode::header::decode(&data, object_hash)?;
 
-            // Let the decoder report truncated files before trying to read their checksum.
-            if !skip_hash && data.len() >= object_hash.len_in_bytes() {
-                // Note that even though it's trivial to offload this into a thread, which is worth it for all but the smallest
-                // index files, we choose more safety here just like git does and don't even try to decode the index if the hashes
-                // don't match.
-                // Thanks to `skip_hash`, we can get performance and it's under caller control, at the cost of some safety.
+            if !skip_hash {
+                // When verification is requested, detect a checksum mismatch before decoding entries.
                 let expected =
                     gix_hash::ObjectId::from_bytes_or_panic(&data[data.len() - object_hash.len_in_bytes()..]);
                 if !expected.is_null() {
@@ -130,11 +122,15 @@ impl File {
                 .metadata()
                 .and_then(|metadata| metadata.modified())
                 .or_raise(|| message("An IO error occurred while opening the index"))?;
-            (data, mtime.into())
+            (data, mtime.into(), file)
         };
 
         let (state, checksum) = State::from_bytes(&data, mtime, object_hash, options)?;
-        let mut file = File { state, path, checksum };
+        let mut file = File {
+            state,
+            path,
+            snapshot: super::Snapshot::new(checksum.unwrap_or_else(|| object_hash.null()), Some(file)),
+        };
         if let Some(mut link) = file.link.take() {
             link.dissolve_into(&mut file, object_hash, skip_hash, options)?;
         }
@@ -149,7 +145,7 @@ impl File {
         File {
             state,
             path: path.into(),
-            checksum: None,
+            snapshot: None,
         }
     }
 }

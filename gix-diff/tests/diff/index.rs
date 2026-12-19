@@ -288,6 +288,11 @@ fn rename_by_similarity() -> TestResult {
                 FILE,
             ),
             id: Oid(4),
+            similarity: Some(
+                Similarity(
+                    39000,
+                ),
+            ),
             copy: false,
         },
     ]
@@ -446,6 +451,11 @@ fn copies_by_similarity() -> TestResult {
                 FILE,
             ),
             id: Oid(2),
+            similarity: Some(
+                Similarity(
+                    52500,
+                ),
+            ),
             copy: true,
         },
         Rewrite {
@@ -461,6 +471,11 @@ fn copies_by_similarity() -> TestResult {
                 FILE,
             ),
             id: Oid(3),
+            similarity: Some(
+                Similarity(
+                    46666,
+                ),
+            ),
             copy: true,
         },
         Rewrite {
@@ -476,6 +491,11 @@ fn copies_by_similarity() -> TestResult {
                 FILE,
             ),
             id: Oid(4),
+            similarity: Some(
+                Similarity(
+                    46666,
+                ),
+            ),
             copy: true,
         },
         Modification {
@@ -561,6 +581,7 @@ fn copies_in_entire_tree_by_similarity() -> TestResult {
                 FILE,
             ),
             id: Oid(1),
+            similarity: None,
             copy: true,
         },
         Rewrite {
@@ -576,6 +597,7 @@ fn copies_in_entire_tree_by_similarity() -> TestResult {
                 FILE,
             ),
             id: Oid(2),
+            similarity: None,
             copy: true,
         },
         Rewrite {
@@ -591,6 +613,11 @@ fn copies_in_entire_tree_by_similarity() -> TestResult {
                 FILE,
             ),
             id: Oid(4),
+            similarity: Some(
+                Similarity(
+                    45000,
+                ),
+            ),
             copy: true,
         },
         Modification {
@@ -654,6 +681,7 @@ fn copies_in_entire_tree_by_similarity_with_limit() -> TestResult {
                 FILE,
             ),
             id: Oid(1),
+            similarity: None,
             copy: true,
         },
         Rewrite {
@@ -669,6 +697,7 @@ fn copies_in_entire_tree_by_similarity_with_limit() -> TestResult {
                 FILE,
             ),
             id: Oid(2),
+            similarity: None,
             copy: true,
         },
         Modification {
@@ -737,6 +766,7 @@ fn realistic_renames_by_identity() -> TestResult {
                 FILE,
             ),
             id: Oid(1),
+            similarity: None,
             copy: true,
         },
         Rewrite {
@@ -752,6 +782,7 @@ fn realistic_renames_by_identity() -> TestResult {
                 FILE,
             ),
             id: Oid(1),
+            similarity: None,
             copy: false,
         },
         Modification {
@@ -897,6 +928,7 @@ fn realistic_renames_by_identity_3() -> TestResult {
                 FILE,
             ),
             id: Oid(1),
+            similarity: None,
             copy: false,
         },
         Rewrite {
@@ -912,6 +944,7 @@ fn realistic_renames_by_identity_3() -> TestResult {
                 FILE,
             ),
             id: Oid(1),
+            similarity: None,
             copy: false,
         },
     ]
@@ -1120,6 +1153,7 @@ fn realistic_renames_3_without_identity() -> TestResult {
                         FILE,
                     ),
                     id: Oid(1),
+                    similarity: None,
                     copy: false,
                 },
                 Rewrite {
@@ -1135,6 +1169,7 @@ fn realistic_renames_3_without_identity() -> TestResult {
                         FILE,
                     ),
                     id: Oid(2),
+                    similarity: None,
                     copy: false,
                 },
                 Rewrite {
@@ -1150,6 +1185,7 @@ fn realistic_renames_3_without_identity() -> TestResult {
                         FILE,
                     ),
                     id: Oid(3),
+                    similarity: None,
                     copy: false,
                 },
             ]

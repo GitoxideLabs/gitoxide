@@ -1,4 +1,8 @@
 use crate::Result;
+mod fsmonitor;
+mod fsmonitor_daemon;
+mod tree_index;
+mod untracked_cache;
 pub fn submodule_repo(name: &str) -> Result<gix::Repository> {
     use crate::util::named_subrepo_opts;
     Ok(named_subrepo_opts(
@@ -18,21 +22,40 @@ pub fn repo(name: &str) -> Result<gix::Repository> {
 }
 
 #[test]
-fn default_thread_limit() -> gix_error::TestResult {
-    let expected = cfg!(target_os = "macos").then_some(3);
+fn status_io_threads() -> gix_error::TestResult {
+    let mut repo = repo("untracked-only")?;
+    let default = cfg!(target_os = "macos").then_some(4);
     assert_eq!(
-        gix::status::index_worktree::Options::default().thread_limit,
-        expected,
-        "the default caps threads at three on macOS and leaves them unlimited elsewhere"
+        repo.status_thread_pool(None, None)?.size(),
+        gix::parallel::num_threads(default),
+        "the platform default limits macOS metadata contention"
     );
-    repo("untracked-only")?
-        .status(gix::progress::Discard)?
-        .index_worktree_options_mut(|opts| {
-            assert_eq!(
-                opts.thread_limit, expected,
-                "the status platform preserves the default thread limit"
-            );
-        });
+    repo.config_snapshot_mut()
+        .append_config(["gitoxide.core.ioThreads=2"], gix_config::Source::User)?;
+    let pool = repo.status_thread_pool(None, None)?;
+    assert_eq!(
+        pool.size(),
+        gix::parallel::num_threads(Some(2)),
+        "status honors the configured I/O budget"
+    );
+    assert_eq!(
+        repo.status_thread_pool(Some(1), None)?.size(),
+        1,
+        "explicit limits override configuration"
+    );
+    let mut expected = None;
+    for pool in [None, Some(repo.status_thread_pool(Some(1), None)?), Some(pool)] {
+        let entries = repo
+            .status(gix::progress::Discard, pool)?
+            .into_iter(None)?
+            .collect::<gix::Result<Vec<_>>>()?;
+        assert!(!entries.is_empty(), "inline and pooled scans both find untracked files");
+        assert_eq!(
+            &entries,
+            expected.get_or_insert_with(|| entries.clone()),
+            "all pool sizes return the same changes"
+        );
+    }
     Ok(())
 }
 
@@ -85,7 +108,7 @@ mod into_iter {
                 let mut paths = Vec::new();
                 let mut failures = Vec::new();
                 let mut iter = repo
-                    .status(gix::progress::Discard)?
+                    .status(gix::progress::Discard, None)?
                     .untracked_files(gix::status::UntrackedFiles::Files)
                     .index_worktree_rewrites(rewrites)
                     .into_index_worktree_iter(None)?;
@@ -151,7 +174,7 @@ mod into_iter {
             gix::open::Options::isolated().config_overrides([format!("filter.retry.clean={clean}")]),
         )?;
         let mut iter = repo
-            .status(gix::progress::Discard)?
+            .status(gix::progress::Discard, None)?
             .untracked_files(gix::status::UntrackedFiles::Files)
             .index_worktree_rewrites(Some(Rewrites::default()))
             .index_worktree_options_mut(|opts| opts.sorting = Some(Default::default()))
@@ -196,7 +219,7 @@ mod into_iter {
         assert_eq!(baseline.trim_end(), " M file", "Git detects the executable-bit change");
         let repo = gix::open_opts(&fixture, gix::open::Options::isolated())?;
         let mut iter = repo
-            .status(gix::progress::Discard)?
+            .status(gix::progress::Discard, None)?
             .untracked_files(gix::status::UntrackedFiles::None)
             .into_index_worktree_iter(None)?;
         let err = iter
@@ -251,7 +274,7 @@ mod into_iter {
             let mut changes = Vec::new();
             let mut failures = Vec::new();
             let mut iter = repo
-                .status(gix::progress::Discard)?
+                .status(gix::progress::Discard, None)?
                 .untracked_files(gix::status::UntrackedFiles::Files)
                 .index_worktree_rewrites(rewrites)
                 .index_worktree_options_mut(|opts| opts.sorting = sorting)
@@ -354,7 +377,7 @@ mod into_iter {
             let mut paths = Vec::new();
             let mut failures = Vec::new();
             let mut iter = repo
-                .status(gix::progress::Discard)?
+                .status(gix::progress::Discard, None)?
                 .untracked_files(untracked)
                 .into_index_worktree_iter(None)?;
             for item in iter.by_ref() {
@@ -395,7 +418,7 @@ mod into_iter {
         }
 
         let strict = repo
-            .status(gix::progress::Discard)?
+            .status(gix::progress::Discard, None)?
             .dirwalk_options(|opts| opts.for_deletion(Some(Default::default())))
             .into_index_worktree_iter(None)
             .and_then(|iter| iter.collect::<gix::Result<Vec<_>>>());
@@ -412,7 +435,7 @@ mod into_iter {
         let repo = crate::named_repo("status-deletion-mode.sh")?;
         for (mode, expected) in [(None, "sample"), (Some(Default::default()), "sample/remove")] {
             let mut paths = repo
-                .status(gix::progress::Discard)?
+                .status(gix::progress::Discard, None)?
                 .dirwalk_options(|opts| opts.for_deletion(mode))
                 .into_index_worktree_iter(None)?
                 .map(|item| item.map(|item| item.rela_path().to_owned()))
@@ -448,7 +471,7 @@ mod into_iter {
         );
 
         let mut actual = Vec::new();
-        for item in repo.status(gix::progress::Discard)?.into_iter(None)? {
+        for item in repo.status(gix::progress::Discard, None)?.into_iter(None)? {
             match item? {
                 Item::IndexWorktree(WorktreeItem::Modification {
                     rela_path,
@@ -473,7 +496,7 @@ mod into_iter {
 
         let mut untracked = Vec::new();
         for item in repo
-            .status(gix::progress::Discard)?
+            .status(gix::progress::Discard, None)?
             .dirwalk_options(|opts| opts.for_deletion(Some(Default::default())))
             .into_index_worktree_iter(None)?
         {
@@ -485,6 +508,51 @@ mod into_iter {
             untracked,
             [("tracked".into(), Some(gix::dir::entry::Kind::Symlink))],
             "the deletion walk presents the junction itself and never visits its children"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn status_reads_the_index_without_verifying_its_checksum() -> TestResult {
+        let (fixture, ()) = gix_testtools::scripted_fixture_read_only_with_post("make_status_repos.sh", 2, |state| {
+            if let gix_testtools::FixtureState::Uninitialized(path) = state {
+                let index_path = path.join("untracked-only/.git/index");
+                let mut bytes = std::fs::read(&index_path)?;
+                *bytes.last_mut().expect("the index has a checksum") ^= 1;
+                std::fs::write(index_path, bytes)?;
+            }
+            Ok(())
+        })?;
+        let repo = gix::open_opts(fixture.join("untracked-only"), gix::open::Options::isolated())?;
+        let mut paths = repo
+            .status(gix::progress::Discard, None)?
+            .into_iter(None)?
+            .map(|item| item.map(|item| item.location().to_string()))
+            .collect::<gix::Result<Vec<_>>>()?;
+        paths.sort();
+        assert_eq!(paths, ["new", "subdir/untracked"], "status decodes the index entries");
+        #[cfg(feature = "status-monitor")]
+        {
+            let mut synchronous_paths = repo
+                .status(gix::progress::Discard, None)?
+                .into_vec(None, &std::sync::atomic::AtomicBool::new(false))?
+                .into_iter()
+                .map(|item| item.location().to_string())
+                .collect::<Vec<_>>();
+            synchronous_paths.sort();
+            assert_eq!(
+                synchronous_paths, paths,
+                "both status entry points use the same index read policy"
+            );
+        }
+        assert!(!repo.is_dirty()?, "the checksum does not affect tracked-file status");
+        assert!(
+            repo.index().is_err(),
+            "the status snapshot cannot satisfy a verifying read"
+        );
+        assert!(
+            repo.open_index().is_err(),
+            "explicit verification still rejects the checksum"
         );
         Ok(())
     }
@@ -503,7 +571,7 @@ mod into_iter {
         let root = fixture.join("untracked-only");
         let repo = gix::open_opts(&root, gix::open::Options::isolated().filter_config_section(|_| false))?;
         let before = std::fs::metadata(&root)?.modified()?;
-        for item in repo.status(gix::progress::Discard)?.into_iter(None)? {
+        for item in repo.status(gix::progress::Discard, None)?.into_iter(None)? {
             item?;
         }
         assert_eq!(
@@ -531,7 +599,7 @@ mod into_iter {
             let mut index = repo.open_index()?;
             index.entries_mut()[0].stat = Default::default();
             let mut status = repo
-                .status(gix::progress::Discard)?
+                .status(gix::progress::Discard, None)?
                 .index(gix::worktree::IndexPersistedOrInMemory::InMemory(index))
                 .into_iter(None)?;
             for item in status.by_ref() {
@@ -545,6 +613,83 @@ mod into_iter {
                 trust == gix_sec::Trust::Full,
                 "only trusted configuration can omit checksums from refreshed indexes"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn content_check_with_identical_stat_needs_no_index_write() -> TestResult {
+        let root = gix_testtools::scripted_fixture_read_only("status-identical-stat.sh")?;
+        let repo = gix::open_opts(root, gix::open::Options::isolated())?;
+        let index = repo.index()?;
+        let entry = index
+            .entry_by_path("empty".into())
+            .expect("the fixture tracks the filtered file");
+        assert_eq!(entry.stat.size, 0, "the worktree file is empty");
+        assert!(!entry.id.is_empty_blob(), "the clean filter supplies content");
+
+        let mut status = repo
+            .status(gix::progress::Discard, None)?
+            .untracked_files(gix::status::UntrackedFiles::None)
+            .into_index_worktree_iter(None)?;
+        assert!(
+            status.next().transpose()?.is_none(),
+            "the filtered content matches the index"
+        );
+        let outcome = status.into_outcome().expect("status completed");
+        assert_eq!(
+            outcome.index_worktree.tracked_file_modification.worktree_files_read, 1,
+            "a zero cached size still requires checking the contents of a nonempty blob"
+        );
+        assert!(!outcome.has_changes(), "identical stat data needs no index write");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn git_staged_symlink_sizes_need_no_index_write() -> TestResult {
+        if gix_testtools::run_in_isolated_process()? {
+            return Ok(());
+        }
+        let (fixture, supported) =
+            gix_testtools::scripted_fixture_read_only_with_post("status-identical-stat.sh", 1, |fixture| {
+                let root = fixture.path().join("native-symlink");
+                if let gix_testtools::FixtureState::Uninitialized(_) = fixture {
+                    std::fs::create_dir(&root)?;
+                    match std::os::windows::fs::symlink_file("target", root.join("link")) {
+                        Ok(()) => {}
+                        Err(err)
+                            if err.kind() == std::io::ErrorKind::PermissionDenied
+                                || err.raw_os_error() == Some(1314) =>
+                        {
+                            return Ok(false);
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                    gix_testtools::git(&root, "init -q")?;
+                    gix_testtools::git(&root, "config core.symlinks true")?;
+                    gix_testtools::git(&root, "add link")?;
+                }
+                Ok(root.join("link").is_symlink())
+            })?;
+        if !supported {
+            return Ok(());
+        }
+        for fscache in [false, true] {
+            let repo = gix::open_opts(
+                fixture.join("native-symlink"),
+                gix::open::Options::isolated().config_overrides([format!("core.fscache={fscache}")]),
+            )?;
+            let index = repo.index()?;
+            let entry = index.entry_by_path("link".into()).expect("Git tracked the symlink");
+            assert_eq!(entry.stat.size, 6, "Git stores the target length");
+            let mut status = repo
+                .status(gix::progress::Discard, None)?
+                .untracked_files(gix::status::UntrackedFiles::None)
+                .into_index_worktree_iter(None)?;
+            assert!(status.next().transpose()?.is_none(), "the tracked link is clean");
+            let outcome = status.into_outcome().expect("status completed");
+            assert!(!outcome.has_changes(), "the saved target length is already current");
         }
         Ok(())
     }
@@ -569,7 +714,7 @@ mod into_iter {
             )?;
             for untracked in [UntrackedFiles::Files, UntrackedFiles::Collapsed] {
                 let items = repo
-                    .status(gix::progress::Discard)?
+                    .status(gix::progress::Discard, None)?
                     .untracked_files(untracked)
                     .into_iter(None)?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -626,7 +771,7 @@ mod into_iter {
         let mut index = repo.open_index()?;
         index.entries_mut()[0].stat = Default::default();
         index.write(Default::default(), gix::fs::SharedPermissions::Explicit(0o640))?;
-        let mut status = repo.status(gix::progress::Discard)?.into_iter(None)?;
+        let mut status = repo.status(gix::progress::Discard, None)?.into_iter(None)?;
         for item in status.by_ref() {
             item?;
         }
@@ -659,7 +804,7 @@ mod into_iter {
     fn submodule_tree_index_modification() -> TestResult {
         let repo = submodule_repo("git-mv-and-untracked-and-submodule-head-changed-and-modified")?;
         let mut status = repo
-            .status(gix::progress::Discard)?
+            .status(gix::progress::Discard, None)?
             .index_worktree_options_mut(|opts| {
                 opts.sorting =
                     Some(gix::status::plumbing::index_as_worktree_with_renames::Sorting::ByPathCaseSensitive);
@@ -689,6 +834,7 @@ mod into_iter {
                         FILE,
                     ),
                     id: Oid(1),
+                    similarity: None,
                     copy: false,
                 },
             ),
@@ -718,7 +864,7 @@ mod into_iter {
     fn submodule_fully_ignored_by_override() -> TestResult {
         let repo = submodule_repo("git-mv-and-untracked-and-submodule-head-changed-and-modified")?;
         let mut status = repo
-            .status(gix::progress::Discard)?
+            .status(gix::progress::Discard, None)?
             .index_worktree_options_mut(|opts| {
                 opts.sorting =
                     Some(gix::status::plumbing::index_as_worktree_with_renames::Sorting::ByPathCaseSensitive);
@@ -756,6 +902,7 @@ mod into_iter {
                         FILE,
                     ),
                     id: Oid(1),
+                    similarity: None,
                     copy: false,
                 },
             ),
@@ -784,7 +931,7 @@ mod into_iter {
     fn submodule_fully_ignored_by_configuration() -> TestResult {
         let repo = submodule_repo("git-mv-and-untracked-and-submodule-head-changed-and-modified-ignore-all")?;
         let mut status = repo
-            .status(gix::progress::Discard)?
+            .status(gix::progress::Discard, None)?
             .index_worktree_options_mut(|opts| {
                 opts.sorting =
                     Some(gix::status::plumbing::index_as_worktree_with_renames::Sorting::ByPathCaseSensitive);
@@ -824,7 +971,7 @@ mod into_iter {
     #[test]
     fn tree_index_modification_worktree_modification_racy_git() -> TestResult {
         let repo = repo("racy-git")?;
-        let mut status = repo.status(gix::progress::Discard)?.into_iter(None)?;
+        let mut status = repo.status(gix::progress::Discard, None)?.into_iter(None)?;
         let mut items: Vec<_> = status.by_ref().filter_map(std::result::Result::ok).collect();
         items.sort_by(|a, b| a.location().cmp(b.location()));
         assert_eq!(items.len(), 2, "1 modified in index, the same in worktree");
@@ -834,7 +981,7 @@ mod into_iter {
     #[test]
     fn untracked_unborn() -> TestResult {
         let repo = repo("untracked-unborn")?;
-        let mut status = repo.status(gix::progress::Discard)?.into_iter(None)?;
+        let mut status = repo.status(gix::progress::Discard, None)?.into_iter(None)?;
         let mut items: Vec<_> = status.by_ref().filter_map(std::result::Result::ok).collect();
         items.sort_by(|a, b| a.location().cmp(b.location()));
         insta::assert_debug_snapshot!(items, @r#"
@@ -864,7 +1011,7 @@ mod into_iter {
     #[test]
     fn added_unborn() -> TestResult {
         let repo = repo("added-unborn")?;
-        let mut status = repo.status(gix::progress::Discard)?.into_iter(None)?;
+        let mut status = repo.status(gix::progress::Discard, None)?.into_iter(None)?;
         let mut items: Vec<_> = status.by_ref().filter_map(std::result::Result::ok).collect();
         items.sort_by(|a, b| a.location().cmp(b.location()));
         let snapshot = gix_testtools::normalize_debug_snapshot(&items).0;
@@ -898,7 +1045,7 @@ mod into_iter {
     #[test]
     fn untracked_added() -> TestResult {
         let repo = repo("untracked-added")?;
-        let mut status = repo.status(gix::progress::Discard)?.into_iter(None)?;
+        let mut status = repo.status(gix::progress::Discard, None)?.into_iter(None)?;
         let mut items: Vec<_> = status.by_ref().filter_map(std::result::Result::ok).collect();
         items.sort_by(|a, b| a.location().cmp(b.location()));
         let snapshot = gix_testtools::normalize_debug_snapshot(&items).0;
@@ -923,7 +1070,7 @@ mod into_iter {
     #[cfg(unix)]
     fn submodule_assume_unchanged_replaced_with_symlink_is_ignored() -> TestResult {
         let repo = repo("submodule-assume-unchanged-symlink")?;
-        let mut status = repo.status(gix::progress::Discard)?.into_iter(None)?;
+        let mut status = repo.status(gix::progress::Discard, None)?.into_iter(None)?;
         let items: Vec<_> = status.by_ref().filter_map(std::result::Result::ok).collect();
         assert!(
             items.is_empty(),
@@ -947,7 +1094,7 @@ mod into_iter {
             gix::status::UntrackedFiles::Files,
         ] {
             let items = repo
-                .status(gix::progress::Discard)?
+                .status(gix::progress::Discard, None)?
                 .untracked_files(untracked)
                 .into_iter(None)?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -979,12 +1126,12 @@ mod into_iter {
             },
         )?;
         assert!(
-            status.status(entry, "d".into())?.is_some(),
+            status.status(entry, "d".into(), None)?.is_some(),
             "the unconfigured gitlink's changed commit is reported"
         );
         for path in ["module-link", "alias/d", "alias/../d"] {
             let err = status
-                .status(entry, path.into())
+                .status(entry, path.into(), None)
                 .expect_err("the provider must validate paths independently of worktree traversal");
             assert!(err.is_validation(), "the symlink in {path} is rejected: {err:?}");
         }
@@ -1012,7 +1159,7 @@ mod into_iter {
 
         let mut actual = Vec::new();
         for item in repo
-            .status(gix::progress::Discard)?
+            .status(gix::progress::Discard, None)?
             .untracked_files(UntrackedFiles::None)
             .into_iter(None)?
         {
@@ -1089,7 +1236,7 @@ mod into_iter {
                     },
                 )?;
                 assert_eq!(
-                    status.status(entry, "d".into())?.is_some(),
+                    status.status(entry, "d".into(), None)?.is_some(),
                     expected_dirty,
                     "the provider uses the effective parent worktree, including None: {modules}, {work_dir:?}"
                 );
@@ -1117,6 +1264,78 @@ mod into_iter {
     }
 
     #[test]
+    fn submodule_status_preserves_parent_namespace_without_inheriting_it_in_children() -> TestResult {
+        use gix::status::plumbing::index_as_worktree::traits::SubmoduleStatus;
+
+        if gix_testtools::run_in_isolated_process()? {
+            return Ok(());
+        }
+        let environment = gix_testtools::isolate_git_environment()?;
+        let fixture = gix_testtools::scripted_fixture_read_only("make_namespaced_submodule_status.sh")?;
+        let root = fixture.join("superproject");
+        let child_commit_id = gix::open_opts(root.join("d"), gix::open::Options::isolated())?
+            .head_id()?
+            .detach();
+        let ordinary = gix::open_opts(&root, gix::open::Options::isolated())?;
+        let mut runtime = ordinary.clone();
+        runtime.set_namespace("status")?;
+        let _environment = environment.set("GIT_NAMESPACE", "status");
+        let mut permissions = gix::open::Permissions::isolated();
+        permissions.env.git_prefix = gix_sec::Permission::Allow;
+        let environment = gix::open_opts(&root, gix::open::Options::isolated().permissions(permissions))?;
+
+        for (repo, ignored, source) in [
+            (ordinary, false, "ordinary"),
+            (environment, true, "environment"),
+            (runtime, true, "runtime"),
+        ] {
+            assert_eq!(
+                repo.namespace().is_some(),
+                ignored,
+                "{source}: the parent namespace is selected"
+            );
+            assert!(
+                repo.open_modules_file()?.is_none(),
+                "the fixture has no worktree .gitmodules"
+            );
+            let index = repo.index()?;
+            assert!(
+                index.entry_by_path(".gitmodules".into()).is_none(),
+                "the fixture forces .gitmodules fallback to the effective HEAD"
+            );
+            let entry = index.entry_by_path("d".into()).expect("the fixture has a gitlink");
+            let mut provider = gix::status::index_worktree::BuiltinSubmoduleStatus::new(
+                repo.clone().into_sync(),
+                Submodule::AsConfigured { check_dirty: false },
+            )?;
+            let mut cloned = provider.clone();
+            for provider in [&mut provider, &mut cloned] {
+                assert_eq!(
+                    provider.status(entry, "d".into(), None)?.is_none(),
+                    ignored,
+                    "{source}: providers and their clones use the parent namespace's ignore configuration"
+                );
+            }
+            let mut provider = gix::status::index_worktree::BuiltinSubmoduleStatus::new(
+                repo.into_sync(),
+                Submodule::Given {
+                    ignore: gix::submodule::config::Ignore::None,
+                    check_dirty: false,
+                },
+            )?;
+            let status = provider
+                .status(entry, "d".into(), None)?
+                .expect("the child commit differs from its indexed gitlink");
+            assert_eq!(
+                status.checked_out_head_id,
+                Some(child_commit_id),
+                "{source}: the child's HEAD is read from its own namespace"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn submodule_status_preserves_missing_configured_worktree() -> TestResult {
         use gix::status::plumbing::index_as_worktree::traits::SubmoduleStatus;
 
@@ -1138,7 +1357,7 @@ mod into_iter {
             Submodule::AsConfigured { check_dirty: false },
         )?;
         assert!(
-            status.status(entry, "d".into())?.is_none(),
+            status.status(entry, "d".into(), None)?.is_none(),
             "configured ignore=all does not require the missing worktree to become accessible"
         );
         Ok(())
@@ -1171,7 +1390,7 @@ mod into_iter {
                 },
             )?;
             let err = status
-                .status(entry, "d".into())
+                .status(entry, "d".into(), None)
                 .expect_err("empty core.worktree must propagate for configured and unconfigured gitlinks");
             assert!(
                 err.is_validation(),
@@ -1197,7 +1416,7 @@ mod into_iter {
                     ("all", Ignore::All),
                 ] {
                     let items = repo
-                        .status(gix::progress::Discard)?
+                        .status(gix::progress::Discard, None)?
                         .index_worktree_submodules(Submodule::Given {
                             ignore,
                             check_dirty: false,
@@ -1205,7 +1424,7 @@ mod into_iter {
                         .into_iter(None)?
                         .collect::<gix::Result<Vec<_>>>()?;
                     let mut actual = String::new();
-                    for item in items {
+                    for item in &items {
                         match item {
                             Item::IndexWorktree(gix::status::index_worktree::Item::Modification {
                                 entry,
@@ -1222,6 +1441,17 @@ mod into_iter {
                     }
                     let expected = std::fs::read_to_string(repo.git_dir().join(format!("status-{name}.git")))?;
                     assert_eq!(actual, expected, "{modules}-{state} with ignore={name} agrees with Git");
+                    #[cfg(feature = "status-monitor")]
+                    assert_eq!(
+                        repo.status(gix::progress::Discard, None)?
+                            .index_worktree_submodules(Submodule::Given {
+                                ignore,
+                                check_dirty: false,
+                            })
+                            .into_vec(None)?,
+                        items,
+                        "synchronous status preserves Git parity for {modules}-{state} with ignore={name}"
+                    );
                 }
                 let expected = std::fs::read_to_string(repo.git_dir().join("status-none.git"))?;
                 assert_eq!(
@@ -1283,7 +1513,7 @@ mod into_iter {
                 "API open options must survive serial submodule status checks"
             );
             assert!(
-                repo.status(gix::progress::Discard)?
+                repo.status(gix::progress::Discard, None)?
                     .into_iter(None)?
                     .collect::<gix::Result<Vec<_>>>()?
                     .is_empty(),
@@ -1305,7 +1535,7 @@ mod into_iter {
 
         let repo = gix::open_opts(root, gix::open::Options::isolated())?;
         let items = repo
-            .status(gix::progress::Discard)?
+            .status(gix::progress::Discard, None)?
             .into_iter(None)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         assert!(
@@ -1371,7 +1601,7 @@ mod into_iter {
         let repo = gix::open_opts(fixture, gix::open::Options::isolated())?;
         let interrupt = Arc::new(AtomicBool::new(false));
         let scan = |repo: &gix::Repository, progress, for_deletion| {
-            repo.status(progress)?
+            repo.status(progress, Some(repo.status_thread_pool(None, None)?))?
                 .untracked_files(gix::status::UntrackedFiles::Files)
                 .dirwalk_options(|opts| opts.for_deletion(for_deletion))
                 .index_worktree_rewrites(Some(gix_diff::Rewrites::default()))
@@ -1475,7 +1705,7 @@ mod into_iter {
         index.entries_mut()[file].stat = Default::default();
         let interrupt = Arc::new(AtomicBool::new(false));
         let scan = repo
-            .status(gix::progress::Discard)?
+            .status(gix::progress::Discard, Some(repo.status_thread_pool(None, None)?))?
             .index(gix::worktree::IndexPersistedOrInMemory::InMemory(index))
             .untracked_files(gix::status::UntrackedFiles::None)
             .should_interrupt({
@@ -1552,7 +1782,7 @@ mod into_iter {
         let mut error_snapshots = Vec::new();
         let repo = repo("untracked-only")?;
         let invalid_tree_id = repo.object_hash().empty_blob();
-        let platform = repo.status(gix::progress::Discard)?.head_tree(invalid_tree_id);
+        let platform = repo.status(gix::progress::Discard, None)?.head_tree(invalid_tree_id);
         if cfg!(feature = "parallel") {
             let mut items: Vec<_> = platform.into_iter(None)?.collect();
             assert_eq!(
@@ -1595,7 +1825,7 @@ mod into_iter {
                 None
             });
             let err = repo
-                .status(gix::progress::Discard)?
+                .status(gix::progress::Discard, None)?
                 .head_tree(invalid_tree_id)
                 .should_interrupt({
                     let interrupt = Arc::clone(&interrupt);
@@ -1618,9 +1848,18 @@ mod into_iter {
     #[test]
     fn pre_interrupted_status_returns_cancellation() -> TestResult {
         let repo = repo("racy-git")?;
+        #[cfg(feature = "status-monitor")]
+        {
+            let err = repo
+                .status(gix::progress::Discard)?
+                .should_interrupt(|| true)
+                .into_vec(None)
+                .expect_err("synchronous collection must honor the platform's cancellation predicate");
+            assert_eq!(err.to_string(), "status collection was interrupted");
+        }
         for untracked in [gix::status::UntrackedFiles::None, gix::status::UntrackedFiles::Files] {
             let res = repo
-                .status(gix::progress::Discard)?
+                .status(gix::progress::Discard, None)?
                 .untracked_files(untracked)
                 .should_interrupt(|| true)
                 .into_iter(None);
@@ -1722,11 +1961,14 @@ mod into_iter {
             let (finished, worker) = mpsc::channel();
             let count = StepShared::default();
             let platform = repo
-                .status(PausedProgress {
-                    resume: Mutex::new(paused),
-                    finished,
-                    count: Arc::clone(&count),
-                })?
+                .status(
+                    PausedProgress {
+                        resume: Mutex::new(paused),
+                        finished,
+                        count: Arc::clone(&count),
+                    },
+                    Some(repo.status_thread_pool(Some(2), None)?),
+                )?
                 .untracked_files(gix::status::UntrackedFiles::None);
             let platform = if matches!(stop, Stop::DropWithSharedFlag) {
                 platform.should_interrupt(|| SHARED.load(Ordering::SeqCst))
@@ -1808,7 +2050,7 @@ mod into_iter {
         let checked = AtomicBool::new(false);
         let repo = repo("untracked-unborn")?;
         let mut iter = repo
-            .status(progress)?
+            .status(progress, Some(repo.status_thread_pool(None, None)?))?
             .untracked_files(gix::status::UntrackedFiles::None)
             .should_interrupt(move || {
                 thread::current().id() == iterator_thread && checked.swap(true, Ordering::Relaxed)
@@ -1855,7 +2097,7 @@ mod into_iter {
                 }
             }));
             let mut platform = repo
-                .status(progress)?
+                .status(progress, Some(repo.status_thread_pool(None, None)?))?
                 .untracked_files(gix::status::UntrackedFiles::None);
             if invalid_tree {
                 platform = platform.head_tree(repo.object_hash().empty_blob());
@@ -1906,7 +2148,7 @@ mod into_iter {
         let repo = repo("racy-git")?;
         let interrupt = Arc::new(AtomicBool::new(false));
         let res = repo
-            .status(gix::progress::Discard)?
+            .status(gix::progress::Discard, None)?
             .untracked_files(gix::status::UntrackedFiles::None)
             .should_interrupt({
                 let interrupt = Arc::clone(&interrupt);
@@ -1929,7 +2171,7 @@ mod into_iter {
         let repo = repo("racy-git")?;
         let interrupt = AtomicBool::new(false);
         let mut iter = repo
-            .status(gix::progress::Discard)?
+            .status(gix::progress::Discard, None)?
             .untracked_files(gix::status::UntrackedFiles::None)
             .should_interrupt(|| interrupt.load(Ordering::Relaxed))
             .into_iter(None)?;
@@ -1975,7 +2217,7 @@ mod index_worktree {
             let tracked = gix::open_opts(tracked_root, gix::open::Options::isolated())?;
             for (pattern, expected_count) in [("file", 1), (":(attr:visible)*", 1), (":(attr:missing)*", 0)] {
                 let items = tracked
-                    .status(gix::progress::Discard)?
+                    .status(gix::progress::Discard, None)?
                     .untracked_files(gix::status::UntrackedFiles::None)
                     .into_index_worktree_iter([pattern.into()])?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1998,7 +2240,7 @@ mod index_worktree {
             assert_symlink(&untracked_root.join(".gitattributes"))?;
             let untracked = gix::open_opts(untracked_root, gix::open::Options::isolated())?;
             let items = untracked
-                .status(gix::progress::Discard)?
+                .status(gix::progress::Discard, None)?
                 .into_index_worktree_iter(None)?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             assert_eq!(
@@ -2026,7 +2268,7 @@ mod index_worktree {
         fn submodule_modification() -> TestResult {
             let repo = submodule_repo("modified-untracked-and-submodule-head-changed-and-modified")?;
             let mut status = repo
-                .status(gix::progress::Discard)?
+                .status(gix::progress::Discard, None)?
                 .index_worktree_options_mut(|opts| {
                     opts.sorting =
                         Some(gix::status::plumbing::index_as_worktree_with_renames::Sorting::ByPathCaseSensitive);
@@ -2041,7 +2283,7 @@ mod index_worktree {
         fn untracked_files_collapse_by_default() -> TestResult {
             let repo = repo("untracked-only")?;
             let status = repo
-                .status(gix::progress::Discard)?
+                .status(gix::progress::Discard, None)?
                 .index_worktree_options_mut(|opts| {
                     opts.sorting =
                         Some(gix::status::plumbing::index_as_worktree_with_renames::Sorting::ByPathCaseSensitive);
@@ -2087,7 +2329,7 @@ mod index_worktree {
                 .set_value(&gix::config::tree::Status::SHOW_UNTRACKED_FILES, "no")?;
 
             let mut status = repo
-                .status(gix::progress::Discard)?
+                .status(gix::progress::Discard, None)?
                 .index_worktree_options_mut(|opts| {
                     opts.sorting =
                         Some(gix::status::plumbing::index_as_worktree_with_renames::Sorting::ByPathCaseSensitive);
@@ -2107,7 +2349,7 @@ mod index_worktree {
         fn early_drop_for_is_dirty_emulation() -> TestResult {
             let repo = submodule_repo("modified-untracked-and-submodule-head-changed-and-modified")?;
             let is_dirty = repo
-                .status(gix::progress::Discard)?
+                .status(gix::progress::Discard, None)?
                 .index_worktree_submodules(gix::status::Submodule::AsConfigured { check_dirty: true })
                 .index_worktree_options_mut(|opts| {
                     opts.sorting =
@@ -2125,7 +2367,7 @@ mod index_worktree {
         fn tracked_entries_under_a_symlinked_directory_are_reported_as_removed() -> TestResult {
             let repo = repo("symlink-replaces-tracked-dir")?;
             let mut items: Vec<_> = repo
-                .status(gix::progress::Discard)?
+                .status(gix::progress::Discard, None)?
                 .into_index_worktree_iter(None)?
                 .collect::<std::result::Result<_, _>>()?;
             items.sort_by(|a, b| a.rela_path().cmp(b.rela_path()));
@@ -2202,7 +2444,7 @@ mod is_dirty {
     fn untracked_files_are_excluded() -> TestResult {
         let repo = submodule_repo("module1")?;
         assert_eq!(
-            repo.status(gix::progress::Discard)?
+            repo.status(gix::progress::Discard, None)?
                 .into_index_worktree_iter(None)?
                 .count(),
             1,
