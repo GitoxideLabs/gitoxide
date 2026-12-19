@@ -965,19 +965,17 @@ fn all_coverage_services_an_index_symlink_loop_without_opening_a_repository() ->
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-mod native {
-    use std::{path::Path, sync::mpsc};
-
-    use gix::notify::plumbing::{Budget, Event, EventKind, Fence, Loss, PathKind, SynchronizeError, Watch, Watcher};
-
+#[cfg(any(target_os = "macos", target_os = "linux", all(windows, feature = "status-monitor")))]
+mod topology {
     use super::*;
 
-    const TIMEOUT: Duration = Duration::from_secs(5);
+    pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
 
-    #[cfg(all(target_os = "macos", feature = "status-monitor"))]
+    #[cfg(all(any(target_os = "macos", windows), feature = "status-monitor"))]
     #[test]
     fn removing_and_restoring_an_untracked_directory_keeps_status_incremental() -> TestResult {
+        use gix::notify::plumbing::Watch;
+
         for (shared, recursive_subscriber) in [(false, false), (true, false), (true, true)] {
             let fixture = gix_testtools::scripted_fixture_writable("make_status_monitor_index.sh")?;
             let root = fixture.path();
@@ -1061,7 +1059,9 @@ mod native {
                             )
                         };
                         restored |= paths.iter().any(|change| change.path == "dir");
-                        sibling |= paths.iter().any(|change| change.path == "sibling/file");
+                        sibling |= paths
+                            .iter()
+                            .any(|change| change.path == "sibling/file" || cfg!(windows) && change.path == "sibling");
                     }
                     added |= out.statistics.added != 0;
                     added && restored && sibling
@@ -1077,19 +1077,59 @@ mod native {
                 "existing contents of the restored directory and the sibling removal reach the snapshot"
             );
             wait_for_file_change(&mut project, &repo, "dir/file")?;
+            handle.refresh(&repo, || false)?;
+
+            // A move must invalidate both endpoints. Replacing the moved directory before
+            // servicing the next batch must cover the new object, even at the same path.
+            let renamed = root.join("renamed");
+            for operation in ["rename", "replace", "delete", "empty"] {
+                match operation {
+                    "rename" => std::fs::rename(root.join("dir"), &renamed)?,
+                    "replace" => {
+                        std::fs::rename(&renamed, &moved)?;
+                        std::fs::create_dir_all(renamed.join("nested"))?;
+                        std::fs::write(renamed.join("nested/file"), "new contents")?;
+                    }
+                    "delete" => std::fs::remove_dir_all(&renamed)?,
+                    _ => std::fs::create_dir(&renamed)?,
+                }
+                let mut seen = false;
+                wait_for(&mut project, &repo, operation, |out| {
+                    assert!(!out.changes.index, "{operation} preserves the index");
+                    assert!(
+                        !matches!(out.coverage, CoverageStatus::Recovering { .. }),
+                        "{operation} retains coverage"
+                    );
+                    if let Some(scope) = &out.changes.worktree {
+                        let Scope::Paths(paths) = scope else {
+                            panic!("{operation} required a full scan")
+                        };
+                        seen |= paths.iter().any(|change| change.path == "renamed");
+                    }
+                    seen && out.coverage == CoverageStatus::Healthy
+                });
+                let update = handle.refresh(&repo, || false)?;
+                assert!(
+                    matches!(update.coverage().unstaged(), Some(Scope::Paths(_))) && !update.coverage().staged(),
+                    "{operation} only refreshes worktree paths"
+                );
+                let actual: Vec<_> = update
+                    .snapshot()
+                    .iter()
+                    .map(|item| item.as_ref().expect("the fixture scans without errors").clone())
+                    .collect();
+                let full = repo.status(gix::progress::Discard)?.into_vec(None)?;
+                assert_eq!(actual, full, "{operation} matches a fresh status");
+                if operation == "replace" {
+                    wait_for_file_change(&mut project, &repo, "renamed/nested/file")?;
+                    handle.refresh(&repo, || false)?;
+                }
+            }
         }
         Ok(())
     }
 
-    fn writable_fixture(name: &str) -> TestResult<gix_testtools::tempfile::TempDir> {
-        Ok(gix_testtools::scripted_fixture_writable_with_args(
-            "make_notify_repo.sh",
-            [name],
-            gix_testtools::Creation::CopyFromReadOnly,
-        )?)
-    }
-
-    fn wait_for(
+    pub(super) fn wait_for(
         monitor: &mut RepositoryMonitor,
         repo: &gix::Repository,
         description: &str,
@@ -1110,7 +1150,11 @@ mod native {
         }
     }
 
-    fn wait_for_file_change(monitor: &mut RepositoryMonitor, repo: &gix::Repository, relative: &str) -> TestResult {
+    pub(super) fn wait_for_file_change(
+        monitor: &mut RepositoryMonitor,
+        repo: &gix::Repository,
+        relative: &str,
+    ) -> TestResult {
         let path = repo.workdir().expect("the fixture has a worktree").join(relative);
         let deadline = Instant::now() + TIMEOUT;
         let mut next_write = Instant::now();
@@ -1133,6 +1177,25 @@ mod native {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod native {
+    use std::{path::Path, sync::mpsc};
+
+    use gix::notify::plumbing::{Budget, Event, EventKind, Fence, Loss, PathKind, SynchronizeError, Watch, Watcher};
+
+    use super::*;
+
+    use super::topology::{TIMEOUT, wait_for, wait_for_file_change};
+
+    fn writable_fixture(name: &str) -> TestResult<gix_testtools::tempfile::TempDir> {
+        Ok(gix_testtools::scripted_fixture_writable_with_args(
+            "make_notify_repo.sh",
+            [name],
+            gix_testtools::Creation::CopyFromReadOnly,
+        )?)
     }
 
     #[test]

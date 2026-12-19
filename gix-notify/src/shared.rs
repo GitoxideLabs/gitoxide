@@ -17,7 +17,7 @@ type Subscribers = OwnShared<Mutable<BTreeMap<usize, Subscriber>>>;
 /// Subscribe with [`Self::watcher()`] and give each subscriber its own watch set. The pool
 /// installs the union, coalescing duplicate roots and paths already covered by a recursive
 /// root. Each subscriber has its own bounded event queue and receives raw events relevant
-/// to its paths. A change in physical coverage reports [`Loss::Rescan`] to other subscribers.
+/// to its paths. Replacing the native watch set reports [`Loss::Rescan`] to other subscribers.
 #[derive(Clone)]
 pub struct WatchPool {
     options: Options,
@@ -221,25 +221,33 @@ impl Subscription {
         OwnShared::as_ptr(&self.state) as usize
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn try_add_subtrees(&mut self, additions: &[Watch]) -> bool {
         let mut watcher = lock(&self.pool.watcher);
-        // Hold routing until both filters agree. Unlike replacement, neither queue is invalidated.
-        let mut subscribers = lock(&self.pool.subscribers);
-        let Some(subscriber) = subscribers.get_mut(&self.key()) else {
+        // The watcher lock serializes registration changes. The Windows worker must still be
+        // able to route already queued events while installing reads. The caller establishes
+        // the baseline for new paths only after routing is updated.
+        let subscribers = lock(&self.pool.subscribers);
+        if !subscribers.contains_key(&self.key()) {
             return false;
-        };
+        }
+        #[cfg(windows)]
+        drop(subscribers);
         if !watcher.try_expand_filter(additions) {
             return false;
         }
+        #[cfg(windows)]
+        let subscribers = lock(&self.pool.subscribers);
+        let mut subscribers = subscribers;
+        let subscriber = subscribers.get_mut(&self.key()).expect("registration is locked");
         Watcher::extend_paths(&mut subscriber.paths, additions.iter());
         true
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn try_remove_subtree(&mut self, path: &Path) -> bool {
         let mut watcher = lock(&self.pool.watcher);
-        let mut subscribers = lock(&self.pool.subscribers);
+        let subscribers = lock(&self.pool.subscribers);
         let key = self.key();
         // A recursive ancestor already subsumes every watch being removed. Otherwise the
         // remaining union may need to expose narrower watches from other subscribers.
@@ -247,19 +255,28 @@ impl Subscription {
             .desired
             .iter()
             .any(|watch| watch.recursive && path != watch.path && path.starts_with(&watch.path));
-        let remaining = (!covered).then(|| Registrations::union(&subscribers, Some((key, path))));
-        let Some(subscriber) = subscribers.get_mut(&key) else {
+        let Some(subscriber) = subscribers.get(&key) else {
             return false;
         };
         if !subscriber.paths.contains_key(path) || lock(&watcher.state).needs_restart {
             return false;
         }
+        let remaining = (!covered).then(|| Registrations::union(&subscribers, Some((key, path))));
+        #[cfg(windows)]
+        drop(subscribers);
         if let Some(remaining) = remaining
-            && !watcher.try_update_filter(&remaining)
+            && !watcher.try_update_native(Watcher::reduced_watches(&remaining).collect(), &[])
         {
             return false;
         }
-        subscriber.paths.retain(|watch, _| !watch.starts_with(path));
+        #[cfg(windows)]
+        let subscribers = lock(&self.pool.subscribers);
+        let mut subscribers = subscribers;
+        subscribers
+            .get_mut(&key)
+            .expect("registration is locked")
+            .paths
+            .retain(|watch, _| !watch.starts_with(path));
         true
     }
 
@@ -405,11 +422,13 @@ fn distribute(source: &Queue, subscribers: &Subscribers, files_only: bool) {
                         if files_only {
                             return event.paths.iter().any(|path| subscriber.paths.contains_key(path));
                         }
-                        let may_affect_descendants = event.path_kind != PathKind::File
-                            && matches!(
-                                event.kind,
-                                EventKind::Create | EventKind::Remove | EventKind::Rename | EventKind::Any
-                            );
+                        // Windows may widen an unresolved name to a parent modification.
+                        let may_affect_descendants = cfg!(windows) && event.path_kind == PathKind::Directory
+                            || event.path_kind != PathKind::File
+                                && matches!(
+                                    event.kind,
+                                    EventKind::Create | EventKind::Remove | EventKind::Rename | EventKind::Any
+                                );
                         event
                             .paths
                             .iter()

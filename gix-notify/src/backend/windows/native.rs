@@ -1,5 +1,7 @@
 use std::{
     cell::UnsafeCell,
+    collections::BTreeSet,
+    ffi::OsString,
     fs::File,
     io,
     mem::size_of,
@@ -44,6 +46,7 @@ pub(super) struct Read {
     file: File,
     identity: (u32, u32, u32),
     case_sensitive: bool,
+    children: BTreeSet<OsString>,
     // The kernel mutates these allocations while the worker inspects the remaining fields.
     buffer: Box<UnsafeCell<[u32; BUFFER_WORDS]>>,
     overlapped: Box<UnsafeCell<OVERLAPPED>>,
@@ -65,6 +68,7 @@ impl Read {
             file,
             identity,
             case_sensitive,
+            children: BTreeSet::new(),
             buffer: Box::new(UnsafeCell::new([0; BUFFER_WORDS])),
             overlapped: Box::new(UnsafeCell::new(OVERLAPPED::default())),
             pending: false,
@@ -127,7 +131,27 @@ impl Read {
         Ok(())
     }
 
-    pub(super) fn events(&self, bytes: u32) -> io::Result<Vec<Event>> {
+    // Remember only immediate directory names. A later removal may arrive after the
+    // name can no longer be expanded. Enumerate after arming so changes race neither
+    // the initial baseline nor the name cache. Missing entries merely widen events.
+    pub(super) fn remember_children(&mut self) {
+        self.children.clear();
+        if self.scope.directory
+            && let Ok(entries) = std::fs::read_dir(&self.path)
+        {
+            self.children = entries
+                .flatten()
+                .filter_map(|entry| {
+                    entry
+                        .file_type()
+                        .is_ok_and(|kind| kind.is_dir())
+                        .then(|| entry.file_name())
+                })
+                .collect();
+        }
+    }
+
+    pub(super) fn events(&mut self, bytes: u32) -> io::Result<Vec<Event>> {
         if self.pending {
             return Err(io::Error::other("a directory notification read is still pending"));
         }
@@ -147,16 +171,51 @@ impl Read {
         // count has been bounded by its size. Decoding copies all paths before the next native read.
         let buffer = unsafe { std::slice::from_raw_parts(self.buffer.get().cast::<u8>(), bytes as usize) };
         let mut events = super::decode::events(&self.path, buffer)?;
+        let mut refresh_names = false;
         for event in &mut events {
             for path in &mut event.paths {
-                // Vanished names may be 8.3 aliases, so invalidate their surviving parent scope.
-                let (resolved, widened) = super::decode::long_path_or_parent(path, &self.path)?;
-                *path = resolved;
+                let (mut resolved, widened) = super::decode::long_path_or_parent(path, &self.path)?;
+                let direct = path.parent() == Some(&self.path);
                 if widened {
-                    event.kind = EventKind::Modify;
+                    // An exact, previously observed directory name is not a short alias.
+                    // Descendant deletions can arrive after that entire subtree vanished.
+                    if resolved == self.path
+                        && let Ok(relative) = path.strip_prefix(&self.path)
+                        && let Some(name) = relative.iter().next()
+                        && self.children.contains(name)
+                    {
+                        resolved.push(name);
+                    }
+                    if resolved != *path {
+                        // An unresolved alias might have retired a cached long name.
+                        // Don't use stale evidence for later records in this buffer.
+                        if resolved == self.path && self.scope.directory {
+                            self.children.clear();
+                            refresh_names = true;
+                        }
+                        event.kind = EventKind::Modify;
+                    }
                     event.path_kind = PathKind::Directory;
                 }
+                if direct && self.scope.directory {
+                    if matches!(event.kind, EventKind::Remove | EventKind::Rename)
+                        && let Some(name) = path.file_name()
+                    {
+                        self.children.remove(name);
+                    }
+                    if !widened
+                        && matches!(event.kind, EventKind::Create | EventKind::Rename)
+                        && resolved.symlink_metadata().is_ok_and(|metadata| metadata.is_dir())
+                        && let Some(name) = resolved.file_name()
+                    {
+                        self.children.insert(name.to_owned());
+                    }
+                }
+                *path = resolved;
             }
+        }
+        if refresh_names {
+            self.remember_children();
         }
         if !self.scope.directory {
             events.retain(|event| {
