@@ -971,7 +971,7 @@ mod topology {
 
     pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
 
-    #[cfg(all(any(target_os = "macos", windows), feature = "status-monitor"))]
+    #[cfg(feature = "status-monitor")]
     #[test]
     fn removing_and_restoring_an_untracked_directory_keeps_status_incremental() -> TestResult {
         use gix::notify::plumbing::Watch;
@@ -979,8 +979,8 @@ mod topology {
         for (shared, recursive_subscriber) in [(false, false), (true, false), (true, true)] {
             let fixture = gix_testtools::scripted_fixture_writable("make_status_monitor_index.sh")?;
             let root = fixture.path();
-            std::fs::create_dir(root.join("dir"))?;
-            std::fs::write(root.join("dir/file"), "untracked")?;
+            std::fs::create_dir_all(root.join("dir/nested"))?;
+            std::fs::write(root.join("dir/nested/file"), "untracked")?;
             std::fs::create_dir(root.join("sibling"))?;
             let repo = gix::open_opts(root, crate::restricted())?;
             let watch_pool = shared.then(gix::notify::plumbing::WatchPool::default);
@@ -1076,7 +1076,8 @@ mod topology {
                 matches!(&update.snapshot()[..], [Ok(item)] if item.location() == "dir"),
                 "existing contents of the restored directory and the sibling removal reach the snapshot"
             );
-            wait_for_file_change(&mut project, &repo, "dir/file")?;
+            crate::status_monitor::assert_matches_fresh_status(&handle, root)?;
+            wait_for_file_change(&mut project, &repo, "dir/nested/file")?;
             handle.refresh(&repo, || false)?;
 
             // A move must invalidate both endpoints. Replacing the moved directory before
@@ -1093,7 +1094,7 @@ mod topology {
                     "delete" => std::fs::remove_dir_all(&renamed)?,
                     _ => std::fs::create_dir(&renamed)?,
                 }
-                let mut seen = false;
+                let (mut source, mut destination) = (false, false);
                 wait_for(&mut project, &repo, operation, |out| {
                     assert!(!out.changes.index, "{operation} preserves the index");
                     assert!(
@@ -1104,23 +1105,18 @@ mod topology {
                         let Scope::Paths(paths) = scope else {
                             panic!("{operation} required a full scan")
                         };
-                        seen |= paths.iter().any(|change| change.path == "renamed");
+                        source |= paths.iter().any(|change| change.path == "dir");
+                        destination |= paths.iter().any(|change| change.path == "renamed");
                     }
-                    seen && out.coverage == CoverageStatus::Healthy
+                    (operation != "rename" || source) && destination && out.coverage == CoverageStatus::Healthy
                 });
                 let update = handle.refresh(&repo, || false)?;
                 assert!(
                     matches!(update.coverage().unstaged(), Some(Scope::Paths(_))) && !update.coverage().staged(),
                     "{operation} only refreshes worktree paths"
                 );
-                let actual: Vec<_> = update
-                    .snapshot()
-                    .iter()
-                    .map(|item| item.as_ref().expect("the fixture scans without errors").clone())
-                    .collect();
-                let full = repo.status(gix::progress::Discard)?.into_vec(None)?;
-                assert_eq!(actual, full, "{operation} matches a fresh status");
-                if operation == "replace" {
+                crate::status_monitor::assert_matches_fresh_status(&handle, root)?;
+                if matches!(operation, "rename" | "replace") {
                     wait_for_file_change(&mut project, &repo, "renamed/nested/file")?;
                     handle.refresh(&repo, || false)?;
                 }

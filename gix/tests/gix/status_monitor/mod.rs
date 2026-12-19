@@ -71,7 +71,7 @@ fn cached_items(monitor: &WorktreeStatusHandle) -> Vec<Item> {
     snapshot_items(monitor.snapshot().expect("a successful refresh published a snapshot"))
 }
 
-fn assert_matches_fresh_status(monitor: &WorktreeStatusHandle, root: &Path) -> TestResult {
+pub(crate) fn assert_matches_fresh_status(monitor: &WorktreeStatusHandle, root: &Path) -> TestResult {
     let mut fresh = open(root)?
         .status(gix::progress::Discard)?
         .index_worktree_options_mut(|options| {
