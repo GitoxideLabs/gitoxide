@@ -100,7 +100,13 @@ pub(super) fn long_path_or_parent(path: &Path, directory: &Path) -> io::Result<(
     loop {
         match long_path(current) {
             Ok(resolved) => return Ok((resolved, current != path)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound && current != directory => {
+            // A delete-pending component can already be inaccessible before it disappears.
+            // Reconcile its parent just as for a vanished name. Failure at the read's own
+            // root still propagates to the worker.
+            Err(error)
+                if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied)
+                    && current != directory =>
+            {
                 current = current
                     .parent()
                     .filter(|parent| parent.starts_with(directory))

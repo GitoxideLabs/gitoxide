@@ -29,8 +29,8 @@ fn shared_watches_route_events_without_replacing_overlapping_coverage() -> TestR
     for (backend, recursive) in [
         (BackendMode::Auto, true),
         (BackendMode::Poll, true),
-        // FSEvents covers the entire subtree even for a shallow subscription.
-        #[cfg(target_os = "macos")]
+        // Nested registrations can change beneath a shallow parent without losing events.
+        #[cfg(any(target_os = "macos", windows))]
         (BackendMode::Auto, false),
     ] {
         // kqueue requires a fresh baseline after topology changes.
@@ -209,7 +209,7 @@ fn unsupported_subtree_updates_leave_registration_and_queues_intact() -> TestRes
     fs::create_dir(&added.path)?;
     for options in [
         polling_options(),
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         Options::default(),
     ] {
         let pool = WatchPool::new(options)?;
