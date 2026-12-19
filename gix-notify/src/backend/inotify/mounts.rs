@@ -57,9 +57,17 @@ fn from_bytes(data: &[u8], watches: &BTreeMap<PathBuf, bool>) -> io::Result<Snap
     };
     for record in data[..data.len() - 1].split(|byte| *byte == b'\n') {
         let (path, filesystem) = parse_record(record)?;
+        // Descendants form a contiguous range. For mounts below a watch only its
+        // ancestors can intersect, even with thousands of shallow registrations.
         if watches
-            .iter()
-            .any(|(watch, recursive)| intersects(watch, *recursive, &path))
+            .range(path.clone()..)
+            .next()
+            .is_some_and(|(watch, _)| watch.starts_with(&path))
+            || path.ancestors().skip(1).any(|watch| {
+                watches
+                    .get(watch)
+                    .is_some_and(|&recursive| intersects(watch, recursive, &path))
+            })
         {
             snapshot.supported &= supports_notifications(filesystem);
             snapshot.records.push(record.to_vec());
