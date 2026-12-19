@@ -634,12 +634,23 @@ impl Outcome {
     }
 }
 
+/// Keep the checkout selected during discovery. A gitfile can point to a `.git` directory
+/// whose parent is a different checkout, even when reopening it infers a worktree.
+pub(crate) fn reopen_worktree(
+    git_dir: &Path,
+    worktree: Option<&Path>,
+    options: &crate::open::Options,
+) -> Result<Repository> {
+    let mut repo = crate::open_opts(git_dir, options.clone_with_trust().open_path_as_is(true))?;
+    if repo.workdir() != worktree {
+        repo.set_workdir(worktree.map(Path::to_owned))?;
+    }
+    Ok(repo)
+}
+
 impl Layout {
     fn reopen(&self, options: &crate::open::Options, namespace: Option<&gix_ref::Namespace>) -> Result<Repository> {
-        let mut repo = crate::open_opts(&self.git_dir, options.clone_with_trust().open_path_as_is(true))?;
-        if repo.workdir() != self.worktree.as_deref() {
-            repo.set_workdir(self.worktree.clone())?;
-        }
+        let mut repo = reopen_worktree(&self.git_dir, self.worktree.as_deref(), options)?;
         repo.refs.namespace = namespace.cloned();
         Ok(repo)
     }
