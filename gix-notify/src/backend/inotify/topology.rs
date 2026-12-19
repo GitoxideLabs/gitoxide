@@ -12,13 +12,7 @@ impl Watcher {
         })
     }
 
-    pub(crate) fn try_expand_filter(&mut self, additions: &[Watch]) -> bool {
-        let mut paths = BTreeMap::new();
-        Self::extend_paths(&mut paths, additions.iter());
-        self.try_update_subtrees(None, &paths)
-    }
-
-    pub(crate) fn try_update_subtrees(&mut self, remove: Option<&Path>, paths: &BTreeMap<PathBuf, bool>) -> bool {
+    pub(crate) fn try_replace_subtree(&mut self, path: &Path, paths: &BTreeMap<PathBuf, bool>) -> bool {
         let WatcherBackend::Directory(Some(backend)) = &self.backend else {
             return false;
         };
@@ -26,24 +20,11 @@ impl Watcher {
             return false;
         }
         let additions: Vec<_> = Self::reduced_watches(paths).collect();
-        if !backend.update(remove, &additions) {
+        if !backend.update(Some(path), &additions) {
             return false;
         }
-        if let Some(remove) = remove {
-            self.desired.retain(|watch| !watch.path.starts_with(remove));
-        }
-        for watch in additions {
-            if self.covered_recursively(&watch.path) {
-                continue;
-            }
-            let pos = self.desired.partition_point(|old| old.path < watch.path);
-            if watch.recursive {
-                let end = pos + self.desired[pos..].partition_point(|old| old.path.starts_with(&watch.path));
-                self.desired.splice(pos..end, [watch]);
-            } else if self.desired.get(pos).is_none_or(|old| old.path != watch.path) {
-                self.desired.insert(pos, watch);
-            }
-        }
+        self.desired.retain(|watch| !watch.path.starts_with(path));
+        self.extend_desired(additions);
         true
     }
 }

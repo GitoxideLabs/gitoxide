@@ -109,6 +109,10 @@ impl Backend {
             .or_raise(|| conflict("inotify stopped while replacing watches"))?
     }
 
+    pub(crate) fn extend(&self, additions: &[Watch]) -> bool {
+        self.update(None, additions)
+    }
+
     pub(crate) fn remove_subtree(&self, path: &Path) -> bool {
         self.update(Some(path), &[])
     }

@@ -1,4 +1,4 @@
-use gix_notify::{Budget, Options, Watch, Watcher};
+use gix_notify::{Budget, Loss, Options, Watch, WatchPool, Watcher};
 use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -8,6 +8,11 @@ fn queued_event(watcher: &mut Watcher, _root: &Path) -> gix_error::TestResult {
     let deadline = Instant::now() + Duration::from_secs(5);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     watcher.synchronize_at(_root, deadline)?;
+    wait_until_ready(watcher, deadline);
+    Ok(())
+}
+
+fn wait_until_ready(watcher: &Watcher, deadline: Instant) {
     while !watcher.is_ready() {
         assert!(
             Instant::now() < deadline,
@@ -15,7 +20,6 @@ fn queued_event(watcher: &mut Watcher, _root: &Path) -> gix_error::TestResult {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    Ok(())
 }
 
 fn delivered(
@@ -31,6 +35,15 @@ fn delivered(
         generation,
         "both fences span one native registration"
     );
+    wait_for_paths(watcher, expected, generation, deadline)
+}
+
+fn wait_for_paths(
+    watcher: &mut Watcher,
+    expected: &Path,
+    generation: u64,
+    deadline: Instant,
+) -> gix_error::TestResult<Vec<PathBuf>> {
     let mut paths = Vec::new();
     loop {
         let batch = watcher.drain(Budget::default());
@@ -43,6 +56,94 @@ fn delivered(
         assert!(Instant::now() < deadline, "missing {} in {paths:?}", expected.display());
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn new_pooled_subscribers_preserve_queued_events_and_cover_new_directories() -> gix_error::TestResult {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    let child = root.join("child");
+    let nested = child.join("nested");
+    let sibling = root.join("sibling");
+    std::fs::create_dir_all(&nested)?;
+    std::fs::create_dir(&sibling)?;
+    let watch = |path: &Path, recursive| Watch {
+        path: path.to_owned(),
+        recursive,
+    };
+    let pool = WatchPool::default();
+    let mut parent = pool.watcher();
+    parent.replace([watch(&root, false), watch(&nested, false)])?;
+    let generation = parent.drain(Budget::default()).generation;
+    let queued = nested.join("queued");
+    std::fs::write(&queued, "before registration")?;
+    wait_until_ready(&parent, Instant::now() + Duration::from_secs(5));
+
+    let mut subscribers = pool.watchers([[watch(&child, true)], [watch(&sibling, false)], [watch(&nested, true)]])?;
+    let baseline = |watcher: &mut Watcher| {
+        let batch = watcher.drain(Budget::default());
+        assert_eq!(
+            batch.loss,
+            Some(Loss::WatchSetChanged),
+            "each new subscriber establishes its own baseline"
+        );
+        batch.generation
+    };
+    let broad = baseline(&mut subscribers[0]);
+    let narrow = baseline(&mut subscribers[1]);
+    let covered = baseline(&mut subscribers[2]);
+    let batch = parent.drain(Budget::default());
+    assert_eq!(batch.generation, generation);
+    assert_eq!(batch.loss, None);
+    assert!(
+        batch.events.iter().any(|event| event.paths.contains(&queued)),
+        "a recursive addition must preserve queued changes from the narrower watch"
+    );
+    let inside = nested.join("after");
+    let other = sibling.join("after");
+    std::fs::write(&inside, "both subscriptions")?;
+    std::fs::write(&other, "sibling only")?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let paths = wait_for_paths(&mut parent, &inside, generation, deadline)?;
+    assert!(!paths.contains(&other), "the shallow parent keeps its original scope");
+    let paths = wait_for_paths(&mut subscribers[0], &inside, broad, deadline)?;
+    assert!(!paths.contains(&other), "the recursive subscriber excludes its sibling");
+    let paths = wait_for_paths(&mut subscribers[1], &other, narrow, deadline)?;
+    assert!(!paths.contains(&inside), "the sibling has its own queue");
+    let paths = wait_for_paths(&mut subscribers[2], &inside, covered, deadline)?;
+    assert!(!paths.contains(&other), "a subsumed subscriber keeps its own scope");
+    Ok(())
+}
+
+#[test]
+fn a_new_subscriber_must_reconcile_pending_root_removals() -> gix_error::TestResult {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    let watch = |name: &str| Watch {
+        path: root.join(name),
+        recursive: false,
+    };
+    std::fs::create_dir_all(root.join("kept/child"))?;
+    std::fs::create_dir(root.join("retired"))?;
+    let pool = WatchPool::default();
+    let mut watchers = pool.watchers([[watch("kept")], [watch("retired")]])?;
+    let guard = pool.defer_removals();
+    drop(watchers.pop());
+    let mut child = pool.watcher();
+    child.replace([watch("kept/child")])?;
+    assert_eq!(child.drain(Budget::default()).loss, Some(Loss::WatchSetChanged));
+    assert_eq!(
+        watchers[0].drain(Budget::default()).loss,
+        Some(Loss::PoolChanged),
+        "retiring a disjoint root requires replacement even when the addition is nested"
+    );
+    drop(guard);
+    assert_eq!(
+        watchers[0].drain(Budget::default()).loss,
+        None,
+        "the batch was already reconciled"
+    );
+    Ok(())
 }
 
 #[test]
@@ -153,7 +254,7 @@ fn expanding_one_shallow_subscription_keeps_the_other_shallow() -> gix_error::Te
         path: root,
         recursive: false,
     };
-    let pool = gix_notify::WatchPool::default();
+    let pool = WatchPool::default();
     let mut expanded = pool.watcher();
     let mut unchanged = pool.watcher();
     expanded.replace([shallow.clone()])?;
@@ -204,7 +305,7 @@ fn retiring_a_pooled_subtree_preserves_another_subscribers_nested_watch() -> gix
     let child = root.join("child");
     let nested = child.join("nested");
     std::fs::create_dir_all(&nested)?;
-    let pool = gix_notify::WatchPool::default();
+    let pool = WatchPool::default();
     let mut broad = pool.watcher();
     let mut narrow = pool.watcher();
     broad.replace([(&root, false), (&child, true)].map(|(path, recursive)| Watch {

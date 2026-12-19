@@ -24,17 +24,21 @@ mod native;
 
 const MAX_READY_COMPLETIONS: usize = 1024;
 
-struct Replace {
+enum Change {
+    Replace,
+    Update,
+    Extend,
+}
+
+struct Command {
     watches: Vec<Watch>,
-    // None requests a full replacement. Keep logical additions even when a
-    // recursive read subsumes them in the physical watch set.
-    additions: Option<Vec<Watch>>,
+    change: Change,
     reply: SyncSender<Result<bool>>,
 }
 
 pub(crate) struct Backend {
     port: OwnShared<OwnedHandle>,
-    commands: Option<SyncSender<Replace>>,
+    commands: Option<SyncSender<Command>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -47,7 +51,7 @@ impl Backend {
         }
         // SAFETY: The successful call transfers ownership of this unique handle.
         let port = OwnShared::new(unsafe { OwnedHandle::from_raw_handle(port) });
-        let (commands, receive) = mpsc::sync_channel::<Replace>(1);
+        let (commands, receive) = mpsc::sync_channel::<Command>(1);
         let (ready, initialized) = mpsc::sync_channel(1);
         let watches = watches.to_vec();
         let worker_port = port.clone();
@@ -70,10 +74,10 @@ impl Backend {
                 loop {
                     match receive.try_recv() {
                         Ok(command) => {
-                            let result = if let Some(additions) = command.additions {
-                                Ok(streams.update(&command.watches, &additions, &sender))
-                            } else {
-                                streams.replace(&command.watches).map(|()| true)
+                            let result = match command.change {
+                                Change::Replace => streams.replace(&command.watches).map(|()| true),
+                                Change::Update => Ok(streams.update(&command.watches, &sender)),
+                                Change::Extend => Ok(streams.extend(&command.watches, &sender)),
                             };
                             let _ = command.reply.send(result);
                         }
@@ -108,21 +112,25 @@ impl Backend {
     }
 
     pub(crate) fn replace(&mut self, watches: &[Watch]) -> Result {
-        self.configure(watches, None).map(|_| ())
+        self.configure(watches, Change::Replace).map(|_| ())
     }
 
-    pub(crate) fn update(&self, additions: &[Watch], watches: &[Watch]) -> bool {
-        self.configure(watches, Some(additions.to_vec())).unwrap_or(false)
+    pub(crate) fn update_filter(&self, watches: &[Watch]) -> bool {
+        self.configure(watches, Change::Update).unwrap_or(false)
     }
 
-    fn configure(&self, watches: &[Watch], additions: Option<Vec<Watch>>) -> Result<bool> {
+    pub(crate) fn extend(&self, additions: &[Watch]) -> bool {
+        self.configure(additions, Change::Extend).unwrap_or(false)
+    }
+
+    fn configure(&self, watches: &[Watch], change: Change) -> Result<bool> {
         let (reply, receive) = mpsc::sync_channel(1);
         self.commands
             .as_ref()
             .ok_or_else(|| message("Windows filesystem notification worker has stopped").conflict_error())?
-            .send(Replace {
+            .send(Command {
                 watches: watches.to_vec(),
-                additions,
+                change,
                 reply,
             })
             .or_raise(|| message("Windows filesystem notifications stopped before replacing watches").conflict())?;
@@ -332,23 +340,57 @@ impl Streams {
         }
     }
 
-    fn update(&mut self, watches: &[Watch], additions: &[Watch], sender: &queue::Sender) -> bool {
+    // Additions are reduced among themselves. Only a new recursive read can
+    // displace existing reads, and their paths form one contiguous range.
+    fn extend(&mut self, additions: &[Watch], sender: &queue::Sender) -> bool {
         if !self.canonical || self.directories.is_empty() {
             return false;
         }
-        // Check the actual covering read for each subsumed addition before accepting
-        // its baseline, including batches that also install unrelated reads.
+        let mut added = Vec::new();
+        let mut removed = Vec::new();
         for watch in additions {
-            if let Some((path, directory)) = watch
-                .path
+            let path = &watch.path;
+            // A shallow read being upgraded is not a retained ancestor.
+            let Some((root, directory)) = path
                 .ancestors()
-                .find_map(|path| self.directories.get_key_value(path))
-                && (path == &watch.path || directory.recursive)
-                && !matches!(self.current(path, directory), Ok(true))
-            {
+                .filter_map(|p| self.directories.get_key_value(p))
+                .find(|(p, dir)| *p != path || dir.recursive || !watch.recursive)
+            else {
+                return false;
+            };
+            // Even a subsumed addition needs a live covering read for its baseline.
+            if !matches!(self.current(root, directory), Ok(true)) {
                 self.verify(sender);
                 return false;
             }
+            if directory.recursive || root == path {
+                continue;
+            }
+            if watch.recursive {
+                for (child, read) in self
+                    .directories
+                    .range(path.clone()..)
+                    .take_while(|(p, _)| p.starts_with(path))
+                {
+                    if !matches!(self.current(child, read), Ok(true)) {
+                        self.verify(sender);
+                        return false;
+                    }
+                    removed.push(child.clone());
+                }
+            }
+            added.push(watch);
+        }
+        let invalidated = removed
+            .iter()
+            .map(|path| directory_event(path.clone(), EventKind::Modify))
+            .collect();
+        self.apply(added, removed, invalidated, sender)
+    }
+
+    fn update(&mut self, watches: &[Watch], sender: &queue::Sender) -> bool {
+        if !self.canonical || self.directories.is_empty() {
+            return false;
         }
         let requested: BTreeMap<_, _> = watches
             .iter()
@@ -408,15 +450,28 @@ impl Streams {
                 self.verify(sender);
                 return false;
             }
-            if !path.is_dir() || !path.canonicalize().is_ok_and(|canonical| canonical == *path) {
-                return false;
-            }
             if parent.recursive {
                 invalidated.push(directory_event(path.clone(), EventKind::Modify));
             }
             added.push(watch);
         }
 
+        self.apply(added, removed, invalidated, sender)
+    }
+
+    fn apply(
+        &mut self,
+        added: Vec<&Watch>,
+        removed: Vec<PathBuf>,
+        invalidated: Vec<Event>,
+        sender: &queue::Sender,
+    ) -> bool {
+        if added
+            .iter()
+            .any(|watch| !watch.path.is_dir() || !watch.path.canonicalize().is_ok_and(|path| path == watch.path))
+        {
+            return false;
+        }
         // Arm every addition before committing any removal. A failed attempt cancels
         // only speculative reads and leaves the original registrations and queue intact.
         let mut armed = Vec::new();
@@ -877,11 +932,11 @@ mod tests {
             "a disconnected command channel requires a new worker"
         );
         assert!(
-            error.downcast_any_ref::<mpsc::SendError<Replace>>().is_some(),
+            error.downcast_any_ref::<mpsc::SendError<Command>>().is_some(),
             "the original channel error is retained"
         );
 
-        let (commands, receive) = mpsc::sync_channel::<Replace>(1);
+        let (commands, receive) = mpsc::sync_channel::<Command>(1);
         backend.commands = Some(commands);
         backend.worker = Some(std::thread::spawn(move || {
             drop(receive.recv().expect("the replacement command is sent"));

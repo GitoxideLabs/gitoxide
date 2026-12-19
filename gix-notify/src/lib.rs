@@ -39,8 +39,7 @@
 //!   stream's callback; a pool uses one stream for its subscribers. FSEvents already covers
 //!   subtrees without a registration for each directory. Adding or removing subscriptions
 //!   beneath retained directory roots updates the stream's filter in place, even when the
-//!   parent subscribes only to direct children. New directory subscribers can extend that
-//!   filter without rebuilding the union of existing subscriptions.
+//!   parent subscribes only to direct children.
 //! - **Linux (inotify):** share one instance and avoid walking and registering overlapping directory
 //!   trees twice. This saves entries against the per-user inotify watch limit. Incremental
 //!   updates retain watches still needed by another subscriber, including narrower registrations
@@ -52,6 +51,10 @@
 //!   overlapping subtrees.
 //! - **Polling:** share the periodic tree walk and metadata snapshot for paths already covered by
 //!   another subscriber's recursive watch.
+//!
+//! On Linux, macOS and Windows, new directory subscribers beneath retained native roots can
+//! extend coverage without rebuilding the union. Existing subscribers keep their queued events
+//! and generation. Each new subscriber still needs a baseline after registration.
 //!
 //! A change in effective coverage can cause [`Loss::PoolChanged`] even if a subscriber's own watch set
 //! did not change, and loss in the underlying watcher can affect every subscriber. Prefer standalone
@@ -503,15 +506,43 @@ impl Watcher {
         !state.needs_restart && self.polled.is_empty() && backend.extend_filter(&mut self.desired, additions)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(target_os = "linux", windows))]
     fn try_expand_filter(&mut self, additions: &[Watch]) -> bool {
+        let WatcherBackend::Directory(Some(backend)) = &self.backend else {
+            return false;
+        };
+        if !self.polled.is_empty() || lock(&self.state).needs_restart {
+            return false;
+        }
         let mut paths = std::collections::BTreeMap::new();
-        Self::extend_paths(&mut paths, self.desired.iter().chain(additions));
-        self.try_update_native(Self::reduced_watches(&paths).collect(), additions)
+        Self::extend_paths(&mut paths, additions.iter());
+        let additions: Vec<_> = Self::reduced_watches(&paths).collect();
+        if !backend.extend(&additions) {
+            return false;
+        }
+        self.extend_desired(additions);
+        true
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    fn extend_desired(&mut self, additions: Vec<Watch>) {
+        for watch in additions {
+            let pos = self.desired.partition_point(|old| old.path < watch.path);
+            // In a reduced, path-sorted set only the preceding watch can cover this path.
+            if pos > 0 && self.desired[pos - 1].recursive && watch.path.starts_with(&self.desired[pos - 1].path) {
+                continue;
+            }
+            if watch.recursive {
+                let end = pos + self.desired[pos..].partition_point(|old| old.path.starts_with(&watch.path));
+                self.desired.splice(pos..end, [watch]);
+            } else if self.desired.get(pos).is_none_or(|old| old.path != watch.path) {
+                self.desired.insert(pos, watch);
+            }
+        }
     }
 
     #[cfg(any(target_os = "macos", windows))]
-    fn try_update_native(&mut self, desired: Vec<Watch>, _additions: &[Watch]) -> bool {
+    fn try_update_native(&mut self, desired: Vec<Watch>) -> bool {
         let WatcherBackend::Directory(Some(backend)) = &self.backend else {
             return false;
         };
@@ -521,13 +552,8 @@ impl Watcher {
             return false;
         }
         #[cfg(windows)]
-        let updated = {
-            drop(state);
-            backend.update(_additions, &desired)
-        };
-        #[cfg(target_os = "macos")]
-        let updated = backend.update_filter(&desired);
-        if !updated {
+        drop(state);
+        if !backend.update_filter(&desired) {
             return false;
         }
         self.desired = desired;
@@ -572,7 +598,6 @@ impl Watcher {
                         .filter(|watch| !watch.path.starts_with(path))
                         .cloned()
                         .collect(),
-                    &[],
                 )
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -682,7 +707,7 @@ impl Watcher {
         let (polled, desired): (Vec<_>, Vec<_>) =
             Self::reduced_watches(paths).partition(|watch| polling_roots.contains(watch.path.as_path()));
         #[cfg(windows)]
-        if _pooled && polled.is_empty() && desired != self.desired && self.try_update_native(desired.clone(), &[]) {
+        if _pooled && polled.is_empty() && desired != self.desired && self.try_update_native(desired.clone()) {
             return Ok(());
         }
         let (reuse_backend, registration) = {
