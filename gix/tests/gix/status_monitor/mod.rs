@@ -1025,6 +1025,41 @@ fn staged_rename_tracking_can_override_repository_configuration() -> TestResult 
 }
 
 #[test]
+fn submodule_verification_keeps_the_checkout_inferred_from_its_gitfile() -> TestResult {
+    use std::time::{Duration, Instant};
+
+    use gix::notify::{CoverageStatus, plumbing};
+
+    // The gitfile in d points at .git/target/.git, whose parent is a different, clean checkout.
+    let root = gix_testtools::scripted_fixture_read_only("make_unlisted_gitlinks.sh")?
+        .join("listed-gitfile-worktree-inference");
+    let repo = open(&root)?;
+    let mut project = repo.monitor(gix::notify::Options {
+        watch_pool: Some(plumbing::WatchPool::new(plumbing::Options {
+            backend: plumbing::BackendMode::Poll,
+            poll_interval: Duration::from_secs(60),
+            ..Default::default()
+        })?),
+        ..Default::default()
+    })?;
+    let mut handle = project.worktree_status(&repo, Default::default())?;
+    for _ in 0..6 {
+        let out = project.service_with_status(Instant::now(), || open(&root), [&mut handle]);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        if handle.refresh_due(Instant::now()) {
+            assert!(!refresh(&mut handle, &root)?.snapshot().is_clean(), "d is modified");
+        }
+    }
+    assert_eq!(
+        project.next_timeout_with_status(Instant::now(), [&handle]),
+        Some(project.options().poll_interval),
+        "verification must settle instead of alternating between the two checkouts"
+    );
+    assert_eq!(project.coverage_with_status([&handle]), CoverageStatus::Healthy);
+    Ok(())
+}
+
+#[test]
 fn pooled_worktree_subscription_changes_refresh_status_without_recovery_backoff() -> TestResult {
     use std::time::{Duration, Instant};
 

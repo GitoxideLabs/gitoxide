@@ -15,13 +15,8 @@ impl Child {
     pub fn service(&mut self, now: Instant) -> crate::notify::Outcome {
         let git_dir = self.monitor.layout().git_dir.clone();
         let worktree = self.monitor.layout().worktree.clone();
-        let options = self.open_options.clone_with_trust();
         self.monitor.service(now, || {
-            let mut repo = crate::open_opts(&git_dir, options.clone_with_trust())?;
-            if repo.workdir().is_none() {
-                repo.set_workdir(worktree.clone())?;
-            }
-            Ok(repo)
+            crate::notify::status::reopen_worktree(&git_dir, worktree.as_deref(), &self.open_options)
         })
     }
 }
