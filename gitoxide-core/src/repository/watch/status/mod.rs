@@ -30,7 +30,8 @@ pub struct StatusOptions {
 }
 
 /// Stream status transitions from every checkout, including newly discovered nested repositories.
-/// Monitors share one watch pool by default.
+/// Monitors share one watch pool by default. When discovery exceeds the polling interval,
+/// recheck the live repositories before opening more nested repositories.
 pub fn status(
     mut opener: impl FnMut() -> Result<Repository>,
     settings: StatusOptions,
@@ -62,7 +63,15 @@ pub fn status(
         err: &mut err,
         color,
     };
-    while !should_interrupt() {
+    loop {
+        // Drop both maps within the batch even on interruption or an output error.
+        let removals = pool.as_ref().map(WatchPool::defer_removals);
+        let mut previous = nested;
+        if should_interrupt() {
+            break;
+        }
+        let started = Instant::now();
+        let mut attempted_discovery = false;
         let mut wait = root.service(&mut opener, settings, &mut log)?;
         // Rebuild reachability from the cached inventories. A linked checkout can itself
         // be inside a watched checkout, even forming a cycle between two projects.
@@ -78,31 +87,42 @@ pub fn status(
                 continue;
             }
             let open = || gix::open_opts(&directory, options.clone_without_trust());
-            let mut project = match nested.remove(&directory) {
+            let mut project = match previous.remove(&directory) {
                 Some(project) => project,
-                None => match open().and_then(|repo| Project::new(&repo, settings, pool.as_ref())) {
-                    Ok(project) => project,
-                    Err(error) => {
-                        log.error(&directory, &error)?;
-                        retries.insert(directory, Instant::now() + root.monitor.options().retry_interval);
-                        continue;
+                // A changed ignore file can retire the entire backlog. Always allow one
+                // attempt per pass and keep servicing already open projects.
+                None if attempted_discovery && started.elapsed() >= settings.poll_interval => {
+                    wait = Duration::ZERO;
+                    continue;
+                }
+                None => {
+                    attempted_discovery = true;
+                    match open().and_then(|repo| Project::new(&repo, settings, pool.as_ref())) {
+                        Ok(project) => project,
+                        Err(error) => {
+                            log.error(&directory, &error)?;
+                            retries.insert(directory, Instant::now() + root.monitor.options().retry_interval);
+                            continue;
+                        }
                     }
-                },
+                }
             };
             wait = wait.min(project.service(open, settings, &mut log)?);
             project.discover(&mut pending, &mut covered);
             next.insert(directory, project);
         }
-        for directory in nested.keys() {
+        for directory in previous.keys() {
             log.event(directory, "repository no longer watched", &[])?;
         }
-        nested = next;
+        drop(previous);
         if let Some(at) = retries.values().min() {
             wait = wait.min(at.saturating_duration_since(Instant::now()));
         }
         retries.retain(|_, at| *at > Instant::now());
         log.out.flush().or_error()?;
         log.err.flush().or_error()?;
+        drop(removals);
+        nested = next;
         super::sleep(wait);
     }
     Ok(())
