@@ -37,6 +37,7 @@ fn native_batches_are_published_before_the_fence_and_keep_byte_paths() {
     let (reply, receive) = mpsc::sync_channel(1);
     let context = Context {
         roots: Vec::new(),
+        canonical: true,
         pending: Mutable::new(Some(PendingFence {
             path: PathBuf::from("/watched/cookie"),
             generation: 0,
@@ -102,6 +103,7 @@ fn loss_after_a_marker_and_queue_overflow_both_abort_its_fence() {
         let (reply, receive) = mpsc::sync_channel(1);
         let context = Context {
             roots: Vec::new(),
+            canonical: true,
             sender: OwnShared::new(queue::Sender::new(state.clone(), 0)),
             watches: MutableOnDemand::new(BTreeMap::from([(PathBuf::from("/watched"), true)])),
             pending: Mutable::new(Some(PendingFence {
@@ -148,6 +150,7 @@ fn late_marker_from_a_timed_out_request_cannot_complete_its_successor() {
     let (reply, receive) = mpsc::sync_channel(1);
     let context = Context {
         roots: Vec::new(),
+        canonical: true,
         sender: OwnShared::new(queue::Sender::new(state, 0)),
         watches: MutableOnDemand::new(BTreeMap::from([(PathBuf::from("/watched"), true)])),
         pending: Mutable::new(Some(PendingFence {
@@ -172,6 +175,7 @@ fn stream_wide_loss_is_processed_even_for_filtered_native_paths() {
     let sender = OwnShared::new(queue::Sender::new(state.clone(), 0));
     let context = Context {
         roots: Vec::new(),
+        canonical: true,
         pending: Mutable::new(None),
         sender: sender.clone(),
         watches: MutableOnDemand::new(BTreeMap::from([(PathBuf::from("/watched"), false)])),
@@ -208,6 +212,7 @@ fn coalesced_subtrees_preserve_coverage_only_when_disjoint_from_the_logical_watc
         let sender = OwnShared::new(queue::Sender::new(state.clone(), 0));
         let context = Context {
             roots: Vec::new(),
+            canonical: true,
             pending: Mutable::new(None),
             sender: sender.clone(),
             watches: MutableOnDemand::new(BTreeMap::from([
@@ -351,6 +356,7 @@ fn identity_checks_cover_reduced_native_roots() -> gix_error::TestResult {
         stream.context.roots[0].path, root,
         "aliased logical paths reduce to the canonical outer directory"
     );
+    assert!(!stream.context.canonical, "aliased watches require full replacement");
     std::fs::rename(&child, root.join("old-child"))?;
     std::fs::create_dir(&child)?;
     stream.context.verify_roots()?;

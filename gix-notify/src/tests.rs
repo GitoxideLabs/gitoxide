@@ -106,6 +106,70 @@ fn loss_at_reuse_unlock_requires_a_same_set_retry() -> TestResult {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn extending_a_filter_keeps_only_the_outermost_recursive_watch() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    std::fs::create_dir_all(root.join("child/nested"))?;
+    std::fs::create_dir(root.join("sibling"))?;
+    let watch = |name: &str, recursive| Watch {
+        path: root.join(name),
+        recursive,
+    };
+    let mut watcher = Watcher::new(Options::default())?;
+    watcher.replace([watch("", false), watch("child", false), watch("child/nested", false)])?;
+    assert!(watcher.try_add_subtrees(&[
+        watch("sibling", false),
+        watch("child", true),
+        watch("child/nested", true),
+        watch("child", false),
+    ]));
+    assert_eq!(
+        watcher.desired,
+        [watch("", false), watch("child", true), watch("sibling", false)],
+        "upgrading the child subsumes descendants and later shallow additions cannot narrow it"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn nested_subscribers_extend_the_filter_without_replacing_the_union() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let child = root.join("child");
+    let nested = child.join("nested");
+    std::fs::create_dir_all(&nested)?;
+    let pool = WatchPool::default();
+    let mut parent = pool.watcher();
+    parent.replace([Watch {
+        path: root,
+        recursive: false,
+    }])?;
+    let generation = parent.drain(Budget::default()).generation;
+
+    AFTER_REUSE_UNLOCK.set(Some(Box::new(|| {})));
+    let mut subscribers = pool.watchers(
+        [
+            (nested.clone(), false),
+            (child.clone(), true),
+            (nested, true),
+            (child, false),
+        ]
+        .map(|(path, recursive)| [Watch { path, recursive }]),
+    )?;
+    assert!(
+        AFTER_REUSE_UNLOCK.take().is_some(),
+        "adding subscriptions under a retained root should bypass full watch set replacement"
+    );
+    for subscriber in &mut subscribers {
+        assert_eq!(subscriber.drain(Budget::default()).loss, Some(Loss::WatchSetChanged));
+    }
+    assert_eq!(parent.drain(Budget::default()).generation, generation);
+    Ok(())
+}
+
 #[test]
 fn automatic_polling_keeps_disjoint_local_watches_native() -> TestResult {
     let directory = tempfile::tempdir()?;

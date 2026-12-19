@@ -434,6 +434,31 @@ impl Registrations {
                 );
                 previous.push((key, old));
             }
+            // New subscribers only grow coverage. FSEvents can widen its filter under
+            // retained roots without rechecking every path in the pool.
+            #[cfg(target_os = "macos")]
+            if !self.files_only
+                && !physical.pending_removals
+                && !previous.is_empty()
+                && previous.iter().all(|(_, old)| old.is_none())
+            {
+                let additions: Vec<_> = previous
+                    .iter()
+                    .flat_map(|(key, _)| &subscribers[key].paths)
+                    .map(|(path, &recursive)| Watch {
+                        path: path.clone(),
+                        recursive,
+                    })
+                    .collect();
+                drop(subscribers);
+                if physical.watcher.try_add_subtrees(&additions) {
+                    let mut subscribers = lock(&self.subscribers);
+                    for (key, _) in previous {
+                        subscribers.get_mut(&key).expect("registration is locked").replacing = false;
+                    }
+                    return Ok(());
+                }
+            }
         }
         let replacement = self.replace_union(&mut physical.watcher);
         if replacement.is_ok() {

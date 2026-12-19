@@ -144,8 +144,46 @@ impl Backend {
         Ok(())
     }
 
+    /// Grow a canonical directory filter without changing the stream's roots.
+    pub(crate) fn extend_filter(&self, current: &mut Vec<Watch>, additions: &[Watch]) -> bool {
+        let Some(context) = self.context.upgrade() else {
+            return false;
+        };
+        if !context.canonical
+            || additions
+                .iter()
+                .any(|watch| !context.roots.iter().any(|root| watch.path.starts_with(&root.path)))
+            || context.verify_roots().is_err()
+        {
+            return false;
+        }
+        let mut watches = get_mut(&context.watches);
+        if !context.roots.iter().all(|root| watches.contains_key(&root.path)) {
+            return false;
+        }
+        for watch in additions {
+            let pos = current.partition_point(|old| old.path < watch.path);
+            // In a reduced, path-sorted set only the preceding watch can cover this path.
+            if pos > 0 && current[pos - 1].recursive && watch.path.starts_with(&current[pos - 1].path) {
+                continue;
+            }
+            if watch.recursive {
+                let end = pos + current[pos..].partition_point(|old| old.path.starts_with(&watch.path));
+                for old in current.splice(pos..end, [watch.clone()]) {
+                    watches.remove(&old.path);
+                }
+            } else if current.get(pos).is_none_or(|old| old.path != watch.path) {
+                current.insert(pos, watch.clone());
+            } else {
+                continue;
+            }
+            watches.insert(watch.path.clone(), watch.recursive);
+        }
+        true
+    }
+
     /// The caller supplies canonical paths and reconciles newly covered contents.
-    pub(crate) fn update_filter(&self, current: &[Watch], requested: &[Watch]) -> bool {
+    pub(crate) fn update_filter(&self, requested: &[Watch]) -> bool {
         let Some(context) = self.context.upgrade() else {
             return false;
         };
@@ -157,36 +195,25 @@ impl Backend {
             }
             while watches.next_if(|watch| watch.path.starts_with(&root.path)).is_some() {}
         }
-        if watches.next().is_some() || context.verify_roots().is_err() {
+        if !context.canonical || watches.next().is_some() || context.verify_roots().is_err() {
             return false;
         }
         let logical = requested
             .iter()
             .map(|watch| (watch.path.clone(), watch.recursive))
             .collect();
-        let mut watches = get_mut(&context.watches);
-        // Rebuilding the filter from caller paths must not drop a canonicalized registration.
-        if !watches
-            .iter()
-            .eq(current.iter().map(|watch| (&watch.path, &watch.recursive)))
-        {
-            return false;
-        }
-        *watches = logical;
+        *get_mut(&context.watches) = logical;
         true
     }
 
-    pub(crate) fn remove_subtree(&self, requested: &[Watch], path: &Path) -> bool {
+    pub(crate) fn remove_subtree(&self, path: &Path) -> bool {
         let Some(context) = self.context.upgrade() else {
             return false;
         };
         let mut watches = get_mut(&context.watches);
-        // Aliases can share a logical watch. Only edit canonical, one-to-one registrations in place.
-        if !watches.contains_key(path)
+        if !context.canonical
+            || !watches.contains_key(path)
             || !path.ancestors().skip(1).any(|parent| watches.contains_key(parent))
-            || !watches
-                .iter()
-                .eq(requested.iter().map(|watch| (&watch.path, &watch.recursive)))
         {
             return false;
         }
@@ -265,6 +292,9 @@ struct PendingFence {
 
 struct Context {
     roots: Vec<Root>,
+    // Aliases can share a logical watch. Only one-to-one registrations can be edited
+    // in place, and all such edits preserve canonical paths.
+    canonical: bool,
     pending: Mutable<Option<PendingFence>>,
     sender: OwnShared<queue::Sender>,
     watches: MutableOnDemand<BTreeMap<PathBuf, bool>>,
@@ -364,6 +394,9 @@ impl Stream {
         }
         let context = OwnShared::new(Context {
             roots,
+            canonical: logical
+                .iter()
+                .eq(watches.iter().map(|watch| (&watch.path, &watch.recursive))),
             pending: Mutable::new(None),
             sender,
             watches: MutableOnDemand::new(logical),
