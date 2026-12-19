@@ -144,8 +144,8 @@ impl Backend {
         Ok(())
     }
 
-    /// The pool supplies canonical paths and invalidates changed subscribers itself.
-    pub(crate) fn update_filter(&self, requested: &[Watch]) -> bool {
+    /// The caller supplies canonical paths and reconciles newly covered contents.
+    pub(crate) fn update_filter(&self, current: &[Watch], requested: &[Watch]) -> bool {
         let Some(context) = self.context.upgrade() else {
             return false;
         };
@@ -164,7 +164,15 @@ impl Backend {
             .iter()
             .map(|watch| (watch.path.clone(), watch.recursive))
             .collect();
-        *get_mut(&context.watches) = logical;
+        let mut watches = get_mut(&context.watches);
+        // Rebuilding the filter from caller paths must not drop a canonicalized registration.
+        if !watches
+            .iter()
+            .eq(current.iter().map(|watch| (&watch.path, &watch.recursive)))
+        {
+            return false;
+        }
+        *watches = logical;
         true
     }
 
