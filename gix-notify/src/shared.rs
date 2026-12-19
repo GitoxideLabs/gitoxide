@@ -331,7 +331,7 @@ impl Subscription {
         });
         drop(subscribers);
         if let Some(retained) = retained
-            && !watcher.try_update_subtrees(Some(path), &retained)
+            && !watcher.try_replace_subtree(path, &retained)
         {
             return false;
         }
@@ -362,7 +362,7 @@ impl Subscription {
         #[cfg(windows)]
         drop(subscribers);
         if let Some(remaining) = remaining
-            && !watcher.try_update_native(Watcher::reduced_watches(&remaining).collect(), &[])
+            && !watcher.try_update_native(Watcher::reduced_watches(&remaining).collect())
         {
             return false;
         }
@@ -434,10 +434,11 @@ impl Registrations {
                 );
                 previous.push((key, old));
             }
-            // New subscribers only grow coverage. FSEvents can widen its filter under
-            // retained roots without rechecking every path in the pool.
-            #[cfg(target_os = "macos")]
-            if !self.files_only
+            // New subscribers only grow coverage. Check just their paths against the
+            // retained native roots. Workers may publish events while adding watches.
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            if matches!(physical.watcher.backend, WatcherBackend::Directory(Some(_)))
+                && physical.watcher.polled.is_empty()
                 && !physical.pending_removals
                 && !previous.is_empty()
                 && previous.iter().all(|(_, old)| old.is_none())

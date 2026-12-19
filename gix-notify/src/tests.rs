@@ -106,7 +106,7 @@ fn loss_at_reuse_unlock_requires_a_same_set_retry() -> TestResult {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
 fn extending_a_filter_keeps_only_the_outermost_recursive_watch() -> TestResult {
     let directory = tempfile::tempdir()?;
@@ -133,7 +133,7 @@ fn extending_a_filter_keeps_only_the_outermost_recursive_watch() -> TestResult {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
 fn nested_subscribers_extend_the_filter_without_replacing_the_union() -> TestResult {
     let directory = tempfile::tempdir()?;
@@ -154,7 +154,7 @@ fn nested_subscribers_extend_the_filter_without_replacing_the_union() -> TestRes
         [
             (nested.clone(), false),
             (child.clone(), true),
-            (nested, true),
+            (nested.clone(), true),
             (child, false),
         ]
         .map(|(path, recursive)| [Watch { path, recursive }]),
@@ -166,6 +166,18 @@ fn nested_subscribers_extend_the_filter_without_replacing_the_union() -> TestRes
     for subscriber in &mut subscribers {
         assert_eq!(subscriber.drain(Budget::default()).loss, Some(Loss::WatchSetChanged));
     }
+    // Even a redundant subscriber would reach the reuse check if the pool rebuilt the union.
+    AFTER_REUSE_UNLOCK.set(Some(Box::new(|| {})));
+    let mut redundant = pool.watcher();
+    redundant.replace([Watch {
+        path: nested,
+        recursive: false,
+    }])?;
+    assert!(
+        AFTER_REUSE_UNLOCK.take().is_some(),
+        "a covered addition skips replacement"
+    );
+    assert_eq!(redundant.drain(Budget::default()).loss, Some(Loss::WatchSetChanged));
     assert_eq!(parent.drain(Budget::default()).generation, generation);
     Ok(())
 }
