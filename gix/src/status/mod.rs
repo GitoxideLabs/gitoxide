@@ -125,8 +125,7 @@ impl Repository {
     }
 }
 
-///
-pub mod is_dirty {
+mod is_dirty {
     use crate::{Repository, Result};
 
     impl Repository {
@@ -200,6 +199,17 @@ pub mod index_worktree;
 ///
 pub mod tree_index;
 
-///
-pub mod iter;
+mod iter;
 pub use iter::types::{Item, Iter, Outcome};
+
+/// Synchronous status collection for [`Platform::into_vec()`], without background producer threads.
+#[cfg(feature = "status-monitor")]
+mod collect;
+
+/// Owned [status snapshots](crate::status::monitor::Snapshot) maintained by repository and submodule notifications.
+///
+/// Subscribe with [`RepositoryMonitor::worktree_status()`](crate::notify::RepositoryMonitor::worktree_status).
+#[cfg(feature = "status-monitor")]
+pub mod monitor;
+#[cfg(feature = "status-monitor")]
+pub use monitor::handle::WorktreeStatusHandle;

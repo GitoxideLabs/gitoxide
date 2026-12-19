@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use gix_dir::walk::{EmissionMode, ForDeletionMode, IgnoredForDeletion};
+use gix_dir::walk::{EmissionMode, ForDeletionMode, IgnoredDirectories, IgnoredForDeletion};
 
 #[cfg(feature = "parallel")]
 use crate::Result;
@@ -69,12 +69,12 @@ pub struct Options {
     recurse_repositories: bool,
     emit_pruned: bool,
     emit_ignored: Option<EmissionMode>,
+    ignored_directories: IgnoredDirectories,
     for_deletion: Option<ForDeletionMode>,
     ignored_for_deletion: IgnoredForDeletion,
     emit_tracked: bool,
     emit_untracked: EmissionMode,
     emit_empty_directories: bool,
-    skip_ignored_directory_checks: bool,
     classify_untracked_bare_repositories: bool,
     emit_collapsed: bool,
     symlinks_to_directories_are_ignored_like_directories: bool,

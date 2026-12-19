@@ -134,9 +134,9 @@ pub trait Delegate {
     ///
     /// In deletion walks, a delegate can veto descent. A veto prunes the directory and prevents
     /// ancestor collapse. This also applies to ancestors of the traversal root.
-    /// For other walks, a delegate can also request descent and a skipped
-    /// directory remains eligible for emission. Content checks in opaque directories call this
-    /// only at the directory being checked.
+    /// For other walks, a delegate can also request descent within the ignored-directory policy.
+    /// A directory skipped in the main walk remains eligible for emission. Content checks only
+    /// call this at the directory being checked.
     fn can_recurse(&mut self, entry: EntryRef<'_>, default: bool) -> bool;
 }
 
@@ -164,15 +164,32 @@ pub enum EmissionMode {
     CollapseDirectory,
 }
 
+/// How an ordinary walk inspects ignored directories. Deletion walks use [`ForDeletionMode`] instead.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
+pub enum IgnoredDirectories {
+    /// Treat ignored directories as leaves. A pathspec can select the directory itself for
+    /// emission without authorizing a walk of its contents.
+    ///
+    /// Directories with indexed children are classified as tracked before ignore rules apply.
+    #[default]
+    Opaque,
+    /// Look inside ignored directories to answer an explicit pathspec or preserve exclusions.
+    Inspect {
+        /// Check otherwise skipped directories for contents. This lets collapsed status
+        /// omit entirely empty trees. The check stops when it finds a file or repository.
+        /// With this disabled, skipped directories are assumed to have contents.
+        check_empty: bool,
+    },
+}
+
 /// How a deletion walk searches for nested repositories in ignored directories.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub enum ForDeletionMode {
     /// Use the [`IgnoredForDeletion`] scope to decide which ignored directories to search for nested repositories.
     ///
-    /// With [`Options::emit_ignored`] enabled, the walker can descend into ignored directories of the kinds
-    /// selected by [`Options::ignored_for_deletion`]. When precious entries are selected, it also looks inside
-    /// expendable directories because they can contain precious descendants. Pathspec exclusions still prevent
-    /// descent into ignored directories.
+    /// The walker can descend into ignored directories of the kinds selected by
+    /// [`Options::ignored_for_deletion`]. When precious entries are selected, it also looks inside
+    /// expendable directories because they can contain precious descendants. Pathspec exclusions still restrict descent.
     ///
     /// Unless [`Options::recurse_repositories`] is enabled, the walker checks for both bare and non-bare
     /// repositories before descending. A nested repository prevents its enclosing directories from collapsing into
@@ -186,7 +203,6 @@ pub enum ForDeletionMode {
     /// Instead of skipping over ignored directories entirely, we will dive in and find ignored non-bare repositories
     /// so these are emitted separately and prevent collapsing. Directories selected for deletion are also checked for
     /// bare repositories.
-    /// Only relevant when ignored entries are emitted.
     FindNonBareRepositoriesInIgnoredDirectories,
     /// This is a more expensive form of the above variant as it finds all repositories, bare or non-bare.
     FindRepositoriesInIgnoredDirectories,
@@ -194,8 +210,8 @@ pub enum ForDeletionMode {
     ///
     /// The caller must allow removal of everything inside these directories, including nested repositories,
     /// precious paths and special files. Tracked paths and registered worktrees remain protected, as do the
-    /// active Git directory, the current directory, and caller-supplied protected paths. Only used when
-    /// collapsing ignored directories and no emission of their collapsed entries was requested.
+    /// active Git directory, the current directory, and caller-supplied protected paths.
+    /// Contents skipped by this mode are unavailable for individual or collapsed-member emission.
     OpaqueIgnoredDirectories,
 }
 
@@ -250,9 +266,11 @@ pub struct Options<'a> {
     pub junctions: Junctions,
     /// Also emit pruned entries and paths without a positive pathspec match for diagnostics.
     pub emit_pruned: bool,
-    /// If `Some(mode)`, entries that are ignored will be emitted according to the given `mode`.
-    /// If `None`, ignored entries will not be emitted at all.
+    /// Emit observed ignored entries according to the given mode, or omit them when `None`.
+    /// Use [`Self::ignored_directories`] to opt into reading their contents.
     pub emit_ignored: Option<EmissionMode>,
+    /// Control inspection of ignored directories in ordinary walks, independently of emission.
+    pub ignored_directories: IgnoredDirectories,
     /// Set this when using entries as deletion candidates. In checked modes, directory summaries preserve
     /// unselected paths, repository boundaries, special files and ignored contents that the caller will keep.
     /// Set [`Self::ignored_for_deletion`] when removing ignored entries.
@@ -265,8 +283,8 @@ pub struct Options<'a> {
     /// [`Outcome::read_dir_errors`], and prevent its ancestors from collapsing.
     pub for_deletion: Option<ForDeletionMode>,
     /// Keep paths excluded by the pathspec out of collapsed directory summaries.
-    /// In ordinary walks, inspect ignored directories with possible exclusions when ignored entries
-    /// are requested. Opaque ignored directories with possible exclusions are omitted and prevent ancestor collapse.
+    /// In ordinary walks, inspect ignored directories with possible exclusions when
+    /// [`Self::ignored_directories`] allows it. Otherwise omit those directories and prevent ancestor collapse.
     /// Deletion walks always preserve exclusions.
     ///
     /// # Example
@@ -281,7 +299,8 @@ pub struct Options<'a> {
     /// Inspect ignored directories of the selected kinds before offering them for deletion, and
     /// allow entries of those kinds to be combined with untracked entries into a directory candidate.
     /// A repository offered for deletion as a single entry must also honor this scope for its contents.
-    /// In deletion walks without [`Self::emit_ignored`], all ignored entries are protected.
+    /// This scope applies even with [`Self::emit_ignored`] disabled, since an emitted parent directory
+    /// can include ignored entries.
     ///
     /// # Examples
     ///
@@ -310,23 +329,10 @@ pub struct Options<'a> {
     /// If `true`, also emit directories marked [`EmptyDirectory`](entry::Property::EmptyDirectory).
     /// In non-deletion walks, this includes collapsed untracked directories whose only untracked
     /// contents are empty directories. Those trees can also contain ignored files or directories.
-    /// With ignored output set to collapse in a non-deletion walk, `false` also checks ignored
-    /// subtrees for contents and suppresses summaries of empty trees.
-    /// See [`Self::skip_ignored_directory_checks`] for the faster reporting mode.
+    /// To identify empty ignored trees without enumerating them for emission, use
+    /// [`IgnoredDirectories::Inspect`] with `check_empty` enabled.
     /// Ignored repositories count as single entries when [`Self::recurse_repositories`] is `false`.
     pub emit_empty_directories: bool,
-    /// Assume skipped ignored directories contain entries when ignored output is collapsed and
-    /// empty directories are hidden. This avoids opening those directories for a content check,
-    /// and empty ignored trees can appear in the result. Defaults to `false`.
-    /// Pathspec-driven traversal and the rules for deletion walks still apply.
-    ///
-    /// Suppose `d/` contains only `d/empty/` and `d/cache/leaf/`, and an ignore rule matches
-    /// `cache/`. With both emission modes set to collapse and no pathspec, the default checks
-    /// `cache/` and suppresses the summary for `d/`. Setting this field to `true` lets the walk
-    /// report `d/` as ignored based on the skipped `cache/`. A pathspec of `d` can still make
-    /// the walk traverse `cache/` and discover that it is empty.
-    /// If `d/cache/leaf/` contains a file, the content check stops once it finds that file.
-    pub skip_ignored_directory_checks: bool,
     /// Emit members of collapsed directories alongside their summaries, subject to the other
     /// emission options. Defaults to `false`. The [`Delegate::emit()`] callback receives the
     /// summary's status so callers can filter members by status if needed.

@@ -1,4 +1,4 @@
-use gix_notify::{Budget, Loss, Options, SynchronizeError, Watch, Watcher};
+use gix_notify::{BackendMode, Budget, Loss, Options, SynchronizeError, Watch, Watcher};
 use std::time::{Duration, Instant};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -163,6 +163,172 @@ fn file_scope_filters_siblings_and_rejects_uncovered_marker_directories() -> Tes
     assert!(
         !batch.events.iter().any(|event| event.paths.contains(&sibling)),
         "native parent coverage does not leak sibling events"
+    );
+    Ok(())
+}
+
+#[test]
+fn pooled_file_watches_share_missing_names_and_keep_independent_queues() -> gix_error::TestResult {
+    let fixture = tempfile::tempdir()?;
+    let name = fixture.path().canonicalize()?.join("ignore");
+    let pool = gix_notify::WatchPool::default();
+    let mut first = pool.watcher_for_files();
+    let mut second = pool.watcher_for_files();
+    let mut other = pool.watcher_for_files();
+    other.replace([Watch {
+        path: name.with_file_name("other"),
+        recursive: false,
+    }])?;
+    let watch = Watch {
+        path: name.clone(),
+        recursive: false,
+    };
+    first.replace([watch.clone()])?;
+    assert_eq!(other.drain(Budget::default()).loss, Some(Loss::PoolChanged));
+    let baseline = first.drain(Budget::default());
+    assert!(
+        second
+            .replace([Watch {
+                recursive: true,
+                ..watch.clone()
+            }])
+            .is_err(),
+        "vnode subscriptions only support individual names"
+    );
+    second.replace([watch])?;
+    assert_eq!(second.drain(Budget::default()).loss, Some(Loss::WatchSetChanged));
+    std::fs::write(&name, "rules")?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !first.is_ready() || !second.is_ready() {
+        assert!(Instant::now() < deadline, "both subscriptions observe file creation");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(second);
+    assert!(!other.is_ready(), "unrelated file subscribers stay idle");
+    let batch = first.drain(Budget::default());
+    assert_eq!(
+        batch.generation, baseline.generation,
+        "duplicate watches preserve queued changes"
+    );
+    assert!(
+        batch.events.iter().any(|event| event.paths.contains(&name)),
+        "{batch:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn file_path_watches_follow_replacement_and_symlink_retargeting() -> gix_error::TestResult {
+    let fixture = tempfile::tempdir()?;
+    let scratch = fixture.path().canonicalize()?;
+    let root = scratch.join("work");
+    let link = root.join("ignore");
+    let target = root.join("rules");
+    let replacement = root.join("replacement");
+    let other = root.join("other-rules");
+    let nested = root.join("ignored/deep");
+    std::fs::create_dir_all(&nested)?;
+    std::fs::write(nested.join("unrelated"), "unrelated")?;
+
+    let mut watcher = Watcher::new_for_files(Options {
+        backend: BackendMode::Poll,
+        root_check_interval: Some(Duration::from_millis(50)),
+        ..Default::default()
+    })?;
+    let watch = Watch {
+        path: link.clone(),
+        recursive: false,
+    };
+    watcher.replace([watch.clone()])?;
+    assert_eq!(
+        watcher.drain(Budget::default()).loss,
+        Some(Loss::WatchSetChanged),
+        "file mode can register a missing path, even when the options request polling"
+    );
+    let (wake, ready) = std::sync::mpsc::channel();
+    watcher.set_waker(move || {
+        let _ = wake.send(());
+    });
+    ready.try_recv()?;
+    std::fs::remove_file(nested.join("unrelated"))?;
+    assert!(
+        ready.recv_timeout(Duration::from_millis(200)).is_err(),
+        "a deletion below an unrelated directory does not wake a file watcher"
+    );
+
+    let mut wait_for_change = || -> gix_error::TestResult {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let batch = watcher.drain(Budget::default());
+            assert!(
+                batch.loss.is_none(),
+                "rebinding a pathname preserves coverage: {batch:?}"
+            );
+            assert!(batch.error.is_none(), "file watching stays healthy: {:?}", batch.error);
+            if !batch.events.is_empty() {
+                assert!(
+                    batch
+                        .events
+                        .iter()
+                        .all(|event| event.paths.as_slice() == std::slice::from_ref(&link)),
+                    "file watches report the subscribed name for changes to either inode"
+                );
+                return Ok(());
+            }
+            ready.recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+        }
+    };
+
+    std::fs::write(&link, "file created")?;
+    wait_for_change()?;
+    std::fs::write(&replacement, "file replaced")?;
+    std::fs::rename(&replacement, &link)?;
+    wait_for_change()?;
+    std::fs::write(&link, "replacement edited")?;
+    wait_for_change()?;
+
+    std::os::unix::fs::symlink(&target, &replacement)?;
+    std::fs::rename(&replacement, &link)?;
+    wait_for_change()?;
+    std::fs::write(&target, "missing target created")?;
+    wait_for_change()?;
+    std::fs::write(&target, "target edited")?;
+    wait_for_change()?;
+    std::fs::write(&other, "retargeted")?;
+    std::os::unix::fs::symlink(&other, &replacement)?;
+    std::fs::rename(&replacement, &link)?;
+    wait_for_change()?;
+    std::fs::write(&other, "new target edited")?;
+    wait_for_change()?;
+    std::fs::remove_file(&link)?;
+    wait_for_change()?;
+    std::fs::write(&link, "name recreated")?;
+    wait_for_change()?;
+
+    std::fs::rename(&root, scratch.join("moved"))?;
+    wait_for_change()?;
+    std::fs::create_dir(&root)?;
+    std::fs::write(&link, "ancestor recreated")?;
+    wait_for_change()?;
+
+    watcher.replace([])?;
+    let error = watcher
+        .replace([Watch {
+            recursive: true,
+            ..watch.clone()
+        }])
+        .expect_err("clearing the watch set preserves file-watcher mode");
+    assert!(error.is_validation(), "file watchers reject recursive coverage");
+    watcher.replace([watch])?;
+    assert_eq!(
+        watcher.drain(Budget::default()).loss,
+        Some(Loss::WatchSetChanged),
+        "reinstalling the file watch needs a new baseline"
+    );
+    assert_eq!(
+        watcher.synchronize_at(&root, Instant::now() + Duration::from_secs(1)),
+        Err(SynchronizeError::Unsupported),
+        "reinstalling the file watch does not switch to the FSEvents marker contract"
     );
     Ok(())
 }

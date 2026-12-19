@@ -1,41 +1,165 @@
-//! Repository-aware filesystem monitoring.
+//! Filesystem monitoring for Git repositories and their worktrees.
 //!
-//! Notifications invalidate cached information; they do not describe an atomic Git transaction.
-//! [`RepositoryMonitor`](crate::notify::RepositoryMonitor) owns paths and watchers, and borrows a freshly
-//! opened repository only while updating its watch inventory. Call
-//! [`RepositoryMonitor::service()`](crate::notify::RepositoryMonitor::service) regularly and use
-//! [`RepositoryMonitor::next_timeout()`](crate::notify::RepositoryMonitor::next_timeout) in an event loop.
-//! Enable [`Options::all_worktrees`](crate::notify::Options::all_worktrees) to include other checkouts
-//! without duplicating shared Git metadata watchers. Their private metadata and checkout changes
-//! are identified separately in [`Outcome::other_worktrees`](crate::notify::Outcome::other_worktrees),
-//! including checkout additions, moves and removals. [`Layout`](crate::notify::Layout) describes
-//! only the selected checkout; use [`RepositoryMonitor::other_worktrees()`](crate::notify::RepositoryMonitor::other_worktrees)
-//! after service for the additional discovered layouts, including temporarily inaccessible checkouts.
-//! Use [`Options::worktree_filter`](crate::notify::Options::worktree_filter) to limit native coverage
-//! to selected private Git directories, and [`Options::additional_paths`](crate::notify::Options::additional_paths)
-//! to invalidate caller-selected caches from application files.
+//! A [`RepositoryMonitor`](crate::notify::RepositoryMonitor) watches Git metadata and worktree files
+//! for changes. The operating system reports filesystem events such as file creation, modification
+//! and removal. The monitor groups these events into *notifications*, each identifying a part of
+//! the repository that may have changed.
 //!
-//! Reftable notifications are conservative invalidations, not reference reads. Ignore-aware coverage
-//! retains `gix`'s limitations for reftable branch-conditioned configuration.
+//! For example, replacing `.git/index` can produce several filesystem events. The monitor reports
+//! that the index may have changed, allowing an application to refresh its cached index. The
+//! notification describes neither the individual edits nor the Git operation that made them.
 //!
-//! For raw native events, use [`plumbing::Watcher`](crate::notify::plumbing::Watcher) directly and
-//! register the desired paths with [`replace()`](crate::notify::plumbing::Watcher::replace) before
-//! establishing a baseline. The caller owns the
-//! complete watch set, bounded draining, delivery fences and recovery after loss. Native watchers
-//! do not interpret repository layout, apply ignore rules or maintain repository dependencies.
+//! ## Monitor lifecycle
 //!
-//! [`WorktreeCoverage::IgnoreAware`](crate::notify::WorktreeCoverage::IgnoreAware) skips fully ignored
-//! directories, preserving coverage for tracked
-//! paths. Individual file invalidations are not filtered; callers check their current ignore rules.
-//! Directory scopes and full invalidations still require reconciliation using current repository state.
+//! [`Repository::monitor()`] creates a monitor for the repository. The monitor retains paths and
+//! watches, but not the repository itself.
 //!
-//! With `async-notify`, keep constructing monitors synchronously with [`Repository::monitor()`].
-//! Use `RepositoryMonitor::service_async()` to move native registration and inventory work to a
-//! Tokio blocking worker, and `RepositoryMonitor::ready_async()` to await notifications or shared
-//! publication/recovery deadlines without polling. Service returns the owned monitor and the full
-//! outcome; cancellation shuts down that stream after active work completes. Await
-//! `RepositoryMonitor::shutdown_async()` for explicit cleanup. The raw
-//! `plumbing::asynchronous::Watcher` remains runtime independent. Blocking APIs coexist.
+//! The first call to [`service()`](crate::notify::RepositoryMonitor::service) installs the watches.
+//! Subsequent calls collect pending events and update the set of watches as needed. The `opener`
+//! callback supplies a freshly opened repository when an update requires one.
+//! [`next_timeout()`](crate::notify::RepositoryMonitor::next_timeout) determines how long an event
+//! loop can wait before the next call to `service()`.
+//!
+//! Each call to `service()` returns an [`Outcome`](crate::notify::Outcome):
+//!
+//! - [`primary`](crate::notify::Outcome::primary) reports when the primary Git directory disappears,
+//!   returns, or changes location. It describes a transition, not the current state.
+//! - [`changes`](crate::notify::Outcome::changes) identifies the cached data that may need refreshing.
+//! - [`errors`](crate::notify::Outcome::errors) lists failures encountered during the same call.
+//!   A failure does not discard changes.
+//! - [`coverage`](crate::notify::Outcome::coverage) describes the state of the watches. It can change
+//!   even when there are no changes or errors to report. After a failure, only
+//!   [`Healthy`](crate::notify::CoverageStatus::Healthy) confirms that all enabled watches have been
+//!   installed and verified.
+//!
+//! ## Recovery
+//!
+//! **Keep servicing the monitor**, including during quiet periods and after errors. Use
+//! [`next_timeout()`](crate::notify::RepositoryMonitor::next_timeout) to wake for scheduled work
+//! even if no more filesystem events arrive. The monitor retries failed registrations, verifies
+//! replacement watches and reports broader invalidations when events were lost. Process changes
+//! even when the same outcome contains errors. There is no need to wait for healthy coverage first.
+//!
+//! Use [`coverage`](crate::notify::Outcome::coverage) to display watch health, not to drive repairs.
+//! In particular, do not call [`rescan()`](crate::notify::RepositoryMonitor::rescan) in response to
+//! [`Recovering`](crate::notify::CoverageStatus::Recovering): it bypasses the cooldown that limits
+//! full scans during repeated event loss. Reserve it for a user request or independent evidence
+//! that the cache is stale. Healthy watches do not imply that the application has refreshed its data.
+//!
+//! **Keep the checkout path, not just its resolved Git directory.** For a working tree, reopen the
+//! checkout root in `opener` so that a new `.git` file can point to a different Git directory.
+//! For a bare repository, reopen the Git directory itself. While
+//! [`is_primary_missing()`](crate::notify::RepositoryMonitor::is_primary_missing) is true, skip work
+//! that requires the primary repository, but continue servicing the monitor so it can find it again.
+//! On restoration or relocation, use the current [`layout()`](crate::notify::RepositoryMonitor::layout)
+//! and replace caches tied to the old checkout identity.
+//!
+//! ## Watched paths
+//!
+//! By default, [`WorktreeCoverage::ExcludeIgnoredFiles`](crate::notify::WorktreeCoverage::ExcludeIgnoredFiles)
+//! skips fully ignored directories that contain no tracked files and filters out events for ignored,
+//! untracked files. A notification for a directory or the entire worktree still requires a check
+//! of the full reported scope against the current repository state. When the backend can update
+//! coverage in place, the monitor installs new watches before reporting the affected paths and
+//! verifies newly covered branches on a subsequent service pass. Replacement or loss can still
+//! broaden the invalidation to the entire checkout.
+//!
+//! [`Options::additional_paths`](crate::notify::Options::additional_paths) extends monitoring to
+//! application files and specifies which caches their changes invalidate.
+//!
+//! In repositories that use reftable, the monitor reports possible reference changes without reading
+//! reference values. When evaluating ignore rules, the monitor shares `gix`'s limitations with
+//! branch-dependent configuration in reftable repositories.
+//!
+//! ## Multiple worktrees
+//!
+//! By default, [`Repository::monitor()`] watches only the worktree in which the repository was opened.
+//! This can be Git's main worktree or any linked worktree. This API calls it the monitor's
+//! *primary worktree* and reports its changes in [`Outcome::changes`](crate::notify::Outcome::changes).
+//!
+//! [`Options::all_worktrees`](crate::notify::Options::all_worktrees) extends monitoring to other
+//! worktrees while retaining a single set of watches for shared Git metadata.
+//!
+//! Two filters control the scope of monitoring. Both identify worktrees by their Git directories,
+//! not by their checkout roots:
+//!
+//! - [`worktree_filter`](crate::notify::Options::worktree_filter) selects additional worktrees to
+//!   monitor. It never excludes the primary worktree. When the primary worktree is a linked worktree,
+//!   [`Repository::common_dir()`] identifies the main worktree.
+//! - [`checkout_filter`](crate::notify::Options::checkout_filter) selects which of the monitored
+//!   worktrees, including the primary one, receive watches for checked-out files. It does not affect
+//!   monitoring of Git metadata or the discovery of added and removed worktrees.
+//!
+//! For example, with `all_worktrees` enabled and `worktree_filter` set to `None`, the monitor tracks
+//! metadata for every worktree. A `checkout_filter` containing only the active worktree's Git directory
+//! limits file watches to that checkout. [`update_checkout_filter()`](crate::notify::RepositoryMonitor::update_checkout_filter)
+//! switches file watches without reporting worktree additions or removals.
+//! [`update_subscriptions()`](crate::notify::RepositoryMonitor::update_subscriptions) changes the set
+//! of additional worktrees and application paths without restarting the monitor.
+//!
+//! [`Layout::worktree_id()`](crate::notify::Layout::worktree_id) and
+//! [`WorktreeChanges::worktree_id()`](crate::notify::WorktreeChanges::worktree_id) identify a linked
+//! registration across checkout moves. Use [`worktree_by_id()`](crate::notify::RepositoryMonitor::worktree_by_id)
+//! to find its current monitored layout. The main repository has no ID, even when it is not the primary.
+//!
+//! [`layout()`](crate::notify::RepositoryMonitor::layout) describes the primary worktree. After the
+//! first `service()` call, [`other_worktrees()`](crate::notify::RepositoryMonitor::other_worktrees)
+//! lists the other discovered worktrees, including temporarily inaccessible ones.
+//! [`Outcome::other_worktrees`](crate::notify::Outcome::other_worktrees) reports their file and
+//! metadata changes as well as worktree additions, moves and removals.
+//!
+//! ## Raw filesystem events and shared watches
+//!
+//! [`plumbing::Watcher`](crate::notify::plumbing::Watcher) provides the underlying filesystem events
+//! without interpreting Git layouts, ignore rules or repository dependencies. The caller registers
+//! paths with [`replace()`](crate::notify::plumbing::Watcher::replace) before reading the initial state
+//! and manages subsequent watch updates, bounded event batches, delivery fences and recovery from event loss.
+//!
+//! [`Options::watch_pool`](crate::notify::Options::watch_pool) allows repository monitors and raw
+//! event consumers to share physical watches. Each consumer retains its own paths and bounded event queue.
+//!
+//! ## Optional features
+//!
+//! `async-notify` adds Tokio support. `status-monitor` allows applications to cache status per worktree.
+#![cfg_attr(
+    feature = "async-notify",
+    doc = "
+
+### Tokio integration
+
+Monitor construction remains synchronous. [`service_async()`](crate::notify::RepositoryMonitor::service_async)
+runs watch registration and discovery on a Tokio blocking worker. It takes ownership of the monitor
+and returns it with the full outcome. Between calls, [`ready_async()`](crate::notify::RepositoryMonitor::ready_async)
+waits for events or deadlines without polling.
+
+[`service_async_with()`](crate::notify::RepositoryMonitor::service_async_with) also processes the outcome
+on the same worker. Cancelling a service call shuts down the monitor once active work finishes.
+[`shutdown_async()`](crate::notify::RepositoryMonitor::shutdown_async) provides explicit cleanup.
+
+The blocking APIs remain available. The raw [`plumbing::asynchronous::Watcher`](crate::notify::plumbing::asynchronous::Watcher)
+does not require Tokio."
+)]
+#![cfg_attr(
+    feature = "status-monitor",
+    doc = "
+
+### Per-worktree status
+
+[`open_worktree()`](crate::notify::RepositoryMonitor::open_worktree) opens a worktree's repository
+with the monitor's settings, given the Git directory from a layout or notification.
+[`worktree_status()`](crate::notify::RepositoryMonitor::worktree_status) creates a handle that caches
+status for that worktree. Its first [`refresh()`](crate::status::WorktreeStatusHandle::refresh)
+scans the entire checkout. Individual entries can still report errors.
+
+Subsequent `service()` calls mark affected parts of the snapshot for recomputation. The next
+`refresh()` updates the snapshot. Dropping a clean worktree's handle after the initial refresh
+releases the cache but leaves its submodule watches active. The monitor continues to report
+submodule changes at their paths in the parent worktree.
+
+A missing or relocated primary Git directory permanently closes its old status handles.
+See the [status event loop](crate::status::monitor#event-loop) for reacquiring handles and
+scheduling refresh retries separately from watch repairs."
+)]
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -50,19 +174,28 @@ use gix_hashtable::hash_table::HashTable;
 pub use gix_notify as plumbing;
 use plumbing::{Event, EventKind, PathKind};
 
-use crate::{Error, Repository, Result, bstr::BString};
+use crate::{
+    Error, Repository, Result,
+    bstr::{BStr, BString},
+};
 
 #[cfg(feature = "async-notify")]
 mod asynchronous;
+#[cfg(all(feature = "async-notify", feature = "status-monitor"))]
+pub(crate) use asynchronous::WorkerOwned;
 mod classify;
+mod excludes;
+#[cfg(target_os = "macos")]
+mod external_ignores;
 mod inventory;
+mod recovery;
+pub use recovery::CoverageStatus;
+#[cfg(feature = "status-monitor")]
+pub(crate) mod status;
+mod subscriptions;
 #[cfg(test)]
 mod tests;
 mod worktrees;
-
-const POLL_INTERVAL: Duration = Duration::from_millis(250);
-const MAX_SCOPES: usize = 4096;
-const MAX_SCOPE_BYTES: usize = 4 * 1024 * 1024;
 
 /// The repository data affected by a filesystem dependency.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -71,7 +204,7 @@ pub enum DependencyKind {
     Configuration,
     /// An ignore file, including global excludes when ignore-aware coverage needs them.
     Ignore,
-    /// A repository-local attributes file.
+    /// An attributes file, including a configured or global source.
     Attributes,
 }
 
@@ -84,9 +217,27 @@ pub struct Dependency {
     pub kind: DependencyKind,
 }
 
+impl From<Dependency> for InvalidationPath {
+    fn from(dependency: Dependency) -> Self {
+        let mut changes = Changes::default();
+        match dependency.kind {
+            DependencyKind::Configuration => changes.configuration = true,
+            DependencyKind::Ignore => changes.ignores = true,
+            DependencyKind::Attributes => changes.attributes = true,
+        }
+        Self {
+            path: dependency.path,
+            changes,
+        }
+    }
+}
+
 /// Detached paths in native filesystem spelling describing one repository and its optional worktree.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Layout {
+    /// The linked worktree registration name in native spelling, before resolving watch paths.
+    /// See [`Self::worktree_id()`] for the Git representation.
+    pub registration: Option<std::ffi::OsString>,
     /// The current worktree's administrative directory.
     pub git_dir: PathBuf,
     /// The directory shared by linked worktrees.
@@ -98,32 +249,29 @@ pub struct Layout {
     pub index: PathBuf,
     /// Configuration, ignore and attribute dependencies used by the monitor.
     ///
-    /// Includes configured pattern files even when missing, and the selected fallbacks for absent
-    /// optional candidates. External ignore files receive shallow parent watches for ignore-aware
-    /// worktree coverage; external configuration and attribute files are not watched.
+    /// Includes `HEAD` for branch-conditioned configuration, configured pattern files even when missing,
+    /// and the selected fallbacks for absent optional candidates. Ignore-aware worktree coverage
+    /// also observes external ignore files.
+    /// Configuration and attribute dependencies stay within repository roots.
     pub dependencies: Vec<Dependency>,
 }
 
-/// Which worktree directories receive native notification coverage.
+/// Which worktree paths receive notification coverage.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum WorktreeCoverage {
-    /// Use the index and ignore rules to select directories, stopping at nested repositories.
+    /// Skip fully ignored directories without tracked paths, stop at nested repositories, and
+    /// suppress events for ignored, untracked files.
     ///
-    /// Fully ignored directories without tracked paths receive no watches. Where the backend provides
-    /// native recursive coverage, subtrees without exclusions or nested repositories use recursive
-    /// watches. Otherwise, each included directory found by discovery receives a non-recursive watch.
-    /// File invalidations are unfiltered, so callers must check individual exclusions.
-    /// Initial discovery records directory names. Index/ignore changes reevaluate this inventory;
-    /// ordinary staging only invalidates the index. Reenabled subtrees need local discovery,
-    /// and directory changes reuse unaffected recursive coverage. The monitor retains directory names
-    /// and a fingerprint of coverage-relevant index data, not individual file paths or ignore blobs.
-    /// Global ignore dependencies are watched too. Loss requests a full baseline and discovery walk.
+    /// Tracked files, directory changes, and events whose file type cannot be resolved remain visible.
+    /// Each covered checkout retains tracked names, Git's exclude stack, and index-backed ignore blobs
+    /// so ordinary file events can be filtered without opening a repository.
     #[default]
-    IgnoreAware,
+    ExcludeIgnoredFiles,
     /// Recursively observe the entire worktree, including ignored paths and nested repositories.
     ///
     /// No index or ignore evaluation is needed to select directories. Classified worktree scopes
-    /// exclude administrative paths, including nested `.git` entries; [`plumbing::Watcher`] does not filter them.
+    /// exclude administrative paths. Creating, removing, or renaming a nested `.git` entry invalidates
+    /// its containing repository; [`plumbing::Watcher`] does not filter administrative paths.
     /// Use this when the consumer will filter invalidations using its own current repository state.
     All,
 }
@@ -155,38 +303,65 @@ pub struct InvalidationPath {
 /// Durations must fit the platform's monotonic clock range; [`Repository::monitor()`] rejects overflow.
 #[derive(Clone, Debug)]
 pub struct Options {
+    /// Share physical watches with other repository monitors and raw event consumers.
+    ///
+    /// The pool's backend policy and queue limits apply to shared registrations across this monitor,
+    /// linked checkouts and submodules. When another subscriber changes physical coverage,
+    /// the next service pass requests a fresh baseline without starting a loss cooldown.
+    pub watch_pool: Option<plumbing::WatchPool>,
     /// Publish repository metadata invalidations, including the index when worktree coverage is enabled.
     ///
     /// Defaults to `true`. If disabled, outcomes contain only worktree scopes, even after errors or
-    /// coverage loss. Ignore-aware worktree coverage still watches configuration, `HEAD`, ignore,
-    /// index and layout dependencies internally, without enumerating refs or linked worktrees.
+    /// coverage loss. Ignore-aware worktree coverage still watches configuration (including
+    /// `HEAD` for branch-conditioned includes), ignore, index and layout dependencies internally,
+    /// without enumerating refs or linked worktrees.
     pub metadata: bool,
 
     /// Also observe the main and other linked worktrees, sharing one metadata subscription set.
     ///
-    /// Defaults to `false` and requires `metadata = true`. Only takes effect when
-    /// [`Self::worktree_coverage`] is `Some(_)`; with `None`, metadata monitoring retains
-    /// the selected repository's view instead of creating additional checkout monitors.
+    /// Defaults to `false` and requires `metadata = true`. Metadata-only mode retains each
+    /// checkout's private metadata and membership even with [`Self::worktree_coverage`] disabled.
     /// Each checkout uses its own index and ignore rules. Additional checkout changes are returned
     /// in [`Outcome::other_worktrees`]; the selected checkout retains [`Outcome::changes`].
     pub all_worktrees: bool,
-    /// Limit `all_worktrees` to these private Git directories, before opening their repositories
-    /// or registering their private metadata and checkout watches.
+
+    /// Select which additional worktrees to subscribe to when [`Self::all_worktrees`] is `true`.
     ///
-    /// `None` includes every additional checkout. `Some(paths)` includes only additional
-    /// checkouts whose private Git directories are listed; an empty list includes none.
-    /// For example, `/projects/repo/.git/worktrees/feature` selects the linked worktree
-    /// registered as `feature`; pass this administrative directory, not the checkout's root.
-    /// The repository used to create the monitor is not filtered and remains monitored
-    /// according to the other options. Shared metadata and worktree-membership watches
-    /// remain necessary. Paths are resolved like [`InvalidationPath::path`].
+    /// `None` subscribes to every additional worktree. `Some(paths)` subscribes only to worktrees
+    /// with matching Git directories; an empty list subscribes to none. For another linked worktree,
+    /// pass its private Git directory (for example, `/projects/repo/.git/worktrees/feature`), not its
+    /// checkout root. Paths are resolved like [`InvalidationPath::path`].
     ///
-    /// Only applies when [`Self::all_worktrees`] is `true` and [`Self::worktree_coverage`]
-    /// is `Some(_)`, since additional checkout monitors are not created otherwise.
-    /// Recreate the monitor to change the selection; registrations whose Git directories
-    /// move must be selected anew.
+    /// When creating a monitor from a linked-worktree repository, pass that repository's
+    /// [`Repository::common_dir()`] as the only filter entry to subscribe to the main worktree
+    /// but no other additional worktrees. The linked worktree remains the primary; the main worktree
+    /// appears in [`Outcome::other_worktrees`]. A bare main repository has no checkout to include.
+    ///
+    /// Excluded worktrees are not opened or monitored separately. The primary, shared metadata,
+    /// and worktree membership are not filtered. In particular, the common directory is still
+    /// watched for shared metadata when the main worktree is excluded. Use [`Self::checkout_filter`]
+    /// to limit only checkout watches.
+    ///
+    /// Use [`RepositoryMonitor::update_subscriptions()`] to change the selection; registrations
+    /// whose Git directories move must be selected anew.
     pub worktree_filter: Option<Vec<PathBuf>>,
-    /// Additional application dependencies, empty by default. See [`InvalidationPath`].
+
+    /// Select which subscribed worktrees get native checkout watches when [`Self::worktree_coverage`] is enabled.
+    ///
+    /// `None` covers every subscribed checkout. `Some(paths)` covers only subscribed checkouts
+    /// with matching Git directories; an empty list covers none. The main worktree uses the common
+    /// Git directory as its key, just as for [`Self::worktree_filter`]. Paths are resolved like
+    /// [`InvalidationPath::path`].
+    ///
+    /// Unlike [`Self::worktree_filter`], this also filters checkout coverage for the repository used
+    /// to create the monitor. It cannot include a worktree excluded by [`Self::worktree_filter`]
+    /// and does not change subscriptions, private metadata, or membership observation.
+    ///
+    /// Use [`RepositoryMonitor::update_checkout_filter()`] to change coverage without reporting
+    /// worktree additions or removals.
+    pub checkout_filter: Option<Vec<PathBuf>>,
+
+    /// Additional application dependencies, empty by default.
     ///
     /// Paths need not be normalized or canonicalized by the caller; see [`InvalidationPath::path`].
     /// For example, on Unix:
@@ -199,25 +374,52 @@ pub struct Options {
     pub additional_paths: Vec<InvalidationPath>,
     /// Observe the worktree when one exists, and its index if `metadata` is enabled.
     ///
-    /// Defaults to `Some(WorktreeCoverage::IgnoreAware)`. `None` disables checkout coverage;
+    /// Defaults to `Some(WorktreeCoverage::ExcludeIgnoredFiles)`. `None` disables checkout coverage;
     /// if `metadata` is also disabled, servicing only observes `additional_paths`, without opening a repository.
     pub worktree_coverage: Option<WorktreeCoverage>,
+    /// Maximum number of distinct paths in a pending [`Scope::Paths`], per checkout. Defaults to 4096.
+    ///
+    /// Exceeding this or [`Self::max_scope_bytes`] widens the scope to [`Scope::All`] instead of
+    /// dropping paths. Set either limit to zero to request full worktree invalidations for file changes.
+    /// This count also bounds the directories queued for incremental watch maintenance.
+    pub max_scopes: usize,
+    /// Maximum total length of the distinct Git paths in a pending [`Scope::Paths`], in bytes.
+    /// Defaults to 4 MiB. Like [`Self::max_scopes`], this also applies to pending status refreshes.
+    pub max_scope_bytes: usize,
+    /// Maximum idle wait for blocking callers of [`RepositoryMonitor::next_timeout()`].
+    ///
+    /// Defaults to 250 ms and must be positive. Earlier deadlines take precedence.
+    /// This also applies to submodule watches. It does not schedule status refreshes
+    /// or periodic wakeups for asynchronous callers.
+    pub poll_interval: Duration,
     /// Wait this long after a metadata event before publishing its invalidation.
     pub metadata_debounce: Duration,
     /// Publish a continuous metadata burst within this duration of its first observed event.
     pub max_latency: Duration,
-    /// Retry failed repository discovery and watcher registration after this interval.
+    /// Retry failed discovery, watch registration and status refreshes after this interval.
+    ///
+    /// Also limits full scans after recoverable event loss, independently for the metadata
+    /// stream and each checkout stream. The first loss triggers immediate recovery. Further
+    /// losses within the interval share one recovery at its end, even under continuous loss.
+    /// Until then, [`CoverageStatus::Recovering`] reports the deadline and the full scan
+    /// replaces incremental events from that stream. [`RepositoryMonitor::rescan()`] bypasses
+    /// the cooldown. Defaults to five seconds and must be positive.
     pub retry_interval: Duration,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
+            watch_pool: None,
             metadata: true,
             all_worktrees: false,
             worktree_filter: None,
+            checkout_filter: None,
             additional_paths: Vec::new(),
             worktree_coverage: Some(WorktreeCoverage::default()),
+            max_scopes: 4096,
+            max_scope_bytes: 4 * 1024 * 1024,
+            poll_interval: Duration::from_millis(250),
             metadata_debounce: Duration::from_millis(100),
             max_latency: Duration::from_millis(250),
             retry_interval: Duration::from_secs(5),
@@ -230,6 +432,7 @@ impl Default for Options {
 /// The filesystem remains authoritative. Hints do not describe an operation journal, and rename
 /// endpoints are not paired. Coalescing preserves each hint only when all observations agree;
 /// otherwise that hint becomes `Any` and stays unknown for the remainder of the batch.
+/// An [unknown operation](plumbing::EventKind::Any) on a known path still invalidates that path and its descendants.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PathChange {
     /// The affected repository-relative path. Its descendants may need reconciliation as well.
@@ -256,7 +459,10 @@ pub enum Scope {
     All,
 }
 
-/// Conservative invalidations that may be delivered together.
+/// Parts of a checkout that may have changed and need to be read again.
+///
+/// The monitor reports changes in [`Outcome::changes`]. Applications can also construct `Changes`
+/// to report their own writes to a status handle or specify what an [additional path](InvalidationPath::changes) invalidates.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Changes {
     /// References or `HEAD` may have changed.
@@ -266,8 +472,10 @@ pub struct Changes {
     /// Configuration must be reloaded.
     pub configuration: bool,
     /// Ignore rules must be reloaded.
+    /// Worktree scopes identify the affected subtrees when that information is available.
     pub ignores: bool,
     /// Attribute rules must be reloaded.
+    /// Worktree scopes identify the affected subtrees when that information is available.
     pub attributes: bool,
     /// Operation state, such as a paused rebase, may have changed.
     pub operations: bool,
@@ -277,15 +485,85 @@ pub struct Changes {
     pub worktree: Option<Scope>,
 }
 
+/// These constructors describe writes made by the application. Constructing a value alone does not
+/// notify the monitor or refresh any caches.
+#[cfg_attr(
+    feature = "status-monitor",
+    doc = "
+
+After an application writes to a checkout, it can pass the changes to
+[`WorktreeStatusHandle::invalidate_changes()`](crate::status::WorktreeStatusHandle::invalidate_changes)
+so the next [`refresh()`](crate::status::WorktreeStatusHandle::refresh) accounts for the write
+without waiting for filesystem notifications. For example, after staging a file:
+
+```no_run
+# fn example(status: &mut gix::status::WorktreeStatusHandle, repo: &gix::Repository) -> gix::Result<()> {
+use gix::notify::Changes;
+
+status.invalidate_changes(&Changes::index());
+let update = status.refresh(repo, || false)?;
+# Ok(()) }
+```"
+)]
 impl Changes {
-    fn metadata_all_for(options: &Options) -> Self {
-        let mut changes = Self::metadata_all();
-        for path in &options.additional_paths {
-            changes.merge(path.changes.clone());
+    /// Describe an index-only change, such as staging or unstaging a file.
+    ///
+    /// Passing `&Changes::index()` to a status handle's `invalidate_changes()` method makes the next
+    /// refresh check the index. If the application also wrote worktree files, [`Self::merge()`] can
+    /// combine this value with [`Self::worktree_paths()`] or [`Self::all_worktree()`].
+    pub fn index() -> Self {
+        Self {
+            index: true,
+            ..Self::default()
+        }
+    }
+
+    /// Describe a change to worktree files when the affected paths are unknown.
+    ///
+    /// For example, after running a formatter that does not list the files it rewrote, an application
+    /// can pass `&Changes::all_worktree()` to a status handle's `invalidate_changes()` method. The next
+    /// refresh checks the entire worktree without this change invalidating the index or other Git metadata.
+    /// If the formatter lists the affected paths, [`Self::worktree_paths()`] allows a narrower refresh.
+    pub fn all_worktree() -> Self {
+        Self {
+            worktree: Some(Scope::All),
+            ..Self::default()
+        }
+    }
+
+    /// Invalidate the literal, repository-relative `paths` and their descendants after application writes.
+    ///
+    /// An empty iterator invalidates nothing. The empty path denotes the checkout root.
+    /// Include rule changes even on case-insensitive filesystems. Status expands rule files
+    /// to their affected directories. As in [`Self::merge()`], the default scope limits apply.
+    pub fn worktree_paths(paths: impl IntoIterator<Item = impl Into<BString>>) -> Self {
+        let options = Options::default();
+        let mut changes = Self::default();
+        for path in paths {
+            let path = path.into();
+            let name = path.rsplit(|byte| *byte == b'/').next().unwrap_or_default();
+            let modules = name.eq_ignore_ascii_case(b".gitmodules");
+            changes.ignores |= name.eq_ignore_ascii_case(b".gitignore");
+            changes.attributes |= modules || name.eq_ignore_ascii_case(b".gitattributes");
+            if path.is_empty() || modules {
+                changes.worktree = Some(Scope::All);
+            } else {
+                options.insert_worktree_path(
+                    &mut changes.worktree,
+                    PathChange {
+                        path,
+                        kind: EventKind::Any,
+                        path_kind: PathKind::Any,
+                    },
+                );
+            }
         }
         changes
     }
+}
 
+/// Inspect and combine invalidations for one checkout.
+impl Changes {
     /// Return whether no cached information was invalidated.
     pub fn is_empty(&self) -> bool {
         !self.references
@@ -298,7 +576,20 @@ impl Changes {
             && self.worktree.is_none()
     }
 
-    fn merge(&mut self, other: Self) {
+    /// Merge invalidations from `other` for the same checkout, coalescing path hints
+    /// and widening to [`Scope::All`] if the default [`Options::max_scopes`] or
+    /// [`Options::max_scope_bytes`] is exceeded. Monitors use their configured limits instead.
+    /// An unscoped ignore or attribute change still affects the whole checkout when
+    /// merged with unrelated path invalidations in either order.
+    pub fn merge(&mut self, other: Self) {
+        self.merge_with_options(other, &Options::default());
+    }
+
+    pub(crate) fn merge_with_options(&mut self, other: Self, options: &Options) {
+        let unscoped = |changes: &Self| changes.worktree.is_none() && (changes.ignores || changes.attributes);
+        if unscoped(self) && other.worktree.is_some() || unscoped(&other) && self.worktree.is_some() {
+            self.worktree = Some(Scope::All);
+        }
         self.references |= other.references;
         self.index |= other.index;
         self.configuration |= other.configuration;
@@ -306,15 +597,26 @@ impl Changes {
         self.attributes |= other.attributes;
         self.operations |= other.operations;
         self.layout |= other.layout;
-        match other.worktree {
+        options.merge_scopes(&mut self.worktree, other.worktree);
+    }
+}
+
+// Apply the same per-checkout budgets to notifications and pending status refreshes.
+impl Options {
+    pub(crate) fn merge_scopes(&self, scope: &mut Option<Scope>, other: Option<Scope>) {
+        match other {
             None => {}
-            Some(Scope::All) => self.worktree = Some(Scope::All),
-            Some(Scope::Paths(paths)) => paths.into_iter().for_each(|path| self.insert_worktree_path(path)),
+            Some(Scope::All) => *scope = Some(Scope::All),
+            Some(Scope::Paths(paths)) => {
+                for path in paths {
+                    self.insert_worktree_path(scope, path);
+                }
+            }
         }
     }
 
-    fn insert_worktree_path(&mut self, change: PathChange) {
-        let Scope::Paths(paths) = self.worktree.get_or_insert_with(|| Scope::Paths(Vec::new())) else {
+    pub(crate) fn insert_worktree_path(&self, scope: &mut Option<Scope>, change: PathChange) {
+        let Scope::Paths(paths) = scope.get_or_insert_with(|| Scope::Paths(Vec::new())) else {
             return;
         };
         if let Some(previous) = paths.iter_mut().find(|previous| previous.path == change.path) {
@@ -326,18 +628,29 @@ impl Changes {
             }
             return;
         }
-        if paths.len() >= MAX_SCOPES
+        if paths.len() >= self.max_scopes
             || paths
                 .iter()
                 .map(|p| p.path.len())
                 .sum::<usize>()
                 .saturating_add(change.path.len())
-                > MAX_SCOPE_BYTES
+                > self.max_scope_bytes
         {
-            self.worktree = Some(Scope::All);
+            *scope = Some(Scope::All);
         } else {
             paths.push(change);
         }
+    }
+}
+
+// Invalidate an entire watch domain when individual changes are unknown.
+impl Changes {
+    fn metadata_all_for(options: &Options) -> Self {
+        let mut changes = Self::metadata_all();
+        for path in &options.additional_paths {
+            changes.merge_with_options(path.changes.clone(), options);
+        }
+        changes
     }
 
     fn metadata_all() -> Self {
@@ -375,7 +688,8 @@ pub struct Statistics {
 }
 
 impl Statistics {
-    fn merge(&mut self, other: Self) {
+    /// Accumulate native event and registration counts from `other`.
+    pub fn merge(&mut self, other: Self) {
         self.received = self.received.saturating_add(other.received);
         self.rescans = self.rescans.saturating_add(other.rescans);
         self.added = self.added.saturating_add(other.added);
@@ -386,6 +700,8 @@ impl Statistics {
 /// Changes in an additional checkout, identified independently of worktree-relative paths.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorktreeChanges {
+    /// The registration name from [`Layout::registration`], retained even after removal.
+    pub registration: Option<std::ffi::OsString>,
     /// The private Git directory identifying the checkout registration.
     pub git_dir: PathBuf,
     /// The checkout directory these changes refer to, in absolute native spelling.
@@ -416,9 +732,40 @@ pub enum WorktreeChange {
     Changed(Changes),
 }
 
+/// A transition reported once in [`Outcome::primary`] for the checkout that started the monitor.
+/// For the current state, see [`RepositoryMonitor::is_primary_missing()`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PrimaryChange {
+    /// The Git directory disappeared. Keep servicing the monitor to discover its return.
+    Missing,
+    /// The Git directory is accessible again at the same path. Its contents may have changed.
+    Restored,
+    /// The checkout now resolves to a different Git directory, given by [`RepositoryMonitor::layout()`].
+    /// This can follow [`Missing`](Self::Missing) or occur directly, without an observed absence.
+    Relocated {
+        /// The Git directory previously used by the primary checkout.
+        previous_git_dir: PathBuf,
+    },
+}
+
 /// Invalidations and failures from a service call. Failures never discard simultaneous changes.
 #[derive(Default)]
 pub struct Outcome {
+    /// A change to the primary checkout's Git directory observed **during this service call**.
+    /// `None` means no transition, not that the directory is available. Check
+    /// [`RepositoryMonitor::is_primary_missing()`] before doing work that requires it.
+    ///
+    /// On [`PrimaryChange::Missing`], stop using the old baseline. On [`PrimaryChange::Restored`]
+    /// or [`PrimaryChange::Relocated`], read [`RepositoryMonitor::layout()`] again and rebuild
+    /// path-dependent state. Handle these transitions even if [`Self::errors`] is nonempty.
+    #[cfg_attr(
+        feature = "status-monitor",
+        doc = "
+Missing and relocated Git directories permanently close the old primary status handles.
+After rediscovery, use [`RepositoryMonitor::worktree_status()`] with the reopened repository
+and [`refresh()`](crate::status::WorktreeStatusHandle::refresh) the new handle for a fresh baseline."
+    )]
+    pub primary: Option<PrimaryChange>,
     /// Cached information to refresh.
     pub changes: Changes,
     /// Changes in other checkouts when [`Options::all_worktrees`] is enabled.
@@ -426,14 +773,13 @@ pub struct Outcome {
     /// Paths within each entry are relative to that entry's `worktree`, not the selected checkout.
     /// Shared configuration can invalidate several checkouts, but is subscribed to only once.
     pub other_worktrees: Vec<WorktreeChanges>,
-    /// Discovery or native watcher failures, retained with their error chains.
+    /// Discovery, exclude lookup, or native watcher failures, retained with their error chains.
     pub errors: Vec<Error>,
-    /// Whether enabled coverage still needs recovery, including degraded linked worktrees.
+    /// The state of the watches at the end of this call, including those of any status handles serviced together.
     ///
-    /// Remains true during quiet retry backoff. An empty `errors` list does not establish that
-    /// coverage has recovered; use this field to retain earlier diagnostics until it does.
-    /// Successful initial registration and ordinary inventory verification are not recovery failures.
-    pub recovery_pending: bool,
+    /// After a watch failure, [`CoverageStatus::Healthy`] confirms that monitoring has recovered.
+    /// An empty [`errors`](Self::errors) list alone does not: a retry or verification may still be pending.
+    pub coverage: CoverageStatus,
     /// Native-event and registration counts.
     pub statistics: Statistics,
 }
@@ -450,7 +796,7 @@ impl Pending {
         if changes.is_empty() {
             return;
         }
-        self.changes.merge(changes);
+        self.changes.merge_with_options(changes, options);
         let first = *self.first.get_or_insert(now);
         let deadline = if immediate {
             now
@@ -477,10 +823,36 @@ struct Domain {
     watcher: Option<gix_notify::Watcher>,
     registered: BTreeMap<PathBuf, bool>,
     rebuild: bool,
+    recovery: recovery::LossRecovery,
 }
 
 impl Domain {
-    fn replace(&mut self, desired: BTreeMap<PathBuf, bool>, statistics: &mut Statistics) -> Result<bool> {
+    fn watches(paths: &BTreeMap<PathBuf, bool>) -> impl Iterator<Item = plumbing::Watch> {
+        paths.iter().map(|(path, &recursive)| plumbing::Watch {
+            path: path.clone(),
+            recursive,
+        })
+    }
+
+    fn retire_directory(&mut self, path: &Path) {
+        if !self.rebuild
+            && self
+                .watcher
+                .as_mut()
+                .is_some_and(|watcher| watcher.try_remove_subtree(path))
+        {
+            self.registered.retain(|watch, _| !watch.starts_with(path));
+            return;
+        }
+        self.rebuild = true;
+    }
+
+    fn replace(
+        &mut self,
+        desired: BTreeMap<PathBuf, bool>,
+        pool: Option<&plumbing::WatchPool>,
+        statistics: &mut Statistics,
+    ) -> Result<bool> {
         if self.rebuild {
             self.watcher = None;
         }
@@ -490,15 +862,14 @@ impl Domain {
         }
         let watcher = match self.watcher.as_mut() {
             Some(watcher) => watcher,
-            None => self
-                .watcher
-                .insert(gix_notify::Watcher::new(gix_notify::Options::default())?),
+            None => self.watcher.insert(match pool {
+                Some(pool) => pool.watcher(),
+                None => gix_notify::Watcher::new(gix_notify::Options::default())?,
+            }),
         };
-        if let Err(err) = watcher.replace(desired.iter().map(|(path, recursive)| gix_notify::Watch {
-            path: path.clone(),
-            recursive: *recursive,
-        })) {
-            // A partial native update cannot certify the previous coverage either.
+        if let Err(err) = watcher.replace(Self::watches(&desired)) {
+            // Discard queued backend shutdown so polling cannot invalidate coverage again during backoff.
+            self.watcher = None;
             self.rebuild = true;
             return Err(err);
         }
@@ -519,37 +890,45 @@ impl Domain {
 
 /// A detached repository monitor with one metadata stream and independent checkout streams.
 ///
-/// Monitoring options are fixed for the lifetime of an instance. To change them or select another
-/// repository, create a new instance with [`Repository::monitor()`]. Clone [`options()`](Self::options)
-/// first if desired, then **drop existing instances before constructing their replacements** to avoid
-/// temporary peaks in watcher, thread and memory usage. Dropping discards pending notifications;
-/// replacements establish fresh baselines for enabled domains at their first [`service()`](Self::service) call.
-/// If replacement construction fails, the dropped monitor is no longer available.
+/// Change subscribed worktrees and application dependencies with [`update_subscriptions()`](Self::update_subscriptions),
+/// and native checkout coverage with [`update_checkout_filter()`](Self::update_checkout_filter).
+/// Other options and the choice of repository are fixed at construction. Dropping the monitor before
+/// creating a replacement with [`Repository::monitor()`] avoids a temporary peak in watch, thread and
+/// memory usage, but discards pending notifications and leaves no fallback if construction fails.
+/// The replacement establishes a fresh baseline on its first [`service()`](Self::service) call.
 ///
-/// All-worktree monitoring unions private metadata and dependency watches into the same metadata
-/// stream. Checkout streams retain independent ignore rules and recovery. Recursive `All` coverage
-/// can still overlap metadata paths or another checkout nested inside a watched root.
+/// When [`Options::all_worktrees`] is enabled and a [`plumbing::WatchPool`] is configured, the monitor
+/// installs the initial metadata and checkout watches together before reporting the first changes.
+/// The next [`service()`](Self::service) call verifies the watches. All worktrees share one metadata
+/// stream, but each checkout has its own ignore rules and recovers independently from lost file events.
+/// With [`WorktreeCoverage::All`], recursive watches can overlap Git metadata or nested checkouts.
 ///
 /// Repository subscriptions stay within the selected checkouts and their private and shared Git directories, without
 /// additional parent subscriptions to detect replacement of an entire root directory. External
 /// configuration and attribute files are not watched unless supplied in [`Options::additional_paths`].
-/// Ignore-aware worktree coverage also watches the nearest existing parents of external ignore
-/// dependencies. Reopen the repository to read current external configuration.
+/// Ignore-aware worktree coverage also observes external ignore dependencies. On macOS the pool
+/// shares file watches independently of directory watches, so unrelated activity under the files'
+/// parent directories stays out of FSEvents streams. Reopen the repository to read current external
+/// configuration.
 ///
-/// Reported event loss invalidates the affected caches at the next [`service()`](Self::service)
-/// call and requests inventory repair. Lost native root identities also require re-registration,
-/// even when the desired paths are unchanged. Use [`rescan()`](Self::rescan) for manual recovery
-/// if cached state appears stale.
+/// When the filesystem reports lost events, [`service()`](Self::service) repairs the affected watches
+/// and reports which cached data needs refreshing. The monitor reinstalls watches on replaced roots
+/// even if their paths are unchanged. [`rescan()`](Self::rescan) requests a full refresh manually.
 /// With metadata enabled, linked-worktree removal by Git is observed through the shared
 /// administrative directories. Without it, only dependencies needed by ignore-aware coverage are
 /// watched; [`WorktreeCoverage::All`] needs only the recursive worktree root.
 pub struct RepositoryMonitor {
+    #[cfg(feature = "status-monitor")]
+    status: status::Subscriptions,
     #[cfg(feature = "async-notify")]
     wake: gix_parallel::OwnShared<tokio::sync::Notify>,
     layout: Layout,
+    current_dir: PathBuf,
     options: Options,
     metadata: Domain,
     worktree: Domain,
+    #[cfg(target_os = "macos")]
+    external_ignores: external_ignores::Watcher,
     directories: HashTable<PathBuf>,
     nested_repositories: HashSet<PathBuf>,
     index_fingerprint: Option<gix_hash::ObjectId>,
@@ -573,25 +952,42 @@ pub struct RepositoryMonitor {
     retired_worktrees: Vec<WorktreeChanges>,
     worktree_transition: Option<WorktreeChange>,
     maintenance_failed: bool,
+    primary_missing: bool,
     undiscovered_worktrees: BTreeMap<PathBuf, Instant>,
 }
 
 impl Repository {
+    /// List configuration, ignore and attribute sources selected with this repository's permissions.
+    ///
+    /// Includes external paths and missing candidates before [`Layout::dependencies`] restricts
+    /// native watches to the monitor's coverage. This does not start watches. To observe additional
+    /// sources, select the desired dependencies, convert them with [`InvalidationPath::from`]
+    /// and pass them in [`Options::additional_paths`]. Recompute from a freshly opened repository
+    /// after configuration or branch changes and use [`RepositoryMonitor::update_subscriptions()`].
+    pub fn notification_dependencies(&self) -> Result<Vec<Dependency>> {
+        self.collect_notification_dependencies(true)
+    }
+
     /// Observe this repository using `options` for coverage and scheduling, without keeping its object
     /// database or configuration caches alive.
     ///
-    /// To change monitoring options, drop the existing monitor before constructing its replacement
-    /// to avoid resource usage peaks. See [`RepositoryMonitor`] for the replacement lifecycle.
+    /// Change subscriptions with [`RepositoryMonitor::update_subscriptions()`] and native checkout
+    /// selection with [`RepositoryMonitor::update_checkout_filter()`]. To change other options, drop the existing monitor before constructing its replacement to avoid resource
+    /// usage peaks. See [`RepositoryMonitor`] for the replacement lifecycle.
     /// For raw native events with caller-owned watch registration and recovery, use [`plumbing::Watcher`].
     pub fn monitor(&self, mut options: Options) -> Result<RepositoryMonitor> {
         if options.all_worktrees && !options.metadata {
             return Err(gix_error::validation("all-worktree monitoring requires metadata monitoring").raise());
+        }
+        if options.poll_interval.is_zero() {
+            return Err(gix_error::validation("monitor poll interval must be positive").raise());
         }
         if options.retry_interval.is_zero() {
             return Err(message("monitor retry interval must be positive").raise());
         }
         let now = Instant::now();
         for (name, duration) in [
+            ("poll interval", options.poll_interval),
             ("metadata debounce", options.metadata_debounce),
             ("maximum latency", options.max_latency),
             ("retry interval", options.retry_interval),
@@ -606,7 +1002,12 @@ impl Repository {
             .config
             .fs_capabilities(None)
             .or_raise(|| message("could not read filesystem options"))?;
-        for path in options.worktree_filter.iter_mut().flatten() {
+        for path in options
+            .worktree_filter
+            .iter_mut()
+            .chain(options.checkout_filter.iter_mut())
+            .flatten()
+        {
             *path = absolute_path(path, self.current_dir(), filesystem.precompose_unicode)?;
         }
         for path in &mut options.additional_paths {
@@ -614,12 +1015,17 @@ impl Repository {
         }
         let layout = Layout::for_options(self, &options)?;
         Ok(RepositoryMonitor {
+            #[cfg(feature = "status-monitor")]
+            status: status::Subscriptions::new(self),
             #[cfg(feature = "async-notify")]
             wake: gix_parallel::OwnShared::new(tokio::sync::Notify::new()),
             layout,
+            current_dir: self.current_dir().to_owned(),
             options,
             metadata: Domain::default(),
             worktree: Domain::default(),
+            #[cfg(target_os = "macos")]
+            external_ignores: external_ignores::Watcher::default(),
             directories: HashTable::new(),
             nested_repositories: HashSet::new(),
             index_fingerprint: None,
@@ -643,6 +1049,7 @@ impl Repository {
             retired_worktrees: Vec::new(),
             worktree_transition: None,
             maintenance_failed: false,
+            primary_missing: false,
             undiscovered_worktrees: BTreeMap::new(),
         })
     }
@@ -654,14 +1061,22 @@ impl Layout {
         Self::for_options(repo, &Options::default())
     }
 
-    fn for_options(repo: &Repository, options: &Options) -> Result<Self> {
-        let precompose = repo
+    pub(crate) fn for_options(repo: &Repository, options: &Options) -> Result<Self> {
+        let filesystem = repo
             .config
             .fs_capabilities(None)
-            .or_raise(|| message("could not read filesystem options"))?
-            .precompose_unicode;
-        let absolute = |path: &Path| absolute_path(path, repo.current_dir(), precompose);
-        let dependencies = options.metadata || options.worktree_coverage == Some(WorktreeCoverage::IgnoreAware);
+            .or_raise(|| message("could not read filesystem options"))?;
+        let absolute = |path: &Path| absolute_path(path, repo.current_dir(), filesystem.precompose_unicode);
+        let git_dir = absolute(repo.git_dir())?;
+        let coverage = options.worktree_coverage.filter(|_| {
+            options.checkout_filter.as_ref().is_none_or(|paths| {
+                paths
+                    .iter()
+                    .any(|path| same_path(path, &git_dir, filesystem.ignore_case))
+            })
+        });
+        let ignore_aware = coverage == Some(WorktreeCoverage::ExcludeIgnoredFiles);
+        let dependencies = options.metadata || ignore_aware;
         let index = if dependencies {
             absolute(&repo.index_path())?
         } else {
@@ -669,7 +1084,8 @@ impl Layout {
             repo.current_dir().join(repo.index_path())
         };
         let mut layout = Self {
-            git_dir: absolute(repo.git_dir())?,
+            registration: crate::worktree::id(repo.git_dir(), repo.common_dir.is_some()).map(ToOwned::to_owned),
+            git_dir,
             common_dir: absolute(repo.common_dir())?,
             worktree: repo.workdir().map(absolute).transpose()?,
             index,
@@ -678,7 +1094,7 @@ impl Layout {
         if !dependencies {
             return Ok(layout);
         }
-        for dependency in repo.notification_dependencies(options.metadata)? {
+        for dependency in repo.collect_notification_dependencies(options.metadata)? {
             // Observe a symlink's target as well as replacement of the link itself.
             if let (Some(parent), Some(name)) = (dependency.path.parent(), dependency.path.file_name()) {
                 let parent = if parent.as_os_str().is_empty() {
@@ -688,21 +1104,22 @@ impl Layout {
                 };
                 let path = absolute(parent)?.join(name);
                 if layout.contains(&path)
-                    || options.worktree_coverage == Some(WorktreeCoverage::IgnoreAware)
-                        && layout.worktree.is_some()
-                        && dependency.kind == DependencyKind::Ignore
+                    || ignore_aware && layout.worktree.is_some() && dependency.kind == DependencyKind::Ignore
                 {
+                    // The macOS file watcher follows external symlinks from their configured name.
+                    let watch_name = cfg!(target_os = "macos") && !layout.contains(&path);
                     layout.dependencies.push(Dependency {
                         path,
                         kind: dependency.kind,
                     });
+                    if watch_name {
+                        continue;
+                    }
                 }
             }
             let path = absolute(&dependency.path)?;
             if layout.contains(&path)
-                || options.worktree_coverage == Some(WorktreeCoverage::IgnoreAware)
-                    && layout.worktree.is_some()
-                    && dependency.kind == DependencyKind::Ignore
+                || ignore_aware && layout.worktree.is_some() && dependency.kind == DependencyKind::Ignore
             {
                 layout.dependencies.push(Dependency {
                     path,
@@ -730,7 +1147,7 @@ impl Layout {
 /// traversed by `gix_path::realpath_opts()`. Windows drive-relative paths on another drive use that
 /// drive's current directory supplied by the operating system instead.
 ///
-/// On Windows, canonicalize the nearest existing ancestor to obtain native, verbatim spelling, then
+/// Canonicalize the nearest existing ancestor to obtain native spelling, then
 /// append the unresolved suffix. If `precompose` is `true`, convert a valid-Unicode result to its
 /// precomposed form; otherwise retain the spelling produced by resolution.
 ///
@@ -751,32 +1168,36 @@ impl Layout {
 /// filesystem root. Windows native-path resolution also propagates errors other than missing-path
 /// errors and fails if no ancestor can be canonicalized. Success does not guarantee existence or
 /// provide race-free filesystem containment.
-fn absolute_path(path: &Path, current_dir: &Path, precompose: bool) -> Result<PathBuf> {
+pub(crate) fn absolute_path(path: &Path, current_dir: &Path, precompose: bool) -> Result<PathBuf> {
     // Native event paths use the physical spelling (notably /private/var on macOS).
     // realpath also preserves missing suffixes for dependencies that can appear later.
     let path = gix_path::realpath_opts(path, current_dir, gix_path::realpath::MAX_SYMLINKS)
         .or_raise(|| message("could not resolve repository monitor path"))?;
-    // Windows notifications use verbatim native roots; preserve missing dependency suffixes.
-    #[cfg(windows)]
-    let path = path
-        .ancestors()
-        .find_map(|ancestor| match ancestor.canonicalize() {
-            Ok(native) => Some(Ok(native.join(
-                path.strip_prefix(ancestor)
-                    .expect("ancestors are prefixes of the resolved path"),
-            ))),
+    let mut ancestor = path.as_path();
+    let physical = loop {
+        match ancestor.canonicalize() {
+            Ok(physical) => {
+                let suffix = path
+                    .strip_prefix(ancestor)
+                    .expect("ancestor belongs to the resolved path");
+                break if suffix.as_os_str().is_empty() {
+                    physical
+                } else {
+                    physical.join(suffix)
+                };
+            }
             Err(error)
                 if matches!(
                     error.kind(),
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
+                ) && let Some(parent) = ancestor.parent() =>
             {
-                None
+                ancestor = parent;
             }
-            Err(error) => Some(Err(error).or_raise(|| message("could not resolve native repository monitor path"))),
-        })
-        .ok_or_else(|| message("repository monitor path has no existing ancestor").raise())??;
-    let path = std::borrow::Cow::Owned(path);
+            Err(error) => return Err(error.and_raise(message("could not canonicalize repository monitor path"))),
+        }
+    };
+    let path = std::borrow::Cow::Owned(physical);
     Ok(if precompose {
         gix_utils::str::precompose_path(path).into_owned()
     } else {
@@ -802,10 +1223,11 @@ fn strip_prefix<'a>(path: &'a Path, prefix: &Path, ignore_case: bool) -> Option<
     Some(components.as_path())
 }
 
-fn same_path(a: &Path, b: &Path, ignore_case: bool) -> bool {
+pub(crate) fn same_path(a: &Path, b: &Path, ignore_case: bool) -> bool {
     strip_prefix(a, b, ignore_case).is_some_and(|relative| relative.as_os_str().is_empty())
 }
 
+/// Inspect the primary checkout, cached exclude rules and monitoring options.
 impl RepositoryMonitor {
     /// The selected repository's last resolved layout, not a guarantee of active native coverage.
     ///
@@ -814,57 +1236,110 @@ impl RepositoryMonitor {
         &self.layout
     }
 
-    /// The current coverage and scheduling options.
+    /// Whether the monitor last observed the primary Git directory to be missing.
     ///
-    /// Clone these before dropping this instance to retain or change selected fields when creating
-    /// its replacement with [`Repository::monitor()`].
+    /// This stays `true` after [`PrimaryChange::Missing`] until [`PrimaryChange::Restored`] or
+    /// [`PrimaryChange::Relocated`], even on calls where [`Outcome::primary`] is `None`.
+    /// Keep calling [`Self::service()`] so the monitor can rediscover the repository.
+    /// This does not access the filesystem. `false` does not guarantee that opening the repository
+    /// will succeed: other errors, such as permission failures, do not establish that it is missing.
+    pub fn is_primary_missing(&self) -> bool {
+        self.primary_missing
+    }
+
+    /// Check the cached Git exclude rules for a worktree-relative Git `path`.
+    ///
+    /// For `git_dir`, pass the [`Layout::git_dir`] from [`Self::layout()`] or [`Self::other_worktrees()`].
+    /// The result describes the rule match even if `path` is tracked. For directory-only patterns,
+    /// `is_directory` must indicate whether `path` is a directory. The stack may read per-directory
+    /// rules on demand.
+    ///
+    /// Returns `None` when the checkout has no current exclude cache. This cache is available
+    /// after servicing a checkout with [`WorktreeCoverage::ExcludeIgnoredFiles`] and does not
+    /// require an active status handle.
+    pub fn is_excluded(&mut self, git_dir: &Path, path: &BStr, is_directory: bool) -> Result<Option<bool>> {
+        if self.metadata.recovery.deadline().is_some() {
+            return Ok(None);
+        }
+        let checkout = if same_path(git_dir, &self.layout.git_dir, self.ignore_case) {
+            self
+        } else if let Some(checkout) = self.other_worktrees.get_mut(git_dir) {
+            checkout
+        } else {
+            return Ok(None);
+        };
+        if checkout.worktree.recovery.deadline().is_some()
+            || checkout.inventory_dirty
+            || checkout.index_dirty
+            || checkout.maintenance_failed
+        {
+            return Ok(None);
+        }
+        checkout
+            .directory_inventory
+            .as_mut()
+            .and_then(|directories| directories.files.as_mut())
+            .map(|files| files.is_excluded(path, is_directory))
+            .transpose()
+    }
+
+    /// Borrow the monitor's current options, including resolved paths and any subscription updates.
+    ///
+    /// To change one subscription with [`update_subscriptions()`](Self::update_subscriptions),
+    /// clone only the field you want to keep and pass it back unchanged. Change checkout coverage
+    /// separately with [`update_checkout_filter()`](Self::update_checkout_filter), or clone the
+    /// options to create a replacement with a different scheduling or coverage policy.
     pub fn options(&self) -> &Options {
         &self.options
     }
 
-    /// Force a full refresh at the next [`service()`](Self::service) call.
-    ///
-    /// Rebuild native watches, rediscover subscriptions, and invalidate every enabled domain,
-    /// including all monitored worktrees, even without reported events. Connect this to an explicit
-    /// user refresh for recovery when cached state appears stale.
-    pub fn rescan(&mut self) {
-        for other in self.other_worktrees.values_mut() {
-            other.rescan();
-        }
-        self.metadata.rebuild = true;
-        self.worktree.rebuild = true;
-        self.coverage_lost(false, Instant::now());
-    }
-
     fn worktree_enabled(&self) -> bool {
-        self.options.worktree_coverage.is_some() && self.layout.worktree.is_some()
+        self.options.worktree_coverage.is_some()
+            && self.layout.worktree.is_some()
+            && self.options.checkout_filter.as_ref().is_none_or(|paths| {
+                paths
+                    .iter()
+                    .any(|path| same_path(path, &self.layout.git_dir, self.ignore_case))
+            })
     }
 
     fn ignore_aware(&self) -> bool {
-        self.options.worktree_coverage == Some(WorktreeCoverage::IgnoreAware)
+        self.options.worktree_coverage == Some(WorktreeCoverage::ExcludeIgnoredFiles)
     }
 
     fn active(&self) -> bool {
         self.options.metadata || self.worktree_enabled() || !self.options.additional_paths.is_empty()
     }
 
-    fn recovery_pending(&self) -> bool {
-        self.maintenance_failed
-            || self.metadata.rebuild
-                && (self.options.metadata
-                    || self.worktree_enabled() && self.ignore_aware()
-                    || !self.options.additional_paths.is_empty())
-            || self.worktree.rebuild && self.worktree_enabled()
-            || !self.undiscovered_worktrees.is_empty()
-            || self.other_worktrees.values().any(Self::recovery_pending)
+    fn metadata_enabled(&self) -> bool {
+        self.options.metadata
+            || self.worktree_enabled() && self.ignore_aware()
+            || !self.options.additional_paths.is_empty()
     }
+}
 
+// Drain native event batches and route them to the affected checkouts.
+impl RepositoryMonitor {
     fn poll(&mut self, now: Instant, out: &mut Outcome) {
         if !self.active() {
             return;
         }
-        self.started = true;
         self.backlog = false;
+        #[cfg(target_os = "macos")]
+        if self.external_ignores.poll(now, &self.options, out, &mut self.backlog) {
+            self.inventory_dirty = true;
+            self.maintenance = Some(now);
+            self.pending_metadata.add(
+                Changes {
+                    ignores: true,
+                    worktree: Some(Scope::All),
+                    ..Changes::default()
+                },
+                now,
+                &self.options,
+                false,
+            );
+        }
         for worktree in [false, true] {
             let domain = if worktree {
                 &mut self.worktree
@@ -878,46 +1353,95 @@ impl RepositoryMonitor {
                 max_events: 256,
                 max_bytes: 1024 * 1024,
             });
-            self.backlog |= batch.more;
-            if let Some(loss) = batch.loss {
-                out.statistics.rescans += 1;
-                if matches!(loss, gix_notify::Loss::BackendError | gix_notify::Loss::BackendStopped) {
-                    domain.rebuild = true;
-                }
-                // Successful replacement already published invalidation and queued verification.
-                if loss != gix_notify::Loss::WatchSetChanged {
-                    self.coverage_lost(worktree, now);
-                }
-            }
-            out.statistics.received += batch.events.len();
-            for event in batch.events {
-                self.observe(&event, worktree, now);
-                if !worktree && self.all_worktrees_enabled() {
-                    self.observe_index(&event, now);
-                    for other in self.other_worktrees.values_mut() {
-                        other.observe(&event, false, now);
-                        other.observe_index(&event, now);
-                    }
-                }
-            }
-            if let Some(error) = batch.error {
+            self.process_batch(worktree, batch, now, out);
+        }
+    }
+
+    fn process_batch(&mut self, worktree: bool, batch: plumbing::Batch, now: Instant, out: &mut Outcome) {
+        use plumbing::Loss;
+        self.backlog |= batch.more;
+        out.statistics.received += batch.events.len();
+        if batch.loss.is_some() {
+            out.statistics.rescans += 1;
+        }
+        let domain = if worktree {
+            &mut self.worktree
+        } else {
+            &mut self.metadata
+        };
+        if let Some(error) = batch.error {
+            domain.watcher = None;
+            domain.rebuild = true;
+            out.statistics.removed += domain.registered.len();
+            domain.registered.clear();
+            out.errors.push(error.and_raise(message!(
+                "filesystem monitoring failed for {}",
+                self.layout.git_dir.display()
+            )));
+            self.coverage_lost(worktree, now);
+            self.maintenance = Some(now + self.options.retry_interval);
+            return;
+        }
+        if matches!(batch.loss, Some(Loss::BackendError | Loss::BackendStopped)) {
+            domain.rebuild = true;
+            self.coverage_lost(worktree, now);
+            return;
+        }
+        // Another subscriber replaced shared coverage. Cover the gap immediately, without
+        // counting planned registration changes as repeated backend loss.
+        if batch.loss == Some(Loss::PoolChanged) {
+            self.coverage_lost(worktree, now);
+            return;
+        }
+        // WatchSetChanged already published an invalidation during registration. A lost
+        // batch, including any root events delivered with it, is covered by the full scan.
+        if matches!(batch.loss, Some(Loss::Rescan | Loss::Overflow))
+            || domain.recovery.deadline().is_some()
+            || batch.events.iter().any(|event| event.paths.is_empty())
+        {
+            // A shared metadata loss can already have queued this checkout's full scan
+            // earlier in the same pass. Join it instead of scheduling a second recovery.
+            let immediate = domain.rebuild || worktree && self.pending_worktree == Changes::worktree_all();
+            if domain.recovery.request(now, self.options.retry_interval, immediate) {
                 self.coverage_lost(worktree, now);
-                let domain = if worktree {
-                    &mut self.worktree
-                } else {
-                    &mut self.metadata
-                };
-                domain.watcher = None;
-                domain.rebuild = true;
-                out.statistics.removed += domain.registered.len();
-                domain.registered.clear();
-                out.errors.push(error.and_raise(message!(
-                    "filesystem monitoring failed for {}",
-                    self.layout.git_dir.display()
-                )));
-                self.maintenance = Some(now + self.options.retry_interval);
+            }
+            return;
+        }
+        let worktree_watches = self.worktree.registered.len();
+        for event in batch.events {
+            out.errors.extend(self.observe(&event, worktree, now));
+            if !worktree && self.all_worktrees_enabled() {
+                self.observe_index(&event, now);
+                for other in self.other_worktrees.values_mut() {
+                    out.errors.extend(other.observe(&event, false, now));
+                    other.observe_index(&event, now);
+                }
             }
         }
+        out.statistics.removed += worktree_watches - self.worktree.registered.len();
+    }
+}
+
+/// Request a rescan, process notifications and determine how long the event loop can wait.
+impl RepositoryMonitor {
+    /// Force a full refresh at the next [`service()`](Self::service) call.
+    ///
+    /// Rebuild native watches, rediscover subscriptions, and invalidate every enabled domain,
+    /// including all monitored worktrees, even without reported events. Use this for an explicit
+    /// user refresh or when other information indicates stale state. Do not call it in response to
+    /// [`CoverageStatus::Recovering`]: normal service handles recovery, and this bypasses its cooldown.
+    pub fn rescan(&mut self) {
+        for other in self.other_worktrees.values_mut() {
+            other.rescan();
+        }
+        self.metadata.rebuild = true;
+        self.worktree.rebuild = true;
+        let now = Instant::now();
+        #[cfg(feature = "status-monitor")]
+        self.rescan_retained(now);
+        #[cfg(target_os = "macos")]
+        self.external_ignores.rescan(now, &mut self.pending_statistics);
+        self.coverage_lost(false, now);
     }
 
     /// Process bounded native batches, maintain watches when due, and publish invalidations.
@@ -929,17 +1453,27 @@ impl RepositoryMonitor {
     /// during this pass. It is not a native event timestamp or a limit on the call's running time.
     ///
     /// `opener` must return a freshly opened repository using the caller's intended open options.
-    /// It is called at most once per service call. All-worktree mode requires the same private Git
-    /// directory; drop this monitor and create a new instance to select another primary repository.
+    /// It is called at most once per service call. To follow the same checkout when its `.git`
+    /// file is retargeted, reopen the checkout root (for example, `|| gix::open(&checkout)`), not
+    /// the Git directory resolved at startup. For a bare repository, reopen its Git directory.
+    /// All-worktree mode accepts a different Git directory for the same primary checkout, but
+    /// switching to a different primary checkout requires a new monitor. See [`Outcome::primary`].
     /// Other repository handles are derived only during maintenance and are never retained.
     /// Worktree-only [`WorktreeCoverage::All`] does not call it. With metadata disabled, only
     /// worktree scopes are published; errors are still returned. Both domains disabled is a no-op
     /// unless additional paths are configured.
     pub fn service(&mut self, now: Instant, mut opener: impl FnMut() -> Result<Repository>) -> Outcome {
         let mut out = Outcome::default();
-        if !self.active() {
-            return out;
+        if !self.metadata_enabled() {
+            out.statistics.removed += self.metadata.registered.len();
+            self.metadata = Domain::default();
+            self.metadata_dirty = false;
         }
+        if !self.active() {
+            self.maintenance = None;
+            self.maintenance_failed = false;
+        }
+        self.retire_unselected_worktrees(&mut out.statistics);
         self.poll(now, &mut out);
         for other in self.other_worktrees.values_mut() {
             other.poll(now, &mut out);
@@ -949,26 +1483,34 @@ impl RepositoryMonitor {
         }
         if self.maintenance.is_some_and(|deadline| deadline <= now) {
             self.maintenance = None;
-            let result = if !self.options.metadata && !self.ignore_aware() {
+            let result = if !(self.options.metadata || self.worktree_enabled() && self.ignore_aware()) {
                 self.maintain_all(now, &mut out.statistics)
                     .map(|_| self.maintenance_recovered(now))
             } else {
-                opener()
-                    .or_raise(|| message("could not reopen repository for filesystem monitoring"))
-                    .and_then(|repo| {
-                        if self.all_worktrees_enabled() && !same_path(
-                            &absolute_path(repo.git_dir(), repo.current_dir(), self.precompose_unicode)?,
-                            &self.layout.git_dir,
-                            self.ignore_case,
-                        ) {
-                            return Err(gix_error::validation("all-worktree monitoring requires the same primary repository; drop this monitor and create a new instance to switch").raise());
+                match opener() {
+                    Ok(repo) => self.maintain_primary(&repo, now, &mut out),
+                    Err(error) => {
+                        if !self.primary_missing
+                            && error.is_not_found()
+                            && match std::fs::metadata(&self.layout.git_dir) {
+                                Ok(metadata) => !metadata.is_dir(),
+                                Err(error) => matches!(
+                                    error.kind(),
+                                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                                ),
+                            }
+                        {
+                            self.primary_missing = true;
+                            out.primary = Some(PrimaryChange::Missing);
                         }
-                        if self.all_worktrees_enabled() {
-                            self.maintain_other_worktrees(&repo, now, &mut out.statistics, &mut out.errors)?;
-                        }
-                        self.maintain(&repo, now, &mut out.statistics, &mut out.errors)
-                    })
+                        Err(error.and_raise(message("could not reopen repository for filesystem monitoring")))
+                    }
+                }
             };
+            if !self.started && self.all_worktrees_enabled() {
+                self.install_initial_watches(&mut out);
+            }
+            self.started = true;
             if let Err(err) = result {
                 out.errors.push(err);
                 self.maintenance_failed(now);
@@ -989,19 +1531,26 @@ impl RepositoryMonitor {
         out.changes = self.take_changes(now);
         out.other_worktrees.append(&mut self.retired_worktrees);
         for other in self.other_worktrees.values_mut() {
+            other.started = true;
             let changes = other.take_changes(now);
             let kind = other
                 .worktree_transition
                 .take()
                 .or_else(|| (!changes.is_empty()).then_some(WorktreeChange::Changed(changes)));
-            if let Some(change) = kind.and_then(|kind| other.worktree_change(kind)) {
+            if let Some(change) = kind.and_then(|kind| other.layout.worktree_change(kind)) {
                 out.other_worktrees.push(change);
             }
         }
         if let Some(deadline) = self.undiscovered_worktrees.values().copied().min() {
             self.maintenance = Some(self.maintenance.map_or(deadline, |current| current.min(deadline)));
         }
-        out.recovery_pending = self.recovery_pending();
+        out.coverage = self.root_coverage_status();
+        #[cfg(feature = "status-monitor")]
+        {
+            self.publish_status(&out);
+            self.service_retained(now, &mut out);
+            out.coverage = self.retained_coverage(out.coverage);
+        }
         self.pending_statistics.merge(std::mem::take(&mut out.statistics));
         if !out.changes.is_empty() || !out.other_worktrees.is_empty() || !out.errors.is_empty() {
             out.statistics = std::mem::take(&mut self.pending_statistics);
@@ -1011,7 +1560,44 @@ impl RepositoryMonitor {
         out
     }
 
-    /// Return the maximum time to wait from `now` before the next service call, including the native polling ceiling.
+    /// Return the earliest native deadline, or `now` when work is already queued.
+    /// Unlike [`Self::next_timeout()`], this does not include the blocking caller's polling ceiling.
+    #[cfg(any(feature = "async-notify", feature = "status-monitor"))]
+    pub(crate) fn notification_deadline(&self, now: Instant) -> Option<Instant> {
+        if self.backlog
+            || !self.pending_worktree.is_empty()
+            || [
+                &self.metadata.watcher,
+                &self.worktree.watcher,
+                #[cfg(target_os = "macos")]
+                &self.external_ignores.native,
+            ]
+            .into_iter()
+            .flatten()
+            .any(gix_notify::Watcher::is_ready)
+        {
+            return Some(now);
+        }
+        let deadlines = [
+            self.maintenance,
+            self.pending_metadata.deadline,
+            self.loss_deadline(),
+            #[cfg(target_os = "macos")]
+            self.external_ignores.retry,
+        ]
+        .into_iter()
+        .flatten()
+        .chain(
+            self.other_worktrees
+                .values()
+                .filter_map(|other| other.notification_deadline(now)),
+        );
+        #[cfg(feature = "status-monitor")]
+        let deadlines = deadlines.chain(self.retained_deadline(now));
+        deadlines.min()
+    }
+
+    /// Return the maximum time to wait from `now` before the next service call, including [`Options::poll_interval`].
     ///
     /// Explicit `now` mainly supports testing. In normal use, pass a fresh [`Instant::now()`] when
     /// deciding how long to wait, typically after calling [`service()`](Self::service). `now` is
@@ -1025,20 +1611,35 @@ impl RepositoryMonitor {
         if self.backlog {
             return Some(Duration::ZERO);
         }
-        let poll = (self.metadata.watcher.is_some() || self.worktree.watcher.is_some()).then_some(POLL_INTERVAL);
-        [self.maintenance, self.pending_metadata.deadline]
-            .into_iter()
-            .flatten()
-            .map(|deadline| deadline.saturating_duration_since(now))
-            .chain(poll)
-            .chain(
-                self.other_worktrees
-                    .values()
-                    .filter_map(|other| other.next_timeout(now)),
-            )
-            .min()
+        #[cfg(feature = "status-monitor")]
+        let retained = self.retained_deadline(now);
+        let polling = self.metadata.watcher.is_some() || self.worktree.watcher.is_some();
+        #[cfg(target_os = "macos")]
+        let polling = polling || self.external_ignores.native.is_some();
+        [
+            #[cfg(feature = "status-monitor")]
+            retained,
+            self.maintenance,
+            self.pending_metadata.deadline,
+            self.loss_deadline(),
+            #[cfg(target_os = "macos")]
+            self.external_ignores.retry,
+        ]
+        .into_iter()
+        .flatten()
+        .map(|deadline| deadline.saturating_duration_since(now))
+        .chain(polling.then_some(self.options.poll_interval))
+        .chain(
+            self.other_worktrees
+                .values()
+                .filter_map(|other| other.next_timeout(now)),
+        )
+        .min()
     }
+}
 
+// Invalidate cached state and schedule recovery after watch or maintenance failures.
+impl RepositoryMonitor {
     fn maintenance_failed(&mut self, now: Instant) {
         if !self.maintenance_failed {
             self.pending_metadata
@@ -1062,12 +1663,14 @@ impl RepositoryMonitor {
     }
 
     fn coverage_lost(&mut self, worktree: bool, now: Instant) {
+        self.worktree.recovery.covered(now, self.options.retry_interval);
         self.directory_inventory = None;
         if worktree {
             self.pending_worktree.merge(Changes::worktree_all());
             self.inventory_dirty = true;
             self.index_dirty = true;
         } else {
+            self.metadata.recovery.covered(now, self.options.retry_interval);
             for other in self.other_worktrees.values_mut() {
                 other.coverage_lost(false, now);
             }
@@ -1082,15 +1685,96 @@ impl RepositoryMonitor {
         }
         self.maintenance = Some(now);
     }
+}
 
+// Reconcile the project layout and install the initial shared watches.
+impl RepositoryMonitor {
+    fn maintain_primary(&mut self, repo: &Repository, now: Instant, out: &mut Outcome) -> Result {
+        let layout = Layout::for_options(repo, &self.options)?;
+        let relocated = !same_path(&layout.git_dir, &self.layout.git_dir, self.ignore_case);
+        if relocated && self.all_worktrees_enabled() {
+            if !self
+                .layout
+                .worktree
+                .as_ref()
+                .zip(layout.worktree.as_ref())
+                .is_some_and(|(old, new)| same_path(old, new, self.ignore_case))
+            {
+                return Err(gix_error::validation("all-worktree monitoring requires the same primary checkout; drop this monitor and create a new instance to switch").raise());
+            }
+            // Child registrations are keyed by their Git directories, which may move with the primary.
+            for (_, other) in std::mem::take(&mut self.other_worktrees) {
+                out.statistics.removed += other.worktree.registered.len();
+                #[cfg(target_os = "macos")]
+                {
+                    out.statistics.removed += other.external_ignores.registered_len();
+                }
+                self.retired_worktrees
+                    .extend(other.layout.worktree_change(WorktreeChange::Removed));
+            }
+            self.undiscovered_worktrees.clear();
+        }
+        if relocated {
+            out.primary = Some(PrimaryChange::Relocated {
+                previous_git_dir: self.layout.git_dir.clone(),
+            });
+        } else if self.primary_missing {
+            out.primary = Some(PrimaryChange::Restored);
+        }
+        self.primary_missing = false;
+        self.update_layout(layout, now);
+        if self.all_worktrees_enabled() {
+            self.maintain_other_worktrees(repo, now, &mut out.statistics, &mut out.errors)?;
+        }
+        self.maintain_coverage(repo, now, &mut out.statistics, &mut out.errors)
+    }
+
+    fn install_initial_watches(&mut self, out: &mut Outcome) {
+        let Some(pool) = &self.options.watch_pool else {
+            return;
+        };
+        // Even if one checkout failed discovery, install coverage for the remaining checkouts.
+        let domains = [&mut self.metadata, &mut self.worktree]
+            .into_iter()
+            .chain(self.other_worktrees.values_mut().map(|other| &mut other.worktree))
+            .filter(|domain| !domain.registered.is_empty())
+            .collect::<Vec<_>>();
+        match pool.watchers(domains.iter().map(|domain| Domain::watches(&domain.registered))) {
+            Ok(watchers) => {
+                for (domain, watcher) in domains.into_iter().zip(watchers) {
+                    out.statistics.added += domain.registered.len();
+                    domain.watcher = Some(watcher);
+                    domain.rebuild = false;
+                }
+            }
+            Err(_) => {
+                // A path may have vanished during discovery. Isolate failures by registering separately.
+                for domain in domains {
+                    let watches = std::mem::take(&mut domain.registered);
+                    if let Err(err) = domain.replace(watches, Some(pool), &mut out.statistics) {
+                        out.errors.push(err);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Maintain the watch inventory for one checkout.
+impl RepositoryMonitor {
     fn maintain(
         &mut self,
         repo: &Repository,
         now: Instant,
         statistics: &mut Statistics,
-        _errors: &mut Vec<Error>,
+        errors: &mut Vec<Error>,
     ) -> Result {
         let layout = Layout::for_options(repo, &self.options)?;
+        self.update_layout(layout, now);
+        self.maintain_coverage(repo, now, statistics, errors)
+    }
+
+    fn update_layout(&mut self, layout: Layout, now: Instant) {
         if self.layout != layout {
             self.metadata_dirty = true;
             self.inventory_dirty = true;
@@ -1111,13 +1795,28 @@ impl RepositoryMonitor {
                 self.pending_worktree.merge(Changes::worktree_all());
             }
         }
+    }
+
+    fn maintain_coverage(
+        &mut self,
+        repo: &Repository,
+        now: Instant,
+        statistics: &mut Statistics,
+        errors: &mut Vec<Error>,
+    ) -> Result {
         let filesystem = repo
             .config
             .fs_capabilities(None)
             .or_raise(|| message("could not read filesystem options"))?;
         self.precompose_unicode = filesystem.precompose_unicode;
         self.ignore_case = filesystem.ignore_case;
+        #[cfg(target_os = "macos")]
+        self.external_ignores
+            .configure(&self.layout, now, &self.options, statistics, errors);
+        #[cfg(not(target_os = "macos"))]
+        let _ = errors;
         let mut verify = false;
+        let mut verify_additions = false;
         if (self.options.metadata || self.worktree_enabled() && self.ignore_aware())
             && (self.metadata_dirty
                 || !self.shared_metadata && self.metadata.watcher.is_none()
@@ -1153,29 +1852,21 @@ impl RepositoryMonitor {
                 for other in self.other_worktrees.values() {
                     inventory::merge_watches(&mut watches, other.metadata.registered.clone());
                 }
-                match self.metadata.replace(watches, statistics) {
-                    Ok(changed) => {
-                        self.metadata_dirty = false;
-                        if changed {
-                            self.pending_metadata.add(
-                                Changes::metadata_all_for(&self.options),
-                                now,
-                                &self.options,
-                                true,
-                            );
-                            if self.worktree_enabled() {
-                                self.pending_worktree.merge(Changes::worktree_all());
-                            }
-                            for other in self.other_worktrees.values_mut() {
-                                other.coverage_lost(false, now);
-                            }
-                            verify = true;
+                let changed = self.replace_watches(false, watches, now, statistics)?;
+                self.metadata_dirty = false;
+                if changed {
+                    self.pending_metadata
+                        .add(Changes::metadata_all_for(&self.options), now, &self.options, true);
+                    if self.worktree_enabled() {
+                        self.pending_worktree.merge(Changes::worktree_all());
+                    }
+                    for other in self.other_worktrees.values_mut() {
+                        // Newly added checkouts already have a baseline and a verification or retry pending.
+                        if other.started || other.maintenance.is_none() {
+                            other.coverage_lost(false, now);
                         }
                     }
-                    Err(err) => {
-                        self.coverage_lost(false, now);
-                        return Err(err);
-                    }
+                    verify = true;
                 }
             }
         }
@@ -1192,6 +1883,7 @@ impl RepositoryMonitor {
             let index = repo
                 .index_or_empty()
                 .or_raise(|| message("could not load index for filesystem monitoring"))?;
+            let previous_files = self.directory_inventory.as_mut().and_then(|dirs| dirs.files.take());
             let fingerprint = self
                 .directory_inventory
                 .as_ref()
@@ -1211,6 +1903,11 @@ impl RepositoryMonitor {
                     // Shallow registrations cannot cover children created before installation.
                     Some(_) if self.inventory_verify && !native_recursive => {
                         inventory::worktree_directories(repo, &index)?
+                    }
+                    Some(mut directories) if !native_recursive && !changed_index && self.can_refresh_shallow() => {
+                        directories.repositories = std::mem::take(&mut self.nested_repositories);
+                        directories.refresh_shallow(repo, &index, &self.changed_directories)?;
+                        directories
                     }
                     Some(mut directories) => {
                         if self.inventory_dirty || changed_index {
@@ -1233,7 +1930,15 @@ impl RepositoryMonitor {
                 if !self.metadata_is_shared() {
                     inventory::watch_parent(&self.layout, &mut watches, &self.layout.index);
                 }
-                if self.replace_worktree_watches(watches, now, statistics)? {
+                if !self.inventory_dirty && !changed_index && self.try_add_worktree_watches(&watches) {
+                    statistics.added += watches.len() - self.worktree.registered.len();
+                    self.worktree.registered = watches;
+                    // Only new shallow watches have a discovery-to-installation gap.
+                    // Revisit the affected branches on the next pass, keeping other
+                    // directory inventories and their live watches intact.
+                    verify_additions = !native_recursive && !self.changed_directories.is_empty();
+                    verify |= !verify_additions;
+                } else if self.replace_watches(true, watches, now, statistics)? {
                     self.pending_worktree.merge(Changes::worktree_all());
                     verify = true;
                 }
@@ -1242,10 +1947,24 @@ impl RepositoryMonitor {
                 self.index_fingerprint = Some(directories.index_fingerprint(&index, self.ignore_case)?);
                 self.directory_inventory = Some(directories);
             }
+            if let (Some(root), Some(directories)) = (&self.layout.worktree, &mut self.directory_inventory) {
+                let files = excludes::FileFilter::new(repo, root, &index, self.ignore_case)?;
+                if changed_index
+                    || !self.options.metadata
+                        && previous_files.is_some_and(|previous| !files.same_tracked_paths(&previous))
+                {
+                    self.pending_worktree.merge(Changes::worktree_all());
+                }
+                directories.files = Some(Box::new(files));
+            }
             self.index_dirty = false;
             self.inventory_dirty = false;
             self.inventory_verify = false;
-            self.changed_directories.clear();
+            if verify_additions && !verify {
+                self.maintenance = Some(now);
+            } else {
+                self.changed_directories.clear();
+            }
         }
         self.maintenance_recovered(now);
         if verify {
@@ -1257,31 +1976,104 @@ impl RepositoryMonitor {
         Ok(())
     }
 
-    fn replace_worktree_watches(
+    fn can_refresh_shallow(&self) -> bool {
+        // A scoped merge needs unambiguous directory names and a registered parent
+        // for each outermost change. Rule and index changes need a broader recheck.
+        !self.inventory_dirty
+            && !self.ignore_case
+            && !self.precompose_unicode
+            && !self.changed_directories.is_empty()
+            && self.changed_directories.iter().all(|path| {
+                path.parent().is_some_and(|parent| {
+                    self.worktree.registered.contains_key(parent) && !self.nested_repositories.contains(parent)
+                }) || path
+                    .ancestors()
+                    .skip(1)
+                    .any(|parent| self.changed_directories.contains(parent))
+            })
+    }
+
+    fn try_add_worktree_watches(&mut self, watches: &BTreeMap<PathBuf, bool>) -> bool {
+        let domain = &mut self.worktree;
+        if domain.rebuild || watches.len() <= domain.registered.len() {
+            return false;
+        }
+        let (Some(root), Some(Scope::Paths(paths)), Some(watcher)) = (
+            &self.layout.worktree,
+            &self.pending_worktree.worktree,
+            &mut domain.watcher,
+        ) else {
+            return false;
+        };
+        // A pending invalidation must cover each new subtree's baseline. Its ancestors are
+        // directories by construction, even when the backend supplied no type hint.
+        let directories: HashSet<_> = paths
+            .iter()
+            .filter(|change| change.path_kind != PathKind::File)
+            .filter_map(|change| gix_path::from_byte_slice(&change.path).ok())
+            .collect();
+        let mut additions = Vec::new();
+        for (path, &recursive) in watches {
+            if let Some(previous) = domain.registered.get(path) {
+                if *previous != recursive {
+                    return false;
+                }
+                continue;
+            }
+            if !path
+                .strip_prefix(root)
+                .is_ok_and(|relative| relative.ancestors().any(|dir| directories.contains(dir)))
+            {
+                return false;
+            }
+            additions.push(plumbing::Watch {
+                path: path.clone(),
+                recursive,
+            });
+        }
+        // A simultaneous removal or mode change still needs ordinary replacement.
+        domain.registered.len() + additions.len() == watches.len() && watcher.try_add_subtrees(&additions)
+    }
+
+    fn replace_watches(
         &mut self,
+        worktree: bool,
         watches: BTreeMap<PathBuf, bool>,
         now: Instant,
         statistics: &mut Statistics,
     ) -> Result<bool> {
-        self.worktree.replace(watches, statistics).inspect_err(|_| {
-            // Registration failure loses native coverage even during an existing maintenance failure.
-            self.coverage_lost(true, now);
-        })
+        let batch = !self.started && self.metadata_is_shared() && self.options.watch_pool.is_some();
+        let domain = if worktree {
+            &mut self.worktree
+        } else {
+            &mut self.metadata
+        };
+        if batch {
+            // The primary installs the union after all checkout inventories are available.
+            domain.registered = watches;
+            return Ok(true);
+        }
+        domain
+            .replace(watches, self.options.watch_pool.as_ref(), statistics)
+            .inspect_err(|_| {
+                // Registration failure loses native coverage even during an existing maintenance failure.
+                self.coverage_lost(worktree, now);
+            })
     }
 
     fn maintain_all(&mut self, now: Instant, statistics: &mut Statistics) -> Result<bool> {
         if !self.options.metadata && !self.options.additional_paths.is_empty() {
             let watches = inventory::additional_watches(&self.options.additional_paths)?;
-            let changed = self
-                .metadata
-                .replace(watches, statistics)
-                .inspect_err(|_| self.coverage_lost(false, now))?;
+            let changed = self.replace_watches(false, watches, now, statistics)?;
             self.metadata_dirty = false;
             if changed {
                 self.pending_metadata
                     .add(Changes::metadata_all_for(&self.options), now, &self.options, true);
                 self.maintenance = Some(now);
             }
+        }
+        if !self.worktree_enabled() {
+            return Ok(false);
         }
         let Some(root) = self.layout.worktree.clone() else {
             return Ok(false);
@@ -1291,7 +2083,7 @@ impl RepositoryMonitor {
         if self.options.metadata && !self.metadata_is_shared() {
             inventory::watch_parent(&self.layout, &mut watches, &self.layout.index);
         }
-        let changed = self.replace_worktree_watches(watches, now, statistics)?;
+        let changed = self.replace_watches(true, watches, now, statistics)?;
         self.directories = inventory::directory_lookup([root]);
         self.nested_repositories.clear();
         self.index_fingerprint = None;
@@ -1307,12 +2099,15 @@ impl RepositoryMonitor {
         }
         Ok(changed)
     }
+}
 
-    fn observe(&mut self, event: &Event, worktree: bool, now: Instant) {
-        if event.paths.is_empty() || matches!(event.kind, EventKind::Any) {
-            self.coverage_lost(worktree, now);
-            return;
-        }
+// Translate a native event into pending invalidations for this checkout.
+impl RepositoryMonitor {
+    fn observe(&mut self, event: &Event, worktree: bool, now: Instant) -> Option<Error> {
+        // An unknown operation can replace a watched directory or commit a lock file.
+        let may_rename = matches!(event.kind, EventKind::Rename | EventKind::Any);
+        let may_remove = may_rename || event.kind == EventKind::Remove;
+        let mut filter_error = None;
         let mut changes = Changes::default();
         for original in &event.paths {
             let path = if self.precompose_unicode {
@@ -1331,7 +2126,7 @@ impl RepositoryMonitor {
                 let is_index_lock = same_path(path, &index_lock(), self.ignore_case);
                 if !self.metadata_is_shared()
                     && (self.options.metadata || self.ignore_aware())
-                    && (is_index || is_index_lock && event.kind == EventKind::Rename)
+                    && (is_index || is_index_lock && may_rename)
                 {
                     changes.index = true;
                     self.index_dirty = true;
@@ -1348,9 +2143,10 @@ impl RepositoryMonitor {
                     || strip_prefix(path, &root.join(".git"), self.ignore_case).is_some()
                     || !self.ignore_aware()
                         && strip_prefix(path, root, self.ignore_case).is_some_and(|relative| {
-                            relative.components().any(|component| {
+                            let mut components = relative.components();
+                            components.any(|component| {
                                 same_path(Path::new(component.as_os_str()), Path::new(".git"), self.ignore_case)
-                            })
+                            }) && (!components.as_path().as_os_str().is_empty() || event.kind == EventKind::Modify)
                         })
                 {
                     continue;
@@ -1362,25 +2158,24 @@ impl RepositoryMonitor {
                     })
                     .is_some();
                 let registered_directory = known_directory
-                    && self
-                        .worktree
-                        .registered
-                        .keys()
-                        .any(|directory| same_path(path, directory, self.ignore_case));
-                let is_directory = event.path_kind == PathKind::Directory
-                    || known_directory
-                    || std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
-                if is_directory
-                    && (self.ignore_aware() || registered_directory)
-                    && matches!(
-                        event.kind,
-                        EventKind::Create | EventKind::Remove | EventKind::Rename | EventKind::Modify
-                    )
-                {
+                    && (self.worktree.registered.contains_key(path)
+                        || self.ignore_case
+                            && self
+                                .worktree
+                                .registered
+                                .keys()
+                                .any(|directory| same_path(path, directory, true)));
+                let directory = if event.path_kind == PathKind::Directory || known_directory {
+                    Some(true)
+                } else {
+                    std::fs::symlink_metadata(path).ok().map(|m| m.is_dir())
+                };
+                let is_directory = directory == Some(true);
+                if is_directory && (self.ignore_aware() || registered_directory) {
                     if !self.ignore_aware() {
                         self.inventory_dirty = true;
                     } else if event.kind != EventKind::Modify || self.worktree.registered.get(path) != Some(&true) {
-                        if self.changed_directories.len() >= MAX_SCOPES {
+                        if self.changed_directories.len() >= self.options.max_scopes {
                             self.inventory_dirty = true;
                             self.directory_inventory = None;
                             self.changed_directories.clear();
@@ -1391,8 +2186,8 @@ impl RepositoryMonitor {
                     if self.inventory_dirty || !self.changed_directories.is_empty() {
                         self.maintenance = Some(now);
                     }
-                    if registered_directory && matches!(event.kind, EventKind::Remove | EventKind::Rename) {
-                        self.worktree.rebuild = true;
+                    if registered_directory && may_remove {
+                        self.worktree.retire_directory(path);
                     }
                 }
                 let name = path.file_name().map(std::ffi::OsStr::as_encoded_bytes);
@@ -1412,7 +2207,11 @@ impl RepositoryMonitor {
                             _ => {}
                         }
                     }
-                    path
+                    if name == Some(b".git".as_slice()) {
+                        path.parent().unwrap_or(root)
+                    } else {
+                        path
+                    }
                 } else if let Some(repository) = self
                     .nested_repositories
                     .iter()
@@ -1439,7 +2238,11 @@ impl RepositoryMonitor {
                             self.maintenance = Some(now);
                             path.parent().unwrap_or(root)
                         }
-                        Some(b".gitattributes" | b".gitmodules") => {
+                        Some(b".gitattributes") => {
+                            changes.attributes = true;
+                            path.parent().unwrap_or(root)
+                        }
+                        Some(b".gitmodules") => {
                             changes.attributes = true;
                             changes.worktree = Some(Scope::All);
                             continue;
@@ -1460,11 +2263,29 @@ impl RepositoryMonitor {
                                 .all(|c| matches!(c, std::path::Component::Normal(_))) =>
                     {
                         match gix_path::into_bstr(relative) {
-                            Ok(relative) => changes.insert_worktree_path(PathChange {
-                                path: gix_path::to_unix_separators_on_windows(relative).into_owned(),
-                                kind,
-                                path_kind,
-                            }),
+                            Ok(relative) => {
+                                let path = gix_path::to_unix_separators_on_windows(relative).into_owned();
+                                if !is_directory
+                                    && (path_kind == PathKind::File
+                                        || path_kind == PathKind::Any && directory == Some(false))
+                                    && !self.inventory_dirty
+                                    && !self.index_dirty
+                                    && !self.maintenance_failed
+                                    && let Some(files) =
+                                        self.directory_inventory.as_mut().and_then(|dirs| dirs.files.as_mut())
+                                {
+                                    match files.is_ignored(path.as_ref()) {
+                                        Ok(true) => continue,
+                                        Ok(false) => {}
+                                        Err(err) => {
+                                            self.inventory_dirty = true;
+                                            filter_error = Some(err);
+                                        }
+                                    }
+                                }
+                                self.options
+                                    .insert_worktree_path(&mut changes.worktree, PathChange { path, kind, path_kind });
+                            }
                             Err(_) => changes.worktree = Some(Scope::All),
                         }
                     }
@@ -1476,7 +2297,7 @@ impl RepositoryMonitor {
                     if strip_prefix(path, &dependency.path, self.ignore_case).is_some()
                         || strip_prefix(&dependency.path, path, self.ignore_case).is_some()
                     {
-                        additional.merge(dependency.changes.clone());
+                        additional.merge_with_options(dependency.changes.clone(), &self.options);
                         if strip_prefix(&dependency.path, path, self.ignore_case).is_some()
                             && (event.path_kind != PathKind::File
                                 || !same_path(path, &dependency.path, self.ignore_case))
@@ -1489,7 +2310,7 @@ impl RepositoryMonitor {
                 if path
                     .file_name()
                     .is_some_and(|name| name.as_encoded_bytes().ends_with(b".lock"))
-                    && !matches!(event.kind, EventKind::Rename)
+                    && !may_rename
                     && !self
                         .layout
                         .dependencies
@@ -1499,7 +2320,7 @@ impl RepositoryMonitor {
                 {
                     continue;
                 }
-                if matches!(event.kind, EventKind::Remove | EventKind::Rename)
+                if may_remove
                     && self
                         .metadata
                         .registered
@@ -1524,7 +2345,7 @@ impl RepositoryMonitor {
                     || additional.ignores
                     || additional.attributes
                     || additional.layout;
-                classified.merge(additional);
+                classified.merge_with_options(additional, &self.options);
                 if refresh || self.all_worktrees_enabled() && classified.layout {
                     self.metadata_dirty = true;
                     if classified.configuration || classified.ignores || classified.attributes || classified.layout {
@@ -1533,11 +2354,11 @@ impl RepositoryMonitor {
                     }
                     self.maintenance = Some(now);
                 }
-                changes.merge(classified);
+                changes.merge_with_options(classified, &self.options);
             }
         }
         if worktree {
-            self.pending_worktree.merge(changes);
+            self.pending_worktree.merge_with_options(changes, &self.options);
         } else {
             if self.worktree_enabled() && (changes.configuration || changes.ignores || changes.attributes) {
                 changes.worktree = Some(Scope::All);
@@ -1545,5 +2366,30 @@ impl RepositoryMonitor {
             }
             self.pending_metadata.add(changes, now, &self.options, false);
         }
+        if filter_error.is_some() {
+            self.maintenance_failed(now);
+        }
+        filter_error
+    }
+}
+
+#[cfg(feature = "status-monitor")]
+impl RepositoryMonitor {
+    /// Install watches for the submodule `repo` before collecting its superproject's status baseline.
+    pub(crate) fn prepare(&mut self, repo: &Repository, now: Instant) -> Result {
+        let mut statistics = Statistics::default();
+        let mut errors = Vec::new();
+        self.maintenance = None;
+        if let Err(error) = self.maintain(repo, now, &mut statistics, &mut errors) {
+            errors.push(error);
+        }
+        self.pending_statistics.merge(statistics);
+        #[cfg(feature = "async-notify")]
+        self.install_async_wakers();
+        if errors.is_empty() {
+            return Ok(());
+        }
+        self.maintenance_failed(now);
+        Err(errors.remove(0))
     }
 }

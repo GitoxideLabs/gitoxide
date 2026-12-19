@@ -317,29 +317,15 @@ fn renamed_subtree_never_silently_keeps_stale_paths() -> TestResult {
     std::fs::create_dir_all(before.join("nested"))?;
     let mut watcher = watch(&root, true)?;
     std::fs::rename(&before, &after)?;
-    match watcher.synchronize_at(&root, Instant::now() + Duration::from_secs(5)) {
-        Ok(_) => {}
-        Err(SynchronizeError::CoverageLost) => {
-            assert!(
-                watcher.drain(Budget::default()).loss.is_some(),
-                "lost subtree coverage requires a baseline"
-            );
-            watcher.replace([Watch {
-                path: root.clone(),
-                recursive: true,
-            }])?;
-        }
-        Err(error) => return Err(error.into()),
-    }
-    let batch = watcher.drain(Budget::default());
-    assert!(batch.error.is_none(), "subtree recovery must not fail: {batch:?}");
+    let events = synchronize(&mut watcher, &root)?;
+    assert!(
+        contains(&events, &before) && contains(&events, &after),
+        "both endpoints invalidate their subtrees without losing coverage"
+    );
     let changed = after.join("nested/changed");
     std::fs::write(&changed, "new path")?;
     let events = synchronize(&mut watcher, &root)?;
-    assert!(
-        contains(&events, &changed),
-        "renamed descendants are covered after any required restart"
-    );
+    assert!(contains(&events, &changed), "renamed descendants stay covered");
     assert!(
         !contains(&events, &before.join("nested/changed")),
         "the obsolete prefix cannot be used for later writes"
@@ -393,7 +379,7 @@ fn replacing_a_root_identity_invalidates_its_fence() -> TestResult {
 }
 
 #[test]
-fn moving_a_subtree_outside_latches_loss_until_registration_is_retried() -> TestResult {
+fn moving_a_subtree_outside_retires_its_descriptors() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path().canonicalize()?;
     let watched = root.join("watched");
@@ -402,94 +388,40 @@ fn moving_a_subtree_outside_latches_loss_until_registration_is_retried() -> Test
     std::fs::create_dir_all(before.join("nested"))?;
     let mut watcher = watch(&watched, true)?;
     std::fs::rename(&before, &outside)?;
-    assert_eq!(
-        watcher.synchronize_at(&watched, Instant::now() + Duration::from_secs(5)),
-        Err(SynchronizeError::CoverageLost),
-        "moving watched inodes outside the tree invalidates recursive coverage"
-    );
-    let batch = watcher.drain(Budget::default());
-    assert!(batch.loss.is_some(), "coverage loss reaches the consumer");
+    std::fs::write(outside.join("nested/immediate"), "outside coverage")?;
+    let events = synchronize(&mut watcher, &watched)?;
+    assert!(contains(&events, &before), "the old subtree must be reconciled");
     assert!(
-        batch
-            .error
-            .as_ref()
-            .expect("subtree move has a diagnostic")
-            .is_conflict(),
-        "moved watches conflict with the registered topology"
+        !contains(&events, &before.join("nested/immediate")),
+        "queued writes must not use the old prefix"
     );
-    assert_eq!(
-        watcher.synchronize_at(&watched, Instant::now() + Duration::from_secs(5)),
-        Err(SynchronizeError::CoverageLost),
-        "draining loss does not repair watches still attached to moved inodes"
-    );
-    std::fs::write(outside.join("nested/before-retry"), "outside coverage")?;
-    watcher.replace([Watch {
-        path: watched.clone(),
-        recursive: true,
-    }])?;
-    assert_eq!(
-        watcher.drain(Budget::default()).loss,
-        Some(Loss::WatchSetChanged),
-        "re-registering after a subtree move requires a new baseline"
-    );
-    std::fs::write(outside.join("nested/after-retry"), "outside coverage")?;
+    std::fs::write(outside.join("nested/later"), "outside coverage")?;
     let changed = watched.join("changed");
     std::fs::write(&changed, "inside coverage")?;
     let events = synchronize(&mut watcher, &watched)?;
-    assert!(
-        contains(&events, &changed),
-        "re-registration restores delivery inside the root"
-    );
+    assert!(contains(&events, &changed), "delivery inside the root continues");
     assert!(
         events
             .iter()
             .flat_map(|event| &event.paths)
             .all(|path| !path.starts_with(&before) && !path.starts_with(&outside)),
-        "the replacement generation never delivers stale paths from moved-out watches: {events:?}"
+        "the original generation never delivers stale paths from moved-out watches: {events:?}"
     );
     Ok(())
 }
 
 #[test]
-fn deleting_and_recreating_a_subtree_requires_fresh_registration() -> TestResult {
+fn deleting_and_recreating_a_subtree_restores_coverage() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path().canonicalize()?;
     let subtree = root.join("subtree/nested");
     std::fs::create_dir_all(&subtree)?;
     let mut watcher = watch(&root, true)?;
     std::fs::remove_dir_all(root.join("subtree"))?;
-    assert_eq!(
-        watcher.synchronize_at(&root, Instant::now() + Duration::from_secs(5)),
-        Err(SynchronizeError::CoverageLost),
-        "deleted native watches invalidate recursive coverage"
-    );
-    let batch = watcher.drain(Budget::default());
-    assert!(
-        batch.loss.is_some(),
-        "deleted subtree coverage loss reaches the consumer"
-    );
-    assert!(
-        batch
-            .error
-            .as_ref()
-            .expect("subtree deletion has a diagnostic")
-            .is_conflict(),
-        "deleted watches require registration to be refreshed"
-    );
     std::fs::create_dir_all(&subtree)?;
-    assert_eq!(
-        watcher.synchronize_at(&root, Instant::now() + Duration::from_secs(5)),
-        Err(SynchronizeError::CoverageLost),
-        "recreating directory names alone cannot restore coverage"
-    );
-    watcher.replace([Watch {
-        path: root.clone(),
-        recursive: true,
-    }])?;
-    assert_eq!(
-        watcher.drain(Budget::default()).loss,
-        Some(Loss::WatchSetChanged),
-        "registering the recreated subtree requires a new baseline"
+    assert!(
+        contains(&synchronize(&mut watcher, &root)?, &root.join("subtree")),
+        "recreation requires a new subtree baseline"
     );
     let changed = subtree.join("changed");
     std::fs::write(&changed, "new subtree")?;
@@ -560,6 +492,168 @@ fn bounded_queue_overflow_changes_generation_without_losing_native_coverage() ->
     assert!(
         contains(&synchronize(&mut watcher, &root)?, &changed),
         "native coverage remains usable after draining overflow"
+    );
+    Ok(())
+}
+
+#[test]
+fn shallow_watches_follow_recreated_names_until_explicitly_retired() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let child = root.join("child");
+    let nested = child.join("nested");
+    std::fs::create_dir_all(&nested)?;
+    let mut watcher = Watcher::new(Options::default())?;
+    watcher.replace([&root, &child, &nested].map(|path| Watch {
+        path: path.clone(),
+        recursive: false,
+    }))?;
+    let generation = watcher.drain(Budget::default()).generation;
+    std::fs::remove_dir_all(&child)?;
+    assert!(
+        contains(&synchronize(&mut watcher, &root)?, &child),
+        "the parent observes removal"
+    );
+    std::fs::create_dir_all(&nested)?;
+    synchronize(&mut watcher, &root)?;
+    let file = nested.join("later");
+    std::fs::write(&file, "new inode")?;
+    assert!(
+        contains(&synchronize(&mut watcher, &root)?, &file),
+        "explicit descendants regain coverage"
+    );
+    assert_eq!(
+        watcher.drain(Budget::default()).generation,
+        generation,
+        "the queue spans both inodes"
+    );
+    Ok(())
+}
+
+#[test]
+fn rapid_moves_never_publish_writes_under_a_retired_prefix() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let watched = root.join("watched");
+    let child = watched.join("child");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(child.join("nested"))?;
+    let mut watcher = watch(&watched, true)?;
+    for _ in 0..32 {
+        std::fs::rename(&child, &outside)?;
+        std::fs::write(outside.join("nested/outside"), "moved out")?;
+        std::fs::rename(&outside, &child)?;
+    }
+    let events = synchronize(&mut watcher, &watched)?;
+    assert!(
+        !contains(&events, &child.join("nested/outside")),
+        "a moved inode must not leak writes"
+    );
+    let file = child.join("nested/inside");
+    std::fs::write(&file, "back inside")?;
+    assert!(
+        contains(&synchronize(&mut watcher, &watched)?, &file),
+        "the final location stays covered"
+    );
+    Ok(())
+}
+
+#[test]
+fn moving_an_ancestor_across_a_gap_in_shallow_watches_requires_recovery() -> TestResult {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    let child = root.join("child");
+    let nested = child.join("nested");
+    std::fs::create_dir_all(&nested)?;
+    let mut watcher = Watcher::new(Options::default())?;
+    let original = [&root, &nested].map(|path| Watch {
+        path: path.clone(),
+        recursive: false,
+    });
+    watcher.replace(original.clone())?;
+    let generation = watcher.drain(Budget::default()).generation;
+    std::fs::rename(&child, root.join("old"))?;
+    std::fs::create_dir_all(&nested)?;
+    for _ in 0..2 {
+        assert_eq!(
+            watcher.synchronize_at(&root, Instant::now() + Duration::from_secs(5)),
+            Err(SynchronizeError::CoverageLost),
+            "the unobserved intermediate directory cannot certify the nested name"
+        );
+        assert_ne!(
+            watcher.drain(Budget::default()).generation,
+            generation,
+            "draining loss does not repair coverage"
+        );
+    }
+    watcher.replace(original)?;
+    assert_eq!(
+        watcher.drain(Budget::default()).loss,
+        Some(Loss::WatchSetChanged),
+        "replacement requires a new baseline"
+    );
+    let changed = nested.join("after");
+    std::fs::write(&changed, "replacement")?;
+    assert!(
+        contains(&synchronize(&mut watcher, &root)?, &changed),
+        "replacement restores nested coverage"
+    );
+    Ok(())
+}
+
+#[test]
+fn pooled_shallow_subscribers_can_retire_a_missing_name_independently() -> TestResult {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    let child = root.join("child");
+    std::fs::create_dir(&child)?;
+    let watches = [&root, &child].map(|path| Watch {
+        path: path.clone(),
+        recursive: false,
+    });
+    let pool = gix_notify::WatchPool::default();
+    let mut watchers = pool.watchers([watches.clone(), watches])?;
+    let mut retained = watchers.pop().expect("second subscriber");
+    let mut removed = watchers.pop().expect("first subscriber");
+    let before = retained.drain(Budget::default()).generation;
+    let other = removed.drain(Budget::default()).generation;
+    let (send, receive) = std::sync::mpsc::channel();
+    retained.set_waker(move || {
+        let _ = send.send(());
+    });
+    let mut wait = |name: &Path, kind: EventKind| -> TestResult {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            receive.recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+            let batch = retained.drain(Budget::default());
+            assert_eq!(batch.generation, before, "the retained subscription remains live");
+            if batch
+                .events
+                .iter()
+                .any(|event| event.kind == kind && event.paths.iter().any(|path| path == name))
+            {
+                return Ok(());
+            }
+        }
+    };
+    std::fs::remove_dir(&child)?;
+    wait(&child, EventKind::Remove)?;
+    assert!(
+        removed.try_remove_subtree(&child),
+        "one subscriber retires the absent directory"
+    );
+    std::fs::create_dir(&child)?;
+    let file = child.join("after");
+    std::fs::write(&file, "initial")?;
+    // The directory event supplies the baseline. A later write needs its own event.
+    wait(&child, EventKind::Create)?;
+    std::fs::write(&file, "later")?;
+    wait(&file, EventKind::Modify)?;
+    let batch = removed.drain(Budget::default());
+    assert_eq!(batch.generation, other, "retirement leaves queued events in place");
+    assert!(
+        !contains(&batch.events, &file),
+        "only the retained subscriber sees later writes"
     );
     Ok(())
 }

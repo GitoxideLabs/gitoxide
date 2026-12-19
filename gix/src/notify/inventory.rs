@@ -94,10 +94,11 @@ pub(super) fn watch_parent(layout: &Layout, watches: &mut BTreeMap<PathBuf, bool
     if let Some(parent) = path.parent() {
         if layout.contains(path) {
             watch_directory(layout, watches, parent, false);
-        } else if layout
-            .dependencies
-            .iter()
-            .any(|dependency| dependency.path == path && dependency.kind == DependencyKind::Ignore)
+        } else if !cfg!(target_os = "macos")
+            && layout
+                .dependencies
+                .iter()
+                .any(|dependency| dependency.path == path && dependency.kind == DependencyKind::Ignore)
         {
             // Global ignore files can be replaced atomically or created below missing parents.
             if let Some(parent) = parent.ancestors().find(|parent| parent.is_dir()) {
@@ -236,17 +237,19 @@ pub(super) fn recursive_root_watch(root: &Path) -> Result<Watch> {
 #[derive(Default)]
 pub(super) struct Directories {
     root: PathBuf,
+    pub(super) files: Option<Box<super::excludes::FileFilter>>,
     pub watches: BTreeMap<PathBuf, bool>,
     pub repositories: HashSet<PathBuf>,
     /// Known directory names, with whether their descendants have been discovered.
     pub paths: BTreeMap<PathBuf, bool>,
     ignored: std::collections::BTreeSet<crate::bstr::BString>,
     excluded: HashSet<PathBuf>,
-    disk_repositories: HashSet<PathBuf>,
+    pub(super) disk_repositories: HashSet<PathBuf>,
     #[cfg(test)]
     pub read_dir_calls: u32,
     recursive: HashSet<PathBuf>,
     changed: HashSet<PathBuf>,
+    local: bool,
     error: Option<gix_error::Error>,
 }
 
@@ -280,6 +283,11 @@ impl gix_dir::walk::Delegate for Directories {
                 return false;
             }
         };
+        // A local shallow update collects only the changed subtrees. Traverse
+        // their ancestors for classification without replacing ancestor records.
+        if self.local && !path.ancestors().any(|parent| self.changed.contains(parent)) {
+            return recurse && self.changed.iter().any(|changed| changed.starts_with(&path));
+        }
         if entry.property != Some(gix_dir::entry::Property::DotGit) {
             self.paths
                 .entry(path.clone())
@@ -291,7 +299,7 @@ impl gix_dir::walk::Delegate for Directories {
         }
         if recurse
             && path != self.root
-            && self.recursive.iter().any(|root| path.starts_with(root))
+            && path.ancestors().any(|parent| self.recursive.contains(parent))
             && !self
                 .changed
                 .iter()
@@ -332,11 +340,11 @@ pub(super) fn worktree_directories_reusing(
     // Watch coverage is independent of command-line/environment pathspec settings.
     let mut pathspec = gix_pathspec::Search::from_specs(std::iter::empty(), None, root)
         .or_raise(|| message("could not prepare unrestricted monitor pathspec"))?;
-    let git_dir = gix_path::realpath_opts(repo.git_dir(), repo.current_dir(), gix_path::realpath::MAX_SYMLINKS)
-        .or_raise(|| message("could not resolve administrative directory for monitoring"))?;
+    let git_dir = super::absolute_path(repo.git_dir(), repo.current_dir(), caps.precompose_unicode)?;
     let lookup = caps.ignore_case.then(|| index.prepare_icase_backing());
     let mut directories = Directories {
         root: root.to_owned(),
+        files: None,
         watches: BTreeMap::from([(root.to_owned(), false)]),
         repositories: HashSet::new(),
         paths: previous.map_or_else(BTreeMap::new, |previous| previous.paths.clone()),
@@ -352,6 +360,7 @@ pub(super) fn worktree_directories_reusing(
             .map(|(path, _)| path.clone())
             .collect(),
         changed: changed.clone(),
+        local: previous.is_none() && !changed.is_empty(),
         error: None,
     };
     directories
@@ -397,9 +406,47 @@ pub(super) fn worktree_directories_reusing(
 }
 
 impl Directories {
+    /// Update explicit directory watches when rules and index coverage are unchanged.
+    /// The caller supplies complete invalidation scopes under retained shallow parents.
+    pub(super) fn refresh_shallow(
+        &mut self,
+        repo: &Repository,
+        index: &gix_index::State,
+        changed: &HashSet<PathBuf>,
+    ) -> Result {
+        let update = worktree_directories_reusing(repo, index, None, changed)?;
+        let affected = |path: &Path| path.ancestors().any(|ancestor| changed.contains(ancestor));
+        if self.watches.values().any(|recursive| *recursive) {
+            self.watches = self.watches_for_backend(false);
+        }
+        self.watches.retain(|path, _| !affected(path));
+        self.watches.extend(update.watches_for_backend(false));
+        self.paths.retain(|path, _| !affected(path));
+        self.paths.extend(update.paths);
+        self.disk_repositories.retain(|path| !affected(path));
+        self.disk_repositories.extend(update.disk_repositories);
+        self.repositories.retain(|path| !affected(path));
+        self.repositories.extend(update.repositories);
+        self.excluded.retain(|path| !affected(path));
+        self.excluded.extend(update.excluded);
+        self.ignored.retain(|path| {
+            !affected(
+                &self
+                    .root
+                    .join(gix_path::from_byte_slice(path.as_slice()).expect("inventory paths came from the worktree")),
+            )
+        });
+        self.ignored.extend(update.ignored);
+        #[cfg(test)]
+        {
+            self.read_dir_calls = update.read_dir_calls;
+        }
+        Ok(())
+    }
+
     /// Reuse the discovery walk's directory list when the backend would otherwise walk it again.
     pub(super) fn watches_for_backend(&self, native_recursive: bool) -> BTreeMap<PathBuf, bool> {
-        if native_recursive {
+        if native_recursive || !self.watches.values().any(|recursive| *recursive) {
             return self.watches.clone();
         }
         self.paths
