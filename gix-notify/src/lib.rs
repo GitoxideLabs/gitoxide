@@ -453,27 +453,98 @@ impl Watcher {
         Ok(watcher)
     }
 
-    /// Remove the watch at `path` and its descendants while preserving the FSEvents stream, generation and queue.
+    /// Try to add canonical directory watches while preserving existing coverage, generation and queue.
     ///
-    /// The path must itself be watched below another watch on the same stream. Returns `false` without
-    /// changing coverage if the path is unknown or removing it requires ordinary [replacement](Self::replace),
-    /// including for native roots and aliased registrations. Events in flight for removed paths may still arrive.
+    /// On success, scan the added subtrees **after** this call to establish their baseline. No
+    /// [`Loss::WatchSetChanged`] is queued. Existing events and loss reports still need processing.
+    /// Returns `false` without changing coverage if ordinary [replacement](Self::replace) is needed.
+    /// Currently only FSEvents can do this beneath retained roots, including for [`WatchPool`] subscribers.
+    #[must_use]
+    pub fn try_add_subtrees(&mut self, additions: &[Watch]) -> bool {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = additions;
+            false
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if additions.iter().any(|watch| {
+                !watch.path.is_dir()
+                    || !watch.path.canonicalize().is_ok_and(|path| path == watch.path)
+                    || self.options.backend.requires_polling(&watch.path)
+            }) {
+                return false;
+            }
+            match self.subscription.as_mut() {
+                Some(subscription) => subscription.try_add_subtrees(additions),
+                None => self.try_expand_filter(additions),
+            }
+        }
+    }
+
     #[cfg(target_os = "macos")]
-    pub fn try_remove_subtree(&mut self, path: &std::path::Path) -> bool {
-        if let Some(subscription) = self.subscription.as_mut() {
-            return subscription.try_remove_subtree(path);
-        }
-        if lock(&self.state).needs_restart {
-            return false;
-        }
+    fn try_expand_filter(&mut self, additions: &[Watch]) -> bool {
+        let mut paths = std::collections::BTreeMap::new();
+        Self::extend_paths(&mut paths, self.desired.iter().chain(additions));
+        self.try_update_filter(&paths)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn try_update_filter(&mut self, paths: &std::collections::BTreeMap<PathBuf, bool>) -> bool {
         let WatcherBackend::Directory(Some(backend)) = &self.backend else {
             return false;
         };
-        if !backend.remove_subtree(&self.desired, path) {
+        if !self.polled.is_empty() {
             return false;
         }
-        self.desired.retain(|watch| !watch.path.starts_with(path));
+        let desired: Vec<_> = Self::reduced_watches(paths).collect();
+        let state = lock(&self.state);
+        if state.needs_restart || !backend.update_filter(&self.desired, &desired) {
+            return false;
+        }
+        self.desired = desired;
         true
+    }
+
+    #[cfg(target_os = "macos")]
+    fn extend_paths<'a>(
+        paths: &mut std::collections::BTreeMap<PathBuf, bool>,
+        watches: impl Iterator<Item = &'a Watch>,
+    ) {
+        for watch in watches {
+            *paths.entry(watch.path.clone()).or_default() |= watch.recursive;
+        }
+    }
+
+    /// Try to remove the watch at `path` and its descendants while preserving other coverage, generation and queue.
+    ///
+    /// Returns `false` without changing coverage if the path is unknown or ordinary [replacement](Self::replace)
+    /// is needed. Currently only FSEvents can do this beneath a retained root, even if its watch is shallow.
+    /// Other [`WatchPool`] subscribers keep their coverage. Events already in flight for removed paths may still arrive.
+    #[must_use]
+    pub fn try_remove_subtree(&mut self, path: &Path) -> bool {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = path;
+            false
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(subscription) = self.subscription.as_mut() {
+                return subscription.try_remove_subtree(path);
+            }
+            if lock(&self.state).needs_restart {
+                return false;
+            }
+            let WatcherBackend::Directory(Some(backend)) = &self.backend else {
+                return false;
+            };
+            if !backend.remove_subtree(&self.desired, path) {
+                return false;
+            }
+            self.desired.retain(|watch| !watch.path.starts_with(path));
+            true
+        }
     }
 
     /// Set a lightweight callback to wake an application's event loop when notifications arrive.
@@ -523,6 +594,16 @@ impl Watcher {
         self.replace_paths(&paths, needs_polling, false)
     }
 
+    fn reduced_watches(paths: &std::collections::BTreeMap<PathBuf, bool>) -> impl Iterator<Item = Watch> {
+        paths
+            .iter()
+            .filter(|(path, _)| !path.ancestors().skip(1).any(|parent| paths.get(parent) == Some(&true)))
+            .map(|(path, recursive)| Watch {
+                path: path.clone(),
+                recursive: *recursive,
+            })
+    }
+
     fn replace_paths(
         &mut self,
         paths: &std::collections::BTreeMap<PathBuf, bool>,
@@ -549,14 +630,8 @@ impl Watcher {
                     .unwrap_or(path)
             })
             .collect();
-        let (polled, desired): (Vec<_>, Vec<_>) = paths
-            .iter()
-            .filter(|(path, _)| !path.ancestors().skip(1).any(|parent| paths.get(parent) == Some(&true)))
-            .map(|(path, recursive)| Watch {
-                path: path.clone(),
-                recursive: *recursive,
-            })
-            .partition(|watch| polling_roots.contains(watch.path.as_path()));
+        let (polled, desired): (Vec<_>, Vec<_>) =
+            Self::reduced_watches(paths).partition(|watch| polling_roots.contains(watch.path.as_path()));
         let (reuse_backend, registration) = {
             // A callback cannot request a restart between the reuse decision and this transition.
             #[cfg(not(test))]
@@ -570,7 +645,7 @@ impl Watcher {
                 #[cfg(target_os = "macos")]
                 if _pooled
                     && let WatcherBackend::Directory(Some(backend)) = &self.backend
-                    && backend.update_filter(&desired)
+                    && backend.update_filter(&self.desired, &desired)
                 {
                     self.desired = desired;
                     return Ok(());

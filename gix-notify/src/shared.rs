@@ -138,20 +138,21 @@ impl Registrations {
         watcher
     }
 
-    fn replace_union(&self, watcher: &mut Watcher) -> Result {
-        let union: BTreeMap<_, _> = {
-            let subscribers = lock(&self.subscribers);
-            let mut union = BTreeMap::<PathBuf, bool>::new();
-            for subscriber in subscribers.values() {
-                for (path, &recursive) in &subscriber.paths {
-                    union
-                        .entry(path.clone())
-                        .and_modify(|existing| *existing |= recursive)
-                        .or_insert(recursive);
+    fn union(subscribers: &BTreeMap<usize, Subscriber>, excluding: Option<(usize, &Path)>) -> BTreeMap<PathBuf, bool> {
+        let mut union = BTreeMap::<PathBuf, bool>::new();
+        for (&key, subscriber) in subscribers {
+            for (path, &recursive) in &subscriber.paths {
+                if excluding.is_some_and(|(owner, root)| owner == key && path.starts_with(root)) {
+                    continue;
                 }
+                *union.entry(path.clone()).or_default() |= recursive;
             }
-            union
-        };
+        }
+        union
+    }
+
+    fn replace_union(&self, watcher: &mut Watcher) -> Result {
+        let union = Self::union(&lock(&self.subscribers), None);
         let mut replace = |paths: &_| watcher.replace_paths(paths, crate::backend::polling::requires_polling, true);
         replace(&union).or_else(|error| {
             if self.files_only {
@@ -221,25 +222,43 @@ impl Subscription {
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) fn try_remove_subtree(&mut self, path: &Path) -> bool {
-        let watcher = lock(&self.pool.watcher);
-        if lock(&watcher.state).needs_restart
-            || !watcher
-                .desired
-                .iter()
-                .any(|watch| watch.recursive && path != watch.path && path.starts_with(&watch.path))
-        {
-            return false;
-        }
+    pub(crate) fn try_add_subtrees(&mut self, additions: &[Watch]) -> bool {
+        let mut watcher = lock(&self.pool.watcher);
+        // Hold routing until both filters agree. Unlike replacement, neither queue is invalidated.
         let mut subscribers = lock(&self.pool.subscribers);
         let Some(subscriber) = subscribers.get_mut(&self.key()) else {
             return false;
         };
-        if !subscriber.paths.contains_key(path) {
+        if !watcher.try_expand_filter(additions) {
             return false;
         }
-        // A retained recursive root still covers this subtree physically. Other consumers
-        // can keep observing it without interrupting this subscription's incremental changes.
+        Watcher::extend_paths(&mut subscriber.paths, additions.iter());
+        true
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn try_remove_subtree(&mut self, path: &Path) -> bool {
+        let mut watcher = lock(&self.pool.watcher);
+        let mut subscribers = lock(&self.pool.subscribers);
+        let key = self.key();
+        // A recursive ancestor already subsumes every watch being removed. Otherwise the
+        // remaining union may need to expose narrower watches from other subscribers.
+        let covered = watcher
+            .desired
+            .iter()
+            .any(|watch| watch.recursive && path != watch.path && path.starts_with(&watch.path));
+        let remaining = (!covered).then(|| Registrations::union(&subscribers, Some((key, path))));
+        let Some(subscriber) = subscribers.get_mut(&key) else {
+            return false;
+        };
+        if !subscriber.paths.contains_key(path) || lock(&watcher.state).needs_restart {
+            return false;
+        }
+        if let Some(remaining) = remaining
+            && !watcher.try_update_filter(&remaining)
+        {
+            return false;
+        }
         subscriber.paths.retain(|watch, _| !watch.starts_with(path));
         true
     }

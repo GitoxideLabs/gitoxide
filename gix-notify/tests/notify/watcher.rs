@@ -196,6 +196,57 @@ fn empty_watch_set_and_synchronization_contract() -> TestResult {
 }
 
 #[test]
+fn unsupported_subtree_updates_leave_registration_and_queues_intact() -> TestResult {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    let watch = |name: &str| Watch {
+        path: root.join(name),
+        recursive: false,
+    };
+    let original = [watch(""), watch("old")];
+    let added = watch("new");
+    fs::create_dir(&original[1].path)?;
+    fs::create_dir(&added.path)?;
+    for options in [
+        polling_options(),
+        #[cfg(not(target_os = "macos"))]
+        Options::default(),
+    ] {
+        let pool = WatchPool::new(options)?;
+        for mut watcher in [Watcher::new(options)?, pool.watcher()] {
+            watcher.replace(original.clone())?;
+            assert!(
+                !watcher.try_add_subtrees(std::slice::from_ref(&added)),
+                "unsupported additions must request ordinary replacement"
+            );
+            assert!(
+                !watcher.try_remove_subtree(&original[1].path),
+                "unsupported removals must request ordinary replacement"
+            );
+            let initial = watcher.drain(Budget::default());
+            assert_eq!(
+                initial.loss,
+                Some(Loss::WatchSetChanged),
+                "the initial baseline is still pending"
+            );
+            watcher.replace(original.clone())?;
+            assert_eq!(
+                watcher.drain(Budget::default()).generation,
+                initial.generation,
+                "the original watch set is still installed"
+            );
+            watcher.replace([original[0].clone(), added.clone()])?;
+            assert_eq!(
+                watcher.drain(Budget::default()).loss,
+                Some(Loss::WatchSetChanged),
+                "ordinary replacement still requires a fresh baseline"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn invalid_watch_configuration_is_classified_as_validation() -> TestResult {
     for options in [
         Options {
