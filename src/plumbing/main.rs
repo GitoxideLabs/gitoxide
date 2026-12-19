@@ -139,7 +139,7 @@ pub fn main() -> Result<()> {
         Subcommands::Watch(mut command) => {
             let subcommand = command.cmd.take();
             let options = command.into_options()?;
-            if let Some(watch::Subcommand::Status { max_retries, no_pool }) = subcommand {
+            if let Some(watch::Subcommand::Status { no_pool }) = subcommand {
                 let out = std::io::stdout().lock();
                 let color = out.is_terminal() && std::env::var_os("NO_COLOR").is_none();
                 return core::repository::watch::status(
@@ -148,7 +148,6 @@ pub fn main() -> Result<()> {
                         thread_limit,
                         poll_interval: options.poll_interval,
                         retry_interval: options.retry_interval,
-                        max_retries,
                         no_pool,
                     },
                     out,
@@ -379,6 +378,7 @@ pub fn main() -> Result<()> {
             )
         }),
         Subcommands::Status(crate::plumbing::options::status::Platform {
+            monitor,
             ignored,
             skip_ignored_directory_checks,
             untracked,
@@ -389,52 +389,65 @@ pub fn main() -> Result<()> {
             no_write,
             pathspec,
             index_worktree_renames,
-        }) => prepare_and_run("status", auto_verbose, None, move |progress, out, err| {
+        }) => {
             use crate::plumbing::options::status::Submodules;
-            core::repository::status::show(
-                repository(Mode::Lenient)?,
-                pathspec,
-                out,
-                err,
-                progress,
-                core::repository::status::Options {
-                    skip_ignored_directory_checks,
-                    format: match status_format.unwrap_or_default() {
-                        crate::plumbing::options::status::Format::Simplified => {
-                            core::repository::status::Format::Simplified
-                        }
-                        crate::plumbing::options::status::Format::PorcelainV2 => {
-                            core::repository::status::Format::PorcelainV2
-                        }
-                    },
-                    ignored: ignored.map(|ignored| match ignored.unwrap_or_default() {
-                        crate::plumbing::options::status::Ignored::Matching => {
-                            core::repository::status::Ignored::Matching
-                        }
-                        crate::plumbing::options::status::Ignored::Collapsed => {
-                            core::repository::status::Ignored::Collapsed
-                        }
-                    }),
-                    untracked: untracked.map(|mode| match mode.unwrap_or_default() {
-                        crate::plumbing::options::status::Untracked::No => gix::status::UntrackedFiles::None,
-                        crate::plumbing::options::status::Untracked::Normal => gix::status::UntrackedFiles::Collapsed,
-                        crate::plumbing::options::status::Untracked::All => gix::status::UntrackedFiles::Files,
-                    }),
-                    output_format: format,
-                    statistics,
-                    ahead_behind,
-                    thread_limit,
-                    allow_write: !no_write,
-                    index_worktree_renames: index_worktree_renames.map(|percentage| percentage.unwrap_or(0.5)),
-                    submodules: submodules.map(|submodules| match submodules {
-                        Submodules::All => core::repository::status::Submodules::All,
-                        Submodules::RefChange => core::repository::status::Submodules::RefChange,
-                        Submodules::Modifications => core::repository::status::Submodules::Modifications,
-                        Submodules::None => core::repository::status::Submodules::None,
-                    }),
+            let options = core::repository::status::Options {
+                skip_ignored_directory_checks,
+                format: match status_format.unwrap_or_default() {
+                    crate::plumbing::options::status::Format::Simplified => {
+                        core::repository::status::Format::Simplified
+                    }
+                    crate::plumbing::options::status::Format::PorcelainV2 => {
+                        core::repository::status::Format::PorcelainV2
+                    }
                 },
-            )
-        }),
+                ignored: ignored.map(|ignored| match ignored.unwrap_or_default() {
+                    crate::plumbing::options::status::Ignored::Matching => core::repository::status::Ignored::Matching,
+                    crate::plumbing::options::status::Ignored::Collapsed => {
+                        core::repository::status::Ignored::Collapsed
+                    }
+                }),
+                untracked: untracked.map(|mode| match mode.unwrap_or_default() {
+                    crate::plumbing::options::status::Untracked::No => gix::status::UntrackedFiles::None,
+                    crate::plumbing::options::status::Untracked::Normal => gix::status::UntrackedFiles::Collapsed,
+                    crate::plumbing::options::status::Untracked::All => gix::status::UntrackedFiles::Files,
+                }),
+                output_format: format,
+                statistics,
+                ahead_behind,
+                thread_limit,
+                allow_write: !no_write,
+                index_worktree_renames: index_worktree_renames.map(|percentage| percentage.unwrap_or(0.5)),
+                submodules: submodules.map(|submodules| match submodules {
+                    Submodules::All => core::repository::status::Submodules::All,
+                    Submodules::RefChange => core::repository::status::Submodules::RefChange,
+                    Submodules::Modifications => core::repository::status::Submodules::Modifications,
+                    Submodules::None => core::repository::status::Submodules::None,
+                }),
+            };
+            if monitor {
+                let out = std::io::stdout();
+                let interactive = out.is_terminal() && std::env::var_os("TERM").is_none_or(|term| term != "dumb");
+                core::repository::status::monitor(
+                    || repository(Mode::Lenient),
+                    out.lock(),
+                    std::io::stderr().lock(),
+                    options,
+                    || {
+                        interactive.then(|| {
+                            terminal_size::terminal_size().map_or((80, 24), |(width, height)| {
+                                (usize::from(width.0), usize::from(height.0))
+                            })
+                        })
+                    },
+                    should_interrupt,
+                )
+            } else {
+                prepare_and_run("status", auto_verbose, None, move |progress, out, err| {
+                    core::repository::status::show(repository(Mode::Lenient)?, pathspec, out, err, progress, options)
+                })
+            }
+        }
         Subcommands::Dirwalk(args) => prepare_and_run("dirwalk", auto_verbose, None, move |_progress, out, err| {
             let repo = repository(Mode::Lenient)?;
             let options = args.walk_options(repo.dirwalk_options()?, format);
@@ -1494,6 +1507,20 @@ mod tests {
     fn notification_and_monitor_arguments_are_available() -> gix::error::TestResult {
         use clap::Parser;
 
+        for flag in ["--monitor", "--watch"] {
+            let args =
+                Args::try_parse_from(["gix", "status", flag, "--untracked=all", "--ahead-behind", "--no-write"])?;
+            assert!(
+                matches!(args.cmd, Subcommands::Status(options) if options.monitor),
+                "{flag} enables status monitoring"
+            );
+            for conflict in ["path", "--ignored", "--skip-ignored-directory-checks", "--statistics"] {
+                assert!(
+                    Args::try_parse_from(["gix", "status", flag, conflict]).is_err(),
+                    "{flag} conflicts with {conflict}"
+                );
+            }
+        }
         for arguments in [
             vec!["gix", "notify"],
             vec!["gix", "watch", "--worktree-coverage", "exclude-ignored-files"],
@@ -1532,6 +1559,7 @@ mod tests {
             vec!["gix", "notify", "--batch-events", "0"],
             vec!["gix", "notify", "--batch-bytes", "0"],
             vec!["gix", "watch", "--all-worktrees", "--no-metadata"],
+            vec!["gix", "watch", "--worktree-coverage", "ignore-aware"],
             vec!["gix", "watch", "--retry-ms", "0"],
             vec!["gix", "watch", "--poll-ms", "0"],
             vec!["gix", "watch", "--no-pool"],
@@ -1574,6 +1602,11 @@ mod tests {
             panic!("watch arguments select the repository monitor")
         };
         let options = platform.into_options()?;
+        assert_eq!(
+            options.worktree_coverage,
+            Some(gix::notify::WorktreeCoverage::ExcludeIgnoredFiles),
+            "watch filters ignored, untracked files by default"
+        );
         assert_eq!(
             options.worktree_filter,
             Some(vec!["repo/.git/worktrees/one".into(), "repo/.git/worktrees/two".into()]),
@@ -1627,39 +1660,18 @@ mod tests {
         };
         use watch::Subcommand::Status;
         assert!(
-            matches!(
-                platform.cmd,
-                Some(Status {
-                    max_retries: 3,
-                    no_pool: false,
-                })
-            ),
-            "status bounds retries and uses the watch pool by default"
+            matches!(platform.cmd, Some(Status { no_pool: false })),
+            "status uses the watch pool by default"
         );
         assert_eq!(platform.poll_ms, 250, "the default idle wait stays at 250 ms");
-        let Subcommands::Watch(custom) = Args::try_parse_from([
-            "gix",
-            "watch",
-            "status",
-            "--max-retries",
-            "0",
-            "--retry-ms",
-            "20",
-            "--no-pool",
-        ])?
-        .cmd
+        let Subcommands::Watch(custom) =
+            Args::try_parse_from(["gix", "watch", "status", "--retry-ms", "20", "--no-pool"])?.cmd
         else {
             panic!("status accepts retry options and independent watchers")
         };
         assert!(
-            matches!(
-                custom.cmd,
-                Some(Status {
-                    max_retries: 0,
-                    no_pool: true,
-                })
-            ),
-            "status can disable retries and use independent watchers"
+            matches!(custom.cmd, Some(Status { no_pool: true })),
+            "status can use independent watchers"
         );
         assert_eq!(custom.retry_ms, 20);
         for args in [
