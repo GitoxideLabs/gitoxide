@@ -177,6 +177,17 @@ fn batched_subscriptions_install_one_union_and_keep_independent_baselines() -> T
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(!watchers[1].is_ready(), "the second subscription is independent");
+    let removals = pool.defer_removals();
+    drop(watchers.pop());
+    {
+        let _nested = pool.defer_removals();
+        drop(watchers);
+    }
+    assert!(!existing.is_ready(), "the outer batch still retains physical coverage");
+    drop(removals);
+    let removed = existing.drain(Budget::default());
+    assert_eq!(removed.loss, Some(Loss::Rescan));
+    assert_eq!(removed.generation, batch.generation + 1, "one physical removal");
     Ok(())
 }
 

@@ -29,9 +29,29 @@ pub struct WatchPool {
 
 #[derive(Clone)]
 struct Registrations {
-    watcher: OwnShared<Mutable<Watcher>>,
+    physical: OwnShared<Mutable<Physical>>,
     subscribers: Subscribers,
     files_only: bool,
+}
+
+struct Physical {
+    watcher: Watcher,
+    removal_batches: usize,
+    pending_removals: bool,
+}
+
+struct RemovalBatch<'a>(&'a WatchPool);
+
+impl Drop for RemovalBatch<'_> {
+    fn drop(&mut self) {
+        for registrations in self.0.registrations() {
+            let mut physical = lock(&registrations.physical);
+            physical.removal_batches -= 1;
+            if physical.removal_batches == 0 && physical.pending_removals {
+                registrations.refresh(&mut physical);
+            }
+        }
+    }
 }
 
 impl fmt::Debug for WatchPool {
@@ -72,6 +92,28 @@ impl WatchPool {
     /// inspect readiness but must not change watch registrations.
     pub fn watcher(&self) -> Watcher {
         self.directories.subscribe(self.options)
+    }
+
+    /// Batch the physical removal of subscriptions, for example while dropping many watcher owners.
+    ///
+    /// Dropped watchers stop receiving events immediately. The pool updates physical coverage
+    /// when the last guard is dropped, or earlier if a registration replaces the watch set.
+    /// This applies to all clones and threads sharing this pool. Keep the guard short-lived.
+    #[must_use]
+    pub fn defer_removals(&self) -> impl Drop + '_ {
+        for registrations in self.registrations() {
+            lock(&registrations.physical).removal_batches += 1;
+        }
+        RemovalBatch(self)
+    }
+
+    fn registrations(&self) -> impl Iterator<Item = &Registrations> {
+        [
+            &self.directories,
+            #[cfg(target_os = "macos")]
+            &self.files,
+        ]
+        .into_iter()
     }
 
     /// Create one subscriber per watch set, in input order, installing their union in one update.
@@ -123,7 +165,11 @@ impl Registrations {
             }
         });
         Self {
-            watcher: OwnShared::new(Mutable::new(watcher)),
+            physical: OwnShared::new(Mutable::new(Physical {
+                watcher,
+                removal_batches: 0,
+                pending_removals: false,
+            })),
             subscribers,
             files_only,
         }
@@ -150,6 +196,19 @@ impl Registrations {
             }
         }
         union
+    }
+
+    fn refresh(&self, physical: &mut Physical) {
+        physical.pending_removals = false;
+        if let Err(error) = self.replace_union(&mut physical.watcher) {
+            let queues: Vec<_> = lock(&self.subscribers)
+                .values()
+                .map(|subscriber| subscriber.state.clone())
+                .collect();
+            for queue in queues {
+                report_loss(&queue, &error);
+            }
+        }
     }
 
     fn replace_union(&self, watcher: &mut Watcher) -> Result {
@@ -224,7 +283,7 @@ impl Subscription {
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn try_add_subtrees(&mut self, additions: &[Watch]) -> bool {
-        let mut watcher = lock(&self.pool.watcher);
+        let watcher = &mut lock(&self.pool.physical).watcher;
         // The watcher lock serializes registration changes. Leave routing unlocked while the
         // native worker finishes any pending publication. The new baseline follows this call.
         let subscribers = lock(&self.pool.subscribers);
@@ -246,7 +305,7 @@ impl Subscription {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn try_remove_subtree(&mut self, path: &Path) -> bool {
-        let mut watcher = lock(&self.pool.watcher);
+        let watcher = &mut lock(&self.pool.physical).watcher;
         let key = self.key();
         let subscribers = lock(&self.pool.subscribers);
         if !subscribers
@@ -284,7 +343,7 @@ impl Subscription {
 
     #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn try_remove_subtree(&mut self, path: &Path) -> bool {
-        let mut watcher = lock(&self.pool.watcher);
+        let watcher = &mut lock(&self.pool.physical).watcher;
         let subscribers = lock(&self.pool.subscribers);
         let key = self.key();
         // A recursive ancestor already subsumes every watch being removed. Otherwise the
@@ -352,7 +411,7 @@ impl Registrations {
     }
 
     fn replace<'a>(&self, updates: impl IntoIterator<Item = (&'a Queue, BTreeMap<PathBuf, bool>)>) -> Result {
-        let mut watcher = lock(&self.watcher);
+        let mut physical = lock(&self.physical);
         let mut previous = Vec::new();
         {
             let mut subscribers = lock(&self.subscribers);
@@ -376,7 +435,10 @@ impl Registrations {
                 previous.push((key, old));
             }
         }
-        let replacement = self.replace_union(&mut watcher);
+        let replacement = self.replace_union(&mut physical.watcher);
+        if replacement.is_ok() {
+            physical.pending_removals = false;
+        }
         if !previous.is_empty() {
             {
                 let mut subscribers = lock(&self.subscribers);
@@ -391,16 +453,8 @@ impl Registrations {
                     }
                 }
             }
-            if replacement.is_err()
-                && let Err(recovery_error) = self.replace_union(&mut watcher)
-            {
-                let queues: Vec<_> = lock(&self.subscribers)
-                    .values()
-                    .map(|subscriber| subscriber.state.clone())
-                    .collect();
-                for queue in queues {
-                    report_loss(&queue, &recovery_error);
-                }
+            if replacement.is_err() {
+                self.refresh(&mut physical);
             }
         }
         replacement
@@ -409,16 +463,12 @@ impl Registrations {
 
 impl Drop for Subscription {
     fn drop(&mut self) {
-        let mut watcher = lock(&self.pool.watcher);
-        if lock(&self.pool.subscribers).remove(&self.key()).is_some()
-            && let Err(error) = self.pool.replace_union(&mut watcher)
-        {
-            let queues: Vec<_> = lock(&self.pool.subscribers)
-                .values()
-                .map(|subscriber| subscriber.state.clone())
-                .collect();
-            for queue in queues {
-                report_loss(&queue, &error);
+        let mut physical = lock(&self.pool.physical);
+        if lock(&self.pool.subscribers).remove(&self.key()).is_some() {
+            if physical.removal_batches == 0 {
+                self.pool.refresh(&mut physical);
+            } else {
+                physical.pending_removals = true;
             }
         }
     }
