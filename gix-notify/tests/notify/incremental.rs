@@ -6,7 +6,7 @@ use std::{
 
 fn queued_event(watcher: &mut Watcher, _root: &Path) -> gix_error::TestResult {
     let deadline = Instant::now() + Duration::from_secs(5);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     watcher.synchronize_at(_root, deadline)?;
     while !watcher.is_ready() {
         assert!(
@@ -25,7 +25,7 @@ fn delivered(
     generation: u64,
 ) -> gix_error::TestResult<Vec<PathBuf>> {
     let deadline = Instant::now() + Duration::from_secs(5);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     assert_eq!(
         watcher.synchronize_at(_root, deadline)?.generation,
         generation,
@@ -57,9 +57,9 @@ fn changing_nested_watches_preserves_queued_events_and_the_generation() -> gix_e
     let mut watcher = Watcher::new(Options::default())?;
     #[cfg(windows)]
     let alias = root.join("CHILD");
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let alias = root.join("alias");
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     std::os::unix::fs::symlink(&child, &alias)?;
     watcher.replace([&root, &child, &alias].map(|path| Watch {
         path: path.clone(),
@@ -126,7 +126,7 @@ fn changing_nested_watches_preserves_queued_events_and_the_generation() -> gix_e
     );
     let rejected = deep.join("rejected");
     std::fs::write(&rejected, "no partial registration")?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     watcher.synchronize_at(&root, Instant::now() + Duration::from_secs(5))?;
     assert!(
         watcher.try_add_subtrees(&[recursive(&child)]),

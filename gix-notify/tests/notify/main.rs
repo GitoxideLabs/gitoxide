@@ -1,6 +1,6 @@
 #[cfg(feature = "async")]
 mod asynchronous;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod incremental;
 #[cfg(target_os = "ios")]
 mod ios;

@@ -41,7 +41,9 @@
 //!   beneath retained directory roots updates the stream's filter in place, even when the
 //!   parent subscribes only to direct children.
 //! - **Linux (inotify):** share one instance and avoid walking and registering overlapping directory
-//!   trees twice. This saves entries against the per-user inotify watch limit.
+//!   trees twice. This saves entries against the per-user inotify watch limit. Incremental
+//!   updates retain watches still needed by another subscriber, including narrower registrations
+//!   previously covered by a recursive subscription.
 //! - **Windows (`ReadDirectoryChangesW`):** share one completion port and worker. Avoid duplicate
 //!   directory handles and 64 KiB read buffers, even when subscribers watch different files in the
 //!   same directory.
@@ -98,9 +100,14 @@
 //! A coalesced FSEvents subtree only invalidates coverage when it can intersect a logical watch.
 //! Stream-wide drops and ambiguous loss still require a new baseline.
 //!
-//! Linux installs one watch per directory without following descendant symlinks. Directory moves,
-//! removals, and native queue overflow can require re-registering the desired watches before a new
-//! baseline scan. Like inotify itself, notifications and fences cannot cover memory-mapped writes
+//! Linux installs one watch per directory without following descendant symlinks. When a watched
+//! parent reports a directory move or removal, reconcile the reported subtree, including both
+//! reported rename endpoints. Moving a watched directory without an earlier watch on its
+//! parent requires re-registration. Recursive registrations discover incoming descendants automatically.
+//! For explicit shallow registrations use [`Watcher::try_add_subtrees()`] and [`Watcher::try_remove_subtree()`]
+//! to maintain the inventory. Missing nested directories remain observable through a continuous chain
+//! of watched parents. Losing a root, an ambiguous descriptor or native queue overflow requires
+//! re-registration and a new baseline. Like inotify itself, notifications and fences cannot cover memory-mapped writes
 //! or changes made through unobserved hard links or directly to an overlay's underlying layers.
 //!
 //! Windows retains a 64 KiB read buffer per native directory registration, in addition to the
@@ -459,15 +466,15 @@ impl Watcher {
     /// On success, scan the added subtrees **after** this call to establish their baseline. No
     /// [`Loss::WatchSetChanged`] is queued. Existing events and loss reports still need processing.
     /// Returns `false` without changing coverage if ordinary [replacement](Self::replace) is needed.
-    /// Supported beneath retained native roots on macOS and Windows, including for [`WatchPool`] subscribers.
+    /// Supported beneath retained native roots on Linux, macOS and Windows, including for [`WatchPool`] subscribers.
     #[must_use]
     pub fn try_add_subtrees(&mut self, additions: &[Watch]) -> bool {
-        #[cfg(not(any(target_os = "macos", windows)))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             let _ = additions;
             false
         }
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             if additions.iter().any(|watch| {
                 !watch.path.is_dir()
@@ -514,7 +521,7 @@ impl Watcher {
         true
     }
 
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn extend_paths<'a>(
         paths: &mut std::collections::BTreeMap<PathBuf, bool>,
         watches: impl Iterator<Item = &'a Watch>,
@@ -527,16 +534,16 @@ impl Watcher {
     /// Try to remove the watch at `path` and its descendants while preserving other coverage, generation and queue.
     ///
     /// Returns `false` without changing coverage if the path is unknown or ordinary [replacement](Self::replace)
-    /// is needed. Supported beneath retained native roots on macOS and Windows, including shallow parents.
+    /// is needed. Supported beneath retained native roots on Linux, macOS and Windows, including shallow parents.
     /// Other [`WatchPool`] subscribers keep their coverage. Events already in flight for removed paths may still arrive.
     #[must_use]
     pub fn try_remove_subtree(&mut self, path: &Path) -> bool {
-        #[cfg(not(any(target_os = "macos", windows)))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             let _ = path;
             false
         }
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             if let Some(subscription) = self.subscription.as_mut() {
                 return subscription.try_remove_subtree(path);
@@ -555,8 +562,12 @@ impl Watcher {
                     &[],
                 )
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
+                #[cfg(target_os = "linux")]
+                if !self.polled.is_empty() {
+                    return false;
+                }
                 if lock(&self.state).needs_restart {
                     return false;
                 }

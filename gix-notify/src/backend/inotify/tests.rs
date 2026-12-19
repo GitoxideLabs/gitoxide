@@ -183,6 +183,59 @@ fn fences_include_paths_after_the_marker_and_reject_old_markers() -> TestResult 
 }
 
 #[test]
+fn move_self_after_installing_an_incoming_watch_preserves_coverage() -> TestResult {
+    let (directory, mut stream, state) = setup()?;
+    let child = directory.path().canonicalize()?.join("child");
+    let outside = tempfile::tempdir()?;
+    std::fs::create_dir(outside.path().join("source"))?;
+    std::fs::rename(outside.path().join("source"), &child)?;
+    stream.read_batch(None)?;
+
+    // The parent can report MOVED_TO before the kernel emits MOVE_SELF.
+    // Model a watch installed in that window by delivering the trailing
+    // notification to the new descriptor.
+    let move_self = inotify::Event {
+        wd: stream.paths[&child].clone(),
+        ..event(&stream, None, EventMask::MOVE_SELF)
+    };
+    stream.publish_batch([move_self], None);
+    let changed = child.join("changed");
+    std::fs::write(&changed, "after the move")?;
+    stream.read_batch(None)?;
+    let batch = lock(&state).drain(Budget::default());
+    assert_eq!(batch.loss, None, "the parent already observed the move");
+    assert!(
+        batch.events.iter().any(|event| event.paths.contains(&changed)),
+        "the new descriptor delivers subsequent writes"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_parent_installed_after_a_move_cannot_account_for_it() -> TestResult {
+    let (directory, mut stream, state) = setup()?;
+    let root = directory.path().canonicalize()?;
+    let parent = root.join("parent");
+    let child = parent.join("child");
+    std::fs::create_dir_all(&child)?;
+    let shallow = |path| Watch { path, recursive: false };
+    stream = Stream::new(&[shallow(root), shallow(child.clone())], stream.sender.clone())?;
+
+    std::fs::rename(&child, parent.join("moved"))?;
+    assert!(
+        stream.update(None, &[shallow(parent)]),
+        "the outer watch permits adding the parent without replacing the stream"
+    );
+    stream.read_batch(None)?;
+    assert_eq!(
+        lock(&state).drain(Budget::default()).loss,
+        Some(Loss::Rescan),
+        "the new parent watch cannot have seen the queued move"
+    );
+    Ok(())
+}
+
+#[test]
 fn unknown_descriptors_and_removed_watches_invalidate_coverage() -> TestResult {
     for unknown in [false, true] {
         let (directory, mut stream, state) = setup()?;
@@ -215,5 +268,77 @@ fn unknown_descriptors_and_removed_watches_invalidate_coverage() -> TestResult {
             "loss stays latched until native watches are rebuilt"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn a_failed_expansion_rolls_back_even_after_installation_started() -> TestResult {
+    let (directory, mut stream, state) = setup()?;
+    let root = directory.path().canonicalize()?;
+    let child = root.join("child");
+    std::fs::create_dir(&child)?;
+    let shallow = |path: PathBuf| Watch { path, recursive: false };
+    stream = Stream::new(&[shallow(root.clone())], stream.sender.clone())?;
+    let original = stream.paths.clone();
+    assert!(
+        !stream.update(None, &[shallow(child.clone()), shallow(root.join("vanished"))]),
+        "an entry disappeared after the caller validated it"
+    );
+    assert_eq!(
+        stream.paths, original,
+        "the unsuccessful expansion left no native mapping"
+    );
+    assert_eq!(stream.roots, stream.logical, "both filters were rolled back");
+    assert!(
+        stream.update(None, &[shallow(child.clone())]),
+        "the subtree can be retried"
+    );
+    let retired = stream.paths[&child].clone();
+    assert!(stream.update(Some(&child), &[]), "the nested watch can be removed");
+    assert!(
+        stream.update(None, &[shallow(child)]),
+        "reinstall before draining the native queue"
+    );
+    let stale = |name, mask| inotify::Event {
+        wd: retired.clone(),
+        mask,
+        cookie: 0,
+        name,
+    };
+    stream.publish_batch(
+        [
+            stale(None, EventMask::IGNORED),
+            stale(Some(OsStr::new("stale")), EventMask::MODIFY),
+            event(&stream, Some("sibling"), EventMask::MODIFY),
+        ],
+        None,
+    );
+    let batch = lock(&state).drain(Budget::default());
+    assert_eq!(batch.generation, 0, "retirement does not break continuity");
+    assert_eq!(batch.events.len(), 1, "even a write racing IN_IGNORED is discarded");
+    assert_eq!(
+        batch.events[0].paths,
+        [root.join("sibling")],
+        "retained events still route"
+    );
+    Ok(())
+}
+
+#[test]
+fn descriptor_reuse_requires_a_new_stream() -> TestResult {
+    let (directory, mut stream, state) = setup()?;
+    let child = directory.path().join("child");
+    std::fs::create_dir(&child)?;
+    // Simulate wraparound by making the next ID one that was previously allocated.
+    stream.last_descriptor = i32::MAX;
+    assert!(
+        stream.add_tree(&child, false).is_err(),
+        "reuse must not assign a stale event a new path"
+    );
+    assert_eq!(
+        lock(&state).drain(Budget::default()).loss,
+        Some(Loss::Rescan),
+        "ambiguity latches coverage loss"
+    );
     Ok(())
 }

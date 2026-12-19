@@ -17,7 +17,8 @@ type Subscribers = OwnShared<Mutable<BTreeMap<usize, Subscriber>>>;
 /// Subscribe with [`Self::watcher()`] and give each subscriber its own watch set. The pool
 /// installs the union, coalescing duplicate roots and paths already covered by a recursive
 /// root. Each subscriber has its own bounded event queue and receives raw events relevant
-/// to its paths. Replacing the native watch set reports [`Loss::Rescan`] to other subscribers.
+/// to its paths. Replacing physical coverage can report [`Loss::Rescan`] to other subscribers.
+/// Successful incremental subtree updates preserve every subscriber's queue.
 #[derive(Clone)]
 pub struct WatchPool {
     options: Options,
@@ -221,26 +222,63 @@ impl Subscription {
         OwnShared::as_ptr(&self.state) as usize
     }
 
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn try_add_subtrees(&mut self, additions: &[Watch]) -> bool {
         let mut watcher = lock(&self.pool.watcher);
-        // The watcher lock serializes registration changes. The Windows worker must still be
-        // able to route already queued events while installing reads. The caller establishes
-        // the baseline for new paths only after routing is updated.
+        // The watcher lock serializes registration changes. Leave routing unlocked while the
+        // native worker finishes any pending publication. The new baseline follows this call.
         let subscribers = lock(&self.pool.subscribers);
         if !subscribers.contains_key(&self.key()) {
             return false;
         }
-        #[cfg(windows)]
+        #[cfg(any(target_os = "linux", windows))]
         drop(subscribers);
         if !watcher.try_expand_filter(additions) {
             return false;
         }
-        #[cfg(windows)]
+        #[cfg(any(target_os = "linux", windows))]
         let subscribers = lock(&self.pool.subscribers);
         let mut subscribers = subscribers;
         let subscriber = subscribers.get_mut(&self.key()).expect("registration is locked");
         Watcher::extend_paths(&mut subscriber.paths, additions.iter());
+        true
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn try_remove_subtree(&mut self, path: &Path) -> bool {
+        let mut watcher = lock(&self.pool.watcher);
+        let key = self.key();
+        let subscribers = lock(&self.pool.subscribers);
+        if !subscribers
+            .get(&key)
+            .is_some_and(|subscriber| subscriber.paths.contains_key(path))
+            || lock(&watcher.state).needs_restart
+        {
+            return false;
+        }
+        // Only registrations beneath this prefix can be exposed by its removal.
+        let retained = (!watcher.covered_recursively(path)).then(|| {
+            let mut retained = BTreeMap::new();
+            for (_, other) in subscribers.iter().filter(|(owner, _)| **owner != key) {
+                for (child, &recursive) in other
+                    .paths
+                    .range(path.to_owned()..)
+                    .take_while(|(child, _)| child.starts_with(path))
+                {
+                    *retained.entry(child.clone()).or_default() |= recursive;
+                }
+            }
+            retained
+        });
+        drop(subscribers);
+        if let Some(retained) = retained
+            && !watcher.try_update_subtrees(Some(path), &retained)
+        {
+            return false;
+        }
+        let mut subscribers = lock(&self.pool.subscribers);
+        let subscriber = subscribers.get_mut(&key).expect("registration is locked");
+        subscriber.paths.retain(|watch, _| !watch.starts_with(path));
         true
     }
 

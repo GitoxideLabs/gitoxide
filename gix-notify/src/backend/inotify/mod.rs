@@ -18,11 +18,13 @@ use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
 use crate::{Event, EventKind, Fence, Loss, PathKind, SynchronizeError, Watch, queue};
 
 pub(super) mod mounts;
+mod topology;
 
 type Reply<T> = SyncSender<std::result::Result<T, SynchronizeError>>;
 
 enum Command {
     Replace(Vec<Watch>, SyncSender<Result>),
+    Update(Option<PathBuf>, Vec<Watch>, SyncSender<bool>),
     VerifyCoverage {
         generation: u64,
         deadline: Instant,
@@ -107,6 +109,20 @@ impl Backend {
             .or_raise(|| conflict("inotify stopped while replacing watches"))?
     }
 
+    pub(crate) fn remove_subtree(&self, _current: &[Watch], path: &Path) -> bool {
+        self.update(Some(path), &[])
+    }
+
+    fn update(&self, remove: Option<&Path>, additions: &[Watch]) -> bool {
+        let (reply, receive) = mpsc::sync_channel(1);
+        let command = Command::Update(remove.map(Path::to_owned), additions.to_vec(), reply);
+        self.commands
+            .as_ref()
+            .is_some_and(|commands| commands.send(command).is_ok())
+            && self.wake().is_ok()
+            && receive.recv() == Ok(true)
+    }
+
     fn request<T>(
         &self,
         deadline: Instant,
@@ -183,11 +199,16 @@ struct Stream {
     roots: BTreeMap<PathBuf, bool>,
     mounts: mounts::Snapshot,
     sender: OwnShared<queue::Sender>,
+    // This worker is the sole allocator. Require consecutive IDs so gaps in the
+    // live map unambiguously identify watches we retired, even after IN_IGNORED.
+    last_descriptor: i32,
+    canonical: bool,
     failed: bool,
 }
 
 impl Stream {
     fn new(watches: &[Watch], sender: OwnShared<queue::Sender>) -> Result<Self> {
+        let mut canonical = true;
         let mut logical = BTreeMap::new();
         let mut roots = BTreeMap::new();
         for watch in watches {
@@ -197,6 +218,7 @@ impl Stream {
                 .or_raise(|| message!("could not resolve watched path {}", watch.path.display()))?;
             let metadata =
                 std::fs::metadata(&path).or_raise(|| message!("could not inspect watched path {}", path.display()))?;
+            canonical &= metadata.is_dir() && path == watch.path;
             let recursive = metadata.is_dir() && watch.recursive;
             let directory = if metadata.is_dir() {
                 path.clone()
@@ -223,6 +245,8 @@ impl Stream {
             roots,
             mounts,
             sender,
+            canonical,
+            last_descriptor: 0,
             failed: false,
         };
         for (path, recursive) in out.roots.clone() {
@@ -248,6 +272,9 @@ impl Stream {
                             return Ok(());
                         }
                     }
+                }
+                Ok(Command::Update(remove, paths, reply)) => {
+                    let _ = reply.send(self.update(remove.as_deref(), &paths));
                 }
                 Ok(Command::VerifyCoverage {
                     generation,
@@ -298,59 +325,97 @@ impl Stream {
     }
 
     fn add_tree(&mut self, path: &Path, recursive: bool) -> Result {
+        self.install_tree(path, recursive, None, false)
+    }
+
+    fn install_tree(
+        &mut self,
+        path: &Path,
+        recursive: bool,
+        mut added: Option<&mut Vec<PathBuf>>,
+        live: bool,
+    ) -> Result {
         let mut pending = vec![path.to_owned()];
         while let Some(path) = pending.pop() {
-            if !self.paths.contains_key(&path) {
-                let before = identity(&path)?;
-                let descriptor = self
-                    .native
-                    .watches()
-                    .add(
-                        &path,
-                        WatchMask::CREATE
-                            | WatchMask::DELETE
-                            | WatchMask::MODIFY
-                            | WatchMask::ATTRIB
-                            | WatchMask::CLOSE_WRITE
-                            | WatchMask::MOVED_FROM
-                            | WatchMask::MOVED_TO
-                            | WatchMask::DELETE_SELF
-                            | WatchMask::MOVE_SELF
-                            | WatchMask::ONLYDIR
-                            | WatchMask::DONT_FOLLOW,
-                    )
-                    .or_raise(|| message!("could not install inotify watch for {}", path.display()))?;
-                if self.directories.contains_key(&descriptor) {
-                    return Err(
-                        message!("inotify directory aliases are not supported: {}", path.display()).unsupported_error(),
-                    );
-                }
-                if identity(&path)? != before {
-                    return Err(
-                        message!("directory changed while installing inotify watch: {}", path.display())
-                            .conflict_error(),
-                    );
-                }
-                self.paths.insert(path.clone(), descriptor.clone());
-                self.directories.insert(
-                    descriptor,
-                    Directory {
-                        path: path.clone(),
-                        identity: before,
-                    },
-                );
+            let result = self.install_directory(&path, added.as_deref_mut());
+            // During event delivery the parent was already watched. A vanished entry
+            // has its own queued invalidation. Keep installing the remaining siblings.
+            if live && result.as_ref().is_err_and(gix_error::Error::is_not_found) {
+                continue;
             }
+            result?;
             if recursive {
-                // Watch before enumeration: a newly created child is either enumerated here or
-                // queued on its already-watched parent. Never follow descendant symlinks.
-                for entry in std::fs::read_dir(&path)
-                    .or_raise(|| message!("could not enumerate watched directory {}", path.display()))?
-                {
+                // Watch before enumeration: a new child is either enumerated here or
+                // queued on its parent. Never follow descendant symlinks.
+                let entries = match std::fs::read_dir(&path) {
+                    Err(err) if live && err.kind() == io::ErrorKind::NotFound => continue,
+                    result => {
+                        result.or_raise(|| message!("could not enumerate watched directory {}", path.display()))?
+                    }
+                };
+                for entry in entries {
                     let entry = entry.or_raise(|| message!("could not read watched directory {}", path.display()))?;
                     if entry.file_type().or_error()?.is_dir() {
                         pending.push(entry.path());
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn install_directory(&mut self, path: &Path, added: Option<&mut Vec<PathBuf>>) -> Result {
+        if let Some(descriptor) = self.paths.get(path) {
+            if identity(path)? != self.directories[descriptor].identity {
+                return Err(message!("inotify directory identity changed: {}", path.display()).conflict_error());
+            }
+        } else {
+            let before = identity(path)?;
+            let descriptor = self
+                .native
+                .watches()
+                .add(
+                    path,
+                    WatchMask::CREATE
+                        | WatchMask::DELETE
+                        | WatchMask::MODIFY
+                        | WatchMask::ATTRIB
+                        | WatchMask::CLOSE_WRITE
+                        | WatchMask::MOVED_FROM
+                        | WatchMask::MOVED_TO
+                        | WatchMask::DELETE_SELF
+                        | WatchMask::MOVE_SELF
+                        | WatchMask::ONLYDIR
+                        | WatchMask::DONT_FOLLOW,
+                )
+                .or_raise(|| message!("could not install inotify watch for {}", path.display()))?;
+            if self.directories.contains_key(&descriptor) {
+                return Err(
+                    message!("inotify directory aliases are not supported: {}", path.display()).unsupported_error(),
+                );
+            }
+            let id = descriptor.get_watch_descriptor_id();
+            if self.last_descriptor.checked_add(1) != Some(id) {
+                // Never reuse a number while older notifications might still be queued.
+                self.coverage_lost(conflict("inotify watch descriptor sequence changed").raise());
+                return Err(conflict("ambiguous inotify descriptor").raise());
+            }
+            self.last_descriptor = id;
+            self.paths.insert(path.to_owned(), descriptor.clone());
+            self.directories.insert(
+                descriptor,
+                Directory {
+                    path: path.to_owned(),
+                    identity: before,
+                },
+            );
+            if let Some(added) = added {
+                added.push(path.to_owned());
+            }
+            if identity(path)? != before {
+                return Err(
+                    message!("directory changed while installing inotify watch: {}", path.display()).conflict_error(),
+                );
             }
         }
         Ok(())
@@ -401,6 +466,10 @@ impl Stream {
                 continue;
             }
             let Some(directory) = self.directories.get(&event.wd) else {
+                // A concurrent write on the old inode can arrive even after IN_IGNORED.
+                if (1..=self.last_descriptor).contains(&event.wd.get_watch_descriptor_id()) {
+                    continue;
+                }
                 error = Some(conflict("inotify reported an unknown watch descriptor").raise());
                 continue;
             };
@@ -408,30 +477,13 @@ impl Stream {
                 .name
                 .map_or_else(|| directory.path.clone(), |name| directory.path.join(name));
             let directory_event = event.name.is_none() || event.mask.contains(EventMask::ISDIR);
-            if event
-                .mask
-                .intersects(EventMask::DELETE_SELF | EventMask::MOVE_SELF | EventMask::UNMOUNT | EventMask::IGNORED)
-                || (directory_event
-                    && event.mask.intersects(EventMask::MOVED_FROM | EventMask::DELETE)
-                    && self.paths.contains_key(&path))
-            {
-                error = Some(
-                    message!(
-                        "inotify directory coverage changed at {}; reinstall watches",
-                        path.display()
-                    )
-                    .conflict_error(),
-                );
-            }
             if Some(path.as_path()) == marker {
                 marker_seen = true;
                 continue;
             }
             if directory_event
-                && event.mask.intersects(EventMask::CREATE | EventMask::MOVED_TO)
-                && self.recursive(&path)
                 && error.is_none()
-                && let Err(failure) = self.add_tree(&path, true)
+                && let Err(failure) = self.observe_directory(&path, event.mask)
             {
                 error = Some(failure);
             }
@@ -457,6 +509,9 @@ impl Stream {
 
     fn verify(&self) -> Result {
         for root in self.roots.keys() {
+            if self.observes_absence(root) {
+                continue;
+            }
             let directory = self
                 .paths
                 .get(root)
@@ -466,6 +521,10 @@ impl Stream {
                 return Err(message!("inotify root identity changed: {}", root.display()).conflict_error());
             }
         }
+        self.verify_mounts()
+    }
+
+    fn verify_mounts(&self) -> Result {
         if mounts::snapshot(&self.roots)? != self.mounts {
             return Err(conflict("mounts changed within inotify coverage; reinstall watches").raise());
         }
@@ -503,7 +562,9 @@ impl Stream {
         if !self.mounts.supported {
             return Err(SynchronizeError::Unsupported);
         }
-        self.verify().map_err(|error| self.coverage_lost(error))?;
+        self.verify_mounts().map_err(|error| self.coverage_lost(error))?;
+        // The marker drains pending parent events that can legitimately change nested
+        // registrations. Verify the entire set after delivery, and the anchor on both sides.
         let directory = directory
             .canonicalize()
             .or_raise(|| message("could not resolve inotify marker directory"))
