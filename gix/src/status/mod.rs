@@ -82,6 +82,8 @@ impl Repository {
     ///
     /// Trusted `core.fsmonitor` hook commands accelerate tracked-file checks using protocol 1 or 2.
     /// Setting it to `true` queries Git's built-in daemon and starts it on demand when supported.
+    /// Setting `core.fsmonitor=false` bypasses queries and saved validity information. Unlike Git,
+    /// an unrelated index write retains the token and marks every entry for rechecking.
     /// Set `gitoxide.fsmonitor.allowExternalCommands=false` to limit status to running daemons.
     /// Compatible whole-worktree walks reuse Git's existing untracked cache after validating worktree identity
     /// and ignore rules. Without a usable filesystem monitor checkpoint, status checks directory metadata.
