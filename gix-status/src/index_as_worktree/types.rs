@@ -18,7 +18,8 @@ pub struct Options {
     /// Use the internal lazy worktree metadata cache.
     ///
     /// Misses fall through to a live `lstat`, so this only affects performance.
-    /// Effective only on Windows.
+    /// Windows caches directory listings for tracked files. On macOS, a scan
+    /// with directory walk preparation retains only verified parent stats.
     pub fscache: bool,
 }
 
