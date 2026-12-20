@@ -12,6 +12,49 @@ use pretty_assertions::assert_eq;
 
 use crate::fixture_path;
 
+#[cfg(target_os = "macos")]
+#[test]
+fn dirwalk_can_reuse_the_tracked_parent_stat() -> gix_error::TestResult {
+    with_sorted_fixture(
+        "status_many.sh",
+        "changed-and-untracked",
+        &[],
+        None,
+        Some(Default::default()),
+        Fixture::ReadOnly,
+        |index, worktree, objects, context, mut options| -> gix_error::TestResult {
+            let expected =
+                gix_index::entry::Stat::from_fs(&gix_index::fs::Metadata::from_path_no_follow(&worktree.join("dir"))?)?;
+            options.fscache = true;
+            let mut called = false;
+            index_as_worktree_with_renames::index_as_worktree_with_dirwalk_preparation(
+                index,
+                worktree,
+                &mut Recorder::default(),
+                FastEq,
+                crate::index_as_worktree::SubmoduleStatusMock { dirty: false },
+                objects,
+                &mut gix_utils::progress::Discard,
+                context,
+                || false,
+                options,
+                Some(&mut |stats| {
+                    called = true;
+                    assert_eq!(
+                        stats.get("dir".into()),
+                        Some(expected),
+                        "retain Git's inode change time"
+                    );
+                    assert_eq!(stats.get("".into()), None, "the root was never checked");
+                    Ok(None)
+                }),
+            )?;
+            assert!(called, "the tracked scan supplies stats before walking");
+            Ok(())
+        },
+    )
+}
+
 #[test]
 fn gitlink_type_changes_are_not_also_untracked() -> gix_testtools::TestResult {
     for (name, worktree_mode) in [

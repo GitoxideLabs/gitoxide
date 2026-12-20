@@ -175,13 +175,17 @@ where
         let (racy_clean, worktree_bytes) = (&racy_clean, &worktree_bytes);
         let (worktree_reads, odb_bytes, odb_reads) = (&worktree_reads, &odb_bytes, &odb_reads);
         move |_| {
+            let mut path_stack = SymlinkCheck::new(worktree.into(), Junctions::Allow);
+            if cfg!(target_os = "macos") && options.fscache && directory_stats.is_some() {
+                path_stack.directory_stats = Some(Vec::new());
+            }
             (
                 State {
                     buf: Vec::new(),
                     buf2: Vec::new(),
                     attr_stack: stack,
                     worktree,
-                    path_stack: SymlinkCheck::new(worktree.into(), Junctions::Allow),
+                    path_stack,
                     timestamp,
                     path_backing,
                     filter,
@@ -190,7 +194,7 @@ where
                     #[cfg(windows)]
                     fscache: options.fscache.then(|| {
                         let mut cache = FsCache::new(worktree);
-                        cache.directory_stats = directory_stats.map(|_| Vec::new());
+                        cache.paths.directory_stats = directory_stats.map(|_| Vec::new());
                         cache
                     }),
 
@@ -291,8 +295,13 @@ where
                 count.fetch_add(processed + skipped, Ordering::Relaxed);
             }
             #[cfg(windows)]
-            if let Some(directory_stats) = directory_stats
-                && let Some(observed) = state.fscache.as_mut().and_then(|cache| cache.directory_stats.as_mut())
+            let observed = state
+                .fscache
+                .as_mut()
+                .and_then(|cache| cache.paths.directory_stats.as_mut());
+            #[cfg(not(windows))]
+            let observed = state.path_stack.directory_stats.as_mut();
+            if let (Some(directory_stats), Some(observed)) = (directory_stats, observed)
                 && !observed.is_empty()
             {
                 let mut stats = gix_parallel::lock(directory_stats);
