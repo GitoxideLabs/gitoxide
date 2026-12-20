@@ -27,8 +27,8 @@ progress = ["dep:prodash"]
 ## cargo-auditable replays rustc's enabled feature names into workspace-wide `cargo metadata`.
 ## The root package's implicit `prodash` feature then matches this optional dependency even though
 ## `dep:prodash` suppresses its implicit feature, so Cargo rejects the request for `gix-utils/prodash`.
-## Cargo's feature reporting/selection limitations: https://github.com/rust-lang/cargo/issues/12336
-### cargo-auditable's metadata-based reconstruction: https://github.com/rust-secure-code/cargo-auditable/issues/124
+## Cargo's feature reporting/selection limitations: <https://github.com/rust-lang/cargo/issues/12336>
+## cargo-auditable's metadata-based reconstruction: <https://github.com/rust-secure-code/cargo-auditable/issues/124>
 ## Reproduce without this alias, from the workspace root (confirmed with Cargo 1.99.0):
 ##   cargo metadata --locked --format-version 1 --no-default-features --features prodash > /dev/null
 ## To reassess removal after an upstream fix, delete the alias and run `just check-auditable`.
