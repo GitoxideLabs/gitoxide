@@ -379,6 +379,15 @@ fn debug_hooks_coordinate_contending_failed_index_loaders() -> Result {
 
 #[test]
 fn a_throttled_handle_rechecks_the_catalog_before_returning_a_miss() -> Result {
+    lookup_during_pack_publication(gix_odb::store::init::debug::Point::RefreshThrottled)
+}
+
+#[test]
+fn an_eligible_handle_reuses_a_refresh_that_finishes_before_it_requests_one() -> Result {
+    lookup_during_pack_publication(gix_odb::store::init::debug::Point::RefreshRequested)
+}
+
+fn lookup_during_pack_publication(pause_at: gix_odb::store::init::debug::Point) -> Result {
     use std::{
         sync::{
             Arc,
@@ -390,17 +399,15 @@ fn a_throttled_handle_rechecks_the_catalog_before_returning_a_miss() -> Result {
     use gix_odb::store::init::debug::Point;
 
     let mut fixture = OdbFixture::from_script()?;
-    let (point_tx, point_rx) = crossbeam_channel::unbounded();
+    let (waiting_tx, waiting_rx) = crossbeam_channel::bounded(1);
     let (resume_waiter_tx, resume_waiter_rx) = crossbeam_channel::bounded(0);
     let pause_waiter = Arc::new(AtomicBool::new(false));
     let debug = gix_odb::store::init::debug::Options::new({
         let pause_waiter = Arc::clone(&pause_waiter);
         move |point| {
-            point_tx
-                .send(point)
-                .expect("the test receives every synchronization point");
-            if matches!(point, Point::RefreshThrottled) && pause_waiter.swap(false, Ordering::SeqCst) {
-                resume_waiter_rx.recv().expect("the test releases the throttled lookup");
+            if point == pause_at && pause_waiter.swap(false, Ordering::SeqCst) {
+                waiting_tx.send(()).expect("the test observes the waiting lookup");
+                resume_waiter_rx.recv().expect("the test releases the waiting lookup");
             }
         }
     });
@@ -420,9 +427,13 @@ fn a_throttled_handle_rechecks_the_catalog_before_returning_a_miss() -> Result {
     let mut publisher = handle.clone();
     publisher.refresh = gix_odb::store::RefreshMode::AfterAllIndicesLoaded;
     scenarios::assert_missing_once(&waiter, &fixture.manifest.missing_id())?;
-    pause_waiter.store(true, Ordering::SeqCst);
     fixture.install_pack(Database::Primary, Pack::A)?;
     let id = fixture.manifest.pack(Pack::A).object_ids[0];
+    if pause_at == Point::RefreshRequested {
+        handle.store_ref().mark_disk_state_stale();
+    }
+    let refreshes_before = handle.store_ref().metrics().num_refreshes;
+    pause_waiter.store(true, Ordering::SeqCst);
 
     let waiting_lookup = std::thread::spawn(move || {
         let mut buffer = Vec::new();
@@ -431,30 +442,21 @@ fn a_throttled_handle_rechecks_the_catalog_before_returning_a_miss() -> Result {
             .map(|object| object.is_some())
             .map_err(|err| err.to_string())
     });
-    loop {
-        if matches!(
-            point_rx
-                .recv_timeout(Duration::from_secs(10))
-                .expect("the stale handle reaches the refresh throttle"),
-            Point::RefreshThrottled
-        ) {
-            break;
-        }
-    }
+    waiting_rx.recv_timeout(Duration::from_secs(10))?;
     assert_object(&publisher, &id)?;
     resume_waiter_tx
         .send(())
-        .expect("the throttled lookup is waiting for release");
+        .expect("the waiting lookup is ready for release");
     assert!(
         waiting_lookup
             .join()
-            .expect("the throttled lookup does not panic")
-            .expect("the throttled lookup succeeds"),
-        "a pack published during the cooldown check is visible to the waiting handle"
+            .expect("the waiting lookup does not panic")
+            .expect("the waiting lookup succeeds"),
+        "a pack discovered by the concurrent refresh is visible to the waiting handle"
     );
     assert_eq!(
         handle.store_ref().metrics().num_refreshes,
-        3,
+        refreshes_before + 1,
         "the waiting handle reuses the publisher's refresh"
     );
     Ok(())
