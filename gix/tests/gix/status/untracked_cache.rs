@@ -193,21 +193,27 @@ fn untracked_cache_reuses_current_directories_without_fsmonitor() -> TestResult 
             .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))?;
         Ok(())
     })?;
-    let (paths, outcome) = status(&gix::open_opts(changed, gix::open::Options::isolated())?)?;
     expected.push("tracked-only/new".into());
     expected.sort();
-    assert_eq!(
-        paths, expected,
-        "an unreported directory change invalidates its listing"
-    );
-    let walk = outcome
-        .index_worktree
-        .dirwalk
-        .expect("the walk collects untracked files");
-    assert!(
-        walk.cached_dir_listings > 0,
-        "unchanged listings still save directory reads: {walk:?}"
-    );
+    for fscache in [false, true] {
+        let repo = gix::open_opts(
+            &changed,
+            gix::open::Options::isolated().config_overrides([format!("core.fsCache={fscache}")]),
+        )?;
+        let (paths, outcome) = status(&repo)?;
+        assert_eq!(
+            paths, expected,
+            "a change invalidates its listing with core.fsCache={fscache}"
+        );
+        let walk = outcome
+            .index_worktree
+            .dirwalk
+            .expect("the walk collects untracked files");
+        assert!(
+            walk.cached_dir_listings > 0,
+            "unchanged listings still save directory reads: {walk:?}"
+        );
+    }
     Ok(())
 }
 
