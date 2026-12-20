@@ -1962,3 +1962,25 @@ fn clone_into_empty_directory_and_early_drop() -> TestResult {
     assert!(!head.is_file(), "we cleanup if the clone isn't followed through");
     Ok(())
 }
+
+#[test]
+fn clone_with_worktree_rejects_dot_git_destination_names() -> TestResult {
+    let tmp = gix_testtools::tempfile::TempDir::new()?;
+    let remote_repo = remote::repo("base");
+    let remote = gix::path::into_bstr(remote_repo.path())?;
+    for name in [".git", ".GIT", "git~1", ".git.", ".\u{200c}git"] {
+        let destination = tmp.path().join(name);
+        let err = gix::clone::PrepareFetch::new(
+            remote.as_ref(),
+            &destination,
+            gix::create::Kind::WithWorktree,
+            Default::default(),
+            restricted(),
+        )
+        .map(drop)
+        .expect_err("worktree clones must not target a .git destination directory");
+        assert!(err.is_validation(), "{name}: expected validation error, got {err:#?}");
+        assert!(!destination.exists(), "{name}: destination must not be created");
+    }
+    Ok(())
+}

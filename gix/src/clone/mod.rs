@@ -134,6 +134,13 @@ impl PrepareFetch {
         let mut url = gix_url::parse(input)?;
         // Keep inherited repository paths from redirecting this clone into the caller's repository.
         let mut open_opts = open_opts.without_repository_environment_overrides();
+        if matches!(kind, crate::create::Kind::WithWorktree)
+            && let Some(name) = path.file_name()
+        {
+            let name = gix_path::os_str_into_bstr(name)?;
+            gix_validate::path::component(name, None, gix_validate::path::component::Options::default())
+                .or_raise(|| gix_error::validation("Refusing to create a working tree inside a .git directory"))?;
+        }
         if create_opts.destination_must_be_empty.is_none() {
             create_opts.destination_must_be_empty = Some(true);
         }

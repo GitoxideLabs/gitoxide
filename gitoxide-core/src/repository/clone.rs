@@ -13,17 +13,38 @@ pub struct Options {
 pub const PROGRESS_RANGE: std::ops::RangeInclusive<u8> = 1..=3;
 
 pub(crate) mod function {
-    use std::{borrow::Cow, ffi::OsStr};
+    use std::{borrow::Cow, ffi::OsStr, path::PathBuf};
 
     use gix::{
         NestedProgress, Result,
-        bstr::BString,
+        bstr::{BStr, BString},
         error::{OptionExt, ResultExt, bail},
         remote::fetch::Status,
     };
 
     use super::Options;
     use crate::{OutputFormat, repository::fetch::function::print_updates};
+
+    pub(crate) fn directory_from_url(url: &BStr, bare: bool) -> Result<PathBuf> {
+        let parsed = gix::url::parse(url)?;
+        let mut path = gix::path::from_bstr(Cow::Borrowed(parsed.path_query_fragment().path))?;
+        if path.as_ref().file_name() == Some(OsStr::new(".git")) {
+            path = match path.as_ref().parent() {
+                Some(parent) => Cow::Owned(parent.to_path_buf()),
+                None => bail!(gix::error::validation("Filename extraction failed - path too short")),
+            };
+        }
+        let name = if !bare && path.extension() == Some(OsStr::new("git")) {
+            path.file_stem()
+        } else {
+            path.file_name()
+        }
+        .ok_or_raise(|| gix::error::validation("Filename extraction failed - path too short"))?;
+        let name_bstr = gix::path::os_str_into_bstr(name)?;
+        gix::validate::path::component(name_bstr, None, gix::validate::path::component::Options::default())
+            .or_raise(|| gix::error::validation("Refusing unsafe clone destination directory derived from URL"))?;
+        Ok(name.into())
+    }
 
     pub fn clone<P>(
         url: impl AsRef<OsStr>,
@@ -51,19 +72,7 @@ pub(crate) mod function {
         }
 
         let url = gix::path::os_str_into_bstr(url.as_ref())?;
-        let directory = directory.map_or_else(
-            || {
-                let parsed = gix::url::parse(url)?;
-                let path = gix::path::from_bstr(Cow::Borrowed(parsed.path.as_ref()))?;
-                if !bare && path.extension() == Some(OsStr::new("git")) {
-                    path.file_stem().map(Into::into)
-                } else {
-                    path.file_name().map(Into::into)
-                }
-                .ok_or_raise(|| gix::error::validation("Filename extraction failed - path too short"))
-            },
-            |dir| Ok(dir.into()),
-        )?;
+        let directory = directory.map_or_else(|| directory_from_url(url, bare), |dir| Ok(dir.into()))?;
         let mut prepare = gix::clone::PrepareFetch::new(
             url,
             directory,
@@ -147,5 +156,51 @@ pub(crate) mod function {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::function::directory_from_url;
+
+    #[test]
+    fn directory_from_url_strips_trailing_dot_git_segment_and_extension() {
+        for (url, bare, expected) in [
+            ("https://example.com/org/repo.git", false, "repo"),
+            ("https://example.com/org/repo.git/", false, "repo"),
+            ("https://example.com/org/repo.git", true, "repo.git"),
+            ("https://example.com/org/repo/.git", false, "repo"),
+            ("https://example.com/org/repo/.git/", false, "repo"),
+            ("https://example.com/org/repo/.git", true, "repo"),
+            ("https://example.com/.git.git", true, ".git.git"),
+            ("https://example.com/org/repo.git?ref=.git#/.git", false, "repo"),
+            ("file:///tmp/myrepo/.git", false, "myrepo"),
+            ("ssh://git@example.com/org/repo.bundle", false, "repo.bundle"),
+        ] {
+            let dir = directory_from_url(url.into(), bare).unwrap_or_else(|err| panic!("{url} (bare={bare}): {err}"));
+            assert_eq!(dir, Path::new(expected), "{url} (bare={bare})");
+        }
+    }
+
+    #[test]
+    fn directory_from_url_rejects_dot_git_and_unsafe_components() {
+        for (url, bare) in [
+            ("https://example.com/.git", false),
+            ("https://example.com/.git", true),
+            ("https://example.com/.git.git", false),
+            ("https://example.com/%2egit.git", false),
+            ("https://example.com/org/%2egit.git", false),
+            ("https://example.com/org/.GIT.git", false),
+            ("https://example.com/org/git~1.git", false),
+            ("https://example.com/org/.git..git", false),
+            ("https://example.com/org/.%e2%80%8cgit.git", false),
+            ("https://example.com/org/CON.git", false),
+        ] {
+            let err = directory_from_url(url.into(), bare)
+                .expect_err(&format!("{url} (bare={bare}) must be rejected as a clone destination"));
+            assert!(err.is_validation(), "{url}: expected validation error, got {err:#?}");
+        }
     }
 }
