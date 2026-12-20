@@ -151,8 +151,9 @@ pub trait Delegate {
         false
     }
 
-    /// Observe a directory immediately before the traversal reads its entries from disk.
-    /// Cached listings and abbreviated content checks do not call this method.
+    /// Observe a directory before reading its entries from the filesystem, including
+    /// a [prefetched listing](DirectoryCache::filesystem_directory). Reused
+    /// [listings](DirectoryCache::directory) and abbreviated content checks skip this method.
     fn will_read_directory(&mut self, _entry: EntryRef<'_>) {}
 
     /// Return whether to descend into a physical directory. `default` is the walker's decision
@@ -400,6 +401,15 @@ pub trait DirectoryCache {
     /// spelling of the directory being visited. Borrow entries or validate them on demand.
     fn directory(&self, path: &BStr, disk_path: &std::path::Path) -> Option<std::borrow::Cow<'_, CachedDirectory>>;
 
+    /// Supply a complete filesystem read from this traversal when [Self::directory()] couldn't be used.
+    /// Called after [Delegate::will_read_directory()] for ordinary reads so observers can record
+    /// the same information as for a live read. Include every name in its on-disk spelling
+    /// with its exact file type, including ignored and tracked entries. Return `None`
+    /// on errors or if the directory has changed since enumeration. Deletion walks bypass this method.
+    fn filesystem_directory(&self, _path: &BStr, _disk_path: &std::path::Path) -> Option<&CachedDirectory> {
+        None
+    }
+
     /// Whether all listings include ignored and pruned entries. See [`CachedListing::includes_ignored`].
     fn includes_ignored(&self) -> bool {
         false
@@ -556,7 +566,7 @@ pub struct Context<'a> {
 /// Additional information collected as outcome of [`walk()`](function::walk()).
 #[derive(Default, Debug, Clone, Ord, PartialOrd, Eq, PartialEq)]
 pub struct Outcome {
-    /// The amount of calls to read the directory contents.
+    /// Filesystem directory reads consumed by this walk, including prefetched reads.
     pub read_dir_calls: u32,
     /// The number of directory-read or entry failures skipped by [`Delegate::visit_error`].
     /// A nonzero value means the listing is incomplete; path and error details are available through tracing.

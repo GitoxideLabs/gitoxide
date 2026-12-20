@@ -65,7 +65,7 @@ fn listing(includes_ignored: bool) -> walk::CachedListing {
 
 #[test]
 fn providers_can_decline_a_single_directory() -> TestResult {
-    struct Cache(walk::CachedListing);
+    struct Cache(walk::CachedListing, std::cell::Cell<bool>);
 
     impl walk::DirectoryCache for Cache {
         fn directory(
@@ -74,7 +74,7 @@ fn providers_can_decline_a_single_directory() -> TestResult {
             disk_path: &std::path::Path,
         ) -> Option<std::borrow::Cow<'_, walk::CachedDirectory>> {
             assert!(disk_path.is_dir(), "the provider can consult the visited directory");
-            if path == "mixed" {
+            if path == "mixed" || path == "uncached" {
                 return None;
             }
             self.0.directories.get(path).cloned().map(std::borrow::Cow::Owned)
@@ -83,10 +83,20 @@ fn providers_can_decline_a_single_directory() -> TestResult {
         fn includes_ignored(&self) -> bool {
             true
         }
+
+        fn filesystem_directory(&self, path: &bstr::BStr, _: &std::path::Path) -> Option<&walk::CachedDirectory> {
+            if path == "mixed" {
+                self.1.set(true);
+                self.0.directories.get(path)
+            } else {
+                assert_eq!(path, "uncached", "only misses reach the filesystem cache");
+                None
+            }
+        }
     }
 
     let root = gix_testtools::scripted_fixture_read_only("cached-listing.sh")?;
-    let cache = Cache(listing(true));
+    let cache = Cache(listing(true), Default::default());
     let collect = |cached_listing: Option<&dyn walk::DirectoryCache>| {
         try_collect_filtered_opts_collect(
             &root,
@@ -101,11 +111,15 @@ fn providers_can_decline_a_single_directory() -> TestResult {
     };
     let (_, expected) = collect(None)?;
     let ((out, _), actual) = collect(Some(&cache))?;
+    assert!(cache.1.get(), "the walk requested the complete filesystem listing");
     assert_eq!(
         actual, expected,
         "mixing owned listings and disk preserves classifications"
     );
-    assert_eq!(out.read_dir_calls, 1, "only the declined directory needs a disk read");
+    assert_eq!(
+        out.read_dir_calls, 2,
+        "both prefetched and live reads count as filesystem work"
+    );
     Ok(())
 }
 

@@ -81,7 +81,7 @@ fn visit(
         bail!(cancelled("Interrupted"));
     }
     let may_collapse = matches!(&mode, Mode::Entries { mark, .. } if mark.may_collapse);
-    let cached = ctx
+    let mut cached = ctx
         .walk
         .cached_listing
         .filter(|listing| {
@@ -136,14 +136,27 @@ fn visit(
             })
         });
     let omitted_tracked = cached.as_ref().is_some_and(|dir| dir.omitted_tracked);
-    let disk = if cached.is_some() {
+    if cached.is_some() {
         out.cached_dir_listings += 1;
-        None
     } else {
         if let Mode::Entries { info, .. } = mode {
             delegate.will_read_directory(EntryRef::from_outcome(Cow::Borrowed(current_bstr.as_bstr()), info));
         }
         out.read_dir_calls += 1;
+        if opts.for_deletion.is_none()
+            && let Some(dir) = ctx
+                .walk
+                .cached_listing
+                .and_then(|cache| cache.filesystem_directory(current_bstr.as_bstr(), current))
+            && !dir.omitted_tracked
+            && dir.entries.iter().all(|(_, kind)| kind.known().is_some())
+        {
+            cached = Some(Cow::Borrowed(dir));
+        }
+    }
+    let disk = if cached.is_some() {
+        None
+    } else {
         let Some(entries) = read_dir_result(
             gix_fs::read_dir(current, false),
             current,
