@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs::File,
     io::{ErrorKind, Read},
@@ -17,10 +18,7 @@ use crate::{
 use gix_dir::{
     EntryRef,
     entry::{Kind, Status},
-    walk::{
-        Action, CachedDirectory, CachedEntryKind, CachedListing, Delegate, DirectoryCache, EmissionMode,
-        IgnoredDirectories,
-    },
+    walk::{Action, CachedDirectory, CachedEntryKind, Delegate, DirectoryCache, EmissionMode, IgnoredDirectories},
 };
 use gix_index::{
     entry::{Flags, Stat},
@@ -213,6 +211,40 @@ pub(super) fn non_ascii_paths_are_regular_entries_in_ascii_directories(index: &g
     })
 }
 
+struct Listing {
+    directories: HashMap<BString, CachedDirectory>,
+    typed: bool,
+}
+
+impl DirectoryCache for Listing {
+    fn directory(&self, path: &BStr, disk_path: &Path) -> Option<Cow<'_, CachedDirectory>> {
+        let dir = self.directories.get(path)?;
+        if !self.typed {
+            return Some(Cow::Borrowed(dir));
+        }
+        // UNTR cannot distinguish a regular file from a symlink. Resolve only visited
+        // directories, preferring a single directory read for many unknown types.
+        let unknown = |kind: &CachedEntryKind| *kind == CachedEntryKind::FileOrSymlink;
+        match dir.entries.iter().filter(|(_, kind)| unknown(kind)).count() {
+            0 => return Some(Cow::Borrowed(dir)),
+            1..=MAX_UNTRACKED_TYPE_PROBES_PER_DIRECTORY => {}
+            _ => return None,
+        }
+        let mut dir = dir.clone();
+        for (name, kind) in &mut dir.entries {
+            if unknown(kind) {
+                let file = disk_path.join(crate::path::from_bstr(name.as_bstr()).ok()?);
+                let actual = Kind::from(file.symlink_metadata().ok()?.file_type());
+                if !matches!(actual, Kind::File | Kind::Symlink) {
+                    return None;
+                }
+                *kind = actual.into();
+            }
+        }
+        Some(Cow::Owned(dir))
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 fn listing<'index>(
     repo: &Repository,
@@ -225,7 +257,7 @@ fn listing<'index>(
     fscache: bool,
     pool: Option<&gix_parallel::ThreadPool>,
     directory_stats: Option<&gix_status::DirectoryStats>,
-) -> Result<Option<CachedListing>> {
+) -> Result<Option<Listing>> {
     let stat_options = (!trust_monitor)
         .then(|| {
             let mut options = repo.stat_options()?;
@@ -275,7 +307,10 @@ fn listing<'index>(
     for (pos, dir) in dirs.iter().enumerate().rev() {
         needed[pos] = valid_listings[pos] || dir.sub_directories().iter().any(|&child| needed[child]);
     }
-    let mut out = CachedListing::default();
+    let mut out = Listing {
+        directories: HashMap::new(),
+        typed: !dirwalk.allow_untyped_untracked,
+    };
     let only_root_files = !trust_monitor
         && dirwalk.ignore_case
         && !dirwalk.classify_untracked_bare_repositories
@@ -307,7 +342,7 @@ fn listing<'index>(
     let mut deferred_spelling_checks = Vec::new();
     let mut parents = Vec::new();
     let mut pending = vec![(0, BString::default())];
-    'directories: while let Some((position, path)) = pending.pop() {
+    while let Some((position, path)) = pending.pop() {
         let dir = &dirs[position];
         if let Some(lookup) = lookup {
             if only_root_files {
@@ -376,17 +411,6 @@ fn listing<'index>(
         {
             continue;
         }
-        // Use one directory read when there are many unknown types to resolve.
-        if !dirwalk.allow_untyped_untracked
-            && dir
-                .untracked_entries()
-                .iter()
-                .filter(|name| !name.ends_with(b"/"))
-                .nth(MAX_UNTRACKED_TYPE_PROBES_PER_DIRECTORY)
-                .is_some()
-        {
-            continue;
-        }
         let mut entries = Vec::new();
         let untracked = dir
             .untracked_entries()
@@ -399,19 +423,9 @@ fn listing<'index>(
             .sub_directories()
             .iter()
             .map(|&child| (dirs[child].name(), Kind::Directory.into()));
-        for (name, mut kind) in untracked.chain(children) {
+        for (name, kind) in untracked.chain(children) {
             if !component(name) {
                 bail!(message("invalid cached entry name"));
-            }
-            if !dirwalk.allow_untyped_untracked && kind == CachedEntryKind::FileOrSymlink {
-                let Ok(metadata) = disk_path()?.join(crate::path::from_bstr(name)?).symlink_metadata() else {
-                    continue 'directories;
-                };
-                let actual = Kind::from(metadata.file_type());
-                if !matches!(actual, Kind::File | Kind::Symlink) {
-                    continue 'directories;
-                }
-                kind = actual.into();
             }
             entries.push((name.to_owned(), kind));
         }
@@ -761,7 +775,7 @@ fn verify_directory_spelling<'index>(
     Ok(())
 }
 
-fn covers_index_directories(listing: &CachedListing, index: &gix_index::State, root: &Path) -> bool {
+fn covers_index_directories(listing: &Listing, index: &gix_index::State, root: &Path) -> bool {
     // A cache with two spellings for one directory cannot establish the case-insensitive walk's topology.
     let mut folded = HashSet::with_capacity(listing.directories.len());
     if !listing
