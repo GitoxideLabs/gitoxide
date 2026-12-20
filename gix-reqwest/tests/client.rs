@@ -568,65 +568,136 @@ fn use_preconfigured_rustls_default() {
 }
 
 #[cfg(feature = "__rustls-aws-lc-rs")]
-#[tokio::test]
-async fn rustls_prefers_post_quantum_key_exchange() -> gix_error::TestResult {
+mod key_exchange_tests {
     use std::sync::Arc;
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let certificate =
-        rustls::pki_types::CertificateDer::from(include_bytes!("support/server.cert").to_vec());
-    let key =
-        rustls::pki_types::PrivateKeyDer::try_from(include_bytes!("support/server.key").to_vec())?;
-    // A rustls server picks the first group in the client's preference order that it supports.
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .with_no_client_auth()
-    .with_single_cert(vec![certificate], key)?;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let port = listener.local_addr()?.port();
-    let server = tokio::spawn(async move {
-        let (socket, _) = listener.accept().await?;
-        let mut tls = tokio_rustls::TlsAcceptor::from(Arc::new(config))
-            .accept(socket)
-            .await?;
-        let group = tls
-            .get_ref()
-            .1
-            .negotiated_key_exchange_group()
-            .map(|group| group.name());
-        let mut head = Vec::new();
-        while !head.ends_with(b"\r\n\r\n") {
-            head.push(tls.read_u8().await?);
-        }
-        tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .await?;
-        tls.shutdown().await?;
-        Ok::<_, std::io::Error>(group)
-    });
+    struct HandshakeObservation {
+        offered_groups: Vec<rustls::NamedGroup>,
+        protocol_version: Option<rustls::ProtocolVersion>,
+        negotiated_group: Option<rustls::NamedGroup>,
+        handshake_kind: Option<rustls::HandshakeKind>,
+    }
 
-    let response = gix_reqwest::Client::builder()
-        .tls_backend_rustls()
-        .tls_danger_accept_invalid_certs(true)
-        .http1_only()
-        .no_proxy()
-        .timeout(std::time::Duration::from_secs(5))
-        .build()?
-        .get(format!("https://localhost:{port}/"))
-        .send()
-        .await?;
-    assert_eq!(
-        response.status(),
-        gix_reqwest::StatusCode::OK,
-        "the loopback server answers the request"
-    );
-    assert_eq!(
-        server.await??,
-        Some(rustls::NamedGroup::X25519MLKEM768),
-        "the client should prefer hybrid post-quantum key exchange over classical groups"
-    );
-    Ok(())
+    async fn run_handshake(
+        provider: rustls::crypto::CryptoProvider,
+    ) -> gix_error::TestResult<HandshakeObservation> {
+        let certificate =
+            rustls::pki_types::CertificateDer::from(include_bytes!("support/server.cert").to_vec());
+        let key = rustls::pki_types::PrivateKeyDer::try_from(
+            include_bytes!("support/server.key").to_vec(),
+        )?;
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key)?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await?;
+            let start =
+                tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), socket)
+                    .await?;
+            let offered_groups = start
+                .client_hello()
+                .named_groups()
+                .map(|groups| groups.to_vec())
+                .unwrap_or_default();
+            let mut tls = start.into_stream(Arc::new(config)).await?;
+            let conn = tls.get_ref().1;
+            let protocol_version = conn.protocol_version();
+            let negotiated_group = conn
+                .negotiated_key_exchange_group()
+                .map(|group| group.name());
+            let handshake_kind = conn.handshake_kind();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(tls.read_u8().await?);
+            }
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await?;
+            tls.shutdown().await?;
+            Ok::<_, std::io::Error>(HandshakeObservation {
+                offered_groups,
+                protocol_version,
+                negotiated_group,
+                handshake_kind,
+            })
+        });
+
+        let response = gix_reqwest::Client::builder()
+            .tls_backend_rustls()
+            .tls_danger_accept_invalid_certs(true)
+            .http1_only()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()?
+            .get(format!("https://localhost:{port}/"))
+            .send()
+            .await?;
+        assert_eq!(
+            response.status(),
+            gix_reqwest::StatusCode::OK,
+            "the loopback server answers the request"
+        );
+        Ok(server.await??)
+    }
+
+    #[tokio::test]
+    async fn rustls_prefers_post_quantum_key_exchange() -> gix_error::TestResult {
+        let observed = run_handshake(rustls::crypto::aws_lc_rs::default_provider()).await?;
+        assert_eq!(
+            observed.protocol_version,
+            Some(rustls::ProtocolVersion::TLSv1_3),
+            "post-quantum key exchange requires TLS 1.3"
+        );
+        assert_eq!(
+            observed.offered_groups.get(..2),
+            Some(
+                &[
+                    rustls::NamedGroup::X25519MLKEM768,
+                    rustls::NamedGroup::secp384r1
+                ][..]
+            ),
+            "the client should offer X25519MLKEM768 first and P-384 ahead of 256-bit curves"
+        );
+        assert_eq!(
+            observed.negotiated_group,
+            Some(rustls::NamedGroup::X25519MLKEM768),
+            "the client should negotiate hybrid post-quantum key exchange when the server supports it"
+        );
+        assert_eq!(
+            observed.handshake_kind,
+            Some(rustls::HandshakeKind::Full),
+            "the initial ClientHello should include a key share for X25519MLKEM768 without HelloRetryRequest"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rustls_falls_back_to_secp384r1_without_hello_retry_request() -> gix_error::TestResult {
+        use rustls::crypto::aws_lc_rs::kx_group;
+
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![kx_group::SECP384R1, kx_group::X25519, kx_group::SECP256R1];
+        let observed = run_handshake(provider).await?;
+        assert_eq!(
+            observed.protocol_version,
+            Some(rustls::ProtocolVersion::TLSv1_3),
+            "key-share fallback verification requires TLS 1.3"
+        );
+        assert_eq!(
+            observed.negotiated_group,
+            Some(rustls::NamedGroup::secp384r1),
+            "against a classical-only server, the client should negotiate P-384 rather than a 256-bit curve"
+        );
+        assert_eq!(
+            observed.handshake_kind,
+            Some(rustls::HandshakeKind::Full),
+            "the initial ClientHello should include a P-384 key share so classical fallback avoids HelloRetryRequest"
+        );
+        Ok(())
+    }
 }
 
 #[cfg(all(feature = "__tls", not(any(feature = "http2", feature = "http3")),))]

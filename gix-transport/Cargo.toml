@@ -39,7 +39,7 @@ http-client-curl = ["curl", "http-client"]
 ## HTTPS proxies are always verified with that store.
 ## This feature doesn't enable HTTP/2 in `libcurl`.
 ## `rustls` by default offers hybrid post-quantum key exchange (`X25519MLKEM768`) first.
-http-client-curl-rust-tls = ["http-client-curl", "curl/rustls", "curl/static-curl"]
+http-client-curl-rust-tls = ["http-client-curl", "curl/rustls", "curl/static-curl", "dep:rustls"]
 ## Implies `http-client-curl` and enables `ssl` for creating `https://` connections.
 ## If used in conjunction with `http-client-curl-rust-tls`, the `rust-tls` feature will take precedence.
 ##
@@ -142,6 +142,9 @@ base64 = { version = "0.23.1", optional = true }
 
 # for http-client-curl. Additional configuration should be performed on higher levels of the dependency tree.
 curl = { version = "0.4.49", optional = true, default-features = false }
+# Constrain `curl-sys`'s `rustls-ffi` backend to `rustls` 0.23.49+ (P-384 classical fallback)
+# without depending directly on `rustls-ffi`, which declares `links = "rustls_ffi"`.
+rustls = { version = "0.23.49", optional = true, default-features = false }
 
 # for http-client-reqwest
 # Git HTTP bodies are byte streams and don't need response charset decoding.
@@ -168,7 +171,7 @@ async-std = { version = "1.9.0", features = ["attributes"] }
 gix-macros = { path = "../gix-macros" }
 blocking = "1.6.2"
 # A local HTTPS server for `http-client-curl-rust-tls` tests.
-rustls = { version = "0.23.22", default-features = false, features = ["std", "aws_lc_rs"] }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
 
 [package.metadata.docs.rs]
 features = ["http-client-curl", "document-features", "serde"]
