@@ -86,7 +86,7 @@ mod locate {
     }
 }
 
-#[cfg(all(not(feature = "wasm"), feature = "streaming-input"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "streaming-input"))]
 mod write_to_directory {
     use crate::Result;
     use std::{

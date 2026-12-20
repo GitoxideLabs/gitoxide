@@ -3,7 +3,7 @@ pub mod init;
 
 mod find;
 ///
-#[cfg(all(not(feature = "wasm"), feature = "streaming-input"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "streaming-input"))]
 pub mod write;
 
 ///

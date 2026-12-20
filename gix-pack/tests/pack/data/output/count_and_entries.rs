@@ -627,7 +627,7 @@ fn entry_sizes_depend_on_compression_level() -> gix_testtools::TestResult {
 }
 
 #[test]
-#[cfg(all(not(feature = "wasm"), feature = "streaming-input"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "streaming-input"))]
 fn empty_pack_is_allowed() {
     insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&(write_and_verify(
             db(DbKind::DeterministicGeneratedContent, object_hash()).unwrap(),
@@ -689,7 +689,7 @@ fn write_and_verify(
     // TODO: figure out why these hashes change, also depending on the machine, even though they are indeed stable.
     // assert_eq!(hash, expected_pack_hash, "pack hashes are stable if the input is");
 
-    #[cfg(all(not(feature = "wasm"), feature = "streaming-input"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "streaming-input"))]
     {
         // Re-generate the index from the pack for validation.
         let bundle = pack::Bundle::at(
