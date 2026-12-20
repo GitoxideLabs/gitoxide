@@ -13,12 +13,12 @@ pub struct Options {
 pub const PROGRESS_RANGE: std::ops::RangeInclusive<u8> = 1..=3;
 
 pub(crate) mod function {
-    use std::{borrow::Cow, ffi::OsStr};
+    use std::ffi::OsStr;
 
     use gix::{
         NestedProgress, Result,
         bstr::BString,
-        error::{OptionExt, ResultExt, bail},
+        error::{ResultExt, bail},
         remote::fetch::Status,
     };
 
@@ -51,34 +51,20 @@ pub(crate) mod function {
         }
 
         let url = gix::path::os_str_into_bstr(url.as_ref())?;
-        let directory = directory.map_or_else(
-            || {
-                let parsed = gix::url::parse(url)?;
-                let path = gix::path::from_bstr(Cow::Borrowed(parsed.path.as_ref()))?;
-                if !bare && path.extension() == Some(OsStr::new("git")) {
-                    path.file_stem().map(Into::into)
-                } else {
-                    path.file_name().map(Into::into)
-                }
-                .ok_or_raise(|| gix::error::validation("Filename extraction failed - path too short"))
-            },
-            |dir| Ok(dir.into()),
-        )?;
-        let mut prepare = gix::clone::PrepareFetch::new(
-            url,
-            directory,
-            if bare {
-                gix::create::Kind::Bare
-            } else {
-                gix::create::Kind::WithWorktree
-            },
-            gix::create::Options::default(),
-            {
-                let mut opts = gix::open::Options::default().config_overrides(overrides);
-                opts.permissions.config.git_binary = true;
-                opts
-            },
-        )?;
+        let kind = if bare {
+            gix::create::Kind::Bare
+        } else {
+            gix::create::Kind::WithWorktree
+        };
+        let directory = match directory {
+            Some(directory) => directory.into(),
+            None => gix::clone::destination_from_url(url, kind)?,
+        };
+        let mut prepare = gix::clone::PrepareFetch::new(url, directory, kind, gix::create::Options::default(), {
+            let mut opts = gix::open::Options::default().config_overrides(overrides);
+            opts.permissions.config.git_binary = true;
+            opts
+        })?;
         if no_tags {
             prepare = prepare.configure_remote(|r| Ok(r.with_fetch_tags(gix::remote::fetch::Tags::None)));
         }
