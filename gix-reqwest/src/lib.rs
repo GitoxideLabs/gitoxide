@@ -393,7 +393,7 @@ if_hyper! {
     pub mod tls;
     mod util;
 
-    #[cfg(docsrs)]
+    #[cfg(all(docsrs, unix))]
     pub use connect::uds::UnixSocketProvider;
 }
 
