@@ -105,3 +105,176 @@ fn loss_at_reuse_unlock_requires_a_same_set_retry() -> TestResult {
     );
     Ok(())
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn extending_a_filter_keeps_only_the_outermost_recursive_watch() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    std::fs::create_dir_all(root.join("child/nested"))?;
+    std::fs::create_dir(root.join("sibling"))?;
+    let watch = |name: &str, recursive| Watch {
+        path: root.join(name),
+        recursive,
+    };
+    let mut watcher = Watcher::new(Options::default())?;
+    watcher.replace([watch("", false), watch("child", false), watch("child/nested", false)])?;
+    assert!(watcher.try_add_subtrees(&[
+        watch("sibling", false),
+        watch("child", true),
+        watch("child/nested", true),
+        watch("child", false),
+    ]));
+    assert_eq!(
+        watcher.desired,
+        [watch("", false), watch("child", true), watch("sibling", false)],
+        "upgrading the child subsumes descendants and later shallow additions cannot narrow it"
+    );
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn nested_subscribers_extend_the_filter_without_replacing_the_union() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let child = root.join("child");
+    let nested = child.join("nested");
+    std::fs::create_dir_all(&nested)?;
+    let pool = WatchPool::default();
+    let mut parent = pool.watcher();
+    parent.replace([Watch {
+        path: root,
+        recursive: false,
+    }])?;
+    let generation = parent.drain(Budget::default()).generation;
+
+    AFTER_REUSE_UNLOCK.set(Some(Box::new(|| {})));
+    let mut subscribers = pool.watchers(
+        [
+            (nested.clone(), false),
+            (child.clone(), true),
+            (nested.clone(), true),
+            (child, false),
+        ]
+        .map(|(path, recursive)| [Watch { path, recursive }]),
+    )?;
+    assert!(
+        AFTER_REUSE_UNLOCK.take().is_some(),
+        "adding subscriptions under a retained root should bypass full watch set replacement"
+    );
+    for subscriber in &mut subscribers {
+        assert_eq!(subscriber.drain(Budget::default()).loss, Some(Loss::WatchSetChanged));
+    }
+    // Even a redundant subscriber would reach the reuse check if the pool rebuilt the union.
+    AFTER_REUSE_UNLOCK.set(Some(Box::new(|| {})));
+    let mut redundant = pool.watcher();
+    let covered_watch = Watch {
+        path: nested,
+        recursive: false,
+    };
+    redundant.replace([covered_watch.clone()])?;
+    assert!(
+        AFTER_REUSE_UNLOCK.take().is_some(),
+        "a covered addition skips replacement"
+    );
+    assert_eq!(redundant.drain(Budget::default()).loss, Some(Loss::WatchSetChanged));
+    assert_eq!(parent.drain(Budget::default()).generation, generation);
+
+    // The pending drop must be reconciled even if the new registration is
+    // already covered by the same recursive read.
+    let _batch = pool.defer_removals();
+    drop(redundant);
+    AFTER_REUSE_UNLOCK.set(Some(Box::new(|| {})));
+    let mut replacement = pool.watcher();
+    replacement.replace([covered_watch])?;
+    assert!(
+        AFTER_REUSE_UNLOCK.take().is_none(),
+        "a pending removal requires recomputing the union"
+    );
+    Ok(())
+}
+
+#[test]
+fn automatic_polling_keeps_disjoint_local_watches_native() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let [local, remote] = ["local", "remote"].map(|name| Watch {
+        path: root.join(name),
+        recursive: false,
+    });
+    std::fs::create_dir(&local.path)?;
+    std::fs::create_dir(&remote.path)?;
+    let probe = |path: &Path| path == remote.path;
+    let mut watcher = Watcher::new(Options::default())?;
+
+    watcher.replace_with_probe([local.clone()], probe)?;
+    assert!(
+        matches!(watcher.backend, WatcherBackend::Directory(Some(_))),
+        "a local-only watch set uses the native backend"
+    );
+    let native = watcher.drain(Budget::default());
+
+    watcher.replace_with_probe([local.clone(), remote.clone()], probe)?;
+    assert!(
+        matches!(watcher.backend, WatcherBackend::Directory(Some(_))) && watcher.poll_backend.is_some(),
+        "mixed coverage installs both backends"
+    );
+    assert_eq!(
+        watcher.desired.as_slice(),
+        std::slice::from_ref(&local),
+        "the local root remains native"
+    );
+    assert_eq!(
+        watcher.polled.as_slice(),
+        std::slice::from_ref(&remote),
+        "only the remote root is polled"
+    );
+    let polling = watcher.drain(Budget::default());
+    assert_eq!(
+        polling.loss,
+        Some(Loss::WatchSetChanged),
+        "adding a polling-only root requires a new baseline"
+    );
+    assert!(
+        polling.generation > native.generation,
+        "adding a polling-only root starts a new generation"
+    );
+
+    watcher.replace_with_probe([local.clone(), remote.clone()], probe)?;
+    let unchanged = watcher.drain(Budget::default());
+    assert_eq!(
+        unchanged.generation, polling.generation,
+        "the same healthy mixed set is a no-op"
+    );
+    assert_eq!(unchanged.loss, None, "repeating the mixed set does not require a scan");
+
+    watcher.replace_with_probe([local.clone()], probe)?;
+    assert!(
+        matches!(watcher.backend, WatcherBackend::Directory(Some(_))) && watcher.poll_backend.is_none(),
+        "removing the polling-only root leaves only the native backend"
+    );
+    let native = watcher.drain(Budget::default());
+    assert_eq!(
+        native.loss,
+        Some(Loss::WatchSetChanged),
+        "removing a polling-only root requires a new baseline"
+    );
+    assert!(
+        native.generation > polling.generation,
+        "removing a polling-only root starts a new generation"
+    );
+
+    watcher.replace_with_probe([local], |_| true)?;
+    assert!(
+        matches!(watcher.backend, WatcherBackend::Directory(None)) && watcher.poll_backend.is_some(),
+        "a change in filesystem classification switches the backend even when the watch paths are unchanged"
+    );
+    let reclassified = watcher.drain(Budget::default());
+    assert_eq!(
+        reclassified.loss,
+        Some(Loss::WatchSetChanged),
+        "reclassification requires a new baseline"
+    );
+    Ok(())
+}

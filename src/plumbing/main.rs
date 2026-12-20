@@ -18,7 +18,7 @@ use crate::{
     plumbing::{
         options::{
             Args, Subcommands, attributes, branch, commit, commitgraph, config, credential, exclude, free, fsck, index,
-            mailmap, merge, odb, revision, tag, tree, worktree,
+            mailmap, merge, odb, revision, tag, tree, watch, worktree,
         },
         show_progress,
     },
@@ -126,6 +126,7 @@ pub fn main() -> Result<()> {
                 max_bytes: command.max_bytes.get(),
                 root_check_interval: (command.root_check_ms != 0)
                     .then(|| std::time::Duration::from_millis(command.root_check_ms)),
+                ..Default::default()
             },
             gix::notify::plumbing::Budget {
                 max_events: command.batch_events.get(),
@@ -135,12 +136,29 @@ pub fn main() -> Result<()> {
             std::io::stderr().lock(),
             should_interrupt,
         ),
-        Subcommands::Watch(command) => {
-            let (options, poll_interval) = command.into_options()?;
+        Subcommands::Watch(mut command) => {
+            let subcommand = command.cmd.take();
+            let options = command.into_options()?;
+            if let Some(watch::Subcommand::Status { no_pool }) = subcommand {
+                let out = std::io::stdout().lock();
+                let color = out.is_terminal() && std::env::var_os("NO_COLOR").is_none();
+                return core::repository::watch::status(
+                    || repository(Mode::Lenient),
+                    core::repository::watch::StatusOptions {
+                        thread_limit,
+                        poll_interval: options.poll_interval,
+                        retry_interval: options.retry_interval,
+                        no_pool,
+                    },
+                    out,
+                    std::io::stderr().lock(),
+                    color,
+                    should_interrupt,
+                );
+            }
             let monitor = repository(Mode::Lenient)?.monitor(options)?;
             core::repository::watch::function(
                 monitor,
-                poll_interval,
                 || repository(Mode::Lenient),
                 std::io::stdout().lock(),
                 std::io::stderr().lock(),
@@ -360,6 +378,7 @@ pub fn main() -> Result<()> {
             )
         }),
         Subcommands::Status(crate::plumbing::options::status::Platform {
+            monitor,
             ignored,
             skip_ignored_directory_checks,
             untracked,
@@ -370,52 +389,65 @@ pub fn main() -> Result<()> {
             no_write,
             pathspec,
             index_worktree_renames,
-        }) => prepare_and_run("status", auto_verbose, None, move |progress, out, err| {
+        }) => {
             use crate::plumbing::options::status::Submodules;
-            core::repository::status::show(
-                repository(Mode::Lenient)?,
-                pathspec,
-                out,
-                err,
-                progress,
-                core::repository::status::Options {
-                    skip_ignored_directory_checks,
-                    format: match status_format.unwrap_or_default() {
-                        crate::plumbing::options::status::Format::Simplified => {
-                            core::repository::status::Format::Simplified
-                        }
-                        crate::plumbing::options::status::Format::PorcelainV2 => {
-                            core::repository::status::Format::PorcelainV2
-                        }
-                    },
-                    ignored: ignored.map(|ignored| match ignored.unwrap_or_default() {
-                        crate::plumbing::options::status::Ignored::Matching => {
-                            core::repository::status::Ignored::Matching
-                        }
-                        crate::plumbing::options::status::Ignored::Collapsed => {
-                            core::repository::status::Ignored::Collapsed
-                        }
-                    }),
-                    untracked: untracked.map(|mode| match mode.unwrap_or_default() {
-                        crate::plumbing::options::status::Untracked::No => gix::status::UntrackedFiles::None,
-                        crate::plumbing::options::status::Untracked::Normal => gix::status::UntrackedFiles::Collapsed,
-                        crate::plumbing::options::status::Untracked::All => gix::status::UntrackedFiles::Files,
-                    }),
-                    output_format: format,
-                    statistics,
-                    ahead_behind,
-                    thread_limit,
-                    allow_write: !no_write,
-                    index_worktree_renames: index_worktree_renames.map(|percentage| percentage.unwrap_or(0.5)),
-                    submodules: submodules.map(|submodules| match submodules {
-                        Submodules::All => core::repository::status::Submodules::All,
-                        Submodules::RefChange => core::repository::status::Submodules::RefChange,
-                        Submodules::Modifications => core::repository::status::Submodules::Modifications,
-                        Submodules::None => core::repository::status::Submodules::None,
-                    }),
+            let options = core::repository::status::Options {
+                skip_ignored_directory_checks,
+                format: match status_format.unwrap_or_default() {
+                    crate::plumbing::options::status::Format::Simplified => {
+                        core::repository::status::Format::Simplified
+                    }
+                    crate::plumbing::options::status::Format::PorcelainV2 => {
+                        core::repository::status::Format::PorcelainV2
+                    }
                 },
-            )
-        }),
+                ignored: ignored.map(|ignored| match ignored.unwrap_or_default() {
+                    crate::plumbing::options::status::Ignored::Matching => core::repository::status::Ignored::Matching,
+                    crate::plumbing::options::status::Ignored::Collapsed => {
+                        core::repository::status::Ignored::Collapsed
+                    }
+                }),
+                untracked: untracked.map(|mode| match mode.unwrap_or_default() {
+                    crate::plumbing::options::status::Untracked::No => gix::status::UntrackedFiles::None,
+                    crate::plumbing::options::status::Untracked::Normal => gix::status::UntrackedFiles::Collapsed,
+                    crate::plumbing::options::status::Untracked::All => gix::status::UntrackedFiles::Files,
+                }),
+                output_format: format,
+                statistics,
+                ahead_behind,
+                thread_limit,
+                allow_write: !no_write,
+                index_worktree_renames: index_worktree_renames.map(|percentage| percentage.unwrap_or(0.5)),
+                submodules: submodules.map(|submodules| match submodules {
+                    Submodules::All => core::repository::status::Submodules::All,
+                    Submodules::RefChange => core::repository::status::Submodules::RefChange,
+                    Submodules::Modifications => core::repository::status::Submodules::Modifications,
+                    Submodules::None => core::repository::status::Submodules::None,
+                }),
+            };
+            if monitor {
+                let out = std::io::stdout();
+                let interactive = out.is_terminal() && std::env::var_os("TERM").is_none_or(|term| term != "dumb");
+                core::repository::status::monitor(
+                    || repository(Mode::Lenient),
+                    out.lock(),
+                    std::io::stderr().lock(),
+                    options,
+                    || {
+                        interactive.then(|| {
+                            terminal_size::terminal_size().map_or((80, 24), |(width, height)| {
+                                (usize::from(width.0), usize::from(height.0))
+                            })
+                        })
+                    },
+                    should_interrupt,
+                )
+            } else {
+                prepare_and_run("status", auto_verbose, None, move |progress, out, err| {
+                    core::repository::status::show(repository(Mode::Lenient)?, pathspec, out, err, progress, options)
+                })
+            }
+        }
         Subcommands::Dirwalk(args) => prepare_and_run("dirwalk", auto_verbose, None, move |_progress, out, err| {
             let repo = repository(Mode::Lenient)?;
             let options = args.walk_options(repo.dirwalk_options()?, format);
@@ -1475,8 +1507,23 @@ mod tests {
     fn notification_and_monitor_arguments_are_available() -> gix::error::TestResult {
         use clap::Parser;
 
+        for flag in ["--monitor", "--watch"] {
+            let args =
+                Args::try_parse_from(["gix", "status", flag, "--untracked=all", "--ahead-behind", "--no-write"])?;
+            assert!(
+                matches!(args.cmd, Subcommands::Status(options) if options.monitor),
+                "{flag} enables status monitoring"
+            );
+            for conflict in ["path", "--ignored", "--skip-ignored-directory-checks", "--statistics"] {
+                assert!(
+                    Args::try_parse_from(["gix", "status", flag, conflict]).is_err(),
+                    "{flag} conflicts with {conflict}"
+                );
+            }
+        }
         for arguments in [
             vec!["gix", "notify"],
+            vec!["gix", "watch", "--worktree-coverage", "exclude-ignored-files"],
             vec![
                 "gix",
                 "notify",
@@ -1512,8 +1559,11 @@ mod tests {
             vec!["gix", "notify", "--batch-events", "0"],
             vec!["gix", "notify", "--batch-bytes", "0"],
             vec!["gix", "watch", "--all-worktrees", "--no-metadata"],
+            vec!["gix", "watch", "--worktree-coverage", "ignore-aware"],
             vec!["gix", "watch", "--retry-ms", "0"],
             vec!["gix", "watch", "--poll-ms", "0"],
+            vec!["gix", "watch", "--no-pool"],
+            vec!["gix", "watch", "status", "--poll-ms", "0"],
             vec!["gix", "fsmonitor", "hook", "1", "token"],
             vec!["gix", "fsmonitor", "status", "--idle-timeout", "3"],
         ] {
@@ -1539,6 +1589,10 @@ mod tests {
             "repo/.git/worktrees/one",
             "--worktree-filter",
             "repo/.git/worktrees/two",
+            "--checkout-filter",
+            "repo/.git",
+            "--checkout-filter",
+            "repo/.git/worktrees/two",
             "--additional-path",
             "application/state",
             "--additional-path",
@@ -1547,11 +1601,21 @@ mod tests {
         let Subcommands::Watch(platform) = args.cmd else {
             panic!("watch arguments select the repository monitor")
         };
-        let (options, _) = platform.into_options()?;
+        let options = platform.into_options()?;
+        assert_eq!(
+            options.worktree_coverage,
+            Some(gix::notify::WorktreeCoverage::ExcludeIgnoredFiles),
+            "watch filters ignored, untracked files by default"
+        );
         assert_eq!(
             options.worktree_filter,
             Some(vec!["repo/.git/worktrees/one".into(), "repo/.git/worktrees/two".into()]),
-            "private Git directories filter native coverage"
+            "the worktree filter limits subscriptions to additional worktrees"
+        );
+        assert_eq!(
+            options.checkout_filter,
+            Some(vec!["repo/.git".into(), "repo/.git/worktrees/two".into()]),
+            "the checkout filter selects native file watches independently of subscriptions"
         );
         assert_eq!(
             options
@@ -1584,6 +1648,91 @@ mod tests {
         assert!(
             Args::try_parse_from(["gix", "watch", "--worktree-filter", "repo/.git/worktrees/one"]).is_err(),
             "worktree filtering requires linked-worktree coverage"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn watch_status_selects_its_own_coverage() -> gix::error::TestResult {
+        use clap::Parser;
+        let Subcommands::Watch(platform) = Args::try_parse_from(["gix", "watch", "status"])?.cmd else {
+            panic!("watch status selects the repository monitor")
+        };
+        use watch::Subcommand::Status;
+        assert!(
+            matches!(platform.cmd, Some(Status { no_pool: false })),
+            "status uses the watch pool by default"
+        );
+        assert_eq!(platform.poll_ms, 250, "the default idle wait stays at 250 ms");
+        let Subcommands::Watch(custom) =
+            Args::try_parse_from(["gix", "watch", "status", "--retry-ms", "20", "--no-pool"])?.cmd
+        else {
+            panic!("status accepts retry options and independent watchers")
+        };
+        assert!(
+            matches!(custom.cmd, Some(Status { no_pool: true })),
+            "status can use independent watchers"
+        );
+        assert_eq!(custom.retry_ms, 20);
+        for args in [
+            vec!["gix", "watch", "status", "--poll-ms", "800"],
+            vec!["gix", "watch", "--poll-ms", "800"],
+        ] {
+            let Subcommands::Watch(platform) = Args::try_parse_from(args)?.cmd else {
+                panic!("watch arguments select the repository monitor")
+            };
+            assert_eq!(
+                platform.into_options()?.poll_interval,
+                std::time::Duration::from_millis(800),
+                "both watch modes allow longer idle waits"
+            );
+        }
+        assert!(
+            Args::try_parse_from(["gix", "watch", "--no-metadata", "status"]).is_err(),
+            "raw watch options cannot disable status monitoring"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn watch_checkout_filter_works_without_all_worktrees_but_requires_coverage() -> gix::error::TestResult {
+        use clap::Parser;
+
+        for (arguments, expected) in [
+            (vec!["gix", "watch"], None),
+            (
+                vec!["gix", "watch", "--checkout-filter", ".git"],
+                Some(vec![".git".into()]),
+            ),
+        ] {
+            let Subcommands::Watch(platform) = Args::try_parse_from(arguments)?.cmd else {
+                panic!("watch arguments select the repository monitor")
+            };
+            let options = platform.into_options()?;
+            assert_eq!(
+                options.checkout_filter, expected,
+                "checkout filtering is opt-in and can select the primary checkout alone"
+            );
+        }
+
+        let Subcommands::Watch(platform) = Args::try_parse_from([
+            "gix",
+            "watch",
+            "--checkout-filter",
+            ".git",
+            "--worktree-coverage",
+            "none",
+        ])?
+        .cmd
+        else {
+            panic!("watch arguments select the repository monitor")
+        };
+        let err = platform
+            .into_options()
+            .expect_err("checkout filtering cannot be used when coverage is disabled");
+        assert!(
+            err.to_string().contains("--checkout-filter requires worktree coverage"),
+            "the error explains why the filter cannot be applied: {err}"
         );
         Ok(())
     }

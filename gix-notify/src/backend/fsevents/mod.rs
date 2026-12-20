@@ -2,12 +2,9 @@
 //! native callbacks and acknowledges observed markers.
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::{CStr, CString, OsString, c_void},
-    os::unix::{
-        ffi::{OsStrExt, OsStringExt},
-        fs::MetadataExt,
-    },
-    path::{Path, PathBuf},
+    ffi::{CStr, CString, OsStr, c_void},
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    path::{Component, Path, PathBuf},
     ptr::NonNull,
     sync::mpsc::{self, SyncSender},
     thread::JoinHandle,
@@ -16,7 +13,7 @@ use std::{
 
 use dispatch2::{DispatchQueue, DispatchRetained};
 use gix_error::{ErrorExt, Result, ResultExt, conflict, message, validation};
-use gix_parallel::{Mutable, OwnShared, lock};
+use gix_parallel::{Mutable, MutableOnDemand, OwnShared, WeakShared, get_mut, get_ref, lock};
 use objc2_core_foundation::{
     CFIndex, CFMutableArray, CFRetained, CFString, CFURL, CFURLPathStyle, kCFTypeArrayCallBacks,
 };
@@ -31,7 +28,7 @@ mod mounts;
 const KNOWN_FLAGS: u32 = 0x007f_ffff;
 
 enum Command {
-    Replace(Vec<Watch>, SyncSender<Result>),
+    Replace(Vec<Watch>, SyncSender<Result<WeakShared<Context>>>),
     Synchronize {
         directory: PathBuf,
         generation: u64,
@@ -43,6 +40,7 @@ enum Command {
 pub(crate) struct Backend {
     commands: Option<SyncSender<Command>>,
     worker: Option<JoinHandle<()>>,
+    context: WeakShared<Context>,
 }
 
 impl Backend {
@@ -56,7 +54,7 @@ impl Backend {
                 let sender = OwnShared::new(sender);
                 let mut stream = Some(match Stream::new(&watches, sender.clone()) {
                     Ok(stream) => {
-                        let _ = ready.send(Ok(()));
+                        let _ = ready.send(Ok(OwnShared::downgrade(&stream.context)));
                         stream
                     }
                     Err(error) => {
@@ -86,8 +84,8 @@ impl Backend {
                             drop(stream.take());
                             match Stream::new(&watches, sender.clone()) {
                                 Ok(replacement) => {
+                                    let _ = reply.send(Ok(OwnShared::downgrade(&replacement.context)));
                                     stream = Some(replacement);
-                                    let _ = reply.send(Ok(()));
                                 }
                                 Err(error) => {
                                     let _ = reply.send(Err(error));
@@ -121,11 +119,12 @@ impl Backend {
                 }
             })
             .or_raise(|| message("could not start the FSEvents control worker"))?;
-        let out = Self {
+        let mut out = Self {
             commands: Some(commands),
             worker: Some(worker),
+            context: WeakShared::new(),
         };
-        initialized
+        out.context = initialized
             .recv()
             .or_raise(|| conflict("FSEvents stopped during initialization"))??;
         Ok(out)
@@ -139,9 +138,87 @@ impl Backend {
         commands
             .send(Command::Replace(watches.to_vec(), reply))
             .or_raise(|| conflict("FSEvents stopped before replacing its roots"))?;
-        receive
+        self.context = receive
             .recv()
-            .or_raise(|| conflict("FSEvents stopped while replacing its roots"))?
+            .or_raise(|| conflict("FSEvents stopped while replacing its roots"))??;
+        Ok(())
+    }
+
+    /// Grow a canonical directory filter without changing the stream's roots.
+    pub(crate) fn extend_filter(&self, current: &mut Vec<Watch>, additions: &[Watch]) -> bool {
+        let Some(context) = self.context.upgrade() else {
+            return false;
+        };
+        if !context.canonical
+            || additions
+                .iter()
+                .any(|watch| !context.roots.iter().any(|root| watch.path.starts_with(&root.path)))
+            || context.verify_roots().is_err()
+        {
+            return false;
+        }
+        let mut watches = get_mut(&context.watches);
+        if !context.roots.iter().all(|root| watches.contains_key(&root.path)) {
+            return false;
+        }
+        for watch in additions {
+            let pos = current.partition_point(|old| old.path < watch.path);
+            // In a reduced, path-sorted set only the preceding watch can cover this path.
+            if pos > 0 && current[pos - 1].recursive && watch.path.starts_with(&current[pos - 1].path) {
+                continue;
+            }
+            if watch.recursive {
+                let end = pos + current[pos..].partition_point(|old| old.path.starts_with(&watch.path));
+                for old in current.splice(pos..end, [watch.clone()]) {
+                    watches.remove(&old.path);
+                }
+            } else if current.get(pos).is_none_or(|old| old.path != watch.path) {
+                current.insert(pos, watch.clone());
+            } else {
+                continue;
+            }
+            watches.insert(watch.path.clone(), watch.recursive);
+        }
+        true
+    }
+
+    /// The caller supplies canonical paths and reconciles newly covered contents.
+    pub(crate) fn update_filter(&self, requested: &[Watch]) -> bool {
+        let Some(context) = self.context.upgrade() else {
+            return false;
+        };
+        // Both lists are sorted by path. Each retained root must precede all its descendants.
+        let mut watches = requested.iter().peekable();
+        for root in &context.roots {
+            if watches.next().is_none_or(|watch| watch.path != root.path) {
+                return false;
+            }
+            while watches.next_if(|watch| watch.path.starts_with(&root.path)).is_some() {}
+        }
+        if !context.canonical || watches.next().is_some() || context.verify_roots().is_err() {
+            return false;
+        }
+        let logical = requested
+            .iter()
+            .map(|watch| (watch.path.clone(), watch.recursive))
+            .collect();
+        *get_mut(&context.watches) = logical;
+        true
+    }
+
+    pub(crate) fn remove_subtree(&self, path: &Path) -> bool {
+        let Some(context) = self.context.upgrade() else {
+            return false;
+        };
+        let mut watches = get_mut(&context.watches);
+        if !context.canonical
+            || !watches.contains_key(path)
+            || !path.ancestors().skip(1).any(|parent| watches.contains_key(parent))
+        {
+            return false;
+        }
+        watches.retain(|watch, _| !watch.starts_with(path));
+        true
     }
 
     pub(crate) fn synchronize_at(
@@ -198,7 +275,7 @@ fn wait_for_fence(
 
 fn check_roots(stream: &mut Option<Stream>, sender: &queue::Sender) -> std::result::Result<(), SynchronizeError> {
     let current = stream.as_ref().ok_or(SynchronizeError::CoverageLost)?;
-    if let Err(error) = current.verify_roots() {
+    if let Err(error) = current.context.verify_roots() {
         // Drain callbacks before reporting loss, and retain the worker's sender until replacement.
         *stream = None;
         sender.publish(Vec::new(), Some(Loss::BackendError), Some(error));
@@ -214,20 +291,43 @@ struct PendingFence {
 }
 
 struct Context {
+    roots: Vec<Root>,
+    // Aliases can share a logical watch. Only one-to-one registrations can be edited
+    // in place, and all such edits preserve canonical paths.
+    canonical: bool,
     pending: Mutable<Option<PendingFence>>,
     sender: OwnShared<queue::Sender>,
-    watches: BTreeMap<PathBuf, bool>,
+    watches: MutableOnDemand<BTreeMap<PathBuf, bool>>,
 }
 
-impl Context {
-    fn accepts(&self, path: &Path) -> bool {
-        self.watches.contains_key(path)
-            || path.parent().is_some_and(|parent| self.watches.contains_key(parent))
-            || path
-                .ancestors()
-                .skip(2)
-                .any(|parent| self.watches.get(parent) == Some(&true))
+fn accepts(watches: &BTreeMap<PathBuf, bool>, path: &Path) -> bool {
+    watches.contains_key(path)
+        || path.parent().is_some_and(|parent| watches.contains_key(parent))
+        || path
+            .ancestors()
+            .skip(2)
+            .any(|parent| watches.get(parent) == Some(&true))
+}
+
+fn subtree_intersects(watches: &BTreeMap<PathBuf, bool>, path: &Path) -> bool {
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return true;
     }
+    watches.iter().any(|(watch, recursive)| {
+        let mut parts = path.components();
+        for part in watch.components() {
+            let Some(actual) = parts.next() else {
+                return true;
+            };
+            let expected = part.as_os_str().as_bytes();
+            let actual = actual.as_os_str().as_bytes();
+            // Native paths may use case or Unicode aliases. Require a provable mismatch.
+            if expected.is_ascii() && actual.is_ascii() && !expected.eq_ignore_ascii_case(actual) {
+                return false;
+            }
+        }
+        *recursive || parts.nth(1).is_none()
+    })
 }
 
 struct Root {
@@ -239,7 +339,6 @@ struct Stream {
     stream: fs::FSEventStreamRef,
     callback_queue: DispatchRetained<DispatchQueue>,
     context: OwnShared<Context>,
-    roots: Vec<Root>,
     local: bool,
     started: bool,
     _paths: CFRetained<CFMutableArray>,
@@ -294,9 +393,13 @@ impl Stream {
             });
         }
         let context = OwnShared::new(Context {
+            roots,
+            canonical: logical
+                .iter()
+                .eq(watches.iter().map(|watch| (&watch.path, &watch.recursive))),
             pending: Mutable::new(None),
             sender,
-            watches: logical,
+            watches: MutableOnDemand::new(logical),
         });
         let mut native_context = fs::FSEventStreamContext {
             version: 0,
@@ -329,7 +432,6 @@ impl Stream {
             stream,
             callback_queue,
             context,
-            roots,
             local,
             started: false,
             _paths: paths,
@@ -351,13 +453,14 @@ impl Stream {
         deadline: Instant,
     ) -> std::result::Result<Fence, SynchronizeError> {
         if !self.local
-            || mounts::has_nonlocal_coverage(&self.context.watches).map_err(|error| self.marker_error(error))?
+            || mounts::has_nonlocal_coverage(&get_ref(&self.context.watches))
+                .map_err(|error| self.marker_error(error))?
         {
             return Err(SynchronizeError::Unsupported);
         }
         self.context.sender.fence(generation)?;
         let directory = directory.canonicalize().map_err(|error| self.marker_error(error))?;
-        if !self.roots.iter().any(|root| directory.starts_with(&root.path)) {
+        if !self.context.roots.iter().any(|root| directory.starts_with(&root.path)) {
             return Err(SynchronizeError::Unsupported);
         }
         if !is_local(&directory).map_err(|error| {
@@ -412,7 +515,9 @@ impl Stream {
         );
         SynchronizeError::CoverageLost
     }
+}
 
+impl Context {
     fn verify_roots(&self) -> Result {
         for root in &self.roots {
             match identity(&root.path) {
@@ -515,42 +620,47 @@ unsafe extern "C-unwind" fn callback(
         let mut loss = None;
         let marker_path = lock(&context.pending).as_ref().map(|pending| pending.path.clone());
         let mut marker_seen = false;
+        let watches = get_ref(&context.watches);
         for index in 0..count {
             let (path, flags) = unsafe {
                 // SAFETY: FSEvents provides count C-string pointers and flags valid until callback return.
                 let path = *paths.cast::<*const std::ffi::c_char>().as_ptr().add(index);
                 (CStr::from_ptr(path).to_bytes(), *flags.as_ptr().add(index))
             };
-            if flags & !KNOWN_FLAGS != 0
-                || flags
-                    & (fs::kFSEventStreamEventFlagMustScanSubDirs
-                        | fs::kFSEventStreamEventFlagUserDropped
-                        | fs::kFSEventStreamEventFlagKernelDropped
-                        | fs::kFSEventStreamEventFlagRootChanged
-                        | fs::kFSEventStreamEventFlagEventIdsWrapped
-                        | fs::kFSEventStreamEventFlagMount
-                        | fs::kFSEventStreamEventFlagUnmount)
-                    != 0
+            let path = Path::new(OsStr::from_bytes(path));
+            let stream_loss = flags
+                & (!KNOWN_FLAGS
+                    | fs::kFSEventStreamEventFlagUserDropped
+                    | fs::kFSEventStreamEventFlagKernelDropped
+                    | fs::kFSEventStreamEventFlagRootChanged
+                    | fs::kFSEventStreamEventFlagEventIdsWrapped
+                    | fs::kFSEventStreamEventFlagMount
+                    | fs::kFSEventStreamEventFlagUnmount)
+                != 0;
+            if stream_loss
+                || loss.is_none()
+                    && flags & fs::kFSEventStreamEventFlagMustScanSubDirs != 0
+                    && (flags & fs::kFSEventStreamEventFlagHistoryDone != 0 || subtree_intersects(&watches, path))
             {
                 loss = Some(Loss::Rescan);
             }
             if flags & fs::kFSEventStreamEventFlagHistoryDone != 0 {
                 continue;
             }
-            let path = PathBuf::from(OsString::from_vec(path.to_vec()));
-            if marker_path.as_ref() == Some(&path) {
+            if marker_path.as_deref() == Some(path) {
                 marker_seen = true;
                 continue;
             }
-            if context.accepts(&path) {
+            if accepts(&watches, path) {
                 let (kind, path_kind) = translate(flags);
                 events.push(Event {
-                    paths: vec![path],
+                    paths: vec![path.to_owned()],
                     kind,
                     path_kind,
                 });
             }
         }
+        drop(watches);
         if !events.is_empty() || loss.is_some() {
             context.sender.publish(events, loss, None);
         }

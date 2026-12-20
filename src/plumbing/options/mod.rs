@@ -120,7 +120,7 @@ pub enum Subcommands {
     Fsck(fsck::Platform),
     /// Print raw filesystem notifications for paths until interrupted.
     Notify(notify::Platform),
-    /// Print repository and worktree invalidations until interrupted.
+    /// Watch repository changes. Without a subcommand, print raw invalidations.
     Watch(watch::Platform),
     /// Serve and control a self-spawning filesystem monitor daemon for Git.
     Fsmonitor(fsmonitor::Platform),
@@ -316,20 +316,41 @@ pub mod watch {
 
     #[derive(Debug, Clone, Copy, Default, clap::ValueEnum)]
     pub enum Coverage {
-        /// Watch tracked and unignored directories, stopping at nested repositories.
+        /// Skip ignored paths unless tracked, and stop at nested repositories.
         #[default]
-        IgnoreAware,
+        ExcludeIgnoredFiles,
         /// Include ignored paths and nested repositories.
         All,
         /// Disable automatic worktree coverage.
         None,
     }
 
+    #[derive(Debug, clap::Subcommand)]
+    pub enum Subcommand {
+        /// Log status, refs and layout changes across all worktrees until interrupted.
+        ///
+        /// Follow new worktrees, unignored nested repositories and initialized submodules.
+        /// Each batch shows elapsed time, checkout and HEAD. The two file columns show
+        /// staged and unstaged status. ?? marks untracked files and .. marks paths
+        /// that left the status list. A full scan prints only changes after startup.
+        /// ! marks an entry whose status is unknown. Incomplete scans still report readable files.
+        /// Failed checkout refreshes retry at the interval set by `--retry-ms` until they succeed.
+        /// Rapid changes can coalesce between observations. Press Ctrl-C to stop.
+        Status {
+            /// Disable the shared filesystem watch pool.
+            #[clap(long)]
+            no_pool: bool,
+        },
+    }
+
     #[derive(Debug, clap::Parser)]
     #[clap(
-        after_help = "File invalidations are hints, not an operation history. Directory scopes, full invalidations, and coverage loss require reconciliation. Other worktrees share metadata subscriptions and report lifecycle changes separately. This command logs updates without maintaining a cached baseline."
+        args_conflicts_with_subcommands = true,
+        after_help = "Without a subcommand, file invalidations are hints. Directory scopes, full invalidations and coverage loss require reconciliation. Use 'gix watch status' for a running log of status changes."
     )]
     pub struct Platform {
+        #[clap(subcommand)]
+        pub cmd: Option<Subcommand>,
         /// Report worktree invalidations without repository metadata.
         #[clap(long, conflicts_with = "all_worktrees")]
         pub no_metadata: bool,
@@ -339,10 +360,16 @@ pub mod watch {
         /// Limit --all-worktrees to these private Git directories; repeatable.
         #[clap(long, value_name = "GIT_DIR", requires = "all_worktrees")]
         pub worktree_filter: Option<Vec<PathBuf>>,
+        /// Limit native file watches to these private Git directories (including the primary if listed);
+        ///
+        /// Pass a Git directory such as `.git` or `.git/worktrees/feature`, not the checkout root.
+        /// Does not limit metadata subscriptions. Requires `--worktree-coverage` other than `none`.
+        #[clap(long, value_name = "GIT_DIR")]
+        pub checkout_filter: Option<Vec<PathBuf>>,
         /// Request full invalidations when an application file or directory changes; repeatable.
         #[clap(long = "additional-path", value_name = "PATH")]
         pub additional_paths: Vec<PathBuf>,
-        /// Select directory coverage. File invalidations remain unfiltered.
+        /// Select which worktree paths to observe.
         #[clap(long, value_enum, default_value_t = Coverage::default())]
         pub worktree_coverage: Coverage,
         /// Metadata quiet period in milliseconds; zero publishes immediately.
@@ -351,18 +378,24 @@ pub mod watch {
         /// Maximum metadata burst delay in milliseconds; zero publishes immediately.
         #[clap(long, default_value_t = 250)]
         pub max_latency_ms: u64,
-        /// Failed discovery or watch-registration retry interval in milliseconds.
-        #[clap(long, default_value_t = 5000, value_parser = clap::value_parser!(u64).range(1..))]
+        /// Retry interval for discovery, watch registration and status, in milliseconds.
+        /// Also sets the cooldown between full scans after repeated event loss.
+        #[clap(long, global = true, default_value_t = 5000, value_parser = clap::value_parser!(u64).range(1..))]
         pub retry_ms: u64,
-        /// Maximum idle wait in milliseconds, also bounded by the monitor's deadlines.
-        #[clap(long, default_value_t = 250, value_parser = clap::value_parser!(u64).range(1..))]
+        /// Maximum idle wait in milliseconds between notification checks. Earlier deadlines take precedence.
+        #[clap(long, global = true, default_value_t = 250, value_parser = clap::value_parser!(u64).range(1..))]
         pub poll_ms: u64,
     }
 
     impl Platform {
-        pub fn into_options(self) -> gix::Result<(gix::notify::Options, Duration)> {
-            use gix::error::{bail, message};
+        pub fn into_options(self) -> gix::Result<gix::notify::Options> {
+            use gix::error::{bail, message, validation};
 
+            if self.checkout_filter.is_some() && matches!(self.worktree_coverage, Coverage::None) {
+                bail!(validation(
+                    "--checkout-filter requires worktree coverage other than 'none'"
+                ));
+            }
             let now = Instant::now();
             for (milliseconds, flag) in [
                 (self.debounce_ms, "--debounce-ms"),
@@ -374,39 +407,39 @@ pub mod watch {
                     bail!(message!("{flag} exceeds the platform's clock range"));
                 }
             }
-            Ok((
-                gix::notify::Options {
-                    metadata: !self.no_metadata,
-                    all_worktrees: self.all_worktrees,
-                    worktree_filter: self.worktree_filter,
-                    additional_paths: self
-                        .additional_paths
-                        .into_iter()
-                        .map(|path| gix::notify::InvalidationPath {
-                            path,
-                            changes: gix::notify::Changes {
-                                references: true,
-                                index: true,
-                                configuration: true,
-                                ignores: true,
-                                attributes: true,
-                                operations: true,
-                                layout: true,
-                                worktree: Some(gix::notify::Scope::All),
-                            },
-                        })
-                        .collect(),
-                    worktree_coverage: match self.worktree_coverage {
-                        Coverage::IgnoreAware => Some(gix::notify::WorktreeCoverage::IgnoreAware),
-                        Coverage::All => Some(gix::notify::WorktreeCoverage::All),
-                        Coverage::None => None,
-                    },
-                    metadata_debounce: Duration::from_millis(self.debounce_ms),
-                    max_latency: Duration::from_millis(self.max_latency_ms),
-                    retry_interval: Duration::from_millis(self.retry_ms),
+            Ok(gix::notify::Options {
+                metadata: !self.no_metadata,
+                all_worktrees: self.all_worktrees,
+                worktree_filter: self.worktree_filter,
+                checkout_filter: self.checkout_filter,
+                additional_paths: self
+                    .additional_paths
+                    .into_iter()
+                    .map(|path| gix::notify::InvalidationPath {
+                        path,
+                        changes: gix::notify::Changes {
+                            references: true,
+                            index: true,
+                            configuration: true,
+                            ignores: true,
+                            attributes: true,
+                            operations: true,
+                            layout: true,
+                            worktree: Some(gix::notify::Scope::All),
+                        },
+                    })
+                    .collect(),
+                worktree_coverage: match self.worktree_coverage {
+                    Coverage::ExcludeIgnoredFiles => Some(gix::notify::WorktreeCoverage::ExcludeIgnoredFiles),
+                    Coverage::All => Some(gix::notify::WorktreeCoverage::All),
+                    Coverage::None => None,
                 },
-                Duration::from_millis(self.poll_ms),
-            ))
+                metadata_debounce: Duration::from_millis(self.debounce_ms),
+                max_latency: Duration::from_millis(self.max_latency_ms),
+                retry_interval: Duration::from_millis(self.retry_ms),
+                poll_interval: Duration::from_millis(self.poll_ms),
+                ..Default::default()
+            })
         }
     }
 }
@@ -571,6 +604,13 @@ pub mod status {
     #[derive(Debug, clap::Parser)]
     #[command(about = "Compute repository status similar to `git status`")]
     pub struct Platform {
+        /// Refresh this worktree's status in place until Ctrl-C.
+        ///
+        /// Watches the whole worktree without writing the index. On a terminal, long
+        /// lines and lists are shortened to fit. Redirect output for complete snapshots
+        /// separated by a blank line whenever the displayed status changes.
+        #[clap(long, visible_alias = "watch", conflicts_with_all = ["ignored", "skip_ignored_directory_checks", "statistics", "pathspec"])]
+        pub monitor: bool,
         /// The way status data is displayed.
         #[clap(long, short = 'f')]
         pub format: Option<Format>,
@@ -601,7 +641,7 @@ pub mod status {
         /// Enable rename tracking between the index and the working tree, preventing the collapse of folders as well.
         #[clap(long, value_parser = ParseRenameFraction)]
         pub index_worktree_renames: Option<Option<f32>>,
-        /// The git path specifications to list attributes for, or unset to read from stdin one per line.
+        /// Limit status to these Git path specifications.
         #[clap(value_parser = CheckPathSpec)]
         pub pathspec: Vec<BString>,
     }
@@ -610,7 +650,7 @@ pub mod status {
 pub mod dirwalk {
     use gix::{
         bstr::BString,
-        dir::walk::{EmissionMode, ForDeletionMode, IgnoredForDeletion},
+        dir::walk::{EmissionMode, ForDeletionMode, IgnoredDirectories, IgnoredForDeletion},
         dirwalk::Options,
     };
 
@@ -719,7 +759,7 @@ pub mod dirwalk {
         /// Probe a deletion walk using the given repository-search mode.
         #[clap(long, value_enum, require_equals = true, num_args = 0..=1, default_missing_value = "checked")]
         for_deletion: Option<DeletionMode>,
-        /// Select the ignored entries eligible for deletion when ignored emission is enabled.
+        /// Select the ignored entries eligible for deletion.
         #[clap(long, value_enum, default_value = "none")]
         ignored_for_deletion: IgnoredDeletionScope,
         /// Limit implicit pathspec matches to the current directory within the repository.
@@ -742,6 +782,12 @@ pub mod dirwalk {
             defaults: Options,
             output_format: gitoxide_core::OutputFormat,
         ) -> gitoxide_core::repository::dirwalk::Options {
+            let ignored = self.ignored.map(EmissionMode::from);
+            let ignored_directories = ignored.map_or(IgnoredDirectories::Opaque, |mode| IgnoredDirectories::Inspect {
+                check_empty: mode == EmissionMode::CollapseDirectory
+                    && !self.emit_empty_directories
+                    && !self.skip_ignored_directory_checks,
+            });
             gitoxide_core::repository::dirwalk::Options {
                 output_format,
                 statistics: self.statistics,
@@ -751,13 +797,13 @@ pub mod dirwalk {
                 pathspec_matches_result: self.pathspec_matches_result,
                 dirwalk: defaults
                     .emit_untracked(self.untracked.into())
-                    .emit_ignored(self.ignored.map(Into::into))
+                    .emit_ignored(ignored)
+                    .ignored_directories(ignored_directories)
                     .emit_tracked(self.emit_tracked)
                     .emit_empty_directories(self.emit_empty_directories)
                     .emit_collapsed(self.emit_collapsed)
                     .recurse_repositories(self.recurse_repositories)
                     .classify_untracked_bare_repositories(self.classify_untracked_bare_repositories)
-                    .skip_ignored_directory_checks(self.skip_ignored_directory_checks)
                     .for_deletion(self.for_deletion.map(Into::into))
                     .ignored_for_deletion(self.ignored_for_deletion.into())
                     .symlinks_to_directories_are_ignored_like_directories(

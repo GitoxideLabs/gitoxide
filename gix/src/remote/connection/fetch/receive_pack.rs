@@ -314,7 +314,8 @@ impl gix_protocol::fetch::Negotiate for Negotiate<'_, '_, '_> {
                         .into_iter()
                         .filter(|path| path.ends_with("objects"))
                         .filter_map(move |path| {
-                            crate::open_opts(path.parent()?, open_options.clone_without_trust()).ok()
+                            crate::open_opts(path.parent()?, open_options.clone_without_trust().open_path_as_is(true))
+                                .ok()
                         })
                         .map(|repo| (repo.refs, repo.objects)))
                 }

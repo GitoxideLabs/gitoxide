@@ -294,6 +294,208 @@ fn nonrecursive_directory_and_nested_file_keep_independent_scopes() -> TestResul
 }
 
 #[test]
+fn nested_reads_follow_recreated_names_without_publishing_stale_paths() -> TestResult {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    let child = root.join("child");
+    let moved = root.join("moved");
+    std::fs::create_dir(&child)?;
+    let (mut watcher, receive) = watch_with_options(
+        &root,
+        false,
+        Options {
+            root_check_interval: None,
+            ..Options::default()
+        },
+    )?;
+    let generation = watcher.drain(Budget::default()).generation;
+    assert!(
+        watcher.try_add_subtrees(&[Watch {
+            path: child.clone(),
+            recursive: true
+        }]),
+        "adding a nested read succeeds"
+    );
+    std::fs::rename(&child, &moved)?;
+    std::fs::write(moved.join("stale"), "outside the subscription")?;
+    let changed = |events: &[Event]| events.iter().any(|event| event.paths.contains(&child));
+    let events = observe(&mut watcher, &receive, changed);
+    assert!(
+        !events.iter().any(|event| event.paths.contains(&child.join("stale"))),
+        "a moved handle must not attribute changes to the old name"
+    );
+    std::fs::create_dir(&child)?;
+    observe(&mut watcher, &receive, |events| {
+        events
+            .iter()
+            .any(|event| event.kind == EventKind::Create && event.paths.contains(&child))
+    });
+    let file = child.join("current");
+    std::fs::write(&file, "under the new object")?;
+    let events = observe(&mut watcher, &receive, |events| {
+        events.iter().any(|event| event.paths.contains(&file))
+    });
+    assert!(
+        !events.iter().any(|event| event.paths.contains(&child.join("stale"))),
+        "the replacement does not inherit stale events"
+    );
+    assert_eq!(
+        watcher.drain(Budget::default()).generation,
+        generation,
+        "the parent maintained coverage while absent"
+    );
+    Ok(())
+}
+
+#[test]
+fn rapid_subtree_turnover_preserves_queued_sibling_events_in_a_pool() -> TestResult {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    let child = root.join("child");
+    let sibling = root.join("sibling");
+    std::fs::create_dir(&child)?;
+    std::fs::create_dir(&sibling)?;
+    let pool = gix_notify::WatchPool::default();
+    let mut watcher = pool.watcher();
+    watcher.replace([
+        Watch {
+            path: root,
+            recursive: false,
+        },
+        Watch {
+            path: sibling.clone(),
+            recursive: true,
+        },
+    ])?;
+    let generation = watcher.drain(Budget::default()).generation;
+    let (send, receive) = mpsc::sync_channel(1);
+    watcher.set_waker(move || {
+        let _ = send.try_send(());
+    });
+    let addition = Watch {
+        path: child.clone(),
+        recursive: true,
+    };
+    let mut expected = Vec::new();
+    for n in 0..16 {
+        let file = sibling.join(n.to_string());
+        std::fs::write(&file, "sibling activity")?;
+        expected.push(file);
+        assert!(
+            watcher.try_add_subtrees(std::slice::from_ref(&addition)),
+            "each new directory is armed"
+        );
+        std::fs::write(child.join("active"), "can complete during cancellation")?;
+        assert!(watcher.try_remove_subtree(&child), "only the child is retired");
+        std::fs::remove_dir_all(&child)?;
+        std::fs::create_dir(&child)?;
+    }
+    observe(&mut watcher, &receive, |events| {
+        expected
+            .iter()
+            .all(|path| events.iter().any(|event| event.paths.contains(path)))
+    });
+    assert_eq!(
+        watcher.drain(Budget::default()).generation,
+        generation,
+        "turnover preserves the generation"
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_incremental_registration_keeps_existing_reads_and_can_be_retried() -> TestResult {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    let first = root.join("a");
+    let blocked = root.join("b");
+    std::fs::create_dir(&first)?;
+    std::fs::create_dir(&blocked)?;
+    let (mut watcher, receive) = watch(&root, false)?;
+    let generation = watcher.drain(Budget::default()).generation;
+    let additions = [&first, &blocked].map(|path| Watch {
+        path: path.clone(),
+        recursive: true,
+    });
+    let exclusive = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&blocked)?;
+    assert!(
+        !watcher.try_add_subtrees(&additions),
+        "a sharing violation rejects the whole update"
+    );
+    drop(exclusive);
+    let rejected = first.join("rejected");
+    let retained = root.join("retained");
+    std::fs::write(&rejected, "no speculative read")?;
+    std::fs::write(&retained, "root read survives")?;
+    let events = observe(&mut watcher, &receive, |events| {
+        events.iter().any(|event| event.paths.contains(&retained))
+    });
+    assert!(
+        !events.iter().any(|event| event.paths.contains(&rejected)),
+        "a failed update never installs partial coverage"
+    );
+    assert_eq!(
+        watcher.drain(Budget::default()).generation,
+        generation,
+        "failure preserves the original generation"
+    );
+    assert!(
+        watcher.try_add_subtrees(&additions),
+        "the complete update can be retried"
+    );
+    for dir in [first, blocked] {
+        let file = dir.join("included");
+        std::fs::write(&file, "inside the retry")?;
+        observe(&mut watcher, &receive, |events| {
+            events.iter().any(|event| event.paths.contains(&file))
+        });
+    }
+    Ok(())
+}
+
+#[test]
+fn a_subsumed_addition_still_checks_the_covering_root() -> TestResult {
+    let fixture = tempfile::tempdir()?;
+    let parent = fixture.path().canonicalize()?;
+    let root = parent.join("root");
+    let shallow = parent.join("shallow");
+    let child = shallow.join("child");
+    std::fs::create_dir_all(&child)?;
+    std::fs::create_dir(&root)?;
+    let mut watcher = Watcher::new(Options {
+        root_check_interval: None,
+        ..Options::default()
+    })?;
+    watcher.replace([(&root, true), (&shallow, false)].map(|(path, recursive)| Watch {
+        path: path.clone(),
+        recursive,
+    }))?;
+    assert_eq!(
+        watcher.drain(Budget::default()).loss,
+        Some(Loss::WatchSetChanged),
+        "both roots are initially covered"
+    );
+    std::fs::rename(&root, parent.join("old"))?;
+    std::fs::create_dir(&root)?;
+    let nested = root.join("nested");
+    std::fs::create_dir(&nested)?;
+    assert!(
+        !watcher.try_add_subtrees(&[nested, child].map(|path| Watch { path, recursive: true })),
+        "a displaced root cannot cover new descendants even when the batch also adds a native read"
+    );
+    assert_eq!(
+        watcher.drain(Budget::default()).loss,
+        Some(Loss::BackendError),
+        "displacement requires re-registration"
+    );
+    Ok(())
+}
+
+#[test]
 fn replacing_a_directory_identity_invalidates_coverage_and_can_be_retried() -> TestResult {
     replacing_directory_identity(Options::default().root_check_interval)
 }

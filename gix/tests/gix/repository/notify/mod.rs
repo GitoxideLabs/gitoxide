@@ -1,15 +1,82 @@
 use std::time::{Duration, Instant};
 
 use gix::notify::{
-    Changes, DependencyKind, InvalidationPath, Layout, Options, Outcome, RepositoryMonitor, Scope, WorktreeChange,
-    WorktreeCoverage,
+    Changes, CoverageStatus, DependencyKind, InvalidationPath, Layout, Options, Outcome, RepositoryMonitor, Scope,
+    WorktreeChange, WorktreeCoverage,
 };
 use gix_error::TestResult;
+
+#[cfg(feature = "async-notify")]
+mod processing;
+mod recovery;
+mod subscriptions;
+
+#[test]
+fn application_writes_classify_rules_and_coalesce_literal_paths() {
+    let mut changes = Changes::index();
+    changes.merge(Changes::worktree_paths([
+        "a/*",
+        "a/.GitIgnore",
+        "a/*",
+        "b/.gitattributes",
+    ]));
+    assert!(changes.index && changes.ignores && changes.attributes);
+    assert!(matches!(changes.worktree, Some(Scope::Paths(ref paths))
+        if paths.len() == 3 && paths[0].path == "a/*" && paths[0].kind == gix::notify::plumbing::EventKind::Any));
+    assert!(Changes::worktree_paths(std::iter::empty::<&str>()).is_empty());
+    assert_eq!(Changes::worktree_paths([""]), Changes::all_worktree());
+    let modules = Changes::worktree_paths([".gitmodules"]);
+    assert!(modules.attributes && modules.worktree == Some(Scope::All));
+}
+
+#[test]
+fn standalone_changes_use_the_default_scope_limits() {
+    let options = Options::default();
+    assert_eq!(
+        (options.max_scopes, options.max_scope_bytes),
+        (4096, 4 * 1024 * 1024),
+        "the default budgets retain 4096 distinct paths or 4 MiB of path bytes"
+    );
+    let mut changes = Changes::worktree_paths([vec![b'x'; options.max_scope_bytes]]);
+    assert!(
+        matches!(changes.worktree, Some(Scope::Paths(_))),
+        "the exact byte limit fits"
+    );
+    changes.merge(Changes::worktree_paths(["y"]));
+    assert_eq!(
+        changes.worktree,
+        Some(Scope::All),
+        "one extra byte widens the merged scope"
+    );
+}
+
+#[test]
+fn merging_paths_cannot_narrow_an_unscoped_rule_change() {
+    let local = Changes::worktree_paths(["src/file"]);
+    for attributes in [false, true] {
+        let global = Changes {
+            attributes,
+            ignores: !attributes,
+            ..Default::default()
+        };
+        for (mut first, second) in [(local.clone(), global.clone()), (global, local.clone())] {
+            first.merge(second);
+            assert_eq!(first.worktree, Some(Scope::All), "global rules still affect siblings");
+        }
+    }
+}
 
 #[test]
 fn overflowing_scheduling_durations_are_rejected() -> TestResult {
     let repo = crate::basic_repo()?;
     for (name, options) in [
+        (
+            "poll interval",
+            Options {
+                poll_interval: Duration::MAX,
+                ..Options::default()
+            },
+        ),
         (
             "metadata debounce",
             Options {
@@ -149,7 +216,9 @@ fn service(monitor: &mut RepositoryMonitor, repo: &gix::Repository) -> Outcome {
         "watch inventory maintenance succeeds: {:?}",
         out.errors
     );
-    assert_worktree_only(&out.changes);
+    if !monitor.options().metadata {
+        assert_worktree_only(&out.changes);
+    }
     out
 }
 
@@ -160,7 +229,11 @@ fn manual_monitor_refresh_invalidates_every_enabled_cache() -> TestResult {
     let repo = crate::basic_repo()?;
     let root = repo.workdir().expect("the read-only fixture has a worktree");
     let opener = || gix::open_opts(root, crate::restricted());
-    for worktree_coverage in [None, Some(WorktreeCoverage::All), Some(WorktreeCoverage::IgnoreAware)] {
+    for worktree_coverage in [
+        None,
+        Some(WorktreeCoverage::All),
+        Some(WorktreeCoverage::ExcludeIgnoredFiles),
+    ] {
         let mut monitor = repo.monitor(Options {
             worktree_coverage,
             ..Options::default()
@@ -230,8 +303,12 @@ fn assert_options(actual: &Options, expected: &Options) {
             actual.metadata,
             actual.all_worktrees,
             &actual.worktree_filter,
+            &actual.checkout_filter,
             &actual.additional_paths,
             actual.worktree_coverage,
+            actual.max_scopes,
+            actual.max_scope_bytes,
+            actual.poll_interval,
             actual.metadata_debounce,
             actual.max_latency,
             actual.retry_interval,
@@ -240,8 +317,12 @@ fn assert_options(actual: &Options, expected: &Options) {
             expected.metadata,
             expected.all_worktrees,
             &expected.worktree_filter,
+            &expected.checkout_filter,
             &expected.additional_paths,
             expected.worktree_coverage,
+            expected.max_scopes,
+            expected.max_scope_bytes,
+            expected.poll_interval,
             expected.metadata_debounce,
             expected.max_latency,
             expected.retry_interval,
@@ -254,9 +335,13 @@ fn assert_options(actual: &Options, expected: &Options) {
 fn monitor_reports_recovery_during_quiet_backoff_until_coverage_is_repaired() -> TestResult {
     use gix::error::{ErrorExt, message};
 
-    let (fixture, ()) = gix_testtools::scripted_fixture_read_only_with_post("make_notify_repo.sh", 8, |_| Ok(()))?;
+    let fixture = gix_testtools::scripted_fixture_read_only("make_notify_repo.sh")?;
     let repo = gix::open_opts(fixture.join("unignored"), crate::restricted())?;
-    for worktree_coverage in [None, Some(WorktreeCoverage::All), Some(WorktreeCoverage::IgnoreAware)] {
+    for worktree_coverage in [
+        None,
+        Some(WorktreeCoverage::All),
+        Some(WorktreeCoverage::ExcludeIgnoredFiles),
+    ] {
         let mut monitor = repo.monitor(Options {
             worktree_coverage,
             ..Options::default()
@@ -265,7 +350,7 @@ fn monitor_reports_recovery_during_quiet_backoff_until_coverage_is_repaired() ->
             let out = monitor.service(Instant::now(), || gix::open_opts(repo.git_dir(), crate::restricted()));
             assert!(out.errors.is_empty(), "initial coverage succeeds: {:?}", out.errors);
             assert!(
-                !out.recovery_pending,
+                matches!(out.coverage, CoverageStatus::Updating | CoverageStatus::Healthy),
                 "initial verification does not imply failed coverage"
             );
         }
@@ -273,26 +358,47 @@ fn monitor_reports_recovery_during_quiet_backoff_until_coverage_is_repaired() ->
         let now = Instant::now();
         let failed = monitor.service(now, || Err(message("deliberate recovery failure").raise()));
         assert_eq!(failed.errors.len(), 1, "the initial failure is reported");
-        assert!(failed.recovery_pending, "failed discovery leaves coverage degraded");
+        let retry_at = now + monitor.options().retry_interval;
+        assert_eq!(
+            failed.coverage,
+            CoverageStatus::Recovering {
+                retry_at: Some(retry_at),
+            },
+            "failed discovery leaves coverage degraded"
+        );
         let quiet = monitor.service(now, || panic!("retry backoff must not reopen the repository"));
         assert!(quiet.errors.is_empty(), "quiet backoff does not repeat the diagnostic");
-        assert!(
-            quiet.recovery_pending,
+        assert_eq!(
+            quiet.coverage, failed.coverage,
             "an empty error list cannot certify repaired coverage"
         );
-        let repaired = monitor.service(now + monitor.options().retry_interval, || {
-            gix::open_opts(repo.git_dir(), crate::restricted())
-        });
+        let repaired = monitor.service(retry_at, || gix::open_opts(repo.git_dir(), crate::restricted()));
         assert!(
             repaired.errors.is_empty(),
             "the due retry repairs coverage: {:?}",
             repaired.errors
         );
         assert!(
-            !repaired.recovery_pending,
+            matches!(repaired.coverage, CoverageStatus::Updating | CoverageStatus::Healthy),
             "successful registration clears the recovery state"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn nested_repositories_are_discovered_during_ignore_aware_service() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args("make_notify_repo.sh", ["raw-stream"])?;
+    let repo = gix::open_opts(fixture.join("main"), crate::restricted())?;
+    let mut monitor = repo.monitor(Options::default())?;
+    assert_eq!(monitor.nested_repositories().count(), 0, "discovery is lazy");
+    let out = monitor.service(Instant::now(), || Ok(repo.clone()));
+    assert!(out.errors.is_empty(), "discovery succeeds: {:?}", out.errors);
+    assert_eq!(
+        monitor.nested_repositories().collect::<Vec<_>>(),
+        [fixture.join("main/repo.git").canonicalize()?],
+        "the inventory exposes the nested checkout root"
+    );
     Ok(())
 }
 
@@ -303,7 +409,9 @@ fn monitor_defers_worktree_discovery_until_service() -> TestResult {
     let options = Options {
         metadata: true,
         all_worktrees: true,
-        worktree_coverage: Some(WorktreeCoverage::IgnoreAware),
+        worktree_coverage: Some(WorktreeCoverage::ExcludeIgnoredFiles),
+        max_scopes: 23,
+        max_scope_bytes: 128,
         metadata_debounce: Duration::from_millis(19),
         max_latency: Duration::from_millis(43),
         retry_interval: Duration::from_millis(89),
@@ -341,6 +449,13 @@ fn monitor_defers_worktree_discovery_until_service() -> TestResult {
 fn monitor_rejects_invalid_options() -> TestResult {
     let repo = crate::basic_repo()?;
     for (invalid, diagnostic) in [
+        (
+            Options {
+                poll_interval: Duration::ZERO,
+                ..Options::default()
+            },
+            "poll interval must be positive",
+        ),
         (
             Options {
                 all_worktrees: true,
@@ -400,7 +515,7 @@ fn pattern_dependencies_include_optional_candidates_and_selected_fallbacks() -> 
     for (metadata, worktree_coverage) in [
         (true, None),
         (true, Some(WorktreeCoverage::All)),
-        (false, Some(WorktreeCoverage::IgnoreAware)),
+        (false, Some(WorktreeCoverage::ExcludeIgnoredFiles)),
         (false, Some(WorktreeCoverage::All)),
         (false, None),
     ] {
@@ -420,7 +535,8 @@ fn pattern_dependencies_include_optional_candidates_and_selected_fallbacks() -> 
                 assert_eq!(
                     has_dependency(monitor.layout(), &path, kind),
                     metadata
-                        || kind == DependencyKind::Ignore && worktree_coverage == Some(WorktreeCoverage::IgnoreAware),
+                        || kind == DependencyKind::Ignore
+                            && worktree_coverage == Some(WorktreeCoverage::ExcludeIgnoredFiles),
                     "missing optional candidates and selected fallbacks are dependencies only when needed: {} ({kind:?})",
                     path.display()
                 );
@@ -513,7 +629,7 @@ fn pattern_dependencies_respect_permissions_and_watch_boundaries() -> TestResult
     let mut options = pattern_options();
     options.permissions.env.xdg_config_home = gix::sec::Permission::Forbid;
     let mut repo = gix::open_opts(&root, options)?;
-    for options in [Options::default(), worktree_only(WorktreeCoverage::IgnoreAware)] {
+    for options in [Options::default(), worktree_only(WorktreeCoverage::ExcludeIgnoredFiles)] {
         assert!(
             repo.monitor(options).is_err(),
             "forbidden ignore fallback access remains an error when ignore dependencies are needed"
@@ -533,6 +649,15 @@ fn pattern_dependencies_respect_permissions_and_watch_boundaries() -> TestResult
     let outside = root.parent().expect("the fixture has a parent").join("outside-xdg");
     let _outside = gix_testtools::Env::new().set("XDG_CONFIG_HOME", outside.to_str().expect("UTF-8 fixture path"));
     let repo = gix::open_opts(&root, pattern_options())?;
+    let dependencies = repo.notification_dependencies()?;
+    let attributes = dependencies
+        .into_iter()
+        .find(|dependency| {
+            dependency.kind == DependencyKind::Attributes && dependency.path == outside.join("git/attributes")
+        })
+        .expect("callers can select external candidates even when the file is missing");
+    let additional = InvalidationPath::from(attributes);
+    assert!(additional.changes.attributes && !additional.changes.ignores);
     let monitor = repo.monitor(Options::default())?;
     assert!(
         monitor
@@ -556,15 +681,19 @@ fn pattern_dependencies_report_only_errors_relevant_to_the_selected_coverage() -
                 .strict_config(true)
                 .config_overrides([format!("{key}=")]),
         )?;
-        for coverage in [None, Some(WorktreeCoverage::All), Some(WorktreeCoverage::IgnoreAware)] {
+        for coverage in [
+            None,
+            Some(WorktreeCoverage::All),
+            Some(WorktreeCoverage::ExcludeIgnoredFiles),
+        ] {
             let result = repo.monitor(Options {
                 worktree_coverage: coverage,
                 ..worktree_only(WorktreeCoverage::All)
             });
-            if key == "core.excludesFile" && coverage == Some(WorktreeCoverage::IgnoreAware) {
+            if key == "core.excludesFile" && coverage == Some(WorktreeCoverage::ExcludeIgnoredFiles) {
                 assert!(
                     result.is_err(),
-                    "IgnoreAware must validate its global ignore configuration"
+                    "ExcludeIgnoredFiles must validate its global ignore configuration"
                 );
             } else {
                 let monitor = result?;
@@ -620,12 +749,12 @@ fn metadata_layout_uses_native_windows_paths_including_missing_dependencies() ->
 fn ignore_aware_worktree_only_coverage_skips_ignored_subtrees() -> TestResult {
     assert_eq!(
         Options::default().worktree_coverage,
-        Some(WorktreeCoverage::IgnoreAware),
+        Some(WorktreeCoverage::ExcludeIgnoredFiles),
         "Git-aware directory selection remains the default"
     );
     let registrations = |name| -> TestResult<usize> {
         let repo = crate::named_subrepo_opts("make_notify_repo.sh", name, crate::restricted())?;
-        let mut monitor = repo.monitor(worktree_only(WorktreeCoverage::IgnoreAware))?;
+        let mut monitor = repo.monitor(worktree_only(WorktreeCoverage::ExcludeIgnoredFiles))?;
         let out = service(&mut monitor, &repo);
         assert_eq!(
             out.changes.worktree,
@@ -653,6 +782,7 @@ fn all_coverage_services_a_malformed_index_without_opening_a_repository() -> Tes
     let dir = gix_testtools::scripted_fixture_read_only_with_args("make_notify_repo.sh", ["malformed-index"])?;
     let repo = gix::open_opts(dir, crate::restricted())?;
     let enabled_options = Options {
+        poll_interval: Duration::from_millis(800),
         metadata_debounce: Duration::from_millis(17),
         max_latency: Duration::from_millis(41),
         retry_interval: Duration::from_millis(83),
@@ -683,6 +813,11 @@ fn all_coverage_services_a_malformed_index_without_opening_a_repository() -> Tes
         "registration still requests a baseline"
     );
     service_all();
+    assert_eq!(
+        monitor.next_timeout(Instant::now()),
+        Some(enabled_options.poll_interval),
+        "settled coverage honors idle waits longer than the default"
+    );
     monitor.rescan();
     let out = monitor.service(Instant::now(), || {
         panic!("explicit rescans also avoid opening a repository")
@@ -752,10 +887,13 @@ fn all_coverage_services_a_malformed_index_without_opening_a_repository() -> Tes
         opened = true;
         gix::open_opts(repo.git_dir(), crate::restricted())
     });
-    assert!(opened, "default IgnoreAware coverage needs fresh repository data");
+    assert!(
+        opened,
+        "default ExcludeIgnoredFiles coverage needs fresh repository data"
+    );
     assert!(
         !out.errors.is_empty(),
-        "IgnoreAware cannot select directories from a malformed index"
+        "ExcludeIgnoredFiles cannot select directories from a malformed index"
     );
     assert!(
         out.errors
@@ -807,14 +945,14 @@ fn all_coverage_services_an_index_symlink_loop_without_opening_a_repository() ->
             "only active coverage installs its recursive root"
         );
     }
-    let error = match repo.monitor(worktree_only(WorktreeCoverage::IgnoreAware)) {
+    let error = match repo.monitor(worktree_only(WorktreeCoverage::ExcludeIgnoredFiles)) {
         Err(error) => error,
         Ok(mut monitor) => {
             let mut out = monitor.service(Instant::now(), || gix::open_opts(repo.git_dir(), crate::restricted()));
             assert_worktree_only(&out.changes);
             assert!(
                 !out.errors.is_empty(),
-                "IgnoreAware must reject the index symlink loop when loading its inventory"
+                "ExcludeIgnoredFiles must reject the index symlink loop when loading its inventory"
             );
             out.errors.remove(0)
         }
@@ -822,30 +960,172 @@ fn all_coverage_services_an_index_symlink_loop_without_opening_a_repository() ->
     let diagnostic = format!("{error:?}");
     assert!(
         diagnostic.contains("symlinks") || diagnostic.contains("could not load index"),
-        "IgnoreAware reports the symlink limit or its unreadable index dependency: {diagnostic}"
+        "ExcludeIgnoredFiles reports the symlink limit or its unreadable index dependency: {diagnostic}"
     );
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-mod native {
-    use std::{path::Path, sync::mpsc};
-
-    use gix::notify::plumbing::{Budget, Event, EventKind, Fence, Loss, PathKind, SynchronizeError, Watch, Watcher};
-
+#[cfg(any(target_os = "macos", target_os = "linux", all(windows, feature = "status-monitor")))]
+mod topology {
     use super::*;
 
-    const TIMEOUT: Duration = Duration::from_secs(5);
+    pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
 
-    fn writable_fixture(name: &str) -> TestResult<gix_testtools::tempfile::TempDir> {
-        Ok(gix_testtools::scripted_fixture_writable_with_args(
-            "make_notify_repo.sh",
-            [name],
-            gix_testtools::Creation::CopyFromReadOnly,
-        )?)
+    #[cfg(feature = "status-monitor")]
+    #[test]
+    fn removing_and_restoring_an_untracked_directory_keeps_status_incremental() -> TestResult {
+        use gix::notify::plumbing::Watch;
+
+        for (shared, recursive_subscriber) in [(false, false), (true, false), (true, true)] {
+            let fixture = gix_testtools::scripted_fixture_writable("make_status_monitor_index.sh")?;
+            let root = fixture.path();
+            std::fs::create_dir_all(root.join("dir/nested"))?;
+            std::fs::write(root.join("dir/nested/file"), "untracked")?;
+            std::fs::create_dir(root.join("sibling"))?;
+            let repo = gix::open_opts(root, crate::restricted())?;
+            let watch_pool = shared.then(gix::notify::plumbing::WatchPool::default);
+            let mut raw = watch_pool
+                .as_ref()
+                .filter(|_| recursive_subscriber)
+                .map(gix::notify::plumbing::WatchPool::watcher);
+            if let Some(watcher) = raw.as_mut() {
+                watcher.replace([Watch {
+                    path: root.to_owned(),
+                    recursive: true,
+                }])?;
+            }
+            let mut project = repo.monitor(Options {
+                watch_pool,
+                ..Options::default()
+            })?;
+            let mut handle = project.worktree_status(&repo, Default::default())?;
+            let mut quiet = Instant::now();
+            wait_for(&mut project, &repo, "initial coverage to settle", |out| {
+                if out.coverage != CoverageStatus::Healthy || !out.changes.is_empty() || out.statistics.received != 0 {
+                    quiet = Instant::now();
+                }
+                quiet.elapsed() >= Duration::from_millis(500)
+            });
+            let initial = handle.refresh(&repo, || false)?;
+            assert!(
+                matches!(&initial.snapshot()[..], [Ok(item)] if item.location() == "dir"),
+                "untracked files collapse to their directory"
+            );
+
+            let outside = gix_testtools::tempfile::tempdir()?;
+            let moved = outside.path().join("dir");
+            std::fs::rename(root.join("dir"), &moved)?;
+            std::fs::write(root.join("sibling/file"), "also untracked")?;
+            let (mut removed, mut sibling) = (false, false);
+            wait_for(&mut project, &repo, "directory removal and sibling write", |out| {
+                assert!(
+                    !out.changes.index,
+                    "retiring a nested watch doesn't invalidate the index"
+                );
+                if let Some(scope) = &out.changes.worktree {
+                    let Scope::Paths(paths) = scope else {
+                        panic!(
+                            "removal lost incremental coverage: shared={shared}, recursive subscriber={recursive_subscriber}"
+                        )
+                    };
+                    sibling |= paths.iter().any(|change| change.path == "sibling/file");
+                }
+                removed |= out.statistics.removed != 0;
+                removed && sibling
+            });
+            let update = handle.refresh(&repo, || false)?;
+            assert!(
+                matches!(update.coverage().unstaged(), Some(Scope::Paths(_))) && !update.coverage().staged(),
+                "only the affected worktree paths need status"
+            );
+            assert!(
+                matches!(&update.snapshot()[..], [Ok(item)] if item.location() == "sibling"),
+                "the deletion and the concurrent sibling write both reach the snapshot"
+            );
+
+            std::fs::rename(&moved, root.join("dir"))?;
+            std::fs::remove_file(root.join("sibling/file"))?;
+            let (mut added, mut restored, mut sibling) = (false, false, false);
+            wait_for(
+                &mut project,
+                &repo,
+                "directory restoration and sibling removal",
+                |out| {
+                    assert!(!out.changes.index, "adding a nested watch doesn't invalidate the index");
+                    if let Some(scope) = &out.changes.worktree {
+                        let Scope::Paths(paths) = scope else {
+                            panic!(
+                                "restoration lost incremental coverage: shared={shared}, recursive subscriber={recursive_subscriber}"
+                            )
+                        };
+                        restored |= paths.iter().any(|change| change.path == "dir");
+                        sibling |= paths
+                            .iter()
+                            .any(|change| change.path == "sibling/file" || cfg!(windows) && change.path == "sibling");
+                    }
+                    added |= out.statistics.added != 0;
+                    added && restored && sibling
+                },
+            );
+            let update = handle.refresh(&repo, || false)?;
+            assert!(
+                matches!(update.coverage().unstaged(), Some(Scope::Paths(_))) && !update.coverage().staged(),
+                "restoring a directory only needs a scoped status refresh"
+            );
+            assert!(
+                matches!(&update.snapshot()[..], [Ok(item)] if item.location() == "dir"),
+                "existing contents of the restored directory and the sibling removal reach the snapshot"
+            );
+            crate::status_monitor::assert_matches_fresh_status(&handle, root)?;
+            wait_for_file_change(&mut project, &repo, "dir/nested/file")?;
+            handle.refresh(&repo, || false)?;
+
+            // A move must invalidate both endpoints. Replacing the moved directory before
+            // servicing the next batch must cover the new object, even at the same path.
+            let renamed = root.join("renamed");
+            for operation in ["rename", "replace", "delete", "empty"] {
+                match operation {
+                    "rename" => std::fs::rename(root.join("dir"), &renamed)?,
+                    "replace" => {
+                        std::fs::rename(&renamed, &moved)?;
+                        std::fs::create_dir_all(renamed.join("nested"))?;
+                        std::fs::write(renamed.join("nested/file"), "new contents")?;
+                    }
+                    "delete" => std::fs::remove_dir_all(&renamed)?,
+                    _ => std::fs::create_dir(&renamed)?,
+                }
+                let (mut source, mut destination) = (false, false);
+                wait_for(&mut project, &repo, operation, |out| {
+                    assert!(!out.changes.index, "{operation} preserves the index");
+                    assert!(
+                        !matches!(out.coverage, CoverageStatus::Recovering { .. }),
+                        "{operation} retains coverage"
+                    );
+                    if let Some(scope) = &out.changes.worktree {
+                        let Scope::Paths(paths) = scope else {
+                            panic!("{operation} required a full scan")
+                        };
+                        source |= paths.iter().any(|change| change.path == "dir");
+                        destination |= paths.iter().any(|change| change.path == "renamed");
+                    }
+                    (operation != "rename" || source) && destination && out.coverage == CoverageStatus::Healthy
+                });
+                let update = handle.refresh(&repo, || false)?;
+                assert!(
+                    matches!(update.coverage().unstaged(), Some(Scope::Paths(_))) && !update.coverage().staged(),
+                    "{operation} only refreshes worktree paths"
+                );
+                crate::status_monitor::assert_matches_fresh_status(&handle, root)?;
+                if matches!(operation, "rename" | "replace") {
+                    wait_for_file_change(&mut project, &repo, "renamed/nested/file")?;
+                    handle.refresh(&repo, || false)?;
+                }
+            }
+        }
+        Ok(())
     }
 
-    fn wait_for(
+    pub(super) fn wait_for(
         monitor: &mut RepositoryMonitor,
         repo: &gix::Repository,
         description: &str,
@@ -866,7 +1146,11 @@ mod native {
         }
     }
 
-    fn wait_for_file_change(monitor: &mut RepositoryMonitor, repo: &gix::Repository, relative: &str) -> TestResult {
+    pub(super) fn wait_for_file_change(
+        monitor: &mut RepositoryMonitor,
+        repo: &gix::Repository,
+        relative: &str,
+    ) -> TestResult {
         let path = repo.workdir().expect("the fixture has a worktree").join(relative);
         let deadline = Instant::now() + TIMEOUT;
         let mut next_write = Instant::now();
@@ -890,6 +1174,25 @@ mod native {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod native {
+    use std::{path::Path, sync::mpsc};
+
+    use gix::notify::plumbing::{Budget, Event, EventKind, Fence, Loss, PathKind, SynchronizeError, Watch, Watcher};
+
+    use super::*;
+
+    use super::topology::{TIMEOUT, wait_for, wait_for_file_change};
+
+    fn writable_fixture(name: &str) -> TestResult<gix_testtools::tempfile::TempDir> {
+        Ok(gix_testtools::scripted_fixture_writable_with_args(
+            "make_notify_repo.sh",
+            [name],
+            gix_testtools::Creation::CopyFromReadOnly,
+        )?)
+    }
 
     #[test]
     fn linked_worktree_inside_common_directory_publishes_classified_file_changes() -> TestResult {
@@ -901,7 +1204,7 @@ mod native {
             linked.canonicalize()?.starts_with(repo.common_dir().canonicalize()?),
             "the worktree is genuinely beneath its shared administrative directory"
         );
-        for coverage in [WorktreeCoverage::All, WorktreeCoverage::IgnoreAware] {
+        for coverage in [WorktreeCoverage::All, WorktreeCoverage::ExcludeIgnoredFiles] {
             let mut monitor = repo.monitor(worktree_only(coverage))?;
             service(&mut monitor, &repo);
             service(&mut monitor, &repo);
@@ -939,28 +1242,22 @@ mod native {
 
     #[test]
     fn external_ignore_edits_refresh_directory_coverage() -> TestResult {
-        let fixture = writable_fixture("coverage")?;
-        let external = gix_testtools::tempfile::tempdir()?;
-        let ignore = external.path().join("ignore");
-        std::fs::write(&ignore, "ignored/\n")?;
-        let root = fixture.path().join("unignored");
-        let output = gix_testtools::git_command(&root)
-            .args(["config", "core.excludesFile"])
-            .arg(&ignore)
-            .output()?;
-        assert!(
-            output.status.success(),
-            "the fixture config selects a disposable external ignore file: {output:?}"
-        );
+        let fixture = writable_fixture("ignore-sources")?;
+        let ignore = fixture.path().join("outside/ignore");
+        let root = fixture.path().join("external-ignore");
+        // Relative excludes paths resolve against the process CWD, not the repository.
+        let config_path = root.join(".git/config");
+        let mut config = gix::config::File::from_path_no_includes(config_path.clone(), gix::config::Source::Local)?;
+        config.set_raw_value("core.excludesFile", gix::path::into_bstr(ignore.as_path())?)?;
+        std::fs::write(config_path, config.to_bstring())?;
         let repo = gix::open_opts(&root, crate::restricted())?;
-        let mut monitor = repo.monitor(worktree_only(WorktreeCoverage::IgnoreAware))?;
-        service(&mut monitor, &repo);
-        service(&mut monitor, &repo);
+        let mut monitor = repo.monitor(worktree_only(WorktreeCoverage::ExcludeIgnoredFiles))?;
+        check_generated_file_is_filtered(&mut monitor, &repo)?;
         assert!(
             has_dependency(monitor.layout(), &ignore.canonicalize()?, DependencyKind::Ignore),
             "global ignores are monitored outside repository roots"
         );
-        let replacement = external.path().join("replacement");
+        let replacement = ignore.with_extension("replacement");
         std::fs::write(&replacement, "# Expose the ignored subtree.\n")?;
         std::fs::rename(&replacement, &ignore)?;
         let mut added = 0;
@@ -974,6 +1271,54 @@ mod native {
             },
         );
         wait_for_file_change(&mut monitor, &repo, "ignored/deep/file")?;
+        wait_for_file_change(&mut monitor, &repo, "sample.generated")?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pooled_external_ignore_symlink_target_edits_refresh_the_cache() -> TestResult {
+        let fixture = writable_fixture("ignore-sources")?;
+        let root = fixture.path().join("external-ignore");
+        let target = fixture.path().join("outside/ignore").canonicalize()?;
+        let links = fixture.path().join("links");
+        std::fs::create_dir(&links)?;
+        let link = links.canonicalize()?.join("ignore");
+        std::os::unix::fs::symlink("../outside/ignore", &link)?;
+        let config_path = root.join(".git/config");
+        let mut config = gix::config::File::from_path_no_includes(config_path.clone(), gix::config::Source::Local)?;
+        config.set_raw_value("core.excludesFile", gix::path::into_bstr(link.as_path())?)?;
+        std::fs::write(config_path, config.to_bstring())?;
+
+        let repo = gix::open_opts(&root, crate::restricted())?;
+        let mut monitor = repo.monitor(Options {
+            watch_pool: Some(gix::notify::plumbing::WatchPool::default()),
+            ..worktree_only(WorktreeCoverage::ExcludeIgnoredFiles)
+        })?;
+        wait_for(&mut monitor, &repo, "healthy pooled ignore coverage", |out| {
+            out.coverage == CoverageStatus::Healthy
+        });
+        let git_dir = monitor.layout().git_dir.clone();
+        assert_eq!(
+            monitor.is_excluded(&git_dir, "sample.generated".into(), false)?,
+            Some(true),
+            "the initial cache uses the ignore rules through the link"
+        );
+
+        std::fs::write(&target, "# Generated files are now visible.\n")?;
+        wait_for(&mut monitor, &repo, "the target edit", |out| {
+            out.changes.worktree == Some(Scope::All)
+        });
+        assert_eq!(
+            monitor.is_excluded(&git_dir, "sample.generated".into(), false)?,
+            Some(false),
+            "the target edit updates the cached exclude rules"
+        );
+        assert!(
+            has_dependency(monitor.layout(), &link, DependencyKind::Ignore)
+                && !has_dependency(monitor.layout(), &target, DependencyKind::Ignore),
+            "the file watcher follows the target from the configured link"
+        );
         Ok(())
     }
 
@@ -1029,7 +1374,7 @@ mod native {
         let fixture = writable_fixture("ignore-refresh")?;
         let repo = gix::open_opts(fixture.path(), crate::restricted())?;
         let root = repo.workdir().expect("the fixture has a worktree");
-        let mut monitor = repo.monitor(worktree_only(WorktreeCoverage::IgnoreAware))?;
+        let mut monitor = repo.monitor(worktree_only(WorktreeCoverage::ExcludeIgnoredFiles))?;
         service(&mut monitor, &repo);
         service(&mut monitor, &repo);
 
@@ -1074,7 +1419,65 @@ mod native {
     }
 
     #[test]
-    fn file_events_are_unfiltered_in_both_coverage_modes() -> TestResult {
+    fn shared_repository_and_raw_watches_keep_independent_ignore_semantics() -> TestResult {
+        use gix::notify::plumbing::{Budget, Watch, WatchPool};
+
+        let fixture = writable_fixture("event-filter")?;
+        let repo = gix::open_opts(fixture.path(), crate::restricted())?;
+        let root = repo.workdir().expect("fixture is a checkout").canonicalize()?;
+        let pool = WatchPool::default();
+        let mut raw = pool.watcher();
+        raw.replace([Watch {
+            path: root.clone(),
+            recursive: true,
+        }])?;
+        let baseline = raw.drain(Budget::default());
+        let mut monitor = repo.monitor(Options {
+            watch_pool: Some(pool),
+            ..worktree_only(WorktreeCoverage::ExcludeIgnoredFiles)
+        })?;
+        wait_for(&mut monitor, &repo, "shared ignore-aware coverage", |out| {
+            out.coverage == CoverageStatus::Healthy
+        });
+        assert_eq!(
+            raw.drain(Budget::default()).generation,
+            baseline.generation,
+            "the recursive checkout watch covers the repository's registrations"
+        );
+
+        let ignored = root.join("drop.ignored");
+        std::fs::write(
+            &ignored,
+            "ignored by Git
+",
+        )?;
+        std::fs::write(
+            root.join("keep.ignored"),
+            "visible to both consumers
+",
+        )?;
+        let mut raw_saw_ignored = false;
+        let mut monitor_saw_kept = false;
+        wait_for(&mut monitor, &repo, "raw and filtered notifications", |out| {
+            raw_saw_ignored |= raw
+                .drain(Budget::default())
+                .events
+                .iter()
+                .any(|event| event.paths.contains(&ignored));
+            if let Some(Scope::Paths(paths)) = &out.changes.worktree {
+                assert!(
+                    paths.iter().all(|path| path.path != "drop.ignored"),
+                    "Git consumers skip ignored, untracked files"
+                );
+                monitor_saw_kept |= paths.iter().any(|path| path.path == "keep.ignored");
+            }
+            monitor_saw_kept && raw_saw_ignored
+        });
+        Ok(())
+    }
+
+    #[test]
+    fn default_file_exclusions_preserve_tracked_files_and_negations() -> TestResult {
         let interesting = [
             "this",
             "keep.ignored",
@@ -1083,12 +1486,17 @@ mod native {
             "only-dir",
             "sub/keep.blocked",
         ];
-        let ignored = ["drop.ignored", "sub/drop.blocked"];
-        for coverage in [WorktreeCoverage::IgnoreAware, WorktreeCoverage::All] {
+        let ignored = ["drop.ignored", "sub/drop.blocked", "info.local"];
+        let default_coverage = Options {
+            metadata: false,
+            ..Options::default()
+        };
+        for (options, filter_files) in [(default_coverage, true), (worktree_only(WorktreeCoverage::All), false)] {
+            let coverage = options.worktree_coverage;
             let fixture = writable_fixture("event-filter")?;
             let repo = gix::open_opts(fixture.path(), crate::restricted())?;
             let root = repo.workdir().expect("the fixture has a worktree");
-            let mut monitor = repo.monitor(worktree_only(coverage))?;
+            let mut monitor = repo.monitor(options)?;
             let mut quiet_since = Instant::now();
             wait_for(&mut monitor, &repo, "initial coverage to settle", |out| {
                 if !out.changes.is_empty() || out.statistics.received != 0 || out.statistics.added != 0 {
@@ -1097,11 +1505,26 @@ mod native {
                 quiet_since.elapsed() >= Duration::from_millis(500)
             });
 
+            let git_dir = monitor.layout().git_dir.clone();
+            for (path, is_directory, excluded) in [
+                ("drop.ignored", false, true),
+                ("keep.ignored", false, false),
+                ("tracked.ignored", false, true),
+                ("only-dir", false, false),
+                ("only-dir", true, true),
+            ] {
+                assert_eq!(
+                    monitor.is_excluded(&git_dir, gix::bstr::BStr::new(path), is_directory)?,
+                    filter_files.then_some(excluded),
+                    "the optional exclude cache checks Git rules for {path}"
+                );
+            }
+
             for path in ignored.iter().chain(&interesting) {
                 std::fs::write(root.join(path), "changed after startup\n")?;
             }
             let mut seen = std::collections::BTreeSet::<gix::bstr::BString>::new();
-            wait_for(&mut monitor, &repo, "unfiltered file events", |out| {
+            wait_for(&mut monitor, &repo, "file invalidations", |out| {
                 if let Some(scope) = &out.changes.worktree {
                     let Scope::Paths(paths) = scope else {
                         panic!("settled file writes must retain incremental scopes: {coverage:?}");
@@ -1109,12 +1532,14 @@ mod native {
                     seen.extend(paths.iter().map(|change| change.path.clone()));
                 }
                 let contains = |path: &str| seen.contains(gix::bstr::BStr::new(path));
-                interesting.iter().all(|path| contains(path)) && ignored.iter().all(|path| contains(path))
+                interesting.iter().all(|path| contains(path))
+                    && (filter_files || ignored.iter().all(|path| contains(path)))
             });
-            for path in interesting.iter().chain(&ignored) {
-                assert!(
+            for path in ignored {
+                assert_eq!(
                     seen.contains(gix::bstr::BStr::new(path)),
-                    "{coverage:?}: callers receive {path} and decide whether to exclude individual files"
+                    !filter_files,
+                    "{coverage:?} applies its file exclusion policy to {path}"
                 );
             }
 
@@ -1133,7 +1558,13 @@ mod native {
                 }
                 seen_removed.iter().all(|seen| *seen)
             });
-            if coverage == WorktreeCoverage::IgnoreAware {
+            if filter_files {
+                gix_testtools::git(root, "add -f -- sub/drop.blocked")?;
+                wait_for(&mut monitor, &repo, "the force-added path to enter coverage", |out| {
+                    out.changes.worktree == Some(Scope::All)
+                });
+                wait_for_file_change(&mut monitor, &repo, "sub/drop.blocked")?;
+
                 std::fs::write(root.join(".gitignore"), "*.ignored\n!drop.ignored\n")?;
                 wait_for(&mut monitor, &repo, "changed file-only ignore rules", |out| {
                     out.changes.worktree == Some(Scope::All)
@@ -1148,15 +1579,30 @@ mod native {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tracked_ignored_file_events_survive_unicode_aliases() -> TestResult {
+        let fixture = writable_fixture("event-filter")?;
+        let root = fixture.path();
+        let native_path = "ta\u{308}.ignored";
+        std::fs::write(root.join(native_path), "initial\n")?;
+        gix_testtools::git(root, &format!("-c core.precomposeUnicode=true add -f -- {native_path}"))?;
+        gix_testtools::git(root, "config core.precomposeUnicode false")?;
+        gix_testtools::git(root, "config core.ignoreCase false")?;
+        let repo = gix::open_opts(root, crate::restricted())?;
+        assert!(
+            repo.index()?.entry_by_path("tä.ignored".into()).is_some(),
+            "the index holds the composed spelling of the ignored file"
+        );
+
+        let mut monitor = repo.monitor(worktree_only(WorktreeCoverage::ExcludeIgnoredFiles))?;
+        wait_for_file_change(&mut monitor, &repo, native_path)
+    }
+
     #[test]
     fn index_backed_ignore_blob_changes_refresh_coverage() -> TestResult {
-        let fixture = writable_fixture("coverage")?;
-        let repo = gix::open_opts(fixture.path().join("ignored"), crate::restricted())?;
-        let root = repo.workdir().expect("the fixture has a worktree");
-        gix_testtools::git(root, "add -- .gitignore")?;
-        gix_testtools::git(root, "update-index --skip-worktree -- .gitignore")?;
-        std::fs::remove_file(root.join(".gitignore"))?;
-
+        let fixture = writable_fixture("ignore-sources")?;
+        let repo = gix::open_opts(fixture.path().join("index-backed-ignore"), crate::restricted())?;
         let mut index = repo.open_index()?;
         let ignore_entry = index
             .entry_index_by_path(".gitignore".into())
@@ -1172,14 +1618,8 @@ mod native {
         let mut updated_index = Vec::new();
         index.write_to(&mut updated_index, Default::default())?;
 
-        let mut monitor = repo.monitor(worktree_only(WorktreeCoverage::IgnoreAware))?;
-        let mut quiet_since = Instant::now();
-        wait_for(&mut monitor, &repo, "initial coverage to settle", |out| {
-            if !out.changes.is_empty() || out.statistics.received != 0 || out.statistics.added != 0 {
-                quiet_since = Instant::now();
-            }
-            quiet_since.elapsed() >= Duration::from_millis(500)
-        });
+        let mut monitor = repo.monitor(worktree_only(WorktreeCoverage::ExcludeIgnoredFiles))?;
+        check_generated_file_is_filtered(&mut monitor, &repo)?;
 
         std::fs::write(repo.git_dir().join("index"), updated_index)?;
         let mut added = 0;
@@ -1197,6 +1637,34 @@ mod native {
             subtree_watch_count(),
             "changing only the ignore blob adds subtree coverage without an explicit rescan"
         );
+        wait_for_file_change(&mut monitor, &repo, "sample.generated")?;
+        Ok(())
+    }
+
+    fn check_generated_file_is_filtered(monitor: &mut RepositoryMonitor, repo: &gix::Repository) -> TestResult {
+        let root = repo.workdir().expect("the fixture has a checkout");
+        let mut quiet_since = Instant::now();
+        wait_for(monitor, repo, "initial coverage to settle", |out| {
+            if !out.changes.is_empty() || out.statistics.received != 0 || out.statistics.added != 0 {
+                quiet_since = Instant::now();
+            }
+            quiet_since.elapsed() >= Duration::from_millis(500)
+        });
+        std::fs::write(root.join("sample.generated"), "ignored\n")?;
+        std::fs::write(root.join("this"), "still tracked\n")?;
+        wait_for(monitor, repo, "the tracked file alongside the ignored file", |out| {
+            let Some(scope) = &out.changes.worktree else {
+                return false;
+            };
+            let Scope::Paths(paths) = scope else {
+                panic!("ordinary writes have incremental scopes")
+            };
+            assert!(
+                paths.iter().all(|change| change.path != "sample.generated"),
+                "the current source excludes generated files"
+            );
+            paths.iter().any(|change| change.path == "this")
+        });
         Ok(())
     }
 
@@ -1634,12 +2102,15 @@ mod all_worktrees {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn writable_fixture(ref_format: &str) -> TestResult<Option<gix_testtools::tempfile::TempDir>> {
+        if ref_format == "files" {
+            return Ok(Some(gix_testtools::scripted_fixture_writable(FIXTURE)?));
+        }
         // Git introduced the reftable backend in 2.45; older versions still run the files cases.
         Ok(gix_testtools::scripted_fixture_writable_with_args_with_git_version(
             FIXTURE,
             [ref_format],
-            gix_testtools::Creation::Execute,
-            |version| ref_format == "files" || version >= (2, 45, 0),
+            gix_testtools::Creation::CopyFromReadOnly,
+            |version| version >= (2, 45, 0),
         )?)
     }
 
@@ -1681,7 +2152,7 @@ mod all_worktrees {
             layout: true,
             worktree: Some(Scope::All),
         };
-        for coverage in [WorktreeCoverage::All, WorktreeCoverage::IgnoreAware] {
+        for coverage in [WorktreeCoverage::All, WorktreeCoverage::ExcludeIgnoredFiles] {
             let mut monitor = repo.monitor(options(coverage))?;
             for _ in 0..2 {
                 service(&mut monitor, &repo);
@@ -1735,6 +2206,37 @@ mod all_worktrees {
     }
 
     #[test]
+    fn pooled_worktrees_verify_the_initial_inventory_without_invalidating_the_baseline() -> TestResult {
+        // Keep the native event stream isolated from concurrent writable copies of the fixture.
+        let (fixture, ()) = gix_testtools::scripted_fixture_read_only_with_post(FIXTURE, 4, |_| Ok(()))?;
+        for selected in ["linked-a", "main", "bare.git"] {
+            let repo = gix::open_opts(fixture.join(selected), crate::restricted())?;
+            let mut monitor = repo.monitor(Options {
+                watch_pool: Some(gix::notify::plumbing::WatchPool::default()),
+                ..options(WorktreeCoverage::ExcludeIgnoredFiles)
+            })?;
+            let initial = service(&mut monitor, &repo);
+            assert!(initial.errors.is_empty(), "{:?}", initial.errors);
+            assert_eq!(initial.other_worktrees.len(), 2, "both other checkouts get a baseline");
+            assert_eq!(
+                monitor.next_timeout(Instant::now()),
+                Some(Duration::ZERO),
+                "verify registration races"
+            );
+            let verified = service(&mut monitor, &repo);
+            assert!(verified.errors.is_empty(), "{:?}", verified.errors);
+            assert!(verified.changes.is_empty(), "{selected}: {:?}", verified.changes);
+            assert!(
+                verified.other_worktrees.is_empty(),
+                "{selected}: {:?}",
+                verified.other_worktrees
+            );
+            assert_eq!(monitor.coverage_status(), CoverageStatus::Healthy);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn startup_is_selected_only_by_default_and_all_worktrees_requires_metadata() -> TestResult {
         assert!(
             !Options::default().all_worktrees,
@@ -1747,11 +2249,14 @@ mod all_worktrees {
     }
 
     fn startup_with_ref_format(ref_format: &str) -> TestResult {
-        let Some(fixture) =
+        let fixture = if ref_format == "files" {
+            Some(gix_testtools::scripted_fixture_read_only(FIXTURE)?)
+        } else {
             gix_testtools::scripted_fixture_read_only_with_args_with_git_version(FIXTURE, [ref_format], |version| {
-                ref_format == "files" || version >= (2, 45, 0)
+                version >= (2, 45, 0)
             })?
-        else {
+        };
+        let Some(fixture) = fixture else {
             return Ok(());
         };
         for (selected, others) in [
@@ -1764,6 +2269,18 @@ mod all_worktrees {
                 metadata_debounce: Duration::ZERO,
                 ..Options::default()
             })?;
+            let primary = repo.worktree();
+            let primary_id = primary.as_ref().map(gix::Worktree::id).transpose()?.flatten();
+            assert_eq!(
+                monitor.layout().worktree_id()?,
+                primary_id,
+                "the primary can be a linked checkout, the main checkout or a bare repository"
+            );
+            assert_eq!(
+                monitor.worktree_by_id(primary_id)?,
+                Some(monitor.layout()),
+                "the primary layout is known before discovery"
+            );
             let baseline = service(&mut monitor, &repo);
             assert!(
                 baseline.other_worktrees.is_empty(),
@@ -1775,7 +2292,7 @@ mod all_worktrees {
                 "default startup requests a baseline only for the selected checkout"
             );
 
-            let mut monitor = repo.monitor(options(WorktreeCoverage::IgnoreAware))?;
+            let mut monitor = repo.monitor(options(WorktreeCoverage::ExcludeIgnoredFiles))?;
             let out = service(&mut monitor, &repo);
             assert_eq!(
                 out.changes, baseline.changes,
@@ -1798,6 +2315,21 @@ mod all_worktrees {
                     .iter()
                     .find(|change| change.git_dir == git_dir)
                     .expect("the other checkout is identified by its private Git directory");
+                let checkout = other.worktree().expect("additional layouts have a checkout");
+                let id = checkout.id()?;
+                assert_eq!(
+                    change.worktree_id()?,
+                    id,
+                    "an additional checkout can be the main worktree when {selected} is linked"
+                );
+                let layout = monitor
+                    .worktree_by_id(id)?
+                    .expect("discovery installed this registration");
+                assert_eq!(
+                    layout.git_dir, git_dir,
+                    "the ID resolves to the announced private Git directory"
+                );
+                assert_eq!(layout.worktree_id()?, id, "lookup round-trips the Git registration ID");
                 assert_eq!(change.worktree, worktree, "the baseline identifies the checkout root");
                 assert_eq!(
                     change.kind,
@@ -1809,7 +2341,7 @@ mod all_worktrees {
             for filter in [vec![], vec![repo.git_dir().to_owned()]] {
                 let mut monitor = repo.monitor(Options {
                     worktree_filter: Some(filter),
-                    ..options(WorktreeCoverage::IgnoreAware)
+                    ..options(WorktreeCoverage::ExcludeIgnoredFiles)
                 })?;
                 let filtered = service(&mut monitor, &repo);
                 assert!(filtered.errors.is_empty(), "selected-only filtering succeeds");
@@ -1954,28 +2486,29 @@ mod all_worktrees {
             let Some(fixture) = writable_fixture("files")? else {
                 return Ok(());
             };
-            for selected in ["main", "linked-b", "bare.git"] {
+            for (selected, included_name, excluded) in [
+                ("main", "linked-a", "linked-b"),
+                ("linked-b", "linked-a", "main"),
+                ("linked-b", "main", "linked-a"),
+                ("bare.git", "bare-a", "bare-b"),
+            ] {
                 let repo = gix::open_opts(fixture.path().join(selected), crate::restricted())?;
-                let included = gix::open_opts(
-                    fixture
-                        .path()
-                        .join(if selected == "bare.git" { "bare-a" } else { "linked-a" }),
-                    crate::restricted(),
-                )?;
-                let excluded = gix::open_opts(
-                    fixture
-                        .path()
-                        .join(if selected == "bare.git" { "bare-b" } else { "linked-b" }),
-                    crate::restricted(),
-                )?;
-                let mut all = repo.monitor(options(WorktreeCoverage::IgnoreAware))?;
+                let included = gix::open_opts(fixture.path().join(included_name), crate::restricted())?;
+                let excluded = gix::open_opts(fixture.path().join(excluded), crate::restricted())?;
+                let filter_key = if included_name == "main" {
+                    repo.common_dir()
+                } else {
+                    included.git_dir()
+                };
+                let mut all = repo.monitor(options(WorktreeCoverage::ExcludeIgnoredFiles))?;
                 let all_baseline = service(&mut all, &repo);
                 assert!(all_baseline.errors.is_empty(), "unfiltered coverage succeeds");
                 drop(all);
-                let mut filtered = repo.monitor(Options {
-                    worktree_filter: Some(vec![included.git_dir().to_owned()]),
-                    ..options(WorktreeCoverage::IgnoreAware)
-                })?;
+                let filtered_options = Options {
+                    worktree_filter: Some(vec![filter_key.to_owned()]),
+                    ..options(WorktreeCoverage::ExcludeIgnoredFiles)
+                };
+                let mut filtered = repo.monitor(filtered_options.clone())?;
                 let baseline = service(&mut filtered, &repo);
                 assert!(baseline.errors.is_empty(), "filtered coverage succeeds");
                 assert_eq!(
@@ -1986,27 +2519,26 @@ mod all_worktrees {
                 assert_eq!(
                     baseline.other_worktrees[0].git_dir,
                     included.git_dir().canonicalize()?,
-                    "private Git directories select checkouts"
+                    "each checkout's Git directory selects it, including the common directory for main"
                 );
                 assert!(
                     baseline.statistics.added < all_baseline.statistics.added,
                     "filtering reduces native registration, rather than filtering outcomes"
                 );
-                drop(filtered);
-                if selected != "linked-b" {
-                    let index = excluded.index_path();
-                    let contents = std::fs::read(&index)?;
-                    std::fs::write(&index, b"invalid index")?;
-                    let mut filtered = repo.monitor(Options {
-                        worktree_filter: Some(vec![included.git_dir().to_owned()]),
-                        ..options(WorktreeCoverage::IgnoreAware)
-                    })?;
-                    assert!(
-                        service(&mut filtered, &repo).errors.is_empty(),
-                        "excluded indexes are never processed"
-                    );
-                    std::fs::write(index, contents)?;
+                if included_name == "main" {
+                    file_change(&mut filtered, &repo, &included, "tracked/file")?;
                 }
+                drop(filtered);
+
+                let index = excluded.index_path();
+                let contents = std::fs::read(&index)?;
+                std::fs::write(&index, b"invalid index")?;
+                let mut filtered = repo.monitor(filtered_options)?;
+                assert!(
+                    service(&mut filtered, &repo).errors.is_empty(),
+                    "excluded indexes are never processed"
+                );
+                std::fs::write(index, contents)?;
             }
             Ok(())
         }
@@ -2162,7 +2694,7 @@ mod all_worktrees {
                 };
                 let repo = gix::open_opts(fixture.path().join(selected), crate::restricted())?;
                 let main_git_dir = repo.common_dir().canonicalize()?;
-                let mut monitor = repo.monitor(options(WorktreeCoverage::IgnoreAware))?;
+                let mut monitor = repo.monitor(options(WorktreeCoverage::ExcludeIgnoredFiles))?;
                 wait_for_quiet(&mut monitor, &repo, "all-worktree startup", |_| true);
 
                 for name in ["main", "linked-a", "linked-b"] {
@@ -2247,6 +2779,93 @@ mod all_worktrees {
         }
 
         #[test]
+        fn metadata_only_mode_keeps_private_operations_and_membership_live() -> TestResult {
+            for coverage in [None, Some(WorktreeCoverage::ExcludeIgnoredFiles)] {
+                let Some(fixture) = writable_fixture("files")? else {
+                    return Ok(());
+                };
+                let repo = gix::open_opts(fixture.path().join("linked-a"), crate::restricted())?;
+                let mut monitor = repo.monitor(Options {
+                    worktree_coverage: coverage,
+                    checkout_filter: Some(vec![]),
+                    ..options(WorktreeCoverage::ExcludeIgnoredFiles)
+                })?;
+                wait_for_quiet(&mut monitor, &repo, "metadata-only startup", |_| true);
+                for name in ["main", "linked-b"] {
+                    let other = gix::open_opts(fixture.path().join(name), crate::restricted())?;
+                    let git_dir = other.git_dir().canonicalize()?;
+                    std::fs::write(
+                        git_dir.join("MERGE_MSG"),
+                        "metadata-only operation state
+",
+                    )?;
+                    wait_for_quiet(
+                        &mut monitor,
+                        &repo,
+                        "private metadata without checkout coverage",
+                        |out| {
+                            assert!(
+                                !out.changes.operations,
+                                "other operation state is not assigned to the coordinator"
+                            );
+                            out.other_worktrees
+                                .iter()
+                                .any(|change| change.git_dir == git_dir && changed(change).operations)
+                        },
+                    );
+                }
+                let output = gix_testtools::git_command(repo.workdir().expect("linked checkout"))
+                    .args(["worktree", "add", "--detach", "../metadata-new", "HEAD"])
+                    .output()?;
+                assert!(
+                    output.status.success(),
+                    "Git adds a checkout while status coverage is suspended: {output:?}"
+                );
+                wait_for(&mut monitor, &repo, "new metadata-only checkout membership", |out| {
+                    out.other_worktrees.iter().any(|change| {
+                        change.worktree.ends_with("metadata-new") && matches!(change.kind, WorktreeChange::Added)
+                    })
+                });
+                assert_eq!(
+                    monitor.other_worktrees().count(),
+                    3,
+                    "metadata-only membership discovers new checkouts"
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn linked_checkouts_filter_the_same_filename_with_their_own_rules() -> TestResult {
+            let Some(fixture) = writable_fixture("files")? else {
+                return Ok(());
+            };
+            let main = gix::open_opts(fixture.path().join("main"), crate::restricted())?;
+            let a = fixture.path().join("linked-a");
+            let b = fixture.path().join("linked-b");
+            std::fs::write(a.join(".gitignore"), "output.log\n")?;
+            let mut monitor = main.monitor(options(WorktreeCoverage::ExcludeIgnoredFiles))?;
+            wait_for_quiet(&mut monitor, &main, "checkout registration", |_| true);
+            std::fs::write(a.join("output.log"), "ignored in A\n")?;
+            std::fs::write(b.join("output.log"), "visible in B\n")?;
+            let visible = b.canonicalize()?;
+            wait_for_quiet(&mut monitor, &main, "B's visible file", |out| {
+                let mut seen = false;
+                for other in &out.other_worktrees {
+                    if let Some(scope) = &changed(other).worktree {
+                        assert_eq!(
+                            other.worktree, visible,
+                            "the ignored file in A never invalidates its checkout"
+                        );
+                        seen |= matches!(scope, Scope::Paths(paths) if paths.iter().any(|change| change.path == "output.log"));
+                    }
+                }
+                seen
+            });
+            Ok(())
+        }
+
+        #[test]
         fn files_and_private_metadata_are_routed_from_main_and_linked_checkouts() -> TestResult {
             for ref_format in ["files", "reftable"] {
                 files_and_private_metadata_with_ref_format(ref_format)?;
@@ -2260,7 +2879,7 @@ mod all_worktrees {
             };
             for selected in ["main", "linked-a"] {
                 let repo = gix::open_opts(fixture.path().join(selected), crate::restricted())?;
-                let mut monitor = repo.monitor(options(WorktreeCoverage::IgnoreAware))?;
+                let mut monitor = repo.monitor(options(WorktreeCoverage::ExcludeIgnoredFiles))?;
                 service(&mut monitor, &repo);
                 service(&mut monitor, &repo);
                 for name in ["main", "linked-a", "linked-b"]
@@ -2345,6 +2964,8 @@ mod all_worktrees {
             let other = gix::open_opts(&added, crate::restricted())?;
             let git_dir = other.git_dir().canonicalize()?;
             let added = added.canonicalize()?;
+            let checkout = other.worktree().expect("Git created a linked checkout");
+            let id = checkout.id()?.expect("a linked checkout has a registration ID");
             wait_for(&mut monitor, &repo, "a new checkout baseline", |out| {
                 out.other_worktrees.iter().any(|change| {
                     change.git_dir == git_dir && change.worktree == added && change.kind == WorktreeChange::Added
@@ -2376,6 +2997,11 @@ mod all_worktrees {
                                 change.worktree, moved,
                                 "movement requires a full baseline at the new checkout path"
                             );
+                            assert_eq!(
+                                change.worktree_id().expect("the fixture ID is representable"),
+                                Some(id),
+                                "moving a checkout preserves its registration ID"
+                            );
                             observed = true;
                         }
                         WorktreeChange::Changed(_) => {}
@@ -2384,6 +3010,13 @@ mod all_worktrees {
                 }
                 observed
             });
+            assert_eq!(
+                monitor
+                    .worktree_by_id(Some(id))?
+                    .and_then(|layout| layout.worktree.as_ref()),
+                Some(&moved),
+                "the original ID resolves to the new checkout location"
+            );
             let other = gix::open_opts(&moved, crate::restricted())?;
             file_change(&mut monitor, &repo, &other, "tracked/file")?;
 
@@ -2404,7 +3037,13 @@ mod all_worktrees {
                 |out| {
                     removed += out.statistics.removed;
                     tombstone |= out.other_worktrees.iter().any(|change| {
-                        change.git_dir == git_dir && change.worktree == moved && change.kind == WorktreeChange::Removed
+                        change.git_dir == git_dir
+                            && change.worktree == moved
+                            && change.kind == WorktreeChange::Removed
+                            && change
+                                .worktree_id()
+                                .expect("removal retains the ID without filesystem access")
+                                == Some(id)
                     });
                     tombstone && removed > 0
                 },
@@ -2412,6 +3051,10 @@ mod all_worktrees {
             assert!(
                 !moved.exists() && !git_dir.exists(),
                 "both checkout and private metadata were removed"
+            );
+            assert!(
+                monitor.worktree_by_id(Some(id))?.is_none(),
+                "the removal event outlives its registration in the monitor inventory"
             );
             Ok(())
         }
@@ -2432,7 +3075,7 @@ mod all_worktrees {
             let other = gix::open_opts(fixture.path().join("bare-a"), crate::restricted())?;
             let git_dir = other.git_dir().canonicalize()?;
             let worktree = other.workdir().expect("the bare main has a linked checkout");
-            for coverage in [WorktreeCoverage::All, WorktreeCoverage::IgnoreAware] {
+            for coverage in [WorktreeCoverage::All, WorktreeCoverage::ExcludeIgnoredFiles] {
                 let mut monitor = repo.monitor(options(coverage))?;
                 let baseline = service(&mut monitor, &repo);
                 assert_eq!(
@@ -2445,7 +3088,7 @@ mod all_worktrees {
                     "both linked checkouts receive coverage"
                 );
                 service(&mut monitor, &repo);
-                if coverage == WorktreeCoverage::IgnoreAware {
+                if coverage == WorktreeCoverage::ExcludeIgnoredFiles {
                     std::fs::write(worktree.join(".gitignore"), "# Expose the existing ignored subtree.\n")?;
                     let mut added = 0;
                     let mut ignores = false;
@@ -2468,7 +3111,7 @@ mod all_worktrees {
                         "only this checkout gains subtree coverage for ignored/"
                     );
                 }
-                // All observes this still-ignored path; IgnoreAware observes it after inventory growth.
+                // All observes this still-ignored path; ExcludeIgnoredFiles observes it after inventory growth.
                 file_change(&mut monitor, &repo, &other, "ignored/deep/file")?;
             }
             Ok(())

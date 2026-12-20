@@ -1,5 +1,8 @@
-use super::*;
+use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
 use gix_parallel::{Mutable, lock};
+
+use super::*;
 
 fn deliver(context: &Context, names: &[CString], flags: &[fs::FSEventStreamEventFlags]) {
     assert_eq!(names.len(), flags.len(), "each event path has one set of flags");
@@ -33,13 +36,15 @@ fn native_batches_are_published_before_the_fence_and_keep_byte_paths() {
     let sender = OwnShared::new(queue::Sender::new(state.clone(), 0));
     let (reply, receive) = mpsc::sync_channel(1);
     let context = Context {
+        roots: Vec::new(),
+        canonical: true,
         pending: Mutable::new(Some(PendingFence {
             path: PathBuf::from("/watched/cookie"),
             generation: 0,
             reply,
         })),
         sender: sender.clone(),
-        watches: BTreeMap::from([(PathBuf::from("/watched"), true)]),
+        watches: MutableOnDemand::new(BTreeMap::from([(PathBuf::from("/watched"), true)])),
     };
     let names = [
         CString::new(b"/watched/first".as_slice()).expect("no NUL"),
@@ -97,8 +102,10 @@ fn loss_after_a_marker_and_queue_overflow_both_abort_its_fence() {
         })));
         let (reply, receive) = mpsc::sync_channel(1);
         let context = Context {
+            roots: Vec::new(),
+            canonical: true,
             sender: OwnShared::new(queue::Sender::new(state.clone(), 0)),
-            watches: BTreeMap::from([(PathBuf::from("/watched"), true)]),
+            watches: MutableOnDemand::new(BTreeMap::from([(PathBuf::from("/watched"), true)])),
             pending: Mutable::new(Some(PendingFence {
                 path: PathBuf::from("/watched/cookie"),
                 generation: 0,
@@ -142,8 +149,10 @@ fn late_marker_from_a_timed_out_request_cannot_complete_its_successor() {
     let state = OwnShared::new(Mutable::new(queue::State::new(crate::Options::default())));
     let (reply, receive) = mpsc::sync_channel(1);
     let context = Context {
+        roots: Vec::new(),
+        canonical: true,
         sender: OwnShared::new(queue::Sender::new(state, 0)),
-        watches: BTreeMap::from([(PathBuf::from("/watched"), true)]),
+        watches: MutableOnDemand::new(BTreeMap::from([(PathBuf::from("/watched"), true)])),
         pending: Mutable::new(Some(PendingFence {
             path: PathBuf::from("/watched/new-cookie"),
             generation: 0,
@@ -161,16 +170,18 @@ fn late_marker_from_a_timed_out_request_cannot_complete_its_successor() {
 }
 
 #[test]
-fn loss_is_processed_even_for_filtered_native_paths() {
+fn stream_wide_loss_is_processed_even_for_filtered_native_paths() {
     let state = OwnShared::new(Mutable::new(queue::State::new(crate::Options::default())));
     let sender = OwnShared::new(queue::Sender::new(state.clone(), 0));
     let context = Context {
+        roots: Vec::new(),
+        canonical: true,
         pending: Mutable::new(None),
         sender: sender.clone(),
-        watches: BTreeMap::from([(PathBuf::from("/watched"), false)]),
+        watches: MutableOnDemand::new(BTreeMap::from([(PathBuf::from("/watched"), false)])),
     };
     let name = CString::new("/unrelated").expect("no NUL");
-    let flags = fs::kFSEventStreamEventFlagMustScanSubDirs | fs::kFSEventStreamEventFlagHistoryDone;
+    let flags = fs::kFSEventStreamEventFlagMustScanSubDirs | fs::kFSEventStreamEventFlagKernelDropped;
     deliver(&context, &[name], &[flags]);
     assert_eq!(
         sender.fence(0),
@@ -182,6 +193,58 @@ fn loss_is_processed_even_for_filtered_native_paths() {
         Some(Loss::Rescan),
         "loss is not subject to scope filtering"
     );
+}
+
+#[test]
+fn coalesced_subtrees_preserve_coverage_only_when_disjoint_from_the_logical_watches() {
+    for (subtree, loses_coverage) in [
+        ("/repo/ignored/deep", false),
+        ("/repository", false),
+        ("/repo/source", true),
+        ("/REPO/SOURCE/subdir", true),
+        ("/parent", true),
+        ("/repo/ignored", true),
+        ("/repo/öther/subdir", true),
+        ("", true),
+        ("/unrelated/../repo", true),
+    ] {
+        let state = OwnShared::new(Mutable::new(queue::State::new(crate::Options::default())));
+        let sender = OwnShared::new(queue::Sender::new(state.clone(), 0));
+        let context = Context {
+            roots: Vec::new(),
+            canonical: true,
+            pending: Mutable::new(None),
+            sender: sender.clone(),
+            watches: MutableOnDemand::new(BTreeMap::from([
+                (PathBuf::from("/repo"), false),
+                (PathBuf::from("/repo/source"), true),
+                (PathBuf::from("/parent/deep/file"), false),
+            ])),
+        };
+        let names = [
+            CString::new(subtree).expect("no NUL"),
+            CString::new("/repo/file").expect("no NUL"),
+        ];
+        let flags = [
+            fs::kFSEventStreamEventFlagMustScanSubDirs,
+            fs::kFSEventStreamEventFlagItemModified,
+        ];
+        deliver(&context, &names, &flags);
+        assert_eq!(sender.fence(0).is_err(), loses_coverage, "coverage for {subtree:?}");
+        let batch = lock(&state).drain(crate::Budget::default());
+        assert_eq!(
+            batch.loss,
+            loses_coverage.then_some(Loss::Rescan),
+            "loss for {subtree:?}"
+        );
+        assert!(
+            batch
+                .events
+                .iter()
+                .any(|event| event.paths == [PathBuf::from("/repo/file")]),
+            "an ordinary change in the same batch is still delivered"
+        );
+    }
 }
 
 #[test]
@@ -250,6 +313,7 @@ fn disconnected_control_workers_require_recovery() {
     let mut backend = Backend {
         commands: Some(commands),
         worker: None,
+        context: WeakShared::new(),
     };
     let error = backend.replace(&[]).expect_err("the control receiver has stopped");
     assert!(error.is_conflict(), "a stopped worker must be recreated");
@@ -283,23 +347,30 @@ fn identity_checks_cover_reduced_native_roots() -> gix_error::TestResult {
         ],
         sender,
     )?;
-    assert_eq!(stream.roots.len(), 1, "nested logical watches share one native root");
     assert_eq!(
-        stream.roots[0].path, root,
+        stream.context.roots.len(),
+        1,
+        "nested logical watches share one native root"
+    );
+    assert_eq!(
+        stream.context.roots[0].path, root,
         "aliased logical paths reduce to the canonical outer directory"
     );
+    assert!(!stream.context.canonical, "aliased watches require full replacement");
     std::fs::rename(&child, root.join("old-child"))?;
     std::fs::create_dir(&child)?;
-    stream.verify_roots()?;
+    stream.context.verify_roots()?;
     std::fs::rename(&root, parent.join("old-root"))?;
     std::fs::create_dir(&root)?;
     let error = stream
+        .context
         .verify_roots()
         .expect_err("replacing a native root loses coverage");
     assert!(error.is_conflict(), "root replacement requires coverage reconciliation");
     std::fs::remove_dir(&root)?;
     std::os::unix::fs::symlink(parent.join("old-root"), &root)?;
     let error = stream
+        .context
         .verify_roots()
         .expect_err("a symlink to the moved original directory must not hide native root replacement");
     assert!(

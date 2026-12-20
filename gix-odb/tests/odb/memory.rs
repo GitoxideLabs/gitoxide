@@ -63,6 +63,10 @@ fn with_memory() -> gix_testtools::TestResult {
     assert!(odb.exists(&existing)?);
     assert_eq!(tree.entries.len(), 1);
     odb.try_header(&existing)?.expect("header can be found just the same");
+    assert!(
+        gix_odb::Header::try_header(&odb, &existing)?.is_some(),
+        "the ODB header lookup falls back to disk on a memory miss"
+    );
     assert_eq!(
         odb.num_objects_in_memory(),
         0,
@@ -88,17 +92,63 @@ fn with_memory() -> gix_testtools::TestResult {
         .expect("header of new objects can be found");
     assert_eq!(actual.kind, gix_object::Kind::Tree);
     assert_eq!(actual.size, expected_new_tree_size());
+    let unpacked_header = gix_odb::find::Header::Loose {
+        kind: actual.kind,
+        size: actual.size,
+    };
+    assert_eq!(
+        gix_odb::Header::try_header(&odb, &new_tree_id)?,
+        Some(unpacked_header),
+        "the proxy reports an in-memory object as unpacked"
+    );
 
     let new_tree = odb.find_tree(&new_tree_id, &mut buf)?.to_owned();
     assert_eq!(new_tree, tree);
 
     let mem = odb.reset_object_memory().expect("memory is still available");
     assert_eq!(mem.len(), 1, "one new object was just written");
+    assert!(mem.exists(&new_tree_id)?, "detached memory retains the new tree");
+    assert!(!mem.exists(&existing)?, "detached memory cannot see disk objects");
+    let source: &dyn gix_object::FindObjectOrHeader = &mem;
+    assert_eq!(
+        source.find_tree(&new_tree_id, &mut buf)?.to_owned(),
+        new_tree,
+        "the stored tree can be read without the proxy"
+    );
+    assert!(
+        source.try_find(&existing, &mut buf)?.is_none(),
+        "detached memory does not fall back to disk for object data"
+    );
+    assert_eq!(
+        source.try_header(&new_tree_id)?,
+        Some(actual),
+        "the object header is unchanged"
+    );
+    assert_eq!(
+        source.try_header(&existing)?,
+        None,
+        "disk objects have no in-memory header"
+    );
+    assert_eq!(
+        gix_odb::Header::try_header(&mem, &new_tree_id)?,
+        Some(unpacked_header),
+        "the ODB header reports the object as unpacked"
+    );
+    assert_eq!(
+        gix_odb::Header::try_header(&mem, &existing)?,
+        None,
+        "the ODB header lookup also misses disk objects"
+    );
 
     assert_eq!(
         odb.try_header(&new_tree_id)?,
         None,
         "without memory, the object can't be found anymore"
+    );
+    assert_eq!(
+        gix_odb::Header::try_header(&odb, &new_tree_id)?,
+        None,
+        "resetting memory makes the ODB header unavailable too"
     );
 
     let prev_mem = odb.set_object_memory(mem).expect("reset means it's just cleared");
@@ -111,6 +161,57 @@ fn with_memory() -> gix_testtools::TestResult {
 
     assert!(!odb.exists(&gix_testtools::object_hash().null())?);
 
+    Ok(())
+}
+
+#[test]
+fn storage_pack_lookups() -> gix_testtools::TestResult {
+    use gix_pack::{Find, cache::Never, data::entry::Location};
+
+    let object_hash = gix_testtools::object_hash();
+    let kind = gix_object::Kind::Blob;
+    let contents = b"unpacked blob";
+    let blob_id = gix_object::compute_hash(object_hash, kind, contents)?;
+    let missing_id = object_hash.null();
+    let mut storage = gix_odb::memory::Storage::default();
+    storage.insert(blob_id, (kind, contents.to_vec()));
+
+    assert!(storage.contains(&blob_id)?, "pack lookups see stored objects");
+    assert!(!storage.contains(&missing_id)?, "pack lookups report missing objects");
+
+    let mut buf = b"previous scratch buffer contents".to_vec();
+    let (data, location) = storage
+        .try_find_cached(&blob_id, &mut buf, &mut Never)?
+        .expect("a pack lookup can read an unpacked object");
+    assert_eq!(data.kind, kind, "pack lookup preserves the stored kind");
+    assert_eq!(
+        data.object_hash, object_hash,
+        "pack lookup preserves the ID's hash kind"
+    );
+    assert_eq!(data.data, contents, "pack lookup replaces the old buffer contents");
+    assert!(location.is_none(), "unpacked data comes without a pack location");
+    assert!(
+        storage.try_find(&missing_id, &mut buf)?.is_none(),
+        "the default pack lookup reports missing objects"
+    );
+    assert!(
+        storage.location_by_oid(&blob_id, &mut buf)?.is_none(),
+        "locating a present object by ID also returns no pack location"
+    );
+
+    let foreign_location = Location {
+        pack_id: 0,
+        pack_offset: gix_pack::data::header::SIZE as u64,
+        entry_size: 1,
+    };
+    assert!(
+        storage.pack_offsets_and_oid(foreign_location.pack_id)?.is_none(),
+        "storage has no pack index"
+    );
+    assert!(
+        storage.entry_by_location(&foreign_location).is_none(),
+        "storage cannot resolve locations from a pack"
+    );
     Ok(())
 }
 

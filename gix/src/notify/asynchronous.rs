@@ -6,9 +6,22 @@ use crate::{
     error::{ResultExt, message},
 };
 
-struct WorkerOwned<T: Send + 'static> {
+pub(crate) struct WorkerOwned<T: Send + 'static> {
     value: Option<T>,
     runtime: tokio::runtime::Handle,
+}
+
+impl<T: Send + 'static> WorkerOwned<T> {
+    pub(crate) fn new(value: T, runtime: tokio::runtime::Handle) -> Self {
+        Self {
+            value: Some(value),
+            runtime,
+        }
+    }
+
+    pub(crate) fn into_inner(mut self) -> T {
+        self.value.take().expect("a worker reply can only be claimed once")
+    }
 }
 
 impl<T: Send + 'static> Drop for WorkerOwned<T> {
@@ -20,6 +33,7 @@ impl<T: Send + 'static> Drop for WorkerOwned<T> {
     }
 }
 
+/// Drive and shut down the monitor without blocking a Tokio executor.
 impl RepositoryMonitor {
     /// Service this monitor on a Tokio blocking worker and return it with the complete outcome.
     ///
@@ -30,76 +44,40 @@ impl RepositoryMonitor {
     /// The `opener` runs on the worker and need only produce repositories there; no repository
     /// handle is retained between calls. Blocking [`Self::service()`] remains available.
     pub fn service_async(
-        mut self,
+        self,
         now: Instant,
         opener: impl FnMut() -> Result<Repository> + Send + 'static,
     ) -> impl Future<Output = Result<(Self, Outcome)>> {
+        self.service_async_with(now, opener, |_, outcome| outcome)
+    }
+
+    /// Service this monitor and process its complete outcome on the same Tokio blocking worker.
+    ///
+    /// Like [`Self::service_async()`], cancellation leaves native work and teardown on workers.
+    /// After [`Self::service()`], `process` receives the monitor and the complete outcome, which
+    /// can contain both changes and errors. Its return value replaces the outcome in the reply,
+    /// so the caller receives only the information that `process` returns.
+    /// Returning a `Result` from `process` retains the monitor even if processing fails. A panic in
+    /// `opener` or `process` instead shuts down the monitor and returns a task error.
+    /// Outcome coverage describes the completed service pass; subscription updates in `process`
+    /// can change [`Self::coverage_status()`] before the reply is returned.
+    pub fn service_async_with<T: Send + 'static>(
+        mut self,
+        now: Instant,
+        opener: impl FnMut() -> Result<Repository> + Send + 'static,
+        process: impl FnOnce(&mut Self, Outcome) -> T + Send + 'static,
+    ) -> impl Future<Output = Result<(Self, T)>> {
         let runtime = tokio::runtime::Handle::current();
         let task = tokio::task::spawn_blocking(move || {
             let outcome = self.service(now, opener);
-            WorkerOwned {
-                value: Some((self, outcome)),
-                runtime,
-            }
+            let processed = process(&mut self, outcome);
+            WorkerOwned::new((self, processed), runtime)
         });
         async move {
-            let mut reply = task.await.or_raise(|| message("servicing repository notifications"))?;
-            Ok(reply
-                .value
-                .take()
-                .expect("the service worker returns one complete outcome"))
-        }
-    }
-
-    pub(super) fn install_async_wakers(&mut self) {
-        for domain in [&mut self.metadata, &mut self.worktree] {
-            if let Some(watcher) = &mut domain.watcher {
-                let wake = self.wake.clone();
-                watcher.set_waker(move || wake.notify_one());
-            }
-        }
-        for other in self.other_worktrees.values_mut() {
-            other.wake = self.wake.clone();
-            other.install_async_wakers();
-        }
-    }
-
-    fn async_ready(&self, now: Instant) -> bool {
-        self.backlog
-            || [&self.metadata, &self.worktree]
-                .into_iter()
-                .any(|domain| domain.watcher.as_ref().is_some_and(gix_notify::Watcher::is_ready))
-            || self.async_deadline().is_some_and(|deadline| deadline <= now)
-            || self.other_worktrees.values().any(|other| other.async_ready(now))
-    }
-
-    fn async_deadline(&self) -> Option<Instant> {
-        [self.maintenance, self.pending_metadata.deadline]
-            .into_iter()
-            .flatten()
-            .chain(self.other_worktrees.values().filter_map(Self::async_deadline))
-            .min()
-    }
-
-    /// Await native notifications or a publication/recovery deadline after servicing this monitor.
-    /// This does not consume notifications, and cancellation leaves all queued data intact.
-    /// Inactive monitors return immediately. No periodic event polling is performed.
-    pub async fn ready_async(&self) {
-        if !self.active() {
-            return;
-        }
-        loop {
-            let notified = self.wake.notified();
-            if self.async_ready(Instant::now()) {
-                return;
-            }
-            match self.async_deadline() {
-                Some(deadline) => tokio::select! {
-                    _ = notified => {},
-                    _ = tokio::time::sleep_until(deadline.into()) => return,
-                },
-                None => notified.await,
-            }
+            Ok(task
+                .await
+                .or_raise(|| message("servicing repository notifications"))?
+                .into_inner())
         }
     }
 
@@ -110,6 +88,58 @@ impl RepositoryMonitor {
         async move {
             task.await
                 .or_raise(|| message("shutting down repository notifications"))
+        }
+    }
+}
+
+/// Wait for repository notifications without consuming them.
+impl RepositoryMonitor {
+    pub(super) fn install_async_wakers(&mut self) {
+        for watcher in [
+            &mut self.metadata.watcher,
+            &mut self.worktree.watcher,
+            #[cfg(target_os = "macos")]
+            &mut self.external_ignores.native,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let wake = self.wake.clone();
+            watcher.set_waker(move || wake.notify_waiters());
+        }
+        for other in self.other_worktrees.values_mut() {
+            other.wake = self.wake.clone();
+            other.install_async_wakers();
+        }
+    }
+
+    #[cfg(feature = "status-monitor")]
+    pub(crate) fn set_async_wake(&mut self, wake: gix_parallel::OwnShared<tokio::sync::Notify>) {
+        self.wake = wake;
+    }
+
+    /// Await native notifications or a publication/recovery deadline after servicing this monitor.
+    /// This does not consume notifications, and cancellation leaves all queued data intact.
+    /// Inactive monitors return immediately. No periodic event polling is performed.
+    pub async fn ready_async(&self) {
+        self.ready_with_deadline(|_| None).await;
+    }
+
+    pub(super) async fn ready_with_deadline(&self, extra: impl Fn(Instant) -> Option<Instant>) {
+        if !self.active() {
+            return;
+        }
+        loop {
+            let notified = self.wake.notified();
+            let now = Instant::now();
+            match self.notification_deadline(now).into_iter().chain(extra(now)).min() {
+                Some(deadline) if deadline <= now => return,
+                Some(deadline) => tokio::select! {
+                    _ = notified => {},
+                    _ = tokio::time::sleep_until(deadline.into()) => return,
+                },
+                None => notified.await,
+            }
         }
     }
 }
@@ -133,10 +163,7 @@ mod tests {
         let executor = std::thread::current().id();
         let runtime = tokio::runtime::Handle::current();
         let (record, mut dropped) = tokio::sync::oneshot::channel();
-        let task = tokio::task::spawn_blocking(move || WorkerOwned {
-            value: Some(RecordDrop(Some(record))),
-            runtime,
-        });
+        let task = tokio::task::spawn_blocking(move || WorkerOwned::new(RecordDrop(Some(record)), runtime));
         tokio::time::timeout(Duration::from_secs(2), async {
             while !task.is_finished() {
                 tokio::task::yield_now().await;
@@ -150,9 +177,8 @@ mod tests {
             ),
             "the completed task retains its value until the reply is claimed or abandoned"
         );
-        // Like service_async(), this future owns the join handle without claiming its result yet.
-        let reply = async move { task.await };
-        drop(reply);
+        // Like service_async(), abandoning this task leaves its completed reply unclaimed.
+        drop(task);
         assert_ne!(
             tokio::time::timeout(Duration::from_secs(2), dropped).await??,
             executor,

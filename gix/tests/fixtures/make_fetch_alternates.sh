@@ -7,6 +7,8 @@ git init -q -b main server
 git -C server commit --allow-empty -qm base
 git clone -q --bare server alternate.git
 git -C alternate.git rev-parse refs/heads/main > alternate-tip
+# This unrelated repository must not supply refs for alternate.git/objects.
+git init -q --bare alternate.git/.git
 git -C server commit --allow-empty -qm tip
 
 git init -q --bare other.git

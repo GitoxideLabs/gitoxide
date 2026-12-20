@@ -79,3 +79,10 @@ git -C global-ignore status --porcelain=v1 >global-ignore/.git/status-configured
 # Reconstructing the status provider must preserve this state without requiring it to exist.
 cp -R listed-commit missing-worktree
 git -C missing-worktree config core.worktree ../missing-checkout
+
+# The superproject's gitfile selects admin, not the unrelated repository inside it.
+cp -R listed-commit nested-admin
+mv nested-admin/.git nested-admin/admin
+echo 'gitdir: admin' >nested-admin/.git
+git init -q --bare nested-admin/admin/.git
+git config -f nested-admin/admin/.git/config diff.ignoreSubmodules all

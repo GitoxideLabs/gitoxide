@@ -30,6 +30,7 @@ impl Default for Options {
             use_repository_local_environment: true,
             retain_inferred_worktree_when_bare: false,
             current_dir: None,
+            reload_worktree: None,
         }
     }
 }
@@ -62,6 +63,7 @@ impl Options {
             open_path_as_is: self.open_path_as_is,
             retain_inferred_worktree_when_bare: self.retain_inferred_worktree_when_bare,
             current_dir: self.current_dir.clone(),
+            reload_worktree: self.reload_worktree.clone(),
         }
     }
 
@@ -73,6 +75,7 @@ impl Options {
         Options {
             git_dir_trust: None,
             current_dir: None,
+            reload_worktree: None,
             open_path_as_is: false,
             retain_inferred_worktree_when_bare: false,
             ..self.clone_with_trust()
@@ -368,6 +371,7 @@ impl Options {
     /// Related worktrees can share computed repository trust. A caller's override applies only to the original one.
     pub(crate) fn clone_for_linked_worktree(&self) -> Self {
         let mut options = self.clone_with_trust().without_repository_environment_overrides();
+        options.reload_worktree = None;
         if matches!(options.git_dir_trust, Some(RepositoryTrust::Enforced(_))) {
             options.git_dir_trust = None;
         }
@@ -411,6 +415,7 @@ impl Options {
                 system_config_path: None,
                 use_repository_local_environment: true,
                 current_dir: None,
+                reload_worktree: None,
             },
             gix_sec::Trust::Reduced => Options {
                 object_store_slots: gix_odb::store::init::Slots::Limit(32), // limit resource usage
@@ -430,6 +435,7 @@ impl Options {
                 system_config_path: None,
                 use_repository_local_environment: true,
                 current_dir: None,
+                reload_worktree: None,
             },
         }
     }

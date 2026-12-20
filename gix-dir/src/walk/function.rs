@@ -10,7 +10,7 @@ use gix_fs::symlink::Junctions;
 
 use crate::{
     EntryRef, entry,
-    walk::{Action, Context, Delegate, ForDeletionMode, Options, Outcome, classify, readdir},
+    walk::{Action, Context, Delegate, IgnoredDirectories, Options, Outcome, classify, readdir},
 };
 
 /// A function to perform a git-style, unsorted, directory walk.
@@ -139,7 +139,7 @@ pub fn walk(
         buf.as_bstr(),
         buf.is_empty().then_some(worktree_root),
         &mut root_info,
-        options.for_deletion,
+        options,
         worktree_root_is_repository && (options.for_deletion.is_none() || buf.is_empty()),
         delegate,
     );
@@ -245,11 +245,11 @@ pub(super) fn can_recurse(
     rela_path: &BStr,
     worktree_root: Option<&Path>,
     info: &mut classify::Outcome,
-    for_deletion: Option<ForDeletionMode>,
+    options: Options<'_>,
     worktree_root_is_repository: bool,
     delegate: &mut dyn Delegate,
 ) -> bool {
-    if for_deletion.is_some() && info.status.is_pruned() {
+    if options.for_deletion.is_some() && info.status.is_pruned() {
         return false;
     }
     let mut recursion_info = *info;
@@ -259,13 +259,15 @@ pub(super) fn can_recurse(
     if !recursion_info.disk_kind.is_some_and(|kind| kind.is_dir()) {
         return false;
     }
-    let default = recursion_info.can_recurse(for_deletion, worktree_root_is_repository);
+    let default = recursion_info.can_recurse(worktree_root_is_repository);
     let recurse = delegate.can_recurse(
         EntryRef::from_outcome(Cow::Borrowed(rela_path), recursion_info),
         default,
     );
-    if for_deletion.is_none() {
-        return recurse;
+    if options.for_deletion.is_none() {
+        return recurse
+            && (options.ignored_directories != IgnoredDirectories::Opaque
+                || !matches!(info.status, entry::Status::Ignored(_)));
     }
     if default && !recurse {
         info.status = entry::Status::Pruned;

@@ -120,6 +120,11 @@ impl ThreadSafeRepository {
         let (git_dir, worktree_dir) = gix_discover::repository::Path::from_dot_git_dir(path.clone(), kind, &cwd)
             .expect("we have sanitized path with is_git()")
             .into_repository_and_work_tree_directories();
+        let worktree_dir = options
+            .reload_worktree
+            .take()
+            .map(|path| path.to_path_buf())
+            .or(worktree_dir);
         if let Some(candidate_trust) = candidate_trust {
             options = options.with_trust(gix_discover::repository::trust(
                 &git_dir,
@@ -193,6 +198,7 @@ impl ThreadSafeRepository {
         let (git_dir, worktree_dir) = gix_discover::repository::Path::from_dot_git_dir(path.clone(), path_kind, &cwd)
             .expect("we have sanitized path with is_git()")
             .into_repository_and_work_tree_directories();
+        let inferred_checkout = worktree_dir.is_some();
         let worktree_dir = worktree_dir.or(overrides.worktree_dir);
 
         let git_dir_trust = match assumed_trust {
@@ -201,7 +207,12 @@ impl ThreadSafeRepository {
         };
         let mut options = open_options(git_dir_trust);
         options.current_dir = Some(cwd);
-        ThreadSafeRepository::open_from_paths(git_dir, worktree_dir, options, None)
+        let mut repo = ThreadSafeRepository::open_from_paths(git_dir, worktree_dir, options, None)?;
+        if !inferred_checkout {
+            // GIT_WORK_TREE must be read afresh on reload.
+            repo.linked_worktree_options.reload_worktree = None;
+        }
+        Ok(repo)
     }
 
     /// Initialize a repository from already resolved repository paths, loading configuration and creating its stores.
@@ -257,6 +268,7 @@ impl ThreadSafeRepository {
             ref system_config_path,
             use_repository_local_environment,
             ref mut current_dir,
+            reload_worktree: _,
         } = options;
         let git_dir_trust = git_dir_trust.as_mut().expect("trust must be determined by now");
         if bail_if_untrusted && matches!(git_dir_trust, RepositoryTrust::Enforced(Trust::Reduced)) {
@@ -397,6 +409,12 @@ impl ThreadSafeRepository {
             update_repository_section_trust(&mut resolved.file, *trust, is_safe);
         }
 
+        options.reload_worktree = worktree_dir
+            .as_deref()
+            .filter(|path| {
+                !(is_linked_worktree || git_dir.ends_with(gix_discover::DOT_GIT_DIR) && git_dir.parent() == Some(*path))
+            })
+            .map(Into::into);
         let inferred_worktree_dir = worktree_dir;
         let mut worktree_dir = loop {
             let mut worktree_dir = inferred_worktree_dir.clone();

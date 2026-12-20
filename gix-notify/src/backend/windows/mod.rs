@@ -10,28 +10,35 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gix_error::{ErrorExt, Result, ResultExt, message};
+use gix_error::{Error, ErrorExt, Result, ResultExt, message};
 use gix_parallel::OwnShared;
 use windows_sys::Win32::{
     Foundation::{ERROR_NOTIFY_ENUM_DIR, INVALID_HANDLE_VALUE, WAIT_TIMEOUT},
     System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, PostQueuedCompletionStatus},
 };
 
-use crate::{Event, Fence, Loss, SynchronizeError, Watch, queue};
+use crate::{Event, EventKind, Fence, Loss, PathKind, SynchronizeError, Watch, queue};
 
 mod decode;
 mod native;
 
 const MAX_READY_COMPLETIONS: usize = 1024;
 
-struct Replace {
+enum Change {
+    Replace,
+    Update,
+    Extend,
+}
+
+struct Command {
     watches: Vec<Watch>,
-    reply: SyncSender<Result>,
+    change: Change,
+    reply: SyncSender<Result<bool>>,
 }
 
 pub(crate) struct Backend {
     port: OwnShared<OwnedHandle>,
-    commands: Option<SyncSender<Replace>>,
+    commands: Option<SyncSender<Command>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -44,7 +51,7 @@ impl Backend {
         }
         // SAFETY: The successful call transfers ownership of this unique handle.
         let port = OwnShared::new(unsafe { OwnedHandle::from_raw_handle(port) });
-        let (commands, receive) = mpsc::sync_channel::<Replace>(1);
+        let (commands, receive) = mpsc::sync_channel::<Command>(1);
         let (ready, initialized) = mpsc::sync_channel(1);
         let watches = watches.to_vec();
         let worker_port = port.clone();
@@ -54,6 +61,8 @@ impl Backend {
                 let mut streams = Streams {
                     port: worker_port,
                     reads: BTreeMap::new(),
+                    directories: BTreeMap::new(),
+                    canonical: false,
                     next_key: 0,
                 };
                 if let Err(error) = streams.replace(&watches) {
@@ -65,7 +74,12 @@ impl Backend {
                 loop {
                     match receive.try_recv() {
                         Ok(command) => {
-                            let _ = command.reply.send(streams.replace(&command.watches));
+                            let result = match command.change {
+                                Change::Replace => streams.replace(&command.watches).map(|()| true),
+                                Change::Update => Ok(streams.update(&command.watches, &sender)),
+                                Change::Extend => Ok(streams.extend(&command.watches, &sender)),
+                            };
+                            let _ = command.reply.send(result);
                         }
                         Err(mpsc::TryRecvError::Disconnected) => break,
                         Err(mpsc::TryRecvError::Empty) => {}
@@ -74,27 +88,14 @@ impl Backend {
                     let timeout = options
                         .root_check_interval
                         .map_or(Duration::MAX, |interval| interval.saturating_sub(checked.elapsed()));
-                    let result = streams.poll(timeout, &sender, options);
-                    let result = result.and_then(|()| {
-                        if options
-                            .root_check_interval
-                            .is_some_and(|interval| checked.elapsed() >= interval)
-                        {
-                            checked = Instant::now();
-                            streams.check_roots()?;
-                        }
-                        Ok(())
-                    });
-                    if let Err(error) = result {
-                        let _ = streams.clear();
-                        sender.publish(
-                            Vec::new(),
-                            Some(Loss::BackendError),
-                            Some(
-                                error
-                                    .and_raise(message("Windows filesystem notification coverage was lost").conflict()),
-                            ),
-                        );
+                    if let Err(error) = streams.poll(timeout, &sender, options) {
+                        streams.fail(&sender, error);
+                    } else if options
+                        .root_check_interval
+                        .is_some_and(|interval| checked.elapsed() >= interval)
+                    {
+                        checked = Instant::now();
+                        streams.verify(&sender);
                     }
                 }
             })
@@ -111,17 +112,30 @@ impl Backend {
     }
 
     pub(crate) fn replace(&mut self, watches: &[Watch]) -> Result {
+        self.configure(watches, Change::Replace).map(|_| ())
+    }
+
+    pub(crate) fn update_filter(&self, watches: &[Watch]) -> bool {
+        self.configure(watches, Change::Update).unwrap_or(false)
+    }
+
+    pub(crate) fn extend(&self, additions: &[Watch]) -> bool {
+        self.configure(additions, Change::Extend).unwrap_or(false)
+    }
+
+    fn configure(&self, watches: &[Watch], change: Change) -> Result<bool> {
         let (reply, receive) = mpsc::sync_channel(1);
         self.commands
             .as_ref()
             .ok_or_else(|| message("Windows filesystem notification worker has stopped").conflict_error())?
-            .send(Replace {
+            .send(Command {
                 watches: watches.to_vec(),
+                change,
                 reply,
             })
             .or_raise(|| message("Windows filesystem notifications stopped before replacing watches").conflict())?;
-        self.wake()
-            .or_raise(|| message("could not wake Windows filesystem notification worker"))?;
+        // Once sent, always await the result. Even if the wake fails, poll has a bounded wait.
+        let _ = self.wake();
         receive
             .recv()
             .or_raise(|| message("Windows filesystem notifications stopped while replacing watches").conflict())?
@@ -163,9 +177,36 @@ struct Scope {
     files: Vec<PathBuf>,
 }
 
+impl Scope {
+    fn directory(recursive: bool) -> Self {
+        Self {
+            directory: true,
+            recursive,
+            files: Vec::new(),
+        }
+    }
+}
+
+fn directory_event(path: PathBuf, kind: EventKind) -> Event {
+    Event {
+        paths: vec![path],
+        kind,
+        path_kind: PathKind::Directory,
+    }
+}
+
+struct Directory {
+    recursive: bool,
+    // A vanished nested directory remains covered by its parent's name notifications.
+    key: Option<usize>,
+}
+
 struct Streams {
     port: OwnShared<OwnedHandle>,
+    // Includes retired reads until their (possibly cancelled) completions arrive.
     reads: BTreeMap<usize, native::Read>,
+    directories: BTreeMap<PathBuf, Directory>,
+    canonical: bool,
     next_key: usize,
 }
 
@@ -228,6 +269,7 @@ impl Streams {
 
     fn install(&mut self, watches: &[Watch]) -> Result {
         let mut directories = BTreeMap::<PathBuf, Scope>::new();
+        self.canonical = true;
         for watch in watches {
             let path = watch
                 .path
@@ -235,6 +277,7 @@ impl Streams {
                 .or_raise(|| message!("could not resolve watched path {}", watch.path.display()))?;
             let metadata =
                 std::fs::metadata(&path).or_raise(|| message!("could not inspect watched path {}", path.display()))?;
+            self.canonical &= metadata.is_dir() && path == watch.path;
             if metadata.is_dir() {
                 let scope = directories.entry(path).or_default();
                 scope.directory = true;
@@ -247,24 +290,224 @@ impl Streams {
             }
         }
         for (path, scope) in directories {
-            self.next_key = self
-                .next_key
-                .checked_add(1)
-                .ok_or_else(|| message("Windows filesystem notification keys exhausted").raise())?;
-            let read = native::Read::new(&self.port, self.next_key, &path, scope)
-                .or_raise(|| message!("could not watch {}", path.display()))?;
-            // Own the allocation before submitting any I/O, so even unwinding drains completion.
-            let read = self.reads.entry(self.next_key).or_insert(read);
-            read.start()
-                .or_raise(|| message!("could not start watching {}", path.display()))?;
-            read.check_root()
-                .or_raise(|| message!("lost watched directory {}", path.display()))?;
+            let recursive = scope.recursive;
+            let key = self.arm(&path, scope)?;
+            self.directories.insert(
+                path,
+                Directory {
+                    recursive,
+                    key: Some(key),
+                },
+            );
         }
-        // All initial reads are armed before acknowledging registration.
         Ok(())
     }
 
+    fn arm(&mut self, path: &Path, scope: Scope) -> Result<usize> {
+        self.next_key = self
+            .next_key
+            .checked_add(1)
+            .ok_or_else(|| message("Windows filesystem notification keys exhausted").raise())?;
+        let remember_children = !scope.recursive
+            || !path
+                .ancestors()
+                .skip(1)
+                .any(|parent| self.directories.contains_key(parent));
+        let read = native::Read::new(&self.port, self.next_key, path, scope)
+            .or_raise(|| message!("could not watch {}", path.display()))?;
+        // Own the allocation before submitting any I/O, so even unwinding drains completion.
+        let read = self.reads.entry(self.next_key).or_insert(read);
+        if let Err(err) = read.start().and_then(|()| {
+            if remember_children {
+                read.remember_children();
+            }
+            read.check_root()
+        }) {
+            self.retire(self.next_key);
+            return Err(err.and_raise(message!("could not start watching {}", path.display())));
+        }
+        Ok(self.next_key)
+    }
+
+    fn retire(&mut self, key: usize) {
+        let read = &self.reads[&key];
+        if read.is_pending() {
+            // Cancellation is advisory. Keep the buffers alive and ignore this unique key
+            // on completion, including when natural completion won the race.
+            let _ = read.cancel();
+        } else {
+            self.reads.remove(&key);
+        }
+    }
+
+    // Additions are reduced among themselves. Only a new recursive read can
+    // displace existing reads, and their paths form one contiguous range.
+    fn extend(&mut self, additions: &[Watch], sender: &queue::Sender) -> bool {
+        if !self.canonical || self.directories.is_empty() {
+            return false;
+        }
+        let mut added = Vec::new();
+        let mut removed = Vec::new();
+        for watch in additions {
+            let path = &watch.path;
+            // A shallow read being upgraded is not a retained ancestor.
+            let Some((root, directory)) = path
+                .ancestors()
+                .filter_map(|p| self.directories.get_key_value(p))
+                .find(|(p, dir)| *p != path || dir.recursive || !watch.recursive)
+            else {
+                return false;
+            };
+            // Even a subsumed addition needs a live covering read for its baseline.
+            if !matches!(self.current(root, directory), Ok(true)) {
+                self.verify(sender);
+                return false;
+            }
+            if directory.recursive || root == path {
+                continue;
+            }
+            if watch.recursive {
+                for (child, read) in self
+                    .directories
+                    .range(path.clone()..)
+                    .take_while(|(p, _)| p.starts_with(path))
+                {
+                    if !matches!(self.current(child, read), Ok(true)) {
+                        self.verify(sender);
+                        return false;
+                    }
+                    removed.push(child.clone());
+                }
+            }
+            added.push(watch);
+        }
+        let invalidated = removed
+            .iter()
+            .map(|path| directory_event(path.clone(), EventKind::Modify))
+            .collect();
+        self.apply(added, removed, invalidated, sender)
+    }
+
+    fn update(&mut self, watches: &[Watch], sender: &queue::Sender) -> bool {
+        if !self.canonical || self.directories.is_empty() {
+            return false;
+        }
+        let requested: BTreeMap<_, _> = watches
+            .iter()
+            .map(|watch| (watch.path.as_path(), watch.recursive))
+            .collect();
+        let mut removed = Vec::new();
+        let mut invalidated = Vec::new();
+        for (path, directory) in &self.directories {
+            let retained = requested.get(path.as_path());
+            if retained == Some(&directory.recursive) {
+                // An absent watch relies on its parent, even if a subscriber releases
+                // the only explicit registration for that parent.
+                if directory.key.is_none() && !path.parent().is_some_and(|parent| requested.contains_key(parent)) {
+                    return false;
+                }
+                continue;
+            }
+            // Only change nested registrations. A retained ancestor must still name
+            // the original object, even when periodic root checks are disabled.
+            let Some(key) = path
+                .ancestors()
+                .skip(1)
+                .filter(|parent| requested.contains_key(parent))
+                .find_map(|parent| self.directories.get(parent)?.key)
+            else {
+                return false;
+            };
+            if self.reads[&key].check_root().is_err() {
+                self.verify(sender);
+                return false;
+            }
+            if retained.is_some()
+                || path
+                    .ancestors()
+                    .skip(1)
+                    .any(|parent| requested.get(parent) == Some(&true))
+            {
+                invalidated.push(directory_event(path.clone(), EventKind::Modify));
+            }
+            removed.push(path.clone());
+        }
+        let mut added = Vec::new();
+        for watch in watches {
+            let path = &watch.path;
+            if self
+                .directories
+                .get(path)
+                .is_some_and(|dir| dir.recursive == watch.recursive)
+            {
+                continue;
+            }
+            let Some(parent) = path.ancestors().skip(1).find_map(|p| self.directories.get(p)) else {
+                return false;
+            };
+            let Some(key) = parent.key else { return false };
+            if self.reads[&key].check_root().is_err() {
+                self.verify(sender);
+                return false;
+            }
+            if parent.recursive {
+                invalidated.push(directory_event(path.clone(), EventKind::Modify));
+            }
+            added.push(watch);
+        }
+
+        self.apply(added, removed, invalidated, sender)
+    }
+
+    fn apply(
+        &mut self,
+        added: Vec<&Watch>,
+        removed: Vec<PathBuf>,
+        invalidated: Vec<Event>,
+        sender: &queue::Sender,
+    ) -> bool {
+        if added
+            .iter()
+            .any(|watch| !watch.path.is_dir() || !watch.path.canonicalize().is_ok_and(|path| path == watch.path))
+        {
+            return false;
+        }
+        // Arm every addition before committing any removal. A failed attempt cancels
+        // only speculative reads and leaves the original registrations and queue intact.
+        let mut armed = Vec::new();
+        for watch in added {
+            let Ok(key) = self.arm(&watch.path, Scope::directory(watch.recursive)) else {
+                for (_, key) in armed {
+                    self.retire(key);
+                }
+                return false;
+            };
+            armed.push((watch, key));
+        }
+        for path in removed {
+            if let Some(key) = self.directories.remove(&path).and_then(|directory| directory.key) {
+                self.retire(key);
+            }
+        }
+        for (watch, key) in armed {
+            self.directories.insert(
+                watch.path.clone(),
+                Directory {
+                    recursive: watch.recursive,
+                    key: Some(key),
+                },
+            );
+        }
+        // A subscription formerly covered by a different recursive handle can have
+        // changes buffered there. Reconcile its scope under the newly armed read.
+        if !invalidated.is_empty() {
+            sender.publish(invalidated, None, None);
+        }
+        true
+    }
+
     fn clear(&mut self) -> io::Result<()> {
+        self.directories.clear();
         let mut pending = self.reads.values().filter(|read| read.is_pending()).count();
         let mut cancellation_error = None;
         for read in self.reads.values() {
@@ -299,18 +542,124 @@ impl Streams {
         cancellation_error.map_or(Ok(()), Err)
     }
 
-    fn check_roots(&self) -> Result {
-        // ReadDirectoryChangesW observes a directory's contents, not the directory itself. Reopening
-        // each root also detects ancestor renames and replacement while the original handle stays valid.
-        for read in self.reads.values() {
-            read.check_root()
-                .or_raise(|| message!("lost watched directory {}", read.path.display()))?;
+    fn fail(&mut self, sender: &queue::Sender, error: Error) {
+        let _ = self.clear();
+        sender.publish(
+            Vec::new(),
+            Some(Loss::BackendError),
+            Some(error.and_raise(message("Windows filesystem notification coverage was lost").conflict())),
+        );
+    }
+
+    fn verify(&mut self, sender: &queue::Sender) {
+        match self.check_roots() {
+            Ok(events) => {
+                if !events.is_empty() {
+                    sender.publish(events, None, None);
+                }
+            }
+            Err(error) => self.fail(sender, error),
         }
-        Ok(())
+    }
+
+    fn check_roots(&mut self) -> Result<Vec<Event>> {
+        let mut changed = Vec::new();
+        for (path, directory) in &self.directories {
+            if !self.current(path, directory)? {
+                changed.push(path.clone());
+            }
+        }
+        let mut events = Vec::new();
+        for path in changed {
+            if let Some(event) = self.reconcile(&path)? {
+                events.push(event);
+            }
+        }
+        Ok(events)
+    }
+
+    // ReadDirectoryChangesW follows the open object, not its old name. Only a
+    // registered parent can bridge a missing child and notify us of its return.
+    fn current(&self, path: &Path, directory: &Directory) -> Result<bool> {
+        let Some(key) = directory.key else { return Ok(false) };
+        match self.reads[&key].check_root() {
+            Ok(()) => Ok(true),
+            Err(err)
+                if self.canonical
+                    && err.kind() == io::ErrorKind::NotFound
+                    && path
+                        .parent()
+                        .is_some_and(|parent| self.directories.contains_key(parent)) =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(err.and_raise(message!("lost watched directory {}", path.display()))),
+        }
+    }
+
+    fn reconcile(&mut self, path: &Path) -> Result<Option<Event>> {
+        let Some(directory) = self.directories.get(path) else {
+            return Ok(None);
+        };
+        if self.current(path, directory)? {
+            return Ok(None);
+        }
+        let recursive = directory.recursive;
+        let old = directory.key;
+        if let Some(key) = old {
+            self.retire(key);
+        }
+        // A whole chain of shallow watches can disappear together. Require unbroken
+        // name coverage all the way up to an armed ancestor.
+        for parent in path.ancestors().skip(1) {
+            let directory = self
+                .directories
+                .get(parent)
+                .ok_or_else(|| message!("lost parent coverage for {}", path.display()).conflict_error())?;
+            if self.current(parent, directory)? {
+                break;
+            }
+        }
+        let key = match path.symlink_metadata() {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err.and_raise(message!("cannot inspect watched directory {}", path.display()))),
+            Ok(metadata) if metadata.is_dir() && path.canonicalize().is_ok_and(|canonical| canonical == path) => {
+                Some(self.arm(path, Scope::directory(recursive))?)
+            }
+            Ok(_) => {
+                return Err(
+                    message!("watched path {} is no longer a canonical directory", path.display()).conflict_error(),
+                );
+            }
+        };
+        self.directories.get_mut(path).expect("registered directory").key = key;
+        Ok((old.is_some() || key.is_some()).then(|| directory_event(path.to_owned(), EventKind::Any)))
     }
 
     fn poll(&mut self, timeout: Duration, sender: &queue::Sender, options: crate::Options) -> Result {
-        let (events, loss) = collect_ready(timeout, options, |timeout| self.receive(timeout))?;
+        let (mut events, loss) = collect_ready(timeout, options, |timeout| self.receive(timeout))?;
+        if loss.is_some() {
+            // A dropped parent notification may have hidden a replacement.
+            self.check_roots()?;
+        } else if self.canonical {
+            let mut repairs = Vec::new();
+            let topology = |event: &&Event| event.kind != EventKind::Modify || event.path_kind == PathKind::Directory;
+            let mut paths = events.iter().filter(topology).flat_map(|event| &event.paths).peekable();
+            if paths.peek().is_some() {
+                // Check missing registrations even if the name returned with different
+                // casing or an ancestor was restored along with an entire subtree.
+                let missing: Vec<_> = self
+                    .directories
+                    .iter()
+                    .filter(|(_, dir)| dir.key.is_none())
+                    .map(|(path, _)| path.clone())
+                    .collect();
+                for path in paths.chain(&missing) {
+                    repairs.extend(self.reconcile(path)?);
+                }
+                events.extend(repairs);
+            }
+        }
         if !events.is_empty() || loss.is_some() {
             sender.publish(events, loss, None);
         }
@@ -344,19 +693,37 @@ impl Streams {
             return Ok(Some(Completion::Wake));
         };
         read.complete();
+        if self.directories.get(&read.path).and_then(|directory| directory.key) != Some(key) {
+            self.reads.remove(&key);
+            return Ok(Some(Completion::Wake));
+        }
         if let Some(error) = error {
             if error.raw_os_error() != Some(ERROR_NOTIFY_ENUM_DIR as i32) {
-                return Err(error.and_raise(message!("filesystem notifications failed for {}", read.path.display())));
+                let path = read.path.clone();
+                if let Some(event) = self.reconcile(&path)? {
+                    return Ok(Some(Completion::Events(vec![event])));
+                }
+                return Err(error.and_raise(message!("filesystem notifications failed for {}", path.display())));
             }
             bytes = 0;
         }
         let events = read.events(bytes);
+        if events.is_err() {
+            // An overflow can hide a rename or removal, invalidating cached long names.
+            read.remember_children();
+        }
         // Re-arm before publishing (and before invoking the user's waker). Windows retains changes
         // between reads in the handle's fixed native buffer and reports overflow explicitly.
-        read.start()
-            .or_raise(|| message!("could not rearm filesystem notifications for {}", read.path.display()))?;
-        read.check_root()
-            .or_raise(|| message!("lost watched directory {}", read.path.display()))?;
+        if let Err(err) = read.start().and_then(|()| read.check_root()) {
+            let path = read.path.clone();
+            if let Some(event) = self.reconcile(&path)? {
+                return Ok(Some(Completion::Events(vec![event])));
+            }
+            return Err(err.and_raise(message!(
+                "could not rearm filesystem notifications for {}",
+                path.display()
+            )));
+        }
         Ok(Some(match events {
             Ok(events) => Completion::Events(events),
             Err(_) => Completion::Rescan,
@@ -486,6 +853,8 @@ mod tests {
         let mut streams = Streams {
             port,
             reads: BTreeMap::new(),
+            directories: BTreeMap::new(),
+            canonical: false,
             next_key: 0,
         };
         streams.install(&[
@@ -563,11 +932,11 @@ mod tests {
             "a disconnected command channel requires a new worker"
         );
         assert!(
-            error.downcast_any_ref::<mpsc::SendError<Replace>>().is_some(),
+            error.downcast_any_ref::<mpsc::SendError<Command>>().is_some(),
             "the original channel error is retained"
         );
 
-        let (commands, receive) = mpsc::sync_channel::<Replace>(1);
+        let (commands, receive) = mpsc::sync_channel::<Command>(1);
         backend.commands = Some(commands);
         backend.worker = Some(std::thread::spawn(move || {
             drop(receive.recv().expect("the replacement command is sent"));
@@ -590,7 +959,7 @@ mod tests {
         let root = directory.path().join("watched");
         std::fs::create_dir(&root)?;
         let backend = backend()?;
-        let read = native::Read::new(&backend.port, 1, &root, Scope::default())?;
+        let mut read = native::Read::new(&backend.port, 1, &root, Scope::default())?;
 
         let overflow = read
             .events(0)

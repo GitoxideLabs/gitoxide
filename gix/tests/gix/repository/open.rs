@@ -7,6 +7,36 @@ use gix::config::tree::Key;
 use crate::util::named_subrepo_opts;
 
 #[test]
+fn reload_preserves_the_gitfile_checkout_as_a_fallback() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only("make_unlisted_gitlinks.sh")?;
+    let checkout = fixture.join("listed-gitfile-worktree-inference/d");
+    let mut repo = gix::open_opts(&checkout, gix::open::Options::isolated())?;
+    assert_eq!(repo.workdir(), Some(checkout.as_path()));
+    repo.reload()?;
+    assert_eq!(repo.workdir(), Some(checkout.as_path()), "the gitfile selected d");
+
+    let root = fixture.join("listed-gitfile-worktree-config");
+    let checkout = root.join("d");
+    let mut repo = gix::open_opts(
+        &checkout,
+        gix::open::Options::isolated().filter_config_section(|_| false),
+    )?;
+    repo.reload_with(|opts| opts.filter_config_section(|_| true))?;
+    assert_eq!(
+        repo.workdir(),
+        Some(root.join(".git/checkout").as_path()),
+        "core.worktree takes precedence"
+    );
+    repo.reload_with(|opts| opts.filter_config_section(|_| false))?;
+    assert_eq!(
+        repo.workdir(),
+        Some(checkout.as_path()),
+        "the fallback survives configuration changes"
+    );
+    Ok(())
+}
+
+#[test]
 fn open_permissions_is_isolated() {
     assert!(gix::open::Permissions::isolated().is_isolated());
     assert!(!gix::open::Permissions::all().is_isolated());
