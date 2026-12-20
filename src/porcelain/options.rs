@@ -76,8 +76,9 @@ pub enum ToolCommands {
     /// Move all repositories found in a directory into a structure matching their clone URLs.
     ///
     /// Repositories whose destination already exists are skipped, leaving both paths unchanged.
+    #[clap(visible_alias = "organise")]
     Organize {
-        #[clap(long)]
+        #[clap(long, short = 'e')]
         /// The operation will be in dry-run mode unless this flag is set.
         execute: bool,
 
