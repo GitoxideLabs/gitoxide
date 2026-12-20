@@ -33,15 +33,12 @@ pub(super) struct Args {
 
 pub(super) fn run(repository: gix::Repository, args: Args) -> Result<()> {
     let (target, resolved_graph) = super::resolve_commit(&repository, &args.revision, "reword target")?;
-    let head = repository
+    let head_commit_id = repository
         .head()
-        .or_raise(|| message("could not read HEAD before rewording"))?;
-    let head_id = head
+        .or_raise(|| message("could not read HEAD before rewording"))?
         .id()
         .map(gix::Id::detach)
         .ok_or_raise(|| message("cannot reword an unborn HEAD"))?;
-    let attached_head = !head.is_detached() && target == head_id;
-    drop(head);
 
     let pins = crate::history::all_pins(&repository)?;
     let revisions = [OsString::from("HEAD"), OsString::from(target.to_string())];
@@ -50,7 +47,12 @@ pub(super) fn run(repository: gix::Repository, args: Args) -> Result<()> {
         Some(graph) => graph,
         None => crate::edit::loaded_explicit_view_graph(&repository, &revisions, &hidden)?,
     };
-    ensure_retained_target(&graph, target, &pins, attached_head)?;
+    ensure_retained_target(
+        &graph,
+        target,
+        &pins,
+        graph.is_ancestor_in_edit_scope(target, head_commit_id),
+    )?;
 
     let author = args
         .edit
@@ -98,12 +100,12 @@ pub(super) fn run(repository: gix::Repository, args: Args) -> Result<()> {
     repository.object_cache_size(None);
     let (graph, target) = crate::edit::reword::relocate_after_editor(&repository, &[], &hidden, change_id)?;
     let pins = crate::history::all_pins(&repository)?;
-    let head = repository
+    let retained_by_checkout = repository
         .head()
-        .or_raise(|| message("could not read HEAD after editing commit"))?;
-    let attached_head = !head.is_detached() && head.id().map(gix::Id::detach) == Some(target);
-    drop(head);
-    ensure_retained_target(&graph, target, &pins, attached_head)?;
+        .or_raise(|| message("could not read HEAD after editing commit"))?
+        .id()
+        .is_some_and(|head_id| graph.is_ancestor_in_edit_scope(target, head_id.detach()));
+    ensure_retained_target(&graph, target, &pins, retained_by_checkout)?;
     let output_repository = repository.clone();
     finish_editor(
         &output_repository,
@@ -115,9 +117,9 @@ pub(super) fn ensure_retained_target(
     graph: &crate::history::HistoryGraph,
     target: gix::ObjectId,
     pins: &[crate::history::Pin],
-    attached_head: bool,
+    retained_by_checkout: bool,
 ) -> Result<()> {
-    if !attached_head && !pins.iter().any(|pin| graph.is_ancestor(target, pin.id)) {
+    if !retained_by_checkout && !pins.iter().any(|pin| graph.is_ancestor(target, pin.id)) {
         bail!("the reword target or one of its descendants must be pinned");
     }
     Ok(())
@@ -391,23 +393,106 @@ mod tests {
     }
 
     #[test]
-    fn detached_head_requires_a_pin_before_the_editor() -> gix_testtools::Result {
+    fn detached_head_needs_no_pin() -> gix::error::TestResult {
         let fixture = gix_testtools::scripted_fixture_writable("rebase_edit.sh")?;
-        git(fixture.path(), &["checkout", "-q", "--detach", "HEAD"])?;
-        let err = run(open(fixture.path(), "false")?, args("HEAD"))
-            .expect_err("a detached HEAD does not provide a durable rewrite tip");
-        assert!(format!("{err:#}").contains("must be pinned"));
-        assert!(crate::history::all_pins(&crate::test_repository::open(fixture.path())?)?.is_empty());
+        let path = fixture.path();
+        git(path, &["checkout", "-q", "--detach", "HEAD"])?;
+        git(path, &["branch", "-D", "main"])?;
+        let tree_id = git(path, &["rev-parse", "HEAD^{tree}"])?;
+
+        let mut reword = args("HEAD");
+        reword.edit.message.push("rewritten detached tip".into());
+        run(open(path, "false")?, reword)?;
+
+        assert_eq!(
+            git(path, &["log", "-1", "--format=%s"])?,
+            b"rewritten detached tip\n",
+            "HEAD points to the rewritten commit"
+        );
+        assert_eq!(
+            git(path, &["rev-parse", "HEAD^{tree}"])?,
+            tree_id,
+            "reword keeps the tree"
+        );
+        let repository = crate::test_repository::open(path)?;
+        assert!(
+            repository.head()?.is_detached(),
+            "the rewritten checkout stays detached"
+        );
+        assert!(crate::history::all_pins(&repository)?.is_empty(), "reword needs no pin");
         Ok(())
     }
 
     #[test]
-    fn other_targets_require_a_covering_pin_before_the_editor() -> gix_testtools::Result {
+    fn checkout_ancestor_needs_no_pin() -> gix::error::TestResult {
         let fixture = gix_testtools::scripted_fixture_writable("rebase_edit.sh")?;
         let path = fixture.path();
-        let err = run(open(path, "false")?, args("HEAD~1")).expect_err("an ancestor without a pin is rejected");
-        assert!(format!("{err:#}").contains("must be pinned"));
+        let old_tip_commit_id = git(path, &["rev-parse", "HEAD"])?;
+        let tree_id = git(path, &["rev-parse", "HEAD^{tree}"])?;
+        run(
+            open(
+                path,
+                &crate::test_repository::replacing_editor("middle", "rewritten middle"),
+            )?,
+            args("HEAD~1"),
+        )?;
 
+        assert_eq!(
+            git(path, &["log", "-2", "--format=%s"])?,
+            b"tip\nrewritten middle\n",
+            "the checked-out descendant keeps its message and names the rewritten parent"
+        );
+        assert_ne!(
+            git(path, &["rev-parse", "HEAD"])?,
+            old_tip_commit_id,
+            "the tip is replayed"
+        );
+        assert_eq!(
+            git(path, &["rev-parse", "HEAD^{tree}"])?,
+            tree_id,
+            "replay preserves the tip tree"
+        );
+        assert_eq!(
+            git(path, &["symbolic-ref", "HEAD"])?,
+            b"refs/heads/main\n",
+            "HEAD stays attached"
+        );
+        assert!(
+            !git(path, &["cat-file", "commit", "HEAD"])?.contains_str(b"\ntix-rebase-parent "),
+            "the checked-out descendant is replayed eagerly"
+        );
+        let repository = crate::test_repository::open(path)?;
+        assert!(crate::history::all_pins(&repository)?.is_empty(), "reword needs no pin");
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_ancestry_cannot_retain_a_reword() -> gix::error::TestResult {
+        let fixture = gix_testtools::scripted_fixture_writable("rebase_edit.sh")?;
+        let path = fixture.path();
+        git(path, &["remote", "add", "origin", "."])?;
+        git(path, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+        git(
+            path,
+            &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"],
+        )?;
+        let head_commit_id = git(path, &["rev-parse", "HEAD"])?;
+        let mut reword = args("HEAD~2");
+        reword.edit.message.push("rewritten base".into());
+
+        run(open(path, "false")?, reword).expect_err("the hidden middle commit prevents replay to HEAD");
+        assert_eq!(
+            git(path, &["rev-parse", "HEAD"])?,
+            head_commit_id,
+            "rejection leaves the checkout unchanged"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn covering_pin_follows_reword_resolved_by_change_id() -> gix_testtools::Result {
+        let fixture = gix_testtools::scripted_fixture_writable("rebase_edit.sh")?;
+        let path = fixture.path();
         let repository = crate::test_repository::open(path)?;
         let old_tip = repository.head_id()?.detach();
         repository.reference(
@@ -462,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pin_can_expose_an_unrelated_reword_stack() -> gix_testtools::Result {
+    fn an_unrelated_reword_stack_requires_a_covering_pin() -> gix_testtools::Result {
         let fixture = gix_testtools::scripted_fixture_writable("rebase_edit.sh")?;
         let path = fixture.path();
         git(path, &["branch", "side", "HEAD~2"])?;
@@ -471,9 +556,25 @@ mod tests {
         let side = String::from_utf8(git(path, &["rev-parse", "HEAD"])?)?;
         let side = side.trim();
         git(path, &["checkout", "-q", "main"])?;
-        git(path, &["update-ref", "refs/worktree/tix/pins/side", side])?;
         let main = git(path, &["rev-parse", "main"])?;
 
+        let err = run(open(path, "false")?, args("side")).expect_err("an unrelated branch needs a covering pin");
+        assert!(
+            format!("{err:#}").contains("must be pinned"),
+            "eligibility is checked before editing"
+        );
+        assert_eq!(
+            git(path, &["rev-parse", "main"])?,
+            main,
+            "rejection leaves the checkout unchanged"
+        );
+        assert_eq!(
+            git(path, &["rev-parse", "side"])?.trim(),
+            side.as_bytes(),
+            "rejection leaves the unrelated branch unchanged"
+        );
+
+        git(path, &["update-ref", "refs/worktree/tix/pins/side", side])?;
         run(
             open(
                 path,

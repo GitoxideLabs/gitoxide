@@ -91,6 +91,9 @@ fn secondary_parent_updates_preserve_resolutions_eagerly_and_after_gc_and_travel
             let path = fixture.path();
             let repo = crate::test_repository::open(path)?;
             let source_commit_id = branch(&repo, name)?;
+            let graph = crate::edit::loaded_graph(&repo)?;
+            let source_commit_id =
+                crate::edit::enrich::refackiewed(&repo, Some(&graph), source_commit_id, Some(true), |_| {})?.selected;
             let source = repo.find_commit(source_commit_id)?.decode()?.into_owned()?;
             let mut parents = source.parents.to_vec();
             parents[1] = changed_tree(&repo, parents[1], "right", "right contribution\nright update\n")?;
@@ -105,6 +108,16 @@ fn secondary_parent_updates_preserve_resolutions_eagerly_and_after_gc_and_travel
                 rebase::is_pending(&commit),
                 !eager,
                 "only deferred merge replay remains pending"
+            );
+            assert_eq!(
+                crate::enrich::load_patch_for_commit(
+                    &repo,
+                    &mut crate::enrich::open_patch(&repo)?,
+                    selected_commit_id
+                )?
+                .refackiewed,
+                !eager,
+                "the recorded merge patch keeps approval until replay changes its delta"
             );
             let result_commit_id = if eager {
                 selected_commit_id
@@ -125,6 +138,11 @@ fn secondary_parent_updates_preserve_resolutions_eagerly_and_after_gc_and_travel
             let repo = crate::test_repository::open(path)?;
             let commit = repo.find_commit(result_commit_id)?.decode()?.into_owned()?;
             assert!(!rebase::is_pending(&commit), "the replayed merge is final");
+            assert!(
+                !crate::enrich::load_patch_for_commit(&repo, &mut crate::enrich::open_patch(&repo)?, result_commit_id)?
+                    .refackiewed,
+                "adding the secondary parent's update changes the approved first-parent delta"
+            );
             assert_eq!(commit.parents.as_slice(), parents, "travel retains every parent slot");
             assert_eq!(commit.message, source.message, "the recorded merge message is retained");
             assert_eq!(commit.author, source.author, "the recorded merge author is retained");
@@ -460,6 +478,49 @@ fn metadata_only_parent_rewrites_leave_merges_final() -> gix_testtools::Result {
             "a finalized metadata rewrite owns no recovery resources"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn erasing_a_parent_updates_the_destination_slots_of_a_pending_merge() -> gix_testtools::Result {
+    use crate::edit::delete::{Mode, Perform, perform_conflict};
+
+    let fixture = gix_testtools::scripted_fixture_writable("rebase_merge.sh")?;
+    let repo = crate::test_repository::open(fixture.path())?;
+    let source_commit_id = branch(&repo, "diamond")?;
+    let left_commit_id = branch(&repo, "left")?;
+    let extra_commit_id = branch(&repo, "extra")?;
+    let base_commit_id = branch(&repo, "main")?;
+    let pending_commit_id = replay_merge(&repo, source_commit_id, &[left_commit_id, extra_commit_id], false)?;
+    let pending = repo.find_commit(pending_commit_id)?.decode()?.into_owned()?;
+    assert!(rebase::is_pending(&pending), "the original replay is deferred");
+
+    let graph = crate::edit::loaded_graph(&repo)?;
+    assert!(
+        matches!(
+            perform_conflict(repo.clone(), &graph, left_commit_id, Mode::Erase, |_| {})?,
+            Perform::Complete(_)
+        ),
+        "erase finishes without replaying the pending merge"
+    );
+    let rewritten = repo.find_commit(branch(&repo, "diamond")?)?;
+    let commit = rewritten.decode()?.into_owned()?;
+    assert_eq!(commit.tree, pending.tree, "the deferred merge keeps its tree");
+    assert_eq!(
+        commit.parents.as_slice(),
+        [base_commit_id, extra_commit_id],
+        "the merge bypasses the erased parent"
+    );
+    assert_eq!(
+        rebase::replay_parents(&commit)?,
+        Some(commit.parents.to_vec()),
+        "replay uses the new destinations"
+    );
+    assert_eq!(
+        rebase::replay_source_ref(&rewritten.decode()?)?,
+        Some(source_commit_id),
+        "replay keeps its original merge source"
+    );
     Ok(())
 }
 
