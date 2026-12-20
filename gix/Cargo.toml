@@ -260,6 +260,14 @@ worktree-archive = ["gix-archive", "worktree-stream", "attributes"]
 #! Either `async-*` or `blocking-*` versions of these toggles may be enabled at a time.
 #! For this reason, these must be chosen by the user of the library and can't be pre-selected.
 #! Making a choice here also affects which crypto-library ends up being used.
+#!
+#! When `rustls` is the active TLS backend, it prefers hybrid post-quantum key exchange (`X25519MLKEM768`) by
+#! default, falling back to classical key exchange (`SECP384R1` first) when a server does not support it.
+#! Installing a process-wide `rustls` provider early via `CryptoProvider::install_default()` can change these
+#! key exchange preferences. When negotiated, `X25519MLKEM768` combines `X25519` and `ML-KEM-768` so that
+#! breaking either one alone should not compromise the key exchange. This helps protect recorded HTTPS traffic
+#! against later decryption even if a classical or quantum attack breaks elliptic-curve key exchange. It does
+#! not change TLS certificate authentication, SSH transport, or Git signature verification.
 
 ## Make `gix-protocol` available along with an async client.
 async-network-client = [
@@ -284,40 +292,74 @@ blocking-network-client = [
     "credentials",
 ]
 ## Stacks with `blocking-network-client` to provide support for HTTP/S using **curl**, and implies blocking networking as a whole, making the `https://` transport available.
+## If used in conjunction with `blocking-http-transport-reqwest`, this one takes precedence.
 blocking-http-transport-curl = [
     "blocking-network-client",
     "gix-transport/http-client-curl",
 ]
 ## Stacks with `blocking-http-transport-curl` and also enables the `rustls` backend to avoid `openssl`.
-## This feature takes precedence over `http-client-curl-rust-ssl`.
+## This feature takes precedence over `blocking-http-transport-curl-openssl`.
+##
+## `libcurl` is built from source and linked statically, because a system `libcurl` would use its own TLS
+## library instead of `rustls`. Servers are verified with the platform's certificate store unless a CA bundle
+## is configured; HTTPS proxies always use that store. This feature doesn't enable HTTP/2 in `libcurl`.
+##
+## `rustls` by default prefers hybrid post-quantum key exchange (`X25519MLKEM768`), falling back to classical
+## key exchange (`SECP384R1` first) when a server does not support it.
 blocking-http-transport-curl-rustls = [
     "blocking-http-transport-curl",
     "gix-transport/http-client-curl-rust-tls",
 ]
-## Stacks with `blocking-http-transport-curl` and also enables the `openssl` backend.
+## Stacks with `blocking-http-transport-curl` and enables `curl`'s `ssl` feature.
+## If used in conjunction with `blocking-http-transport-curl-rustls`, the `rustls` feature takes precedence.
+##
+## `libcurl`, which may be the system's, decides TLS behavior such as whether post-quantum key exchange is offered.
 blocking-http-transport-curl-openssl = [
     "blocking-http-transport-curl",
     "gix-transport/http-client-curl-openssl",
 ]
 ## Stacks with `blocking-network-client` to provide HTTP/S using **gix-reqwest**, Gitoxide's patched reqwest fork, and implies blocking networking as a whole.
-## Default features of `gix-reqwest` are disabled. Use its types through `gix::protocol::transport::gix_reqwest` for configuration hooks;
-## add `gix-reqwest` as an explicit dependency to enable additional client features, such as a TLS backend.
+## Default features of `gix-reqwest` are disabled; `https://` requires enabling a TLS feature such as
+## `blocking-http-transport-reqwest-rust-tls` or `blocking-http-transport-reqwest-native-tls`.
+## Use its types through `gix::protocol::transport::gix_reqwest` for configuration hooks;
+## add `gix-reqwest` as an explicit dependency to enable client features not exposed by `gix`.
+##
+## Only Basic authentication is supported with HTTP and HTTPS proxies.
 blocking-http-transport-reqwest = [
     "blocking-network-client",
     "gix-transport/http-client-reqwest",
 ]
-## Stacks with `blocking-http-transport-reqwest` and enables `https://` via the `rustls` crate.
+## Stacks with `blocking-http-transport-reqwest` and enables `https://` via the `rustls` crate, which by
+## default prefers hybrid post-quantum key exchange (`X25519MLKEM768`), falling back to classical key exchange
+## (`SECP384R1` first) when a server does not support it.
+##
+## If `blocking-http-transport-reqwest-native-tls` (or `gix-reqwest/native-tls`) is also enabled, `native-tls`
+## is used by default instead of `rustls` (unless `gix-reqwest/http3` is enabled), so `rustls`'s post-quantum
+## key exchange preference does not apply. To use `rustls` instead, select it via `configure_client` (for
+## example, `ClientBuilder::tls_backend_rustls()`).
 blocking-http-transport-reqwest-rust-tls = [
     "blocking-http-transport-reqwest",
     "gix-transport/http-client-reqwest-rust-tls",
 ]
-## Stacks with `blocking-http-transport-reqwest` and enables `https://` via the `rustls` crate.
-## This also makes use of `trust-dns` to avoid `getaddrinfo`, but note it comes with its own problems.
+## Stacks with `blocking-http-transport-reqwest`, enables `https://` via the `rustls` crate, and uses
+## `hickory-dns` (formerly `trust-dns`) to avoid `getaddrinfo`, though that resolver comes with its own problems.
+##
+## `rustls` by default prefers hybrid post-quantum key exchange (`X25519MLKEM768`), falling back to classical
+## key exchange (`SECP384R1` first) when a server does not support it.
+##
+## Same `native-tls` precedence rules as `blocking-http-transport-reqwest-rust-tls`.
 blocking-http-transport-reqwest-rust-tls-trust-dns = [
     "blocking-http-transport-reqwest",
     "gix-transport/http-client-reqwest-rust-tls-trust-dns",
 ]
 ## Stacks with `blocking-http-transport-reqwest` and enables `https://` via the `native-tls` crate.
+##
+## If `blocking-http-transport-reqwest-rust-tls` is also enabled, `native-tls` is used by default instead of
+## `rustls` (unless `gix-reqwest/http3` is enabled), so `rustls`'s post-quantum key exchange preference does not
+## apply. To use `rustls` instead, select it via `configure_client` (for example,
+## `ClientBuilder::tls_backend_rustls()`).
+##
+## The TLS library behind `native-tls` decides TLS behavior such as whether post-quantum key exchange is offered.
 blocking-http-transport-reqwest-native-tls = [
     "blocking-http-transport-reqwest",
     "gix-transport/http-client-reqwest-native-tls",
