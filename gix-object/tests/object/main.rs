@@ -5,6 +5,7 @@ use gix_object::{Exists, Find, FindHeader, Write, WriteTo};
 
 mod commit;
 mod encode;
+mod header_boundaries;
 mod identity_date;
 mod object_ref;
 mod signature_format;

@@ -20,6 +20,8 @@ pub fn loose_header(kind: crate::Kind, size: u64) -> smallvec::SmallVec<[u8; 28]
 }
 
 pub(crate) fn header_field_multi_line(name: &[u8], value: &[u8], out: &mut dyn io::Write) -> io::Result<()> {
+    reject_nul_in_header(name)?;
+    reject_nul_in_header(value)?;
     let mut lines = value.as_bstr().lines_with_terminator();
     out.write_all(name)?;
     out.write_all(SPACE)?;
@@ -37,6 +39,7 @@ pub(crate) fn header_field_multi_line(name: &[u8], value: &[u8], out: &mut dyn i
 }
 
 pub(crate) fn trusted_header_field(name: &[u8], value: &[u8], out: &mut dyn io::Write) -> io::Result<()> {
+    reject_nul_in_header(value)?;
     out.write_all(name)?;
     out.write_all(SPACE)?;
     out.write_all(value)?;
@@ -48,6 +51,8 @@ pub(crate) fn trusted_header_signature(
     value: &gix_actor::SignatureRef<'_>,
     out: &mut dyn io::Write,
 ) -> io::Result<()> {
+    reject_nul_in_header(value.name)?;
+    reject_nul_in_header(value.email)?;
     out.write_all(name)?;
     out.write_all(SPACE)?;
     value.write_to(out)?;
@@ -77,6 +82,15 @@ pub(crate) fn header_field(name: &[u8], value: &[u8], out: &mut dyn io::Write) -
         ));
     }
     trusted_header_field(name, value, out)
+}
+
+fn reject_nul_in_header(bytes: &[u8]) -> io::Result<()> {
+    if bytes.find_byte(b'\0').is_some() {
+        return Err(io::Error::other(validation(
+            "NUL bytes are not allowed in object headers",
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) const NL: &[u8; 1] = b"\n";

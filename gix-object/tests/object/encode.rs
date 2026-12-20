@@ -81,6 +81,29 @@ mod tag {
         "tag/with-newlines.txt",
         "tag/signed.txt"
     );
+
+    #[test]
+    fn newline_only_message_survives_skipped_tag_headers() -> gix_testtools::TestResult {
+        use bstr::ByteSlice;
+        use gix_object::{TagRef, WriteTo};
+
+        let data = crate::fixture_name("tag", "empty.txt");
+        let separator = data.find(b"\n\n").expect("the tag has a message separator");
+        let headers = &data[..=separator];
+        let tail = b"
+
+";
+        let input = [headers, b"note value\n", tail].concat();
+        let expected = [headers, tail].concat();
+        let tag = TagRef::from_bytes(&input, gix_hash::Kind::Sha1)?;
+        let mut output = Vec::new();
+        tag.write_to(&mut output)?;
+        assert_eq!(output, expected, "the borrowed tag keeps the separator and body");
+        output.clear();
+        tag.into_owned()?.write_to(&mut output)?;
+        assert_eq!(output, expected, "the owned tag keeps the separator and body");
+        Ok(())
+    }
 }
 
 mod commit {
@@ -100,6 +123,78 @@ mod commit {
         "commit/with-encoding.txt",
         "commit/subtle.txt"
     );
+
+    #[test]
+    fn round_trip_empty_or_folded_encodings() -> gix_testtools::TestResult {
+        use bstr::ByteSlice;
+        use gix_object::{CommitRef, WriteTo};
+
+        let data = crate::fixture_name("commit", "unsigned.txt");
+        let separator = data.find(b"\n\n").expect("the commit has a message separator");
+        for (prior_headers, encoding) in [
+            (b"".as_slice(), b"encoding \n".as_slice()),
+            (b"note value\n", b"encoding \n"),
+            (
+                b"note value\n",
+                b"encoding ISO-8859-1
+ continuation
+",
+            ),
+        ] {
+            let input = [
+                &data[..=separator],
+                prior_headers,
+                encoding,
+                b"
+subject
+",
+            ]
+            .concat();
+            let commit = CommitRef::from_bytes(&input, gix_hash::Kind::Sha1)?;
+            let mut output = Vec::new();
+            commit.write_to(&mut output)?;
+            assert_eq!(output, input, "the borrowed commit retains the encoding header");
+            output.clear();
+            commit.into_owned()?.write_to(&mut output)?;
+            assert_eq!(output, input, "the owned commit retains the encoding header");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nul_is_rejected_in_headers_and_written_in_messages() -> gix_testtools::TestResult {
+        use bstr::ByteSlice;
+        use gix_object::{CommitRef, WriteTo};
+
+        let data = crate::fixture_name("commit", "unsigned.txt");
+        let mut commit = CommitRef::from_bytes(&data, gix_hash::Kind::Sha1)?;
+        commit.message = b"body\0".as_bstr();
+        let mut output = Vec::new();
+        commit.write_to(&mut output)?;
+        assert!(output.ends_with(b"body\0"), "the message keeps its raw bytes");
+
+        commit.encoding = Some(b"UTF-8\0".as_bstr());
+        assert!(
+            commit.write_to(&mut std::io::sink()).is_err(),
+            "a single-line header cannot contain NUL"
+        );
+        commit.encoding = None;
+        commit
+            .extra_headers
+            .push((b"extra".as_bstr(), b"multiline\0".as_bstr().into()));
+        assert!(
+            commit.write_to(&mut std::io::sink()).is_err(),
+            "an extra header cannot contain NUL"
+        );
+        commit.extra_headers.clear();
+        let mut commit = commit.into_owned()?;
+        commit.author.name = b"author\0".as_bstr().into();
+        assert!(
+            commit.write_to(&mut std::io::sink()).is_err(),
+            "an actor header cannot contain NUL"
+        );
+        Ok(())
+    }
 }
 
 mod tree {

@@ -1,11 +1,11 @@
 use std::borrow::Cow;
 
 use bstr::{BStr, BString, ByteSlice, ByteVec};
-use gix_error::{ErrorExt, OptionExt, Result, ResultExt, bail, ensure};
+use gix_error::{ErrorExt, OptionExt, Result, ResultExt, bail};
 
 pub(crate) const NL: &[u8] = b"\n";
 pub(crate) const SPACE: &[u8] = b" ";
-const SPACE_OR_NL: &[u8] = b" \n";
+const HEADER_NAME_DELIMITERS: &[u8] = b" \n\0";
 
 pub(crate) enum HeaderValue<'a> {
     SingleLine(&'a BStr),
@@ -53,32 +53,29 @@ pub(crate) fn header_field<'a, T>(
     let Some(rest) = c.strip_prefix(name).and_then(|rest| rest.strip_prefix(SPACE)) else {
         bail!(crate::decode::empty_error());
     };
-    let Some(nl) = rest.find_byte(b'\n') else {
-        bail!(crate::decode::empty_error());
-    };
+    let nl = header_line_end(rest)?.ok_or_raise(crate::decode::empty_error)?;
     let value = parse_value(&rest[..nl])?;
     *i = &rest[nl + 1..];
     Ok(value)
 }
 
-/// Parse an object header and borrow its raw value.
+/// Find the next named header field, skipping complete lines without a field name and space.
 ///
+/// An empty line or EOF ends the headers. An unterminated header line is an error.
 /// A single-line value excludes its newline. A multiline value includes the
 /// line endings and the leading space of each continuation line.
-pub(crate) fn any_header_field<'a>(i: &mut &'a [u8]) -> Result<(&'a BStr, HeaderValue<'a>)> {
+pub(crate) fn next_header_field<'a>(i: &mut &'a [u8]) -> Result<Option<(&'a BStr, HeaderValue<'a>)>> {
+    let Some(name_end) = next_header_name_end(i)? else {
+        return Ok(None);
+    };
     let input = *i;
-    let name_end = input
-        .find_byteset(SPACE_OR_NL)
-        .filter(|pos| *pos > 0)
-        .ok_or_raise(crate::decode::empty_error)?;
-    ensure!(input[name_end] == b' ', crate::decode::empty_error());
     let value = &input[name_end + 1..];
-    let first_line_end = value.find_byte(b'\n').ok_or_raise(crate::decode::empty_error)?;
+    let first_line_end = header_line_end(value)?.ok_or_raise(crate::decode::empty_error)?;
     let after_first_line = &value[first_line_end + 1..];
     let mut rest = after_first_line;
     while rest.first() == Some(&b' ') {
-        let Some(line_end) = rest.find_byte(b'\n') else {
-            // Preserve the single-line token and let the next parse report the malformed continuation.
+        let Some(line_end) = header_line_end(rest)? else {
+            // Preserve the single-line token and let the next parse report the unterminated continuation.
             rest = after_first_line;
             break;
         };
@@ -90,7 +87,43 @@ pub(crate) fn any_header_field<'a>(i: &mut &'a [u8]) -> Result<(&'a BStr, Header
     } else {
         HeaderValue::MultiLine(value[..value.len() - rest.len()].as_bstr())
     };
-    Ok((input[..name_end].as_bstr(), value))
+    Ok(Some((input[..name_end].as_bstr(), value)))
+}
+
+/// Skip unnamed header lines and return the end of the next field name, if present.
+pub(crate) fn next_header_name_end(i: &mut &[u8]) -> Result<Option<usize>> {
+    while !i.is_empty() && !i.starts_with(NL) {
+        if let Some(end) = i.find_byteset(HEADER_NAME_DELIMITERS)
+            && end > 0
+            && i[end] == b' '
+        {
+            return Ok(Some(end));
+        }
+        skip_header_line(i)?;
+    }
+    Ok(None)
+}
+
+/// Advance to the empty separator line or EOF, requiring an LF and rejecting NUL on each header line.
+pub(crate) fn skip_header_block(i: &mut &[u8]) -> Result<()> {
+    while !i.is_empty() && !i.starts_with(NL) {
+        skip_header_line(i)?;
+    }
+    Ok(())
+}
+
+fn skip_header_line(i: &mut &[u8]) -> Result<()> {
+    let end = header_line_end(i)?.ok_or_raise(crate::decode::empty_error)?;
+    *i = &i[end + 1..];
+    Ok(())
+}
+
+fn header_line_end(i: &[u8]) -> Result<Option<usize>> {
+    let end = i.find_byteset(b"\n\0");
+    if end.is_some_and(|end| i[end] == b'\0') {
+        bail!(crate::decode::empty_error());
+    }
+    Ok(end)
 }
 
 /// Parse a complete hexadecimal object id of the given `object_hash`.

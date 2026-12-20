@@ -146,43 +146,56 @@ fn message_preserves_extra_header_validation() -> gix_testtools::TestResult {
         input.extend_from_slice(suffix);
         input
     };
-    let unterminated = b"gpgsig first line
- unterminated";
-    for suffix in [
+    let input = with_headers(
         b"gpgsig first line
- continuation
-missing-separator
-
-message
-"
-        .as_slice(),
-        unterminated,
-    ] {
-        let input = with_headers(suffix);
-        let iter = CommitRefIter::from_bytes(&input, gix_hash::Kind::Sha1);
-        let mut tokens = iter;
-        let token_error = tokens
-            .find_map(std::result::Result::err)
-            .expect("token parsing rejects the malformed header");
-        let message_error = iter.message().expect_err("message lookup rejects the malformed header");
-        assert!(message_error.is_validation(), "malformed headers are validation errors");
-        assert_eq!(
-            message_error.to_string(),
-            token_error.to_string(),
-            "both paths report the same error"
-        );
-    }
-
-    let input = with_headers(unterminated);
-    let mut iter = CommitRefIter::from_bytes(&input, gix_hash::Kind::Sha1).skip(4);
+ unterminated",
+    );
+    let iter = CommitRefIter::from_bytes(&input, gix_hash::Kind::Sha1);
+    let mut tokens = iter.skip(4);
     assert_eq!(
-        iter.next().expect("a token preceding the malformed continuation")?,
+        tokens.next().expect("a token preceding the malformed continuation")?,
         Token::ExtraHeader((b"gpgsig".as_bstr(), b"first line".as_bstr().into())),
         "an unterminated continuation leaves the first line as a single-line token"
     );
+    let token_error = tokens
+        .next()
+        .expect("a result for the continuation")
+        .expect_err("the unterminated line is rejected on the next iteration");
+    assert!(tokens.next().is_none(), "the iterator stops after a decoding error");
+    let message_error = iter.message().expect_err("message lookup rejects the malformed header");
+    assert!(message_error.is_validation(), "malformed headers are validation errors");
+    assert_eq!(
+        message_error.to_string(),
+        token_error.to_string(),
+        "both paths report the same error"
+    );
+
+    let input = with_headers(
+        b"metadata\0
+
+message",
+    );
+    let iter = CommitRefIter::from_bytes(&input, gix_hash::Kind::Sha1);
     assert!(
-        iter.next().expect("a result for the continuation").is_err(),
-        "the unterminated line is rejected on the next iteration"
+        iter.last().is_some_and(|token| token.is_err()),
+        "NUL is invalid in headers"
+    );
+    assert!(
+        iter.message().is_err(),
+        "message lookup rejects a NUL in the header block"
+    );
+    assert!(
+        gix_object::CommitRef::from_bytes(&input, gix_hash::Kind::Sha1).is_err(),
+        "the full decoder rejects a NUL in the header block"
+    );
+    let input = with_headers(
+        b"
+message\0",
+    );
+    assert_eq!(
+        CommitRefIter::from_bytes(&input, gix_hash::Kind::Sha1).message()?,
+        b"message\0".as_bstr(),
+        "the message keeps its raw bytes"
     );
 
     let data = with_headers(
@@ -310,6 +323,40 @@ mod method {
         #[test]
         fn single_line() -> gix_testtools::TestResult {
             Ok(validate("signed-singleline.txt", b"magic:signature", 4..=4)?)
+        }
+
+        #[test]
+        fn signed_payload_retains_ignored_header_lines() -> gix_testtools::TestResult {
+            let data = fixture_name("commit", "signed-singleline.txt");
+            let header_start = data.find(b"gpgsig ").expect("the fixture contains a signature field");
+            let headers = &data[..header_start];
+            let message = b"
+example
+";
+            let input = [headers, b"metadata\n", b"gpgsig placeholder\n", message].concat();
+            let (signature, payload) =
+                CommitRefIter::signature(&input, gix_hash::Kind::Sha1)?.expect("the signature field is recognized");
+            assert_eq!(signature, b"placeholder".as_bstr());
+            assert_eq!(
+                payload.to_bstring(),
+                [headers, b"metadata\n", message].concat(),
+                "the payload includes every byte outside the signature field"
+            );
+            for field in [
+                b"gpgsig placeholder
+ continuation\0
+"
+                .as_slice(),
+                b"gpgsig placeholder
+ unterminated",
+            ] {
+                let invalid = [headers, b"metadata\n", field].concat();
+                assert!(
+                    CommitRefIter::signature(&invalid, gix_hash::Kind::Sha1).is_err(),
+                    "signature extraction rejects a malformed continuation"
+                );
+            }
+            Ok(())
         }
 
         #[test]
