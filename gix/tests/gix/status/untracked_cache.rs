@@ -293,6 +293,41 @@ fn fresh_cache_with_only_root_untracked_files_skips_tracked_subdirectories() -> 
 }
 
 #[test]
+fn a_verified_tracked_descendant_prevents_collapsing_its_ancestors() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let root = fixture_with(322, |root| {
+        std::fs::remove_dir_all(root.join("untracked"))?;
+        gix_testtools::git(root, "config core.fsmonitor false")?;
+        gix_testtools::git(root, "config core.ignoreCase false")?;
+        std::fs::create_dir_all(root.join("parent/only/leaf"))?;
+        std::fs::write(root.join("parent/only/leaf/tracked"), "tracked")?;
+        gix_testtools::git(root, "add parent")?;
+        gix_testtools::git(root, "commit -qm nested")?;
+        std::fs::write(root.join("parent/visible"), "untracked")?;
+        std::fs::write(root.join("parent/only/hidden.ignored"), "ignored")?;
+        prime_cache(root)?;
+        std::fs::File::options()
+            .write(true)
+            .open(root.join(".git/index"))?
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))?;
+        Ok(())
+    })?;
+    let repo = gix::open_opts(&root, gix::open::Options::isolated())?;
+    let (paths, outcome) = status(&repo)?;
+    assert_eq!(
+        paths,
+        git_paths(&root, &[], false)?,
+        "a tracked leaf keeps its sibling visible"
+    );
+    assert!(paths.iter().any(|name| name == "parent/visible"));
+    let walk = outcome.index_worktree.dirwalk.expect("status walked directories");
+    assert_eq!(walk.read_dir_calls, 0, "the parents need no extra reads: {walk:?}");
+    Ok(())
+}
+
+#[test]
 fn status_repairs_a_missing_root_listing_in_an_existing_untracked_cache() -> TestResult {
     if gix_testtools::run_in_isolated_process()? {
         return Ok(());
