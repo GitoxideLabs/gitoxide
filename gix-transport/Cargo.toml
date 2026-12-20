@@ -17,6 +17,15 @@ doctest = false
 [features]
 default = []
 
+#! When `rustls` is the active TLS backend (via `http-client-curl-rust-tls`, `http-client-reqwest-rust-tls`, or
+#! `http-client-reqwest-rust-tls-trust-dns`), it prefers hybrid post-quantum key exchange (`X25519MLKEM768`) by
+#! default, falling back to classical key exchange (`SECP384R1` first) when a server does not support it.
+#! Installing a process-wide `rustls` provider early via `CryptoProvider::install_default()` can change these
+#! key exchange preferences. When negotiated, `X25519MLKEM768` combines `X25519` and `ML-KEM-768` so that
+#! breaking either one alone should not compromise the key exchange. This helps protect recorded HTTPS traffic
+#! against later decryption even if a classical or quantum attack breaks elliptic-curve key exchange. It does
+#! not change TLS certificate authentication, SSH transport, or Git signature verification.
+
 ## If set, blocking implementations of the typical git transports become available in `crate::client::blocking_io`
 blocking-client = ["gix-packetline/blocking-io"]
 ## Implies `blocking-client`, and adds support for the http and https transports.
@@ -38,7 +47,8 @@ http-client-curl = ["curl", "http-client"]
 ## Servers are verified with the platform's certificate store unless a CA bundle is configured.
 ## HTTPS proxies are always verified with that store.
 ## This feature doesn't enable HTTP/2 in `libcurl`.
-## `rustls` by default offers hybrid post-quantum key exchange (`X25519MLKEM768`) first.
+## `rustls` by default prefers hybrid post-quantum key exchange (`X25519MLKEM768`), falling back to classical
+## key exchange (`SECP384R1` first) when a server does not support it.
 http-client-curl-rust-tls = ["http-client-curl", "curl/rustls", "curl/static-curl", "dep:rustls"]
 ## Implies `http-client-curl` and enables `ssl` for creating `https://` connections.
 ## If used in conjunction with `http-client-curl-rust-tls`, the `rust-tls` feature will take precedence.
@@ -52,18 +62,33 @@ http-client-curl-openssl = ["http-client-curl", "curl/ssl"]
 ##
 ## Only Basic authentication is supported with HTTP and HTTPS proxies.
 http-client-reqwest = ["dep:gix-reqwest", "http-client", "dep:hyper-util"]
-## Stacks with `http-client-reqwest` and enables `https://` via the `rustls` crate,
-## which by default offers hybrid post-quantum key exchange (`X25519MLKEM768`) first.
+## Stacks with `http-client-reqwest` and enables `https://` via the `rustls` crate, which by default prefers
+## hybrid post-quantum key exchange (`X25519MLKEM768`), falling back to classical key exchange (`SECP384R1`
+## first) when a server does not support it.
+##
+## If `http-client-reqwest-native-tls` (or `gix-reqwest/native-tls`) is also enabled, `native-tls` is used
+## by default instead of `rustls` (unless `gix-reqwest/http3` is enabled), so `rustls`'s post-quantum key
+## exchange preference does not apply. To use `rustls` instead, select it via `configure_client` (for example,
+## `ClientBuilder::tls_backend_rustls()`).
 http-client-reqwest-rust-tls = ["http-client-reqwest", "gix-reqwest/rustls"]
-## Stacks with `http-client-reqwest` and enables `https://` via the `rustls` crate,
-## which by default offers hybrid post-quantum key exchange (`X25519MLKEM768`) first.
-## This also makes use of `trust-dns` to avoid `getaddrinfo`, but note it comes with its own problems.
+## Stacks with `http-client-reqwest`, enables `https://` via the `rustls` crate, and uses `hickory-dns`
+## (formerly `trust-dns`) to avoid `getaddrinfo`, though that resolver comes with its own problems.
+##
+## `rustls` by default prefers hybrid post-quantum key exchange (`X25519MLKEM768`), falling back to classical
+## key exchange (`SECP384R1` first) when a server does not support it.
+##
+## Same `native-tls` precedence rules as `http-client-reqwest-rust-tls`.
 http-client-reqwest-rust-tls-trust-dns = [
     "http-client-reqwest",
     "gix-reqwest/rustls",
     "gix-reqwest/hickory-dns",
 ]
 ## Stacks with `http-client-reqwest` and enables `https://` via the `native-tls` crate.
+##
+## If `http-client-reqwest-rust-tls` is also enabled, `native-tls` is used by default instead of `rustls`
+## (unless `gix-reqwest/http3` is enabled), so `rustls`'s post-quantum key exchange preference does not apply.
+## To use `rustls` instead, select it via `configure_client` (for example, `ClientBuilder::tls_backend_rustls()`).
+##
 ## The TLS library behind `native-tls` decides TLS behavior such as whether post-quantum key exchange is offered.
 http-client-reqwest-native-tls = ["http-client-reqwest", "gix-reqwest/native-tls"]
 ## Allows sending credentials over cleartext HTTP. For testing purposes only.
