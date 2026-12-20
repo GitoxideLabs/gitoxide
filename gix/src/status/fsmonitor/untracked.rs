@@ -74,10 +74,11 @@ pub(in crate::status) fn can_reuse_tracked_directory_stats(
     };
     !dirwalk.classify_untracked_bare_repositories
         && index.untracked().is_some_and(|cache| {
-            cache.directories().len() >= MIN_DIRS_FOR_PARALLEL_VALIDATION
-                && git_dir_flags(index, dirwalk, has_pathspec) == Some(cache.dir_flags())
+            git_dir_flags(index, dirwalk, has_pathspec) == Some(cache.dir_flags())
                 && (cfg!(target_os = "macos")
-                    || (dirwalk.ignore_case && has_only_root_untracked_files(cache.directories())))
+                    || (dirwalk.ignore_case
+                        && cache.directories().len() >= MIN_DIRS_FOR_PARALLEL_VALIDATION
+                        && has_only_root_untracked_files(cache.directories())))
                 && supported_names(index, cache, dirwalk.precompose_unicode)
         })
 }
