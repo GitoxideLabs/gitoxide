@@ -91,6 +91,11 @@ mod ansi_c {
                     "Git-compatible C-style quoting"
                 );
             }
+            assert_eq!(
+                ansi_c::quote_with_non_ascii("濱野\t純".as_bytes().as_bstr(), false).as_ref(),
+                r#""濱野\t純""#.as_bytes().as_bstr(),
+                "core.quotePath=false keeps high bytes literal while escaping the tab"
+            );
         }
 
         #[test]
