@@ -61,7 +61,11 @@ fn query(handle: &server::Handle, token: &[u8]) -> TestResult<Vec<u8>> {
 fn status_refresh_requests_are_opt_in_and_coalesce() -> TestResult {
     let fixture = Fixture::new()?;
     for accept in [false, true] {
-        let handle = server::spawn_with_status_refresh(fixture.context(), Default::default(), accept)?;
+        // Delayed native events from fixture creation can invalidate the checkpoint independently of refreshes.
+        let (send, _receive) = mpsc::channel();
+        let handle = server::spawn_with_source(fixture.context(), Default::default(), accept, move |context| {
+            Ok(RecordingSource::new(context, send, false))
+        })?;
         let response = query(&handle, b"")?;
         let checkpoint = token(&response)?;
         #[cfg(windows)]
