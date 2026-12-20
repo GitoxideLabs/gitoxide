@@ -33,14 +33,25 @@ default = ["max"]
 
 #! ### Build Configuration
 #! These combine common choices of building blocks to represent typical builds.
+#!
+#! The default `max` enables `curl`, which takes precedence over `gix-reqwest`. To use `gix-reqwest`,
+#! build with `--no-default-features --features max-pure` or choose building blocks without `curl`.
+#!
+#! Builds using `rustls` (`max-pure`, `http-client-reqwest`, and `http-client-curl-rustls`) prefer hybrid
+#! post-quantum key exchange (`X25519MLKEM768`) by default, falling back to classical key exchange (`SECP384R1`
+#! first) when a server does not support it. When negotiated, `X25519MLKEM768` combines `X25519` and
+#! `ML-KEM-768` so that breaking either one alone should not compromise the key exchange. This helps protect
+#! recorded HTTPS traffic against later decryption even if a classical or quantum attack breaks elliptic-curve
+#! key exchange. It does not change TLS certificate authentication, SSH transport, or Git signature verification.
 
 ## Everything, all at once.
 ##
 ## As fast as possible, tracing, progress line rendering with autoconfiguration, all transports based on their most mature implementation (HTTP), all `ein` tools, CLI colors and local-time support, JSON output, regex support for rev-specs.
-## Can be amended with the `http-client-curl-rustls` feature to avoid `openssl` as backend and offer post-quantum key exchange first.
+## Can be amended with the `http-client-curl-rustls` feature to avoid `openssl` as backend and prefer hybrid
+## post-quantum key exchange.
 ##
-## `libcurl`, which may be the system's, decides HTTPS behavior such as whether post-quantum key exchange is offered.
-## `max-pure` offers post-quantum key exchange first.
+## `libcurl`, which may be the system's, decides TLS behavior such as whether post-quantum key exchange is offered.
+## `max-pure` uses `rustls`, which prefers hybrid post-quantum key exchange by default.
 ##
 ## ### Note
 ##
@@ -64,7 +75,8 @@ max = [
 ## Currently, `aws-lc-sys`, which `rustls` uses for cryptography, compiles C, so building `max-pure` also needs a C compiler.
 ##
 ## This uses Rust's HTTP implementation, which supports only Basic authentication with HTTP and HTTPS proxies.
-## Its TLS library, `rustls`, offers hybrid post-quantum key exchange (`X25519MLKEM768`) first.
+## Its TLS library, `rustls`, prefers hybrid post-quantum key exchange (`X25519MLKEM768`), falling back to
+## classical key exchange (`SECP384R1` first) when a server does not support it.
 ##
 ## As fast as possible, with progress line rendering and auto-configuration, all transports available but less mature pure Rust HTTP implementation, all `ein` tools, CLI colors and local-time support, JSON output, regex support for rev-specs.
 max-pure = [
@@ -90,6 +102,8 @@ max-control = [
 ## All the good stuff, with less fanciness for smaller binaries.
 ##
 ## As fast as possible, progress line rendering, all transports based on their most mature implementation (HTTP), all `ein` tools, CLI colors and local-time support, JSON output.
+##
+## `libcurl`, which may be the system's, decides TLS behavior such as whether post-quantum key exchange is offered.
 lean = [
     "hashes",
     "fast",
@@ -137,7 +151,7 @@ lean-async = [
 #! `*-control` features leave it to you to configure C libraries, involving choices for HTTP transport implementation.
 #!
 #! Additional features *can* be provided with `--features` and are handled by the [`gix` crate](https://docs.rs/gix/latest/gix/#feature-flags).
-#! Note that only one HTTP transport can be enabled at a time. See the *Building Blocks for mutually exclusive networking* headline.
+#! See the *Building Blocks for mutually exclusive networking* headline for HTTP transport selection and precedence.
 
 #! ### Building Blocks
 #! Typical combinations of features of our dependencies, some of which are referred to in the `gitoxide` crate's code for conditional compilation.
@@ -228,7 +242,7 @@ gitoxide-core-tools-clean = ["gitoxide-core/clean"]
 #! Within each section, features can be combined.
 #!
 #! #### Blocking
-#! The backends are mutually exclusive, e.g. choose either `curl` or `request`.
+#! Choose either `curl` or `gix-reqwest`; if both HTTP backends are enabled, `curl` takes precedence.
 #!
 ## Use blocking client networking.
 gitoxide-core-blocking-client = [
@@ -236,12 +250,20 @@ gitoxide-core-blocking-client = [
     "gix-tix?/blocking-network-client",
 ]
 ## Support synchronous 'http' and 'https' transports (e.g. for clone, fetch and push) using **curl**.
+## Takes precedence over `http-client-reqwest` if both are enabled.
+## Without `http-client-curl-rustls`, `libcurl` (which may be the system's) decides TLS behavior.
 http-client-curl = ["gix/blocking-http-transport-curl"]
-## Implies `http-client-curl` and configures `curl` to use the `rust-tls` backend.
+## Implies `http-client-curl` and configures `curl` to use `rustls` with a statically linked `libcurl`,
+## preferring hybrid post-quantum key exchange (`X25519MLKEM768`, falling back to classical `SECP384R1` first).
+## Takes precedence over `http-client-curl-openssl`; does not enable HTTP/2 in `libcurl`.
 http-client-curl-rustls = ["gix/blocking-http-transport-curl-rustls"]
-## Implies `http-client-curl` and configures `curl` to use the `openssl` backend.
+## Implies `http-client-curl` and enables `curl`'s `ssl` feature.
+## `libcurl`, which may be the system's, decides TLS behavior such as whether post-quantum key exchange is offered.
 http-client-curl-openssl = ["gix/blocking-http-transport-curl-openssl"]
-## Support synchronous 'http' and 'https' transports (e.g. for clone, fetch and push) using **gix-reqwest**, Gitoxide's patched reqwest fork.
+## Support synchronous 'http' and 'https' transports (e.g. for clone, fetch and push) using **gix-reqwest**,
+## Gitoxide's patched reqwest fork, with `rustls` (overridden if a `curl` HTTP backend is also enabled).
+## Prefers hybrid post-quantum key exchange (`X25519MLKEM768`, falling back to classical `SECP384R1` first);
+## supports only Basic authentication with HTTP and HTTPS proxies.
 http-client-reqwest = ["gix/blocking-http-transport-reqwest-rust-tls"]
 
 #! #### Async
