@@ -418,7 +418,7 @@ mod types {
         }
     }
 
-    /// The progress ids used in [`write_to_directory()`][crate::Bundle::write_to_directory()].
+    /// The progress ids used in [`iter_from_counts()`][crate::data::output::entry::iter_from_counts()].
     ///
     /// Use this information to selectively extract the progress of interest in case the parent application has custom visualization.
     #[derive(Debug, Copy, Clone)]

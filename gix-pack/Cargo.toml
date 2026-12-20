@@ -95,7 +95,6 @@ serde_json = "1.0.150"
 
 [package.metadata.docs.rs]
 all-features = true
-features = ["sha1", "sha256", "document-features", "pack-cache-lru-dynamic", "object-cache-dynamic", "serde"]
 
 [package.metadata.qa]
 checks = [

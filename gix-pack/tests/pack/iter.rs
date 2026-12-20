@@ -218,7 +218,7 @@ mod new_from_header {
             .expect_err("a valid pack hash cannot make an entry with a bad checksum valid");
         assert!(err.is_corrupted(), "an invalid member checksum counts as corruption");
 
-        #[cfg(not(feature = "wasm"))]
+        #[cfg(not(target_arch = "wasm32"))]
         {
             let err = pack::Bundle::write_to_directory(
                 &mut pack.as_slice(),

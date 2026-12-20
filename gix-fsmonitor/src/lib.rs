@@ -22,7 +22,6 @@ mod named_pipe;
 #[cfg(any(windows, test))]
 mod windows_path;
 
-/// Select native IPC endpoints and serve Git's filesystem monitor protocol with application-owned watches and shutdown.
 #[cfg(feature = "server")]
 pub mod server;
 

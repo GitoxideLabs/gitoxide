@@ -117,6 +117,7 @@ features = ["document-features", "sha1", "sha256"]
 ignored = ["gix-parallel"]
 
 [package.metadata.qa]
+docs-requires = ["xz"]
 tests = [
     # Test repository snapshots with the default pure-gix backend and the Git CLI backend.
     { args = ["--features", "sbom"] },

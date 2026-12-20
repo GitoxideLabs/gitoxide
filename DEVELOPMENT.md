@@ -428,7 +428,7 @@ environment produce new cache keys that need a `main` run to populate.
 | `housekeeping` | Workflow credentials/gate policy, executable script modes and MSRV badge |
 | `lint`, `check` | Formatting and Clippy; `check` also compiles selected manifest configurations; exhaustive adds machete and workspace feature contracts |
 | `tests`, `default-tests` | Native nextest, isolated package tests, and supported Windows checks; `tests` also includes declared feature/hash variants |
-| `doctests`, `docs` | Cargo doctests and rustdoc, including declared doctest variants |
+| `doctests`, `docs`, `docs-rs` | Cargo doctests, stable rustdoc, and nightly `docs.rs` / `document-features` doc builds (`docs` runs both doc checks) |
 | `journey` | CLI journeys: affected `small` in fast mode; all four configurations in exhaustive mode |
 | `api` | Ignored API checker integration tests, on Rust 1.99.0 |
 | `msrv` | Minimal dependency resolution and declared MSRV builds, in an isolated source copy |

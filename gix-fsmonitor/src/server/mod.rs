@@ -2,7 +2,7 @@
 //!
 //! [`endpoint()`](crate::server::endpoint) selects Git's native IPC endpoint from caller-resolved repository paths.
 //! [`spawn()`](crate::server::spawn) registers watches before returning. Keep the returned
-//! [`Handle`](crate::server::Handle) alive while
+//! [`Handle`] alive while
 //! clients use `core.fsmonitor=true`; each worktree has its own endpoint and token history.
 //! Shutting down releases watches and the endpoint. Restarting requires a fresh client baseline.
 //! Clients may also stop the service with Git's native `quit` request.

@@ -8,8 +8,10 @@ use gix_zlib::stream::inflate;
 use crate::data::{DecodeLimits, input};
 
 /// An iterator over [`Entries`][input::Entry] in a byte stream.
-///
-/// The iterator used as part of [`Bundle::write_to_directory(…)`][crate::Bundle::write_to_directory()].
+#[cfg_attr(
+    not(target_arch = "wasm32"),
+    doc = "\nThe iterator used as part of [`Bundle::write_to_directory(…)`][crate::Bundle::write_to_directory()]."
+)]
 pub struct BytesToEntriesIter<BR> {
     read: BR,
     measure: inflate::Measure,
@@ -64,7 +66,7 @@ where
     }
 
     /// Pack indexing validates checksums during decoding. Recovery must still stop at the first damaged entry.
-    #[cfg(not(feature = "wasm"))]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn new_for_indexing(
         read: BR,
         mode: input::Mode,
