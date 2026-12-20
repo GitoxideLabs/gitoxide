@@ -50,6 +50,16 @@ fn windows_status_discovers_an_unconfigured_named_pipe() -> TestResult {
     assert_eq!(paths(&repo, false)?, full_scan, "an absent pipe leaves status usable");
 
     let server = gix::fsmonitor::server::spawn(repo.fsmonitor_server_context()?, Default::default())?;
+    let untrusted = gix::open_opts(
+        root,
+        gix::open::Options::isolated().with_enforced_trust(gix_sec::Trust::Reduced),
+    )?;
+    assert_eq!(paths(&untrusted, true)?, full_scan, "discovery requires full trust");
+    assert!(
+        untrusted.open_index()?.fs_monitor().is_none(),
+        "an untrusted repository does not save the running daemon's checkpoint"
+    );
+
     assert_eq!(paths(&repo, true)?, full_scan, "discovery checks the initial baseline");
     let index = repo.open_index()?;
     assert!(
@@ -65,17 +75,21 @@ fn windows_status_discovers_an_unconfigured_named_pipe() -> TestResult {
         valid.iter().any(|valid| *valid),
         "the baseline records clean entries: {valid:?}"
     );
-    for options in [
+    let disabled = gix::open_opts(
+        root,
         gix::open::Options::isolated().config_overrides(["core.fsmonitor=false"]),
-        gix::open::Options::isolated().with_enforced_trust(gix_sec::Trust::Reduced),
-    ] {
-        let repo = gix::open_opts(root, options)?;
-        assert_eq!(paths(&repo, true)?, full_scan, "status takes the full scan path");
-        assert!(
-            repo.open_index()?.fs_monitor().is_none(),
-            "a disabled or untrusted repository does not save the daemon's checkpoint"
-        );
-    }
+    )?;
+    assert_eq!(
+        paths(&disabled, true)?,
+        full_scan,
+        "explicit opt-out scans the worktree"
+    );
+    let disabled_index = disabled.open_index()?;
+    assert_eq!(
+        disabled_index.fs_monitor().map(gix::index::extension::FsMonitor::token),
+        Some(monitor.token()),
+        "explicit opt-out preserves the saved daemon checkpoint"
+    );
     server.shutdown()?;
     std::fs::write(root.join("dir/b"), "changed after stopping the daemon\n")?;
     assert!(

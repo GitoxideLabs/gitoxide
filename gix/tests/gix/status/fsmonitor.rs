@@ -70,6 +70,50 @@ fn external_commands_can_be_disabled_for_status() -> TestResult {
 }
 
 #[test]
+fn explicitly_disabled_monitor_preserves_only_the_token_on_stat_writeback() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = gix_testtools::scripted_fixture_writable("make_status_fsmonitor.sh")?;
+    let root = fixture.path();
+    let repo = gix::open_opts(
+        root,
+        gix::open::Options::isolated().config_overrides(["core.fsmonitor=false"]),
+    )?;
+    let original = repo.open_index()?;
+    let checkpoint = original.fs_monitor().expect("Git primed the monitor").token();
+    std::fs::File::options()
+        .write(true)
+        .open(root.join("dir/b"))?
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))?;
+    assert!(
+        paths(&repo)?.iter().any(|path| path == "unreported"),
+        "the bitmap cannot prune the scan"
+    );
+    let mut outcome = status_outcome(&repo)?;
+    outcome.write_changes().expect("the clean file needs a stat update")?;
+    let written = repo.open_index()?;
+    let monitor = written
+        .fs_monitor()
+        .expect("an unrelated stat update keeps the checkpoint");
+    assert_eq!(
+        monitor.token(),
+        checkpoint,
+        "the disabled monitor cannot advance its token"
+    );
+    assert_eq!(
+        monitor.valid_entries(written.entries().len()),
+        Some(vec![false; written.entries().len()]),
+        "no entry is vouched for without a query"
+    );
+    assert!(
+        !status_outcome(&repo)?.has_changes(),
+        "a retained token alone does not request a write"
+    );
+    Ok(())
+}
+
+#[test]
 fn disabled_failed_and_malformed_hooks_fall_back_to_full_status() -> TestResult {
     if gix_testtools::run_in_isolated_process()? {
         return Ok(());

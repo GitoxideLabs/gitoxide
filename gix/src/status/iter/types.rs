@@ -161,11 +161,20 @@ impl Outcome {
         };
 
         let tree = index.remove_tree().or_else(|| self.cache_tree_to_write().cloned());
+        // Mutable entry access drops FSMN. With no monitor update, carry its token
+        // across unrelated writes without certifying any entries against it.
+        let retained_token = index
+            .fs_monitor()
+            .filter(|_| self.fsmonitor.as_ref().is_none_or(|refresh| !refresh.update_monitor))
+            .map(|monitor| monitor.token().clone());
         let untracked = index.set_untracked(None);
         let timestamp = index.timestamp();
         let entries = index.entries_mut();
         // Advancing the index timestamp must not make an unvisited same-size edit look clean.
         for entry in &mut *entries {
+            if retained_token.is_some() {
+                entry.flags.remove(gix_index::entry::Flags::FSMONITOR_VALID);
+            }
             if !entry.mode.is_submodule() && entry.stat.is_racy(timestamp, self.stat_options) {
                 entry.stat.size = 0;
             }
@@ -182,6 +191,10 @@ impl Outcome {
             }
         }
 
+        let retained = retained_token.is_some();
+        if retained {
+            index.set_fs_monitor_token(retained_token);
+        }
         let fresh_untracked = if let Some(fsmonitor) = self.fsmonitor.take() {
             fsmonitor.apply(&mut index)
         } else {
@@ -189,7 +202,7 @@ impl Outcome {
             false
         };
         if !fresh_untracked
-            && index.fs_monitor().is_none()
+            && (retained || index.fs_monitor().is_none())
             && let Some(mut cache) = index.set_untracked(None)
         {
             cache.invalidate_racy(index.timestamp());
