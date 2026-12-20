@@ -45,7 +45,8 @@ impl crate::Repository {
     /// for opened object database resources (if this is the last instance to a repository).
     ///
     /// This discards in-memory-only configuration edits and any other transient repository state that is recreated
-    /// during opening.
+    /// during opening. A checkout inferred from a gitfile remains the fallback when no configuration
+    /// selects a worktree. Reload does not follow a retargeted gitfile.
     ///
     /// # Notes on relative paths
     ///
@@ -76,13 +77,18 @@ impl crate::Repository {
         configure: impl FnOnce(crate::open::Options) -> crate::open::Options,
     ) -> Result<&mut Self> {
         let mut git_dir = self.git_dir().to_owned();
-        let options = configure(self.options.clone_with_trust()).open_path_as_is(true);
-        if git_dir.is_relative()
-            && let Some((prev_cwd, cwd)) = self.options.current_dir.as_ref().zip(std::env::current_dir().ok())
-            && *prev_cwd != cwd
-        {
-            git_dir = prev_cwd.join(git_dir);
+        let mut options = self.options.clone_with_trust();
+        let mut worktree = options.reload_worktree.take();
+        if git_dir.is_relative() && std::env::current_dir().is_ok_and(|cwd| self.current_dir() != cwd) {
+            git_dir = self.current_dir().join(git_dir);
         }
+        if git_dir.is_absolute()
+            && let Some(path) = worktree.as_deref().filter(|path| path.is_relative())
+        {
+            worktree = Some(self.current_dir().join(path).into());
+        }
+        let mut options = configure(options).open_path_as_is(true);
+        options.reload_worktree = worktree;
         *self = crate::ThreadSafeRepository::open_opts(git_dir, options)?.to_thread_local();
         Ok(self)
     }

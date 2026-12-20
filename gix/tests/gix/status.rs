@@ -1189,6 +1189,25 @@ mod into_iter {
     }
 
     #[test]
+    fn submodule_status_uses_the_git_directory_selected_by_the_gitfile() -> TestResult {
+        use gix::status::plumbing::index_as_worktree::traits::SubmoduleStatus;
+
+        let root = gix_testtools::scripted_fixture_read_only("make_unlisted_gitlinks.sh")?;
+        let repo = gix::open_opts(root.join("nested-admin"), gix::open::Options::isolated())?;
+        let index = repo.index()?;
+        let entry = index.entry_by_path("d".into()).expect("the fixture has a gitlink");
+        let mut status = gix::status::index_worktree::BuiltinSubmoduleStatus::new(
+            repo.into_sync(),
+            Submodule::AsConfigured { check_dirty: false },
+        )?;
+        assert!(
+            status.status(entry, "d".into())?.is_some(),
+            "the nested repository's ignore=all must not hide the changed gitlink"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn submodule_status_preserves_missing_configured_worktree() -> TestResult {
         use gix::status::plumbing::index_as_worktree::traits::SubmoduleStatus;
 

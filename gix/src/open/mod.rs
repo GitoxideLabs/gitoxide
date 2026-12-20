@@ -120,6 +120,8 @@ pub struct Options {
     /// Internal to pass an already obtained CWD on to where it may also be used.
     /// This avoids the CWD being queried more than once per repo.
     pub(crate) current_dir: Option<PathBuf>,
+    /// Checkout supplied by a gitfile that reopening the Git directory alone cannot infer.
+    pub(crate) reload_worktree: Option<Arc<Path>>,
     /// Callback that can change the opening options or skip a related repository open before its configuration is loaded.
     /// [`Self::clone_without_trust()`] retains it so the policy applies to subsequent related opens.
     /// Set it with [`Self::configure_related_repository()`].

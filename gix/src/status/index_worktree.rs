@@ -347,7 +347,10 @@ mod submodule_status {
             #[cfg(feature = "parallel")]
             let repo = self.repo.to_thread_local();
             #[cfg(not(feature = "parallel"))]
-            let Ok(mut repo) = crate::open_opts(&self.git_dir, self.open_options.clone_with_trust()) else {
+            let Ok(mut repo) = crate::open_opts(
+                &self.git_dir,
+                self.open_options.clone_with_trust().open_path_as_is(true),
+            ) else {
                 return Ok(None);
             };
             #[cfg(not(feature = "parallel"))]

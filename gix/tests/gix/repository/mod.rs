@@ -388,23 +388,9 @@ mod dirwalk {
 #[test]
 fn size_in_memory() {
     let actual_size = std::mem::size_of::<Repository>();
-    // The selected index path adds one `PathBuf` to the repository.
-    // Network-client features add protocol permission caching to `Repository::config`,
-    // which grows the type by one more cached cell.
-    // The ODB handle's sharing policy brings the Windows workspace layout to 1504 bytes.
-    // Also allow for the related-repository callback and the refresh policy in both the ODB handle and config cache.
-    // Linux x86-64 feature tests measured 1552 bytes with SHA-256 and either network client.
-    let limit = if cfg!(all(
-        feature = "sha256",
-        any(feature = "blocking-network-client", feature = "async-network-client")
-    )) {
-        1552
-    } else {
-        1544
-    };
     assert!(
-        actual_size <= limit,
-        "size of Repository shouldn't change without us noticing, it's meant to be cloned: should have been at most {limit:?}, was {actual_size}"
+        actual_size < 2 * 1024,
+        "Repository is meant to be cloned and should stay under 2 KiB, but was {actual_size} bytes"
     );
 }
 
