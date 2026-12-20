@@ -93,6 +93,19 @@ pub(crate) fn any_header_field<'a>(i: &mut &'a [u8]) -> Result<(&'a BStr, Header
     Ok((input[..name_end].as_bstr(), value))
 }
 
+/// Advance past the current line if it ends with a newline, and tell whether it did.
+///
+/// This is for header lines that aren't header fields: Git still counts them as part of the header block.
+pub(crate) fn skip_line(i: &mut &[u8]) -> bool {
+    match i.find_byte(b'\n') {
+        Some(pos) => {
+            *i = &i[pos + 1..];
+            true
+        }
+        None => false,
+    }
+}
+
 /// Parse a complete hexadecimal object id of the given `object_hash`.
 ///
 /// Typical input is a 40-byte SHA-1 hex id or a 64-byte SHA-256 hex id,

@@ -7,7 +7,9 @@ use crate::{BStr, Kind, TagRef, parse};
 ///
 /// Typical input starts with `object <hex>\n`, followed by `type <kind>\n`,
 /// `tag <name>\n`, an optional `tagger <signature>\n`, and a message separated
-/// from the headers by a blank line. On success, the returned [`TagRef`] borrows
+/// from the headers by a blank line. Any further header line is ignored up to
+/// the blank line, or up to the end of an object that has none, like Git does.
+/// On success, the returned [`TagRef`] borrows
 /// all fields from `i` and `i` is advanced to the empty suffix, and it expects
 /// to see an entire, fully consumable tag in `i` without any unconsumed content
 /// after parsing.
@@ -110,11 +112,20 @@ pub(crate) fn tagger<'a>(i: &mut &'a [u8]) -> Result<Option<gix_actor::Signature
 /// beginning of a line, all bytes from the last such marker through end of input.
 /// An end-of-signature marker isn't required.
 ///
+/// Git knows no header beyond `tagger`: every line up to the first empty one
+/// belongs to the header block and is ignored, well-formed or not.
+///
 /// An input consisting only of newlines is accepted as an empty-header message
 /// and consumed entirely. In that case, the newlines are returned as part of
 /// the message to preserve roundtrips for tags whose body is only the
 /// header/message separator.
 pub fn message<'a>(i: &mut &'a [u8]) -> Result<(&'a BStr, Option<&'a BStr>)> {
+    while !i.is_empty() && !i.starts_with(parse::NL) {
+        if !parse::skip_line(i) {
+            break;
+        }
+    }
+
     if i.iter().all(|b| *b == b'\n') {
         let message = i.as_bstr();
         *i = &[];

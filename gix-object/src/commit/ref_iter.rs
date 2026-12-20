@@ -136,12 +136,16 @@ impl<'a> CommitRefIter<'a> {
     /// The message borrows all bytes after the blank line that separates it from the headers.
     /// The separator is excluded, but any leading or trailing whitespace in the message is preserved.
     ///
-    /// To reach the message, this method checks the syntax of any remaining extra headers, including
-    /// their continuation lines. It skips their values without interpreting them or allocating buffers
-    /// to unfold multi-line values.
+    /// To reach the message, this method walks over any remaining extra headers without interpreting them or
+    /// allocating buffers to unfold multi-line values. A line that is no header field is skipped: Git counts it
+    /// as part of the header block too.
+    ///
+    /// A commit that ends with its last header has an empty message.
     pub fn message(mut self) -> Result<&'a BStr> {
         while !self.data.is_empty() {
-            if let Token::Message(message) = Self::parse_token::<true>(&mut self.data, &mut self.state, self.hash_kind)?
+            let mut skipped = 0;
+            if let Token::Message(message) =
+                Self::parse_token::<true>(&mut self.data, &mut self.state, self.hash_kind, &mut skipped)?
             {
                 return Ok(message);
             }
@@ -155,16 +159,23 @@ fn missing_field() -> gix_error::Message {
 }
 
 impl<'a> CommitRefIter<'a> {
+    /// Returns the remaining input, the token, and how many bytes at the start were skipped non-header lines.
     #[inline]
-    fn next_inner(mut i: &'a [u8], state: &mut State, hash_kind: gix_hash::Kind) -> Result<(&'a [u8], Token<'a>)> {
-        let token = Self::parse_token::<false>(&mut i, state, hash_kind)?;
-        Ok((i, token))
+    fn next_inner(
+        mut i: &'a [u8],
+        state: &mut State,
+        hash_kind: gix_hash::Kind,
+    ) -> Result<(&'a [u8], Token<'a>, usize)> {
+        let mut skipped = 0;
+        let token = Self::parse_token::<false>(&mut i, state, hash_kind, &mut skipped)?;
+        Ok((i, token, skipped))
     }
 
     fn parse_token<const SKIP_EXTRA_HEADERS: bool>(
         input: &mut &'a [u8],
         state: &mut State,
         hash_kind: gix_hash::Kind,
+        skipped: &mut usize,
     ) -> Result<Token<'a>> {
         use State::*;
         let parse_id = |hex: &[u8]| {
@@ -185,7 +196,7 @@ impl<'a> CommitRefIter<'a> {
                     *state = State::Signature {
                         of: SignatureKind::Author,
                     };
-                    Self::parse_token::<SKIP_EXTRA_HEADERS>(input, state, hash_kind)?
+                    Self::parse_token::<SKIP_EXTRA_HEADERS>(input, state, hash_kind, skipped)?
                 }
             }
             Signature { of } => {
@@ -212,26 +223,35 @@ impl<'a> CommitRefIter<'a> {
                     let encoding = parse::header_field(input, b"encoding", Ok)?;
                     Token::Encoding(encoding.as_bstr())
                 } else {
-                    Self::parse_token::<SKIP_EXTRA_HEADERS>(input, state, hash_kind)?
+                    Self::parse_token::<SKIP_EXTRA_HEADERS>(input, state, hash_kind, skipped)?
                 }
             }
-            ExtraHeaders => {
-                if SKIP_EXTRA_HEADERS {
-                    while !input.is_empty() && !input.starts_with(parse::NL) {
-                        parse::any_header_field(input)?;
-                    }
-                    if input.is_empty() {
-                        return Ok(Token::Message(Default::default()));
-                    }
+            ExtraHeaders => loop {
+                if input.is_empty() {
+                    // The object ends with its headers: the message is empty, as in `decode::commit()`.
+                    *state = State::Message;
+                    break Token::Message(Default::default());
                 }
                 if input.starts_with(parse::NL) {
                     *state = State::Message;
-                    Self::parse_token::<SKIP_EXTRA_HEADERS>(input, state, hash_kind)?
-                } else {
-                    let (name, value) = parse::any_header_field(input)?;
-                    Token::ExtraHeader((name, value.unfold()))
+                    break Self::parse_token::<SKIP_EXTRA_HEADERS>(input, state, hash_kind, skipped)?;
                 }
-            }
+                if SKIP_EXTRA_HEADERS {
+                    // Walk over the remaining headers without interpreting or unfolding them.
+                    if parse::any_header_field(input).is_ok() {
+                        continue;
+                    }
+                } else if let Ok((name, value)) = parse::any_header_field(input) {
+                    break Token::ExtraHeader((name, value.unfold()));
+                }
+                // A header line that is no header field is skipped, one at a time so that the depth isn't controlled
+                // by the object. One that the object ends in is an error.
+                let before = input.len();
+                if !parse::skip_line(input) {
+                    return Err(missing_field().raise());
+                }
+                *skipped += before - input.len();
+            },
             Message => {
                 let message = decode::message(input)?;
                 debug_assert!(
@@ -249,15 +269,22 @@ impl<'a> Iterator for CommitRefIter<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.data.is_empty() {
+            // A header block that runs to the end of the object leaves an empty message, which is still yielded.
+            if matches!(self.state, State::Encoding | State::ExtraHeaders) {
+                self.state = State::Message;
+                return Some(Ok(Token::Message(Default::default())));
+            }
             return None;
         }
         match Self::next_inner(self.data, &mut self.state, self.hash_kind) {
-            Ok((data, token)) => {
+            Ok((data, token, _)) => {
                 self.data = data;
                 Some(Ok(token))
             }
             Err(err) => {
                 self.data = &[];
+                // An empty buffer must not look like a header block that ran to the end of the object on the next call.
+                self.state = State::Message;
                 Some(Err(err))
             }
         }
@@ -280,10 +307,13 @@ impl<'a> Iterator for CommitRefIterRaw<'a> {
             return None;
         }
         match CommitRefIter::next_inner(self.data, &mut self.state, self.hash_kind) {
-            Ok((remaining, token)) => {
+            Ok((remaining, token, skipped)) => {
                 let consumed = self.data.len() - remaining.len();
-                let start = self.offset;
-                let end = start + consumed;
+                debug_assert!(skipped <= consumed);
+                // Skipped lines that are no header field are no part of the token: for an extra header, only its own
+                // lines may be excluded from signed data.
+                let start = self.offset + skipped;
+                let end = self.offset + consumed;
                 self.offset = end;
 
                 self.data = remaining;

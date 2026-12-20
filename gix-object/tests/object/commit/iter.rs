@@ -148,30 +148,48 @@ fn message_preserves_extra_header_validation() -> gix_testtools::TestResult {
     };
     let unterminated = b"gpgsig first line
  unterminated";
-    for suffix in [
+
+    // A line that is no header field is still part of the header block, even right after a continuation line: Git skips
+    // every such line, `git hash-object` writes the object with its fsck checks turned on, and `git fsck --strict` has
+    // nothing to say about it. Token parsing and `message()` agree on that.
+    let input = with_headers(
         b"gpgsig first line
  continuation
 missing-separator
 
 message
-"
-        .as_slice(),
-        unterminated,
-    ] {
-        let input = with_headers(suffix);
-        let iter = CommitRefIter::from_bytes(&input, gix_hash::Kind::Sha1);
-        let mut tokens = iter;
-        let token_error = tokens
-            .find_map(std::result::Result::err)
-            .expect("token parsing rejects the malformed header");
-        let message_error = iter.message().expect_err("message lookup rejects the malformed header");
-        assert!(message_error.is_validation(), "malformed headers are validation errors");
-        assert_eq!(
-            message_error.to_string(),
-            token_error.to_string(),
-            "both paths report the same error"
-        );
+",
+    );
+    let mut messages = Vec::new();
+    for token in CommitRefIter::from_bytes(&input, gix_hash::Kind::Sha1) {
+        if let Token::Message(message) = token? {
+            messages.push(message);
+        }
     }
+    assert_eq!(
+        messages,
+        vec![b"message\n".as_bstr()],
+        "token parsing skips a line that is no header field and yields the message"
+    );
+    assert_eq!(
+        CommitRefIter::from_bytes(&input, gix_hash::Kind::Sha1).message()?,
+        b"message\n".as_bstr(),
+        "message lookup agrees with token parsing"
+    );
+
+    let input = with_headers(unterminated);
+    let iter = CommitRefIter::from_bytes(&input, gix_hash::Kind::Sha1);
+    let mut tokens = iter;
+    let token_error = tokens
+        .find_map(std::result::Result::err)
+        .expect("token parsing rejects the truncated header");
+    let message_error = iter.message().expect_err("message lookup rejects the truncated header");
+    assert!(message_error.is_validation(), "malformed headers are validation errors");
+    assert_eq!(
+        message_error.to_string(),
+        token_error.to_string(),
+        "both paths report the same error"
+    );
 
     let input = with_headers(unterminated);
     let mut iter = CommitRefIter::from_bytes(&input, gix_hash::Kind::Sha1).skip(4);
