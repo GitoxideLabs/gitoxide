@@ -16,8 +16,8 @@
 //! enable configuration that is shared among available backends. This allows
 //! reqwest to change the default to `native-tls` (or another) by configuration.
 //!
-//! <div class="warning">This feature is enabled by default, and takes
-//! precedence if any other crate enables it. This is true even if you declare
+//! <div class="warning">This feature is enabled by default, and remains
+//! enabled if any other crate enables it. This is true even if you declare
 //! `features = []`. You must set `default-features = false` instead.</div>
 //!
 //! Since Cargo features are additive, other crates in your dependency tree can
@@ -45,21 +45,32 @@
 //!
 //! ## rustls-no-provider
 //!
-//! Like `rustls`, but without a built-in crypto provider. This is useful when
-//! you want to supply your own [rustls CryptoProvider][], for example to use
-//! [ring][] instead of the default `aws-lc-rs`.
+//! Like `rustls`, but without selecting a built-in crypto provider. This lets
+//! your application choose its own [rustls CryptoProvider][], for example a
+//! custom or FIPS-configured provider. Disable `gix-reqwest`'s default features
+//! and enable `rustls-no-provider` instead of `rustls` to omit the fallback.
 //!
-//! **You must install a crypto provider before building a `Client`.** If none
-//! is installed the client will panic at construction time. Install one via
-//! [`CryptoProvider::install_default`][]:
+//! **You must install a crypto provider before building a `Client`.** Without
+//! a built-in fallback, constructing a client using `rustls` will otherwise
+//! panic. Install the process-wide default early via
+//! [`CryptoProvider::install_default`][].
+//!
+//! For example, to customize the AWS-LC provider before installing it, add
+//! `rustls` 0.23 with the `aws-lc-rs` feature to your application's
+//! dependencies:
 //!
 //! ```rust,ignore
-//! rustls::crypto::ring::default_provider()
+//! let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+//! // Customize `provider` here if needed.
+//! provider
 //!     .install_default()
 //!     .expect("Failed to install rustls crypto provider");
 //!
 //! let client = gix_reqwest::Client::new();
 //! ```
+//!
+//! The [ring][] provider lacks post-quantum key exchange support, and its
+//! `default_provider()` function is deprecated in `rustls` since 0.23.48.
 //!
 //! [rustls CryptoProvider]: https://docs.rs/rustls/latest/rustls/crypto/struct.CryptoProvider.html
 //! [ring]: https://crates.io/crates/ring
