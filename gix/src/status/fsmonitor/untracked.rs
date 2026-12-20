@@ -435,48 +435,38 @@ fn listing<'index>(
         {
             return Ok(None);
         }
+        let reusable = valid
+            && !dir.check_only()
+            && (all_directories_valid || !directories_with_non_ascii_files.contains(path.as_bstr()));
+        let mut listing = CachedDirectory::default();
         for &child in dir.sub_directories() {
-            let name = cache.directories()[child].name();
+            let name = dirs[child].name();
             if !component(name) {
                 bail!(message("invalid cached directory name"));
             }
             pending.push((child, join(path.as_bstr(), name)));
+            if reusable {
+                listing.entries.push((name.to_owned(), Kind::Directory.into()));
+            }
         }
-        if !valid
-            || dir.check_only()
-            || (!all_directories_valid && directories_with_non_ascii_files.contains(path.as_bstr()))
-        {
+        if !reusable {
             prefetch(path);
             continue;
-        }
-        let mut entries = Vec::new();
-        let untracked = dir
-            .untracked_entries()
-            .iter()
-            .map(|name| match name.strip_suffix(b"/") {
-                Some(dir) => (dir.as_bstr(), Kind::Directory.into()),
-                None => (name.as_bstr(), CachedEntryKind::FileOrSymlink),
-            });
-        let children = dir
-            .sub_directories()
-            .iter()
-            .map(|&child| (dirs[child].name(), Kind::Directory.into()));
-        for (name, kind) in untracked.chain(children) {
-            if !component(name) {
-                bail!(message("invalid cached entry name"));
-            }
-            entries.push((name.to_owned(), kind));
         }
         if !dir.sub_directories().is_empty() {
             parents.push(path.clone());
         }
-        out.directories.insert(
-            path,
-            CachedDirectory {
-                entries,
-                ..Default::default()
-            },
-        );
+        for name in dir.untracked_entries() {
+            let (name, kind) = match name.strip_suffix(b"/") {
+                Some(dir) => (dir.as_bstr(), Kind::Directory.into()),
+                None => (name.as_bstr(), CachedEntryKind::FileOrSymlink),
+            };
+            if !component(name) {
+                bail!(message("invalid cached entry name"));
+            }
+            listing.entries.push((name.to_owned(), kind));
+        }
+        out.directories.insert(path, listing);
     }
     if directory_stats.is_some() {
         gix_trace::debug!(reused = _reused, "reused tracked directory stats");
@@ -488,15 +478,8 @@ fn listing<'index>(
             .directories
             .get_mut(BStr::new(b""))
             .expect("a complete cache has a root");
-        root.entries.sort_unstable();
-        root.entries.dedup();
-        if root.entries.windows(2).all(|pair| pair[0].0 != pair[1].0) {
-            root.entries.retain(|(_, kind)| {
-                matches!(
-                    kind,
-                    CachedEntryKind::FileOrSymlink | CachedEntryKind::Known(Kind::File | Kind::Symlink)
-                )
-            });
+        if unambiguous(root) {
+            root.entries.retain(|(_, kind)| *kind == CachedEntryKind::FileOrSymlink);
             root.omitted_tracked = true;
             out.directories.retain(|path, _| path.is_empty());
             gix_trace::debug!(
@@ -564,11 +547,8 @@ fn listing<'index>(
             if start != 0 && previous.starts_with(&path[..start]) {
                 break;
             }
-            if let Some(lookup) = lookup
-                && let Some(entry) = index.entry_closest_to_directory_or_directory_icase(parent, true, lookup)
-                && entry.path(index).get(..parent.len()) != Some(parent.as_ref())
-            {
-                bail!(message("index directory spellings differ"));
+            if let Some(lookup) = lookup {
+                verify_directory_spelling(index, lookup, parent)?;
             }
             if start == 0 {
                 break;
@@ -577,42 +557,33 @@ fn listing<'index>(
         }
         previous = path.as_ref();
     }
-    out.directories.retain(|_, dir| {
-        dir.entries.sort_unstable();
-        dir.entries.dedup();
-        // A non-directory can replace a directory that still has indexed descendants.
-        !dir.entries.windows(2).any(|pair| pair[0].0 == pair[1].0)
-    });
-    // Children precede parents here. Once a tracked subtree has no remaining entries,
-    // its parent's tracked marker represents it as well.
-    for path in parents.into_iter().rev() {
-        let Some(mut dir) = out.directories.remove(path.as_bstr()) else {
+    out.directories.retain(|_, dir| unambiguous(dir));
+    // A verified tracked descendant prevents collapse even without a tracked file directly
+    // in the parent. Fold empty tracked subtrees into that marker from the leaves up.
+    for mut child_path in parents.into_iter().rev() {
+        let Some((path, mut dir)) = out.directories.remove_entry(child_path.as_bstr()) else {
             continue;
         };
-        if dir.omitted_tracked {
-            let mut child_path = path.clone();
-            if !child_path.is_empty() {
-                child_path.push(b'/');
-            }
-            let prefix = child_path.len();
-            dir.entries.retain(|(name, kind)| {
-                if *kind != CachedEntryKind::Known(Kind::Directory) {
-                    return true;
-                }
-                child_path.truncate(prefix);
-                child_path.extend_from_slice(name);
-                if out
-                    .directories
-                    .get(child_path.as_bstr())
-                    .is_some_and(|child| child.omitted_tracked && child.entries.is_empty())
-                {
-                    out.directories.remove(child_path.as_bstr());
-                    false
-                } else {
-                    true
-                }
-            });
+        if !child_path.is_empty() {
+            child_path.push(b'/');
         }
+        let prefix = child_path.len();
+        dir.entries.retain(|(name, kind)| {
+            if *kind != CachedEntryKind::Known(Kind::Directory) {
+                return true;
+            }
+            child_path.truncate(prefix);
+            child_path.extend_from_slice(name);
+            let Some(child) = out.directories.get(child_path.as_bstr()) else {
+                return true;
+            };
+            dir.omitted_tracked |= child.omitted_tracked;
+            if child.omitted_tracked && child.entries.is_empty() {
+                out.directories.remove(child_path.as_bstr());
+                return false;
+            }
+            true
+        });
         out.directories.insert(path, dir);
     }
     if missing.len() > 1
@@ -815,6 +786,13 @@ fn root_directory_metadata(_root: &Path, _subdirectories: usize) -> Option<HashM
     None
 }
 
+// A file can replace a directory that still has indexed descendants.
+fn unambiguous(dir: &mut CachedDirectory) -> bool {
+    dir.entries.sort_unstable();
+    dir.entries.dedup();
+    !dir.entries.windows(2).any(|pair| pair[0].0 == pair[1].0)
+}
+
 fn verify_directory_spelling<'index>(
     index: &'index gix_index::State,
     lookup: &gix_index::AccelerateLookup<'index>,
@@ -823,7 +801,7 @@ fn verify_directory_spelling<'index>(
     if let Some(entry) = index.entry_closest_to_directory_or_directory_icase(path, true, lookup)
         && entry.path(index).get(..path.len()) != Some(path.as_ref())
     {
-        bail!(message("cached directory spelling differs from the index"));
+        bail!(message("directory spellings differ in the cache or index"));
     }
     Ok(())
 }
