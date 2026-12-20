@@ -354,6 +354,32 @@ fn invalid() {
 }
 
 #[test]
+fn invalid_extra_header() -> gix_testtools::TestResult {
+    let data = fixture_name("tag", "empty.txt");
+    let separator = data.find(b"\n\n").expect("the tag has an empty separator line");
+    let hash_kind = gix_hash::Kind::Sha1;
+    for suffix in [
+        b"note truncated".as_slice(),
+        b"note nu\0l
+
+message",
+    ] {
+        let input = [&data[..=separator], suffix].concat();
+        assert!(
+            TagRef::from_bytes(&input, hash_kind).is_err(),
+            "invalid header {suffix:?}"
+        );
+        assert!(
+            TagRefIter::from_bytes(&input, hash_kind)
+                .last()
+                .is_some_and(|token| token.is_err()),
+            "the iterator ends with a decoding error for {suffix:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn uppercase_target_id() -> gix_testtools::TestResult {
     let input = b"object FFA700B4ACA13B80CB6B98A078E7C96804F8E0EC
 type commit

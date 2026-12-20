@@ -3,15 +3,27 @@ use smallvec::SmallVec;
 
 use crate::{BStr, ByteSlice, CommitRef, parse};
 
+/// Read the optional encoding at the first named field after the committer.
+pub(super) fn encoding<'a>(i: &mut &'a [u8]) -> Result<Option<&'a BStr>> {
+    if parse::next_header_name_end(i)?.is_some_and(|end| &i[..end] == b"encoding") {
+        parse::header_field(i, b"encoding", |value| Ok(value.as_bstr())).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
 /// Parse the commit message after the header/message separator.
 ///
 /// Typical input starts with the blank-line separator before the message, for
 /// example `\nsubject\n\nbody\n`. The returned message excludes that first
-/// separator newline and borrows all remaining bytes from `i`.
+/// separator newline and borrows all remaining bytes from `i`. An empty
+/// suffix means the commit ended with a complete header line and has no message.
 ///
 /// On success, `i` is advanced to the empty suffix as commits end with a message.
 pub fn message<'a>(i: &mut &'a [u8]) -> Result<&'a BStr> {
-    if let Some(rest) = i.strip_prefix(parse::NL) {
+    if i.is_empty() {
+        Ok(i.as_bstr())
+    } else if let Some(rest) = i.strip_prefix(parse::NL) {
         *i = &[];
         Ok(rest.as_bstr())
     } else {
@@ -24,9 +36,9 @@ pub fn message<'a>(i: &mut &'a [u8]) -> Result<&'a BStr> {
 /// Typical input starts with `tree <hex>\n`, followed by zero or more
 /// `parent <hex>\n` headers, then `author <signature>\n` and
 /// `committer <signature>\n`. An optional `encoding <name>\n` header and any
-/// number of extra single-line or multi-line headers may follow. The headers
-/// are terminated by a blank line, after which all remaining bytes are the
-/// commit message.
+/// number of extra single-line or multi-line headers may follow. The commit
+/// message begins after the first empty line. If the last header line ends
+/// in LF at EOF, the message is empty.
 ///
 /// On success, the returned [`CommitRef`] borrows fields from `i` where
 /// possible, and `i` is advanced to the empty suffix. Extra single-line header
@@ -54,20 +66,9 @@ pub fn commit<'a>(i: &mut &'a [u8], object_hash: gix_hash::Kind) -> Result<Commi
     let author = parse::header_field(i, b"author", parse::signature_raw)?;
     let committer = parse::header_field(i, b"committer", parse::signature_raw)?;
 
-    let before = *i;
-    let encoding = match parse::header_field(i, b"encoding", Ok) {
-        Ok(encoding) => Some(encoding.as_bstr()),
-        Err(_) => {
-            *i = before;
-            None
-        }
-    };
-
+    let encoding = encoding(i)?;
     let mut extra_headers = Vec::new();
-    while !i.starts_with(parse::NL) {
-        let Ok((name, value)) = parse::any_header_field(i) else {
-            break;
-        };
+    while let Some((name, value)) = parse::next_header_field(i)? {
         extra_headers.push((name, value.unfold()));
     }
 

@@ -48,6 +48,9 @@ mod write;
 impl<'a> CommitRef<'a> {
     /// Deserialize a commit from the given `data` bytes while avoiding most allocations, using `object_hash` to know
     /// what kind of hash to expect for validation.
+    ///
+    /// Keep `data` for byte-for-byte copies. Writing the decoded fields can change the representation
+    /// of a noncanonical header block.
     pub fn from_bytes(mut data: &'a [u8], object_hash: gix_hash::Kind) -> Result<CommitRef<'a>> {
         decode::commit(&mut data, object_hash)
     }

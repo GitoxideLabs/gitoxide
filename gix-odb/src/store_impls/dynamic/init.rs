@@ -131,6 +131,9 @@ pub mod debug {
         /// A lookup is about to return a miss because the shared freshness window is active.
         /// No Store or slot lock is held.
         RefreshThrottled,
+        /// A lookup passed the freshness and catalog checks and is about to request a refresh.
+        /// No Store or slot lock is held.
+        RefreshRequested,
         /// A refresh read the shared completion counter and is about to snapshot the catalog.
         RefreshCompletionObserved,
         /// A refresh acquired the Store write lock.

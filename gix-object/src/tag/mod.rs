@@ -14,6 +14,8 @@ pub mod ref_iter;
 
 impl<'a> TagRef<'a> {
     /// Deserialize a tag from `data`.
+    ///
+    /// Keep `data` for byte-for-byte copies. Writing the decoded fields can omit unrecognized header lines.
     pub fn from_bytes(mut data: &'a [u8], hash_kind: gix_hash::Kind) -> Result<TagRef<'a>> {
         decode::git_tag(&mut data, hash_kind)
     }

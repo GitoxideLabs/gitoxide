@@ -7,7 +7,8 @@ use crate::{BStr, Kind, TagRef, parse};
 ///
 /// Typical input starts with `object <hex>\n`, followed by `type <kind>\n`,
 /// `tag <name>\n`, an optional `tagger <signature>\n`, and a message separated
-/// from the headers by a blank line. On success, the returned [`TagRef`] borrows
+/// from any remaining headers by a blank line. The message is empty if the
+/// header block reaches EOF. On success, the returned [`TagRef`] borrows
 /// all fields from `i` and `i` is advanced to the empty suffix, and it expects
 /// to see an entire, fully consumable tag in `i` without any unconsumed content
 /// after parsing.
@@ -104,18 +105,21 @@ pub(crate) fn tagger<'a>(i: &mut &'a [u8]) -> Result<Option<gix_actor::Signature
 }
 
 /// Parse the tag message and its optional cryptographic signature block.
+/// Complete lines before the first empty line are headers. If there is no
+/// empty line, the message is empty.
 ///
 /// On success, `i` is always advanced to the empty suffix. The returned tuple
 /// contains the message and, if a Git-supported armor marker is found at the
 /// beginning of a line, all bytes from the last such marker through end of input.
 /// An end-of-signature marker isn't required.
 ///
-/// An input consisting only of newlines is accepted as an empty-header message
-/// and consumed entirely. In that case, the newlines are returned as part of
-/// the message to preserve roundtrips for tags whose body is only the
-/// header/message separator.
+/// Include the separator when the message contains only newlines so writing the
+/// tag keeps the full body. With extra headers, a lone separator yields an empty
+/// message. Tags without extra headers keep their original newline representation.
 pub fn message<'a>(i: &mut &'a [u8]) -> Result<(&'a BStr, Option<&'a BStr>)> {
-    if i.iter().all(|b| *b == b'\n') {
+    let input_len = i.len();
+    parse::skip_header_block(i)?;
+    if i.is_empty() || ((i.len() == input_len || i.len() > 1) && i.iter().all(|b| *b == b'\n')) {
         let message = i.as_bstr();
         *i = &[];
         return Ok((message, None));

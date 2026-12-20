@@ -80,7 +80,7 @@ impl Store {
         let _span = gix_trace::detail!("gix_odb::Store::structure()");
         let catalog = self.catalog.load();
         if !catalog.index.is_initialized() {
-            self.consolidate_with_disk_state(true, false /*load one new index*/, self.loose_compression)?;
+            self.consolidate_with_disk_state(true, false /*load one new index*/, self.loose_compression, None)?;
         }
         let catalog = self.catalog.load();
         let index = &catalog.index;
@@ -128,7 +128,7 @@ impl Store {
     pub fn alternate_db_paths(&self) -> Result<Vec<PathBuf>> {
         let catalog = self.catalog.load();
         if !catalog.index.is_initialized() {
-            self.consolidate_with_disk_state(true, false /*load one new index*/, self.loose_compression)?;
+            self.consolidate_with_disk_state(true, false /*load one new index*/, self.loose_compression, None)?;
         }
         let catalog = self.catalog.load();
         Ok(catalog

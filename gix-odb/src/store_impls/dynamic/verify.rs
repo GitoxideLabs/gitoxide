@@ -102,7 +102,7 @@ impl super::Store {
         let _span = gix_trace::coarse!("gix_odb:Store::verify_integrity()");
         let mut catalog = self.catalog.load_full();
         if !catalog.index.is_initialized() {
-            self.consolidate_with_disk_state(true, false, self.loose_compression)?;
+            self.consolidate_with_disk_state(true, false, self.loose_compression, None)?;
             catalog = self.catalog.load_full();
             assert!(
                 catalog.index.is_initialized(),

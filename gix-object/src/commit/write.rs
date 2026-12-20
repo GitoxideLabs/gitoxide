@@ -15,7 +15,7 @@ impl crate::WriteTo for Commit {
         encode::trusted_header_signature(b"author", &self.author.to_ref(&mut buf), &mut out)?;
         encode::trusted_header_signature(b"committer", &self.committer.to_ref(&mut buf), &mut out)?;
         if let Some(encoding) = self.encoding.as_ref() {
-            encode::header_field(b"encoding", encoding, &mut out)?;
+            write_encoding(encoding, out)?;
         }
         for (name, value) in &self.extra_headers {
             encode::header_field_multi_line(name, value, &mut out)?;
@@ -61,7 +61,7 @@ impl crate::WriteTo for CommitRef<'_> {
         encode::trusted_header_field(b"author", self.author.as_ref(), &mut out)?;
         encode::trusted_header_field(b"committer", self.committer.as_ref(), &mut out)?;
         if let Some(encoding) = self.encoding.as_ref() {
-            encode::header_field(b"encoding", encoding, &mut out)?;
+            write_encoding(encoding, out)?;
         }
         for (name, value) in &self.extra_headers {
             encode::header_field_multi_line(name, value, &mut out)?;
@@ -94,5 +94,13 @@ impl crate::WriteTo for CommitRef<'_> {
                 .sum::<usize>()
             + 1 /* nl */
             + self.message.len()) as u64
+    }
+}
+
+fn write_encoding(encoding: &[u8], out: &mut dyn io::Write) -> io::Result<()> {
+    if encoding.is_empty() {
+        encode::trusted_header_field(b"encoding", b"", out)
+    } else {
+        encode::header_field(b"encoding", encoding, out)
     }
 }

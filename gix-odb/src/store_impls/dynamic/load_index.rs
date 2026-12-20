@@ -7,6 +7,7 @@ use std::{
         Arc,
         atomic::{AtomicU16, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use gix_error::{ErrorExt, Message, Result};
@@ -97,6 +98,7 @@ impl super::Store {
                 true,  /* needs_init */
                 false, /* load one new index */
                 loose_compression,
+                None,
             )?;
             return Ok(snapshot.or_else(|| self.collect_snapshot_if_marker_changed(marker)));
         }
@@ -112,10 +114,19 @@ impl super::Store {
                 Ok(Some(self.collect_snapshot()))
             } else {
                 // A failed index must not hide healthy packs published since the previous refresh.
+                let cooldown = match refresh_mode {
+                    RefreshMode::AfterDuration(max_age) if !force_refresh => Some(max_age),
+                    _ => None,
+                };
                 let snapshot = match refresh_mode {
                     RefreshMode::Never => None,
-                    RefreshMode::AfterDuration(refresh_after)
-                        if !force_refresh && self.last_refresh_is_younger_than(refresh_after) =>
+                    _ if cooldown.is_some_and(|max_age| {
+                        Self::last_refresh_is_younger_than(
+                            self.now(),
+                            &self.last_successful_disk_state_consolidation.lock(),
+                            max_age,
+                        )
+                    }) =>
                     {
                         #[cfg(feature = "test-support")]
                         self.debug(crate::store::init::debug::Point::RefreshThrottled);
@@ -125,10 +136,13 @@ impl super::Store {
                         if let Some(snapshot) = self.collect_snapshot_if_marker_changed(marker) {
                             return Ok(Some(snapshot));
                         }
+                        #[cfg(feature = "test-support")]
+                        self.debug(crate::store::init::debug::Point::RefreshRequested);
                         self.consolidate_with_disk_state(
                             false, /* needs init */
                             true,  /* load one new index */
                             loose_compression,
+                            cooldown,
                         )?
                     }
                 }
@@ -148,22 +162,20 @@ impl super::Store {
         (marker.generation != index.generation || marker.state_id != index.state_id()).then(|| self.collect_snapshot())
     }
 
-    /// Check the shared refresh timestamp without taking the structural `write` lock.
+    /// Check the shared refresh timestamp.
     ///
-    /// Refresh and invalidation take `write` before updating the timestamp. This check releases
-    /// the timestamp mutex before its caller can take `write`, so the throttle is advisory.
-    /// Consolidation serializes scans and can coalesce waiters, but may scan again if another
-    /// refresh finishes between this check and consolidation sampling the shared state.
-    fn last_refresh_is_younger_than(&self, max_age: std::time::Duration) -> bool {
-        let now = self.now();
-        self.last_successful_disk_state_consolidation
-            .lock()
-            .as_ref()
-            .is_some_and(|last| {
-                // A concurrent refresh can leave a timestamp newer than our clock sample.
-                now.checked_duration_since(*last)
-                    .is_none_or(|elapsed| elapsed < max_age)
-            })
+    /// Refresh and invalidation take `write` before updating the timestamp. An eligible lookup
+    /// rechecks the timestamp under `write` before scanning.
+    fn last_refresh_is_younger_than(
+        now: Instant,
+        last_refresh: &parking_lot::MutexGuard<'_, Option<Instant>>,
+        max_age: Duration,
+    ) -> bool {
+        last_refresh.as_ref().is_some_and(|last| {
+            // A concurrent refresh can leave a timestamp newer than our clock sample.
+            now.checked_duration_since(*last)
+                .is_none_or(|elapsed| elapsed < max_age)
+        })
     }
 
     /// load a new index (if not yet loaded), and return true if one was indeed loaded (leading to a `state_id()` change) of the current index.
@@ -323,6 +335,7 @@ impl super::Store {
 
     /// Refresh the catalog from disk, reusing unchanged resource nodes.
     /// `load_new_index` is an optimization to provide one newly loaded index after refreshing the catalog.
+    /// `cooldown` is the minimum time since the last successful refresh before another scan can start.
     /// Capacity failures include [metadata](gix_error::Error::metadata()) `current` (unsigned slot count), `needed`
     /// (unsigned additional slots), or `limit` (unsigned maximum generation).
     pub(crate) fn consolidate_with_disk_state(
@@ -330,6 +343,7 @@ impl super::Store {
         needs_init: bool,
         load_new_index: bool,
         loose_compression: gix_zlib::Compression,
+        cooldown: Option<std::time::Duration>,
     ) -> Result<Option<Snapshot>> {
         let stale_marks = self.num_disk_state_stale_marks.load(Ordering::Acquire);
         let completed_refreshes = self.num_disk_state_consolidations_completed.load(Ordering::Acquire);
@@ -373,6 +387,16 @@ impl super::Store {
         // race like this.
         if !was_uninitialized && needs_init {
             return Ok(Some(self.collect_snapshot()));
+        }
+        // A refresh can finish after the lookup checks the cooldown and before we sample completion.
+        if cooldown.is_some_and(|max_age| {
+            Self::last_refresh_is_younger_than(
+                self.now(),
+                &self.last_successful_disk_state_consolidation.lock(),
+                max_age,
+            )
+        }) {
+            return Ok(None);
         }
         self.num_disk_state_consolidation.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "test-support")]

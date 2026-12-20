@@ -1,12 +1,11 @@
 use gix_error::{ErrorExt, OptionExt, Result, ensure};
-use std::{borrow::Cow, ops::Range};
+use std::borrow::Cow;
 
 use bstr::BStr;
 use gix_hash::{ObjectId, oid};
 
 use crate::{
     CommitRefIter,
-    bstr::ByteSlice,
     commit::{decode, signature_field_name},
     parse,
     signature::SignedData,
@@ -28,7 +27,7 @@ pub(crate) enum State {
     },
     Encoding,
     ExtraHeaders,
-    Message,
+    Done,
 }
 
 /// Lifecycle
@@ -52,27 +51,21 @@ impl<'a> CommitRefIter<'a> {
     /// This allows the caller to validate the signature by passing the signed data along with the signature back to the program
     /// that created it.
     pub fn signature(data: &'a [u8], hash_kind: gix_hash::Kind) -> Result<Option<(Cow<'a, BStr>, SignedData<'a>)>> {
-        let mut signature_and_range = None;
-
-        let raw_tokens = CommitRefIterRaw {
-            data,
-            state: State::default(),
-            offset: 0,
-            hash_kind,
-        };
-        for token in raw_tokens {
-            let token = token?;
-            if let Token::ExtraHeader((name, value)) = &token.token
-                && *name == signature_field_name(hash_kind)
+        let mut tokens = Self::from_bytes(data, hash_kind);
+        while let Some(token) = tokens.next() {
+            if let Token::ExtraHeader((name, value)) = token?
+                && name == signature_field_name(hash_kind)
             {
-                // keep track of the signature range alongside the signature data,
-                // because all but the signature is the signed data.
-                signature_and_range = Some((value.clone(), token.token_range));
-                break;
+                // A remaining continuation means parsing stopped before its missing LF.
+                ensure!(!tokens.data.starts_with(parse::SPACE), crate::decode::empty_error());
+                // The borrowed name starts at the signature field, after any ignored lines.
+                let start = name.as_ptr().addr() - data.as_ptr().addr();
+                let end = data.len() - tokens.data.len();
+                return Ok(Some((value, SignedData::new(data, start..end))));
             }
         }
 
-        Ok(signature_and_range.map(|(sig, signature_range)| (sig, SignedData::new(data, signature_range))))
+        Ok(None)
     }
 
     /// Returns the object id of this commits tree if it is the first function called and if there is no error in decoding
@@ -136,9 +129,8 @@ impl<'a> CommitRefIter<'a> {
     /// The message borrows all bytes after the blank line that separates it from the headers.
     /// The separator is excluded, but any leading or trailing whitespace in the message is preserved.
     ///
-    /// To reach the message, this method checks the syntax of any remaining extra headers, including
-    /// their continuation lines. It skips their values without interpreting them or allocating buffers
-    /// to unfold multi-line values.
+    /// The message is empty if the header block reaches EOF. This method checks that the remaining
+    /// header lines end in LF and contain no NUL, without allocating to unfold multi-line values.
     pub fn message(mut self) -> Result<&'a BStr> {
         while !self.data.is_empty() {
             if let Token::Message(message) = Self::parse_token::<true>(&mut self.data, &mut self.state, self.hash_kind)?
@@ -155,12 +147,6 @@ fn missing_field() -> gix_error::Message {
 }
 
 impl<'a> CommitRefIter<'a> {
-    #[inline]
-    fn next_inner(mut i: &'a [u8], state: &mut State, hash_kind: gix_hash::Kind) -> Result<(&'a [u8], Token<'a>)> {
-        let token = Self::parse_token::<false>(&mut i, state, hash_kind)?;
-        Ok((i, token))
-    }
-
     fn parse_token<const SKIP_EXTRA_HEADERS: bool>(
         input: &mut &'a [u8],
         state: &mut State,
@@ -208,38 +194,22 @@ impl<'a> CommitRefIter<'a> {
             }
             Encoding => {
                 *state = State::ExtraHeaders;
-                if input.starts_with(b"encoding ") {
-                    let encoding = parse::header_field(input, b"encoding", Ok)?;
-                    Token::Encoding(encoding.as_bstr())
+                if !SKIP_EXTRA_HEADERS && let Some(encoding) = decode::encoding(input)? {
+                    Token::Encoding(encoding)
                 } else {
                     Self::parse_token::<SKIP_EXTRA_HEADERS>(input, state, hash_kind)?
                 }
             }
             ExtraHeaders => {
                 if SKIP_EXTRA_HEADERS {
-                    while !input.is_empty() && !input.starts_with(parse::NL) {
-                        parse::any_header_field(input)?;
-                    }
-                    if input.is_empty() {
-                        return Ok(Token::Message(Default::default()));
-                    }
+                    parse::skip_header_block(input)?;
+                } else if let Some((name, value)) = parse::next_header_field(input)? {
+                    return Ok(Token::ExtraHeader((name, value.unfold())));
                 }
-                if input.starts_with(parse::NL) {
-                    *state = State::Message;
-                    Self::parse_token::<SKIP_EXTRA_HEADERS>(input, state, hash_kind)?
-                } else {
-                    let (name, value) = parse::any_header_field(input)?;
-                    Token::ExtraHeader((name, value.unfold()))
-                }
+                *state = State::Done;
+                Token::Message(decode::message(input)?)
             }
-            Message => {
-                let message = decode::message(input)?;
-                debug_assert!(
-                    input.is_empty(),
-                    "we should have consumed all data - otherwise iter may go forever"
-                );
-                Token::Message(message)
-            }
+            Done => unreachable!("completed iterators have no data to parse"),
         })
     }
 }
@@ -248,63 +218,16 @@ impl<'a> Iterator for CommitRefIter<'a> {
     type Item = Result<Token<'a>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.data.is_empty() {
+        if self.data.is_empty() && !matches!(self.state, State::Encoding | State::ExtraHeaders) {
             return None;
         }
-        match Self::next_inner(self.data, &mut self.state, self.hash_kind) {
-            Ok((data, token)) => {
-                self.data = data;
-                Some(Ok(token))
-            }
-            Err(err) => {
-                self.data = &[];
-                Some(Err(err))
-            }
+        let token = Self::parse_token::<false>(&mut self.data, &mut self.state, self.hash_kind);
+        if token.is_err() {
+            self.data = &[];
+            self.state = State::Done;
         }
+        Some(token)
     }
-}
-
-/// A variation of [`CommitRefIter`] that return's [`RawToken`]s instead.
-struct CommitRefIterRaw<'a> {
-    data: &'a [u8],
-    state: State,
-    offset: usize,
-    hash_kind: gix_hash::Kind,
-}
-
-impl<'a> Iterator for CommitRefIterRaw<'a> {
-    type Item = Result<RawToken<'a>>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.data.is_empty() {
-            return None;
-        }
-        match CommitRefIter::next_inner(self.data, &mut self.state, self.hash_kind) {
-            Ok((remaining, token)) => {
-                let consumed = self.data.len() - remaining.len();
-                let start = self.offset;
-                let end = start + consumed;
-                self.offset = end;
-
-                self.data = remaining;
-                Some(Ok(RawToken {
-                    token,
-                    token_range: start..end,
-                }))
-            }
-            Err(err) => {
-                self.data = &[];
-                Some(Err(err))
-            }
-        }
-    }
-}
-
-/// A combination of a parsed [`Token`] as well as the range of bytes that were consumed to parse it.
-struct RawToken<'a> {
-    /// The parsed token.
-    token: Token<'a>,
-    token_range: Range<usize>,
 }
 
 /// A token returned by the [commit iterator][CommitRefIter].
