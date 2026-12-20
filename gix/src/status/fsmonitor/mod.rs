@@ -14,7 +14,10 @@ mod daemon;
 mod hook;
 pub(super) mod untracked;
 
+#[derive(Default)]
 pub(super) struct Refresh {
+    /// False for untracked-cache updates that leave any existing checkpoint alone.
+    pub(super) update_monitor: bool,
     token: Option<Token>,
     pub(super) valid: Vec<AtomicBool>,
     untracked: Option<gix_index::extension::UntrackedCache>,
@@ -25,14 +28,7 @@ pub(super) struct Refresh {
 
 impl Refresh {
     pub(super) fn set_untracked(refresh: &mut Option<Self>, cache: gix_index::extension::UntrackedCache) {
-        let refresh = refresh.get_or_insert_with(|| Self {
-            token: None,
-            valid: Vec::new(),
-            untracked: None,
-            use_untracked: false,
-            fresh_untracked: true,
-            changed: AtomicBool::new(false),
-        });
+        let refresh = refresh.get_or_insert_default();
         refresh.untracked = Some(cache);
         refresh.fresh_untracked = true;
         *refresh.changed.get_mut() = true;
@@ -51,10 +47,12 @@ impl Refresh {
     }
 
     pub(super) fn apply(self, index: &mut gix_index::State) -> bool {
-        for (entry, valid) in index.entries_mut().iter_mut().zip(self.valid) {
-            entry.flags.set(Flags::FSMONITOR_VALID, valid.into_inner());
+        if self.update_monitor {
+            for (entry, valid) in index.entries_mut().iter_mut().zip(self.valid) {
+                entry.flags.set(Flags::FSMONITOR_VALID, valid.into_inner());
+            }
+            index.set_fs_monitor_token(self.token);
         }
-        index.set_fs_monitor_token(self.token);
         index.set_untracked(self.untracked);
         self.fresh_untracked
     }
@@ -81,6 +79,23 @@ pub(super) fn refresh<'a>(
         .config
         .resolved
         .string_implicit_filter(Core::FS_MONITOR, repo.filter_config_section());
+    let discard_untracked = repo
+        .config
+        .resolved
+        .boolean_filter(Core::UNTRACKED_CACHE, repo.filter_config_section())
+        .is_ok_and(|value| value == Some(false));
+    let configured_bool = configured
+        .as_ref()
+        .and_then(|value| value.as_ref())
+        .and_then(|value| gix_config::Boolean::try_from(value.as_bstr()).ok())
+        .map(|enabled| enabled.0);
+    if configured_bool == Some(false) {
+        // Explicit opt-out must not consult the monitor or displace ordinary cache validation.
+        return Ok((discard_untracked && index.untracked().is_some()).then(|| Refresh {
+            changed: AtomicBool::new(true),
+            ..Default::default()
+        }));
+    }
     let previous = index.fs_monitor().map(gix_index::extension::FsMonitor::token);
     let allow_external_commands = FsMonitor::ALLOW_EXTERNAL_COMMANDS
         .enrich_error(
@@ -105,15 +120,8 @@ pub(super) fn refresh<'a>(
     let enabled = match configured.as_ref() {
         None => discovered.is_some(),
         Some(None) => true,
-        Some(Some(value)) => {
-            gix_config::Boolean::try_from(value.as_bstr()).map_or(allow_external_commands, |value| value.0)
-        }
+        Some(Some(_)) => configured_bool.unwrap_or(allow_external_commands),
     };
-    let discard_untracked = repo
-        .config
-        .resolved
-        .boolean_filter(Core::UNTRACKED_CACHE, repo.filter_config_section())
-        .is_ok_and(|value| value == Some(false));
     if !enabled && index.fs_monitor().is_none() && !(discard_untracked && index.untracked().is_some()) {
         return Ok(None);
     }
@@ -130,6 +138,7 @@ pub(super) fn refresh<'a>(
             && repo.config.resolved.string_implicit(Core::FS_MONITOR).is_none()
             && previous.and_then(daemon::checkpoint).is_some();
         return Ok(Some(Refresh {
+            update_monitor: true,
             token: None,
             valid: (0..index.entries().len()).map(|_| AtomicBool::new(false)).collect(),
             untracked,
@@ -148,9 +157,7 @@ pub(super) fn refresh<'a>(
         .with_leniency(repo.config.lenient_config)?
         .unwrap_or(FsMonitor::FORCE_UPDATE_THRESHOLD_DEFAULT);
     let command = configured.flatten();
-    let builtin = command
-        .as_ref()
-        .is_none_or(|value| gix_config::Boolean::try_from(value.as_bstr()).is_ok_and(|value| value.0));
+    let builtin = command.is_none() || configured_bool == Some(true);
     gix_trace::debug!(
         kind = if builtin { "daemon" } else { "hook" },
         automatic = discovered.is_some(),
@@ -252,6 +259,7 @@ pub(super) fn refresh<'a>(
         "refreshed filesystem monitor bitmap"
     );
     Ok(Some(Refresh {
+        update_monitor: true,
         token,
         valid: valid.into_iter().map(AtomicBool::new).collect(),
         untracked,

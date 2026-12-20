@@ -1166,17 +1166,21 @@ fn full_monitor_response_rebuilds_the_untracked_cache_for_writeback() -> TestRes
             "an unused checkpoint requires no write"
         );
         assert_eq!(std::fs::read(&index_path)?, before);
-
-        let disabled = gix::open_opts(
-            root,
-            gix::open::Options::isolated().config_overrides(["core.fsmonitor=false"]),
-        )?;
-        let (_, mut outcome) = status(&disabled)?;
-        outcome
-            .write_changes()
-            .expect("explicit disablement removes the checkpoint")?;
-        assert!(disabled.open_index()?.fs_monitor().is_none());
     }
+    let disabled = gix::open_opts(
+        root,
+        gix::open::Options::isolated().config_overrides(["core.fsmonitor=false"]),
+    )?;
+    let (_, mut outcome) = status(&disabled)?;
+    if let Some(write) = outcome.write_changes() {
+        write?;
+    }
+    let written = disabled.open_index()?;
+    assert_eq!(
+        written.fs_monitor().map(gix::index::extension::FsMonitor::token),
+        index.fs_monitor().map(gix::index::extension::FsMonitor::token),
+        "explicit disablement leaves the checkpoint in place"
+    );
 
     Ok(())
 }
