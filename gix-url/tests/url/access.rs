@@ -52,6 +52,53 @@ fn native_paths_with_unpaired_surrogates_return_encoding_errors() {
     }
 }
 
+#[test]
+fn repository_basename() -> gix_testtools::TestResult {
+    use bstr::BStr;
+
+    for (source, expected) in [
+        ("/src/project.git//.git/ \t", "project"),
+        ("file:///src/my repo.git", "my repo"),
+        ("git@host:org/project.git", "project"),
+        ("git@host:org/123", "123"),
+        ("https://host/host.git", "host"),
+        ("ssh://host/org/name:2222.git", "2222"),
+        ("ssh://host/org/ two\t names .git", " two\t names "),
+        ("https://host/a%2Fb.git", "a%2Fb"),
+        ("https://host/repo.git?ref=main#topic", "repo.git?ref=main#topic"),
+        ("/src/.git.git", ".git"),
+    ] {
+        assert_eq!(
+            gix_url::parse(source)?.repository_basename(),
+            Some(BStr::new(expected)),
+            "{source:?} yields the original spelling before filesystem-specific handling"
+        );
+    }
+    assert_eq!(
+        gix_url::parse(b"/src/non-utf8-\xff.git")?.repository_basename(),
+        Some(BStr::new(b"non-utf8-\xff")),
+        "local paths need not be UTF-8"
+    );
+    Ok(())
+}
+
+#[test]
+fn repository_basename_never_falls_back_to_the_host() -> gix_testtools::TestResult {
+    for source in [
+        "file:///.git",
+        "https://host",
+        "https://host:443/",
+        "https://host/.git/",
+        "https://user@host#topic",
+        "https://user@host:00443?ref=main",
+        "https://host?path=a/b",
+        "git@host:123",
+    ] {
+        assert_eq!(gix_url::parse(source)?.repository_basename(), None, "{source}");
+    }
+    Ok(())
+}
+
 mod path_query_fragment {
     use std::borrow::Cow;
 

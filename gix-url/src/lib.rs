@@ -565,6 +565,36 @@ impl Url {
         self.path_with_percent_escapes().unwrap_or(self.path.as_ref())
     }
 
+    /// Infer the repository name from [`Self::original_path()`] as for `git clone`.
+    ///
+    /// Strip trailing separators and whitespace, a final `/.git` directory, and the last component's `.git` suffix.
+    /// A colon also separates components. Percent escapes, queries and fragments retain their original spelling.
+    /// The result is not validated as a filesystem name.
+    ///
+    /// # Deviation
+    ///
+    /// Unlike Git, return `None` rather than using the host when no name remains, when an HTTP query or fragment
+    /// immediately follows the authority, or when Git treats a numeric SCP-style path as a port.
+    pub fn repository_basename(&self) -> Option<&BStr> {
+        use std::path::is_separator;
+
+        let path = self.original_path();
+        if matches!(self.scheme, Scheme::Http | Scheme::Https) && matches!(path.first(), Some(b'?' | b'#')) {
+            return None;
+        }
+        let path = path.trim_end_with(|ch| is_separator(ch) || matches!(ch, ' ' | '\t' | '\r' | '\n'));
+        let path = path
+            .strip_suffix(b".git")
+            .filter(|parent| parent.last().is_some_and(|&byte| is_separator(byte.into())))
+            .map_or(path, |parent| parent.trim_end_with(is_separator));
+        if self.scheme == Scheme::Ssh && self.serialize_alternative_form && path.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let name = path.rsplit(|&byte| is_separator(byte.into()) || byte == b':').next()?;
+        let name = name.strip_suffix(b".git").unwrap_or(name);
+        (!name.is_empty()).then(|| BStr::new(name))
+    }
+
     /// Return the decoded path, query name/value pairs, and fragment for HTTP and HTTPS.
     ///
     /// Component boundaries, query `&` separators, and the first `=` in each query pair are recognized before
