@@ -11,9 +11,6 @@ use tokio::net::TcpStream;
 use tokio::runtime;
 use tokio::sync::oneshot;
 
-#[cfg(feature = "http3")]
-static CRYPTO_PROVIDER_INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-
 pub struct Server {
     addr: net::SocketAddr,
     panic_rx: std_mpsc::Receiver<()>,
@@ -237,9 +234,20 @@ impl Http3 {
             let cert = std::fs::read("tests/support/server.cert").unwrap().into();
             let key = std::fs::read("tests/support/server.key").unwrap().try_into().unwrap();
 
-            CRYPTO_PROVIDER_INSTALLED.get_or_init(install_default_crypto_provider);
+            let provider = {
+                #[cfg(not(feature = "__rustls-aws-lc-rs"))]
+                {
+                    panic!("No provider set");
+                }
+                #[cfg(feature = "__rustls-aws-lc-rs")]
+                {
+                    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+                }
+            };
 
-            let mut tls_config = rustls::ServerConfig::builder()
+            let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("safe default TLS protocol versions are supported")
                 .with_no_client_auth()
                 .with_single_cert(vec![cert], key)
                 .unwrap();
@@ -329,19 +337,6 @@ impl Http3 {
         .join()
         .unwrap()
     }
-}
-
-#[cfg(feature = "http3")]
-fn install_default_crypto_provider() -> bool {
-    #[cfg(not(feature = "__rustls-aws-lc-rs"))]
-    panic!("No provider set");
-
-    #[cfg(feature = "__rustls-aws-lc-rs")]
-    rustls::crypto::aws_lc_rs::default_provider()
-        .install_default()
-        .expect("failed to install the default TLS provider");
-
-    true
 }
 
 pub fn low_level_with_response<F>(do_response: F) -> Server

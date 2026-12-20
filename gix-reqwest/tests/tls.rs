@@ -123,6 +123,12 @@ fn tls_acceptor() -> TlsAcceptor {
     let cert = CertificateDer::from_pem_slice(CERT).expect("test certificate parses");
     let key = PrivateKeyDer::from_pem_slice(KEY).expect("test key parses");
     // Schannel's PKCS#8 import uses key containers shared by parallel test processes.
+    #[cfg(feature = "__rustls-aws-lc-rs")]
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    // Native-TLS-only targets (such as i686-pc-windows-gnu) don't build `aws-lc-sys`,
+    // so the loopback server falls back to `ring` when `aws-lc-rs` isn't enabled.
+    #[cfg(not(feature = "__rustls-aws-lc-rs"))]
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
