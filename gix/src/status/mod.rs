@@ -116,7 +116,8 @@ impl Repository {
     /// and ignore rules. Without a usable filesystem monitor checkpoint, status checks directory metadata.
     /// Status can resolve the types of a few untracked files directly while reusing their cached directory.
     /// On macOS, `core.fsCache=true` lets parallel builds reuse verified parent directory
-    /// metadata from tracked checks for unmonitored caches. A cache miss can delay the walk.
+    /// metadata from tracked checks for unmonitored caches. Workers can also read stale
+    /// directories in parallel for the walk. A cache miss can delay the walk.
     /// On Windows, this check ignores directory lengths to match Git for Windows.
     /// With literal filenames on Windows, status can reuse ASCII listings by checking directories
     /// that contain non-ASCII tracked filenames separately.

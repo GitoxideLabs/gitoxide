@@ -214,10 +214,17 @@ pub(super) fn non_ascii_paths_are_regular_entries_in_ascii_directories(index: &g
 
 struct Listing {
     directories: HashMap<BString, CachedDirectory>,
+    filesystem: HashMap<BString, (Stat, CachedDirectory)>,
     typed: bool,
 }
 
 impl DirectoryCache for Listing {
+    fn filesystem_directory(&self, path: &BStr, disk_path: &Path) -> Option<&CachedDirectory> {
+        let (before, entries) = self.filesystem.get(path)?;
+        // The writeback observer has now captured its own starting stat.
+        (directory_stat(disk_path)? == *before).then_some(entries)
+    }
+
     fn directory(&self, path: &BStr, disk_path: &Path) -> Option<Cow<'_, CachedDirectory>> {
         let dir = self.directories.get(path)?;
         if !self.typed {
@@ -244,6 +251,22 @@ impl DirectoryCache for Listing {
         }
         Some(Cow::Owned(dir))
     }
+}
+
+fn read_directory(root: &Path, path: &BStr) -> Option<CachedDirectory> {
+    let dir = gix_fs::symlink::validate_relative_path(root, &gix_path::from_bstr(path).ok()?).ok()?;
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        let name = gix_path::try_os_str_into_bstr(entry.file_name().into())
+            .ok()?
+            .into_owned();
+        entries.push((name, Kind::from(entry.file_type().ok()?).into()));
+    }
+    Some(CachedDirectory {
+        entries,
+        omitted_tracked: false,
+    })
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -310,6 +333,7 @@ fn listing<'index>(
     }
     let mut out = Listing {
         directories: HashMap::new(),
+        filesystem: HashMap::new(),
         typed: !dirwalk.allow_untyped_untracked,
     };
     let only_root_files = !trust_monitor
@@ -341,6 +365,15 @@ fn listing<'index>(
         None
     };
     let mut _reused = 0usize;
+    // Limit speculative reads to tracked parents that need a fresh listing anyway.
+    let mut missing = Vec::new();
+    let mut prefetch = |path: BString| {
+        if cfg!(target_os = "macos")
+            && let Some(stat) = directory_stats.and_then(|stats| stats.get(path.as_bstr()))
+        {
+            missing.push((path, stat, None));
+        }
+    };
     let mut deferred_spelling_checks = Vec::new();
     let mut parents = Vec::new();
     let mut pending = vec![(0, BString::default())];
@@ -354,6 +387,7 @@ fn listing<'index>(
             }
         }
         if !needed[position] {
+            prefetch(path);
             continue;
         }
         let disk_path = || crate::path::from_bstr(&path).map(|path| root.join(path));
@@ -412,6 +446,7 @@ fn listing<'index>(
             || dir.check_only()
             || (!all_directories_valid && directories_with_non_ascii_files.contains(path.as_bstr()))
         {
+            prefetch(path);
             continue;
         }
         let mut entries = Vec::new();
@@ -579,6 +614,18 @@ fn listing<'index>(
             });
         }
         out.directories.insert(path, dir);
+    }
+    if missing.len() > 1
+        && let Some(pool) = pool.filter(|pool| pool.size() > 1)
+    {
+        pool.for_each(&mut missing, pool.size(), |(path, _, entries)| {
+            *entries = read_directory(&root, path.as_bstr());
+        });
+        out.filesystem = missing
+            .into_iter()
+            .filter_map(|(path, stat, entries)| Some((path, (stat, entries?))))
+            .collect();
+        gix_trace::debug!(directories = out.filesystem.len(), "prefetched filesystem listings");
     }
     Ok(Some(out))
 }
@@ -870,21 +917,6 @@ fn component(name: &BStr) -> bool {
         .is_ok()
     } else {
         !name.is_empty() && name != "." && name != ".." && !name.contains(&b'/') && !name.contains(&b'\\')
-    }
-}
-
-#[cfg(all(test, windows))]
-mod tests {
-    #[test]
-    fn cached_names_are_windows_path_components() -> gix_error::TestResult {
-        assert!(super::component("entry".into()), "a bare filename can be reused");
-        for name in ["C:entry", "entry:stream"] {
-            assert!(
-                !super::component(name.into()),
-                "{name} must be a plain filename before a metadata lookup"
-            );
-        }
-        Ok(())
     }
 }
 
@@ -1308,4 +1340,50 @@ fn ignore_snapshot(
     }
     let id = gix_object::compute_hash(hash, gix_object::Kind::Blob, &bytes).ok()?;
     Some(Some(OidStat { stat, id }))
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn prefetched_entries_must_still_match_the_directory() -> gix_error::TestResult {
+        use super::*;
+        let dir = gix_testtools::tempfile::tempdir()?;
+        let disk = dir.path().join("tracked");
+        std::fs::create_dir(&disk)?;
+        let path = BStr::new("tracked");
+        let before = directory_stat(&disk).expect("a directory stat");
+        let entries = read_directory(dir.path(), path).expect("a complete listing");
+        let listing = Listing {
+            directories: HashMap::new(),
+            filesystem: HashMap::from([(path.to_owned(), (before, entries))]),
+            typed: true,
+        };
+        assert!(listing.filesystem_directory(path, &disk).is_some());
+        std::fs::rename(&disk, dir.path().join("old"))?;
+        std::fs::create_dir(&disk)?;
+        assert!(
+            listing.filesystem_directory(path, &disk).is_none(),
+            "a replacement needs a fresh read"
+        );
+        std::os::unix::fs::symlink("tracked", dir.path().join("link"))?;
+        assert!(
+            read_directory(dir.path(), "link".into()).is_none(),
+            "never prefetch through a symlink"
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cached_names_are_windows_path_components() -> gix_error::TestResult {
+        assert!(super::component("entry".into()), "a bare filename can be reused");
+        for name in ["C:entry", "entry:stream"] {
+            assert!(
+                !super::component(name.into()),
+                "{name} must be a plain filename before a metadata lookup"
+            );
+        }
+        Ok(())
+    }
 }

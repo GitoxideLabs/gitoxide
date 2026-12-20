@@ -385,6 +385,50 @@ fn status_repairs_a_missing_root_listing_in_an_existing_untracked_cache() -> Tes
     Ok(())
 }
 
+#[cfg(all(target_os = "macos", feature = "parallel"))]
+#[test]
+fn prefetched_directories_repair_git_listings_with_tracked_and_ignored_files() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = writable_fixture()?;
+    let root = fixture.path();
+    gix_testtools::git(root, "config core.fsmonitor false")?;
+    prime_cache(root)?;
+    // Git compares whole seconds by default. Change two cached parents together.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    std::fs::write(root.join("mixed/new"), "new")?;
+    std::fs::write(root.join("stable/new.ignored"), "ignored")?;
+    std::os::unix::fs::symlink("../mixed", root.join("stable/link"))?;
+    let repo = gix::open_opts(
+        root,
+        gix::open::Options::isolated().config_overrides(["core.fsCache=true"]),
+    )?;
+    let expected = git_paths(root, &[], false)?;
+    let (paths, mut outcome) = collect(
+        repo.status(gix::progress::Discard, Some(gix::parallel::ThreadPool::new(4, None)?))?
+            .into_index_worktree_iter(None)?,
+    )?;
+    assert_eq!(paths, expected, "the walk classifies all names from the filesystem");
+    outcome.write_changes().expect("repair both stale listings")?;
+    let index = repo.open_index()?;
+    let dirs = index.untracked().expect("writeback retained UNTR").directories();
+    for (name, new) in [("mixed", "new"), ("stable", "link")] {
+        let dir = dirs.iter().find(|dir| dir.name() == name).expect("cached directory");
+        assert_eq!(
+            dir.untracked_entries(),
+            [new, "visible"],
+            "save only untracked names in {name}"
+        );
+    }
+    assert_eq!(
+        git_paths(root, &[], true)?,
+        expected,
+        "Git accepts the repaired listings"
+    );
+    Ok(())
+}
+
 #[cfg(all(windows, feature = "parallel"))]
 #[test]
 fn large_cache_rechecks_only_directories_with_older_cached_timestamps() -> TestResult {
