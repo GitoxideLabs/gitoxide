@@ -69,6 +69,12 @@ doc $RUSTDOCFLAGS='-D warnings':
     # Default max already enables the lean/small dependency features.
     cargo doc --locked --workspace --no-deps
 
+# Run nightly `docs.rs` and `document-features` doc checks on all crates
+[group('Development')]
+[positional-arguments]
+doc-rs *args:
+    cargo run --profile qa --locked -p internal-tools --no-default-features --bin qa -- run --mode exhaustive --stage docs-rs "$@"
+
 # Run all unit tests
 [group('Tests')]
 unit-tests:

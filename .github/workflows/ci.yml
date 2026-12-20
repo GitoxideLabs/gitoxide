@@ -127,9 +127,9 @@ jobs:
         with:
           tool: just@${{ matrix.just_version }} # zizmor: ignore[unpinned-tools] Exact version in Cargo.toml's workspace.metadata.qa.tool-versions.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: matrix.freebsd_release == ''
+        if: matrix.freebsd_release == '' && matrix.cache != ''
         with:
-          shared-key: ${{ matrix.cache || matrix.id }}
+          shared-key: ${{ matrix.cache }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install the selected Rust tools
         if: join(matrix.tools, ',') != ''

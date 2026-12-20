@@ -328,6 +328,10 @@ pub fn tasks(metadata: &Value, selection: &Value, platform: &str) -> Result<Vec<
     if !docs.is_empty() {
         out.push(Task::new("docs", "docs", &["docs"], docs));
     }
+    let docs_rs = core("docs-rs")?;
+    if !docs_rs.is_empty() {
+        out.push(Task::new("docs-rs", "docs-rs", &["docs", "docs-rs"], docs_rs));
+    }
     if os != "windows" {
         let journey = core("journey")?;
         if !journey.is_empty() {
@@ -435,7 +439,7 @@ pub fn tasks(metadata: &Value, selection: &Value, platform: &str) -> Result<Vec<
     Ok(out)
 }
 
-pub const STAGES: [&str; 19] = [
+pub const STAGES: [&str; 20] = [
     "all",
     "self-test",
     "policy",
@@ -447,6 +451,7 @@ pub const STAGES: [&str; 19] = [
     "tests",
     "default-tests",
     "docs",
+    "docs-rs",
     "doctests",
     "journey",
     "api",
@@ -518,8 +523,14 @@ fn job(metadata: &Value, platform: &str, group: &str, tasks: &[Task]) -> Result<
         requirements.merge(task.requirements.clone());
     }
     let requirements = requirements.json(metadata)?;
+    // Floating nightly doc artifacts either go stale on the next rollover or churn the 10 GiB cache budget.
+    let cache = if group == "docs-rs" {
+        String::new()
+    } else {
+        format!("ci-{group}-{platform}")
+    };
     let mut row = json!({"id": format!("{group}@{platform}"), "platform": platform, "runner": runner, "container": container,
-        "host": host, "runner_architecture": architecture, "cache": format!("ci-{group}-{platform}"),
+        "host": host, "runner_architecture": architecture, "cache": cache,
         "freebsd_release": if platform == "freebsd-x86_64" { "15.1" } else { "" },
         "blocking": tasks.iter().any(|task| task.blocking), "tasks": tasks.iter().map(|task| task.id).collect::<Vec<_>>()});
     row.as_object_mut()
@@ -650,7 +661,7 @@ pub fn execute(
             )
         } else if task.uses_test_variants() {
             super::native_tests::variants(root, task.commands, dry_run, &mut snapshots, log.as_ref(), coverage)
-        } else if task.id == "feature-builds" {
+        } else if matches!(task.id, "feature-builds" | "docs-rs") {
             run::each_case(task.commands, log.as_ref(), |command| {
                 run::execute(root, vec![command], dry_run, log.as_ref())
             })
@@ -1268,6 +1279,58 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn docs_rs_job_runs_nightly_on_linux_and_retains_requirements() -> gix_error::TestResult {
+        let mut metadata = metadata();
+        metadata["packages"][0]["features"] = json!({"document-features": []});
+        metadata["packages"][0]["metadata"]["docs"] = json!({"rs": {"all-features": true}});
+        metadata["packages"][0]["metadata"]["qa"]["docs-requires"] = json!(["xz"]);
+
+        let selection = json!({"mode": "fast", "packages": ["gix-path"]});
+        let linux_tasks = tasks(&metadata, &selection, "linux-x86_64")?;
+        let docs_stage = select(linux_tasks.clone(), &["docs".into()])?;
+        assert!(
+            docs_stage.iter().any(|task| task.id == "docs") && docs_stage.iter().any(|task| task.id == "docs-rs"),
+            "the docs stage runs both stable docs and nightly docs-rs checks"
+        );
+        let docs_rs_stage = select(linux_tasks, &["docs-rs".into()])?;
+        assert_eq!(
+            docs_rs_stage.iter().map(|task| task.id).collect::<Vec<_>>(),
+            ["docs-rs"],
+            "docs-rs can also be selected independently"
+        );
+
+        let plan = plan(&metadata, &selection, "linux-x86_64", true, Scheduled::All)?;
+        let jobs: Vec<_> = plan["jobs"]
+            .as_array()
+            .expect("plan jobs")
+            .iter()
+            .filter(|job| job["tasks"].as_array().expect("job tasks").contains(&json!("docs-rs")))
+            .collect();
+        assert_eq!(jobs.len(), 1, "docs-rs has one dedicated CI job");
+        assert_eq!(
+            jobs[0]["id"], "docs-rs@linux-x86_64",
+            "docs-rs is scheduled on the Linux x86-64 CI runner"
+        );
+        assert_eq!(jobs[0]["cache"], "", "floating nightly docs skip rust-cache");
+        assert_eq!(jobs[0]["blocking"], true, "docs-rs failures must block CI");
+        assert_eq!(
+            jobs[0]["rust_toolchains"],
+            json!(["nightly"]),
+            "the docs-rs CI job provisions the nightly toolchain"
+        );
+        assert_eq!(jobs[0]["xz"], true, "docs-requires flows to CI provisioning");
+
+        let unrelated = json!({"mode": "fast", "packages": ["gitoxide"]});
+        assert!(
+            !tasks(&metadata, &unrelated, "linux-x86_64")?
+                .iter()
+                .any(|task| task.id == "docs-rs"),
+            "fast mode skips docs-rs when no selected package declares it"
+        );
         Ok(())
     }
 }

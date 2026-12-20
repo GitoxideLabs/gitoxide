@@ -50,6 +50,7 @@ const STAGES: &[&str] = &[
     "isolated-tests",
     "feature-checks",
     "docs",
+    "docs-rs",
     "journey",
     "api",
     "auditable",
@@ -196,6 +197,13 @@ pub fn commands(metadata: &Value, selection: &Value, stages: &[String]) -> Resul
                 command.env.insert("RUSTDOCFLAGS".into(), "-D warnings".into());
                 out.push(command);
             }
+            "docs-rs" => {
+                for name in &selected {
+                    if let Some(command) = docs_rs_command(by_name[name])? {
+                        out.push(command);
+                    }
+                }
+            }
             "journey"
                 if exhaustive
                     && selected
@@ -235,53 +243,195 @@ pub fn commands(metadata: &Value, selection: &Value, stages: &[String]) -> Resul
 
 fn validate_settings(package: &Value) -> Result<()> {
     let settings = &package["metadata"]["qa"];
-    if settings.is_null() {
-        return Ok(());
-    }
-    let settings = settings
-        .as_object()
-        .ok_or_raise(|| message!("{}: metadata.qa must be a table", package["name"]))?;
-    for key in settings.keys() {
-        if ![
-            "tests",
-            "doctests",
-            "checks",
-            "each-feature",
-            "extra-inputs",
-            "extra-platforms",
-            "isolated",
-            "without-git",
-            "journey",
-            "auditable",
-            "msrv",
-            "wasm",
-            "api-checker",
-            "api-toolchain",
-            "downstream",
-        ]
-        .contains(&key.as_str())
-        {
-            bail!("{}: unknown QA setting {key}", package["name"]);
-        }
-    }
-    for key in ["isolated", "without-git", "journey", "auditable", "api-checker"] {
-        flag(package, key)?;
-    }
-    if let Some(platforms) = settings.get("extra-platforms") {
-        for platform in strings(platforms, "QA extra-platforms")? {
-            if platform != "freebsd-x86_64" {
-                bail!("{}: unsupported QA extra platform {platform}", package["name"]);
+    if !settings.is_null() {
+        let settings = settings
+            .as_object()
+            .ok_or_raise(|| message!("{}: metadata.qa must be a table", package["name"]))?;
+        for key in settings.keys() {
+            if ![
+                "tests",
+                "doctests",
+                "checks",
+                "each-feature",
+                "extra-inputs",
+                "extra-platforms",
+                "docs-requires",
+                "isolated",
+                "without-git",
+                "journey",
+                "auditable",
+                "msrv",
+                "wasm",
+                "api-checker",
+                "api-toolchain",
+                "downstream",
+            ]
+            .contains(&key.as_str())
+            {
+                bail!("{}: unknown QA setting {key}", package["name"]);
             }
         }
+        for key in ["isolated", "without-git", "journey", "auditable", "api-checker"] {
+            flag(package, key)?;
+        }
+        if let Some(requires) = settings.get("docs-requires") {
+            strings(requires, "QA docs-requires")?;
+        }
+        if let Some(platforms) = settings.get("extra-platforms") {
+            for platform in strings(platforms, "QA extra-platforms")? {
+                if platform != "freebsd-x86_64" {
+                    bail!("{}: unsupported QA extra platform {platform}", package["name"]);
+                }
+            }
+        }
+        if flag(package, "isolated")?
+            && settings
+                .get("tests")
+                .is_some_and(|tests| tests.as_array().is_some_and(Vec::is_empty))
+        {
+            bail!("{}: isolated QA tests cannot be an empty array", package["name"]);
+        }
     }
-    if flag(package, "isolated")?
-        && settings
-            .get("tests")
-            .is_some_and(|tests| tests.as_array().is_some_and(Vec::is_empty))
-    {
-        bail!("{}: isolated QA tests cannot be an empty array", package["name"]);
-    }
+    docs_rs_command(package)?;
     Ok(())
+}
+
+fn docs_rs_command(package: &Value) -> Result<Option<Command>> {
+    let name = package["name"]
+        .as_str()
+        .ok_or_raise(|| message("Cargo package names must be strings"))?;
+    let docs = &package["metadata"]["docs"];
+    if !docs.is_null() && !docs.is_object() {
+        bail!("{name}: metadata.docs must be a table");
+    }
+    let docs_rs = &docs["rs"];
+    let mut all_features = false;
+    let mut no_default_features = false;
+    let mut features = Vec::new();
+    let mut rustdoc_args = Vec::new();
+    let mut rustc_args = Vec::new();
+    let mut cargo_args = Vec::new();
+    if !docs_rs.is_null() {
+        let table = docs_rs
+            .as_object()
+            .ok_or_raise(|| message!("{name}: metadata.docs.rs must be a table"))?;
+        for key in table.keys() {
+            if ![
+                "all-features",
+                "no-default-features",
+                "features",
+                "rustdoc-args",
+                "rustc-args",
+                "cargo-args",
+                "targets",
+                "additional-targets",
+                "default-target",
+            ]
+            .contains(&key.as_str())
+            {
+                bail!("{name}: unknown metadata.docs.rs setting {key}");
+            }
+        }
+        let bool_field = |key: &str| match table.get(key) {
+            None => Ok(false),
+            Some(value) => value
+                .as_bool()
+                .ok_or_raise(|| message!("{name}: metadata.docs.rs.{key} must be a boolean")),
+        };
+        let tokens = |key: &str| -> Result<Vec<&str>> {
+            match table.get(key) {
+                None => Ok(Vec::new()),
+                Some(value) => {
+                    let args = strings(value, &format!("{name}: metadata.docs.rs.{key}"))?;
+                    if args
+                        .iter()
+                        .any(|arg| arg.is_empty() || arg.chars().any(char::is_whitespace))
+                    {
+                        bail!("{name}: metadata.docs.rs.{key} entries must be non-empty without whitespace");
+                    }
+                    Ok(args)
+                }
+            }
+        };
+        all_features = bool_field("all-features")?;
+        no_default_features = bool_field("no-default-features")?;
+        if let Some(value) = table.get("features") {
+            features = strings(value, &format!("{name}: metadata.docs.rs.features"))?;
+        }
+        rustdoc_args = tokens("rustdoc-args")?;
+        rustc_args = tokens("rustc-args")?;
+        if let Some(value) = table.get("cargo-args") {
+            cargo_args = strings(value, &format!("{name}: metadata.docs.rs.cargo-args"))?;
+            if cargo_args.iter().any(|arg| {
+                matches!(*arg, "--features" | "--all-features" | "--no-default-features")
+                    || arg.starts_with("-F")
+                    || arg.starts_with("--features=")
+            }) {
+                bail!(
+                    "{name}: metadata.docs.rs.cargo-args cannot select features; declare them in metadata.docs.rs instead"
+                );
+            }
+        }
+        // Validate target declarations without cross-compiling; docs-rs builds for the host target.
+        for key in ["targets", "additional-targets"] {
+            tokens(key)?;
+        }
+        if let Some(value) = table.get("default-target") {
+            value
+                .as_str()
+                .filter(|target| {
+                    !target.is_empty() && !target.contains('\0') && !target.chars().any(char::is_whitespace)
+                })
+                .ok_or_raise(|| {
+                    message!("{name}: metadata.docs.rs.default-target must be a non-empty string without whitespace")
+                })?;
+        }
+    }
+    let has_document_features = package["features"]
+        .as_object()
+        .is_some_and(|features| features.contains_key("document-features"));
+    if !has_target(package, "doc") || (docs_rs.is_null() && !has_document_features) {
+        return Ok(None);
+    }
+    if has_document_features && (docs_rs.is_null() || (!all_features && !features.contains(&"document-features"))) {
+        bail!("{name}: metadata.docs.rs must enable document-features when the crate declares it");
+    }
+    if package["metadata"]["cargo-machete"]["ignored"]
+        .as_array()
+        .is_some_and(|ignored| ignored.iter().any(|entry| entry == "document-features"))
+    {
+        bail!(
+            "{name}: do not ignore document-features in metadata.cargo-machete.ignored; invoke document_features!() instead"
+        );
+    }
+    let mut command = cargo(&["doc", "--locked", "--no-deps"], &[name], false);
+    if no_default_features {
+        command.args.push("--no-default-features".into());
+    }
+    if all_features {
+        command.args.push("--all-features".into());
+    }
+    if !features.is_empty() {
+        command.args.extend(["--features".into(), features.join(",")]);
+    }
+    command.args.extend(cargo_args.into_iter().map(String::from));
+    let mut flags = vec!["-D", "warnings"];
+    if !rustdoc_args.windows(2).any(|pair| pair == ["--cfg", "docsrs"]) && !rustdoc_args.contains(&"--cfg=docsrs") {
+        flags.extend(["--cfg", "docsrs"]);
+    }
+    flags.extend(rustdoc_args);
+    command.env.insert("DOCS_RS".into(), "1".into());
+    command.env.insert("RUSTDOCFLAGS".into(), flags.join(" "));
+    if !rustc_args.is_empty() {
+        command.env.insert("RUSTFLAGS".into(), rustc_args.join(" "));
+    }
+    command.env.insert("RUSTUP_TOOLCHAIN".into(), "nightly".into());
+    if let Some(requires) = package["metadata"]["qa"].get("docs-requires") {
+        command
+            .requires
+            .extend(strings(requires, "QA docs-requires")?.into_iter().map(String::from));
+    }
+    Ok(Some(command))
 }
 
 pub(super) fn flag(package: &Value, name: &str) -> Result<bool> {
@@ -850,6 +1000,171 @@ mod tests {
             commands(&invalid, &plan("fast", &["a"]), &["variants".into()]).is_err(),
             "environment values must be strings"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn docs_rs_builds_nightly_commands_from_metadata_and_document_features() -> gix_error::TestResult {
+        let metadata = json!({"packages": [
+            {
+                "name": "all",
+                "targets": [{"kind": ["lib"], "doc": true}],
+                "features": {"document-features": [], "extra": []},
+                "metadata": {
+                    "docs": {"rs": {"all-features": true, "features": ["document-features"], "targets": []}},
+                    "qa": {"docs-requires": ["xz"]}
+                }
+            },
+            {
+                "name": "explicit",
+                "targets": [{"kind": ["lib"], "doc": true}],
+                "features": {"document-features": [], "sha1": []},
+                "metadata": {"docs": {"rs": {
+                    "no-default-features": true,
+                    "features": ["sha1", "document-features"],
+                    "rustdoc-args": ["--cfg", "docsrs", "--cfg", "custom_unstable"],
+                    "rustc-args": ["--cfg", "custom_rustc"],
+                    "cargo-args": ["-Zunstable-options"],
+                    "targets": ["x86_64-unknown-linux-gnu"],
+                    "additional-targets": ["wasm32-unknown-unknown"],
+                    "default-target": "x86_64-unknown-linux-gnu"
+                }}}
+            },
+            {
+                "name": "no-doc-target",
+                "targets": [{"kind": ["bin"], "doc": false}],
+                "features": {"document-features": []},
+                "metadata": {}
+            },
+            {
+                "name": "plain",
+                "targets": [{"kind": ["lib"], "doc": true}],
+                "features": {},
+                "metadata": {}
+            }
+        ]});
+        let commands = commands(&metadata, &plan("exhaustive", &[]), &["docs-rs".into()])?;
+        assert_eq!(
+            commands.len(),
+            2,
+            "doc-able crates with docs.rs metadata receive commands"
+        );
+
+        assert_eq!(
+            commands[0].args,
+            [
+                "doc",
+                "--locked",
+                "--no-deps",
+                "-p",
+                "all",
+                "--all-features",
+                "--features",
+                "document-features"
+            ],
+            "explicit features are preserved alongside --all-features just as docs.rs passes them"
+        );
+        assert_eq!(
+            commands[0].env["DOCS_RS"], "1",
+            "docs-rs builds expose DOCS_RS=1 just like the docs.rs build environment"
+        );
+        assert_eq!(
+            commands[0].env["RUSTUP_TOOLCHAIN"], "nightly",
+            "docs-rs builds use nightly so feature(doc_cfg) and document-features work"
+        );
+        assert_eq!(
+            commands[0].env["RUSTDOCFLAGS"], "-D warnings --cfg docsrs",
+            "rustdoc denies warnings and enables cfg(docsrs) by default"
+        );
+        assert!(
+            !commands[0].env.contains_key("RUSTFLAGS"),
+            "RUSTFLAGS is omitted when metadata.docs.rs sets no rustc-args"
+        );
+        assert_eq!(
+            commands[0].requires,
+            ["xz"],
+            "qa.docs-requires entries are attached to the generated docs-rs command"
+        );
+
+        assert_eq!(
+            commands[1].args,
+            [
+                "doc",
+                "--locked",
+                "--no-deps",
+                "-p",
+                "explicit",
+                "--no-default-features",
+                "--features",
+                "sha1,document-features",
+                "-Zunstable-options"
+            ],
+            "no-default-features, explicit features, and cargo-args are forwarded to cargo doc"
+        );
+        assert_eq!(
+            commands[1].env["RUSTDOCFLAGS"], "-D warnings --cfg docsrs --cfg custom_unstable",
+            "existing --cfg docsrs is preserved without duplication"
+        );
+        assert_eq!(
+            commands[1].env["RUSTFLAGS"], "--cfg custom_rustc",
+            "metadata.docs.rs.rustc-args is forwarded through RUSTFLAGS"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_docs_rs_metadata_fails_in_the_planner() -> gix_error::TestResult {
+        for package in [
+            json!({"name": "bad-docs", "targets": [{"kind": ["lib"], "doc": true}], "metadata": {"docs": true}}),
+            json!({"name": "bad-rs", "targets": [{"kind": ["lib"], "doc": true}], "metadata": {"docs": {"rs": []}}}),
+            json!({"name": "bad-key", "targets": [{"kind": ["lib"], "doc": true}], "metadata": {"docs": {"rs": {"all_features": true}}}}),
+            json!({"name": "bad-all", "targets": [{"kind": ["lib"], "doc": true}], "metadata": {"docs": {"rs": {"all-features": "yes"}}}}),
+            json!({"name": "bad-features", "targets": [{"kind": ["lib"], "doc": true}], "metadata": {"docs": {"rs": {"features": "sha1"}}}}),
+            json!({"name": "bad-rustdoc-arg", "targets": [{"kind": ["lib"], "doc": true}], "metadata": {"docs": {"rs": {"rustdoc-args": ["--cfg docsrs"]}}}}),
+            json!({"name": "bad-rustc-arg", "targets": [{"kind": ["lib"], "doc": true}], "metadata": {"docs": {"rs": {"rustc-args": ["--cfg foo"]}}}}),
+            json!({"name": "bad-cargo-args", "targets": [{"kind": ["lib"], "doc": true}], "metadata": {"docs": {"rs": {"cargo-args": "-Zfoo"}}}}),
+            json!({"name": "bad-cargo-arg-features", "targets": [{"kind": ["lib"], "doc": true}], "metadata": {"docs": {"rs": {"cargo-args": ["--no-default-features"]}}}}),
+            json!({"name": "bad-targets", "targets": [{"kind": ["lib"], "doc": true}], "metadata": {"docs": {"rs": {"targets": "x86_64-unknown-linux-gnu"}}}}),
+            json!({"name": "empty-target", "targets": [{"kind": ["lib"], "doc": true}], "metadata": {"docs": {"rs": {"targets": [""]}}}}),
+            json!({"name": "bad-additional-targets", "targets": [{"kind": ["lib"], "doc": true}], "metadata": {"docs": {"rs": {"additional-targets": "wasm32-unknown-unknown"}}}}),
+            json!({"name": "whitespace-additional-target", "targets": [{"kind": ["lib"], "doc": true}], "metadata": {"docs": {"rs": {"additional-targets": ["not a target"]}}}}),
+            json!({"name": "bad-default-target", "targets": [{"kind": ["lib"], "doc": true}], "metadata": {"docs": {"rs": {"default-target": ""}}}}),
+            json!({"name": "whitespace-default-target", "targets": [{"kind": ["lib"], "doc": true}], "metadata": {"docs": {"rs": {"default-target": "not a target"}}}}),
+            json!({"name": "bad-requires", "targets": [{"kind": ["lib"], "doc": true}], "metadata": {"qa": {"docs-requires": "xz"}}}),
+            json!({
+                "name": "missing-metadata-df",
+                "targets": [{"kind": ["lib"], "doc": true}],
+                "features": {"document-features": []},
+                "metadata": {}
+            }),
+            json!({
+                "name": "omits-df",
+                "targets": [{"kind": ["lib"], "doc": true}],
+                "features": {"document-features": [], "sha1": []},
+                "metadata": {"docs": {"rs": {"features": ["sha1"]}}}
+            }),
+            json!({
+                "name": "disables-default-df",
+                "targets": [{"kind": ["lib"], "doc": true}],
+                "features": {"default": ["document-features"], "document-features": []},
+                "metadata": {"docs": {"rs": {"no-default-features": true}}}
+            }),
+            json!({
+                "name": "ignores-df",
+                "targets": [{"kind": ["lib"], "doc": true}],
+                "features": {"document-features": []},
+                "metadata": {
+                    "docs": {"rs": {"all-features": true}},
+                    "cargo-machete": {"ignored": ["document-features"]}
+                }
+            }),
+        ] {
+            let metadata = json!({"packages": [package]});
+            assert!(
+                commands(&metadata, &plan("fast", &[]), &[]).is_err(),
+                "invalid docs.rs metadata must fail even on an empty selection: {metadata}"
+            );
+        }
         Ok(())
     }
 }
