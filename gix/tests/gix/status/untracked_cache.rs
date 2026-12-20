@@ -230,7 +230,7 @@ fn complete_cache_fixture(
             std::fs::create_dir(&dir)?;
             std::fs::write(dir.join("tracked"), "")?;
         }
-        if cfg!(windows) {
+        if cfg!(any(windows, target_os = "macos")) {
             // Enough cached directories to split validation across workers,
             // with most of the work below one top-level directory.
             for n in 0..1024 {
@@ -262,7 +262,7 @@ fn fresh_cache_with_only_root_untracked_files_skips_tracked_subdirectories() -> 
     if gix_testtools::run_in_isolated_process()? {
         return Ok(());
     }
-    let root = complete_cache_fixture(308, |_| Ok(()))?;
+    let root = complete_cache_fixture(318, |_| Ok(()))?;
     let repo = gix::open_opts(&root, gix::open::Options::isolated())?;
     for thread_limit in [1, 4] {
         let (paths, outcome) = collect(
@@ -526,15 +526,15 @@ fn large_unmonitored_cache_checks_non_ascii_tracked_spellings() -> TestResult {
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn large_cache_revalidates_directories_and_ignore_rules_after_tracked_checks() -> TestResult {
     if gix_testtools::run_in_isolated_process()? {
         return Ok(());
     }
     for (version, changed, contents) in [
-        (309, "two/nested/new", "new"),
-        (310, "two/nested/.gitignore", "something-else\n"),
+        (319, "two/nested/new", "new"),
+        (320, "two/nested/.gitignore", "something-else\n"),
     ] {
         let root = complete_cache_fixture(version, |root| {
             // Status can compare whole seconds. Editing an existing `.gitignore` leaves
@@ -554,7 +554,10 @@ fn large_cache_revalidates_directories_and_ignore_rules_after_tracked_checks() -
             std::fs::write(root.join(".git/expected-status"), baseline.stdout)?;
             Ok(())
         })?;
-        let repo = gix::open_opts(&root, gix::open::Options::isolated())?;
+        let repo = gix::open_opts(
+            &root,
+            gix::open::Options::isolated().config_overrides(["core.fscache=true"]),
+        )?;
         let index = repo.index()?;
         assert!(
             index.untracked().is_some_and(|cache| cache.directories().len() >= 1024),

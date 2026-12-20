@@ -53,6 +53,7 @@ pub struct SymlinkCheck {
     /// Supports querying additional information, like the stack root.
     pub inner: gix_fs::Stack,
     junctions: gix_fs::symlink::Junctions,
+    directory_stats: Option<Vec<(bstr::BString, gix_index::entry::Stat)>>,
 }
 
 mod stack;

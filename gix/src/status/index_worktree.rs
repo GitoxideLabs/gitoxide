@@ -167,7 +167,8 @@ impl Repository {
         let fscache = config::tree::Core::FS_CACHE
             .enrich_error(self.config.resolved.boolean(config::tree::Core::FS_CACHE))
             .with_lenient_default(self.config.lenient_config)?
-            // if unset, default to enabled on Windows. Good for missing Git installations that would turn it on by installation config
+            // Git for Windows enables this at installation. On macOS keep it opt-in,
+            // as collecting directory stats delays a walk if ignore rules changed.
             .unwrap_or(cfg!(windows));
         let accelerate_lookup = fs_caps.ignore_case.then(|| index.prepare_icase_backing());
         let mut fsmonitor = super::fsmonitor::refresh(
@@ -183,10 +184,10 @@ impl Repository {
         }
         let has_pathspec = pathspec.search.patterns().len() != 0;
         #[cfg(feature = "parallel")]
-        let reuse_tracked_directory_stats = cfg!(windows)
+        let reuse_tracked_directory_stats = cfg!(any(windows, target_os = "macos"))
             && fscache
             && fsmonitor.is_none()
-            && accelerate_lookup.is_some()
+            && (cfg!(target_os = "macos") || accelerate_lookup.is_some())
             && super::fsmonitor::untracked::can_reuse_tracked_directory_stats(index, &options, has_pathspec)
             && self.config.resolved.boolean_filter(
                 config::tree::gitoxide::Core::DISABLE_UNTRACKED_CACHE,

@@ -72,12 +72,12 @@ pub(in crate::status) fn can_reuse_tracked_directory_stats(
     let Some(dirwalk) = options.dirwalk_options.map(gix_dir::walk::Options::from) else {
         return false;
     };
-    dirwalk.ignore_case
-        && !dirwalk.classify_untracked_bare_repositories
+    !dirwalk.classify_untracked_bare_repositories
         && index.untracked().is_some_and(|cache| {
             cache.directories().len() >= MIN_DIRS_FOR_PARALLEL_VALIDATION
                 && git_dir_flags(index, dirwalk, has_pathspec) == Some(cache.dir_flags())
-                && has_only_root_untracked_files(cache.directories())
+                && (cfg!(target_os = "macos")
+                    || (dirwalk.ignore_case && has_only_root_untracked_files(cache.directories())))
                 && supported_names(index, cache, dirwalk.precompose_unicode)
         })
 }
@@ -339,6 +339,7 @@ fn listing<'index>(
     } else {
         None
     };
+    let mut _reused = 0usize;
     let mut deferred_spelling_checks = Vec::new();
     let mut parents = Vec::new();
     let mut pending = vec![(0, BString::default())];
@@ -359,6 +360,7 @@ fn listing<'index>(
             true
         } else if let Some(options) = stat_options {
             let actual = if let Some(stat) = directory_stats.and_then(|stats| stats.get(path.as_bstr())) {
+                _reused += 1;
                 Some(stat)
             } else {
                 let live;
@@ -439,6 +441,9 @@ fn listing<'index>(
                 ..Default::default()
             },
         );
+    }
+    if directory_stats.is_some() {
+        gix_trace::debug!(reused = _reused, "reused tracked directory stats");
     }
     if only_root_files && out.directories.len() == dirs.len() && covers_index_directories(&out, index, &root) {
         // Status cannot collapse the worktree root. Once the whole cache is validated,
