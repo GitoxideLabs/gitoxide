@@ -1,5 +1,12 @@
-use crate::{remote, util::restricted};
+use std::path::Path;
+
+use gix::{
+    clone::destination_from_url,
+    create::Kind::{Bare, WithWorktree},
+};
 use gix_testtools::TestResult;
+
+use crate::{remote, util::restricted};
 
 #[cfg(all(feature = "worktree-mutation", feature = "blocking-network-client"))]
 mod blocking_io {
@@ -1964,23 +1971,114 @@ fn clone_into_empty_directory_and_early_drop() -> TestResult {
 }
 
 #[test]
-fn clone_with_worktree_rejects_dot_git_destination_names() -> TestResult {
+fn clone_destination_from_url() -> TestResult {
+    for (source, kind, expected) in [
+        ("https://example.com/org/repo.git/", WithWorktree, "repo"),
+        ("https://example.com/org/repo/.git/", WithWorktree, "repo"),
+        ("https://example.com/org/repo/.git", Bare, "repo.git"),
+        ("https://example.com/org/repo", Bare, "repo.git"),
+        ("https://example.com/org/repo.git", Bare, "repo.git"),
+        ("https://example.com/.git.git", Bare, ".git.git"),
+        ("https://example.com/org/my%20repo.git", WithWorktree, "my%20repo"),
+        ("file:///tmp/myrepo/.git", WithWorktree, "myrepo"),
+        ("git@example.com:team/repo/.git", WithWorktree, "repo"),
+        ("git@example.com:team/123", WithWorktree, "123"),
+        ("ssh://git@example.com/org/name:2222.git", WithWorktree, "2222"),
+        ("ssh://git@example.com/org/ two\t names .git", Bare, "two names .git"),
+        ("ssh://git@example.com/org/repo.bundle", WithWorktree, "repo.bundle"),
+    ] {
+        assert_eq!(
+            destination_from_url(source, kind)?,
+            Path::new(expected),
+            "{source:?} ({kind:?}) has the same default destination as Git"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn clone_destination_from_url_preserves_http_suffixes() -> TestResult {
+    for (source, expected) in [
+        (
+            "https://example.com/org/repo.git?ref=main#topic",
+            "repo.git?ref=main#topic",
+        ),
+        ("https://example.com/repo?ref=main", "repo?ref=main"),
+    ] {
+        let destination = destination_from_url(source, WithWorktree);
+        if cfg!(windows) {
+            assert!(
+                destination
+                    .expect_err("the original spelling contains a character Windows forbids")
+                    .is_validation(),
+                "{source}: an unusable inferred name must report a validation error"
+            );
+        } else {
+            assert_eq!(
+                destination?,
+                Path::new(expected),
+                "{source}: the HTTP query and fragment are retained in the default destination as in Git"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn clone_from_a_host_only_url_requires_an_explicit_destination() -> TestResult {
+    let source = "https://example.com:443";
+    for kind in [WithWorktree, Bare] {
+        let err = destination_from_url(source, kind).expect_err("the host is not a repository name");
+        assert!(err.is_validation(), "{kind:?}: {err:#}");
+    }
+    Ok(())
+}
+
+#[test]
+fn clone_destination_from_url_rejects_empty_and_unsafe_names() {
+    for (source, kind) in [
+        ("https://example.com/.git", WithWorktree),
+        ("https://user@example.com?ref=main#topic", WithWorktree),
+        ("https://example.com#topic", Bare),
+        ("git@example.com:123", WithWorktree),
+        ("file:///.git", WithWorktree),
+        ("file:///.git", Bare),
+        ("https://example.com/org/.git.git", WithWorktree),
+        ("https://example.com/org/.GIT.git", WithWorktree),
+        ("https://example.com/org/git~1.git", WithWorktree),
+        ("https://example.com/org/.git..git", WithWorktree),
+        ("https://example.com/org/.\u{200c}git.git", WithWorktree),
+        ("..", WithWorktree),
+    ] {
+        let result = destination_from_url(source, kind);
+        assert!(
+            matches!(&result, Err(err) if err.is_validation()),
+            "{source:?} ({kind:?}) should reject the inferred name, got {result:#?}"
+        );
+    }
+}
+
+#[test]
+fn clone_with_worktree_accepts_explicit_destination_names() -> TestResult {
     let tmp = gix_testtools::tempfile::TempDir::new()?;
-    let remote_repo = remote::repo("base");
-    let remote = gix::path::into_bstr(remote_repo.path())?;
-    for name in [".git", ".GIT", "git~1", ".git.", ".\u{200c}git"] {
+    for name in [
+        ".git",
+        #[cfg(unix)]
+        "release.",
+    ] {
         let destination = tmp.path().join(name);
-        let err = gix::clone::PrepareFetch::new(
-            remote.as_ref(),
+        let prepare = gix::clone::PrepareFetch::new(
+            "https://example.com/repo.git",
             &destination,
-            gix::create::Kind::WithWorktree,
+            WithWorktree,
             Default::default(),
             restricted(),
-        )
-        .map(drop)
-        .expect_err("worktree clones must not target a .git destination directory");
-        assert!(err.is_validation(), "{name}: expected validation error, got {err:#?}");
-        assert!(!destination.exists(), "{name}: destination must not be created");
+        )?;
+        assert!(
+            destination.join(".git").join("HEAD").is_file(),
+            "{name}: explicit destinations need not be valid inferred names"
+        );
+        drop(prepare);
     }
     Ok(())
 }

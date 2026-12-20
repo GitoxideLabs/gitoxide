@@ -1,4 +1,10 @@
-use gix_error::ResultExt;
+use std::path::PathBuf;
+
+use gix_error::{ResultExt, bail, validation};
+#[cfg(feature = "async-network-client")]
+use gix_transport::client::async_io::Transport;
+#[cfg(feature = "blocking-network-client")]
+use gix_transport::client::blocking_io::Transport;
 use gix_utils::AsBStr;
 
 use crate::{
@@ -7,14 +13,43 @@ use crate::{
     remote::{self, url::Location},
 };
 
-#[cfg(feature = "async-network-client")]
-use gix_transport::client::async_io::Transport;
-#[cfg(feature = "blocking-network-client")]
-use gix_transport::client::blocking_io::Transport;
-
 type ConfigureRemoteFn = Box<dyn FnMut(crate::Remote<'_>) -> Result<crate::Remote<'_>>>;
 #[cfg(any(feature = "async-network-client", feature = "blocking-network-client"))]
 type ConfigureConnectionFn = Box<dyn FnMut(&mut remote::Connection<'_, '_, '_, Box<dyn Transport + Send>>) -> Result>;
+
+/// Infer a single directory name for a clone from the original spelling of a URL or local repository path.
+///
+/// Use [`gix_url::Url::repository_basename()`], append `.git` for bare clones, then collapse whitespace and
+/// control characters. Empty or unsafe names are rejected.
+///
+/// # Deviation
+///
+/// Unlike Git, this never falls back to the host and rejects inferred names that alias `.git` on NTFS or HFS+.
+/// Specify a destination explicitly in these cases.
+pub fn destination_from_url(url: impl AsBStr, kind: crate::create::Kind) -> Result<PathBuf> {
+    let url = gix_url::parse(url)?;
+    let Some(name) = url.repository_basename() else {
+        bail!(validation(
+            "Could not infer a clone destination directory. Specify a destination explicitly"
+        ));
+    };
+
+    let mut name = name.to_vec();
+    if matches!(kind, crate::create::Kind::Bare) {
+        name.extend_from_slice(b".git");
+    }
+    let destination = crate::bstr::join(b" ", name.split(|&byte| byte <= b' ').filter(|part| !part.is_empty()));
+    gix_validate::path::component(
+        destination.as_bstr(),
+        None,
+        gix_validate::path::component::Options {
+            protect_windows: cfg!(windows),
+            ..Default::default()
+        },
+    )
+    .or_raise(|| validation("Refusing unsafe clone destination directory. Specify a destination explicitly"))?;
+    gix_path::from_bstring(destination)
+}
 
 /// A utility to collect configuration on how to fetch from a remote and initiate a fetch operation. It will delete the newly
 /// created repository on when dropped without successfully finishing a fetch.
@@ -134,13 +169,7 @@ impl PrepareFetch {
         let mut url = gix_url::parse(input)?;
         // Keep inherited repository paths from redirecting this clone into the caller's repository.
         let mut open_opts = open_opts.without_repository_environment_overrides();
-        if matches!(kind, crate::create::Kind::WithWorktree)
-            && let Some(name) = path.file_name()
-        {
-            let name = gix_path::os_str_into_bstr(name)?;
-            gix_validate::path::component(name, None, gix_validate::path::component::Options::default())
-                .or_raise(|| gix_error::validation("Refusing to create a working tree inside a .git directory"))?;
-        }
+
         if create_opts.destination_must_be_empty.is_none() {
             create_opts.destination_must_be_empty = Some(true);
         }
