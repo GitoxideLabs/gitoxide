@@ -3030,6 +3030,7 @@ dependencies = [
  "gix-hash",
  "gix-ignore",
  "gix-index",
+ "gix-lock",
  "gix-object",
  "gix-odb",
  "gix-path",

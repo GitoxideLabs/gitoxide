@@ -3,6 +3,8 @@ use gix_hash::ObjectId;
 #[cfg(feature = "add")]
 mod add;
 mod lock;
+#[cfg(feature = "relocate")]
+mod relocate;
 #[cfg(feature = "remove")]
 mod remove;
 mod sparse;
