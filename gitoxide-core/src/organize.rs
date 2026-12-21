@@ -2,6 +2,7 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     ffi::OsStr,
+    fs, io,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -10,7 +11,9 @@ use gix::{
     NestedProgress, Progress, Result,
     error::{ErrorExt, Exn, ResultExt, bail, message},
     objs::bstr::{BStr, ByteSlice},
+    path::{realpath, strip_verbatim_prefix_on_windows},
     progress,
+    worktree::relocate,
 };
 use parking_lot::Mutex;
 
@@ -134,60 +137,27 @@ pub fn find_git_repository_workdirs(
     })
 }
 
-fn find_origin_remote(repo: &Path, origin_url: Option<&BStr>) -> Result<Option<gix_url::Url>> {
-    if let Some(url) = origin_url {
-        return gix_url::Url::from_bytes(url).map(Some);
-    }
-    let non_bare = repo.join(".git").join("config");
-    let local = gix::config::Source::Local;
-    let config = gix::config::File::from_path_no_includes(non_bare.as_path().into(), local)
-        .or_else(|_| gix::config::File::from_path_no_includes(repo.join("config"), local))?;
-    config
-        .string("remote.origin.url")
-        .map(|url| gix_url::Url::from_bytes(url.as_ref()))
-        .transpose()
-}
-
 /// Confinement validation errors record `destination` (the resolved path) and `destination_root`
 /// (the canonicalized allowed root) as path metadata.
 fn handle(
     mode: Mode,
-    kind: gix::repository::Kind,
     git_workdir: &Path,
     canonicalized_destination: &Path,
     origin_url: Option<&BStr>,
     progress: &mut impl Progress,
 ) -> Result<()> {
-    // Skip linked worktrees - we only handle Common and Submodule kinds
-    if matches!(kind, gix::repository::Kind::LinkedWorkTree) {
-        return Ok(());
-    }
     fn to_relative(path: PathBuf) -> PathBuf {
         path.components()
             .skip_while(|c| c == &std::path::Component::RootDir)
             .collect()
     }
 
-    fn find_parent_repo(mut git_workdir: &Path) -> Option<PathBuf> {
-        while let Some(parent) = git_workdir.parent() {
-            let has_contained_git_folder_or_file = std::fs::read_dir(parent).ok()?.any(|e| {
-                e.ok()
-                    .and_then(|e| {
-                        e.file_name()
-                            .to_str()
-                            .map(|name| name == ".git" && e.path() != git_workdir)
-                    })
-                    .unwrap_or(false)
-            });
-            if has_contained_git_folder_or_file {
-                return Some(parent.to_owned());
-            }
-            git_workdir = parent;
-        }
-        None
-    }
-
-    if let Some(parent_repo_path) = find_parent_repo(git_workdir) {
+    let source = realpath(git_workdir)?;
+    let source = strip_verbatim_prefix_on_windows(&source);
+    if let Some(parent_repo_path) = source.ancestors().skip(1).find(|parent| {
+        let gitfile = parent.join(".git");
+        gitfile != source && gitfile.symlink_metadata().is_ok()
+    }) {
         progress.fail(format!(
             "Skipping repository at \"{}\" as it is nested within repository \"{}\"",
             git_workdir.display(),
@@ -196,18 +166,27 @@ fn handle(
         return Ok(());
     }
 
-    let url = match find_origin_remote(git_workdir, origin_url)
-        .or_raise(|| message("Failed to read repository origin URL"))?
-    {
-        None => {
-            progress.info(format!(
-                "Skipping repository {:?} without 'origin' remote",
-                git_workdir.display()
-            ));
-            return Ok(());
-        }
-        Some(url) => url,
+    let dot_git = source.join(".git");
+    let common_dir = match fs::symlink_metadata(&dot_git) {
+        Ok(meta) if meta.is_dir() => dot_git,
+        Ok(_) => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => source.to_owned(),
+        Err(err) => return Err(err.and_raise(message("Failed to inspect Git directory").with("path", dot_git))),
     };
+
+    let config = gix::config::File::from_path_no_includes(common_dir.join("config"), gix::config::Source::Local)
+        .or_raise(|| message("Failed to read repository configuration"))?;
+    let Some(origin) = origin_url
+        .map(Cow::Borrowed)
+        .or_else(|| config.string("remote.origin.url").map(Cow::Owned))
+    else {
+        progress.info(format!(
+            "Skipping repository {:?} without 'origin' remote",
+            git_workdir.display()
+        ));
+        return Ok(());
+    };
+    let url = gix_url::Url::from_bytes(origin.as_ref()).or_raise(|| message("Failed to read repository origin URL"))?;
     if url.path.is_empty() {
         progress.info(format!(
             "Skipping repository at \"{}\" whose remote does not have a path: {}",
@@ -217,56 +196,60 @@ fn handle(
         return Ok(());
     }
 
-    let destination = canonicalized_destination
-        .join(match url.host() {
-            Some(h) => h,
-            None => return Ok(()),
-        })
-        .join(to_relative({
-            let mut path = gix_url::expand_path(None, url.path.as_bstr())
-                .or_raise(|| message("Failed to expand repository origin URL path"))?;
-            match kind {
-                gix::repository::Kind::Submodule => {
-                    unreachable!("BUG: We should not try to relocate submodules and not find them the first place")
-                }
-                gix::repository::Kind::LinkedWorkTree => {
-                    unreachable!("BUG: LinkedWorkTree should have been skipped earlier")
-                }
-                gix::repository::Kind::Common => {
-                    // For Common kind, check if it's bare
-                    let git_dir = if git_workdir.join(".git").is_dir() {
-                        git_workdir.join(".git")
-                    } else {
-                        git_workdir.to_owned()
-                    };
-                    if !gix::discover::is_bare(&git_dir) {
-                        // Non-bare repository - strip .git extension if present
-                        if path.extension().is_some_and(|ext| ext == "git") {
-                            path.set_extension("");
-                        }
-                    }
-                    path
-                }
-            }
-        }));
+    let is_bare = gix::discover::is_bare(&common_dir);
+    let destination_for_url = |url: &gix_url::Url| -> Result<Option<PathBuf>> {
+        let Some(host) = url.host().filter(|_| !url.path.is_empty()) else {
+            return Ok(None);
+        };
+        let mut path = gix_url::expand_path(None, url.path.as_bstr())?;
+        if !is_bare && path.extension().is_some_and(|ext| ext == "git") {
+            path.set_extension("");
+        }
+        Ok(Some(canonicalized_destination.join(host).join(to_relative(path))))
+    };
+    let Some(destination) =
+        destination_for_url(&url).or_raise(|| message("Failed to expand repository origin URL path"))?
+    else {
+        return Ok(());
+    };
 
     // Unlike canonicalize(), realpath also resolves existing symlinks when the destination leaf
     // does not exist yet. Check confinement before creating directories or moving the repository.
     let destination_metadata = std::fs::symlink_metadata(&destination);
-    let destination = gix::path::realpath(&destination)
+    let destination = realpath(&destination)
         .or_raise(|| message("Failed to resolve repository destination").with("destination", destination.as_path()))?;
+    let destination = strip_verbatim_prefix_on_windows(&destination);
     if !destination.starts_with(canonicalized_destination) || destination == canonicalized_destination {
         bail!(
             "the origin URL resolves outside the repository destination"
                 .validation()
-                .with("destination", destination.as_path())
+                .with("destination", destination)
                 .with("destination_root", canonicalized_destination)
         );
     }
 
+    if source != destination
+        && source != canonicalized_destination
+        && source.starts_with(canonicalized_destination)
+        && origin_url.is_none()
+        && config
+            .sections_by_name("remote")
+            .into_iter()
+            .flatten()
+            .filter(|section| section.header().subsection_name().is_some())
+            .flat_map(|section| section.values("url"))
+            .filter(|url| url.as_bstr() != origin.as_ref())
+            .filter_map(|url| gix_url::Url::from_bytes(url.as_bstr()).ok())
+            .filter_map(|url| destination_for_url(&url).ok().flatten())
+            .filter_map(|path| realpath(path).ok())
+            .any(|path| strip_verbatim_prefix_on_windows(&path) == source)
+    {
+        return Ok(());
+    }
+
     match destination_metadata {
         Ok(_) => {
-            if git_workdir.canonicalize().or_error()? == destination {
+            if source == destination {
                 return Ok(());
             }
             progress.info(format!(
@@ -278,9 +261,9 @@ fn handle(
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => {
-            return Err(err.and_raise(
-                message("Failed to inspect repository destination").with("destination", destination.as_path()),
-            ));
+            return Err(
+                err.and_raise(message("Failed to inspect repository destination").with("destination", destination))
+            );
         }
     }
     match mode {
@@ -290,7 +273,18 @@ fn handle(
             destination.display()
         )),
         Mode::Execute => {
-            move_repository(git_workdir, &destination, canonicalized_destination)?;
+            let permissions = config
+                .string_implicit("core.sharedRepository")
+                .map(|value| gix::config::tree::Core::SHARED_REPOSITORY.try_into_shared_repository(value))
+                .transpose()?
+                .unwrap_or_default();
+            relocate(
+                source,
+                destination,
+                |from, to| move_repository(from, to, canonicalized_destination),
+                &common_dir,
+                permissions,
+            )?;
             progress.done(format!("Moving {} to {}", git_workdir.display(), destination.display()));
         }
     }
@@ -307,14 +301,16 @@ fn move_repository(source: &Path, destination: &Path, destination_root: &Path) -
         std::fs::create_dir_all(destination.parent().expect("repo destination is not the root"))
             .or_raise(|| message("Failed to create repository destination directory").with("destination", destination))
     };
-    let destination_is_within_source = destination.starts_with(
-        source
-            .canonicalize()
-            .ok()
-            .map(Cow::Owned)
-            .unwrap_or(Cow::Borrowed(source)),
-    );
-    if destination_is_within_source {
+    let rename = |from: &Path| match fs::symlink_metadata(destination) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => fs::rename(from, destination).or_error(),
+        Err(err) => Err(err.raise()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "Repository destination appeared during relocation",
+        )
+        .raise()),
+    };
+    if destination.starts_with(source) {
         let mut tempdir = tempfile::tempdir_in(destination_root).or_raise(|| {
             message("Failed to create temporary relocation directory").with("destination_root", destination_root)
         })?;
@@ -328,12 +324,35 @@ fn move_repository(source: &Path, destination: &Path, destination_root: &Path) -
         })?;
         // After the first move, cleanup must never delete the only remaining repository copy on failure.
         tempdir.disable_cleanup(true);
-        create_parent().or_raise(|| move_error().with("recovery", tempdest.as_path()))?;
-        std::fs::rename(&tempdest, destination).or_raise(|| move_error().with("recovery", tempdest.as_path()))?;
+        if let Err(err) = create_parent().and_then(|()| rename(&tempdest)) {
+            let restore = || -> io::Result<()> {
+                for path in destination
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|path| path.starts_with(source))
+                {
+                    match fs::remove_dir(path) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                fs::rename(&tempdest, source)
+            };
+            if let Err(restore_err) = restore() {
+                return Err(Exn::raise_all(
+                    [err, restore_err.raise()],
+                    move_error().with("recovery", tempdest.as_path()),
+                )
+                .into());
+            }
+            tempdir.disable_cleanup(false);
+            return Err(err.and_raise(move_error()));
+        }
         tempdir.disable_cleanup(false);
     } else {
         create_parent()?;
-        std::fs::rename(source, destination).or_raise(move_error)?;
+        rename(source).or_raise(move_error)?;
     }
     Ok(())
 }
@@ -358,11 +377,19 @@ pub fn discover<P: NestedProgress>(
 
 /// Relocate repositories under `source_dir` to paths derived from their origin URLs below `destination`.
 ///
+/// A repository already at the location matching any of its configured remote fetch URLs stays in place.
 /// Skip destinations that already exist, preserving both paths, in execution and simulation modes.
+/// Linked worktrees keep their locations. A repository containing one of its linked checkouts also stays in place.
+/// Simulation assumes worktree links can be updated and does not inspect or lock them.
+/// When a repository moves, update its linked checkouts' Git files and their registrations in the common Git directory.
+/// Link updates and the move are not atomic. On failure, the organizer attempts to restore the original links.
+/// If interrupted, it may leave links pointing at the wrong location. Run `git worktree repair` from the
+/// main checkout after locating the repository.
+///
 /// Errors retain per-repository causes and `repository` path metadata, including validation classifications and
 /// the `destination` and `destination_root` path metadata for origin URLs that resolve outside the allowed root.
-/// Move failures identify `source` and `destination`; failed moves through a temporary directory retain the
-/// repository there and identify its `recovery` path.
+/// Move failures identify `source` and `destination`. If restoration after a staged move fails, the repository
+/// remains in the temporary directory identified by `recovery`.
 pub fn run<P: NestedProgress>(
     mode: Mode,
     source_dir: impl AsRef<Path>,
@@ -373,7 +400,7 @@ pub fn run<P: NestedProgress>(
     run_with_origin_override(mode, source_dir, destination, progress, threads, None)
 }
 
-/// Like [`run()`], using the supplied `origin_url` for every repository.
+/// Like [`run()`], using the supplied `origin_url` for every repository's destination and location check.
 pub fn run_with_origin_override<P: NestedProgress>(
     mode: Mode,
     source_dir: impl AsRef<Path>,
@@ -383,15 +410,22 @@ pub fn run_with_origin_override<P: NestedProgress>(
     origin_url: Option<&BStr>,
 ) -> Result<()> {
     let mut errors = Vec::new();
-    let destination = destination.as_ref().canonicalize().or_raise(|| {
+    let destination = gix::path::realpath_strict(
+        destination.as_ref(),
+        &std::env::current_dir().or_error()?,
+        gix::path::realpath::MAX_SYMLINKS,
+    )
+    .or_raise(|| {
         message("Failed to resolve repository destination root").with("destination_root", destination.as_ref())
     })?;
+    let destination = strip_verbatim_prefix_on_windows(&destination);
     let mut repositories =
         find_git_repository_workdirs(source_dir, progress.add_child("Searching repositories"), false, threads)
+            .filter_map(|(path, kind)| (kind == gix::repository::Kind::Common).then_some(path))
             .collect::<Vec<_>>();
-    repositories.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    for (path_to_move, kind) in repositories {
-        if let Err(err) = handle(mode, kind, &path_to_move, &destination, origin_url, &mut progress) {
+    repositories.sort_unstable();
+    for path_to_move in repositories {
+        if let Err(err) = handle(mode, &path_to_move, destination, origin_url, &mut progress) {
             progress.fail(format!(
                 "Failed to organize repository {:?}: {}",
                 path_to_move.display(),
