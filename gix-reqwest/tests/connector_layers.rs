@@ -2,14 +2,15 @@
 #![cfg(not(feature = "rustls-no-provider"))]
 mod support;
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use futures_util::future::join_all;
+use gix_error::TestResult;
 use tower::layer::util::Identity;
 use tower::limit::ConcurrencyLimitLayer;
 use tower::timeout::TimeoutLayer;
 
-use support::{delay_layer::DelayLayer, server};
+use support::{delay_layer::DelayLayer, server, PendingResolver};
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
@@ -33,45 +34,51 @@ async fn non_op_layer() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
-async fn non_op_layer_with_timeout() {
+async fn non_op_layer_with_timeout() -> TestResult {
     let _ = env_logger::try_init();
 
     let client = gix_reqwest::Client::builder()
         .connector_layer(Identity::new())
         .connect_timeout(Duration::from_millis(200))
+        .dns_resolver(Arc::new(PendingResolver))
         .no_proxy()
-        .build()
-        .unwrap();
+        .build()?;
 
-    // never returns
-    let url = "http://192.0.2.1:81/slow";
-
-    let res = client.get(url).send().await;
-
-    let err = res.unwrap_err();
-
-    assert!(err.is_connect() && err.is_timeout());
+    let err = client
+        .get("http://pending.invalid/")
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .expect_err("DNS resolution remains pending");
+    assert!(
+        err.is_connect() && err.is_timeout(),
+        "expected a connect timeout, got {err:?}"
+    );
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
-async fn with_connect_timeout_layer_never_returning() {
+async fn with_connect_timeout_layer_never_returning() -> TestResult {
     let _ = env_logger::try_init();
 
     let client = gix_reqwest::Client::builder()
         .connector_layer(TimeoutLayer::new(Duration::from_millis(100)))
+        .dns_resolver(Arc::new(PendingResolver))
         .no_proxy()
-        .build()
-        .unwrap();
+        .build()?;
 
-    // never returns
-    let url = "http://192.0.2.1:81/slow";
-
-    let res = client.get(url).send().await;
-
-    let err = res.unwrap_err();
-
-    assert!(err.is_connect() && err.is_timeout());
+    let err = client
+        .get("http://pending.invalid/")
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .expect_err("DNS resolution remains pending");
+    assert!(
+        err.is_connect() && err.is_timeout(),
+        "expected a connect timeout, got {err:?}"
+    );
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]

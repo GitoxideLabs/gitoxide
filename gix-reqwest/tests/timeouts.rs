@@ -1,9 +1,12 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![cfg(not(feature = "rustls-no-provider"))]
 mod support;
-use support::server;
-
+use std::sync::Arc;
 use std::time::Duration;
+
+use gix_error::TestResult;
+use support::{server, PendingResolver};
+use tokio::net::TcpSocket;
 
 #[tokio::test]
 async fn client_timeout() {
@@ -66,85 +69,93 @@ async fn request_timeout() {
 }
 
 #[tokio::test]
-async fn connect_timeout() {
+async fn connect_timeout() -> TestResult {
     let _ = env_logger::try_init();
 
     let client = gix_reqwest::Client::builder()
         .connect_timeout(Duration::from_millis(100))
+        .dns_resolver(Arc::new(PendingResolver))
         .no_proxy()
-        .build()
-        .unwrap();
+        .build()?;
 
-    let url = "http://192.0.2.1:81/slow";
-
-    let res = client
-        .get(url)
-        .timeout(Duration::from_millis(1000))
-        .send()
-        .await;
-
-    let err = res.unwrap_err();
-
-    assert!(err.is_connect() && err.is_timeout());
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[tokio::test]
-async fn connect_many_timeout_succeeds() {
-    let _ = env_logger::try_init();
-
-    let server = server::http(move |_req| async { http::Response::default() });
-    let port = server.addr().port();
-
-    let client = gix_reqwest::Client::builder()
-        .resolve_to_addrs(
-            "many_addrs",
-            &["192.0.2.1:81".parse().unwrap(), server.addr()],
-        )
-        .connect_timeout(Duration::from_millis(100))
-        .no_proxy()
-        .build()
-        .unwrap();
-
-    let url = format!("http://many_addrs:{port}/eventual");
-
-    let _res = client
-        .get(url)
-        .timeout(Duration::from_millis(1000))
+    let err = client
+        .get("http://pending.invalid/")
+        .timeout(Duration::from_secs(5))
         .send()
         .await
-        .unwrap();
+        .expect_err("DNS resolution remains pending");
+
+    assert!(
+        err.is_connect() && err.is_timeout(),
+        "expected a connect timeout, got {err:?}"
+    );
+    Ok(())
+}
+
+fn non_listening_socket() -> std::io::Result<TcpSocket> {
+    let socket = TcpSocket::new_v4()?;
+    // Keep the port reserved throughout the test so another listener cannot claim it.
+    socket.bind(([127, 0, 0, 1], 0).into())?;
+    Ok(socket)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
-async fn connect_many_timeout() {
+async fn connect_many_timeout_succeeds() -> TestResult {
     let _ = env_logger::try_init();
 
+    let first = non_listening_socket()?;
+    let server = server::http(move |_req| async { http::Response::default() });
+
+    let client = gix_reqwest::Client::builder()
+        .resolve_to_addrs("many-addrs.invalid", &[first.local_addr()?, server.addr()])
+        // Some systems wait for the first attempt to time out before trying the next address.
+        .connect_timeout(Duration::from_secs(2))
+        .no_proxy()
+        .build()?;
+
+    // Without an explicit URL port, the connector uses each address's own port.
+    let res = client
+        .get("http://many-addrs.invalid/eventual")
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await?;
+    assert_eq!(
+        res.remote_addr(),
+        Some(server.addr()),
+        "the connector should fall back to the second resolved address"
+    );
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn connect_many_unreachable() -> TestResult {
+    let _ = env_logger::try_init();
+
+    let first = non_listening_socket()?;
+    let second = non_listening_socket()?;
     let client = gix_reqwest::Client::builder()
         .resolve_to_addrs(
-            "many_addrs",
-            &[
-                "192.0.2.1:81".parse().unwrap(),
-                "192.0.2.2:81".parse().unwrap(),
-            ],
+            "many-addrs.invalid",
+            &[first.local_addr()?, second.local_addr()?],
         )
         .connect_timeout(Duration::from_millis(100))
         .no_proxy()
-        .build()
-        .unwrap();
+        .build()?;
 
-    let url = "http://many_addrs:81/slow".to_string();
-
-    let res = client
-        .get(url)
-        .timeout(Duration::from_millis(1000))
+    let err = client
+        .get("http://many-addrs.invalid/")
+        .timeout(Duration::from_secs(5))
         .send()
-        .await;
+        .await
+        .expect_err("neither resolved socket is listening");
 
-    let err = res.unwrap_err();
-
-    assert!(err.is_connect() && err.is_timeout());
+    assert!(
+        err.is_connect() && !err.is_dns(),
+        "expected a connection failure from the non-listening sockets, got {err:?}"
+    );
+    Ok(())
 }
 
 #[cfg(feature = "stream")]
@@ -378,20 +389,25 @@ fn timeout_blocking_request() {
 
 #[cfg(feature = "blocking")]
 #[test]
-fn connect_timeout_blocking_request() {
+fn connect_timeout_blocking_request() -> TestResult {
     let _ = env_logger::try_init();
 
     let client = gix_reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_millis(100))
-        .build()
-        .unwrap();
+        .dns_resolver(Arc::new(PendingResolver))
+        .no_proxy()
+        .build()?;
 
-    // never returns
-    let url = "http://192.0.2.1:81/slow";
-
-    let err = client.get(url).send().unwrap_err();
-
-    assert!(err.is_timeout());
+    let err = client
+        .get("http://pending.invalid/")
+        .timeout(Duration::from_secs(5))
+        .send()
+        .expect_err("DNS resolution remains pending");
+    assert!(
+        err.is_connect() && err.is_timeout(),
+        "expected a connect timeout, got {err:?}"
+    );
+    Ok(())
 }
 
 #[cfg(feature = "blocking")]
