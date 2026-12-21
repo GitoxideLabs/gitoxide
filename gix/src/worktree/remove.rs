@@ -450,7 +450,7 @@ fn path_ends_with(path: &Path, suffix: &Path, ignore_case: bool) -> bool {
 /// A `modules` directory in the private Git directory is conservatively considered sufficient, even if empty.
 /// Otherwise, check index gitlinks for an existing `.git` entry in their checkout. Unpopulated gitlinks alone
 /// do not count. Submodule cleanliness and ignore settings are not consulted.
-fn has_populated_submodule(repo: &crate::Repository) -> Result<bool> {
+pub(crate) fn has_populated_submodule(repo: &crate::Repository) -> Result<bool> {
     if repo.git_dir().join("modules").is_dir() {
         return Ok(true);
     }

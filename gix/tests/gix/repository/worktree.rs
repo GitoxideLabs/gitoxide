@@ -64,6 +64,140 @@ fn linked_worktree_removal_notifies_through_shared_metadata() -> TestResult {
 }
 
 #[cfg(feature = "worktree-mutation")]
+mod relocate {
+    use std::fs;
+
+    use gix_testtools::{TestResult, git, tempfile::tempdir};
+
+    #[test]
+    fn moves_main_and_bare_repositories_and_reconnects_linked_checkouts() -> TestResult {
+        for bare in [false, true] {
+            let fixture = tempdir()?;
+            let root = fixture.path();
+            git(root, "init main")?;
+            git(root.join("main"), "commit --allow-empty -m initial")?;
+            let source = if bare {
+                git(root, "clone --bare main bare.git")?;
+                root.join("bare.git")
+            } else {
+                root.join("main")
+            };
+            git(&source, "worktree add --detach ../linked HEAD")?;
+            let linked = root.join("linked");
+            let destination = root.join("moved");
+            let repo = crate::restricted()
+                .config_overrides(["core.sharedRepository=0640"])
+                .open(&source)?;
+            let commit_id = repo.head_id()?.detach();
+            let moved = repo.relocate(&destination)?;
+
+            assert!(!source.exists(), "the original directory was renamed");
+            assert_eq!(
+                moved.workdir().unwrap_or_else(|| moved.git_dir()),
+                destination.canonicalize()?
+            );
+            assert_eq!(
+                moved.config_snapshot().string("core.sharedRepository"),
+                Some("0640".into()),
+                "reopening preserves configuration overrides"
+            );
+            assert_eq!(moved.is_bare(), bare);
+            assert_eq!(moved.head_id()?, commit_id);
+            let checkout = gix::open_opts(&linked, crate::restricted())?;
+            assert_eq!(checkout.head_id()?, commit_id);
+            assert_eq!(
+                checkout.common_dir().canonicalize()?,
+                moved.common_dir().canonicalize()?
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(linked.join(".git"))?.permissions().mode();
+                assert_eq!(mode & 0o777, 0o640, "rewritten links honor core.sharedRepository");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_occupied_nested_and_missing_parent_destinations() -> TestResult {
+        let fixture = tempdir()?;
+        let root = fixture.path();
+        git(root, "init main")?;
+        let source = root.join("main");
+        fs::create_dir(root.join("occupied"))?;
+        let reject = |name: &str| -> TestResult {
+            let repo = gix::open_opts(&source, crate::restricted())?;
+            repo.relocate(root.join(name)).expect_err(name);
+            assert!(source.join(".git").is_dir(), "{name} leaves the checkout in place");
+            Ok(())
+        };
+        reject("occupied")?;
+        reject("main/nested")?;
+        reject("missing/child")?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("missing", root.join("dangling"))?;
+            reject("dangling")?;
+            assert!(root.join("dangling").is_symlink());
+            assert!(!root.join("missing").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn moves_a_nested_linked_checkout_but_not_its_parent() -> TestResult {
+        let fixture = gix_testtools::scripted_fixture_writable_with_args(
+            "make_worktree_relocate.sh",
+            None::<String>,
+            gix_testtools::Creation::Execute,
+        )?;
+        let sibling = fixture.path().join("sibling");
+        let sibling_link = fs::read(sibling.join(".git"))?;
+        let main = fixture.path().join("main");
+        let linked = main.join("nested");
+        let destination = fixture.path().join("moved");
+        gix::open_opts(&main, crate::restricted())?
+            .relocate(&destination)
+            .expect_err("moving the parent would also move its linked checkout");
+        assert!(!destination.exists());
+        let repo = crate::restricted()
+            .with_enforced_trust(gix::sec::Trust::Reduced)
+            .open(&linked)?;
+        let private_dir = repo.git_dir().canonicalize()?;
+        let moved = repo.relocate(&destination)?;
+        assert!(!linked.exists());
+        assert_eq!(moved.workdir(), Some(destination.canonicalize()?.as_path()));
+        assert_eq!(moved.git_dir_trust(), gix::sec::Trust::Reduced);
+        assert_eq!(
+            moved.git_dir().canonicalize()?,
+            private_dir,
+            "the registration stays in place"
+        );
+        assert_eq!(moved.common_dir().canonicalize()?, main.join(".git").canonicalize()?);
+        assert_eq!(git(&destination, "rev-parse HEAD")?, git(&main, "rev-parse HEAD")?);
+        assert_eq!(fs::read(sibling.join(".git"))?, sibling_link);
+        assert!(!git(&main, "worktree list --porcelain")?.contains("prunable"));
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_a_separate_git_directory() -> TestResult {
+        let fixture = gix_testtools::scripted_fixture_writable_with_args(
+            "make_worktree_add_repos.sh",
+            ["separate-git-dir"],
+            gix_testtools::Creation::Execute,
+        )?;
+        let main = fixture.path().join("main");
+        let repo = gix::open_opts(&main, crate::restricted())?;
+        repo.relocate(fixture.path().join("moved"))
+            .expect_err("the Git directory would be left behind");
+        assert!(main.join(".git").is_file());
+        Ok(())
+    }
+}
+
+#[cfg(feature = "worktree-mutation")]
 mod lock {
     use gix::bstr::ByteSlice;
 
