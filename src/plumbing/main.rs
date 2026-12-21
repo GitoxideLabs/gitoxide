@@ -139,11 +139,16 @@ pub fn main() -> Result<()> {
         Subcommands::Watch(mut command) => {
             let subcommand = command.cmd.take();
             let options = command.into_options()?;
-            if let Some(watch::Subcommand::Status { no_pool }) = subcommand {
+            if let Some(watch::Subcommand::Status {
+                no_pool,
+                additional_repos,
+            }) = subcommand
+            {
                 let out = std::io::stdout().lock();
                 let color = out.is_terminal() && std::env::var_os("NO_COLOR").is_none();
                 return core::repository::watch::status(
                     || repository(Mode::Lenient),
+                    &additional_repos,
                     core::repository::watch::StatusOptions {
                         thread_limit,
                         poll_interval: options.poll_interval,
@@ -1661,18 +1666,28 @@ mod tests {
         };
         use watch::Subcommand::Status;
         assert!(
-            matches!(platform.cmd, Some(Status { no_pool: false })),
-            "status uses the watch pool by default"
+            matches!(platform.cmd, Some(Status { no_pool: false, additional_repos }) if additional_repos.is_empty()),
+            "status watches the selected repository using the watch pool by default"
         );
         assert_eq!(platform.poll_ms, 250, "the default idle wait stays at 250 ms");
-        let Subcommands::Watch(custom) =
-            Args::try_parse_from(["gix", "watch", "status", "--retry-ms", "20", "--no-pool"])?.cmd
+        let Subcommands::Watch(custom) = Args::try_parse_from([
+            "gix",
+            "watch",
+            "status",
+            "../one",
+            "../two",
+            "--retry-ms",
+            "20",
+            "--no-pool",
+        ])?
+        .cmd
         else {
             panic!("status accepts retry options and independent watchers")
         };
         assert!(
-            matches!(custom.cmd, Some(Status { no_pool: true })),
-            "status can use independent watchers"
+            matches!(custom.cmd, Some(Status { no_pool: true, additional_repos })
+                if additional_repos == [PathBuf::from("../one"), PathBuf::from("../two")]),
+            "status accepts multiple repository paths with independent watchers"
         );
         assert_eq!(custom.retry_ms, 20);
         for args in [

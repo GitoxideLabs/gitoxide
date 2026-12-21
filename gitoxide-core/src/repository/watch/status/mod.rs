@@ -29,35 +29,48 @@ pub struct StatusOptions {
     pub no_pool: bool,
 }
 
-/// Stream status transitions from every checkout, including newly discovered nested repositories.
+/// Stream status transitions from every checkout of the selected repositories, including newly
+/// discovered nested repositories. `open` selects the primary repository and can rediscover it on reload.
+/// Additional paths are opened directly using the primary repository's options without inheriting its trust.
 /// Monitors share one watch pool by default. When discovery exceeds the polling interval,
 /// recheck the live repositories before opening more nested repositories.
 pub fn status(
-    mut opener: impl FnMut() -> Result<Repository>,
+    mut open: impl FnMut() -> Result<Repository>,
+    additional_repos: &[PathBuf],
     settings: StatusOptions,
     mut out: impl Write,
     mut err: impl Write,
     color: bool,
     mut should_interrupt: impl FnMut() -> bool,
 ) -> Result<()> {
-    let repo = opener()?;
-    let options = repo.open_options().clone_without_trust();
+    if should_interrupt() {
+        return Ok(());
+    }
     let pool = (!settings.no_pool).then(WatchPool::default);
-    let mut root = Project::new(&repo, settings, pool.as_ref())?;
-    let selected = root.monitor.layout();
-    let directory = selected.worktree.as_ref().unwrap_or(&selected.git_dir);
+    let mut roots = vec![Root::new(&open()?, None, settings, pool.as_ref())?];
+    let directory = checkout_path(roots[0].project.monitor.layout());
     let base = directory.parent().unwrap_or(directory).to_owned();
-    writeln!(
-        out,
-        "Watching {} and linked checkouts · Ctrl-C to stop",
-        display::path(directory)
-    )
-    .or_error()?;
-    drop(repo);
-    let mut nested = BTreeMap::<PathBuf, Project>::new();
+    for path in additional_repos {
+        if should_interrupt() {
+            return Ok(());
+        }
+        let repo = gix::open_opts(path, roots[0].options.clone_without_trust())?;
+        roots.push(Root::new(&repo, Some(path), settings, pool.as_ref())?);
+    }
+    for root in &roots {
+        writeln!(
+            out,
+            "Watching {} and linked checkouts · Ctrl-C to stop",
+            display::path(checkout_path(root.project.monitor.layout()))
+        )
+        .or_error()?;
+    }
+    let multiple = roots.len() > 1;
+    let mut nested = BTreeMap::<PathBuf, (usize, Project)>::new();
     let mut retries = BTreeMap::<PathBuf, Instant>::new();
     let mut log = Log {
         base: &base,
+        repository: None,
         start: Instant::now(),
         out: &mut out,
         err: &mut err,
@@ -72,60 +85,100 @@ pub fn status(
         }
         let started = Instant::now();
         let mut attempted_discovery = false;
-        let mut wait = root.service(&mut opener, settings, &mut log)?;
         // Rebuild reachability from the cached inventories. A linked checkout can itself
         // be inside a watched checkout, even forming a cycle between two projects.
-        let mut pending = BTreeSet::new();
+        let mut pending = BTreeMap::new();
         let mut covered = BTreeSet::new();
-        root.discover(&mut pending, &mut covered);
+        let mut deadline = started + settings.poll_interval;
+        for (index, root) in roots.iter_mut().enumerate() {
+            if index != 0 && should_interrupt() {
+                return Ok(());
+            }
+            let reopen = || match root.path {
+                Some(path) => gix::open_opts(path, root.options.clone_without_trust()),
+                None => open(),
+            };
+            deadline = deadline.min(root.project.service(reopen, settings, index != 0, &mut log)?);
+            root.project.discover(index, &mut pending, &mut covered);
+        }
         let mut next = BTreeMap::new();
-        while let Some(directory) = pending.pop_first() {
+        while let Some((directory, index)) = pending.pop_first() {
             if gix::interrupt::is_triggered() {
                 return Ok(());
             }
             if !covered.insert(directory.clone()) || retries.get(&directory).is_some_and(|at| *at > Instant::now()) {
                 continue;
             }
-            let open = || gix::open_opts(&directory, options.clone_without_trust());
+            let open = || gix::open_opts(&directory, roots[index].options.clone_without_trust());
             let mut project = match previous.remove(&directory) {
-                Some(project) => project,
+                Some((source, project)) if source == index => project,
                 // A changed ignore file can retire the entire backlog. Always allow one
                 // attempt per pass and keep servicing already open projects.
-                None if attempted_discovery && started.elapsed() >= settings.poll_interval => {
-                    wait = Duration::ZERO;
+                _ if attempted_discovery && started.elapsed() >= settings.poll_interval => {
+                    deadline = started;
                     continue;
                 }
-                None => {
+                _ => {
                     attempted_discovery = true;
                     match open().and_then(|repo| Project::new(&repo, settings, pool.as_ref())) {
                         Ok(project) => project,
                         Err(error) => {
-                            log.error(&directory, &error)?;
-                            retries.insert(directory, Instant::now() + root.monitor.options().retry_interval);
+                            log.in_repository(multiple.then_some(directory.as_path()))
+                                .error(&directory, &error)?;
+                            retries.insert(directory, Instant::now() + settings.retry_interval);
                             continue;
                         }
                     }
                 }
             };
-            wait = wait.min(project.service(open, settings, &mut log)?);
-            project.discover(&mut pending, &mut covered);
-            next.insert(directory, project);
+            deadline = deadline.min(project.service(open, settings, multiple, &mut log)?);
+            project.discover(index, &mut pending, &mut covered);
+            next.insert(directory, (index, project));
         }
         for directory in previous.keys() {
-            log.event(directory, "repository no longer watched", &[])?;
+            log.in_repository(multiple.then_some(directory.as_path())).event(
+                directory,
+                "repository no longer watched",
+                &[],
+            )?;
         }
         drop(previous);
-        if let Some(at) = retries.values().min() {
-            wait = wait.min(at.saturating_duration_since(Instant::now()));
+        if let Some(&at) = retries.values().min() {
+            deadline = deadline.min(at);
         }
         retries.retain(|_, at| *at > Instant::now());
         log.out.flush().or_error()?;
         log.err.flush().or_error()?;
         drop(removals);
         nested = next;
-        super::sleep(wait);
+        super::sleep(deadline.saturating_duration_since(Instant::now()));
     }
     Ok(())
+}
+
+struct Root<'a> {
+    path: Option<&'a Path>,
+    project: Project,
+    options: gix::open::Options,
+}
+
+impl<'a> Root<'a> {
+    fn new(
+        repo: &Repository,
+        path: Option<&'a Path>,
+        settings: StatusOptions,
+        pool: Option<&WatchPool>,
+    ) -> Result<Self> {
+        Ok(Self {
+            path,
+            project: Project::new(repo, settings, pool)?,
+            options: repo.open_options().clone_without_trust(),
+        })
+    }
+}
+
+fn checkout_path(layout: &Layout) -> &Path {
+    layout.worktree.as_deref().unwrap_or(&layout.git_dir)
 }
 
 struct Project {
@@ -150,21 +203,24 @@ impl Project {
         })
     }
 
-    fn discover(&self, pending: &mut BTreeSet<PathBuf>, covered: &mut BTreeSet<PathBuf>) {
+    fn discover(&self, root: usize, pending: &mut BTreeMap<PathBuf, usize>, covered: &mut BTreeSet<PathBuf>) {
         covered.extend(
             std::iter::once(self.monitor.layout())
                 .chain(self.monitor.other_worktrees())
                 .filter_map(|layout| layout.worktree.clone()),
         );
-        pending.extend(self.monitor.nested_repositories().map(Path::to_owned));
+        for path in self.monitor.nested_repositories() {
+            pending.entry(path.to_owned()).or_insert(root);
+        }
     }
 
     fn service(
         &mut self,
         opener: impl FnMut() -> Result<Repository>,
         settings: StatusOptions,
+        identify_repository: bool,
         log: &mut Log<'_>,
-    ) -> Result<Duration> {
+    ) -> Result<Instant> {
         let outcome = self.monitor.service_with_status(
             Instant::now(),
             opener,
@@ -173,7 +229,8 @@ impl Project {
                 .filter_map(|checkout| checkout.handle.as_mut()),
         );
         let selected = self.monitor.layout();
-        let root = selected.worktree.as_ref().unwrap_or(&selected.git_dir);
+        let root = checkout_path(selected);
+        let mut log = log.in_repository(identify_repository.then_some(root));
         if self.checkouts.is_empty() {
             log.event(root, &format!("repository  {}", log.label(&selected.common_dir)), &[])?;
         }
@@ -229,7 +286,7 @@ impl Project {
                 break;
             }
             let checkout = self.checkouts.entry(layout.git_dir.clone()).or_default();
-            let directory = layout.worktree.as_ref().unwrap_or(&layout.git_dir);
+            let directory = checkout_path(layout);
             let hints = changes.get(layout.git_dir.as_path()).copied().unwrap_or(&empty);
             if let Some(handle) = &checkout.handle
                 && handle.is_closed()
@@ -271,7 +328,7 @@ impl Project {
         }
         let now = Instant::now();
         let poll_interval = self.monitor.options().poll_interval;
-        Ok(self
+        let wait = self
             .monitor
             .next_timeout_with_status(
                 now,
@@ -284,7 +341,8 @@ impl Project {
                     .filter_map(Checkout::retry_at)
                     .map(|at| at.saturating_duration_since(now)),
             )
-            .fold(poll_interval, Duration::min))
+            .fold(poll_interval, Duration::min);
+        Ok(now + wait)
     }
 }
 

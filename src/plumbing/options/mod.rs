@@ -330,6 +330,8 @@ pub mod watch {
         /// Log status, refs and layout changes across all worktrees until interrupted.
         ///
         /// Follow new worktrees, unignored nested repositories and initialized submodules.
+        /// Additional repository paths get the same coverage. Events outside the primary
+        /// repository include a repository path when watching multiple repositories.
         /// Each batch shows elapsed time, checkout and HEAD. The two file columns show
         /// staged and unstaged status. ?? marks untracked files and .. marks paths
         /// that left the status list. A full scan prints only changes after startup.
@@ -340,6 +342,9 @@ pub mod watch {
             /// Disable the shared filesystem watch pool.
             #[clap(long)]
             no_pool: bool,
+            /// Additional repository roots or Git directories to watch alongside the selected repository.
+            #[clap(value_name = "ADDITIONAL_REPOS")]
+            additional_repos: Vec<PathBuf>,
         },
     }
 
