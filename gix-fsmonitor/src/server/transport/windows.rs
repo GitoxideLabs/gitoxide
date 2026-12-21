@@ -101,6 +101,14 @@ impl Listener {
     }
 }
 
+pub(crate) fn probe(path: &Path) -> io::Result<()> {
+    let pipe = crate::pipe::name(&crate::normalize_endpoint(path)?)?;
+    match named_pipe::Stream::connect(&pipe, None) {
+        Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => Ok(()),
+        result => result.map(drop),
+    }
+}
+
 pub(crate) fn connect(path: &Path) -> io::Result<Stream> {
     let pipe = crate::pipe::name(&crate::normalize_endpoint(path)?)?;
     let name: Vec<_> = pipe.encode_wide().chain(Some(0)).collect();

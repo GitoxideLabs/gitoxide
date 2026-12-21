@@ -582,6 +582,54 @@ mod rename_tracking {
     use crate::{Baseline, Fixture};
 
     #[test]
+    fn historical_paths_are_used_for_diff_resources_and_hunk_boundaries() -> gix_error::TestResult {
+        let worktree = gix_testtools::scripted_fixture_read_only("make_blame_historical_paths.sh")?;
+        for (path, expected_paths) in [
+            ("combined", None),
+            ("mixed", None),
+            ("final-edit", Some(("edited", "edited"))),
+            ("final-rename", Some(("original", "intermediate"))),
+        ] {
+            let mut fixture = Fixture::for_worktree_path(worktree.clone())?;
+            let outcome = fixture.blame_file(
+                path.into(),
+                gix_blame::Options {
+                    rewrites: Some(Default::default()),
+                    ..Default::default()
+                },
+            )?;
+            let baseline = Baseline::collect(worktree.join(format!(".git/{path}.baseline")), path.into())?;
+            pretty_assertions::assert_eq!(outcome.entries, baseline, "git blame --porcelain HEAD -- {path}");
+            if let Some((old, new)) = expected_paths {
+                let (before, after) = fixture
+                    .resource_cache
+                    .resources()
+                    .expect("the oldest comparison has two blobs");
+                assert_eq!(before.rela_path, old, "parent path for {path}");
+                assert_eq!(after.rela_path, new, "historical destination for {path}");
+            } else {
+                let expected = std::fs::read_to_string(worktree.join(format!(".git/{path}.previous")))?;
+                let actual: Vec<_> = outcome
+                    .entries
+                    .iter()
+                    .map(|entry| {
+                        outcome
+                            .previous_revision(entry)
+                            .map(|prev| format!("{} {}", prev.commit_id, prev.path))
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                assert_eq!(
+                    actual,
+                    expected.lines().collect::<Vec<_>>(),
+                    "previous revisions for {path}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn source_file_name_is_tracked_per_hunk() -> gix_testtools::TestResult {
         let worktree_path = gix_testtools::scripted_fixture_read_only("make_blame_rename_tracking_repo.sh")?;
 

@@ -1,19 +1,51 @@
 use gix_blame::Start;
-use gix_hash::ObjectId;
+
 use gix_ref::bstr::BStr;
 
 use crate::{Repository, Result, repository::blame_file};
 
 impl Repository {
-    /// Produce a list of consecutive [`gix_blame::BlameEntry`] instances. Each `BlameEntry`
-    /// corresponds to a hunk of consecutive lines of the file at `suspect:<file_path>` that got
-    /// introduced by a specific commit.
+    /// Blame `file_path` starting from a commit or supplied contents, grouping consecutive
+    /// lines introduced by the same commit into [`gix_blame::BlameEntry`] instances.
     ///
-    /// For details, see the documentation of [`gix_blame::file()`].
+    /// With [`Start::Contents`], blame first compares `contents` with `file_path` at
+    /// `first_suspect`. It compares the bytes you supply directly with the committed blob,
+    /// so `contents` must be in the form Git would store, not necessarily the form on disk.
+    /// For example, if Git normalizes CRLF to LF for this path, passing CRLF bytes directly
+    /// can make unchanged lines appear modified.
+    ///
+    /// For details, see [`gix_blame::file()`].
+    ///
+    /// # Blaming an unsaved worktree buffer
+    ///
+    /// Use [`Self::filter_pipeline()`] and [`convert_to_git()`](crate::filter::Pipeline::convert_to_git())
+    /// with the same repository-relative path you pass to blame. This applies the clean filters
+    /// selected by `.gitattributes` and the repository configuration, as `git add` would,
+    /// without staging the file or writing a blob. Skip this step for bytes already in Git form.
+    ///
+    /// ```no_run
+    /// # fn example(repo: &gix::Repository, buffer: &[u8]) -> gix::Result<()> {
+    /// use std::{io::Read, path::Path};
+    /// use gix::{blame::Start, error::ResultExt};
+    ///
+    /// let path = "src/lib.rs";
+    /// let (mut pipeline, index) = repo.filter_pipeline(None)?;
+    /// let mut contents = Vec::new();
+    /// pipeline.convert_to_git(buffer, Path::new(path), &index)?
+    ///     .read_to_end(&mut contents).or_error()?;
+    ///
+    /// let start = Start::Contents {
+    ///     first_suspect: repo.head_id()?.detach(),
+    ///     contents: contents.into(),
+    /// };
+    /// let outcome = repo.blame_file(path.into(), start, Default::default())?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn blame_file(
         &self,
         file_path: &BStr,
-        suspect: impl Into<ObjectId>,
+        start: Start<'_>,
         options: blame_file::Options,
     ) -> Result<gix_blame::Outcome> {
         let mut graph = self.revision_graph()?;
@@ -40,7 +72,7 @@ impl Repository {
 
         let outcome = gix_blame::file(
             &self.objects,
-            Start::Commit(suspect.into()),
+            start,
             &mut graph,
             &mut resource_cache,
             file_path,

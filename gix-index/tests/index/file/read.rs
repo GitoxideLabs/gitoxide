@@ -672,7 +672,15 @@ fn file_with_conflicts() {
 }
 
 #[test]
-fn v4_with_delta_paths_and_ieot_ext() {
+fn v4_with_delta_paths_and_ieot_ext() -> gix_error::TestResult {
+    let bytes = std::fs::read(crate::fixture_index_path("v4_more_files_IEOT"))?;
+    let extensions = gix_index::extension::end_of_index_entry::decode(&bytes, gix_testtools::object_hash())?
+        .expect("the EOIE marker locates the extensions before entry decoding");
+    assert!(
+        bytes[extensions..].starts_with(b"IEOT"),
+        "the offset table is available for parallel decoding"
+    );
+
     let file = file("v4_more_files_IEOT");
     assert_eq!(file.version(), Version::V4);
     assert!(file.had_end_of_index_marker());
@@ -700,6 +708,7 @@ fn v4_with_delta_paths_and_ieot_ext() {
         assert_eq!(e.mode, entry::Mode::FILE);
         assert_eq!(e.id, hex_to_id("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"));
     }
+    Ok(())
 }
 
 #[test]

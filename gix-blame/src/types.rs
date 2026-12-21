@@ -3,7 +3,7 @@ use gix_error::{bail, validation};
 use gix_hash::ObjectId;
 use gix_object::bstr::BString;
 use smallvec::SmallVec;
-use std::ops::RangeInclusive;
+use std::{collections::BTreeMap, ops::RangeInclusive};
 use std::{
     num::NonZeroU32,
     ops::{AddAssign, Range, SubAssign},
@@ -233,6 +233,15 @@ impl std::fmt::Debug for Start<'_> {
         }
     }
 }
+/// A parent revision containing the file before the commit that received blame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviousRevision {
+    /// The parent commit, which may precede a file rename.
+    pub commit_id: ObjectId,
+    /// The repository-relative path of the file in that parent.
+    pub path: BString,
+}
+
 /// The outcome of [`file()`](crate::file()).
 #[derive(Debug, Default, Clone)]
 pub struct Outcome {
@@ -245,6 +254,19 @@ pub struct Outcome {
     pub statistics: Statistics,
     /// Contains a log of all changes that affected the outcome of this blame.
     pub blame_path: Option<Vec<BlamePathEntry>>,
+    pub(crate) previous_revisions: BTreeMap<(ObjectId, Option<BString>), PreviousRevision>,
+}
+
+impl Outcome {
+    /// Return the first parent with an earlier version of the source file for `entry`.
+    ///
+    /// `entry` must come from this outcome. Root commits, additions, and uncommitted
+    /// lines have no previous revision. A previous revision identifies a file, even
+    /// when the lines in `entry` were newly added or replaced.
+    pub fn previous_revision(&self, entry: &BlameEntry) -> Option<&PreviousRevision> {
+        self.previous_revisions
+            .get(&(entry.commit_id, entry.source_file_name.clone()))
+    }
 }
 
 /// Additional information about the performed operations.
