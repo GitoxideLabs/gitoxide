@@ -1,4 +1,7 @@
-use std::{borrow::Cow, ops::Deref};
+use std::{
+    borrow::Cow,
+    ops::{Deref, Range},
+};
 
 use gix_utils::git_is_space;
 
@@ -133,6 +136,11 @@ fn is_blank_line(line: &[u8]) -> bool {
     line.iter().copied().all(git_is_space)
 }
 
+/// Return `true` if Git considers `line` a comment, assuming the default `core.commentChar`.
+fn is_comment_line(line: &[u8]) -> bool {
+    line.starts_with(b"#")
+}
+
 fn is_git_whitespace(c: char) -> bool {
     c.is_ascii() && git_is_space(c as u8)
 }
@@ -185,18 +193,50 @@ fn trailer_at_start(cursor: &[u8]) -> Option<TrailerLine<'_>> {
     Some(TrailerLine { token, separator, len })
 }
 
-/// Find the byte offset at which the trailer block begins in `body`.
+/// Find the end of the part of `body` in which Git looks for trailers.
+///
+/// Git ignores what may be left at the end of a message when concluding a merge or cherry-pick with
+/// conflicts, which are comments, empty lines, and the `Conflicts:` list that older versions of Git
+/// didn't turn into comments.
+///
+/// Unlike Git, don't search the whole body for a scissors line, as `git commit` removes it.
+fn trailer_search_end(body: &[u8]) -> usize {
+    let mut pos = body.len();
+    let mut end = pos;
+    // Indented lines are only ignored if they turn out to be below a `Conflicts:` line.
+    let mut end_of_indented_lines = None;
+    for line in body.lines_with_terminator().rev() {
+        let line_end = pos;
+        pos -= line.len();
+        if line == b"Conflicts:\n" {
+            end = pos;
+            end_of_indented_lines = None;
+        } else if line.starts_with(b"\t") {
+            end_of_indented_lines = end_of_indented_lines.or(Some(line_end));
+        } else if line == b"\n" || is_comment_line(line) {
+            if end_of_indented_lines.is_none() {
+                end = pos;
+            }
+        } else {
+            break;
+        }
+    }
+    end_of_indented_lines.unwrap_or(end)
+}
+
+/// Find the byte range of the trailer block in `body`.
 ///
 /// Returns `None` if the trailing paragraph does not satisfy Git's trailer-block
-/// heuristic. Returns `Some(offset)`  if it does, where `offset` points into the
-/// original `body` slice at the first byte that belongs to the trailer block,
-/// including the separating blank line when one is present.
+/// heuristic. Returns `Some(range)` if it does, where `range` points into the
+/// original `body` slice, starting at the first byte that belongs to the trailer block,
+/// including the separating blank line when one is present, and ending before
+/// everything [Git ignores](trailer_search_end) at the end of the message.
 ///
-/// Internally this mirrors Git's backward scan: count trailer lines,
+/// Internally this mirrors Git's backward scan: skip comments, count trailer lines,
 /// non-trailer lines, continuation lines, and whether a recognized built-in
 /// prefix was seen, then apply the "all trailers" or recognized-prefix / 25%
 /// rule to the last paragraph of the body.
-fn trailer_block_start(body: &[u8]) -> Option<usize> {
+fn trailer_block(body: &[u8]) -> Option<Range<usize>> {
     /// Git accepts the trailing paragraph either if it is made entirely of
     /// trailers, or if it contains at least one recognized built-in trailer
     /// prefix and at least 25% of the paragraph consists of trailer lines.
@@ -204,7 +244,8 @@ fn trailer_block_start(body: &[u8]) -> Option<usize> {
         (trailer_lines > 0 && non_trailer_lines == 0) || (recognized_prefix && trailer_lines * 3 >= non_trailer_lines)
     }
 
-    let mut lines = lines_rev(body).peekable();
+    let end = trailer_search_end(body);
+    let mut lines = lines_rev(&body[..end]).peekable();
     let mut recognized_prefix = false;
     let mut trailer_lines = 0usize;
     let mut non_trailer_lines = 0usize;
@@ -212,13 +253,19 @@ fn trailer_block_start(body: &[u8]) -> Option<usize> {
     let mut saw_non_blank_line = false;
 
     while let Some(line) = lines.next() {
+        if is_comment_line(line.text) {
+            non_trailer_lines += possible_continuation_lines;
+            possible_continuation_lines = 0;
+            continue;
+        }
+
         if is_blank_line(line.text) {
             if !saw_non_blank_line {
                 continue;
             }
             non_trailer_lines += possible_continuation_lines;
             return accepts_as_trailer_block(recognized_prefix, trailer_lines, non_trailer_lines)
-                .then_some(lines.peek().map_or(0, |prev| prev.start + prev.text.len()));
+                .then(|| lines.peek().map_or(0, |prev| prev.start + prev.text.len())..end);
         }
 
         saw_non_blank_line = true;
@@ -245,7 +292,7 @@ fn trailer_block_start(body: &[u8]) -> Option<usize> {
     }
 
     non_trailer_lines += possible_continuation_lines;
-    accepts_as_trailer_block(recognized_prefix, trailer_lines, non_trailer_lines).then_some(0)
+    accepts_as_trailer_block(recognized_prefix, trailer_lines, non_trailer_lines).then_some(0..end)
 }
 
 impl<'a> Iterator for Trailers<'a> {
@@ -285,10 +332,11 @@ impl<'a> Iterator for MessageBlocks<'a> {
                         break;
                     }
                 }
-                if trailer_block_start(&self.cursor[message_len..self.paragraph_end]).is_none() {
+                let Some(trailers) = trailer_block(&self.cursor[message_len..self.paragraph_end]) else {
                     message_len = self.paragraph_end;
                     continue;
-                }
+                };
+                self.paragraph_end = message_len + trailers.end;
             }
             if trailer_at_start(&self.cursor[message_len..self.paragraph_end]).is_some() {
                 break;
@@ -321,13 +369,15 @@ impl<'a> MessageBlock<'a> {
 impl<'a> BodyRef<'a> {
     /// Parse `body` bytes into the trailer and the actual body.
     pub fn from_bytes(body: &'a [u8]) -> Self {
+        let trailers = trailer_block(body).unwrap_or(body.len()..body.len());
         BodyRef {
             body: body.as_bstr(),
-            trailer_start: trailer_block_start(body).unwrap_or(body.len()),
+            trailer_start: trailers.start,
+            trailer_end: trailers.end,
         }
     }
 
-    /// Returns the body with the trailers stripped.
+    /// Returns the body with the trailers stripped, along with any comments or `Conflicts:` list below them.
     ///
     /// You can iterate trailers with the [`trailers()`][BodyRef::trailers()] method.
     pub fn without_trailer(&self) -> &'a BStr {
@@ -335,9 +385,11 @@ impl<'a> BodyRef<'a> {
     }
 
     /// Return an iterator over the trailers parsed from the last paragraph of the body. Maybe empty.
+    ///
+    /// Like Git, ignore comments starting with `#` and the list of `Conflicts:` that can be below the trailers.
     pub fn trailers(&self) -> Trailers<'a> {
         Trailers {
-            cursor: &self.body[self.trailer_start..],
+            cursor: &self.body[self.trailer_start..self.trailer_end],
         }
     }
 

@@ -117,4 +117,5 @@ pub(crate) fn summary(message: &BStr) -> Cow<'_, BStr> {
 pub struct BodyRef<'a> {
     body: &'a BStr,
     trailer_start: usize,
+    trailer_end: usize,
 }

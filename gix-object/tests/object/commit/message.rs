@@ -671,6 +671,57 @@ perf(response): avoid copying the body again in `text()`
     }
 
     #[test]
+    fn conflicts_below_trailers_are_neither_trailers_nor_body() {
+        for input in [
+            "body paragraph
+
+Co-authored-by: Bob <bob@example.com>
+
+# Conflicts:
+#\tsrc/lib.rs
+",
+            "body paragraph
+
+Co-authored-by: Bob <bob@example.com>
+
+Conflicts:
+\tsrc/lib.rs
+",
+        ] {
+            let body = body(input);
+            assert_eq!(
+                body.trailers().collect::<Vec<_>>(),
+                vec![TrailerRef {
+                    token: "Co-authored-by".into(),
+                    value: b"Bob <bob@example.com>".as_bstr().into(),
+                }],
+                "the list of conflicts doesn't hide the trailer, and isn't one itself"
+            );
+            assert_eq!(body.without_trailer(), "body paragraph");
+        }
+    }
+
+    #[test]
+    fn conflicts_without_trailers_remain_in_the_body() {
+        let input = "body paragraph
+
+Conflicts:
+\tsrc/lib.rs
+";
+        let body = body(input);
+        assert_eq!(
+            body.trailers().count(),
+            0,
+            "Git doesn't consider the list of conflicts a trailer"
+        );
+        assert_eq!(
+            body.without_trailer(),
+            input,
+            "nothing is removed if there are no trailers"
+        );
+    }
+
+    #[test]
     fn recognized_prefix_footer_at_exactly_twenty_five_percent_is_a_trailer_block() {
         let input = "Signed-off-by: Alice <alice@example.com>\n\
 not a trailer 1\n\

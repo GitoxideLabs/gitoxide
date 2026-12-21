@@ -43,3 +43,14 @@ baseline tab-continuation 'token: value
 \tcontinuation
 '
 baseline non-utf8 'Review: \xff'
+baseline trailer-above-commented-conflicts 'Reviewed-by: Alice
+# Conflicts:
+#\tsrc/lib.rs'
+baseline trailer-above-uncommented-conflicts 'Signed-off-by: Alice
+Conflicts:
+\tsrc/lib.rs'
+baseline uncommented-conflicts 'Conflicts:
+\tsrc/lib.rs'
+baseline comment-between-trailers 'Reviewed-by: Alice
+# comment
+Acked-by: Bob'

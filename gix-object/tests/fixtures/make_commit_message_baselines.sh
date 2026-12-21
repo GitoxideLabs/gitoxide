@@ -122,3 +122,36 @@ Reviewed-by: \xc2\xa0Alice\xc2\xa0
 Acked-by: Bob\x20\t
  \t\xc2\xa0continuation\x0c'
 trailers sole_folded_crlf 'Acked-by: Alice\r\n continuation line\r\n'
+# Git ignores comments, and what remains below trailers when concluding a merge or cherry-pick with conflicts.
+trailers above_commented_conflicts 'Co-authored-by: Bob <bob@example.com>
+
+# Conflicts:
+#\tsrc/lib.rs\n'
+trailers directly_above_commented_conflicts 'Reviewed-by: Alice <alice@example.com>
+# Conflicts:
+#\tsrc/lib.rs\n'
+trailers above_uncommented_conflicts 'Signed-off-by: Alice <alice@example.com>
+
+Conflicts:
+\tREADME.md
+
+\tsrc/lib.rs\n'
+trailers uncommented_conflicts_without_trailers 'body paragraph
+
+Conflicts:
+\tsrc/lib.rs\n'
+trailers above_conflicts_and_prose 'Signed-off-by: Alice <alice@example.com>
+
+Conflicts:
+\tsrc/lib.rs
+
+more prose\n'
+trailers around_comment 'Reviewed-by: Alice <alice@example.com>
+# comment
+Acked-by: Bob <bob@example.com>\n'
+trailers folded_above_comment 'Reviewed-by: Alice <alice@example.com>
+\tcontinuation
+# comment\n'
+trailers indented_prose_below_comment 'Reviewed-by: Alice <alice@example.com>
+# comment
+ not a continuation\n'
