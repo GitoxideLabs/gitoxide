@@ -35,7 +35,7 @@ serde = ["dep:serde", "smallvec/serde", "gix-hash/serde"]
 
 [dependencies]
 gix-trace = { version = "^0.3.2", path = "../gix-trace" }
-gix-parallel = { version = "^0.50.2", path = "../gix-parallel" }
+gix-parallel = { version = "^0.50.2", path = "../gix-parallel", features = ["once_cell"] }
 gix-hash = { version = "^0.29.0", path = "../gix-hash" }
 gix-error = { version = "^0.5.3", path = "../gix-error" }
 gix-bitmap = { version = "^0.6.2", path = "../gix-bitmap" }

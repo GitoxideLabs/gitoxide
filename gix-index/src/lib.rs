@@ -44,6 +44,20 @@ pub struct PathList {
 
 mod access;
 
+/// Configuration for [`State::prepare_icase_backing()`].
+pub mod accelerate {
+    /// How to build the tables for case-insensitive index lookups.
+    #[derive(Default, Debug, Copy, Clone, Eq, PartialEq)]
+    pub enum Mode {
+        /// For incremental updates, restricted walks or unknown workloads, probe the sorted
+        /// index first. Build file and directory tables independently as queries accumulate.
+        #[default]
+        Lazy,
+        /// For exhaustive walks, build both tables immediately in a single pass.
+        Eager,
+    }
+}
+
 ///
 pub mod init;
 
@@ -103,6 +117,9 @@ pub type PathStorage = Vec<u8>;
 pub type PathStorageRef = [u8];
 
 /// A backing store for accelerating lookups of entries in a case-sensitive and case-insensitive manner.
+///
+/// Reuse it across operations on the same borrowed index. With `gix-parallel/parallel`
+/// enabled, workers can share it and initialize each table at most once.
 pub struct AccelerateLookup<'a> {
     /// The index that owns the entries and paths used by both lookups.
     index: &'a State,

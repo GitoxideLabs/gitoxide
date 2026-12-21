@@ -2002,12 +2002,13 @@ impl RepositoryMonitor {
             let index = repo
                 .index_or_empty()
                 .or_raise(|| message("could not load index for filesystem monitoring"))?;
+            let inventory_index = inventory::Index::new(&index, self.ignore_case);
             let previous_files = self.directory_inventory.as_mut().and_then(|dirs| dirs.files.take());
             let fingerprint = self
                 .directory_inventory
                 .as_ref()
                 .filter(|_| self.index_dirty)
-                .map(|inventory| inventory.index_fingerprint(&index, self.ignore_case))
+                .map(|inventory| inventory.index_fingerprint(&inventory_index))
                 .transpose()?;
             let changed_index = fingerprint.is_some() && fingerprint != self.index_fingerprint;
             if self.inventory_dirty
@@ -2021,29 +2022,30 @@ impl RepositoryMonitor {
                 let mut directories = match self.directory_inventory.take() {
                     // Shallow registrations cannot cover children created before installation.
                     Some(_) if self.inventory_verify && !native_recursive => {
-                        inventory::worktree_directories(repo, &index)?
+                        inventory::worktree_directories(repo, &inventory_index)?
                     }
                     Some(mut directories) if !native_recursive && !changed_index && self.can_refresh_shallow() => {
                         directories.repositories = std::mem::take(&mut self.nested_repositories);
-                        directories.refresh_shallow(repo, &index, &self.changed_directories)?;
+                        directories.refresh_shallow(repo, &inventory_index, &self.changed_directories)?;
                         directories
                     }
                     Some(mut directories) => {
                         if self.inventory_dirty || changed_index {
-                            self.changed_directories.extend(directories.recheck(repo, &index)?);
+                            self.changed_directories
+                                .extend(directories.recheck(repo, &inventory_index)?);
                         }
                         if self.changed_directories.is_empty() && !self.inventory_verify {
                             directories
                         } else {
                             inventory::worktree_directories_reusing(
                                 repo,
-                                &index,
+                                &inventory_index,
                                 Some(&directories),
                                 &self.changed_directories,
                             )?
                         }
                     }
-                    _ => inventory::worktree_directories(repo, &index)?,
+                    _ => inventory::worktree_directories(repo, &inventory_index)?,
                 };
                 let mut watches = directories.watches_for_backend(native_recursive);
                 if !self.metadata_is_shared() {
@@ -2063,7 +2065,7 @@ impl RepositoryMonitor {
                 }
                 self.directories = inventory::directory_lookup(directories.paths.keys().cloned());
                 self.nested_repositories = std::mem::take(&mut directories.repositories);
-                self.index_fingerprint = Some(directories.index_fingerprint(&index, self.ignore_case)?);
+                self.index_fingerprint = Some(directories.index_fingerprint(&inventory_index)?);
                 self.directory_inventory = Some(directories);
             }
             if let (Some(root), Some(directories)) = (&self.layout.worktree, &mut self.directory_inventory) {

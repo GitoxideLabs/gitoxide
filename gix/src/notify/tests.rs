@@ -803,7 +803,7 @@ fn ignored_file_events_are_filtered_before_scope_limits_and_status_publication()
     let cached_paths;
     {
         let index = repo.index()?;
-        let mut dirs = inventory::worktree_directories(&repo, &index)?;
+        let mut dirs = inventory::worktree_directories(&repo, &inventory::Index::new(&index, true))?;
         let files = excludes::FileFilter::new(&repo, &root, &index, true, &project.tracked_paths)?;
         #[cfg(feature = "status-monitor")]
         {
@@ -1776,6 +1776,7 @@ fn inventory_honors_nested_ignores_and_nested_repository_boundaries() -> TestRes
     assert!(status.success(), "a disposable nested repository initializes");
     let repo = open(root)?;
     let index = repo.index_or_empty()?;
+    let index = inventory::Index::new(&index, repo.config.fs_capabilities(None)?.ignore_case);
     let inventory = inventory::worktree_directories(&repo, &index)?;
     let recursive = inventory::recursive_root_watch(root)?;
     assert_eq!(
@@ -1860,6 +1861,7 @@ fn inventory_rechecks_exclusions_and_rediscovers_only_reenabled_subtrees() -> Te
     std::fs::write(root.join(".gitignore"), "ignored/\n")?;
     let repo = open(&root)?;
     let index = repo.index_or_empty()?;
+    let index = inventory::Index::new(&index, repo.config.fs_capabilities(None)?.ignore_case);
     let mut inventory = inventory::worktree_directories(&repo, &index)?;
     assert!(
         !inventory.watches.contains_key(&root.join("ignored")),
@@ -1908,12 +1910,13 @@ fn inventory_rechecks_exclusions_and_rediscovers_only_reenabled_subtrees() -> Te
     );
     std::fs::write(root.join(".gitignore"), "ignored/\n")?;
     inventory.recheck(&open(&root)?, &index)?;
-    let before = inventory.index_fingerprint(&index, false)?;
+    let before = inventory.index_fingerprint(&index)?;
     gix_testtools::git(&root, "add -f -- ignored/deep/file")?;
     let repo = open(&root)?;
     let index = repo.index_or_empty()?;
+    let index = inventory::Index::new(&index, repo.config.fs_capabilities(None)?.ignore_case);
     assert_ne!(
-        inventory.index_fingerprint(&index, false)?,
+        inventory.index_fingerprint(&index)?,
         before,
         "tracking an ignored path changes coverage"
     );
@@ -1939,6 +1942,7 @@ fn directory_changes_reuse_unaffected_recursive_subtrees() -> TestResult {
     std::fs::create_dir_all(root.join("other/deep/deeper"))?;
     let repo = open(&root)?;
     let index = repo.index_or_empty()?;
+    let index = inventory::Index::new(&index, repo.config.fs_capabilities(None)?.ignore_case);
     let inventory = inventory::worktree_directories(&repo, &index)?;
     std::fs::create_dir_all(root.join("visible/new/a/cache/deep"))?;
     std::fs::write(root.join("visible/new/.gitignore"), "cache/\n")?;
@@ -2692,6 +2696,7 @@ fn unicode_and_case_aliases_use_the_native_physical_root_without_precomposition(
             "missing dependency suffixes retain the existing ancestor's physical spelling"
         );
         let index = repo.index_or_empty()?;
+        let index = inventory::Index::new(&index, repo.config.fs_capabilities(None)?.ignore_case);
         let directories = inventory::worktree_directories(&repo, &index)?;
         assert!(
             directories.paths.contains_key(&physical) && !directories.paths.contains_key(&physical.join(".git")),
@@ -3996,6 +4001,7 @@ fn shallow_verification_revisits_only_new_subtrees() -> TestResult {
     std::fs::write(root.join(".gitignore"), "ignored/\n")?;
     let repo = open(&root)?;
     let index = repo.index_or_empty()?;
+    let index = inventory::Index::new(&index, repo.config.fs_capabilities(None)?.ignore_case);
     let mut inventory = inventory::worktree_directories(&repo, &index)?;
     std::fs::create_dir_all(root.join("incoming/child"))?;
     let changed = HashSet::from([root.join("incoming")]);
@@ -4018,8 +4024,8 @@ fn shallow_verification_revisits_only_new_subtrees() -> TestResult {
         "local registration agrees with fresh discovery"
     );
     assert_eq!(
-        inventory.index_fingerprint(&index, false)?,
-        full.index_fingerprint(&index, false)?,
+        inventory.index_fingerprint(&index)?,
+        full.index_fingerprint(&index)?,
         "both ignored boundaries are retained"
     );
     Ok(())

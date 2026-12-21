@@ -351,7 +351,7 @@ pub fn try_collect_filtered_opts(
         cwd.push(suffix);
     }
     let git_dir_realpath = gix_path::realpath_opts(&git_dir, &cwd, gix_path::realpath::MAX_SYMLINKS)?;
-    let lookup = index.prepare_icase_backing();
+    let lookup = index.prepare_icase_backing(gix_index::accelerate::Mode::Lazy);
     cb(
         delegate,
         walk::Context {

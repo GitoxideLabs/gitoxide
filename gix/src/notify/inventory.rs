@@ -311,13 +311,37 @@ impl gix_dir::walk::Delegate for Directories {
     }
 }
 
-pub(super) fn worktree_directories(repo: &Repository, index: &gix_index::State) -> Result<Directories> {
+pub(super) struct Index<'a> {
+    state: &'a gix_index::State,
+    lookup: Option<gix_index::AccelerateLookup<'a>>,
+}
+
+impl<'a> Index<'a> {
+    pub(super) fn new(state: &'a gix_index::State, ignore_case: bool) -> Self {
+        Self {
+            state,
+            lookup: ignore_case.then(|| state.prepare_icase_backing(gix_index::accelerate::Mode::Lazy)),
+        }
+    }
+
+    fn tracks_directory(&self, path: &crate::bstr::BStr) -> bool {
+        match &self.lookup {
+            Some(lookup) => self.state.path_is_directory_icase(path, true, lookup),
+            None => self.state.path_is_directory(path),
+        }
+    }
+}
+
+pub(super) fn worktree_directories(repo: &Repository, index: &Index<'_>) -> Result<Directories> {
+    if let Some(lookup) = &index.lookup {
+        lookup.prepare_all();
+    }
     worktree_directories_reusing(repo, index, None, &HashSet::new())
 }
 
 pub(super) fn worktree_directories_reusing(
     repo: &Repository,
-    index: &gix_index::State,
+    index: &Index<'_>,
     previous: Option<&Directories>,
     changed: &HashSet<PathBuf>,
 ) -> Result<Directories> {
@@ -332,7 +356,7 @@ pub(super) fn worktree_directories_reusing(
     let root = root.as_path();
     let mut excludes = repo
         .excludes(
-            index,
+            index.state,
             None,
             gix_worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
         )
@@ -341,7 +365,7 @@ pub(super) fn worktree_directories_reusing(
     let mut pathspec = gix_pathspec::Search::from_specs(std::iter::empty(), None, root)
         .or_raise(|| message("could not prepare unrestricted monitor pathspec"))?;
     let git_dir = super::absolute_path(repo.git_dir(), repo.current_dir(), caps.precompose_unicode)?;
-    let lookup = caps.ignore_case.then(|| index.prepare_icase_backing());
+
     let mut directories = Directories {
         root: root.to_owned(),
         files: None,
@@ -374,8 +398,8 @@ pub(super) fn worktree_directories_reusing(
         gix_dir::walk::Context {
             git_dir_realpath: &git_dir,
             current_dir: repo.current_dir(),
-            index,
-            ignore_case_index_lookup: lookup.as_ref(),
+            index: index.state,
+            ignore_case_index_lookup: index.lookup.as_ref(),
             pathspec: &mut pathspec,
             pathspec_attributes: &mut |_, _, _, _| Ok(()),
             excludes: Some(&mut excludes.inner),
@@ -411,7 +435,7 @@ impl Directories {
     pub(super) fn refresh_shallow(
         &mut self,
         repo: &Repository,
-        index: &gix_index::State,
+        index: &Index<'_>,
         changed: &HashSet<PathBuf>,
     ) -> Result {
         let update = worktree_directories_reusing(repo, index, None, changed)?;
@@ -462,15 +486,11 @@ impl Directories {
             .collect()
     }
 
-    pub(super) fn index_fingerprint(&self, index: &gix_index::State, ignore_case: bool) -> Result<gix_hash::ObjectId> {
+    pub(super) fn index_fingerprint(&self, index: &Index<'_>) -> Result<gix_hash::ObjectId> {
         let mut hash = gix_hash::hasher(gix_hash::Kind::longest());
-        hash.update(index_fingerprint(index)?.as_slice());
-        let lookup = (ignore_case && !self.ignored.is_empty()).then(|| index.prepare_icase_backing());
+        hash.update(index_fingerprint(index.state)?.as_slice());
         for path in &self.ignored {
-            let tracked = lookup.as_ref().map_or_else(
-                || index.path_is_directory(path.as_ref()),
-                |lookup| index.path_is_directory_icase(path.as_ref(), ignore_case, lookup),
-            );
+            let tracked = index.tracks_directory(path.as_ref());
             hash.update(&(path.len() as u64).to_le_bytes());
             hash.update(path);
             hash.update(&[u8::from(tracked)]);
@@ -480,15 +500,14 @@ impl Directories {
 
     /// Re-evaluate known directories without enumerating their contents. Reenabled subtrees need
     /// local discovery because their contents could change while they were not watched.
-    pub(super) fn recheck(&mut self, repo: &Repository, index: &gix_index::State) -> Result<HashSet<PathBuf>> {
+    pub(super) fn recheck(&mut self, repo: &Repository, index: &Index<'_>) -> Result<HashSet<PathBuf>> {
         #[cfg(test)]
         {
             self.read_dir_calls = 0;
         }
-        let ignore_case = repo.config.fs_capabilities(None)?.ignore_case;
-        let mut lookup = None;
+        let ignore_case = index.lookup.is_some();
         let mut excludes = repo.excludes(
-            index,
+            index.state,
             None,
             gix_worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
         )?;
@@ -499,11 +518,12 @@ impl Directories {
         let mut gitlinks = Vec::new();
         let mut sparse = Vec::new();
         for entry in index
+            .state
             .entries()
             .iter()
             .filter(|entry| matches!(entry.mode, gix_index::entry::Mode::COMMIT | gix_index::entry::Mode::DIR))
         {
-            let path = self.root.join(gix_path::from_bstr(entry.path(index))?);
+            let path = self.root.join(gix_path::from_bstr(entry.path(index.state))?);
             if entry.mode == gix_index::entry::Mode::COMMIT {
                 gitlinks.push(path);
             } else if entry.flags.contains(gix_index::entry::Flags::SKIP_WORKTREE) {
@@ -530,16 +550,7 @@ impl Directories {
             let ignored = excludes
                 .at_entry(relative.as_ref(), Some(gix_index::entry::Mode::DIR))?
                 .is_excluded();
-            let tracked = ignored
-                && if ignore_case {
-                    index.path_is_directory_icase(
-                        relative.as_ref(),
-                        true,
-                        lookup.get_or_insert_with(|| index.prepare_icase_backing()),
-                    )
-                } else {
-                    index.path_is_directory(relative.as_ref())
-                };
+            let tracked = ignored && index.tracks_directory(relative.as_ref());
             if ignored {
                 self.ignored.insert(relative.into_owned());
             }

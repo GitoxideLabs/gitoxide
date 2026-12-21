@@ -145,14 +145,18 @@ impl State {
 
     /// Return a data structure to help with case-insensitive lookups.
     ///
-    /// The index must be sorted. Sparse queries skip unrelated ranges of large indexes.
-    /// Repeated queries build hash tables for files and directories independently.
-    pub fn prepare_icase_backing(&self) -> AccelerateLookup<'_> {
-        AccelerateLookup {
+    /// The index must be sorted. Use [`AccelerateLookup::prepare_all()`] to switch from
+    /// lazy probing to exhaustive access without discarding previously built tables.
+    pub fn prepare_icase_backing(&self, mode: crate::accelerate::Mode) -> AccelerateLookup<'_> {
+        let lookup = AccelerateLookup {
             index: self,
             files: Lookup::new(),
             dirs: Lookup::new(),
+        };
+        if mode == crate::accelerate::Mode::Eager {
+            lookup.prepare_all();
         }
+        lookup
     }
 
     /// Return the entry at `path` that is at the lowest available stage, using `lookup` for acceleration.

@@ -20,7 +20,7 @@ fn entry_by_path() {
 #[test]
 fn dirwalk_api_and_icase_support() {
     let file = Fixture::Loose("ignore-case-realistic").open();
-    let icase = file.prepare_icase_backing();
+    let icase = file.prepare_icase_backing(gix_index::accelerate::Mode::Eager);
     for entry in file.entries() {
         let entry_path = entry.path(&file);
         let a = file.entry_by_path_icase(entry_path, false, &icase);
@@ -93,7 +93,7 @@ fn entry_closest_to_directory_or_directory_with_submodule() {
 #[test]
 fn entry_closest_to_directory_or_directory_icase_with_submodule() {
     let file = Fixture::Generated("v2_all_file_kinds").open();
-    let icase = file.prepare_icase_backing();
+    let icase = file.prepare_icase_backing(gix_index::accelerate::Mode::Lazy);
 
     assert!(
         file.entry_closest_to_directory_or_directory_icase("D".into(), true, &icase)
@@ -153,8 +153,9 @@ fn lookups_across_disjoint_directory_spellings() {
         index.dangerously_push_entry(Default::default(), hash.null(), stage.into(), mode, path.into());
     }
     index.sort_entries();
-    let lookup = index.prepare_icase_backing();
-    std::thread::scope(|scope| {
+    let lookup = index.prepare_icase_backing(gix_index::accelerate::Mode::Lazy);
+    gix_parallel::threads(|scope| {
+        scope.spawn(|| lookup.prepare_all());
         for path in ["foo/bar/C", "Foo/Bar/A", "Foo/bar/B"] {
             let (index, lookup) = (&index, &lookup);
             scope.spawn(move || {
@@ -195,7 +196,7 @@ fn lookups_across_disjoint_directory_spellings() {
 #[test]
 fn ignorecase_clashes_and_order() {
     let file = icase_fixture();
-    let icase = file.prepare_icase_backing();
+    let icase = file.prepare_icase_backing(gix_index::accelerate::Mode::Lazy);
     for entry in file.entries() {
         let entry_path = entry.path(&file);
         let a = file.entry_by_path_icase(entry_path, false, &icase);
@@ -626,7 +627,7 @@ fn path_is_directory() {
 #[test]
 fn path_is_directory_icase() {
     let file = Fixture::Loose("ignore-case-realistic").open();
-    let icase = file.prepare_icase_backing();
+    let icase = file.prepare_icase_backing(gix_index::accelerate::Mode::Lazy);
 
     // Test case-sensitive matching
     assert!(
@@ -666,7 +667,7 @@ fn path_is_directory_icase() {
 #[test]
 fn path_is_directory_icase_with_submodule() {
     let file = Fixture::Generated("v2_all_file_kinds").open();
-    let icase = file.prepare_icase_backing();
+    let icase = file.prepare_icase_backing(gix_index::accelerate::Mode::Lazy);
 
     assert!(
         file.path_is_directory_icase("SUB-worktree".into(), true, &icase),
@@ -703,7 +704,7 @@ fn path_is_directory_icase_with_submodule() {
 #[test]
 fn path_is_directory_icase_with_clashes() {
     let file = icase_fixture();
-    let icase = file.prepare_icase_backing();
+    let icase = file.prepare_icase_backing(gix_index::accelerate::Mode::Lazy);
 
     // Test directory detection with case clashes
     assert!(

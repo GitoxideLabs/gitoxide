@@ -332,8 +332,10 @@ pub struct DirwalkContext<'a> {
     ///
     /// Must be set if [`ignore_case`](gix_dir::walk::Options::ignore_case) is `true`, or else some entries won't be found if their case is different.
     ///
-    /// [Read more in `gix-dir`](gix_dir::walk::Context::ignore_case_index_lookup).
-    pub ignore_case_index_lookup: Option<&'a gix_index::AccelerateLookup<'a>>,
+    /// The mode controls preparation in the walk worker. `Eager` finishes construction of
+    /// the supplied lookup there, so it can overlap with tracked-file checks. `Lazy` uses it as is.
+    /// See also [`gix_dir::walk::Context::ignore_case_index_lookup`].
+    pub ignore_case_index_lookup: Option<(&'a gix_index::AccelerateLookup<'a>, gix_index::accelerate::Mode)>,
 }
 
 /// Observe the status of an entry by comparing an index entry to the worktree, along

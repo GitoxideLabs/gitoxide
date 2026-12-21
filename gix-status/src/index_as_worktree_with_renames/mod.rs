@@ -129,13 +129,22 @@ pub(super) mod function {
                                     .then(|| ctx.resource_cache.attr_stack.clone());
                                 let mut pathspec = ctx.pathspec.clone();
                                 move || {
+                                    let lookup = dirwalk_ctx.ignore_case_index_lookup.map(|(lookup, mode)| {
+                                        if options.ignore_case
+                                            && mode == gix_index::accelerate::Mode::Eager
+                                            && !interrupted()
+                                        {
+                                            lookup.prepare_all();
+                                        }
+                                        lookup
+                                    });
                                     gix_dir::walk(
                                         worktree,
                                         gix_dir::walk::Context {
                                             git_dir_realpath: dirwalk_ctx.git_dir_realpath,
                                             current_dir: dirwalk_ctx.current_dir,
                                             index,
-                                            ignore_case_index_lookup: dirwalk_ctx.ignore_case_index_lookup,
+                                            ignore_case_index_lookup: lookup,
                                             pathspec: &mut pathspec,
                                             pathspec_attributes: &mut |relative_path, _, is_dir, out| {
                                                 let stack = pathspec_attr_stack

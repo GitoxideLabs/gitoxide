@@ -135,8 +135,13 @@ impl Repository {
             .with_lenient_default(self.config.lenient_config)?
             // if unset, default to enabled on Windows. Good for missing Git installations that would turn it on by installation config
             .unwrap_or(cfg!(windows));
-        let accelerate_lookup =
-            (fs_caps.ignore_case && options.dirwalk_options.is_some()).then(|| index.prepare_icase_backing());
+        let accelerate_lookup = (fs_caps.ignore_case && options.dirwalk_options.is_some())
+            .then(|| index.prepare_icase_backing(gix_index::accelerate::Mode::Lazy));
+        let walk_mode = if pathspec.search.patterns().len() == 0 {
+            gix_index::accelerate::Mode::Eager
+        } else {
+            gix_index::accelerate::Mode::Lazy
+        };
         let mut resource_cache = crate::diff::resource_cache(
             self,
             gix_diff::blob::pipeline::Mode::ToGit,
@@ -165,7 +170,7 @@ impl Repository {
                 dirwalk: gix_status::index_as_worktree_with_renames::DirwalkContext {
                     git_dir_realpath: git_dir_realpath.as_path(),
                     current_dir: cwd,
-                    ignore_case_index_lookup: accelerate_lookup.as_ref(),
+                    ignore_case_index_lookup: accelerate_lookup.as_ref().map(|lookup| (lookup, walk_mode)),
                 },
             },
             should_interrupt,
