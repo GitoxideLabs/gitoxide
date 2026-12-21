@@ -1991,7 +1991,6 @@ version = "0.58.0"
 dependencies = [
  "bstr",
  "defer",
- "dunce",
  "gix-error",
  "gix-fs",
  "gix-path",

@@ -2,6 +2,24 @@ use bstr::ByteSlice;
 use gix_path::{to_unix_separators, to_windows_separators};
 
 #[test]
+fn strip_verbatim_prefix_on_windows() {
+    use std::path::Path;
+    let path = Path::new(r"\\?\C:\repo");
+    let expected = if cfg!(windows) { Path::new(r"C:\repo") } else { path };
+    assert_eq!(
+        gix_path::strip_verbatim_prefix_on_windows(path),
+        expected,
+        "match Git's ordinary drive paths on Windows"
+    );
+    let special = Path::new(r"\\?\C:\repo\NUL");
+    assert_eq!(
+        gix_path::strip_verbatim_prefix_on_windows(special),
+        special,
+        "retain the prefix for reserved names"
+    );
+}
+
+#[test]
 fn assure_unix_separators() {
     assert_eq!(to_unix_separators(b"no-backslash".as_bstr()).as_bstr(), "no-backslash");
 

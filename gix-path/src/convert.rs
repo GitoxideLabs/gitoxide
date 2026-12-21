@@ -14,6 +14,17 @@ fn utf8_error() -> gix_error::Message {
     gix_error::validation("Could not convert to UTF8 or from UTF8 due to ill-formed input")
 }
 
+/// Remove the Windows verbatim prefix from `path` when it can be represented as an ordinary drive path.
+/// This lets callers compare paths from Git with paths from [`std::fs::canonicalize()`] without
+/// changing how [`crate::realpath()`] handles verbatim inputs. Does nothing on other platforms.
+///
+/// For example, on Windows: `\\?\C:\repo` -> `C:\repo`.
+pub fn strip_verbatim_prefix_on_windows(path: &Path) -> &Path {
+    #[cfg(windows)]
+    let path = dunce::simplified(path);
+    path
+}
+
 /// Like [`into_bstr()`], but takes `OsStr` as input for a lossless, but fallible, conversion.
 pub fn os_str_into_bstr(path: &OsStr) -> Result<&BStr> {
     #[cfg(unix)]
