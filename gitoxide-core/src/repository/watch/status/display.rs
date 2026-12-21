@@ -22,6 +22,7 @@ use gix::{
 
 pub(super) struct Log<'a> {
     pub base: &'a Path,
+    pub repository: Option<&'a Path>,
     pub start: Instant,
     pub out: &'a mut dyn Write,
     pub err: &'a mut dyn Write,
@@ -29,8 +30,24 @@ pub(super) struct Log<'a> {
 }
 
 impl Log<'_> {
+    pub fn in_repository<'a>(&'a mut self, repository: Option<&'a Path>) -> Log<'a> {
+        Log {
+            base: repository.and_then(Path::parent).unwrap_or(self.base),
+            repository,
+            start: self.start,
+            out: self.out,
+            err: self.err,
+            color: self.color,
+        }
+    }
+
     pub fn label(&self, root: &Path) -> String {
         path(root.strip_prefix(self.base).unwrap_or(root))
+    }
+
+    fn repository_label(&self) -> String {
+        self.repository
+            .map_or_else(String::new, |repository| format!("  [repo {}]", path(repository)))
     }
 
     pub fn event(&mut self, root: &Path, context: &str, lines: &[String]) -> Result<()> {
@@ -41,9 +58,10 @@ impl Log<'_> {
         };
         writeln!(
             self.out,
-            "{dim}[{:8.3}s]{reset} {bold}## {}{reset}  {context}",
+            "{dim}[{:8.3}s]{reset} {bold}## {}{reset}{}  {context}",
             self.start.elapsed().as_secs_f64(),
-            self.label(root)
+            self.label(root),
+            self.repository_label()
         )
         .or_error()?;
         for line in lines {
@@ -55,9 +73,10 @@ impl Log<'_> {
     pub fn error(&mut self, root: &Path, error: &gix::Error) -> Result<()> {
         writeln!(
             self.err,
-            "[{:8.3}s] {}  retrying · {error:#}",
+            "[{:8.3}s] {}{}  retrying · {error:#}",
             self.start.elapsed().as_secs_f64(),
-            self.label(root)
+            self.label(root),
+            self.repository_label()
         )
         .or_error()
     }
