@@ -865,6 +865,13 @@ pub mod worktree {
             #[clap(value_name = "COMMIT-ISH", value_parser = crate::shared::AsBString)]
             commit_ish: Option<BString>,
         },
+        /// Move the selected main checkout, linked worktree or bare repository to a new location.
+        ///
+        /// The move is not atomic. If it fails, you may need to run `git worktree repair`.
+        Relocate {
+            /// A path that does not exist and whose parent directory exists.
+            destination: PathBuf,
+        },
         /// Remove a linked worktree and its private Git directory, keeping its branch.
         Remove {
             /// Discard changes and initialized submodules; repeat to override a worktree lock.
