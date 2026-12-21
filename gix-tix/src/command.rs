@@ -95,7 +95,7 @@ enum Command {
     #[command(subcommand)]
     Rebase(rebase::Command),
     /// Switch between this repository's worktrees.
-    #[command(visible_alias = "wt")]
+    #[command(visible_aliases = ["wt", "worktree"])]
     Worktrunk {
         #[command(subcommand)]
         command: Option<WorktrunkCommand>,
@@ -126,6 +126,12 @@ enum WorktrunkCommand {
         /// Path at which to create a worktree.
         #[arg(long, value_name = "PATH", requires = "switch_target")]
         path: Option<PathBuf>,
+    },
+    /// Move this linked worktree to the default path for its branch.
+    Match {
+        /// Rename the checked-out branch first, without replacing another branch.
+        #[arg(value_name = "NEW_BRANCH")]
+        new_branch: Option<OsString>,
     },
     /// Remove a linked worktree and its associated branch when safe.
     Remove {
@@ -394,7 +400,11 @@ impl Platform {
             Command::Worktrunk { command } => {
                 if matches!(
                     &command,
-                    Some(WorktrunkCommand::Switch { .. } | WorktrunkCommand::Remove { .. })
+                    Some(
+                        WorktrunkCommand::Switch { .. }
+                            | WorktrunkCommand::Match { .. }
+                            | WorktrunkCommand::Remove { .. }
+                    )
                 ) {
                     crate::edit::rebase::session::ensure_idle(&repository)?;
                 }
@@ -416,6 +426,9 @@ impl Platform {
                             detach,
                             quit_on_finish,
                         )
+                    }
+                    Some(WorktrunkCommand::Match { new_branch }) => {
+                        crate::worktrunk::match_branch(repository, new_branch.as_deref())
                     }
                     Some(WorktrunkCommand::Remove {
                         target,

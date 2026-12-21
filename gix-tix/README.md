@@ -123,7 +123,7 @@ for identity, eligibility, and caching rules.
 
 ## Worktrees
 
-`tix worktrunk` (or `tix wt`) opens a worktree picker with the selected
+`tix worktrunk` (also `tix wt` or `tix worktree`) opens a worktree picker with the selected
 worktree's interactive history below it. Install its `wt` shell wrapper by
 evaluating `tix worktrunk shell-init bash` or `zsh`, piping the `fish` output to
 `source`, or loading the generated `nushell`/`powershell` script from the
@@ -134,6 +134,13 @@ wrapper which uses `gix tix` throughout.
 unchecked-out local branch. `wt switch --new-branch BRANCH` creates a missing
 branch at the logical Tix HEAD, or reuses it if it exists. `--path PATH`
 overrides the default sibling path.
+
+`wt match` moves the current linked checkout to the default path for its
+branch. To repurpose it, use `wt match feature/next`: this renames the
+current branch to `feature/next` and moves the checkout beside `repo` as
+`repo.feature-next`, keeping the index and local changes. It doesn't switch
+to an existing branch or replace an occupied path. The wrapper follows the
+move; without it, `tix worktree match` prints the resulting path.
 
 Selecting a worktree in the picker also returns to the shell and changes its
 directory. Open `tix -X` (or `tix --auto-hide`) there to immediately hide commits

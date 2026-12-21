@@ -800,18 +800,7 @@ where
         }
     }
 
-    let target = gix::path::os_str_into_bstr(target)
-        .or_raise(|| message!("branch name {} is not valid UTF-8", target.to_string_lossy()))?;
-    let target_bytes: &gix::bstr::BStr = target;
-    let branch: gix::refs::FullName = if target_bytes.starts_with(b"refs/heads/") {
-        gix::refs::FullName::try_from(target_bytes).or_raise(|| message("target is not a valid local branch name"))?
-    } else {
-        gix::refs::Category::LocalBranch
-            .to_full_name(target_bytes)
-            .or_raise(|| message("target is not a valid local branch name"))?
-    };
-    gix::validate::reference::branch_name(branch.as_bstr())
-        .or_raise(|| message("target is not a valid local branch name"))?;
+    let branch = local_branch(target)?;
     let branch_exists = repository
         .try_find_reference(branch.as_bstr())
         .or_raise(|| message!("could not read local branch {branch}"))?
@@ -819,7 +808,8 @@ where
     if !branch_exists {
         gix::error::ensure!(
             create_branch_if_missing,
-            "target is neither an existing worktree path nor a local branch: {target}"
+            "target is neither an existing worktree path nor a local branch: {}",
+            target.to_string_lossy()
         );
         let head_id = logical_head(repository)?
             .commit_id
@@ -925,6 +915,21 @@ where
         .to_owned())
 }
 
+fn local_branch(target: &OsStr) -> Result<gix::refs::FullName> {
+    let target_bytes = gix::path::os_str_into_bstr(target)
+        .or_raise(|| message!("branch name {} is not valid UTF-8", target.to_string_lossy()))?;
+    let branch: gix::refs::FullName = if target_bytes.starts_with(b"refs/heads/") {
+        gix::refs::FullName::try_from(target_bytes).or_raise(|| message("target is not a valid local branch name"))?
+    } else {
+        gix::refs::Category::LocalBranch
+            .to_full_name(target_bytes)
+            .or_raise(|| message("target is not a valid local branch name"))?
+    };
+    gix::validate::reference::branch_name(branch.as_bstr())
+        .or_raise(|| message("target is not a valid local branch name"))?;
+    Ok(branch)
+}
+
 fn default_path(repository: &gix::Repository, suffix: &gix::bstr::BStr) -> Result<PathBuf> {
     let main = repository
         .main_repo()
@@ -946,6 +951,99 @@ fn default_path(repository: &gix::Repository, suffix: &gix::bstr::BStr) -> Resul
     }
     destination.push(gix::path::from_bstr(suffix.as_bstr())?.as_ref());
     Ok(parent.join(destination))
+}
+
+/// Reuse the checkout, its private Git directory and its index instead of creating a replacement.
+pub(crate) fn match_branch(repository: gix::Repository, new_branch: Option<&OsStr>) -> Result<()> {
+    use gix::error::{Exn, ensure};
+
+    let worktree = repository
+        .worktree()
+        .filter(|wt| !wt.is_main())
+        .ok_or_raise(|| message("matching a branch requires a linked worktree"))?;
+    ensure!(!worktree.is_locked(), "cannot match a locked worktree");
+    let branch = repository
+        .head_name()?
+        .filter(|name| name.category() == Some(gix::refs::Category::LocalBranch))
+        .ok_or_raise(|| message("matching a worktree requires a checked-out local branch"))?;
+    let rename = new_branch.map(local_branch).transpose()?.filter(|name| name != &branch);
+    let target = rename.as_ref().unwrap_or(&branch);
+    let source = gix::path::realpath(worktree.base())?;
+    let destination = absolute(&default_path(&repository, target.shorten())?).or_error()?;
+    let common = gix::path::realpath(repository.common_dir())?;
+    drop(repository);
+
+    let moving = source != destination;
+    if moving {
+        // Git would treat an existing directory as a parent and nest the checkout inside it.
+        match destination.symlink_metadata() {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).or_raise(|| message!("could not inspect {}", destination.display())),
+            Ok(_) => gix::error::bail!("worktree destination already exists: {}", destination.display()),
+        }
+        // Release the current-directory handle before Git renames the checkout on Windows.
+        std::env::set_current_dir(&common).or_raise(|| message("could not leave the worktree before moving it"))?;
+    }
+    let rename_branch = |from: &gix::refs::FullName, to: &gix::refs::FullName| {
+        run_git(
+            crate::git_command(&source)
+                .args(["branch", "-m", "--"])
+                .arg(gix::path::from_bstr(from.shorten())?.as_ref())
+                .arg(gix::path::from_bstr(to.shorten())?.as_ref()),
+            "rename branch",
+        )
+    };
+    if let Some(new) = &rename {
+        rename_branch(&branch, new)?;
+    }
+    if moving
+        && let Err(err) = run_git(
+            crate::git_command(&common)
+                .args(["worktree", "move", "--"])
+                .arg(&source)
+                .arg(&destination),
+            "move worktree",
+        )
+    {
+        if source.is_dir() {
+            if let Some(new) = &rename
+                && let Err(rollback) = rename_branch(new, &branch)
+            {
+                return Err(Exn::raise_all(
+                    [err, rollback],
+                    message!("worktree move failed and could not restore {branch}"),
+                )
+                .into());
+            }
+        } else if destination.is_dir() {
+            // The rename can succeed before Git fails to update the registration.
+            emit_handoff(&destination)?;
+        }
+        return Err(err);
+    }
+    emit_handoff(&destination)
+}
+
+fn run_git(command: &mut std::process::Command, action: &str) -> Result<()> {
+    let output = command
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .output()
+        .or_raise(|| message!("could not launch Git to {action}"))?;
+    gix::error::ensure!(
+        output.status.success(),
+        "could not {action}: {}",
+        output.stderr.to_str_lossy().trim()
+    );
+    Ok(())
+}
+
+fn emit_handoff(path: &Path) -> Result<()> {
+    if !write_shell_handoff(path)? {
+        println!("{}", path.display());
+    }
+    Ok(())
 }
 
 /// Run the picker, or resolve an explicit switch target without opening the terminal UI.
@@ -985,10 +1083,7 @@ pub(crate) fn run(
         };
         selected
     };
-    if !write_shell_handoff(&selected)? {
-        println!("{}", selected.display());
-    }
-    Ok(())
+    emit_handoff(&selected)
 }
 
 /// Print the fully populated worktree picker table without opening the terminal UI.
