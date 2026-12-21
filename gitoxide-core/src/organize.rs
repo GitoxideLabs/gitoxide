@@ -143,6 +143,7 @@ fn handle(
     mode: Mode,
     git_workdir: &Path,
     canonicalized_destination: &Path,
+    ignore_case: bool,
     origin_url: Option<&BStr>,
     progress: &mut impl Progress,
 ) -> Result<()> {
@@ -228,9 +229,12 @@ fn handle(
         );
     }
 
-    if source != destination
-        && source != canonicalized_destination
-        && source.starts_with(canonicalized_destination)
+    let is_current_location =
+        |candidate: &Path| source == candidate || ignore_case && same_existing_location(source, candidate);
+    if destination_metadata.is_ok() && is_current_location(destination) {
+        return Ok(());
+    }
+    if (ignore_case || source.starts_with(canonicalized_destination))
         && origin_url.is_none()
         && config
             .sections_by_name("remote")
@@ -242,16 +246,18 @@ fn handle(
             .filter_map(|url| gix_url::Url::from_bytes(url.as_bstr()).ok())
             .filter_map(|url| destination_for_url(&url).ok().flatten())
             .filter_map(|path| realpath(path).ok())
-            .any(|path| strip_verbatim_prefix_on_windows(&path) == source)
+            .any(|path| {
+                let path = strip_verbatim_prefix_on_windows(&path);
+                path != canonicalized_destination
+                    && path.starts_with(canonicalized_destination)
+                    && is_current_location(path)
+            })
     {
         return Ok(());
     }
 
     match destination_metadata {
         Ok(_) => {
-            if source == destination {
-                return Ok(());
-            }
             progress.info(format!(
                 "Skipping repository \"{}\": destination \"{}\" already exists",
                 git_workdir.display(),
@@ -289,6 +295,22 @@ fn handle(
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn same_existing_location(left: &Path, right: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let (Ok(left), Ok(right)) = (fs::metadata(left), fs::metadata(right)) else {
+        return false;
+    };
+    left.ino() != 0 && (left.dev(), left.ino()) == (right.dev(), right.ino())
+}
+
+#[cfg(not(unix))]
+fn same_existing_location(left: &Path, right: &Path) -> bool {
+    left.canonicalize()
+        .is_ok_and(|left| right.canonicalize().is_ok_and(|right| left == right))
 }
 
 fn move_repository(source: &Path, destination: &Path, destination_root: &Path) -> Result<()> {
@@ -378,6 +400,7 @@ pub fn discover<P: NestedProgress>(
 /// Relocate repositories under `source_dir` to paths derived from their origin URLs below `destination`.
 ///
 /// A repository already at the location matching any of its configured remote fetch URLs stays in place.
+/// The destination root's filesystem determines whether differently cased paths can match an existing checkout.
 /// Skip destinations that already exist, preserving both paths, in execution and simulation modes.
 /// Linked worktrees keep their locations. A repository containing one of its linked checkouts also stays in place.
 /// Simulation assumes worktree links can be updated and does not inspect or lock them.
@@ -419,13 +442,14 @@ pub fn run_with_origin_override<P: NestedProgress>(
         message("Failed to resolve repository destination root").with("destination_root", destination.as_ref())
     })?;
     let destination = strip_verbatim_prefix_on_windows(&destination);
+    let ignore_case = gix::fs::Capabilities::probe_dir(destination).ignore_case;
     let mut repositories =
         find_git_repository_workdirs(source_dir, progress.add_child("Searching repositories"), false, threads)
             .filter_map(|(path, kind)| (kind == gix::repository::Kind::Common).then_some(path))
             .collect::<Vec<_>>();
     repositories.sort_unstable();
     for path_to_move in repositories {
-        if let Err(err) = handle(mode, &path_to_move, destination, origin_url, &mut progress) {
+        if let Err(err) = handle(mode, &path_to_move, destination, ignore_case, origin_url, &mut progress) {
             progress.fail(format!(
                 "Failed to organize repository {:?}: {}",
                 path_to_move.display(),
