@@ -1,23 +1,16 @@
 use std::cmp::Ordering;
 
-use gix_error::{Result, ResultExt, bail, message};
+use gix_error::{Result, bail, message};
 use gix_index::entry::{Flags, Mode, Stat, stat};
+use gix_parallel::OwnShared;
 
-use crate::bstr::{BStr, BString, ByteSlice};
+use crate::bstr::BStr;
 
-/// An exact index baseline without per-entry allocations, path offsets, or an open repository.
+/// An exact index baseline in path and stage order, independent of an open repository.
 pub(super) struct Snapshot {
-    /// Concatenated records in index order (path, then stage), with no header or offset table.
-    /// Each record contains, in order:
-    ///
-    /// 1. A little-endian `u32` giving the number of leading bytes shared with the previous path
-    ///    (initially empty), followed by the remaining raw path bytes and a NUL terminator.
-    /// 2. The raw object ID, whose width is determined by `object_hash`.
-    /// 3. Mode bits and status-relevant flag bits (including the stage), each a little-endian `u32`.
-    /// 4. Stat fields as little-endian `u32`s: mtime seconds and nanoseconds, ctime seconds and
-    ///    nanoseconds, device, inode, UID, GID, and size.
-    /// 5. One byte (`0` or `1`) recording whether the entry was racy for the source index's
-    ///    timestamp and stat options. The timestamp itself is not stored here.
+    paths: OwnShared<gix_index::PathList>,
+    /// One record per path: raw object ID, mode, status flags, nine stat fields (all
+    /// integers little-endian u32), then one byte recording the racy classification.
     data: Vec<u8>,
     object_hash: gix_hash::Kind,
 }
@@ -35,20 +28,14 @@ impl Snapshot {
         index: &gix_index::State,
         stat_options: stat::Options,
         should_interrupt: &dyn Fn() -> bool,
+        cache: &crate::notify::PathCache,
     ) -> Result<Self> {
         super::check_interrupted(should_interrupt)?;
-        let mut data = Vec::new();
-        let mut previous = BStr::new(b"");
+        let record_size = index.object_hash().len_in_bytes() + 11 * size_of::<u32>() + 1;
+        let mut data = Vec::with_capacity(index.entries().len() * record_size);
         for (position, entry) in index.entries().iter().enumerate() {
             super::check_interrupted(should_interrupt)?;
             validate_entry(index, position)?;
-            let path = entry.path(index);
-            let common = previous.iter().zip(path.iter()).take_while(|(a, b)| a == b).count();
-            let common = u32::try_from(common)
-                .or_raise(|| message("index path prefix is too long for a compact status snapshot"))?;
-            data.extend_from_slice(&common.to_le_bytes());
-            data.extend_from_slice(&path[common as usize..]);
-            data.push(0);
             data.extend_from_slice(entry.id.as_slice());
             for value in [
                 entry.mode.bits(),
@@ -67,11 +54,12 @@ impl Snapshot {
             }
             // Configuration changes replace the baseline, so retain the racy result instead of the timestamp.
             data.push(u8::from(entry.stat.is_racy(index.timestamp(), stat_options)));
-            previous = path;
         }
         super::check_interrupted(should_interrupt)?;
-        data.shrink_to_fit();
+        let paths = gix_index::PathList::from_sorted(index.entries().iter().map(|entry| entry.path(index)))?;
+        super::check_interrupted(should_interrupt)?;
         Ok(Self {
+            paths: cache.share(paths),
             data,
             object_hash: index.object_hash(),
         })
@@ -89,8 +77,8 @@ impl Snapshot {
             data: &self.data,
             hash_len: self.object_hash.len_in_bytes(),
         };
-        let mut path = BString::default();
-        let mut previous = cursor.next(&mut path);
+        let mut paths = self.paths.cursor();
+        let mut previous = paths.next_path().zip(cursor.next());
         let mut position = 0;
         loop {
             super::check_interrupted(should_interrupt)?;
@@ -100,13 +88,12 @@ impl Snapshot {
             }
             match (&previous, current) {
                 (None, None) => break,
-                (Some(old), Some(entry)) => {
-                    let ordering = path
-                        .as_bstr()
+                (Some((path, old)), Some(entry)) => {
+                    let ordering = (*path)
                         .cmp(entry.path(index))
                         .then_with(|| old.flags.stage().cmp(&entry.stage()));
                     match ordering {
-                        Ordering::Less => callback(path.as_bstr(), Change::Deletion(old.mode)),
+                        Ordering::Less => callback(path, Change::Deletion(old.mode)),
                         Ordering::Greater => callback(entry.path(index), Change::Addition(entry.mode)),
                         Ordering::Equal => {
                             if old.id != entry.id.as_slice()
@@ -128,15 +115,15 @@ impl Snapshot {
                         }
                     }
                     if ordering != Ordering::Greater {
-                        previous = cursor.next(&mut path);
+                        previous = paths.next_path().zip(cursor.next());
                     }
                     if ordering != Ordering::Less {
                         position += 1;
                     }
                 }
-                (Some(old), None) => {
-                    callback(path.as_bstr(), Change::Deletion(old.mode));
-                    previous = cursor.next(&mut path);
+                (Some((path, old)), None) => {
+                    callback(path, Change::Deletion(old.mode));
+                    previous = paths.next_path().zip(cursor.next());
                 }
                 (None, Some(entry)) => {
                     callback(entry.path(index), Change::Addition(entry.mode));
@@ -195,19 +182,10 @@ struct Cursor<'a> {
 }
 
 impl<'a> Cursor<'a> {
-    fn next(&mut self, path: &mut BString) -> Option<Record<'a>> {
+    fn next(&mut self) -> Option<Record<'a>> {
         if self.data.is_empty() {
             return None;
         }
-        let common = self.u32() as usize;
-        path.truncate(common);
-        let suffix_len = self
-            .data
-            .iter()
-            .position(|byte| *byte == 0)
-            .expect("snapshot paths were serialized with a NUL terminator");
-        path.extend_from_slice(self.take(suffix_len));
-        self.take(1);
         let id = self.take(self.hash_len);
         let mode = Mode::from_bits_retain(self.u32());
         let flags = Flags::from_bits_retain(self.u32());
@@ -257,6 +235,7 @@ mod tests {
     use gix_error::TestResult;
 
     use super::*;
+    use crate::bstr::{BString, ByteSlice};
 
     fn state(paths: &[&[u8]]) -> gix_index::State {
         let mut index = gix_index::State::new(gix_hash::Kind::Sha1);
@@ -276,13 +255,42 @@ mod tests {
 
     fn changes(previous: &gix_index::State, current: &gix_index::State) -> TestResult<Vec<(BString, Change)>> {
         let mut out = Vec::new();
-        Snapshot::new(previous, stat::Options::default(), &|| false)?.changes(
+        Snapshot::new(previous, stat::Options::default(), &|| false, &Default::default())?.changes(
             current,
             stat::Options::default(),
             &|| false,
             |path, change| out.push((path.to_owned(), change)),
         )?;
         Ok(out)
+    }
+
+    #[test]
+    fn only_identical_paths_share_storage_across_index_versions() -> TestResult {
+        let cache = Default::default();
+        let capture = |index: &gix_index::State| Snapshot::new(index, stat::Options::default(), &|| false, &cache);
+        let mut index = state(&[b"file"]);
+        let before = capture(&index)?;
+        index.entries_mut()[0].stat.size += 1;
+        let after = capture(&index)?;
+        assert!(
+            OwnShared::ptr_eq(&before.paths, &after.paths),
+            "stat updates reuse the paths"
+        );
+        assert_ne!(before.data, after.data, "the baseline metadata remains independent");
+        let renamed = capture(&state(&[b"File"]))?;
+        assert!(
+            !OwnShared::ptr_eq(&before.paths, &renamed.paths),
+            "case-only changes retain both spellings"
+        );
+        assert_eq!(
+            before.paths.cursor().next_path(),
+            Some(BStr::new("file")),
+            "the old snapshot is immutable"
+        );
+        let weak = OwnShared::downgrade(&renamed.paths);
+        drop(renamed);
+        assert!(weak.upgrade().is_none(), "the checkout does not retain unused paths");
+        Ok(())
     }
 
     #[test]
@@ -384,8 +392,8 @@ mod tests {
             "path-length and extended-storage markers do not affect status"
         );
         assert_eq!(
-            Snapshot::new(&previous, stat::Options::default(), &|| false)?.data,
-            Snapshot::new(&current, stat::Options::default(), &|| false)?.data,
+            Snapshot::new(&previous, stat::Options::default(), &|| false, &Default::default())?.data,
+            Snapshot::new(&current, stat::Options::default(), &|| false, &Default::default())?.data,
             "representation bookkeeping is excluded from the retained semantic baseline"
         );
         Ok(())
@@ -444,10 +452,10 @@ mod tests {
         let mut second = vec![0xff; 65_536];
         second.extend_from_slice(b"/second");
         let previous = state(&[&first, &second]);
-        let snapshot = Snapshot::new(&previous, stat::Options::default(), &|| false)?;
+        let snapshot = Snapshot::new(&previous, stat::Options::default(), &|| false, &Default::default())?;
         assert!(
-            snapshot.data.len() < 65_536 + 160,
-            "shared byte prefixes are stored once, with 70 metadata bytes per SHA-1 entry"
+            snapshot.data.len() + snapshot.paths.storage_size() < 65_536 + 180,
+            "shared byte prefixes are stored once, with 65 metadata bytes per SHA-1 entry"
         );
         assert!(
             changes(&previous, &previous)?.is_empty(),
@@ -476,8 +484,8 @@ mod tests {
             })
             .collect();
         let index = state(&paths.iter().map(String::as_bytes).collect::<Vec<_>>());
-        let snapshot = Snapshot::new(&index, stat::Options::default(), &|| false)?;
-        let retained = snapshot.data.capacity();
+        let snapshot = Snapshot::new(&index, stat::Options::default(), &|| false, &Default::default())?;
+        let retained = snapshot.data.capacity() + snapshot.paths.storage_size();
         let native = std::mem::size_of_val(index.entries()) + index.path_backing().len();
         eprintln!(
             "status index baseline: {retained} retained bytes for {} paths, versus {native} native index bytes ({:.1}% reduction)",
@@ -496,24 +504,27 @@ mod tests {
         let mut index = state(&[b"a", b"b"]);
         let cancelled = std::cell::Cell::new(true);
         let should_interrupt = || cancelled.get();
+        let cache = Default::default();
+        let capture =
+            |index: &gix_index::State| Snapshot::new(index, stat::Options::default(), &should_interrupt, &cache);
         assert!(
-            Snapshot::new(&index, stat::Options::default(), &should_interrupt).is_err(),
+            capture(&index).is_err(),
             "interrupted setup returns no partial baseline"
         );
         cancelled.set(false);
         index.entries_mut().swap(0, 1);
         assert!(
-            Snapshot::new(&index, stat::Options::default(), &should_interrupt).is_err(),
+            capture(&index).is_err(),
             "an unsorted index cannot silently hide additions or removals"
         );
         assert!(
-            Snapshot::new(&state(&[b"invalid\0path"]), stat::Options::default(), &should_interrupt).is_err(),
+            capture(&state(&[b"invalid\0path"])).is_err(),
             "NUL cannot be confused with the private path terminator"
         );
-        let snapshot = Snapshot::new(&state(&[]), stat::Options::default(), &should_interrupt)?;
+        let snapshot = capture(&state(&[]))?;
         let duplicate = state(&[b"duplicate", b"duplicate"]);
         assert!(
-            Snapshot::new(&duplicate, stat::Options::default(), &should_interrupt).is_err(),
+            capture(&duplicate).is_err(),
             "a baseline cannot contain duplicate path-and-stage identities"
         );
         assert!(

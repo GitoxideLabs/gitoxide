@@ -1124,7 +1124,12 @@ impl WorktreeStatusHandle {
                 pending = Some(Scope::All);
             }
             OwnShared::new(IndexBaseline {
-                snapshot: index::Snapshot::new(&index, stat_options, should_interrupt)?,
+                snapshot: index::Snapshot::new(
+                    &index,
+                    stat_options,
+                    should_interrupt,
+                    &self.subscription.tracked_paths,
+                )?,
                 checksum,
                 timestamp,
             })

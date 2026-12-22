@@ -45,6 +45,7 @@ pub(crate) struct Subscription {
     open_options: crate::open::Options,
     pub(crate) namespace: Option<gix_ref::Namespace>,
     pub(crate) layout: OwnShared<Layout>,
+    pub(crate) tracked_paths: super::PathCache,
     // Closing takes the inbox permanently, including any undelivered changes.
     pending: Mutable<Option<Pending>>,
     #[cfg(feature = "async-notify")]
@@ -180,12 +181,13 @@ impl RepositoryMonitor {
     /// [`Self::other_worktrees()`] or [`Self::layout()`], using this project's opening policy and namespace.
     /// An unknown or removed registration, or an inaccessible linked checkout, returns an error.
     pub fn open_worktree(&self, git_dir: &Path) -> Result<Repository> {
-        let Some(layout) = self.monitored_worktree(git_dir) else {
+        let Some(checkout) = self.monitored_worktree(git_dir) else {
             bail!(validation(format!(
                 "unknown monitored Git directory {}",
                 git_dir.display()
             )));
         };
+        let layout = &checkout.layout;
         let primary = self
             .layout
             .reopen(&self.status.open_options, self.status.namespace.as_ref())?;
@@ -246,10 +248,8 @@ impl RepositoryMonitor {
                 "status worktree must be included in all-worktree monitoring"
             ));
         }
-        if self
-            .monitored_worktree(&layout.git_dir)
-            .is_some_and(|known| !known.same_target(&layout))
-        {
+        let checkout = self.monitored_worktree(&layout.git_dir);
+        if checkout.is_some_and(|known| !known.layout.same_target(&layout)) {
             bail!(validation(
                 "status repository must use the monitored checkout and index"
             ));
@@ -260,6 +260,9 @@ impl RepositoryMonitor {
             open_options: repo.open_options().clone_with_trust(),
             namespace: repo.namespace().cloned(),
             layout: OwnShared::new(layout),
+            tracked_paths: checkout
+                .map(|checkout| checkout.tracked_paths.clone())
+                .unwrap_or_default(),
             pending: Mutable::new(Some(Pending {
                 changes: Changes::default(),
                 coverage: self.root_coverage_status(),
@@ -573,11 +576,11 @@ impl RepositoryMonitor {
 
 // Route project invalidations to subscriptions that still match a monitored checkout.
 impl RepositoryMonitor {
-    fn monitored_worktree(&self, git_dir: &Path) -> Option<&Layout> {
+    fn monitored_worktree(&self, git_dir: &Path) -> Option<&Self> {
         if same_path(git_dir, &self.layout.git_dir, self.ignore_case) {
-            Some(&self.layout)
+            Some(self)
         } else {
-            self.other_worktrees.get(git_dir).map(|other| &other.layout)
+            self.other_worktrees.get(git_dir)
         }
     }
 
@@ -621,7 +624,7 @@ impl RepositoryMonitor {
             if closed
                 || self
                     .monitored_worktree(git_dir)
-                    .is_some_and(|known| !known.same_target(&handle.layout))
+                    .is_some_and(|known| !known.layout.same_target(&handle.layout))
             {
                 handle.close();
                 return false;

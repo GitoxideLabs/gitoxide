@@ -190,6 +190,8 @@ pub use asynchronous::AsyncRepositoryMonitor;
 pub(crate) use asynchronous::WorkerOwned;
 mod classify;
 mod excludes;
+#[cfg(feature = "status-monitor")]
+pub(crate) use excludes::PathCache;
 #[cfg(target_os = "macos")]
 mod external_ignores;
 mod inventory;
@@ -1045,6 +1047,7 @@ pub struct RepositoryMonitor {
     nested_repositories: HashSet<PathBuf>,
     index_fingerprint: Option<gix_hash::ObjectId>,
     directory_inventory: Option<inventory::Directories>,
+    tracked_paths: excludes::PathCache,
     changed_directories: HashSet<PathBuf>,
     pending_metadata: Pending,
     pending_worktree: PendingWorktree,
@@ -1143,6 +1146,7 @@ impl Repository {
             nested_repositories: HashSet::new(),
             index_fingerprint: None,
             directory_inventory: None,
+            tracked_paths: Default::default(),
             changed_directories: HashSet::new(),
             pending_metadata: Pending::default(),
             pending_worktree: PendingWorktree::default(),
@@ -2061,7 +2065,7 @@ impl RepositoryMonitor {
                 self.directory_inventory = Some(directories);
             }
             if let (Some(root), Some(directories)) = (&self.layout.worktree, &mut self.directory_inventory) {
-                let files = excludes::FileFilter::new(repo, root, &index, self.ignore_case)?;
+                let files = excludes::FileFilter::new(repo, root, &index, self.ignore_case, &self.tracked_paths)?;
                 if changed_index
                     || !self.options.metadata
                         && previous_files.is_some_and(|previous| !files.same_tracked_paths(&previous))

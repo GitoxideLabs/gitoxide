@@ -495,6 +495,7 @@ fn monitor() -> RepositoryMonitor {
         nested_repositories: HashSet::new(),
         index_fingerprint: None,
         directory_inventory: None,
+        tracked_paths: Default::default(),
         changed_directories: HashSet::new(),
         pending_metadata: Pending::default(),
         pending_worktree: PendingWorktree::default(),
@@ -798,16 +799,28 @@ fn ignored_file_events_are_filtered_before_scope_limits_and_status_publication()
     project.options.max_scopes = 2;
     project.layout = Layout::for_options(&repo, &project.options)?;
     let root = project.layout.worktree.clone().expect("the fixture has a checkout");
+    #[cfg(feature = "status-monitor")]
+    let cached_paths;
     {
         let index = repo.index()?;
         let mut dirs = inventory::worktree_directories(&repo, &index)?;
-        dirs.files = Some(Box::new(excludes::FileFilter::new(&repo, &root, &index, true)?));
+        let files = excludes::FileFilter::new(&repo, &root, &index, true, &project.tracked_paths)?;
+        #[cfg(feature = "status-monitor")]
+        {
+            cached_paths = gix_parallel::OwnShared::downgrade(&files.tracked);
+        }
+        dirs.files = Some(Box::new(files));
         project.directory_inventory = Some(dirs);
     }
     #[cfg(feature = "status-monitor")]
     let status = {
         let mut status = project.worktree_status(&repo, Default::default())?;
         status.refresh(&repo, || false)?;
+        assert_eq!(
+            cached_paths.strong_count(),
+            2,
+            "the filter and baseline share the same path allocation"
+        );
         status
     };
     drop(repo);
