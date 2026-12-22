@@ -15,7 +15,7 @@ pub enum Error {
     NoGitRepositoryWithinCeiling {
         /// The normalized starting path.
         path: PathBuf,
-        /// The number of parent directories reached when the ceiling stopped discovery.
+        /// The number of parent steps from the starting path to the unsearched ceiling directory.
         ceiling_height: usize,
     },
     /// No repository was found on the starting filesystem.

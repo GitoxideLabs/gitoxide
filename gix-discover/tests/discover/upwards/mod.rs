@@ -175,8 +175,8 @@ fn discovery_errors_preserve_non_utf8_paths() -> TestResult {
     .expect_err("no repository before the ceiling");
     assert!(
         matches!(err.downcast_any_ref::<gix_discover::upwards::Error>(),
-            Some(gix_discover::upwards::Error::NoGitRepositoryWithinCeiling { path, ceiling_height: 2 }) if path == &start),
-        "the payload preserves native path bytes and stops after searching the ceiling directory"
+            Some(gix_discover::upwards::Error::NoGitRepositoryWithinCeiling { path, ceiling_height: 1 }) if path == &start),
+        "the payload preserves native path bytes and stops before searching the ceiling directory"
     );
     Ok(())
 }

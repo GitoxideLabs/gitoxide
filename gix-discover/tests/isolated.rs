@@ -104,12 +104,12 @@ fn upwards_with_relative_directories_and_optional_ceiling() -> gix_testtools::Te
     let cwd = std::env::current_dir()?;
 
     for (search_dir, ceiling_dir_component) in [
-        (".", ".."),
-        (".", "./.."),
-        ("./.", "./.."),
-        (".", "./does-not-exist/../.."),
-        ("./././very/deeply/nested/subdir", ".."),
-        ("very/deeply/nested/subdir", ".."),
+        (".", "../.."),
+        (".", "./../.."),
+        ("./.", "./../.."),
+        (".", "./does-not-exist/../../.."),
+        ("./././very/deeply/nested/subdir", "../.."),
+        ("very/deeply/nested/subdir", "../.."),
     ] {
         let search_dir = Path::new(search_dir);
         let ceiling_dir = cwd.join(ceiling_dir_component);
@@ -128,7 +128,7 @@ fn upwards_with_relative_directories_and_optional_ceiling() -> gix_testtools::Te
         let (repo_path, _trust) = gix_discover::upwards_opts(
             search_dir,
             Options {
-                ceiling_dirs: vec![PathBuf::from("..")],
+                ceiling_dirs: vec![PathBuf::from("../..")],
                 ..Default::default()
             },
         )?;
@@ -158,8 +158,8 @@ fn upwards_with_relative_directories_and_optional_ceiling() -> gix_testtools::Te
         None of the passed ceiling directories prefixed the git-dir candidate, making them ineffective.,
         None of the passed ceiling directories prefixed the git-dir candidate, making them ineffective.,
         None of the passed ceiling directories prefixed the git-dir candidate, making them ineffective.,
-        Could not find a git repository in \"./././very/deeply/nested/subdir\" or in any of its parents within ceiling height of 5,
-        Could not find a git repository in \"very/deeply/nested/subdir\" or in any of its parents within ceiling height of 5,
+        Could not find a git repository in \"./././very/deeply/nested/subdir\" or in any of its parents within ceiling height of 4,
+        Could not find a git repository in \"very/deeply/nested/subdir\" or in any of its parents within ceiling height of 4,
     ]
     ");
     Ok(())
