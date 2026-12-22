@@ -363,7 +363,7 @@ pub(crate) mod function {
                         let cursor = search.into_candidate(cwd.as_ref(), appended_dot_git);
                         // Prefer a shorter `../…/.git` spelling when the repository is a lexical ancestor of `cwd`;
                         // otherwise retain the discovered spelling.
-                        let path = if directory.is_relative() && cursor.is_absolute() {
+                        let path = if directory.is_relative() && cursor.is_absolute() && cursor.ends_with(DOT_GIT_DIR) {
                             shorten_path_with_cwd(cursor, cwd.as_ref())
                         } else {
                             cursor
