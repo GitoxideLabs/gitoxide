@@ -154,7 +154,7 @@ fn occupied_destinations_are_skipped_without_changing_either_path() -> TestResul
                 format!(
                     "Skipping repository \"{}\": destination \"{}\" already exists",
                     source.display(),
-                    occupied.canonicalize()?.display()
+                    gix::path::strip_verbatim_prefix_on_windows(&occupied.canonicalize()?).display()
                 ),
                 "the skip explains the collision and identifies both paths"
             );

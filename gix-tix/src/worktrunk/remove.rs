@@ -8,7 +8,7 @@ use gix::{
     bstr::{BString, ByteSlice},
 };
 
-use super::LogicalHead;
+use super::{LogicalHead, emit_handoff};
 
 pub(crate) type BranchCleanup = (gix::refs::FullName, gix::refs::Target);
 
@@ -99,13 +99,6 @@ pub(crate) fn run(
     }
     emit_handoff(&handoff)
         .or_raise(|| message("the worktree was removed, but its shell handoff could not be written"))?;
-    Ok(())
-}
-
-fn emit_handoff(path: &std::path::Path) -> gix::Result<()> {
-    if !super::write_shell_handoff(path)? {
-        println!("{}", path.display());
-    }
     Ok(())
 }
 

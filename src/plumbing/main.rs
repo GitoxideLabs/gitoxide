@@ -334,6 +334,11 @@ pub fn main() -> Result<()> {
                     },
                 )
             }),
+            worktree::SubCommands::Relocate { destination } => {
+                prepare_and_run("worktree-relocate", verbose, None, move |_progress, _out, _err| {
+                    core::repository::worktree::relocate(repository(Mode::Lenient)?, &destination, format)
+                })
+            }
             worktree::SubCommands::Remove { force, worktree } => {
                 prepare_and_run("worktree-remove", verbose, None, move |progress, _out, _err| {
                     core::repository::worktree::remove(repository(Mode::Lenient)?, &worktree, force, progress, format)

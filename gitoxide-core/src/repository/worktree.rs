@@ -107,6 +107,14 @@ fn local_branch_name(name: &BStr) -> Result<gix::refs::FullName> {
     gix::refs::FullName::try_from(full_name).or_error()
 }
 
+pub fn relocate(repo: gix::Repository, destination: &Path, format: OutputFormat) -> Result<()> {
+    if format != OutputFormat::Human {
+        bail!(gix::error::unsupported("JSON output isn't implemented yet"));
+    }
+    repo.relocate(destination)?;
+    Ok(())
+}
+
 pub fn remove<P>(repo: gix::Repository, worktree: &Path, force: u8, progress: P, format: OutputFormat) -> Result<()>
 where
     P: NestedProgress,

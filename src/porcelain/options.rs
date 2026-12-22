@@ -75,9 +75,15 @@ pub enum ToolCommands {
     },
     /// Move all repositories found in a directory into a structure matching their clone URLs.
     ///
+    /// Repositories already at a location matching a configured remote URL stay in place.
     /// Repositories whose destination already exists are skipped, leaving both paths unchanged.
+    /// Linked worktrees keep their locations. A repository containing one of its linked worktrees stays in place.
+    /// A dry run assumes worktree links can be updated without checking them.
+    /// Moving a repository and updating its links is not atomic. After an interruption, you may need
+    /// to run `git worktree repair` from the main checkout.
+    #[clap(visible_alias = "organise")]
     Organize {
-        #[clap(long)]
+        #[clap(long, short = 'e')]
         /// The operation will be in dry-run mode unless this flag is set.
         execute: bool,
 

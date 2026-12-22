@@ -149,6 +149,104 @@ impl crate::Repository {
         }
     }
 
+    /// Rename this checkout or bare repository to `destination` and update its worktree links.
+    /// Moving a linked checkout leaves its private Git directory and the other checkouts in place.
+    /// Return the repository reopened at its new location with the original open options and trust
+    /// policy, ignoring repository-local environment overrides that may still name the old location.
+    /// If reopening fails, the repository has already moved and remains at `destination`.
+    ///
+    /// Relative destinations are resolved against [`current_dir()`](Self::current_dir). The parent must exist
+    /// on the same filesystem, outside the source, and the destination must not exist, even as a dangling symlink.
+    /// A move cannot carry another linked checkout along with it. Separate Git directories, locked
+    /// linked checkouts and linked checkouts with initialized submodules are not supported.
+    ///
+    /// Link updates and the rename are not atomic. Avoid concurrent changes to the repository and destination.
+    #[cfg(feature = "worktree-mutation")]
+    pub fn relocate(mut self, destination: impl AsRef<std::path::Path>) -> Result<Self> {
+        use std::{fs, io, path::Path};
+
+        use crate::error::{OptionExt, validation};
+        use crate::repository::Kind;
+
+        let resolve = |path: &Path| {
+            self.current_dir()
+                .join(path)
+                .canonicalize()
+                .or_raise(|| message!("Could not resolve '{}'", path.display()))
+        };
+        let common_dir = resolve(self.common_dir())?;
+        let source = match (self.kind(), self.workdir()) {
+            (Kind::LinkedWorkTree, Some(workdir)) => {
+                let source = resolve(workdir)?;
+                if common_dir.starts_with(&source)
+                    || resolve(self.git_dir())?.parent() != Some(&common_dir.join("worktrees"))
+                {
+                    bail!(validation("Expected a linked checkout registered outside its worktree"));
+                }
+                if crate::worktree::remove::has_populated_submodule(&self)? {
+                    bail!(validation(
+                        "Cannot relocate a linked worktree with initialized submodules"
+                    ));
+                }
+                source
+            }
+            (Kind::Common, Some(workdir)) => {
+                let source = resolve(workdir)?;
+                if source.join(".git") != common_dir {
+                    bail!(validation("Cannot relocate a checkout with a separate Git directory"));
+                }
+                source
+            }
+            (Kind::Common, None) if self.is_bare() => common_dir.clone(),
+            _ => bail!(validation("Expected a main or linked checkout or a bare repository")),
+        };
+        let destination = destination.as_ref();
+        let (parent, name) = destination
+            .parent()
+            .zip(destination.file_name())
+            .ok_or_raise(|| validation("The relocation destination must name a directory"))?;
+        let parent = resolve(parent)?;
+        if !parent.is_dir() || parent.starts_with(&source) {
+            bail!(validation(
+                "The destination parent must be a directory outside the repository"
+            ));
+        }
+        let destination = parent.join(name);
+        match fs::symlink_metadata(&destination) {
+            Ok(_) => bail!(validation("Relocation destination already exists").with("path", destination.as_path())),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.and_raise(message!("Could not inspect '{}'", destination.display()))),
+        }
+
+        let permissions = self.config.shared_repository_permissions;
+        let reopen_at = if self.workdir().is_some() {
+            destination.join(".git")
+        } else {
+            destination.clone()
+        };
+        let mut options = std::mem::take(&mut self.options)
+            .without_repository_environment_overrides()
+            .open_path_as_is(true);
+        options.reload_worktree = None;
+        drop(self);
+        gix_worktree::relocate(
+            &source,
+            &destination,
+            |from, to| {
+                fs::rename(from, to)
+                    .or_raise(|| message!("Could not rename '{}' to '{}'", from.display(), to.display()))
+            },
+            &common_dir,
+            permissions,
+        )?;
+        options.open(reopen_at).or_raise(|| {
+            message!(
+                "Repository moved to '{}' but could not be reopened",
+                destination.display()
+            )
+        })
+    }
+
     /// Return the currently set worktree if there is one, acting as platform providing a validated worktree base path.
     ///
     /// Note that this would be `None` if this repository is `bare` and the parent [`Repository`](crate::Repository)

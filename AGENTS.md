@@ -182,6 +182,11 @@ Follow "purposeful conventional commits" style:
   the post-processing behavior changes to invalidate the cache. See the API docs
   in `tests/tools/src/lib.rs` and the commit-graph regression test in
   `gix/tests/gix/repository/revision.rs` for an example.
+- Prefer scripted fixtures for Git-based repository setup, even for small setups.
+  If copying a writable fixture would invalidate absolute paths (such as linked
+  worktree registrations), use `scripted_fixture_writable_with_args()` with
+  `Creation::Execute` to create it in place. Reserve Git invocations in Rust for
+  operations that depend on runtime state or verify the result of the code under test.
 - Git invocations in test code must go through `gix_testtools::git()`,
   `git_command()`, or fixture scripts executed by `gix-testtools`. Do not spawn
   Git directly with `Command::new("git")` or ad hoc subprocess wrappers. If a test needs unsupported

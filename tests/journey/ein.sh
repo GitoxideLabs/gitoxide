@@ -161,9 +161,9 @@ title "Porcelain ${kind}"
             (sandbox
               repo-with-remotes source origin https://example.com/original
               mkdir destination
-              it "uses the override to choose the destination" && {
+              it "accepts 'organise -e' and uses the override to choose the destination" && {
                 expect_run_sh $SUCCESSFULLY "
-                  '$exe' -q -c remote.origin.url=https://example.com/override t organize --execute -f source -t destination &&
+                  '$exe' -q -c remote.origin.url=https://example.com/override t organise -e -f source -t destination &&
                   test -f destination/example.com/override/.git/HEAD"
               }
             )

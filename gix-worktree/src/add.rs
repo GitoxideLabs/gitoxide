@@ -3,7 +3,6 @@
 use std::{
     ffi::OsString,
     fs, io,
-    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -207,10 +206,12 @@ pub fn prepare(
     }
 
     fs::write(prepared.git_dir.join("locked"), b"initializing\n")?;
-    write_path(
-        prepared.git_dir.join("gitdir"),
+    crate::links::write(
+        fs::File::create(prepared.git_dir.join("gitdir"))?,
+        &prepared.work_dir.join(".git"),
+        &prepared.git_dir,
+        relative_paths,
         b"",
-        &link_path(&prepared.work_dir.join(".git"), &prepared.git_dir, relative_paths),
     )?;
     fs::write(prepared.git_dir.join("commondir"), b"../..\n")?;
     let dot_git = prepared.work_dir.join(".git");
@@ -218,10 +219,12 @@ pub fn prepare(
     if empty_destination_exists {
         prepared.work_dir_cleanup = Some(WorkDirCleanup::ClearContents);
     }
-    write_path_to(
+    crate::links::write(
         &mut dot_git,
-        b"gitdir: ",
-        &link_path(&prepared.git_dir, &prepared.work_dir, relative_paths),
+        &prepared.git_dir,
+        &prepared.work_dir,
+        relative_paths,
+        crate::links::GITDIR_PREFIX,
     )?;
     for path in [
         prepared.work_dir.join(".git"),
@@ -243,18 +246,6 @@ pub fn prepare(
     }
 
     Ok(prepared)
-}
-
-/// Return the path to write into a linking file in the directory `base`, pointing to `target`.
-/// Both inputs must be absolute. If `relative` is set and they share a filesystem root, compute the path
-/// relative to `base`; otherwise return `target` unchanged, including across Windows drives or UNC shares.
-/// This only manipulates path components and does not access the filesystem or resolve symbolic links.
-fn link_path(target: &Path, base: &Path, relative: bool) -> PathBuf {
-    if relative {
-        gix_path::relativize_with_prefix(target, base).into_owned()
-    } else {
-        target.to_owned()
-    }
 }
 
 fn validate_destination(path: &Path) -> io::Result<bool> {
@@ -313,19 +304,6 @@ fn reserve_git_dir(parent: &Path, basename: &std::ffi::OsStr) -> io::Result<Path
     }
 }
 
-fn write_path(path: PathBuf, prefix: &[u8], value: &Path) -> io::Result<()> {
-    let mut file = fs::File::create(path)?;
-    write_path_to(&mut file, prefix, value)
-}
-
-fn write_path_to(mut out: impl Write, prefix: &[u8], value: &Path) -> io::Result<()> {
-    let value = gix_path::into_bstr(value).map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-    let value = gix_path::to_unix_separators_on_windows(value);
-    out.write_all(prefix)?;
-    out.write_all(&value)?;
-    out.write_all(b"\n")
-}
-
 fn remove_contents_non_recursively(directory: &Path) -> io::Result<()> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
@@ -339,33 +317,4 @@ fn remove_contents_non_recursively(directory: &Path) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-#[cfg(all(test, windows))]
-mod tests {
-    use super::link_path;
-    use std::path::Path;
-
-    #[test]
-    fn relative_links_across_filesystem_roots_remain_absolute() {
-        for (target, base) in [
-            ("D:/worktree/.git", "C:/repo.git/worktrees/id"),
-            ("//server/other/worktree/.git", "//server/share/repo.git/worktrees/id"),
-        ] {
-            assert_eq!(
-                link_path(Path::new(target), Path::new(base), true),
-                Path::new(target),
-                "different drives or UNC shares cannot be linked with relative paths"
-            );
-        }
-        assert_eq!(
-            link_path(
-                Path::new("C:/worktree/.git"),
-                Path::new("C:/repo.git/worktrees/id"),
-                true
-            ),
-            Path::new("../../../worktree/.git"),
-            "paths on the same drive can be relative"
-        );
-    }
 }

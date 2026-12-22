@@ -66,9 +66,17 @@ pub(crate) type PathIdMapping = (BString, gix_hash::ObjectId);
 mod lock;
 pub use lock::set_lock;
 
+#[cfg(any(feature = "add", feature = "relocate"))]
+mod links;
+
 /// Add linked worktrees by preparing their administrative files.
 #[cfg(feature = "add")]
 pub mod add;
+
+#[cfg(feature = "relocate")]
+mod relocate;
+#[cfg(feature = "relocate")]
+pub use relocate::relocate;
 
 /// Remove linked worktrees and their administrative files.
 #[cfg(feature = "remove")]

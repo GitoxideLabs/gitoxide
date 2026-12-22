@@ -36,7 +36,7 @@ without trading responsiveness for metadata that is not visible.
   failure, and emits a start event even for non-interactive commands.
   History-view options cannot be combined with a subcommand; use `--` before a
   revision whose name is also a command.
-- `tix worktrunk`, its visible `tix wt` alias, and `tix worktrunk switch`
+- `tix worktrunk`, its visible `tix wt` and `tix worktree` aliases, and `tix worktrunk switch`
   open an existing-worktree picker above a fully interactive Tix history. The
   list occupies no more than half the terminal, with its status/search line
   below it as a separator from the history. Moving its cursor immediately paints
@@ -110,6 +110,19 @@ without trading responsiveness for metadata that is not visible.
   there is no separate parent/offspring metadata. A failure to create the
   worktree adds no pin; a later pinning failure reports the already-created
   worktree's path.
+- `tix worktrunk match [NEW_BRANCH]` matches the current linked checkout to
+  the default sibling path used by `switch`. It requires an unlocked worktree
+  attached to a local branch, not a detached HEAD with a remembered Tix pin.
+  It refuses occupied destinations before renaming. When given a different
+  local branch name, it runs `git branch -m` first, preserving branch config
+  without replacing another branch. It uses `git worktree move` only if the
+  path differs, keeping the index and local changes. Git's restrictions on
+  moving worktrees (including submodules) apply. If the move fails with the
+  source still in place, Tix attempts to undo the branch rename and reports
+  both failures if that also fails. The two operations are not atomic.
+  Success hands off or prints the resulting root even when already matched.
+  If Git moved the directory before failing, Tix hands off the new location
+  and reports failure rather than renaming the branch back.
 - `tix worktrunk remove [TARGET] [-f...] [-D|--force-delete]` removes a linked
   worktree with Git's force levels: no `-f` protects changes and submodules, one
   `-f` discards them, and two or more also override a lock. An omitted target
@@ -130,7 +143,7 @@ without trading responsiveness for metadata that is not visible.
   never edits shell profiles. `gix tix` emits a wrapper
   which consistently invokes `gix tix` instead. During each invocation, Bash,
   Zsh, Fish, and PowerShell wait at the filesystem root so the calling shell's
-  current-directory handle cannot prevent worktree removal on Windows.
+  current-directory handle cannot prevent worktree movement or removal on Windows.
   PowerShell moves both its shell location and native process directory.
   `TIX_WORKTRUNK_CWD` preserves the launch directory for repository discovery and
   relative arguments in both `tix` and `gix tix`. A handoff selects the

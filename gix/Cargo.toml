@@ -201,12 +201,13 @@ status-monitor = ["notify", "status"]
 # Note that `gix-negotiate` just piggibacks here, as 'credentials' is equivalent to 'fetch & push' right now.
 credentials = ["dep:gix-credentials", "dep:gix-prompt", "dep:gix-negotiate"]
 
-## Add, inspect, update, and remove worktrees.
+## Add, inspect, update, relocate, and remove worktrees.
 worktree-mutation = [
     "status",
     "dep:gix-worktree-state",
     "gix-worktree/add",
     "gix-worktree/remove",
+    "gix-worktree/relocate",
 ]
 
 ## Retrieve a worktree stack for querying exclude information

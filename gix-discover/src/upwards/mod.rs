@@ -240,8 +240,7 @@ pub(crate) mod function {
                 |cwd| Ok(Cow::Borrowed(cwd)),
             )
             .or_raise(|| message("Could not obtain the current working directory"))?;
-        #[cfg(windows)]
-        let directory = dunce::simplified(directory);
+        let directory = gix_path::strip_verbatim_prefix_on_windows(directory);
         let logical = gix_path::normalize(directory.into(), cwd.as_ref())
             .ok_or_raise(|| {
                 validation(format!(
