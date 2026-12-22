@@ -95,6 +95,19 @@ case "$1" in
         git cat-file --filters --path=file "$blob" >git-worktree
         exit 0
         ;;
+    *-round-trip-encoding)
+        printf '[core]\n  checkRoundtripEncoding = UTF-16\n[core]\n' >>.git/config
+        case "$1" in
+            implicit-round-trip-encoding) printf '  checkRoundtripEncoding\n' ;;
+            overridden-round-trip-encoding) printf '  checkRoundtripEncoding\n  checkRoundtripEncoding = UTF-8\n' ;;
+            empty-round-trip-encoding) printf '  checkRoundtripEncoding =\n' ;;
+            *) exit 1 ;;
+        esac >>.git/config
+        status=0
+        git hash-object file >/dev/null 2>&1 || status=$?
+        printf '%s\n' "$status" >git-status
+        exit 0
+        ;;
     *) exit 1 ;;
 esac
 git cat-file blob "$(git hash-object -w file)" >git-clean
