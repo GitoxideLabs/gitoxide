@@ -284,3 +284,37 @@ fn missing_trees() {
     );
     assert_eq!(check_missing("treeless", all_commits()), expected);
 }
+
+#[test]
+fn transfer_checks_all_roots_and_only_skips_trusted_entries() -> gix_error::TestResult {
+    use gix_object::FindExt;
+    let fixture = gix_testtools::scripted_fixture_read_only("make_test_repos.sh")?;
+    let open = |name: &str| gix_odb::at(fixture.join(name).join(".git/objects"), gix_testtools::object_hash());
+    let db = open("base")?;
+    let mut trees = Vec::new();
+    for id in all_commits() {
+        trees.push(db.find_commit(id, &mut Vec::new())?.tree());
+    }
+    for workers in [1, 4] {
+        let pool = gix_parallel::ThreadPool::new(workers, None)?;
+        for incremental in [false, true] {
+            let tasks = trees
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| (id, trees.get(i + 1).copied().filter(|_| incremental)))
+                .collect::<Vec<_>>();
+            gix_fsck::check_trees(db.clone(), vec![], tasks.clone(), &pool, &|| false)?;
+            for name in ["blobless", "treeless"] {
+                let err = gix_fsck::check_trees(open(name)?, vec![], tasks.clone(), &pool, &|| false)
+                    .expect_err("an incomplete ancestor invalidates the whole batch");
+                assert!(err.is_not_found(), "{err:?}");
+            }
+            assert!(gix_fsck::check_trees(db.clone(), vec![], tasks, &pool, &|| true).is_err());
+        }
+        let tree_id = trees[1];
+        let partial = open("blobless")?;
+        gix_fsck::check_trees(partial.clone(), vec![tree_id], vec![(tree_id, None)], &pool, &|| false)?;
+        gix_fsck::check_trees(partial, vec![], vec![(tree_id, Some(tree_id))], &pool, &|| false)?;
+    }
+    Ok(())
+}
