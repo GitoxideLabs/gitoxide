@@ -119,7 +119,8 @@ where
 
     /// Delta resolution failures include [metadata](gix_error::Error::metadata()) `object_id` and `base_id` (hex text).
     /// Recursion limits include `object_id` (hex text) and `max_depth` (unsigned).
-    fn try_find_cached_inner<'a, 'b>(
+    #[expect(clippy::too_many_arguments)]
+    fn try_find_cached_inner<'a, 'b, const RETRY: bool>(
         &'b self,
         mut id: &'b gix_hash::oid,
         buffer: &'a mut Vec<u8>,
@@ -127,30 +128,37 @@ where
         pack_cache: &mut dyn DecodeEntry,
         snapshot: &mut load_index::Snapshot,
         recursion: Option<&DeltaBaseRecursion<'_>>,
+        mut retry: Option<&mut Option<load_index::IndexCursor>>,
     ) -> Result<Option<(gix_object::Data<'a>, Option<gix_pack::data::entry::Location>)>> {
-        if let Some(r) = recursion {
-            if r.depth >= self.max_recursion_depth {
-                bail!(delta_base_recursion_limit_error(
-                    self.max_recursion_depth,
-                    r.original_id
-                ));
+        if !RETRY {
+            if let Some(r) = recursion {
+                if r.depth >= self.max_recursion_depth {
+                    bail!(delta_base_recursion_limit_error(
+                        self.max_recursion_depth,
+                        r.original_id
+                    ));
+                }
+            } else if !self.ignore_replacements
+                && let Ok(pos) = self
+                    .store
+                    .state
+                    .replacements
+                    .binary_search_by(|(map_this, _)| map_this.as_ref().cmp(id))
+            {
+                id = self.store.state.replacements[pos].1.as_ref();
             }
-        } else if !self.ignore_replacements
-            && let Ok(pos) = self
-                .store
-                .state
-                .replacements
-                .binary_search_by(|(map_this, _)| map_this.as_ref().cmp(id))
-        {
-            id = self.store.state.replacements[pos].1.as_ref();
         }
 
-        let mut skip_loose = false;
         'outer: loop {
-            let check_loose = !std::mem::take(&mut skip_loose);
-            {
-                let marker = snapshot.marker;
-                'indices: for (mut idx, index) in snapshot.indices.iter_mut().enumerate() {
+            let mut cursor = if RETRY {
+                retry.as_deref_mut().and_then(Option::take)
+            } else {
+                None
+            };
+            let check_loose = cursor.is_none();
+            let marker = snapshot.marker;
+            load_index::scan_indices!(cursor, snapshot.indices, iter_mut,
+                'indices: for (mut idx, index) => {
                     if let Some(handle::index_lookup::Outcome {
                         object_index:
                             handle::IndexForObjectInPack {
@@ -235,8 +243,7 @@ where
                                     snapshot,
                                     recursion,
                                     ((marker, slot_id, pack_offset), err),
-                                )?
-                                else {
+                                )? else {
                                     continue 'outer;
                                 };
                                 idx = resolved_idx;
@@ -255,7 +262,7 @@ where
                         )));
                     }
                 }
-            }
+            );
 
             if check_loose {
                 // TODO: remove this double-lookup once the borrow checker allows it.
@@ -266,9 +273,21 @@ where
 
             match self.store.load_one_index(self.index_ctx(snapshot.marker))? {
                 Some(new_snapshot) => {
-                    skip_loose = snapshot.has_same_catalog(&new_snapshot);
-                    *snapshot = new_snapshot;
+                    let mut cursor = snapshot.resume_after_miss(new_snapshot);
                     self.clear_cache();
+                    if RETRY && let Some(retry) = retry.as_deref_mut() {
+                        *retry = cursor;
+                    } else if cursor.is_some() {
+                        return self.try_find_cached_inner::<true>(
+                            id,
+                            buffer,
+                            inflate,
+                            pack_cache,
+                            snapshot,
+                            recursion,
+                            Some(&mut cursor),
+                        );
+                    }
                 }
                 None => return Ok(None),
             }
@@ -297,13 +316,14 @@ where
             .copied()
             .map_or_else(|| DeltaBaseRecursion::new(id), DeltaBaseRecursion::inc_depth);
         let kind = self
-            .try_find_cached_inner(
+            .try_find_cached_inner::<false>(
                 &base_id,
                 &mut base,
                 inflate,
                 pack_cache,
                 snapshot,
                 Some(&base_recursion),
+                None,
             )
             .or_raise(|| delta_base_lookup_error(&base_id, id))?
             .ok_or_raise(|| {
@@ -381,20 +401,22 @@ where
         ignore_index_errors: bool,
     ) -> Result<bool> {
         let mut snapshot = self.snapshot.borrow_mut();
-        let mut skip_loose = false;
+        let mut cursor = None;
         loop {
-            let check_loose = !std::mem::take(&mut skip_loose);
-            for (idx, index) in snapshot.indices.iter().enumerate() {
-                let contains = match index.contains(id) {
-                    Ok(contains) => contains,
-                    Err(_) if ignore_index_errors => false,
-                    Err(err) => return Err(err),
-                };
-                if contains {
-                    snapshot.move_to_front(idx);
-                    return Ok(true);
+            let check_loose = cursor.is_none();
+            load_index::scan_indices!(cursor, snapshot.indices, iter,
+                for (idx, index) => {
+                    let contains = match index.contains(id) {
+                        Ok(contains) => contains,
+                        Err(_) if ignore_index_errors => false,
+                        Err(err) => return Err(err),
+                    };
+                    if contains {
+                        snapshot.move_to_front(idx);
+                        return Ok(true);
+                    }
                 }
-            }
+            );
 
             if check_loose && snapshot.index.loose_dbs.iter().any(|lodb| lodb.contains(id)) {
                 return Ok(true);
@@ -405,8 +427,7 @@ where
                 ..self.index_ctx(snapshot.marker)
             }) {
                 Ok(Some(new_snapshot)) => {
-                    skip_loose = snapshot.has_same_catalog(&new_snapshot);
-                    *snapshot = new_snapshot;
+                    cursor = snapshot.resume_after_miss(new_snapshot);
                     self.clear_cache();
                 }
                 Ok(None) => return Ok(false), // nothing more to load, or our refresh mode doesn't allow disk refreshes
@@ -433,7 +454,7 @@ where
     ) -> Result<Option<(gix_object::Data<'a>, Option<gix_pack::data::entry::Location>)>> {
         let mut snapshot = self.snapshot.borrow_mut();
         let mut inflate = self.inflate.borrow_mut();
-        self.try_find_cached_inner(id, buffer, &mut inflate, pack_cache, &mut snapshot, None)
+        self.try_find_cached_inner::<false>(id, buffer, &mut inflate, pack_cache, &mut snapshot, None, None)
     }
 
     fn location_by_oid(
@@ -453,10 +474,11 @@ where
 
         let mut snapshot = self.snapshot.borrow_mut();
         let mut inflate = self.inflate.borrow_mut();
+        let mut cursor = None;
         'outer: loop {
-            {
-                let marker = snapshot.marker;
-                'indices: for (idx, index) in snapshot.indices.iter_mut().enumerate() {
+            let marker = snapshot.marker;
+            load_index::scan_indices!(cursor, snapshot.indices, iter_mut,
+                'indices: for (idx, index) => {
                     if let Some(handle::index_lookup::Outcome {
                         object_index:
                             handle::IndexForObjectInPack {
@@ -516,13 +538,13 @@ where
                         return Ok(Some(location));
                     }
                 }
-            }
+            );
 
             {
                 let Some(new_snapshot) = self.store.load_one_index(self.index_ctx(snapshot.marker))? else {
                     return Ok(None);
                 };
-                *snapshot = new_snapshot;
+                cursor = snapshot.resume_after_miss(new_snapshot);
                 self.clear_cache();
             }
         }
@@ -619,7 +641,7 @@ where
     fn try_header(&self, id: &gix_hash::oid) -> Result<Option<gix_object::Header>> {
         let mut snapshot = self.snapshot.borrow_mut();
         let mut inflate = self.inflate.borrow_mut();
-        self.try_header_inner(id, &mut inflate, &mut snapshot, None)
+        self.try_header_inner::<false>(id, &mut inflate, &mut snapshot, None, None)
             .map(|maybe_header| {
                 maybe_header.map(|hdr| gix_object::Header {
                     kind: hdr.kind(),

@@ -127,15 +127,18 @@ where
         mut candidates: Option<&mut HashSet<gix_hash::ObjectId>>,
     ) -> Result<Option<lookup::Outcome>> {
         let mut candidate: Option<gix_hash::ObjectId> = None;
+        let mut cursor = None;
         loop {
             let snapshot = self.snapshot.borrow();
-            for index in &snapshot.indices {
-                // needed as it's the equivalent of a reborrow.
-                let lookup_result = index.lookup_prefix(prefix, candidates.as_deref_mut());
-                if candidates.is_none() && !check_candidate(lookup_result, &mut candidate) {
-                    return Ok(Some(Err(())));
+            super::load_index::scan_indices!(cursor, snapshot.indices, iter,
+                for (_, index) => {
+                    // needed as it's the equivalent of a reborrow.
+                    let lookup_result = index.lookup_prefix(prefix, candidates.as_deref_mut());
+                    if candidates.is_none() && !check_candidate(lookup_result, &mut candidate) {
+                        return Ok(Some(Err(())));
+                    }
                 }
-            }
+            );
 
             for lodb in snapshot.index.loose_dbs.iter() {
                 // needed as it's the equivalent of a reborrow.
@@ -150,7 +153,7 @@ where
             match self.store.load_one_index(self.index_ctx(snapshot.marker))? {
                 Some(new_snapshot) => {
                     drop(snapshot);
-                    *self.snapshot.borrow_mut() = new_snapshot;
+                    cursor = self.snapshot.borrow_mut().resume_after_miss(new_snapshot);
                 }
                 None => {
                     return match &candidates {
