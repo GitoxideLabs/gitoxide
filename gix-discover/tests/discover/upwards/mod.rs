@@ -405,6 +405,31 @@ fn symlink_is_resolved_before_parent_component() -> TestResult {
 }
 
 #[test]
+fn relative_discovery_uses_the_configured_current_dir() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let outer = gix_testtools::scripted_fixture_read_only("make_nested_repos.sh")?;
+    let _cwd = gix_testtools::set_current_dir(outer.join("inner/some"))?;
+    for start in ["inner", "inner/.git", "inner/some/very"] {
+        let (path, _) = gix_discover::upwards_opts(
+            start.as_ref(),
+            gix_discover::upwards::Options {
+                current_dir: Some(&outer),
+                ceiling_dirs: vec![outer.clone()],
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(
+            path.as_ref(),
+            std::path::Path::new("inner"),
+            "{start} finds the inner repository relative to the configured directory"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 #[cfg(unix)]
 fn relative_symlinks_use_the_configured_current_dir() -> TestResult {
     let root = gix_testtools::scripted_fixture_read_only("make_symlinked_nested_repo.sh")?;
@@ -809,6 +834,30 @@ mod dot_git_only {
 
 mod submodules {
     use gix_testtools::TestResult;
+
+    #[cfg(unix)]
+    #[test]
+    fn gitfile_is_resolved_from_the_physical_configured_directory() -> TestResult {
+        let fixture = gix_testtools::scripted_fixture_read_only("make_submodules.sh")?;
+        let parent = fixture.join("with-submodules");
+        let alias = gix_testtools::tempfile::tempdir()?;
+        std::os::unix::fs::symlink(parent.join("m1"), alias.path().join("link"))?;
+        let cwd = alias.path().join("link/..");
+        let (path, _) = gix_discover::upwards_opts(
+            "m1".as_ref(),
+            gix_discover::upwards::Options {
+                current_dir: Some(&cwd),
+                ..Default::default()
+            },
+        )?;
+        let (git_dir, _) = path.into_repository_and_work_tree_directories();
+        assert_eq!(
+            cwd.join(git_dir).canonicalize()?,
+            parent.join(".git/modules/m1").canonicalize()?,
+            "the submodule gitfile target stays in the physical parent repository"
+        );
+        Ok(())
+    }
 
     #[test]
     fn by_their_worktree_checkout() -> TestResult {
