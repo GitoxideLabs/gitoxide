@@ -164,6 +164,9 @@ pub struct Options {
     pub since: Option<gix_date::Time>,
     /// Determine if rename tracking should be performed, and how.
     pub rewrites: Option<gix_diff::Rewrites>,
+    /// Commits whose changed lines should be attributed to a similar line in a parent when possible.
+    /// Lines without a match retain their original attribution.
+    pub ignored_commits: std::collections::HashSet<ObjectId>,
     /// Collect debug information whenever there's a diff or rename that affects the outcome of a
     /// blame.
     pub debug_track_path: bool,
@@ -373,8 +376,8 @@ impl SubAssign<u32> for Offset {
 
 /// A mapping of a section of the *Blamed File* to the section in a *Source File* that introduced it.
 ///
-/// Both ranges are of the same size, but may use different [starting points](Range::start). Naturally,
-/// they have the same content, which is the reason they are in what is returned by [`file()`](crate::file()).
+/// Both ranges are of the same size, but may use different [starting points](Range::start).
+/// Their content matches exactly unless blame passed through an ignored change via a similar line.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BlameEntry {
     /// The index of the token in the *Blamed File* (typically lines) where this entry begins.
@@ -448,9 +451,8 @@ impl LineRange for Range<u32> {
 pub struct UnblamedHunk {
     /// The range in the file that is being blamed that this hunk represents.
     pub range_in_blamed_file: Range<u32>,
-    /// Maps a commit to the range in a source file (i.e. *Blamed File* at a revision) that is
-    /// equal to `range_in_blamed_file`. Since `suspects` rarely contains more than 1 item, it can
-    /// efficiently be stored as a `SmallVec`.
+    /// Maps a commit to the corresponding range in a source file (i.e. *Blamed File* at a revision).
+    /// Since `suspects` rarely contains more than 1 item, it can efficiently be stored as a `SmallVec`.
     pub suspects: SmallVec<[(ObjectId, Range<u32>); 1]>,
     /// The *Source File*'s name, in case it differs from *Blamed File*'s name.
     pub source_file_name: Option<BString>,

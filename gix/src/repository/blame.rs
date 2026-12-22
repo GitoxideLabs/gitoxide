@@ -1,5 +1,4 @@
 use gix_blame::Start;
-
 use gix_ref::bstr::BStr;
 
 use crate::{Repository, Result, repository::blame_file};
@@ -67,7 +66,7 @@ impl Repository {
             ranges,
             since,
             rewrites,
-            debug_track_path: false,
+            ..Default::default()
         };
 
         let outcome = gix_blame::file(

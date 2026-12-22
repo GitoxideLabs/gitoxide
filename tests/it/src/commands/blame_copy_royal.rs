@@ -37,10 +37,9 @@ pub(super) mod function {
 
         let options = gix::blame::Options {
             diff_algorithm,
-            ranges: gix::blame::BlameRanges::default(),
-            since: None,
             rewrites: Some(gix::diff::Rewrites::default()),
             debug_track_path: true,
+            ..Default::default()
         };
 
         let index = repo.index_or_empty()?;
