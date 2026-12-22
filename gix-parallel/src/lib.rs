@@ -50,7 +50,7 @@
 #![deny(missing_docs)]
 
 mod pool;
-pub use pool::ThreadPool;
+pub use pool::{SendIfParallel, ThreadPool};
 
 mod threading;
 pub use threading::*;
