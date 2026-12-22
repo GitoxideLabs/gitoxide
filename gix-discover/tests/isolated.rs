@@ -73,10 +73,18 @@ fn upwards_bare_repo_with_index() -> gix_testtools::TestResult {
 #[serial]
 fn in_cwd_upwards_bare_repo_without_index() -> gix_testtools::TestResult {
     let repo = gix_testtools::scripted_fixture_read_only("make_basic_repo.sh")?;
-
-    let _keep = gix_testtools::set_current_dir(repo.join("bare.git"))?;
+    let git_dir = repo.join("bare.git");
+    let _keep = gix_testtools::set_current_dir(&git_dir)?;
     let (repo_path, _trust) = gix_discover::upwards(".".as_ref())?;
     assert_eq!(repo_path.kind(), gix_discover::repository::Kind::PossiblyBare);
+
+    let _inside = gix_testtools::set_current_dir(git_dir.join("objects"))?;
+    let (repo_path, _trust) = gix_discover::upwards(Path::new("."))?;
+    assert_eq!(
+        std::env::current_dir()?.join(repo_path.as_ref()).canonicalize()?,
+        git_dir.canonicalize()?,
+        "relative discovery finds the enclosing bare git directory"
+    );
     Ok(())
 }
 
