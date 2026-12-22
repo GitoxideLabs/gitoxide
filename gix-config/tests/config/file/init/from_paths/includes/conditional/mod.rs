@@ -105,7 +105,7 @@ fn include_and_includeif_correct_inclusion_order_and_delayed_resolve_include() -
             ]),
             "include order isn't changed also in relation to the root configuration, delayed_resolve = {delayed_resolve}",
         );
-        assert_eq!(config.sections().count(), 11);
+        assert_eq!(config.sections().count(), 12, "the first include splits its section");
 
         let config_string = config.to_string();
         let deserialized = File::from_str(&config_string)?;

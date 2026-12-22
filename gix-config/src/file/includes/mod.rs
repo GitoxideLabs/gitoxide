@@ -8,11 +8,13 @@ use gix_ref::Category;
 use crate::{
     File, file,
     file::{Metadata, SectionId, includes, init},
+    parse::Event,
 };
 
 impl File {
     /// Traverse all `include` and `includeIf` directives found in this instance and follow them, loading the
     /// referenced files from their location and adding their content right past the value that included them.
+    /// A section is split when inserted sections are followed by more values in the including section.
     /// `gitdir` and `gitdir/i` conditions match the strictly resolved Git directory first, then its absolute spelling
     /// without resolving symlinks. A relative Git directory requires a working directory in
     /// [`conditional::Context`]. On Windows, drive-less rooted include paths use the current drive.
@@ -28,11 +30,6 @@ impl File {
     ///
     /// # Deviation
     ///
-    /// - included values are added after the _section_ that included them, not directly after the value. This is
-    ///   a deviation from how git does it, as it technically adds new value right after the include path itself,
-    ///   technically 'splitting' the section. This can only make a difference if the `include` section also has values
-    ///   which later overwrite portions of the included file, which seems unusual as these would be related to `includes`.
-    ///   We can fix this by 'splitting' the include section if needed so the included sections are put into the right place.
     /// - `hasconfig:remote.*.url` will not prevent itself to include files with `[remote "name"]\nurl = x` values, but it also
     ///   won't match them, i.e. one cannot include something that will cause the condition to match or to always be true.
     pub fn resolve_includes(&mut self, options: init::Options<'_>) -> Result {
@@ -117,7 +114,7 @@ fn resolve_includes_recursive(
                 paths = Some(gather_paths(section, backing));
             }
         }
-        if let Some(paths) = paths {
+        if let Some(paths) = paths.filter(|paths| !paths.is_empty()) {
             insert_includes_recursively(id, paths, target_config, depth, options, state)?;
         }
     }
@@ -125,66 +122,123 @@ fn resolve_includes_recursive(
 }
 
 fn insert_includes_recursively(
-    section_id: SectionId,
-    include_paths: Vec<crate::Path>,
+    mut section_id: SectionId,
+    include_paths: Vec<(usize, crate::Path)>,
     target_config: &mut File,
     depth: u8,
     options: init::Options<'_>,
     state: &mut State<'_>,
 ) -> Result {
     let meta = OwnShared::clone(&target_config.sections[&section_id].meta);
-    let mut insert_after = Some(section_id);
-    for config_path in include_paths {
-        let target_config_path = meta.path.as_deref();
-        let config_path = match resolve_path(config_path, target_config_path, options.includes)? {
-            Some(p) => p,
-            None => continue,
-        };
-        (state.observe)(&config_path);
-        if !config_path.is_file() {
-            continue;
+    let mut events = std::mem::take(
+        &mut target_config
+            .sections
+            .get_mut(&section_id)
+            .expect("include section is present")
+            .body
+            .0,
+    )
+    .into_iter();
+    let mut consumed_events = 0;
+    let result = (|| {
+        for (value_end, config_path) in include_paths {
+            let target_config_path = meta.path.as_deref();
+            let config_path = match resolve_path(config_path, target_config_path, options.includes)? {
+                Some(p) => p,
+                None => continue,
+            };
+            (state.observe)(&config_path);
+            if !config_path.is_file() {
+                continue;
+            }
+
+            let buf = &mut *state.buf;
+            buf.clear();
+            std::io::copy(
+                &mut std::fs::File::open(&config_path).or_raise(|| {
+                    message!(
+                        "Could not read included configuration file at \"{}\"",
+                        config_path.display()
+                    )
+                })?,
+                buf,
+            )
+            .or_raise(|| message("Failed to copy configuration file into buffer"))?;
+            let config_meta = Metadata {
+                path: Some(config_path),
+                trust: meta.trust,
+                level: meta.level + 1,
+                source: meta.source,
+            };
+            let no_follow_options = init::Options {
+                includes: includes::Options::no_follow(),
+                ..options
+            };
+
+            let mut include_config = File::from_bytes_owned(buf, config_meta, no_follow_options)
+                .or_raise(|| message("Could not parse included configuration file"))?;
+            resolve_includes_recursive(Some(target_config), &mut include_config, depth + 1, options, state)?;
+
+            if include_config.section_order.is_empty() && include_config.frontmatter_events.is_empty() {
+                continue;
+            }
+            let anchor = section_id;
+            if !include_config.section_order.is_empty()
+                && let Some(split_at) = split_after_directive(events.as_slice(), value_end - consumed_events)
+            {
+                let section = target_config
+                    .sections
+                    .get_mut(&anchor)
+                    .expect("include section is present");
+                section.body.0.extend(events.by_ref().take(split_at));
+                let continuation = file::SectionData {
+                    header: section.header.clone(),
+                    body: Default::default(),
+                    meta: OwnShared::clone(&meta),
+                    id: anchor,
+                };
+                section_id = target_config.insert_section_after(continuation, anchor);
+                if let Some(postmatter) = target_config.frontmatter_post_section.remove(&anchor) {
+                    target_config.frontmatter_post_section.insert(section_id, postmatter);
+                }
+                consumed_events += split_at;
+            }
+            target_config
+                .append_or_insert(include_config, Some(anchor))
+                .or_raise(|| message("Could not append included configuration"))?;
         }
-
-        let buf = &mut *state.buf;
-        buf.clear();
-        std::io::copy(
-            &mut std::fs::File::open(&config_path).or_raise(|| {
-                message!(
-                    "Could not read included configuration file at \"{}\"",
-                    config_path.display()
-                )
-            })?,
-            buf,
-        )
-        .or_raise(|| message("Failed to copy configuration file into buffer"))?;
-        let config_meta = Metadata {
-            path: Some(config_path),
-            trust: meta.trust,
-            level: meta.level + 1,
-            source: meta.source,
-        };
-        let no_follow_options = init::Options {
-            includes: includes::Options::no_follow(),
-            ..options
-        };
-
-        let mut include_config = File::from_bytes_owned(buf, config_meta, no_follow_options)
-            .or_raise(|| message("Could not parse included configuration file"))?;
-        resolve_includes_recursive(Some(target_config), &mut include_config, depth + 1, options, state)?;
-
-        insert_after = target_config
-            .append_or_insert(include_config, insert_after)
-            .or_raise(|| message("Could not append included configuration"))?;
-    }
-    Ok(())
+        Ok(())
+    })();
+    target_config
+        .sections
+        .get_mut(&section_id)
+        .expect("include section is present")
+        .body
+        .0
+        .extend(events);
+    result
 }
 
-fn gather_paths(section: &file::SectionData, backing: &[u8]) -> Vec<crate::Path> {
+fn split_after_directive(events: &[Event], value_end: usize) -> Option<usize> {
+    let rest = &events[value_end..];
+    let next_key = rest
+        .iter()
+        .position(|event| matches!(event, Event::SectionValueName(_)))?;
+    // Keep the inline comment with its directive and the next newline with the continuation header.
+    Some(
+        value_end
+            + rest[..next_key]
+                .iter()
+                .position(|event| matches!(event, Event::Newline(_)))
+                .unwrap_or(next_key),
+    )
+}
+
+fn gather_paths(section: &file::SectionData, backing: &[u8]) -> Vec<(usize, crate::Path)> {
     section
         .body
-        .values_in(backing, "path")
-        .into_iter()
-        .map(crate::Path::from)
+        .values_with_end_in(backing, "path")
+        .map(|(end, value)| (end, crate::Path::from(value.unwrap_or_default())))
         .collect()
 }
 

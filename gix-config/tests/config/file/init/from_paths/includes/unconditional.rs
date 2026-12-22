@@ -97,25 +97,40 @@ fn multiple() -> TestResult {
 
 #[test]
 fn multiple_paths_in_one_section() -> TestResult {
-    let root = crate::scripted_fixture_read_only("multi-path-includes.sh")?.join("config");
-    let config = File::from_paths_metadata(into_meta([root]), follow_options())?.expect("non-empty");
+    let dir = crate::scripted_fixture_read_only("multi-path-includes.sh")?;
+    let config = File::from_paths_metadata(into_meta([dir.join("config")]), follow_options())?.expect("non-empty");
+    let serialized = config.to_bstring();
+    let reloaded = File::try_from(serialized.as_bstr())?;
+    for key in ["core.value", "include.path", "include.marker"] {
+        let expected = fs::read_to_string(dir.join(key))?;
+        let expected: Vec<_> = expected.lines().collect();
+        assert_eq!(config.raw_values(key)?, expected, "include order matches Git for {key}");
+        assert_eq!(
+            reloaded.raw_values(key)?,
+            expected,
+            "serialization keeps the order for {key}"
+        );
+    }
     assert_eq!(
-        config.raw_values("core.value")?,
-        ["one", "two", "last"],
-        "a sibling follows the entire nested include"
+        config.raw_value("core.value")?,
+        fs::read_to_string(dir.join("expected-winner"))?.trim_end(),
+        "the last included value wins"
     );
     assert!(
-        config.to_string().ends_with(
-            r#"value=two
-# note
-# last
-[core]
-value=last
-[remote "origin"]
-url=here
-"#
-        ),
-        "comments and included sections precede the next section of the root file"
+        serialized.contains_str("path=sub/nested # inline comment from the root\n")
+            && serialized.contains_str("\n# standalone comment from the root\n")
+            && serialized.contains_str("\n# note\n")
+            && serialized.contains_str("\n# last\n[core]\nvalue=last\n"),
+        "inline and standalone comments retain their own lines across section splits"
+    );
+    assert_eq!(
+        config
+            .sections_by_name("include")
+            .expect("include directives exist")
+            .filter(|section| section.meta().level == 0)
+            .count(),
+        3,
+        "comment-only includes do not split a section"
     );
     Ok(())
 }
