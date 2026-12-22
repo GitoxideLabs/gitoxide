@@ -135,6 +135,77 @@ fn multiple_paths_in_one_section() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn only_existing_files_count_toward_the_depth_limit() -> TestResult {
+    let dir = crate::scripted_fixture_read_only("include-boundaries.sh")?;
+    let config = File::from_paths_metadata(into_meta([dir.join("at-limit/0")]), follow_options())?
+        .expect("the root config exists");
+    assert_eq!(
+        config.raw_value("core.level")?,
+        fs::read_to_string(dir.join("at-limit/expected"))?.trim_end(),
+        "the tenth included file is read even if it names a missing file"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("over-limit/0.status"))?.trim_end(),
+        "128",
+        "Git rejects the eleventh include"
+    );
+    let config = File::from_paths_metadata(into_meta([dir.join("over-limit/0")]), follow_options());
+    assert_include_depth(config.expect_err("an existing file beyond the depth limit is an error"));
+    Ok(())
+}
+
+#[test]
+fn malformed_include_paths_are_errors() -> TestResult {
+    let dir = crate::scripted_fixture_read_only("include-boundaries.sh")?;
+    for name in ["implicit", "directory-include"] {
+        let status = fs::read_to_string(dir.join(format!("{name}.status")))?;
+        let result = File::from_paths_metadata(into_meta([dir.join(name)]), follow_options());
+        assert_eq!(result.is_err(), status.trim_end() != "0", "Git and gix agree on {name}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn nonregular_include_targets_do_not_imply_a_directory_error() -> TestResult {
+    let dir = crate::scripted_fixture_read_only("include-boundaries.sh")?;
+    let config = File::from_paths_metadata(into_meta([dir.join("null-include")]), follow_options())?
+        .expect("the root config exists");
+    assert_eq!(
+        config.raw_value("test.marker")?,
+        fs::read_to_string(dir.join("null.expected"))?.trim_end(),
+        "reading through the /dev/null include agrees with Git"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn include_io_errors_follow_leniency() -> TestResult {
+    let dir = crate::scripted_fixture_read_only("include-boundaries.sh")?;
+    if !gix_testtools::fixture_has_symlinks(&dir)? {
+        return Ok(());
+    }
+    let load = |ignore_io_errors| {
+        File::from_paths_metadata(
+            into_meta([dir.join("io-error")]),
+            init::Options {
+                ignore_io_errors,
+                ..follow_options()
+            },
+        )
+    };
+    assert!(load(false).is_err(), "a symlink loop is reported in strict mode");
+    let config = load(true)?.expect("the root config exists");
+    assert_eq!(
+        config.raw_value("test.marker")?,
+        "present",
+        "lenient mode skips the unreachable include"
+    );
+    Ok(())
+}
+
 #[cfg(windows)]
 #[test]
 fn rooted_include_uses_the_current_drive_without_an_including_file() -> TestResult {

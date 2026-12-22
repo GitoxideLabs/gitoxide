@@ -9,3 +9,6 @@
 # The fixture records config values produced by the host's Git, so regenerate it instead of freezing that baseline, this time.
 /make_value_whitespace_baseline.tar
 /make_value_whitespace_baseline_sha256.tar
+
+# The I/O error case depends on symlink availability.
+/include-boundaries.tar

@@ -1,7 +1,10 @@
-use std::path::{Path, PathBuf};
+use std::{
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 use bstr::{BStr, BString, ByteSlice, ByteVec};
-use gix_error::{OptionExt, Result, ResultExt, message, not_found};
+use gix_error::{ErrorExt, OptionExt, Result, ResultExt, bail, message, not_found, validation};
 use gix_parallel::OwnShared;
 use gix_ref::Category;
 
@@ -47,9 +50,6 @@ impl File {
         options: init::Options<'_>,
         mut observe: impl FnMut(&Path),
     ) -> Result {
-        if options.includes.max_depth == 0 {
-            return Ok(());
-        }
         resolve_includes_recursive(None, self, 0, options, &mut State::new(&mut Vec::new(), &mut observe))
     }
 }
@@ -81,15 +81,8 @@ fn resolve_includes_recursive(
     options: init::Options<'_>,
     state: &mut State<'_>,
 ) -> Result {
-    if depth == options.includes.max_depth {
-        return if options.includes.err_on_max_depth_exceeded {
-            Err(message!(
-                "The maximum allowed length {} of the file include chain built by following nested resolve_includes is exceeded",
-                options.includes.max_depth
-            ).validation_error())
-        } else {
-            Ok(())
-        };
+    if depth == options.includes.max_depth && !options.includes.err_on_max_depth_exceeded {
+        return Ok(());
     }
 
     for id in target_config.section_order.clone().into_iter() {
@@ -123,7 +116,7 @@ fn resolve_includes_recursive(
 
 fn insert_includes_recursively(
     mut section_id: SectionId,
-    include_paths: Vec<(usize, crate::Path)>,
+    include_paths: Vec<(usize, Option<BString>)>,
     target_config: &mut File,
     depth: u8,
     options: init::Options<'_>,
@@ -142,28 +135,48 @@ fn insert_includes_recursively(
     let mut consumed_events = 0;
     let result = (|| {
         for (value_end, config_path) in include_paths {
+            let config_path =
+                crate::Path::from(config_path.ok_or_raise(|| validation("Missing value for include path"))?);
             let target_config_path = meta.path.as_deref();
             let config_path = match resolve_path(config_path, target_config_path, options.includes)? {
                 Some(p) => p,
                 None => continue,
             };
             (state.observe)(&config_path);
-            if !config_path.is_file() {
-                continue;
+            match std::fs::metadata(&config_path) {
+                Ok(meta) if meta.is_file() => {}
+                Ok(meta) if meta.is_dir() => bail!(validation(format!(
+                    "Included configuration is a directory: {}",
+                    config_path.display()
+                ))),
+                Ok(_) => continue,
+                Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => continue,
+                Err(_) if options.ignore_io_errors => continue,
+                Err(err) => {
+                    return Err(err.and_raise(message!(
+                        "Could not inspect included configuration at {}",
+                        config_path.display()
+                    )));
+                }
+            }
+            if depth == options.includes.max_depth {
+                bail!(validation(format!(
+                    "The maximum allowed length {} of the file include chain built by following nested resolve_includes is exceeded",
+                    options.includes.max_depth
+                )));
             }
 
             let buf = &mut *state.buf;
             buf.clear();
-            std::io::copy(
-                &mut std::fs::File::open(&config_path).or_raise(|| {
-                    message!(
-                        "Could not read included configuration file at \"{}\"",
-                        config_path.display()
-                    )
-                })?,
-                buf,
-            )
-            .or_raise(|| message("Failed to copy configuration file into buffer"))?;
+            if let Err(err) = std::fs::File::open(&config_path).and_then(|mut file| std::io::copy(&mut file, buf)) {
+                if options.ignore_io_errors {
+                    continue;
+                }
+                return Err(err.and_raise(message!(
+                    "Could not read included configuration file at {}",
+                    config_path.display()
+                )));
+            }
             let config_meta = Metadata {
                 path: Some(config_path),
                 trust: meta.trust,
@@ -234,12 +247,8 @@ fn split_after_directive(events: &[Event], value_end: usize) -> Option<usize> {
     )
 }
 
-fn gather_paths(section: &file::SectionData, backing: &[u8]) -> Vec<(usize, crate::Path)> {
-    section
-        .body
-        .values_with_end_in(backing, "path")
-        .map(|(end, value)| (end, crate::Path::from(value.unwrap_or_default())))
-        .collect()
+fn gather_paths(section: &file::SectionData, backing: &[u8]) -> Vec<(usize, Option<BString>)> {
+    section.body.values_with_end_in(backing, "path").collect()
 }
 
 fn include_condition_match(
