@@ -79,10 +79,13 @@ impl Outcome {
     ///
     /// Use the collection from the original search, which may have grown since then. Start with a destination
     /// without stored search results. It can be reused for subsequent copies from this outcome.
+    /// [`Self::is_done()`] reflects the destination's selection and the current collection.
     pub fn copy_into(&self, collection: &MetadataCollection, dest: &mut Self) {
         dest.initialize(collection);
+        let mut copied = 0;
         for (dest_slot, saved_slot) in dest.matches_by_id.iter_mut().zip(&self.matches_by_id) {
             dest_slot.r#match.clone_from(&saved_slot.r#match);
+            copied += usize::from(saved_slot.r#match.is_some());
         }
         if dest.patterns.len() != self.patterns.len() {
             dest.patterns = self.patterns.clone();
@@ -93,7 +96,15 @@ impl Outcome {
         if dest.source_paths.len() != self.source_paths.len() {
             dest.source_paths = self.source_paths.clone();
         }
-        dest.remaining = self.remaining;
+        dest.remaining = Some(if dest.selected.is_empty() {
+            dest.matches_by_id.len() - copied
+        } else {
+            dest.selected
+                .iter()
+                .filter_map(|(_, id)| *id)
+                .filter(|id| dest.matches_by_id[id.0].r#match.is_none())
+                .count()
+        });
     }
 }
 

@@ -280,6 +280,45 @@ fn copied_outcome_can_be_reinitialized_after_collection_grows() -> gix_testtools
 }
 
 #[test]
+fn copied_matches_count_towards_the_destination_selection() -> gix_testtools::TestResult {
+    let mut collection = gix_attributes::search::MetadataCollection::default();
+    let mut high = gix_attributes::Search::default();
+    let mut low = gix_attributes::Search::default();
+    high.add_pattern_list(
+        List::from_bytes(b"* text", "high".into(), None, Attributes)?,
+        &mut collection,
+        true,
+    );
+    let mut saved = Outcome::default();
+    saved.initialize(&collection);
+    high.pattern_matching_relative_path("file".into(), Case::Sensitive, None, &mut saved);
+    assert!(saved.is_done(), "text was the only known attribute");
+
+    low.add_pattern_list(
+        List::from_bytes(b"* eol=lf", "low".into(), None, Attributes)?,
+        &mut collection,
+        true,
+    );
+    let mut all = Outcome::default();
+    saved.copy_into(&collection, &mut all);
+    assert!(!all.is_done(), "eol was added after the original search");
+
+    let mut text = Outcome::default();
+    text.initialize_with_selection(&collection, ["text"]);
+    all.copy_into(&collection, &mut text);
+    assert!(text.is_done(), "the copied text match satisfies the narrower selection");
+
+    low.pattern_matching_relative_path("file".into(), Case::Sensitive, None, &mut all);
+    assert!(all.is_done(), "the second search filled the remaining attribute");
+    assert_eq!(
+        all.iter().map(|m| m.assignment.to_string()).collect::<Vec<_>>(),
+        ["text", "eol=lf"],
+        "the two searches contribute one assignment each"
+    );
+    Ok(())
+}
+
+#[test]
 fn macro_attributes_expand_only_when_macro_is_set() -> gix_testtools::TestResult {
     assert_baseline("macro-expansion")?;
     Ok(())
