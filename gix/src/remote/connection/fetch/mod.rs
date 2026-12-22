@@ -121,7 +121,11 @@ where
     ) -> Result<Prepare<'auth, 'repo, T>> {
         let repo = self.remote.repo;
         let inner = self.into_detached().prepare_fetch(repo, progress, options).await?;
-        Ok(Prepare { inner, repo })
+        Ok(Prepare {
+            inner,
+            repo,
+            pool: None,
+        })
     }
 }
 
@@ -174,6 +178,7 @@ where
 }
 
 mod config;
+mod connectivity;
 mod receive_pack;
 ///
 #[path = "update_refs/mod.rs"]
@@ -185,6 +190,7 @@ where
     T: Transport,
 {
     inner: PrepareDetached<'remote, T>,
+    pool: Option<gix_parallel::ThreadPool>,
     repo: &'repo crate::Repository,
 }
 
@@ -206,6 +212,13 @@ impl<T> Prepare<'_, '_, T>
 where
     T: Transport,
 {
+    /// Share `pool` with other operations for connectivity checking. By default a pool
+    /// is created on demand. Without the `parallel` feature all checks run inline.
+    pub fn with_thread_pool(mut self, pool: &gix_parallel::ThreadPool) -> Self {
+        self.pool = Some(pool.clone());
+        self
+    }
+
     /// If dry run is enabled, no change to the repository will be made.
     ///
     /// This works by not actually fetching the pack after negotiating it, nor will refs be updated.

@@ -275,6 +275,7 @@ worktree-archive = ["gix-archive", "worktree-stream", "attributes"]
 
 ## Make `gix-protocol` available along with an async client.
 async-network-client = [
+    "dep:gix-fsck",
     "gix-protocol/async-client",
     "gix-pack/streaming-input",
     "dep:gix-transport",
@@ -289,6 +290,7 @@ async-network-client-async-std = [
 ]
 ## Make `gix-protocol` available along with a blocking client, providing access to the `file://`, `git://` and `ssh://` transports.
 blocking-network-client = [
+    "dep:gix-fsck",
     "gix-protocol/blocking-client",
     "gix-pack/streaming-input",
     "dep:gix-transport",
