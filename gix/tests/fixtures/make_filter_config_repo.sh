@@ -78,6 +78,23 @@ case "$1" in
         git merge-tree --write-tree HEAD ours >git-tree
         exit 0
         ;;
+    *-checkout)
+        # The text attribute makes the configured checkout mode observable.
+        printf 'file text\n' >.gitattributes
+        case "$1" in
+            mixed-case-autocrlf-checkout) printf '[core]\n  autocrlf = InPuT\n' ;;
+            mixed-case-eol-checkout) printf '[core]\n  eol = CrLf\n' ;;
+            nul-in-eol-checkout) printf '[core]\n  eol = CrLf\000suffix\n' ;;
+            implicit-after-lf-checkout) printf '[core]\n  eol = lf\n[core]\n  eol\n' ;;
+            implicit-after-crlf-checkout) printf '[core]\n  eol = crlf\n[core]\n  eol\n' ;;
+            unknown-after-lf-checkout) printf '[core]\n  eol = lf\n  eol = unknown\n' ;;
+            unknown-after-crlf-checkout) printf '[core]\n  eol = crlf\n  eol = unknown\n' ;;
+            *) exit 1 ;;
+        esac >>.git/config
+        blob=$(printf 'hi\n' | git hash-object -w --stdin)
+        git cat-file --filters --path=file "$blob" >git-worktree
+        exit 0
+        ;;
     *) exit 1 ;;
 esac
 git cat-file blob "$(git hash-object -w file)" >git-clean

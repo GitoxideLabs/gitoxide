@@ -117,7 +117,7 @@ impl Core {
     /// The `core.autocrlf` key. A bare key enables automatic line-ending conversion.
     #[cfg(feature = "attributes")]
     pub const AUTO_CRLF: AutoCrlf = AutoCrlf::new_with_validate("autocrlf", &config::Tree::CORE, validate::AutoCrlf);
-    /// The `core.eol` key.
+    /// The `core.eol` key. A bare or unrecognized value resets the mode to the native default.
     #[cfg(feature = "attributes")]
     pub const EOL: Eol = Eol::new_with_validate("eol", &config::Tree::CORE, validate::Eol);
     /// The `core.checkRoundTripEncoding` key.
@@ -248,17 +248,20 @@ mod filter {
         use crate::{Result, bstr::ByteSlice, config, config::tree::core::Eol};
 
         impl Eol {
-            /// Convert `value` into the default end-of-line mode.
-            ///
-            /// ### Deviation
-            ///
-            /// git will allow any value and silently leaves it unset, we will fail if the value is not known.
+            pub(crate) fn checkout_mode(&'static self, value: impl gix_utils::AsBStr) -> Option<gix_filter::eol::Mode> {
+                let value = value.as_bstr();
+                // Git's config callback sees a NUL-terminated string.
+                let end = value.find_byte(0).unwrap_or(value.len());
+                self.try_into_eol(&value[..end]).ok()
+            }
+
+            /// Validate and convert an explicit `value` into the default end-of-line mode, ignoring ASCII case.
             pub fn try_into_eol(&'static self, value: impl gix_utils::AsBStr) -> Result<gix_filter::eol::Mode> {
                 let value = value.as_bstr();
-                Ok(match value.as_bstr().to_str_lossy().as_ref() {
-                    "lf" => gix_filter::eol::Mode::Lf,
-                    "crlf" => gix_filter::eol::Mode::CrLf,
-                    "native" => gix_filter::eol::Mode::default(),
+                Ok(match value {
+                    value if value.eq_ignore_ascii_case(b"lf") => gix_filter::eol::Mode::Lf,
+                    value if value.eq_ignore_ascii_case(b"crlf") => gix_filter::eol::Mode::CrLf,
+                    value if value.eq_ignore_ascii_case(b"native") => gix_filter::eol::Mode::default(),
                     _ => {
                         bail!(config::key::error_with_value(
                             self,

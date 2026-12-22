@@ -1171,14 +1171,17 @@ mod core {
             ("lf", gix_filter::eol::Mode::Lf),
             ("crlf", gix_filter::eol::Mode::CrLf),
             ("native", gix_filter::eol::Mode::default()),
+            ("LF", gix_filter::eol::Mode::Lf),
+            ("CrLf", gix_filter::eol::Mode::CrLf),
+            ("NATIVE", gix_filter::eol::Mode::default()),
         ] {
-            assert_eq!(Core::EOL.try_into_eol(value).unwrap(), expected);
+            assert_eq!(Core::EOL.try_into_eol(value)?, expected);
             assert!(Core::EOL.validate(value.into()).is_ok());
         }
         crate::config::key::assert_config_error(
-            &Core::EOL.try_into_eol("LF").expect_err("invalid configuration"),
+            &Core::EOL.try_into_eol("unknown").expect_err("invalid configuration"),
             "core.eol",
-            Some("LF".as_bytes().into()),
+            Some("unknown".as_bytes().into()),
             None,
         );
         Ok(())

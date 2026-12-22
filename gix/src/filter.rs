@@ -51,9 +51,9 @@ impl<'repo> Pipeline<'repo> {
                     .with_lenient_default(repo.config.lenient_config)
             })?;
         let eol = config
-            .string("core.eol")
-            .map(|value| Core::EOL.try_into_eol(value))
-            .transpose()?;
+            .string_implicit(Core::EOL)
+            .flatten()
+            .and_then(|value| Core::EOL.checkout_mode(value));
         let drivers = extract_drivers(repo)?;
         Ok(gix_filter::pipeline::Options {
             drivers,
