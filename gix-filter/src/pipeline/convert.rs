@@ -3,7 +3,11 @@ use std::{io::Read, path::Path};
 
 use bstr::BStr;
 
-use crate::{Pipeline, driver, eol, ident, pipeline::util::Configuration, worktree};
+use crate::{
+    Pipeline, driver, eol, ident,
+    pipeline::{CrlfRoundTripCheck, util::Configuration},
+    worktree,
+};
 
 ///
 pub mod to_git {
@@ -45,10 +49,31 @@ impl Pipeline {
     /// version of `src` if available. It can return `Ok(None)` if this information isn't available.
     pub fn convert_to_git<R>(
         &mut self,
+        src: R,
+        rela_path: &Path,
+        attributes: &mut dyn FnMut(&BStr, &mut gix_attributes::search::Outcome),
+        index_object: &mut to_git::IndexObjectFn<'_>,
+    ) -> Result<ToGitOutcome<'_, R>>
+    where
+        R: std::io::Read,
+    {
+        self.convert_to_git_with_crlf_check(
+            src,
+            rela_path,
+            attributes,
+            index_object,
+            self.options.crlf_roundtrip_check,
+        )
+    }
+
+    /// Like [`Self::convert_to_git()`], with a CRLF round-trip check chosen for this conversion.
+    pub fn convert_to_git_with_crlf_check<R>(
+        &mut self,
         mut src: R,
         rela_path: &Path,
         attributes: &mut dyn FnMut(&BStr, &mut gix_attributes::search::Outcome),
         index_object: &mut to_git::IndexObjectFn<'_>,
+        crlf_check: CrlfRoundTripCheck,
     ) -> Result<ToGitOutcome<'_, R>>
     where
         R: std::io::Read,
@@ -129,7 +154,7 @@ impl Pipeline {
             &mut self.bufs.dest,
             &mut |buf| index_object(buf),
             eol::convert_to_git::Options {
-                round_trip_check: self.options.crlf_roundtrip_check.to_eol_roundtrip_check(rela_path),
+                round_trip_check: crlf_check.to_eol_roundtrip_check(rela_path),
                 config: self.options.eol_config,
             },
         )? {
