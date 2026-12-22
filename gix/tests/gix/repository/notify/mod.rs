@@ -92,6 +92,13 @@ fn overflowing_scheduling_durations_are_rejected() -> TestResult {
             },
         ),
         (
+            "worktree batch interval",
+            Options {
+                worktree_batch_interval: Duration::MAX,
+                ..Options::default()
+            },
+        ),
+        (
             "retry interval",
             Options {
                 retry_interval: Duration::MAX,
@@ -298,6 +305,10 @@ fn manual_monitor_refresh_invalidates_every_enabled_cache() -> TestResult {
 }
 
 fn assert_options(actual: &Options, expected: &Options) {
+    assert_eq!(
+        actual.worktree_batch_interval, expected.worktree_batch_interval,
+        "the options accessor reports the worktree batch interval"
+    );
     assert_eq!(
         (
             actual.metadata,
@@ -785,6 +796,7 @@ fn all_coverage_services_a_malformed_index_without_opening_a_repository() -> Tes
         poll_interval: Duration::from_millis(800),
         metadata_debounce: Duration::from_millis(17),
         max_latency: Duration::from_millis(41),
+        worktree_batch_interval: Duration::from_millis(60),
         retry_interval: Duration::from_millis(83),
         ..worktree_only(WorktreeCoverage::All)
     };
@@ -1328,32 +1340,62 @@ mod native {
         let repo = gix::open_opts(fixture.path(), crate::restricted())?;
         let root = repo.workdir().expect("the fixture has a worktree");
         std::fs::write(root.join("new"), "prepared before monitoring\n")?;
+        std::fs::write(root.join("other"), "prepared before monitoring\n")?;
+        let interval = Duration::from_millis(60);
         let mut monitor = repo.monitor(Options {
             metadata_debounce: Duration::ZERO,
+            worktree_batch_interval: interval,
             ..Options::default()
         })?;
         let mut quiet_since = Instant::now();
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            let out = monitor.service(Instant::now(), || gix::open_opts(root, crate::restricted()));
-            assert!(out.errors.is_empty(), "startup succeeds: {:?}", out.errors);
+        wait_for(&mut monitor, &repo, "startup to settle", |out| {
             if !out.changes.is_empty() || out.statistics.received != 0 {
                 quiet_since = Instant::now();
             }
-            if quiet_since.elapsed() >= Duration::from_millis(500) {
+            quiet_since.elapsed() >= Duration::from_millis(500)
+        });
+        std::fs::write(root.join("new"), "first edit after startup\n")?;
+        let deadline = Instant::now() + TIMEOUT;
+        let now = loop {
+            let now = Instant::now();
+            let out = monitor.service(now, || gix::open_opts(root, crate::restricted()));
+            assert!(
+                out.errors.is_empty(),
+                "processing the first edit succeeds: {:?}",
+                out.errors
+            );
+            if matches!(out.changes.worktree, Some(Scope::Paths(paths)) if paths.iter().any(|path| path.path == "new"))
+            {
+                break now;
+            }
+            assert!(Instant::now() < deadline, "the first edit must publish");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        // Hold the monitor's clock in the batching window while waiting for native delivery.
+        std::fs::write(root.join("other"), "edited inside the window\n")?;
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let out = monitor.service(now, || gix::open_opts(root, crate::restricted()));
+            assert!(out.errors.is_empty(), "processing the edit succeeds: {:?}", out.errors);
+            assert_eq!(out.changes.worktree, None, "the edit waits for the batch deadline");
+            if monitor
+                .next_timeout(now)
+                .is_some_and(|wait| !wait.is_zero() && wait <= interval)
+            {
                 break;
             }
-            assert!(Instant::now() < deadline, "startup must settle");
+            assert!(Instant::now() < deadline, "an edit must be queued before staging");
             std::thread::sleep(Duration::from_millis(10));
         }
         gix_testtools::git(root, "add -- new")?;
         let deadline = Instant::now() + TIMEOUT;
         loop {
-            let out = monitor.service(Instant::now(), || gix::open_opts(root, crate::restricted()));
+            let out = monitor.service(now, || gix::open_opts(root, crate::restricted()));
             assert!(out.errors.is_empty(), "index refresh succeeds: {:?}", out.errors);
             assert_eq!(
                 out.changes.worktree, None,
-                "staging alone does not invalidate worktree content"
+                "staging leaves the queued worktree edit on its deadline"
             );
             assert_eq!(
                 (out.statistics.added, out.statistics.removed),
@@ -1366,6 +1408,12 @@ mod native {
             assert!(Instant::now() < deadline, "the index change must be reported");
             std::thread::sleep(Duration::from_millis(10));
         }
+        let out = monitor.service(now + interval, || gix::open_opts(root, crate::restricted()));
+        assert!(out.errors.is_empty(), "publishing the batch succeeds: {:?}", out.errors);
+        assert!(
+            matches!(out.changes.worktree, Some(Scope::Paths(paths)) if paths.iter().any(|path| path.path == "other")),
+            "the queued edit to other publishes after staging"
+        );
         Ok(())
     }
 

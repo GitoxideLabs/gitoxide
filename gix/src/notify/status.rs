@@ -486,7 +486,7 @@ impl RepositoryMonitor {
         })
     }
 
-    pub(super) fn service_retained(&self, now: Instant, outcome: &mut Outcome) {
+    pub(super) fn service_retained(&mut self, now: Instant, outcome: &mut Outcome) {
         // Reopening can invoke user callbacks. Other workers must be free to return their watches.
         let mut retained = std::mem::take(&mut *lock(&self.status.retained));
         if retained.is_empty() {
@@ -535,6 +535,37 @@ impl RepositoryMonitor {
             outcome.statistics.merge(local.statistics);
             entry.watches.has_gitlinks() || entry.rediscovery.deadline().is_some()
         });
+        if !self.options.worktree_batch_interval.is_zero() {
+            let handles = lock(&self.status.handles);
+            let ignore_case = self.ignore_case;
+            // Status subscribers received the earlier outcome, and retained watches may still need to reconcile.
+            let needs_batch = |git_dir: &Path, batch: &Changes| {
+                !batch.is_empty()
+                    && (retained
+                        .get(git_dir)
+                        .is_some_and(|entry| entry.watches.work_for(batch) != monitor::submodules::Work::Current)
+                        || handles.iter().filter_map(WeakShared::upgrade).any(|handle| {
+                            same_path(&handle.layout.git_dir, git_dir, ignore_case)
+                                && retained
+                                    .get(&handle.layout.git_dir)
+                                    .is_none_or(|entry| !OwnShared::ptr_eq(&entry.subscription, &handle))
+                                && handle.state().is_some()
+                        }))
+            };
+            if outcome.changes.worktree == Some(Scope::All)
+                && !needs_batch(&self.layout.git_dir, &self.pending_worktree.batch)
+            {
+                self.pending_worktree.discard_batch();
+            }
+            for entry in &outcome.other_worktrees {
+                if matches!(&entry.kind, WorktreeChange::Changed(changes) if changes.worktree == Some(Scope::All))
+                    && let Some(checkout) = self.other_worktrees.get_mut(&entry.git_dir)
+                    && !needs_batch(&entry.git_dir, &checkout.pending_worktree.batch)
+                {
+                    checkout.pending_worktree.discard_batch();
+                }
+            }
+        }
         let mut returned = lock(&self.status.retained);
         retained.append(&mut returned);
         *returned = retained;
@@ -695,6 +726,67 @@ mod tests {
     }
 
     #[test]
+    fn retained_full_invalidation_consumes_only_batches_that_need_no_follow_up() -> gix_error::TestResult {
+        let fixture = gix_testtools::scripted_fixture_read_only("make_status_monitor_submodules.sh")?;
+        let repo = open(&fixture.join("root"))?;
+        let interval = Duration::from_millis(60);
+        for (keep_handle, path, preserve_batch) in [
+            (false, "unrelated", false),
+            (true, "unrelated", true),
+            (false, "outer", true),
+        ] {
+            let mut project = repo.monitor(super::super::Options {
+                worktree_batch_interval: interval,
+                ..Default::default()
+            })?;
+            let _active_handle = keep_handle
+                .then(|| -> Result<_> {
+                    let mut handle = project.worktree_status(&repo, Default::default())?;
+                    handle.refresh(&repo, || false)?;
+                    Ok(handle)
+                })
+                .transpose()?;
+            let mut handle = project.worktree_status(&repo, Default::default())?;
+            handle.refresh(&repo, || false)?;
+            drop(handle);
+
+            let now = Instant::now();
+            lock(&project.status.retained)
+                .get_mut(&project.layout.git_dir)
+                .expect("the dropped handle returned its submodule watches")
+                .rediscovery = Rediscovery::Recovering(now);
+            let deadline = now + interval;
+            let edit = Changes::worktree_paths([path]);
+            project.pending_worktree.add(edit.clone(), &project.options);
+            assert_eq!(project.take_changes(now), edit, "the first edit opens the window");
+            project.pending_worktree.add(edit.clone(), &project.options);
+            let mut outcome = Outcome::default();
+            project.service_retained(now, &mut outcome);
+            assert!(
+                outcome.errors.is_empty(),
+                "submodule rediscovery succeeds: {:?}",
+                outcome.errors
+            );
+            assert_eq!(
+                outcome.changes.worktree,
+                Some(Scope::All),
+                "recovery covers the whole checkout"
+            );
+            assert_eq!(
+                project.pending_worktree.batch_until,
+                Some(deadline),
+                "the original window stays in place"
+            );
+            assert_eq!(
+                project.take_changes(deadline),
+                if preserve_batch { edit } else { Changes::default() },
+                "a live handle or retained submodule discovery can still need the trailing batch"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn returned_watches_keep_unchecked_submodule_rules_after_service() -> gix_error::TestResult {
         for from_head in [false, true] {
             let fixture = gix_testtools::scripted_fixture_writable("make_status_monitor_submodules.sh")?;
@@ -707,7 +799,7 @@ mod tests {
                 gix_testtools::git(&root, "update-index --force-remove -- .gitmodules")?;
             }
             let repo = open(&root)?;
-            let project = repo.monitor(Default::default())?;
+            let mut project = repo.monitor(Default::default())?;
             let mut handle = project.worktree_status(&repo, Default::default())?;
             handle.refresh(&repo, || false)?;
             assert!(

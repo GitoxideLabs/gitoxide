@@ -117,7 +117,7 @@ impl RepositoryMonitor {
         if previous == enabled {
             return;
         }
-        self.pending_worktree.merge(Changes::worktree_all());
+        self.pending_worktree.invalidate_all();
         if !enabled {
             self.pending_statistics.removed += self.worktree.registered.len();
             self.worktree = Domain::default();

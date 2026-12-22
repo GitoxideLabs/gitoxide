@@ -8,6 +8,8 @@
 //! For example, replacing `.git/index` can produce several filesystem events. The monitor reports
 //! that the index may have changed, allowing an application to refresh its cached index. The
 //! notification describes neither the individual edits nor the Git operation that made them.
+//! Set [`Options::worktree_batch_interval`](crate::notify::Options::worktree_batch_interval) to
+//! reduce how often bursts of worktree edits are published.
 //!
 //! ## Monitor lifecycle
 //!
@@ -396,6 +398,24 @@ pub struct Options {
     pub metadata_debounce: Duration,
     /// Publish a continuous metadata burst within this duration of its first observed event.
     pub max_latency: Duration,
+    /// Batch notifications for ordinary worktree changes separately for each checkout.
+    /// Defaults to zero, which disables batching.
+    ///
+    /// Batching applies to file creations, edits, renames, and deletions. The first change after
+    /// a quiet period is published immediately. Further changes are merged and published at the
+    /// end of the interval. Publishing that batch starts the next interval.
+    ///
+    /// What matters is **which paths changed**, not the kind of filesystem operation. For example,
+    /// a write to `src/main.rs` can wait for the next batch, but a write to `.gitignore` can make
+    /// previously ignored files visible to Git without any of those files changing.
+    ///
+    /// For this reason, worktree events that invalidate the index, ignore rules, or attributes
+    /// bypass batching. All paths in the same event are published together, including both sides
+    /// of a rename involving a rule file. Unrelated edits still wait for the batch deadline.
+    ///
+    /// Initial and recovery invalidations bypass batching to establish or restore the baseline
+    /// for incremental changes. A full worktree invalidation covers all pending paths.
+    pub worktree_batch_interval: Duration,
     /// Retry failed discovery, watch registration and status refreshes after this interval.
     ///
     /// Also limits full scans after recoverable event loss, independently for the metadata
@@ -422,6 +442,7 @@ impl Default for Options {
             poll_interval: Duration::from_millis(250),
             metadata_debounce: Duration::from_millis(100),
             max_latency: Duration::from_millis(250),
+            worktree_batch_interval: Duration::ZERO,
             retry_interval: Duration::from_secs(5),
         }
     }
@@ -818,6 +839,66 @@ impl Pending {
     }
 }
 
+/// Pending invalidations for one checkout. Only ordinary edits start a publication window.
+#[derive(Default)]
+struct PendingWorktree {
+    immediate: Changes,
+    batch: Changes,
+    batch_until: Option<Instant>,
+}
+
+impl PendingWorktree {
+    fn add(&mut self, changes: Changes, options: &Options) {
+        let pending =
+            if options.worktree_batch_interval.is_zero() || changes.index || changes.ignores || changes.attributes {
+                &mut self.immediate
+            } else {
+                &mut self.batch
+            };
+        pending.merge_with_options(changes, options);
+    }
+
+    fn invalidate_all(&mut self) {
+        self.immediate.merge(Changes::worktree_all());
+    }
+
+    fn batch_deadline(&self, now: Instant) -> Option<Instant> {
+        (!self.batch.is_empty()).then(|| self.batch_until.unwrap_or(now))
+    }
+
+    fn deadline(&self, now: Instant) -> Option<Instant> {
+        if self.immediate.is_empty() {
+            self.batch_deadline(now)
+        } else {
+            Some(now)
+        }
+    }
+
+    // A full invalidation covers queued edits but does not end the current window.
+    fn discard_batch(&mut self) {
+        self.batch = Changes::default();
+    }
+
+    fn merge_due(&mut self, changes: &mut Changes, now: Instant, options: &Options) {
+        changes.merge_with_options(std::mem::take(&mut self.immediate), options);
+        let due = self.batch_deadline(now).is_some_and(|deadline| deadline <= now);
+        if due {
+            self.batch_until = now.checked_add(options.worktree_batch_interval);
+        }
+        if changes.worktree == Some(Scope::All) {
+            self.discard_batch();
+        } else if due {
+            let batch = std::mem::take(&mut self.batch);
+            if changes.worktree.is_none() && !(changes.ignores || changes.attributes) {
+                // The accumulated scope already respects the configured limits.
+                changes.worktree = batch.worktree;
+            } else {
+                changes.merge_with_options(batch, options);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Domain {
     watcher: Option<gix_notify::Watcher>,
@@ -935,7 +1016,7 @@ pub struct RepositoryMonitor {
     directory_inventory: Option<inventory::Directories>,
     changed_directories: HashSet<PathBuf>,
     pending_metadata: Pending,
-    pending_worktree: Changes,
+    pending_worktree: PendingWorktree,
     pending_statistics: Statistics,
     metadata_dirty: bool,
     inventory_dirty: bool,
@@ -990,6 +1071,7 @@ impl Repository {
             ("poll interval", options.poll_interval),
             ("metadata debounce", options.metadata_debounce),
             ("maximum latency", options.max_latency),
+            ("worktree batch interval", options.worktree_batch_interval),
             ("retry interval", options.retry_interval),
         ] {
             if now.checked_add(duration).is_none() {
@@ -1032,7 +1114,7 @@ impl Repository {
             directory_inventory: None,
             changed_directories: HashSet::new(),
             pending_metadata: Pending::default(),
-            pending_worktree: Changes::default(),
+            pending_worktree: PendingWorktree::default(),
             pending_statistics: Statistics::default(),
             metadata_dirty: true,
             inventory_dirty: true,
@@ -1401,9 +1483,11 @@ impl RepositoryMonitor {
         {
             // A shared metadata loss can already have queued this checkout's full scan
             // earlier in the same pass. Join it instead of scheduling a second recovery.
-            let immediate = domain.rebuild || worktree && self.pending_worktree == Changes::worktree_all();
+            let immediate = domain.rebuild || worktree && self.pending_worktree.immediate == Changes::worktree_all();
             if domain.recovery.request(now, self.options.retry_interval, immediate) {
                 self.coverage_lost(worktree, now);
+            } else if worktree {
+                self.pending_worktree.discard_batch();
             }
             return;
         }
@@ -1448,9 +1532,9 @@ impl RepositoryMonitor {
     ///
     /// `now` is supplied explicitly mainly so tests can exercise scheduling without sleeping. In
     /// normal use, pass a fresh [`Instant::now()`] on each call. It provides the monotonic time for
-    /// this service pass: it determines which maintenance, retry and metadata-publication deadlines
-    /// are due, and anchors new debounce, maximum-latency and retry deadlines for events observed
-    /// during this pass. It is not a native event timestamp or a limit on the call's running time.
+    /// this service pass. It determines which maintenance, retry and publication deadlines are due
+    /// and anchors new deadlines for events observed during the pass. It is not a native event
+    /// timestamp or a limit on the call's running time.
     ///
     /// `opener` must return a freshly opened repository using the caller's intended open options.
     /// It is called at most once per service call. To follow the same checkout when its `.git`
@@ -1560,12 +1644,11 @@ impl RepositoryMonitor {
         out
     }
 
-    /// Return the earliest native deadline, or `now` when work is already queued.
+    /// Return the earliest notification deadline, or `now` when native events are already queued.
     /// Unlike [`Self::next_timeout()`], this does not include the blocking caller's polling ceiling.
     #[cfg(any(feature = "async-notify", feature = "status-monitor"))]
     pub(crate) fn notification_deadline(&self, now: Instant) -> Option<Instant> {
         if self.backlog
-            || !self.pending_worktree.is_empty()
             || [
                 &self.metadata.watcher,
                 &self.worktree.watcher,
@@ -1581,6 +1664,7 @@ impl RepositoryMonitor {
         let deadlines = [
             self.maintenance,
             self.pending_metadata.deadline,
+            self.pending_worktree.deadline(now),
             self.loss_deadline(),
             #[cfg(target_os = "macos")]
             self.external_ignores.retry,
@@ -1601,7 +1685,7 @@ impl RepositoryMonitor {
     ///
     /// Explicit `now` mainly supports testing. In normal use, pass a fresh [`Instant::now()`] when
     /// deciding how long to wait, typically after calling [`service()`](Self::service). `now` is
-    /// subtracted from pending maintenance and metadata-publication deadlines; overdue deadlines
+    /// subtracted from pending maintenance and publication deadlines; overdue deadlines
     /// or queued native backlog yield `Some(Duration::ZERO)`.
     /// Return `None` when monitoring is inactive or no wakeup is scheduled. This does not service the monitor.
     pub fn next_timeout(&self, now: Instant) -> Option<Duration> {
@@ -1621,6 +1705,7 @@ impl RepositoryMonitor {
             retained,
             self.maintenance,
             self.pending_metadata.deadline,
+            self.pending_worktree.deadline(now),
             self.loss_deadline(),
             #[cfg(target_os = "macos")]
             self.external_ignores.retry,
@@ -1645,7 +1730,7 @@ impl RepositoryMonitor {
             self.pending_metadata
                 .add(Changes::metadata_all_for(&self.options), now, &self.options, true);
             if self.worktree_enabled() {
-                self.pending_worktree.merge(Changes::worktree_all());
+                self.pending_worktree.invalidate_all();
             }
             self.maintenance_failed = true;
         }
@@ -1657,7 +1742,7 @@ impl RepositoryMonitor {
             self.pending_metadata
                 .add(Changes::metadata_all_for(&self.options), now, &self.options, true);
             if self.worktree_enabled() {
-                self.pending_worktree.merge(Changes::worktree_all());
+                self.pending_worktree.invalidate_all();
             }
         }
     }
@@ -1666,7 +1751,7 @@ impl RepositoryMonitor {
         self.worktree.recovery.covered(now, self.options.retry_interval);
         self.directory_inventory = None;
         if worktree {
-            self.pending_worktree.merge(Changes::worktree_all());
+            self.pending_worktree.invalidate_all();
             self.inventory_dirty = true;
             self.index_dirty = true;
         } else {
@@ -1680,7 +1765,7 @@ impl RepositoryMonitor {
             self.inventory_dirty = true;
             self.index_dirty = true;
             if self.worktree_enabled() {
-                self.pending_worktree.merge(Changes::worktree_all());
+                self.pending_worktree.invalidate_all();
             }
         }
         self.maintenance = Some(now);
@@ -1786,13 +1871,14 @@ impl RepositoryMonitor {
             {
                 self.metadata.rebuild = true;
                 self.worktree.rebuild = true;
+                self.pending_worktree = PendingWorktree::default();
                 self.directory_inventory = None;
             }
             self.layout = layout;
             self.pending_metadata
                 .add(Changes::metadata_all_for(&self.options), now, &self.options, true);
             if self.worktree_enabled() {
-                self.pending_worktree.merge(Changes::worktree_all());
+                self.pending_worktree.invalidate_all();
             }
         }
     }
@@ -1858,7 +1944,7 @@ impl RepositoryMonitor {
                     self.pending_metadata
                         .add(Changes::metadata_all_for(&self.options), now, &self.options, true);
                     if self.worktree_enabled() {
-                        self.pending_worktree.merge(Changes::worktree_all());
+                        self.pending_worktree.invalidate_all();
                     }
                     for other in self.other_worktrees.values_mut() {
                         // Newly added checkouts already have a baseline and a verification or retry pending.
@@ -1939,7 +2025,7 @@ impl RepositoryMonitor {
                     verify_additions = !native_recursive && !self.changed_directories.is_empty();
                     verify |= !verify_additions;
                 } else if self.replace_watches(true, watches, now, statistics)? {
-                    self.pending_worktree.merge(Changes::worktree_all());
+                    self.pending_worktree.invalidate_all();
                     verify = true;
                 }
                 self.directories = inventory::directory_lookup(directories.paths.keys().cloned());
@@ -1953,7 +2039,7 @@ impl RepositoryMonitor {
                     || !self.options.metadata
                         && previous_files.is_some_and(|previous| !files.same_tracked_paths(&previous))
                 {
-                    self.pending_worktree.merge(Changes::worktree_all());
+                    self.pending_worktree.invalidate_all();
                 }
                 directories.files = Some(Box::new(files));
             }
@@ -1995,23 +2081,34 @@ impl RepositoryMonitor {
 
     fn try_add_worktree_watches(&mut self, watches: &BTreeMap<PathBuf, bool>) -> bool {
         let domain = &mut self.worktree;
-        if domain.rebuild || watches.len() <= domain.registered.len() {
+        if domain.rebuild
+            || watches.len() <= domain.registered.len()
+            || self.pending_worktree.immediate.worktree == Some(Scope::All)
+        {
             return false;
         }
-        let (Some(root), Some(Scope::Paths(paths)), Some(watcher)) = (
-            &self.layout.worktree,
-            &self.pending_worktree.worktree,
-            &mut domain.watcher,
-        ) else {
+        let (Some(root), Some(watcher)) = (&self.layout.worktree, &mut domain.watcher) else {
             return false;
         };
+        let scopes = [
+            &self.pending_worktree.immediate.worktree,
+            &self.pending_worktree.batch.worktree,
+        ];
+        let batch_covers_all = self.pending_worktree.batch.worktree == Some(Scope::All);
         // A pending invalidation must cover each new subtree's baseline. Its ancestors are
         // directories by construction, even when the backend supplied no type hint.
-        let directories: HashSet<_> = paths
-            .iter()
+        let directories: HashSet<_> = scopes
+            .into_iter()
+            .flat_map(|scope| match scope {
+                Some(Scope::Paths(paths)) => paths.as_slice(),
+                _ => &[],
+            })
             .filter(|change| change.path_kind != PathKind::File)
             .filter_map(|change| gix_path::from_byte_slice(&change.path).ok())
             .collect();
+        if !batch_covers_all && directories.is_empty() {
+            return false;
+        }
         let mut additions = Vec::new();
         for (path, &recursive) in watches {
             if let Some(previous) = domain.registered.get(path) {
@@ -2022,7 +2119,7 @@ impl RepositoryMonitor {
             }
             if !path
                 .strip_prefix(root)
-                .is_ok_and(|relative| relative.ancestors().any(|dir| directories.contains(dir)))
+                .is_ok_and(|relative| batch_covers_all || relative.ancestors().any(|dir| directories.contains(dir)))
             {
                 return false;
             }
@@ -2093,7 +2190,7 @@ impl RepositoryMonitor {
         self.inventory_verify = false;
         self.index_dirty = false;
         if changed {
-            self.pending_worktree.merge(Changes::worktree_all());
+            self.pending_worktree.invalidate_all();
             // Verify registration without opening a repository or enumerating its inventory.
             self.maintenance = Some(now);
         }
@@ -2117,16 +2214,11 @@ impl RepositoryMonitor {
             };
             let path = path.as_ref();
             if worktree {
-                let index_lock = || {
-                    let mut name = self.layout.index.as_os_str().to_os_string();
-                    name.push(".lock");
-                    PathBuf::from(name)
-                };
-                let is_index = same_path(path, &self.layout.index, self.ignore_case);
-                let is_index_lock = same_path(path, &index_lock(), self.ignore_case);
-                if !self.metadata_is_shared()
+                // Shared metadata handles standalone index events. A paired event also needs
+                // the index flag here so its worktree endpoint bypasses batching with it.
+                if (!self.metadata_is_shared() || event.paths.len() > 1)
                     && (self.options.metadata || self.ignore_aware())
-                    && (is_index || is_index_lock && may_rename)
+                    && self.is_index_path(path, may_rename)
                 {
                     changes.index = true;
                     self.index_dirty = true;
@@ -2358,7 +2450,7 @@ impl RepositoryMonitor {
             }
         }
         if worktree {
-            self.pending_worktree.merge_with_options(changes, &self.options);
+            self.pending_worktree.add(changes, &self.options);
         } else {
             if self.worktree_enabled() && (changes.configuration || changes.ignores || changes.attributes) {
                 changes.worktree = Some(Scope::All);
