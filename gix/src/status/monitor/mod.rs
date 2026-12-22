@@ -150,6 +150,9 @@
 //!
 //! ### On-demand status
 //!
+//! [Subscriptions](crate::status::monitor::Subscriptions) manages checkout opening, status handles and
+//! one-shot retry deadlines for on-demand consumers. For manually managed handles, use the following strategy.
+//!
 //! While the status view is hidden, the event loop can omit the refresh timeout. It waits until
 //! the application requests status or [`next_timeout_with_status()`](crate::notify::RepositoryMonitor::next_timeout_with_status)
 //! expires, whichever comes first.
@@ -198,9 +201,81 @@ use handle::WorktreeStatusHandle;
 mod index;
 mod rewrites;
 pub(crate) mod submodules;
+/// Select a checkout and how to refresh its status with [`Subscriptions`].
+pub mod subscriptions;
 #[cfg(test)]
 mod tests;
 use submodules::Work;
+
+/// Compute status on demand for any checkout watched by one [`RepositoryMonitor`].
+///
+/// For example, an editor can watch every worktree but compute status only for tabs the user
+/// opens. Keep one collection for the lifetime of the project. Each [request](Self::refresh)
+/// opens the checkout and reuses its [`WorktreeStatusHandle`] or creates one on first use.
+/// Use separate collections for views that need independent status options and baselines.
+///
+/// [`RepositoryMonitor::update_subscriptions()`] selects which additional worktrees to watch.
+/// It doesn't request status for them. Conversely, [dropping a baseline](Self::remove) doesn't
+/// stop the monitor from watching that checkout.
+///
+/// # Example: switching between worktree tabs
+///
+/// The application starts in a linked worktree. It keeps servicing notifications even while
+/// a tab is hidden, but only requests a snapshot when it needs to display one.
+///
+/// ```no_run
+/// # fn example(linked: &std::path::Path) -> gix::Result<()> {
+/// use std::time::Instant;
+/// use gix::status::monitor::{Subscriptions, subscriptions::{CheckoutId, RefreshMode}};
+///
+/// let open = || gix::open(linked);
+/// let mut monitor = open()?.monitor(gix::notify::Options {
+///     all_worktrees: true,
+///     ..Default::default()
+/// })?;
+/// let mut statuses = Subscriptions::default();
+/// let options = |_: &gix::Repository| Ok(Default::default());
+///
+/// // Discover the other worktrees without computing status for any of them.
+/// // Report watch errors but keep servicing the monitor: it automatically retries
+/// // failed registrations on subsequent service calls, even without new edits.
+/// for error in statuses.service(&mut monitor, Instant::now(), open).errors {
+///     eprintln!("watch: {error}");
+/// }
+///
+/// // The user opens the main worktree, then switches to the linked one.
+/// let main = CheckoutId::Other(None);
+/// let first = statuses.refresh(&monitor, &main, RefreshMode::Pending, options, || false)?;
+/// let primary = CheckoutId::Primary;
+/// let active = statuses.refresh(&monitor, &primary, RefreshMode::Pending, options, || false)?;
+/// println!("Linked worktree clean: {}", active.snapshot().is_clean());
+///
+/// // On a notification or service timeout, record changes without refreshing either tab.
+/// for error in statuses.service(&mut monitor, Instant::now(), open).errors {
+///     eprintln!("watch: {error}");
+/// }
+///
+/// // Back on the main tab, check whether the delta applies to the displayed snapshot.
+/// let current = statuses.refresh(&monitor, &main, RefreshMode::Pending, options, || false)?;
+/// if current.previous_id() == Some(first.snapshot().id()) {
+///     println!("Changed items: {}", current.changes().count());
+/// } else {
+///     println!("Rebuild the view from snapshot {:?}", current.snapshot().id());
+/// }
+///
+/// // The user closes the main tab rather than just switching away.
+/// statuses.remove(&main);
+/// # Ok(()) }
+/// ```
+///
+/// See [`take_due_retries()`](Self::take_due_retries) for rescheduling failed requests.
+#[derive(Default)]
+pub struct Subscriptions {
+    handles: BTreeMap<subscriptions::CheckoutId, WorktreeStatusHandle>,
+    // Opening and option resolution may fail before a handle exists. A wakeup is consumed
+    // independently of the handle's backoff, so a hidden view doesn't stay ready forever.
+    retries: BTreeMap<subscriptions::CheckoutId, std::time::Instant>,
+}
 
 /// Control status collection and submodule monitoring for one worktree.
 /// Use [`WorktreeStatusHandle::set_options()`] to change these at runtime.

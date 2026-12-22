@@ -432,7 +432,7 @@ impl RepositoryMonitor {
             .min()
     }
 
-    fn owns_status(&self, handle: &WorktreeStatusHandle) -> bool {
+    pub(crate) fn owns_status(&self, handle: &WorktreeStatusHandle) -> bool {
         WeakShared::ptr_eq(
             &handle.subscription.retained,
             &OwnShared::downgrade(&self.status.retained),

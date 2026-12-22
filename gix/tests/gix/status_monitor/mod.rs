@@ -12,6 +12,7 @@ use gix_error::TestResult;
 
 mod delta;
 mod rules;
+mod subscriptions;
 
 fn fixture() -> TestResult<gix_testtools::tempfile::TempDir> {
     Ok(gix_testtools::scripted_fixture_writable(

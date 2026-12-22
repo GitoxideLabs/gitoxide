@@ -5,6 +5,10 @@ use super::{Baseline, HeadTreeIndex, Options, OwnShared, PendingRefresh, Refresh
 /// Dropping it releases its cached status
 /// and index comparisons. The project continues observing the checkout and its discovered submodules.
 ///
+/// Use this handle directly to supply your own repository on each refresh. To open checkouts
+/// on demand and manage handle lifetimes and retries across checkouts, use
+/// [`Subscriptions`](super::Subscriptions) instead.
+///
 /// Call [`refresh()`](Self::refresh) for the first snapshot.
 /// Use [`RepositoryMonitor::service()`](crate::notify::RepositoryMonitor::service) to
 /// deliver subsequent invalidations directly to this handle. Use [`service()`](Self::service) to drain
