@@ -1148,16 +1148,17 @@ mod core {
             ("false", gix_filter::eol::AutoCrlf::Disabled),
             ("true", gix_filter::eol::AutoCrlf::Enabled),
             ("input", gix_filter::eol::AutoCrlf::Input),
+            ("InPuT", gix_filter::eol::AutoCrlf::Input),
         ] {
-            assert_eq!(Core::AUTO_CRLF.try_into_autocrlf(value).unwrap(), expected);
+            assert_eq!(Core::AUTO_CRLF.try_into_autocrlf(value)?, expected);
             assert!(Core::AUTO_CRLF.validate(value.into()).is_ok());
         }
         crate::config::key::assert_config_error(
             &Core::AUTO_CRLF
-                .try_into_autocrlf("Input")
+                .try_into_autocrlf("invalid")
                 .expect_err("invalid configuration"),
             "core.autocrlf",
-            Some("Input".as_bytes().into()),
+            Some("invalid".as_bytes().into()),
             None,
         );
         Ok(())

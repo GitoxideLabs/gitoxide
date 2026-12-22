@@ -449,11 +449,60 @@ fn pipeline_with_autocrlf() -> TestResult {
 }
 
 #[test]
+fn pipeline_validates_overridden_autocrlf() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args(
+        "make_filter_config_repo.sh",
+        ["invalid-autocrlf-before-implicit"],
+    )?;
+    let strict = gix::open_opts(&fixture, crate::restricted().strict_config(true))?;
+    let git_succeeded = std::fs::read_to_string(fixture.join("git-status"))?.trim() == "0";
+    assert_eq!(
+        gix::filter::Pipeline::options(&strict).is_ok(),
+        git_succeeded,
+        "an invalid earlier core.autocrlf value is an error in strict mode"
+    );
+    let lenient = gix::open_opts(&fixture, crate::restricted().strict_config(false))?;
+    assert_eq!(
+        gix::filter::Pipeline::options(&lenient)?.eol_config.auto_crlf,
+        gix_filter::eol::AutoCrlf::Enabled,
+        "lenient mode uses the last value even after an earlier error"
+    );
+    Ok(())
+}
+
+#[test]
+fn pipeline_with_implicit_autocrlf() -> TestResult {
+    use std::io::Read;
+
+    for case in [
+        "implicit-autocrlf",
+        "implicit-autocrlf-overrides-false",
+        "empty-autocrlf-overrides-implicit",
+        "mixed-case-input-before-false",
+    ] {
+        let fixture = gix_testtools::scripted_fixture_read_only_with_args("make_filter_config_repo.sh", [case])?;
+        let repo = gix::open_opts(&fixture, crate::restricted().strict_config(true))?;
+        let (mut pipe, index) = repo.filter_pipeline(None)?;
+        let input = std::fs::File::open(fixture.join("file"))?;
+        let mut actual = Vec::new();
+        pipe.convert_to_git(input, Path::new("file"), &index)?
+            .read_to_end(&mut actual)?;
+        assert_eq!(
+            actual,
+            std::fs::read(fixture.join("git-clean"))?,
+            "the last core.autocrlf value determines whether Git normalizes CRLF in {case}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn pipeline_with_safecrlf_modes() -> TestResult {
     use gix_filter::pipeline::CrlfRoundTripCheck;
 
     for (case, mode) in [
         ("implicit-safecrlf", CrlfRoundTripCheck::Fail),
+        ("implicit-autocrlf-and-safecrlf", CrlfRoundTripCheck::Fail),
         ("mixed-case-safecrlf", CrlfRoundTripCheck::Warn),
     ] {
         let fixture = gix_testtools::scripted_fixture_read_only_with_args("make_filter_config_repo.sh", [case])?;

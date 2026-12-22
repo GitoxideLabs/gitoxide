@@ -114,7 +114,7 @@ impl Core {
     /// The `core.safecrlf` key. A bare key rejects lossy round trips.
     #[cfg(feature = "attributes")]
     pub const SAFE_CRLF: SafeCrlf = SafeCrlf::new_with_validate("safecrlf", &config::Tree::CORE, validate::SafeCrlf);
-    /// The `core.autocrlf` key.
+    /// The `core.autocrlf` key. A bare key enables automatic line-ending conversion.
     #[cfg(feature = "attributes")]
     pub const AUTO_CRLF: AutoCrlf = AutoCrlf::new_with_validate("autocrlf", &config::Tree::CORE, validate::AutoCrlf);
     /// The `core.eol` key.
@@ -309,16 +309,26 @@ mod filter {
         use gix_error::ResultExt;
         use gix_filter::eol;
 
-        use crate::{Result, bstr::ByteSlice, config, config::tree::core::AutoCrlf};
+        use crate::{Result, config, config::tree::core::AutoCrlf};
 
         impl AutoCrlf {
-            /// Convert `value` into the safe-crlf enumeration, if possible.
+            /// Convert an explicit `value` into the auto-crlf enumeration, if possible.
             pub fn try_into_autocrlf(&'static self, value: impl gix_utils::AsBStr) -> Result<eol::AutoCrlf> {
+                self.try_into_autocrlf_implicit(Some(value))
+            }
+
+            pub(crate) fn try_into_autocrlf_implicit(
+                &'static self,
+                value: Option<impl gix_utils::AsBStr>,
+            ) -> Result<eol::AutoCrlf> {
+                let Some(value) = value else {
+                    return Ok(eol::AutoCrlf::Enabled);
+                };
                 let value = value.as_bstr();
-                if value.as_bstr() == "input" {
+                if value.eq_ignore_ascii_case(b"input") {
                     return Ok(eol::AutoCrlf::Input);
                 }
-                let value = gix_config::Boolean::try_from(value.as_bstr())
+                let value = gix_config::Boolean::try_from(value)
                     .or_raise(|| config::key::error(self, "Invalid configuration value"))?;
                 Ok(if value.into() {
                     eol::AutoCrlf::Enabled
