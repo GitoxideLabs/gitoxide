@@ -136,6 +136,15 @@ Conflicts:
 \tREADME.md
 
 \tsrc/lib.rs\n'
+# The space-only line prevents Git from ignoring the conflicts list. Both trailers
+# are needed to reach the 25% cutoff in the presence of four prose lines.
+trailers conflicts_before_space_only_line 'Signed-off-by: Alice <alice@example.com>
+not a trailer 1
+not a trailer 2
+not a trailer 3
+not a trailer 4
+Conflicts:
+\tsrc/lib.rs\n\n\x20\n'
 trailers uncommented_conflicts_without_trailers 'body paragraph
 
 Conflicts:
@@ -155,3 +164,12 @@ trailers folded_above_comment 'Reviewed-by: Alice <alice@example.com>
 trailers indented_prose_below_comment 'Reviewed-by: Alice <alice@example.com>
 # comment
  not a continuation\n'
+# With a verbatim message, git commit -F can retain the scissors marker and the lines below it.
+trailers below_retained_scissors 'body paragraph
+
+# ------------------------ >8 ------------------------
+Co-authored-by: Bob <bob@example.com>\n'
+trailers above_retained_scissors 'Signed-off-by: Alice <alice@example.com>
+# ------------------------ >8 ------------------------
+
+Co-authored-by: Bob <bob@example.com>\n'

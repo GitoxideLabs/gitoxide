@@ -1,12 +1,9 @@
-use std::{
-    borrow::Cow,
-    ops::{Deref, Range},
-};
+use std::{borrow::Cow, ops::Deref, sync::LazyLock};
 
 use gix_utils::git_is_space;
 
 use crate::{
-    bstr::{BStr, BString, ByteSlice, ByteVec},
+    bstr::{BStr, BString, ByteSlice, ByteVec, Finder},
     commit::message::BodyRef,
 };
 
@@ -21,6 +18,7 @@ pub struct Trailers<'a> {
 pub struct MessageBlocks<'a> {
     cursor: &'a [u8],
     paragraph_end: usize,
+    search_end: usize,
 }
 
 /// A raw message portion and the contiguous trailers following it.
@@ -43,12 +41,6 @@ pub struct TrailerRef<'a> {
     #[cfg_attr(feature = "serde", serde(borrow))]
     pub value: Cow<'a, BStr>,
 }
-
-// Git treats these as built-in, recognized trailer prefixes when deciding whether a
-// trailing paragraph is a trailer block at all. The cherry-pick marker is special in
-// that it is not a `token: value` trailer, but it still contributes to Git's
-// recognized-prefix / 25% heuristic in `interpret-trailers`.
-const GIT_GENERATED_PREFIXES: [&[u8]; 2] = [b"Signed-off-by: ", b"(cherry picked from commit "];
 
 #[derive(Clone, Copy)]
 /// A physical line in the original message body.
@@ -145,10 +137,6 @@ fn is_git_whitespace(c: char) -> bool {
     c.is_ascii() && git_is_space(c as u8)
 }
 
-fn is_recognized_prefix(line: &[u8]) -> bool {
-    GIT_GENERATED_PREFIXES.iter().any(|prefix| line.starts_with(prefix))
-}
-
 /// Turn a raw trailer value, possibly spanning multiple physical lines, into
 /// the unfolded value Git would expose for parsing.
 ///
@@ -198,8 +186,6 @@ fn trailer_at_start(cursor: &[u8]) -> Option<TrailerLine<'_>> {
 /// Git ignores what may be left at the end of a message when concluding a merge or cherry-pick with
 /// conflicts, which are comments, empty lines, and the `Conflicts:` list that older versions of Git
 /// didn't turn into comments.
-///
-/// Unlike Git, don't search the whole body for a scissors line, as `git commit` removes it.
 fn trailer_search_end(body: &[u8]) -> usize {
     let mut pos = body.len();
     let mut end = pos;
@@ -224,19 +210,16 @@ fn trailer_search_end(body: &[u8]) -> usize {
     end_of_indented_lines.unwrap_or(end)
 }
 
-/// Find the byte range of the trailer block in `body`.
+/// Find the start of the trailer block after the caller cuts off any ignored suffix.
 ///
-/// Returns `None` if the trailing paragraph does not satisfy Git's trailer-block
-/// heuristic. Returns `Some(range)` if it does, where `range` points into the
-/// original `body` slice, starting at the first byte that belongs to the trailer block,
-/// including the separating blank line when one is present, and ending before
-/// everything [Git ignores](trailer_search_end) at the end of the message.
+/// Returns `None` unless the trailing paragraph satisfies Git's trailer-block heuristic and
+/// contains a parseable trailer. The returned offset includes preceding paragraph separators.
 ///
 /// Internally this mirrors Git's backward scan: skip comments, count trailer lines,
 /// non-trailer lines, continuation lines, and whether a recognized built-in
 /// prefix was seen, then apply the "all trailers" or recognized-prefix / 25%
 /// rule to the last paragraph of the body.
-fn trailer_block(body: &[u8]) -> Option<Range<usize>> {
+fn trailer_block_start(body: &[u8]) -> Option<usize> {
     /// Git accepts the trailing paragraph either if it is made entirely of
     /// trailers, or if it contains at least one recognized built-in trailer
     /// prefix and at least 25% of the paragraph consists of trailer lines.
@@ -244,9 +227,10 @@ fn trailer_block(body: &[u8]) -> Option<Range<usize>> {
         (trailer_lines > 0 && non_trailer_lines == 0) || (recognized_prefix && trailer_lines * 3 >= non_trailer_lines)
     }
 
-    let end = trailer_search_end(body);
-    let mut lines = lines_rev(&body[..end]).peekable();
+    let mut lines = lines_rev(body);
+    let mut start = 0;
     let mut recognized_prefix = false;
+    let mut saw_trailer = false;
     let mut trailer_lines = 0usize;
     let mut non_trailer_lines = 0usize;
     let mut possible_continuation_lines = 0usize;
@@ -263,22 +247,19 @@ fn trailer_block(body: &[u8]) -> Option<Range<usize>> {
             if !saw_non_blank_line {
                 continue;
             }
-            non_trailer_lines += possible_continuation_lines;
-            return accepts_as_trailer_block(recognized_prefix, trailer_lines, non_trailer_lines)
-                .then(|| lines.peek().map_or(0, |prev| prev.start + prev.text.len())..end);
+            start = lines.next().map_or(0, |prev| prev.start + prev.text.len());
+            break;
         }
 
         saw_non_blank_line = true;
-        if is_recognized_prefix(line.text) {
+        // Both built-in prefixes count toward Git's 25% heuristic, but only a sign-off is a key/value trailer.
+        let cherry_pick = line.text.starts_with(b"(cherry picked from commit ");
+        let recognized = cherry_pick || line.text.starts_with(b"Signed-off-by: ");
+        if recognized || parse_trailer_line(line.text).is_some() {
             trailer_lines += 1;
             possible_continuation_lines = 0;
-            recognized_prefix = true;
-            continue;
-        }
-
-        if parse_trailer_line(line.text).is_some() {
-            trailer_lines += 1;
-            possible_continuation_lines = 0;
+            recognized_prefix |= recognized;
+            saw_trailer |= !cherry_pick;
             continue;
         }
 
@@ -292,7 +273,7 @@ fn trailer_block(body: &[u8]) -> Option<Range<usize>> {
     }
 
     non_trailer_lines += possible_continuation_lines;
-    accepts_as_trailer_block(recognized_prefix, trailer_lines, non_trailer_lines).then_some(0..end)
+    (saw_trailer && accepts_as_trailer_block(recognized_prefix, trailer_lines, non_trailer_lines)).then_some(start)
 }
 
 impl<'a> Iterator for Trailers<'a> {
@@ -324,19 +305,25 @@ impl<'a> Iterator for MessageBlocks<'a> {
         }
 
         let mut message_len = 0;
-        while message_len < self.cursor.len() {
+        while message_len < self.search_end {
             if message_len == self.paragraph_end {
-                for line in self.cursor[message_len..].lines_with_terminator() {
+                for line in self.cursor[message_len..self.search_end].lines_with_terminator() {
                     self.paragraph_end += line.len();
                     if is_blank_line(trim_line_ending(line)) {
                         break;
                     }
                 }
-                let Some(trailers) = trailer_block(&self.cursor[message_len..self.paragraph_end]) else {
+                let paragraph = &self.cursor[message_len..self.paragraph_end];
+                let end = if self.paragraph_end == self.search_end {
+                    paragraph.len()
+                } else {
+                    trailer_search_end(paragraph)
+                };
+                if trailer_block_start(&paragraph[..end]).is_none() {
                     message_len = self.paragraph_end;
                     continue;
-                };
-                self.paragraph_end = message_len + trailers.end;
+                }
+                self.paragraph_end = message_len + end;
             }
             if trailer_at_start(&self.cursor[message_len..self.paragraph_end]).is_some() {
                 break;
@@ -344,6 +331,12 @@ impl<'a> Iterator for MessageBlocks<'a> {
             message_len += self.cursor[message_len..].lines_with_terminator().next()?.len();
         }
 
+        if message_len == self.search_end {
+            return Some(MessageBlock {
+                message: std::mem::take(&mut self.cursor).as_bstr(),
+                trailers: &[],
+            });
+        }
         let trailer_start = message_len;
         while let Some(trailer) = trailer_at_start(&self.cursor[message_len..self.paragraph_end]) {
             message_len += trailer.len;
@@ -355,6 +348,7 @@ impl<'a> Iterator for MessageBlocks<'a> {
         };
         self.cursor = &self.cursor[block_len..];
         self.paragraph_end -= block_len;
+        self.search_end -= block_len;
         Some(block)
     }
 }
@@ -369,24 +363,38 @@ impl<'a> MessageBlock<'a> {
 impl<'a> BodyRef<'a> {
     /// Parse `body` bytes into the trailer and the actual body.
     pub fn from_bytes(body: &'a [u8]) -> Self {
-        let trailers = trailer_block(body).unwrap_or(body.len()..body.len());
+        const SCISSORS: &[u8] = b"\n# ------------------------ >8 ------------------------";
+        // Preprocessing this long, repetitive marker can cost more than parsing the entire body.
+        static FINDER: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(SCISSORS));
+        let message_end = if body.starts_with(&SCISSORS[1..]) {
+            0
+        } else {
+            FINDER.find(body).map_or(body.len(), |newline| newline + 1)
+        };
+        let trailer_end = trailer_search_end(&body[..message_end]);
         BodyRef {
             body: body.as_bstr(),
-            trailer_start: trailers.start,
-            trailer_end: trailers.end,
+            trailer_start: trailer_block_start(&body[..trailer_end]).unwrap_or(trailer_end),
+            trailer_end,
         }
     }
 
     /// Returns the body with the trailers stripped, along with any comments or `Conflicts:` list below them.
+    /// If no trailers are parsed, returns the entire body.
     ///
     /// You can iterate trailers with the [`trailers()`][BodyRef::trailers()] method.
     pub fn without_trailer(&self) -> &'a BStr {
-        self.body[..self.trailer_start].as_bstr()
+        if self.trailer_start == self.trailer_end {
+            self.body
+        } else {
+            self.body[..self.trailer_start].as_bstr()
+        }
     }
 
     /// Return an iterator over the trailers parsed from the last paragraph of the body. Maybe empty.
     ///
-    /// Like Git, ignore comments starting with `#` and the list of `Conflicts:` that can be below the trailers.
+    /// Like Git, ignore a retained scissors line and the text below it, as well as trailing `#` comments
+    /// and the list of `Conflicts:` that can be below the trailers.
     pub fn trailers(&self) -> Trailers<'a> {
         Trailers {
             cursor: &self.body[self.trailer_start..self.trailer_end],
@@ -396,13 +404,19 @@ impl<'a> BodyRef<'a> {
     /// Return the entire body as raw message portions, each followed by a continuously parseable trailer run.
     ///
     /// Message bytes aren't trimmed or normalized. Each paragraph uses Git's trailer-block heuristic,
-    /// including paragraphs followed by more message text. Trailer-like lines in rejected paragraphs
-    /// remain part of the message. Unlike [`trailers()`](BodyRef::trailers), this can expose trailers
-    /// outside the final paragraph.
+    /// including embedded paragraphs that [`trailers()`](BodyRef::trailers) does not consider.
+    /// The final paragraph uses the same whole-message cutoff as [`trailers()`](BodyRef::trailers).
+    /// Trailer-like lines in rejected paragraphs and text past the cutoff remain part of the message.
     pub fn message_blocks(&self) -> MessageBlocks<'a> {
+        // The footer heuristic skips blank and comment lines until it reaches the final paragraph.
+        let search_end = lines_rev(&self.body[..self.trailer_end])
+            .take_while(|line| is_blank_line(line.text) || is_comment_line(line.text))
+            .last()
+            .map_or(self.trailer_end, |line| line.start);
         MessageBlocks {
             cursor: self.body,
             paragraph_end: 0,
+            search_end,
         }
     }
 }

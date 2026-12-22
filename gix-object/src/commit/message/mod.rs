@@ -112,7 +112,8 @@ pub(crate) fn summary(message: &BStr) -> Cow<'_, BStr> {
 /// See [git-interpret-trailers](https://git-scm.com/docs/git-interpret-trailers) for more information
 /// on what constitutes trailers and not that this implementation is only good for typical sign-off footer or key-value parsing.
 ///
-/// Note that we only parse trailers from the bottom of the body.
+/// [`BodyRef::trailers()`] reads the footer. [`BodyRef::message_blocks()`] also finds trailers in
+/// embedded paragraphs.
 #[derive(PartialEq, Eq, Debug, Hash, Ord, PartialOrd, Clone, Copy)]
 pub struct BodyRef<'a> {
     body: &'a BStr,
