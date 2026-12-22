@@ -324,8 +324,7 @@ impl RepositoryMonitor {
     /// that handle's notifications without servicing the repository monitor.
     #[cfg_attr(
         feature = "async-notify",
-        doc = "\nThe `process` callback of [`Self::service_async_with()`] also receives an outcome \
-               from `service()`, so it can use this method to service handles on the same worker."
+        doc = "Use [super::AsyncRepositoryMonitor::with_blocking()] to service the monitor and handles on the same worker."
     )]
     pub fn service_status_handles<'a>(
         &self,

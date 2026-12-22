@@ -138,42 +138,41 @@ async fn async_service_readiness_and_shutdown_keep_the_shared_repository_behavio
     let (repo, _fixture) = crate::basic_rw_repo()?;
     let root = repo.workdir().expect("the fixture has a worktree").to_owned();
     let git_dir = repo.git_dir().to_owned();
-    let mut monitor = repo.monitor(worktree_only(WorktreeCoverage::All))?;
-    let open_at = git_dir.clone();
-    let (next, baseline) = monitor
-        .service_async(Instant::now(), move || gix::open_opts(&open_at, crate::restricted()))
+    let service = |monitor: &mut RepositoryMonitor, git_dir: &mut std::path::PathBuf| {
+        monitor.service(Instant::now(), || gix::open_opts(&*git_dir, crate::restricted()))
+    };
+    let (owner, baseline) = repo
+        .monitor(worktree_only(WorktreeCoverage::All))?
+        .into_async(git_dir)
+        .with_blocking(service)
         .await?;
-    monitor = next;
     assert!(
         baseline.errors.is_empty(),
         "async inventory and native registration succeed: {:?}",
         baseline.errors
     );
     assert_worktree_only(&baseline.changes);
-    monitor.rescan();
-    let baseline = monitor.service(Instant::now(), || gix::open_opts(&git_dir, crate::restricted()));
+    let (owner, baseline) = owner
+        .with_blocking(move |monitor, git_dir| {
+            monitor.rescan();
+            service(monitor, git_dir)
+        })
+        .await?;
     assert!(
         baseline.errors.is_empty(),
         "blocking service preserves async readiness after rebuilding coverage"
     );
-    let open_at = git_dir.clone();
-    let (next, verified) = monitor
-        .service_async(Instant::now(), move || gix::open_opts(&open_at, crate::restricted()))
-        .await?;
-    monitor = next;
+    let (mut owner, verified) = owner.with_blocking(service).await?;
     assert!(
         verified.errors.is_empty(),
         "rebuilt coverage completes its startup verification"
     );
     std::fs::write(root.join("async-change"), b"data")?;
-    let monitor = tokio::time::timeout(Duration::from_secs(5), async {
+    let owner = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            monitor.ready_async().await;
-            let open_at = git_dir.clone();
-            let (next, outcome) = monitor
-                .service_async(Instant::now(), move || gix::open_opts(&open_at, crate::restricted()))
-                .await?;
-            monitor = next;
+            owner.monitor().ready_async().await;
+            let (next, outcome) = owner.with_blocking(service).await?;
+            owner = next;
             assert!(
                 outcome.errors.is_empty(),
                 "async service preserves monitor diagnostics: {:?}",
@@ -187,10 +186,10 @@ async fn async_service_readiness_and_shutdown_keep_the_shared_repository_behavio
                 break;
             }
         }
-        Ok::<_, gix::Error>(monitor)
+        Ok::<_, gix::Error>(owner)
     })
     .await??;
-    monitor.shutdown_async().await?;
+    owner.shutdown().await?;
     Ok(())
 }
 

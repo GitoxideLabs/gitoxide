@@ -133,14 +133,11 @@
 
 ### Tokio integration
 
-Monitor construction remains synchronous. [`service_async()`](crate::notify::RepositoryMonitor::service_async)
-runs watch registration and discovery on a Tokio blocking worker. It takes ownership of the monitor
-and returns it with the full outcome. Between calls, [`ready_async()`](crate::notify::RepositoryMonitor::ready_async)
-waits for events or deadlines without polling.
-
-[`service_async_with()`](crate::notify::RepositoryMonitor::service_async_with) also processes the outcome
-on the same worker. Cancelling a service call shuts down the monitor once active work finishes.
-[`shutdown_async()`](crate::notify::RepositoryMonitor::shutdown_async) provides explicit cleanup.
+Monitor construction remains synchronous. Use [crate::notify::RepositoryMonitor::into_async()] to keep a monitor
+and its application state together. [crate::notify::AsyncRepositoryMonitor::with_blocking()] runs registration, discovery
+and outcome processing on a Tokio blocking worker. Between calls, [crate::notify::RepositoryMonitor::ready_async()]
+waits for events or deadlines without polling. Cancellation and idle drop release resources on the
+blocking pool. [crate::notify::AsyncRepositoryMonitor::shutdown()] waits for cleanup.
 
 The blocking APIs remain available. The raw [`plumbing::asynchronous::Watcher`](crate::notify::plumbing::asynchronous::Watcher)
 does not require Tokio."
@@ -187,6 +184,8 @@ use crate::{
 
 #[cfg(feature = "async-notify")]
 mod asynchronous;
+#[cfg(feature = "async-notify")]
+pub use asynchronous::AsyncRepositoryMonitor;
 #[cfg(all(feature = "async-notify", feature = "status-monitor"))]
 pub(crate) use asynchronous::WorkerOwned;
 mod classify;
