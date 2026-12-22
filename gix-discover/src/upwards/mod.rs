@@ -41,7 +41,7 @@ pub(crate) mod function {
     }
 
     /// The caller-facing path and the cursor used for filesystem access.
-    struct SearchPath {
+    struct SearchPath<'a> {
         /// The normalized caller-provided spelling, i.e. without relative path components, but with leading `.`.
         /// It never moves and is used to reconstruct the returned path.
         logical: PathBuf,
@@ -51,19 +51,22 @@ pub(crate) mod function {
         current: PathBuf,
         /// Cached metadata for the filesystem object identified by `current`.
         current_metadata: Option<std::fs::Metadata>,
+        /// The caller's working directory override for filesystem access to relative paths.
+        current_dir: Option<&'a Path>,
         /// `Some(n)` records how many parents `current` has ascended since switching to the resolved path, allowing
         /// the same ancestor to be reconstructed from `logical`. `None` means no distinct physical traversal began.
         physical_parent_steps: Option<usize>,
     }
 
     // Discovery-facing API.
-    impl SearchPath {
-        pub fn new(logical: PathBuf, current_metadata: std::fs::Metadata) -> Self {
+    impl<'a> SearchPath<'a> {
+        pub fn new(logical: PathBuf, current_metadata: std::fs::Metadata, current_dir: Option<&'a Path>) -> Self {
             let current = logical.clone();
             SearchPath {
                 logical,
                 current,
                 current_metadata: Some(current_metadata),
+                current_dir,
                 physical_parent_steps: None,
             }
         }
@@ -93,7 +96,7 @@ pub(crate) mod function {
                     self.current.as_ref()
                 };
                 let inaccessible_path = self.current.clone();
-                self.current_metadata = Some(path.metadata().or_raise(|| {
+                self.current_metadata = Some(self.path_for_access(path).metadata().or_raise(|| {
                     message!(
                         "Failed to access a directory, or path is not a directory: \"{}\"",
                         inaccessible_path.display()
@@ -149,6 +152,10 @@ pub(crate) mod function {
             if append_dot_git {
                 logical.push(DOT_GIT_DIR);
             }
+            // Worktree reconstruction needs the literal `.git` component.
+            if self.current.ends_with(DOT_GIT_DIR) && !logical.ends_with(DOT_GIT_DIR) {
+                return self.current;
+            }
 
             let logical_resolved = gix_path::realpath_opts(&logical, cwd, gix_path::realpath::MAX_SYMLINKS).ok();
             let same_candidate = logical_resolved.as_deref() == Some(self.current.as_path())
@@ -165,30 +172,36 @@ pub(crate) mod function {
         /// On success, the boolean indicates whether `.git` was appended to `current`,
         /// which remains at the discovered repository.
         pub fn probe_repository(&mut self, cwd: &Path, dot_git_only: bool) -> Option<(crate::repository::Kind, bool)> {
+            if cwd.ends_with(DOT_GIT_DIR) {
+                self.make_absolute_if_needed(cwd);
+            }
             let started_as_dot_git = self.current.file_name() == Some(OsStr::new(DOT_GIT_DIR));
-            if started_as_dot_git {
+            if !started_as_dot_git {
+                let dot_git = self.current.join(DOT_GIT_DIR);
+                let kind = is_git_with_cwd(&self.path_for_access(&dot_git), cwd);
+                if let Ok(kind) = kind {
+                    self.set_current(dot_git);
+                    return Some((kind, true));
+                }
+            }
+            if started_as_dot_git || !dot_git_only {
+                let current = self.path_for_access(&self.current);
                 let kind = match self.current_metadata.as_ref() {
-                    Some(metadata) => is_git_with_metadata(&self.current, metadata, cwd),
-                    None => is_git_with_cwd(&self.current, cwd),
+                    Some(metadata) => is_git_with_metadata(&current, metadata, cwd),
+                    None => is_git_with_cwd(&current, cwd),
                 };
                 return kind.ok().map(|kind| (kind, false));
             }
-
-            let dot_git = self.current.join(DOT_GIT_DIR);
-            if let Ok(kind) = is_git_with_cwd(&dot_git, cwd) {
-                self.set_current(dot_git);
-                return Some((kind, true));
-            }
-            if !dot_git_only {
-                let kind = match self.current_metadata.as_ref() {
-                    Some(metadata) => is_git_with_metadata(&self.current, metadata, cwd),
-                    None => is_git_with_cwd(&self.current, cwd),
-                };
-                if let Ok(kind) = kind {
-                    return Some((kind, false));
-                }
-            }
             None
+        }
+
+        fn path_for_access<'p>(&self, path: &'p Path) -> Cow<'p, Path> {
+            if let Some(cwd) = self.current_dir
+                && path.is_relative()
+            {
+                return Cow::Owned(cwd.join(path));
+            }
+            Cow::Borrowed(path)
         }
 
         fn set_current(&mut self, current: PathBuf) {
@@ -269,8 +282,14 @@ pub(crate) mod function {
         }
         #[cfg(unix)]
         let initial_device = device_id(&dir_metadata);
+        let path_to_resolve = if current_dir.is_some() {
+            directory_to_access.as_ref()
+        } else {
+            directory
+        };
         let resolved = OnceCell::<Option<PathBuf>>::new();
-        let resolved = || resolved.get_or_init(|| resolved_directory_for_parent_traversal(directory, cwd.as_ref()));
+        let resolved =
+            || resolved.get_or_init(|| resolved_directory_for_parent_traversal(path_to_resolve, cwd.as_ref()));
         let mut filter_by_trust =
             |dir: &Path, kind: &crate::repository::Kind| -> Result<std::result::Result<Trust, (Trust, Trust)>> {
                 match trust {
@@ -307,8 +326,8 @@ pub(crate) mod function {
 
         // A preceding symlink makes `..` ascend from its target rather than its lexical parent.
         // Resolve any input containing `..` before probing because only the filesystem can distinguish these cases.
-        let mut search = SearchPath::new(logical, dir_metadata);
-        if directory
+        let mut search = SearchPath::new(logical, dir_metadata, current_dir);
+        if path_to_resolve
             .components()
             .any(|component| component == std::path::Component::ParentDir)
         {
