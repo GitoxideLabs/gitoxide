@@ -664,3 +664,43 @@ fn pipeline_with_checkout_eol_modes() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn pipeline_requires_an_explicit_round_trip_encoding_list() -> TestResult {
+    for (case, lenient_encodings) in [
+        ("implicit-round-trip-encoding", &["UTF-16"][..]),
+        ("overridden-round-trip-encoding", &["UTF-8"][..]),
+        ("empty-round-trip-encoding", &[][..]),
+    ] {
+        let fixture = gix_testtools::scripted_fixture_read_only_with_args("make_filter_config_repo.sh", [case])?;
+        let repo = gix::open_opts(&fixture, crate::restricted().strict_config(true))?;
+        let git_succeeded = std::fs::read_to_string(fixture.join("git-status"))?.trim() == "0";
+        let options = gix::filter::Pipeline::options(&repo);
+        assert_eq!(
+            options.is_ok(),
+            git_succeeded,
+            "Git and gix accept the same values in {case}"
+        );
+        if git_succeeded {
+            assert!(
+                options?.encodings_with_roundtrip_check.is_empty(),
+                "an empty list disables checks"
+            );
+        } else {
+            let err = options.err().expect("the implicit value is rejected");
+            assert!(err.is_validation(), "a missing required value is invalid");
+            assert_eq!(
+                err.metadata_merged().get("key"),
+                Some(&"core.checkRoundTripEncoding".into()),
+                "the error identifies the configuration key"
+            );
+        }
+        let lenient = gix::open_opts(&fixture, crate::restricted().strict_config(false))?;
+        assert_eq!(
+            gix::filter::Pipeline::options(&lenient)?.encodings_with_roundtrip_check,
+            lenient_encodings,
+            "lenient configuration uses the last explicit encoding list in {case}"
+        );
+    }
+    Ok(())
+}

@@ -120,7 +120,7 @@ impl Core {
     /// The `core.eol` key. A bare or unrecognized value resets the mode to the native default.
     #[cfg(feature = "attributes")]
     pub const EOL: Eol = Eol::new_with_validate("eol", &config::Tree::CORE, validate::Eol);
-    /// The `core.checkRoundTripEncoding` key.
+    /// The `core.checkRoundTripEncoding` key. Use an explicit empty value to disable the encoding checks.
     #[cfg(feature = "attributes")]
     pub const CHECK_ROUND_TRIP_ENCODING: CheckRoundTripEncoding = CheckRoundTripEncoding::new_with_validate(
         "checkRoundTripEncoding",

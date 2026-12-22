@@ -30,8 +30,17 @@ impl<'repo> Pipeline<'repo> {
         use gix_filter::pipeline::CrlfRoundTripCheck;
 
         let config = &repo.config.resolved;
-        let encodings = Core::CHECK_ROUND_TRIP_ENCODING
-            .try_into_encodings(config.string_filter("core.checkRoundtripEncoding", repo.filter_config_section()))?;
+        let encoding_key = &Core::CHECK_ROUND_TRIP_ENCODING;
+        let encodings = config
+            .strings_implicit_filter(encoding_key, repo.filter_config_section())
+            .into_iter()
+            .flatten()
+            .try_fold(None, |previous, value| match value {
+                Some(value) => Ok(Some(value)),
+                None if repo.config.lenient_config => Ok(previous),
+                None => Err(crate::config::key::error(encoding_key, "Missing configuration value").validation_error()),
+            })?;
+        let encodings = encoding_key.try_into_encodings(encodings)?;
         let safe_crlf = config
             .strings_implicit_filter(Core::SAFE_CRLF, repo.filter_config_section())
             .into_iter()
