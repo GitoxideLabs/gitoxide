@@ -324,11 +324,27 @@ fn head_tree_index_is_reused_until_tree_or_configuration_changes() -> TestResult
         changed_paths(&monitor).is_empty(),
         "the first commit clears staged changes"
     );
-    let (initial_tree_id, initial_entries) = monitor
+    let cached = monitor
         .head_tree_index
         .as_ref()
-        .map(|cached| (cached.tree_id, cached.index.entries().as_ptr()))
         .expect("refresh caches the committed tree");
+    let initial_tree_id = cached.tree_id;
+    let initial_entries = cached.index.entries.as_ptr();
+    let baseline = &monitor
+        .baseline
+        .as_ref()
+        .expect("status is current")
+        .index
+        .snapshot
+        .tree;
+    assert!(
+        OwnShared::ptr_eq(&cached.index.paths, &baseline.paths),
+        "HEAD shares the baseline paths"
+    );
+    assert!(
+        OwnShared::ptr_eq(&cached.index.entries, &baseline.entries),
+        "a clean checkout shares IDs and modes"
+    );
     assert_ne!(
         initial_tree_id, empty_tree_id,
         "the committed tree replaces the unborn tree"
@@ -342,12 +358,27 @@ fn head_tree_index_is_reused_until_tree_or_configuration_changes() -> TestResult
     });
     refresh(&mut monitor, root)?;
     let cached = monitor.head_tree_index.as_ref().expect("the head tree remains cached");
+    let baseline = &monitor
+        .baseline
+        .as_ref()
+        .expect("status is current")
+        .index
+        .snapshot
+        .tree;
+    assert!(
+        OwnShared::ptr_eq(&cached.index.paths, &baseline.paths),
+        "staging content keeps the path allocation shared"
+    );
+    assert!(
+        !OwnShared::ptr_eq(&cached.index.entries, &baseline.entries),
+        "the staged blob differs from HEAD"
+    );
     assert_eq!(
         cached.tree_id, initial_tree_id,
         "staging does not change the comparison tree"
     );
     assert_eq!(
-        cached.index.entries().as_ptr(),
+        cached.index.entries.as_ptr(),
         initial_entries,
         "staging reuses the existing tree index allocation instead of rebuilding it"
     );
@@ -366,7 +397,7 @@ fn head_tree_index_is_reused_until_tree_or_configuration_changes() -> TestResult
     let (changed_tree_id, changed_entries) = monitor
         .head_tree_index
         .as_ref()
-        .map(|cached| (cached.tree_id, cached.index.entries().as_ptr()))
+        .map(|cached| (cached.tree_id, cached.index.entries.as_ptr()))
         .expect("refresh caches the changed tree");
     assert_ne!(
         changed_tree_id, initial_tree_id,
@@ -387,7 +418,7 @@ fn head_tree_index_is_reused_until_tree_or_configuration_changes() -> TestResult
         monitor
             .head_tree_index
             .as_ref()
-            .map(|cached| cached.index.entries().as_ptr()),
+            .map(|cached| cached.index.entries.as_ptr()),
         Some(changed_entries),
         "a different commit with the same tree reuses the cached index"
     );
@@ -469,7 +500,7 @@ fn cached_head_tree_rechecks_path_protection_from_fresh_repositories() -> TestRe
             .as_ref()
             .expect("the tree remains cached")
             .index
-            .entries()
+            .entries
             .as_ptr();
         monitor.invalidate_changes(&Changes {
             index: true,
@@ -482,7 +513,7 @@ fn cached_head_tree_rechecks_path_protection_from_fresh_repositories() -> TestRe
             .expect("refresh caches the validated tree");
         assert_eq!(cached.tree_id, tree_id, "the head tree did not change");
         assert_ne!(
-            cached.index.entries().as_ptr(),
+            cached.index.entries.as_ptr(),
             previous_entries,
             "each stricter path protection rebuilds the tree index without a configuration notification"
         );

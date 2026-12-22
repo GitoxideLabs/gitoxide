@@ -675,7 +675,7 @@ impl PendingRefresh {
 struct HeadTreeIndex {
     tree_id: gix_hash::ObjectId,
     protect: gix_validate::path::component::Options,
-    index: gix_index::State,
+    index: index::Tree,
 }
 
 impl Drop for WorktreeStatusHandle {
@@ -1123,17 +1123,18 @@ impl WorktreeStatusHandle {
                 staged = true;
                 pending = Some(Scope::All);
             }
+            let mut snapshot =
+                index::Snapshot::new(&index, stat_options, should_interrupt, &self.subscription.tracked_paths)?;
+            if let Some(head) = &self.head_tree_index {
+                snapshot.tree.share_entries_with(&head.index);
+            }
             OwnShared::new(IndexBaseline {
-                snapshot: index::Snapshot::new(
-                    &index,
-                    stat_options,
-                    should_interrupt,
-                    &self.subscription.tracked_paths,
-                )?,
+                snapshot,
                 checksum,
                 timestamp,
             })
         };
+        let index_changed = previous.is_none_or(|base| !OwnShared::ptr_eq(&base.index, &next_index));
         let head = match previous {
             Some(base) if !self.pending.head && !staged => base.snapshot.0.head.reference.clone(),
             _ => {
@@ -1163,24 +1164,26 @@ impl WorktreeStatusHandle {
             self.reconcile_submodules(repo, should_interrupt)?;
         }
         let mut next_tree_index = None;
-        let tree_index = if let Some(tree_id) = head_tree_id.filter(|_| repo.workdir().is_some()) {
+        let mut tree_index = if let Some(tree_id) = head_tree_id.filter(|_| repo.workdir().is_some()) {
             let protect = repo.config.protect_options()?;
-            if self.head_tree_index.as_ref().is_none_or(|cached| {
-                cached.tree_id != tree_id
-                    || cached.protect.protect_windows != protect.protect_windows
-                    || cached.protect.protect_hfs != protect.protect_hfs
-                    || cached.protect.protect_ntfs != protect.protect_ntfs
-            }) {
+            if let Some(cached) = &self.head_tree_index
+                && cached.tree_id == tree_id
+                && cached.protect.protect_windows == protect.protect_windows
+                && cached.protect.protect_hfs == protect.protect_hfs
+                && cached.protect.protect_ntfs == protect.protect_ntfs
+            {
+                Some(cached.index.expand()?)
+            } else {
+                let expanded = repo.index_from_tree(&tree_id)?.into();
+                let mut compact = index::Tree::new(&expanded, should_interrupt, None)?;
+                compact.share_entries_with(&next_index.snapshot.tree);
                 next_tree_index = Some(HeadTreeIndex {
                     tree_id,
                     protect,
-                    index: repo.index_from_tree(&tree_id)?.into(),
+                    index: compact,
                 });
+                Some(expanded)
             }
-            next_tree_index
-                .as_ref()
-                .or(self.head_tree_index.as_ref())
-                .map(|cached| &cached.index)
         } else {
             None
         };
@@ -1207,7 +1210,7 @@ impl WorktreeStatusHandle {
                     staged,
                     unstaged,
                     should_interrupt,
-                    tree_index,
+                    tree_index.take(),
                     Recorder {
                         entry_errors: Some(&mut entry_errors),
                         retain_needs_update: self
@@ -1324,6 +1327,13 @@ impl WorktreeStatusHandle {
                 },
             }))
         };
+        if (next_tree_index.is_some() || index_changed)
+            && let Some(head) = next_tree_index.as_mut().or(self.head_tree_index.as_mut())
+            && head.index.paths == next_index.snapshot.tree.paths
+        {
+            // Keep the baseline's allocation as the notification filter can also own it.
+            head.index.paths.clone_from(&next_index.snapshot.tree.paths);
+        }
         let baseline = Baseline {
             snapshot: snapshot.clone(),
             unrewritten: unrewritten_snapshot,
