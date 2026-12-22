@@ -150,17 +150,11 @@ impl Target<'_> {
                     if has_populated_submodule(&linked_repo)? {
                         bail!(Error::ContainsSubmodule { path: work_dir });
                     }
-                    let dirwalk_options = linked_repo
-                        .dirwalk_options()
-                        .or_raise(|| message("Could not prepare the linked worktree directory walk"))?;
                     let status = validation.add_child("status");
                     let mut iter = linked_repo
                         .status(status)
                         .or_raise(|| message("Could not prepare status for the linked worktree"))?
-                        .index_worktree_options_mut(|opts| {
-                            // Restore the walk even if status.showUntrackedFiles=no disabled it.
-                            opts.dirwalk_options = Some(dirwalk_options);
-                        })
+                        // Never let status.showUntrackedFiles hide files that removal would destroy.
                         .untracked_files(crate::status::UntrackedFiles::Files)
                         .index_worktree_submodules(crate::status::Submodule::AsConfigured { check_dirty: true })
                         .into_iter(None)

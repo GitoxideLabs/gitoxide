@@ -53,7 +53,8 @@ where
     /// This isn't feasible to do here as it would mean that returned items would have to be delayed,
     /// degrading performance for everyone who isn't order-dependent.
     #[doc(alias = "diff_index_to_workdir", alias = "git2")]
-    pub fn into_iter(self, patterns: impl IntoIterator<Item = BString>) -> Result<Iter> {
+    pub fn into_iter(mut self, patterns: impl IntoIterator<Item = BString>) -> Result<Iter> {
+        self.finalize_dirwalk();
         let index = match self.index {
             None => IndexPersistedOrInMemory::Persisted(self.repo.index_or_empty()?),
             Some(index) => index,

@@ -2192,7 +2192,9 @@ mod index_worktree {
         }
 
         #[test]
-        fn untracked_files_settings_none() -> TestResult {
+        fn untracked_files_settings_none_can_be_overridden() -> TestResult {
+            use gix::status::UntrackedFiles;
+
             let mut repo = repo("untracked-only")?;
             repo.config_snapshot_mut()
                 .set_value(&gix::config::tree::Status::SHOW_UNTRACKED_FILES, "no")?;
@@ -2204,13 +2206,45 @@ mod index_worktree {
                         Some(gix::status::plumbing::index_as_worktree_with_renames::Sorting::ByPathCaseSensitive);
                 })
                 .into_index_worktree_iter(None)?;
-            let items: Vec<_> = status.by_ref().filter_map(std::result::Result::ok).collect();
+            let items = status.by_ref().collect::<gix::Result<Vec<_>>>()?;
             assert_eq!(items, [], "no untracked files are found…");
             assert_eq!(
                 status.outcome_mut().expect("iteration done").index_worktree.dirwalk,
                 None,
                 "…as there was no directory walk"
             );
+
+            for (mode, expected) in [
+                (UntrackedFiles::Files, ["new/untracked", "subdir/untracked"]),
+                (UntrackedFiles::Collapsed, ["new", "subdir/untracked"]),
+            ] {
+                let mut paths = repo
+                    .status(gix::progress::Discard)?
+                    .untracked_files(mode)
+                    .into_iter(None)?
+                    .map(|item| item.map(|item| item.location().to_string()))
+                    .collect::<gix::Result<Vec<_>>>()?;
+                paths.sort_unstable();
+                assert_eq!(paths, expected, "explicit {mode:?} overrides the configuration");
+            }
+
+            for (first, last, expected) in [
+                (UntrackedFiles::None, UntrackedFiles::Files, 2),
+                (UntrackedFiles::Files, UntrackedFiles::None, 0),
+            ] {
+                let status = || {
+                    repo.status(gix::progress::Discard)
+                        .map(|s| s.untracked_files(first).untracked_files(last))
+                };
+                let items = status()?.into_iter(None)?.collect::<gix::Result<Vec<_>>>()?;
+                assert_eq!(items.len(), expected, "{last:?} overrides {first:?}");
+                #[cfg(feature = "status-monitor")]
+                assert_eq!(
+                    status()?.into_vec(None)?.len(),
+                    expected,
+                    "{last:?} overrides {first:?}"
+                );
+            }
             Ok(())
         }
 

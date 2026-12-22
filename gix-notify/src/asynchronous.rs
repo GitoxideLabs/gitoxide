@@ -98,6 +98,11 @@ impl Watcher {
         Self::from_watcher(crate::Watcher::new(options)?)
     }
 
+    /// Observe individual names, including missing files, as with [`crate::Watcher::new_for_files()`].
+    pub fn new_for_files(options: Options) -> Result<Self> {
+        Self::from_watcher(crate::Watcher::new_for_files(options)?)
+    }
+
     pub(crate) fn from_watcher(mut watcher: crate::Watcher) -> Result<Self> {
         let state = watcher.state.clone();
         let native_state = state.clone();

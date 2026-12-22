@@ -18,6 +18,7 @@ where
     head_tree: Option<Option<gix_hash::ObjectId>>,
     submodules: Submodule,
     index_worktree_options: index_worktree::Options,
+    skip_dirwalk: bool,
     tree_index_renames: tree_index::TrackRenames,
     should_interrupt: Option<Interrupt<'repo>>,
 }
@@ -79,9 +80,8 @@ impl Repository {
     ///
     /// which implies that submodule information is provided by default.
     ///
-    /// Note that `status.showUntrackedFiles` is respected, which leads to untracked files being
-    /// collapsed by default. If that needs to be controlled,
-    /// [configure the directory walk explicitly](Platform::dirwalk_options) or more [implicitly](Platform::untracked_files).
+    /// `status.showUntrackedFiles` controls the initial untracked-file mode, which defaults to collapsed.
+    /// Use [`Platform::untracked_files`] to override it and [`Platform::dirwalk_options`] to customize the walk.
     ///
     /// Pass `progress` to receive progress information on file modifications on this repository.
     /// Use [`progress::Discard`](crate::progress::Discard) to discard all progress information.
@@ -103,6 +103,7 @@ impl Repository {
             should_interrupt: None,
             head_tree: Some(None),
             tree_index_renames: Default::default(),
+            skip_dirwalk: false,
             index_worktree_options: index_worktree::Options {
                 dirwalk_options: Some(self.dirwalk_options()?),
                 ..Default::default()
@@ -121,6 +122,7 @@ impl Repository {
             })
             .transpose()?
             .unwrap_or_default();
+
         Ok(platform.untracked_files(untracked))
     }
 }

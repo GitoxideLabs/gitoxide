@@ -23,7 +23,6 @@ type Subscribers = OwnShared<Mutable<BTreeMap<usize, Subscriber>>>;
 pub struct WatchPool {
     options: Options,
     directories: Registrations,
-    #[cfg(target_os = "macos")]
     files: Registrations,
 }
 
@@ -80,8 +79,7 @@ impl WatchPool {
         Self {
             options,
             directories: Registrations::new(options, WatcherBackend::Directory(None)),
-            #[cfg(target_os = "macos")]
-            files: Registrations::new(options, WatcherBackend::Files(None)),
+            files: Registrations::new(options, WatcherBackend::Files(Default::default())),
         }
     }
 
@@ -108,12 +106,7 @@ impl WatchPool {
     }
 
     fn registrations(&self) -> impl Iterator<Item = &Registrations> {
-        [
-            &self.directories,
-            #[cfg(target_os = "macos")]
-            &self.files,
-        ]
-        .into_iter()
+        [&self.directories, &self.files].into_iter()
     }
 
     /// Create one subscriber per watch set, in input order, installing their union in one update.
@@ -132,11 +125,16 @@ impl WatchPool {
     }
 
     /// Subscribe to individual file names as with [`Watcher::new_for_files()`], including
-    /// symlinks and absent files. These subscribers share a vnode worker independently of
+    /// symlinks and absent files. These subscribers share coverage independently of
     /// directory subscriptions. Changing the set of distinct names can invalidate other file subscribers.
-    #[cfg(target_os = "macos")]
     pub fn watcher_for_files(&self) -> Watcher {
         self.files.subscribe(self.options)
+    }
+
+    /// Create an asynchronous [file subscriber](Self::watcher_for_files).
+    #[cfg(feature = "async")]
+    pub fn watcher_for_files_async(&self) -> Result<crate::asynchronous::Watcher> {
+        crate::asynchronous::Watcher::from_watcher(self.watcher_for_files())
     }
 
     /// Create a subscriber whose registrations and release run off the executor thread.
@@ -148,11 +146,7 @@ impl WatchPool {
 
 impl Registrations {
     fn new(options: Options, backend: WatcherBackend) -> Self {
-        let files_only = match backend {
-            WatcherBackend::Directory(_) => false,
-            #[cfg(target_os = "macos")]
-            WatcherBackend::Files(_) => true,
-        };
+        let files_only = matches!(backend, WatcherBackend::Files(_));
         let state = OwnShared::new(Mutable::new(queue::State::new(options)));
         let subscribers = Subscribers::default();
         let mut watcher = Watcher::with_state(options, state.clone());
@@ -216,7 +210,7 @@ impl Registrations {
         let mut replace = |paths: &_| watcher.replace_paths(paths, crate::backend::polling::requires_polling, true);
         replace(&union).or_else(|error| {
             if self.files_only {
-                // Missing names are valid vnode registrations.
+                // Missing names are valid file registrations.
                 return Err(error);
             }
             // A stale root from another subscriber must not prevent unrelated roots from recovering.

@@ -26,6 +26,9 @@
 //!    directory changes. Keep draining while [`Batch::more`] indicates queued work, allowing other
 //!    event-loop work between batches as needed.
 //!
+//! For a small set of individual names that can be missing or atomically replaced, use
+//! [`Watcher::new_for_files()`] or [`WatchPool::watcher_for_files()`].
+//!
 //! # Sharing watch coverage
 //!
 //! When several consumers watch overlapping paths, create one [`WatchPool`] and give each consumer
@@ -201,7 +204,7 @@ pub struct Options {
     /// This excludes the native backend's buffers, an event currently being received, and the
     /// single retained error diagnostic. Crossing either limit drops pending events and latches loss.
     pub max_bytes: usize,
-    /// Interval between periodic native-root identity checks on macOS and Windows.
+    /// Interval between periodic checks of file names and of native directory roots on macOS and Windows.
     ///
     /// Defaults to one second. `Some` must contain a nonzero duration; `None` disables periodic
     /// checks. Other backends ignore this setting. Checks during registration, event delivery,
@@ -242,7 +245,7 @@ impl Default for Options {
     }
 }
 
-/// A path to observe. Files are supported; missing paths must be observed through an existing parent.
+/// A path to observe. Use [`Watcher::new_for_files()`] for names that may be absent.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Watch {
     /// Absolute path to observe. Events use the platform's absolute path spelling.
@@ -399,8 +402,7 @@ impl std::error::Error for SynchronizeError {
 
 enum WatcherBackend {
     Directory(Option<backend::Backend>),
-    #[cfg(target_os = "macos")]
-    Files(Option<backend::files::Backend>),
+    Files(backend::names::Backends),
 }
 
 /// A bounded stream of filesystem invalidations, with replaceable desired coverage.
@@ -453,18 +455,17 @@ impl Watcher {
         }
     }
 
-    /// Observe individual file paths on macOS using vnode notifications. A non-recursive [`Watch`]
-    /// can name a regular file, a symlink, or an absent path. Events identify the requested path,
-    /// including when a symlink is retargeted or the file at that name is replaced.
+    /// Observe a small number of file names, including absent paths and symlinks.
+    /// Use non-recursive watches. Changes to a file or its target are reported under the
+    /// requested name, even after atomic replacement.
     ///
-    /// A missing path is checked when its nearest existing parent changes. Periodic identity checks
-    /// also catch changes through moved ancestors or intermediate links. The watcher holds file
-    /// descriptors for its subscriptions and is intended for a small number of file dependencies.
+    /// Native watches use vnode notifications on macOS and watch the nearest existing parent
+    /// elsewhere. Periodic checks ([`Options::root_check_interval`]) help detect moved ancestors
+    /// and retargeted links. Polling checks only the requested names at [`Options::poll_interval`].
     /// [`Self::synchronize_at()`] returns [`SynchronizeError::Unsupported`] for this watcher.
-    #[cfg(target_os = "macos")]
     pub fn new_for_files(options: Options) -> Result<Self> {
         let mut watcher = Self::new(options)?;
-        watcher.backend = WatcherBackend::Files(None);
+        watcher.backend = WatcherBackend::Files(Default::default());
         Ok(watcher)
     }
 
@@ -656,7 +657,6 @@ impl Watcher {
             if !watch.path.is_absolute() {
                 return Err(message!("watched path must be absolute: {}", watch.path.display()).validation_error());
             }
-            #[cfg(target_os = "macos")]
             if matches!(self.backend, WatcherBackend::Files(_)) && watch.recursive {
                 return Err(validation("file path watches must be non-recursive").raise());
             }
@@ -685,12 +685,6 @@ impl Watcher {
         _pooled: bool,
     ) -> Result {
         let backend_mode = self.options.backend;
-        #[cfg(target_os = "macos")]
-        let backend_mode = if matches!(self.backend, WatcherBackend::Files(_)) {
-            BackendMode::Native
-        } else {
-            backend_mode
-        };
         // Recursive roots subsume their children. Select polling for the whole root
         // if it covers a requested path that requires polling.
         let polling_roots: std::collections::BTreeSet<_> = paths
@@ -731,7 +725,6 @@ impl Watcher {
             }
             let reuse_native = match &self.backend {
                 WatcherBackend::Directory(backend) => backend.is_none() == desired.is_empty(),
-                #[cfg(target_os = "macos")]
                 WatcherBackend::Files(_) => false,
             };
             let reuse_backend =
@@ -767,14 +760,17 @@ impl Watcher {
     fn clear_backends(&mut self) {
         match &mut self.backend {
             WatcherBackend::Directory(backend) => *backend = None,
-            #[cfg(target_os = "macos")]
-            WatcherBackend::Files(backend) => *backend = None,
+            WatcherBackend::Files(backend) => *backend = Default::default(),
         }
         self.poll_backend = None;
     }
 
     fn install(&mut self, registration: u64) -> Result {
         let sender = || queue::Sender::new(self.state.clone(), registration);
+        let native = match &mut self.backend {
+            WatcherBackend::Directory(native) => native,
+            WatcherBackend::Files(files) => return files.install(&self.desired, &self.polled, sender, self.options),
+        };
         if !self.polled.is_empty() {
             let backend = match self.poll_backend.as_mut() {
                 Some(backend) => backend,
@@ -787,15 +783,9 @@ impl Watcher {
         if self.desired.is_empty() {
             return Ok(());
         }
-        match &mut self.backend {
-            WatcherBackend::Directory(Some(backend)) => return backend.replace(&self.desired),
-            WatcherBackend::Directory(backend) => {
-                *backend = Some(backend::Backend::new(&self.desired, sender(), self.options)?);
-            }
-            #[cfg(target_os = "macos")]
-            WatcherBackend::Files(backend) => {
-                *backend = Some(backend::files::Backend::new(&self.desired, sender(), self.options)?);
-            }
+        match native {
+            Some(backend) => backend.replace(&self.desired)?,
+            None => *native = Some(backend::Backend::new(&self.desired, sender(), self.options)?),
         }
         Ok(())
     }

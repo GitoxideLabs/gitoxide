@@ -81,7 +81,7 @@ impl<P: gix_utils::progress::Progress> Platform<'_, P> {
     /// Borrow `tree_index` to reuse an already expanded head tree when available.
     /// Set `recorder.retain_needs_update` to keep stat-only index updates as candidates for later copy detection.
     pub(super) fn collect_internal(
-        self,
+        mut self,
         patterns: Vec<BString>,
         staged: bool,
         unstaged: bool,
@@ -97,6 +97,7 @@ impl<P: gix_utils::progress::Progress> Platform<'_, P> {
             }
         };
         interrupted()?;
+        self.finalize_dirwalk();
         let index = match self.index {
             Some(index) => index,
             None => IndexPersistedOrInMemory::Persisted(

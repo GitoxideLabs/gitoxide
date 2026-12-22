@@ -6,7 +6,7 @@ impl<'repo, Progress> Platform<'repo, Progress>
 where
     Progress: gix_utils::progress::Progress,
 {
-    /// Call `cb` on dirwalk options if these are set (which is the default when created through [`Repository::status()`](crate::Repository::status())).
+    /// Call `cb` if directory walk options are present, even when untracked files are currently disabled.
     /// The directory walk is used to find untracked files or ignored files.
     ///
     /// `cb` will be able to run builder-methods on the passed dirwalk options.
@@ -27,18 +27,22 @@ where
     /// A simple way to explicitly set the desired way of listing `untracked_files`, overriding any value
     /// set by the git configuration.
     ///
-    /// Note that if [`None`](UntrackedFiles::None) is used, the directory walk will be disabled entirely
-    /// after this call. Further, if no dirwalk options are present anymore, this call has no effect.
+    /// The last call wins. [`None`](UntrackedFiles::None) skips the walk without discarding its options.
+    /// If [`Self::index_worktree_options_mut()`] removed the options, this method cannot restore them.
     pub fn untracked_files(mut self, untracked_files: UntrackedFiles) -> Self {
+        self.skip_dirwalk = untracked_files == UntrackedFiles::None;
         let mode = match untracked_files {
-            UntrackedFiles::None => {
-                self.index_worktree_options.dirwalk_options.take();
-                return self;
-            }
+            UntrackedFiles::None => return self,
             UntrackedFiles::Collapsed => gix_dir::walk::EmissionMode::CollapseDirectory,
             UntrackedFiles::Files => gix_dir::walk::EmissionMode::Matching,
         };
-        self.dirwalk_options(|cb| cb.emit_untracked(mode))
+        self.dirwalk_options(|opts| opts.emit_untracked(mode))
+    }
+
+    pub(super) fn finalize_dirwalk(&mut self) {
+        if self.skip_dirwalk {
+            self.index_worktree_options.dirwalk_options = None;
+        }
     }
 
     /// Set the predicate that requests cancellation by returning `true`.
