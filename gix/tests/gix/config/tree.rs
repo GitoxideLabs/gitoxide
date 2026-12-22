@@ -1125,16 +1125,17 @@ mod core {
             ("false", gix_filter::pipeline::CrlfRoundTripCheck::Skip),
             ("true", gix_filter::pipeline::CrlfRoundTripCheck::Fail),
             ("warn", gix_filter::pipeline::CrlfRoundTripCheck::Warn),
+            ("WaRn", gix_filter::pipeline::CrlfRoundTripCheck::Warn),
         ] {
-            assert_eq!(Core::SAFE_CRLF.try_into_safecrlf(value).unwrap(), expected);
+            assert_eq!(Core::SAFE_CRLF.try_into_safecrlf(value)?, expected);
             assert!(Core::SAFE_CRLF.validate(value.into()).is_ok());
         }
         crate::config::key::assert_config_error(
             &Core::SAFE_CRLF
-                .try_into_safecrlf("WARN")
+                .try_into_safecrlf("invalid")
                 .expect_err("invalid configuration"),
             "core.safecrlf",
-            Some("WARN".as_bytes().into()),
+            Some("invalid".as_bytes().into()),
             None,
         );
         Ok(())

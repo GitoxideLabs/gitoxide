@@ -111,7 +111,7 @@ impl Core {
         .with_environment_override("GIT_NO_REPLACE_OBJECTS");
     /// The `core.commitGraph` key.
     pub const COMMIT_GRAPH: keys::Boolean = keys::Boolean::new_boolean("commitGraph", &config::Tree::CORE);
-    /// The `core.safecrlf` key.
+    /// The `core.safecrlf` key. A bare key rejects lossy round trips.
     #[cfg(feature = "attributes")]
     pub const SAFE_CRLF: SafeCrlf = SafeCrlf::new_with_validate("safecrlf", &config::Tree::CORE, validate::SafeCrlf);
     /// The `core.autocrlf` key.
@@ -275,16 +275,26 @@ mod filter {
         use gix_error::ResultExt;
         use gix_filter::pipeline::CrlfRoundTripCheck;
 
-        use crate::{Result, bstr::ByteSlice, config, config::tree::core::SafeCrlf};
+        use crate::{Result, config, config::tree::core::SafeCrlf};
 
         impl SafeCrlf {
-            /// Convert `value` into the safe-crlf enumeration, if possible.
+            /// Convert an explicit `value` into the safe-crlf enumeration, if possible.
             pub fn try_into_safecrlf(&'static self, value: impl gix_utils::AsBStr) -> Result<CrlfRoundTripCheck> {
+                self.try_into_safecrlf_implicit(Some(value))
+            }
+
+            pub(crate) fn try_into_safecrlf_implicit(
+                &'static self,
+                value: Option<impl gix_utils::AsBStr>,
+            ) -> Result<CrlfRoundTripCheck> {
+                let Some(value) = value else {
+                    return Ok(CrlfRoundTripCheck::Fail);
+                };
                 let value = value.as_bstr();
-                if value.as_bstr() == "warn" {
+                if value.eq_ignore_ascii_case(b"warn") {
                     return Ok(CrlfRoundTripCheck::Warn);
                 }
-                let value = gix_config::Boolean::try_from(value.as_bstr())
+                let value = gix_config::Boolean::try_from(value)
                     .or_raise(|| config::key::error(self, "Invalid configuration value"))?;
                 Ok(if value.into() {
                     CrlfRoundTripCheck::Fail
