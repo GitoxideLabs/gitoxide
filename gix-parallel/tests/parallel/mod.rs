@@ -131,3 +131,23 @@ fn pooled_jobs_claim_input_lazily() -> gix_testtools::TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn nested_install_uses_one_worker() -> std::io::Result<()> {
+    let pool = parallel::ThreadPool::new(1, None)?;
+    let value = pool.install(|| {
+        assert_eq!(pool.is_current(), cfg!(feature = "parallel"));
+        pool.install(|| 42)
+    });
+    assert_eq!(value, 42);
+    Ok(())
+}
+
+#[cfg(not(feature = "parallel"))]
+#[test]
+fn serial_install_accepts_non_send_data() -> std::io::Result<()> {
+    let value = std::rc::Rc::new(42);
+    let pool = parallel::ThreadPool::new(1, None)?;
+    assert_eq!(*pool.install(move || value), 42);
+    Ok(())
+}

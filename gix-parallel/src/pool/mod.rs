@@ -1,3 +1,15 @@
+/// A bound for generic job inputs that only need to be `Send` when the pool has workers.
+#[cfg(feature = "parallel")]
+pub trait SendIfParallel: Send {}
+#[cfg(feature = "parallel")]
+impl<T: Send + ?Sized> SendIfParallel for T {}
+
+/// A bound for generic job inputs that stay on the caller in serial builds.
+#[cfg(not(feature = "parallel"))]
+pub trait SendIfParallel {}
+#[cfg(not(feature = "parallel"))]
+impl<T: ?Sized> SendIfParallel for T {}
+
 #[cfg(feature = "parallel")]
 mod scheduler;
 
@@ -60,6 +72,25 @@ impl ThreadPool {
     #[cfg(feature = "parallel")]
     pub fn spawn(&self, job: impl FnOnce() + Send + 'static) {
         self.0.spawn(gix_trace::in_thread(job));
+    }
+
+    /// Run a borrowed job within the shared worker budget, inline on a worker of this pool.
+    #[cfg(feature = "parallel")]
+    pub fn install<T: Send>(&self, job: impl FnOnce() -> T + Send) -> T {
+        if self.is_current() {
+            return job();
+        }
+        let mut result = None;
+        let slot = &mut result;
+        self.0
+            .scope(|scope| scope.spawn(gix_trace::in_thread(move || *slot = Some(job()))));
+        result.expect("the scope joined the job")
+    }
+
+    /// Run a borrowed job inline.
+    #[cfg(not(feature = "parallel"))]
+    pub fn install<T>(&self, job: impl FnOnce() -> T) -> T {
+        job()
     }
 
     /// Run both jobs on the pool, waiting for both even if one panics.
