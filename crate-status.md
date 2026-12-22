@@ -458,7 +458,7 @@ Check out the [performance discussion][gix-diff-performance] as well.
 - [ ] support for worktree changes (creates virtual commit on top of `HEAD`) 
 - [ ] shallow-history support
 - [ ] rename tracking (track different paths through history)
-- [ ] commits to ignore
+- [x] commits to ignore
 - [ ] pass all blame-cornercases (from Git)
 * **Performance-Improvements**
     * Without the following the performance isn't competitive with Git.
