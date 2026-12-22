@@ -180,12 +180,19 @@ Our [stability guide] helps to judge how much churn can be expected when dependi
 Using `cargo binstall`, one is able to fetch [binary releases][releases]. You can install it via `cargo install cargo-binstall`, assuming
 the [rust toolchain][rustup] is present.
 
-Then install gitoxide with `cargo binstall gitoxide`.
+Then install gitoxide with `cargo binstall gitoxide`. This downloads the `max-pure` archive when the release has one for
+your platform. Otherwise it may install a prebuilt binary from the third-party [quickinstall] host, or else build the
+default `max` configuration from source.
 
 See the [releases section][releases] for manual installation and various alternative builds that are _slimmer_ or _smaller_, depending
 on your needs, for _Linux_, _MacOS_ and _Windows_.
 
+`max-pure` archives use `rustls` for HTTPS. In v0.62.0 they prefer classical X25519. Starting with the first release
+after v0.62.0, they prefer hybrid post-quantum key exchange (`X25519MLKEM768`), with classical P-384 (`SECP384R1`) as
+the first fallback. In `max` and `lean` archives, the linked libcurl and its TLS backend decide this.
+
 [releases]: https://github.com/GitoxideLabs/gitoxide/releases
+[quickinstall]: https://github.com/cargo-bins/cargo-quickinstall
 
 ### Install with Homebrew
 
