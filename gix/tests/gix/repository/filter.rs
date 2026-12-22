@@ -447,3 +447,41 @@ fn pipeline_with_autocrlf() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+#[cfg(feature = "blob-diff")]
+fn safecrlf_does_not_prevent_diff() -> TestResult {
+    use gix::diff::blob::{ResourceKind, pipeline::WorktreeRoots};
+
+    let fixture =
+        gix_testtools::scripted_fixture_read_only_with_args("make_filter_config_repo.sh", ["safecrlf-status"])?;
+    let repo = gix::open_opts(&fixture, crate::restricted())?;
+    let mut diff = repo.diff_resource_cache(
+        gix::diff::blob::pipeline::Mode::ToGit,
+        WorktreeRoots {
+            old_root: None,
+            new_root: Some(fixture.clone()),
+        },
+    )?;
+    let kind = ResourceKind::NewOrDestination;
+    diff.set_resource(
+        None,
+        gix::object::tree::EntryKind::Blob,
+        "file".into(),
+        kind,
+        &repo.objects,
+    )?;
+    let git_diff = std::fs::read(fixture.join("git-diff"))?;
+    let git_added_line = git_diff
+        .lines_with_terminator()
+        .find(|line| line.starts_with(b"+modified"))
+        .and_then(|line| line.strip_prefix(b"+"))
+        .expect("Git diffs the edited line despite the lossy conversion");
+    let data = diff.resource(kind).expect("the worktree file is diffable").data;
+    assert_eq!(
+        data.as_slice(),
+        Some(git_added_line),
+        "diff sees the same normalized form of the edited CRLF file as Git"
+    );
+    Ok(())
+}
