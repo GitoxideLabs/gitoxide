@@ -203,9 +203,23 @@ fn automatic_polling_keeps_disjoint_local_watches_native() -> TestResult {
         path: root.join(name),
         recursive: false,
     });
+    let probe = |path: &Path| path == remote.path;
+    let mut files = Watcher::new_for_files(Options::default())?;
+    files.replace_with_probe([local.clone(), remote.clone()], probe)?;
+    assert_eq!(
+        files.desired,
+        std::slice::from_ref(&local),
+        "missing local names use native coverage"
+    );
+    assert_eq!(
+        files.polled,
+        std::slice::from_ref(&remote),
+        "missing remote names use polling"
+    );
+    drop(files);
+
     std::fs::create_dir(&local.path)?;
     std::fs::create_dir(&remote.path)?;
-    let probe = |path: &Path| path == remote.path;
     let mut watcher = Watcher::new(Options::default())?;
 
     watcher.replace_with_probe([local.clone()], probe)?;

@@ -1,6 +1,6 @@
 //! Watch a small number of names without registering their parents as FSEvents roots.
 use std::{
-    fs::{self, File, Metadata, OpenOptions},
+    fs::{self, File, OpenOptions},
     io,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -14,6 +14,7 @@ use std::{
 use gix_error::{ErrorExt, Result, ResultExt, conflict, message};
 use gix_parallel::OwnShared;
 
+use super::names::{self, Stamp, retry_binding, stamp};
 use crate::{Event, EventKind, Loss, Options, PathKind, Watch, queue};
 
 pub(crate) struct Backend {
@@ -172,39 +173,7 @@ impl FileWatch {
     }
 }
 
-fn retry_binding<T>(mut bind: impl FnMut() -> Result<T>) -> Result<T> {
-    // Bound retries so a constantly changing path still reports lost coverage.
-    for _ in 0..2 {
-        let result = bind();
-        if !result.as_ref().is_err_and(gix_error::Error::is_conflict) {
-            return result;
-        }
-    }
-    bind()
-}
-
 type Identity = (u64, u64);
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct Stamp {
-    identity: Identity,
-    kind: fs::FileType,
-    modified: (i64, i64),
-    changed: (i64, i64),
-    len: u64,
-}
-
-impl From<Metadata> for Stamp {
-    fn from(metadata: Metadata) -> Self {
-        Self {
-            identity: (metadata.dev(), metadata.ino()),
-            kind: metadata.file_type(),
-            modified: (metadata.mtime(), metadata.mtime_nsec()),
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
-            len: metadata.len(),
-        }
-    }
-}
 
 struct State {
     entry: Option<Stamp>,
@@ -214,26 +183,10 @@ struct State {
 
 impl State {
     fn read(path: &Path) -> Result<Self> {
-        let entry = stamp(path, fs::symlink_metadata)?;
-        let symlink = entry.is_some_and(|entry| entry.kind.is_symlink());
-        let target = if symlink { stamp(path, fs::metadata)? } else { None };
+        let names::State { entry, target, link } = names::State::snapshot(path)?;
         let mut parent = None;
         if target.or(entry).is_none_or(|file| !file.kind.is_file()) {
-            let candidate = if symlink {
-                let target = fs::read_link(path).map_err(|error| {
-                    let context = message!("could not read link {}", path.display());
-                    let context = match error.kind() {
-                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::InvalidInput => {
-                            context.conflict()
-                        }
-                        _ => context,
-                    };
-                    error.and_raise(context)
-                })?;
-                path.with_file_name(target)
-            } else {
-                path.to_owned()
-            };
+            let candidate = link.as_deref().unwrap_or(path);
             for ancestor in candidate.ancestors().skip(1) {
                 if let Some(directory) = stamp(ancestor, fs::metadata)?.filter(|stamp| stamp.kind.is_dir()) {
                     parent = Some((ancestor.to_owned(), directory.identity));
@@ -249,14 +202,6 @@ impl State {
         binding(self.entry) == binding(other.entry)
             && binding(self.target) == binding(other.target)
             && self.parent == other.parent
-    }
-}
-
-fn stamp<'a>(path: &'a Path, metadata: impl FnOnce(&'a Path) -> io::Result<Metadata>) -> Result<Option<Stamp>> {
-    match metadata(path) {
-        Ok(metadata) => Ok(Some(metadata.into())),
-        Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => Ok(None),
-        Err(error) => Err(error.and_raise(message!("could not inspect file watch path {}", path.display()))),
     }
 }
 

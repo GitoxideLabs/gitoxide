@@ -1,3 +1,4 @@
+pub(crate) mod names;
 pub(crate) mod polling;
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
