@@ -1871,10 +1871,12 @@ dependencies = [
  "gix-trace",
  "gix-utils",
  "insta",
+ "libc",
  "serde",
  "serial_test",
  "smallvec",
  "unicode-bom",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

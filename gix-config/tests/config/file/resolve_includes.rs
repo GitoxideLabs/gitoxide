@@ -39,6 +39,113 @@ fn missing_includes_are_ignored_by_default() -> TestResult {
 }
 
 #[test]
+fn hostname_conditions_use_the_supplied_hostname() -> TestResult {
+    use gix_error::{ErrorExt, Result};
+    let fixture = crate::scripted_fixture_read_only("hostname-include.sh")?;
+    let matches = |hostname: Option<&(dyn Fn() -> Result<bstr::BString> + Sync)>| -> TestResult<bool> {
+        let mut includes = file::includes::Options::follow_without_conditional(Some(&fixture));
+        includes.conditional.hostname = hostname;
+        let mut config: gix_config::File = r#"
+            [includeIf "hostname:build*"]
+                path = ~/machine.config
+        "#
+        .parse()?;
+        config.resolve_includes(init::Options {
+            includes,
+            ..Default::default()
+        })?;
+        Ok(config.string("test.value").is_some())
+    };
+    assert!(
+        matches(Some(&|| Ok("build.example.org".into())))?,
+        "the glob matches a fully qualified name"
+    );
+    assert!(matches(Some(&|| Ok("build".into())))?, "the glob matches a short name");
+    assert!(
+        !matches(Some(&|| Ok("Build.example.org".into())))?,
+        "matching is case-sensitive"
+    );
+    assert!(
+        !matches(Some(&|| Err(gix_error::message("lookup failed").raise())))?,
+        "lookup failure is a non-match"
+    );
+    assert!(
+        !matches(Some(&|| Err(gix_error::unsupported("no hostname support").raise())))?,
+        "unsupported lookup is a non-match"
+    );
+    assert!(!matches(None)?, "a missing provider disables hostname matching");
+    Ok(())
+}
+
+#[test]
+fn hostname_lookup_is_lazy_and_shared_with_nested_includes() -> TestResult {
+    use gix_error::ErrorExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fixture = crate::scripted_fixture_read_only("hostname-include.sh")?;
+    for available in [true, false] {
+        let calls = AtomicUsize::new(0);
+        let lookup = || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            available
+                .then(|| "build".into())
+                .ok_or_else(|| gix_error::message("lookup failed").raise())
+        };
+        let mut includes = file::includes::Options::follow_without_conditional(Some(&fixture));
+        includes.conditional.hostname = Some(&lookup);
+        let options = init::Options {
+            includes,
+            ..Default::default()
+        };
+        let mut plain: gix_config::File = "[test]\n".parse()?;
+        plain.resolve_includes(options)?;
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "unrelated sections need no hostname");
+
+        let mut config: gix_config::File = r#"
+            [includeIf "hostname:other"]
+                path = ~/inactive.config
+            [include]
+                path = ~/shared.config
+        "#
+        .parse()?;
+        config.resolve_includes(options)?;
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            1,
+            "nested conditions reuse the first lookup, including errors"
+        );
+        let mut expected = vec!["shared", "unconditional"];
+        if available {
+            expected.push("machine");
+        }
+        assert_eq!(
+            config.raw_values("test.value")?,
+            expected,
+            "the unconditional include loads once regardless of hostname availability"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn hostname_conditions_work_without_repository_context() -> TestResult {
+    let fixture = crate::scripted_fixture_read_only("hostname-include.sh")?;
+    let mut config = gix_config::File::from_path_no_includes(fixture.join("shared.config"), gix_config::Source::User)?;
+    config.resolve_includes(init::Options {
+        includes: file::includes::Options::follow_without_conditional(Some(&fixture)),
+        ..Default::default()
+    })?;
+    let expected = std::fs::read_to_string(fixture.join("expected"))?;
+    assert_eq!(
+        config.raw_values("test.value")?,
+        expected.lines().map(crate::file::bstring).collect::<Vec<_>>(),
+        "only the matching hostname glob loads its machine-specific file"
+    );
+    Ok(())
+}
+
+#[test]
 fn observer_reports_active_missing_empty_and_nested_includes() -> crate::Result {
     let dir = gix_testtools::tempfile::tempdir()?;
     let root = dir.path().join("config");

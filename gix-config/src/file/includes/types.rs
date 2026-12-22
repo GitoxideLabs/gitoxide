@@ -44,7 +44,7 @@ impl<'a> Options<'a> {
         }
     }
     /// Provide options to follow includes like git does, provided the required `conditional` and `interpolate` contexts
-    /// to support `gitdir` and `onbranch` based `includeIf` directives as well as standard `include.path` resolution.
+    /// to support `gitdir`, `onbranch` and `hostname` based `includeIf` directives as well as standard `include.path` resolution.
     /// Note that the follow-mode is `git`-style, following at most 10 indirections while
     /// producing an error if the depth is exceeded.
     pub fn follow(interpolate: interpolate::Context<'a>, conditional: conditional::Context<'a>) -> Self {
@@ -67,8 +67,9 @@ impl<'a> Options<'a> {
         self
     }
 
-    /// Like [`follow`][Options::follow()], but without information to resolve `includeIf` directories as well as default
-    /// configuration to allow resolving `~username/` path. `home_dir` is required to resolve `~/` paths if set.
+    /// Like [`follow`][Options::follow()], but without repository context for `gitdir` and `onbranch` conditions.
+    /// Uses the system hostname for `hostname` conditions and the default lookup for `~username/` paths.
+    /// `home_dir` is required to resolve `~/` paths.
     /// Note that `%(prefix)` paths cannot be interpolated with this configuration, use [`follow()`][Options::follow()]
     /// instead for complete control.
     pub fn follow_without_conditional(home_dir: Option<&'a std::path::Path>) -> Self {
@@ -83,7 +84,10 @@ impl<'a> Options<'a> {
                 home_dir,
                 home_for_user: Some(interpolate::home_for_user),
             },
-            conditional: Default::default(),
+            conditional: conditional::Context {
+                hostname: Some(&conditional::hostname),
+                ..Default::default()
+            },
         }
     }
 
@@ -103,6 +107,9 @@ impl Default for Options<'_> {
 
 ///
 pub mod conditional {
+    use bstr::BString;
+    use gix_error::Result;
+
     /// Options to handle conditional includes like `includeIf.<condition>.path`.
     #[derive(Clone, Copy, Default)]
     pub struct Context<'a> {
@@ -117,5 +124,23 @@ pub mod conditional {
         ///
         /// Used for conditional includes, e.g. `includeIf.onbranch:main.…`
         pub branch_name: Option<&'a gix_ref::FullNameRef>,
+        /// Called at most once per include traversal, on the first `hostname` condition.
+        /// Nested includes share the result. If unset or the callback fails, no `hostname` condition matches.
+        /// Use [`hostname()`] to query the operating system like Git does.
+        pub hostname: Option<&'a (dyn Fn() -> Result<BString> + Sync)>,
+    }
+
+    /// Obtain the system hostname, which may be short or fully qualified.
+    /// Run `git var GIT_HOSTNAME` to see the hostname Git uses.
+    /// Returns the OS error on lookup failure or [`gix_error::Class::Unsupported`] on unsupported platforms.
+    pub fn hostname() -> Result<BString> {
+        let mut hostname = [0; 256];
+        super::super::read_hostname(&mut hostname)?;
+        // A truncated hostname can be returned without a terminator.
+        let end = hostname
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(hostname.len() - 1);
+        Ok(hostname[..end].into())
     }
 }
