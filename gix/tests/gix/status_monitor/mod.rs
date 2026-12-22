@@ -2038,21 +2038,6 @@ fn rewrite_monitor(
     Ok((project, status))
 }
 
-fn rewrite_origin(item: &Item) -> &gix::bstr::BStr {
-    match item {
-        Item::TreeIndex(gix::diff::index::Change::Rewrite { source_location, .. }) => source_location.as_ref(),
-        Item::IndexWorktree(WorktreeItem::Rewrite { source, .. }) => match source {
-            gix::status::index_worktree::RewriteSource::RewriteFromIndex { source_rela_path, .. } => {
-                source_rela_path.as_ref()
-            }
-            gix::status::index_worktree::RewriteSource::CopyFromDirectoryEntry {
-                source_dirwalk_entry, ..
-            } => source_dirwalk_entry.rela_path.as_ref(),
-        },
-        _ => gix::bstr::BStr::new(b""),
-    }
-}
-
 fn assert_rewrite_status_matches_full(monitor: &WorktreeStatusHandle, root: &Path) -> TestResult {
     let options = monitor.options();
     let mut fresh = open(root)?
@@ -2075,7 +2060,7 @@ fn assert_rewrite_status_matches_full(monitor: &WorktreeStatusHandle, root: &Pat
         rank(a)
             .cmp(&rank(b))
             .then_with(|| a.location().cmp(b.location()))
-            .then_with(|| rewrite_origin(a).cmp(rewrite_origin(b)))
+            .then_with(|| a.source_location().cmp(&b.source_location()))
     };
     fresh.sort_by(order);
     cached.sort_by(order);
@@ -2164,7 +2149,7 @@ line 11: content shared by rename candidates
 fn has_worktree_rewrite(monitor: &WorktreeStatusHandle, source: &str, destination: &str, copied: bool) -> bool {
     cached_items(monitor).iter().any(|item| {
         matches!(item, Item::IndexWorktree(WorktreeItem::Rewrite { copy, .. }) if *copy == copied)
-            && rewrite_origin(item) == gix::bstr::BStr::new(source)
+            && item.source_location() == Some(gix::bstr::BStr::new(source))
             && item.location() == gix::bstr::BStr::new(destination)
     })
 }
@@ -2200,7 +2185,13 @@ fn worktree_rewrites_recompute_cross_directory_pairs_from_retained_entries() -> 
 
     let modified = contents.replacen("line 0:", "changed line 0:", 1);
     std::fs::write(root.join("to/renamed"), &modified)?;
-    refresh_rewrite_path(&mut monitor, root, "to/renamed")?;
+    let edited = refresh_rewrite_path(&mut monitor, root, "to/renamed")?;
+    assert!(
+        edited
+            .changes()
+            .any(|change| change.locations().eq(["to/renamed", "from/source"])),
+        "a change in similarity reports the shared source only once"
+    );
     assert!(
         has_worktree_rewrite(&monitor, "from/source", "to/renamed", false),
         "a destination modification recomputes similarity against the retained source"
@@ -2314,7 +2305,17 @@ fn worktree_rewrites_recompute_copies_from_retained_modified_sources() -> TestRe
     std::fs::write(root.join("from/source"), format!("{contents}modified source\n"))?;
     refresh_rewrite_path(&mut monitor, root, "from/source")?;
     std::fs::write(root.join("to/copied"), &contents)?;
-    refresh_rewrite_path(&mut monitor, root, "to/copied")?;
+    let copied = refresh_rewrite_path(&mut monitor, root, "to/copied")?;
+    assert!(
+        copied.coverage().covers_worktree_path("from/source".into()),
+        "copy detection reconsiders the retained modified source"
+    );
+    assert!(
+        copied
+            .changes()
+            .any(|change| change.locations().eq(["to/copied", "from/source"])),
+        "the copy change identifies both paths"
+    );
     assert!(
         has_worktree_rewrite(&monitor, "from/source", "to/copied", true),
         "a newly added destination uses the retained modified source's index contents"
@@ -2483,6 +2484,16 @@ fn worktree_rewrites_publish_and_recover_from_retained_candidate_projection_erro
         ..Default::default()
     });
     let update = refresh(&mut monitor, root)?;
+    assert!(
+        update.coverage().covers_worktree_path("destination-link".into()),
+        "a failed candidate read still invalidates cached contents"
+    );
+    assert!(
+        update
+            .changes()
+            .any(|change| change.current().is_none() && change.locations().eq(["destination-link", "source-link"])),
+        "the removed rewrite identifies both paths even when the destination is unreadable"
+    );
     let snapshot = update.snapshot();
     assert!(
         snapshot

@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, path::Path};
 
 use gix::{
+    bstr::BStr,
     notify::{Changes, Scope},
     status::{
         Item, WorktreeStatusHandle,
@@ -65,11 +66,7 @@ fn assert_delta_reconstructs(previous: &[Item], update: &Refresh) {
         previous.len(),
         "the fixture has one status item per side, path and origin"
     );
-    for change in update.changes() {
-        let previous = match change {
-            Change::Deletion(previous) | Change::Modification { previous, .. } => previous,
-            Change::Addition(_) => continue,
-        };
+    for previous in update.changes().filter_map(Change::previous) {
         let removed = items
             .remove(&ItemKey::from(previous))
             .expect("delta removals identify an existing previous item");
@@ -78,11 +75,7 @@ fn assert_delta_reconstructs(previous: &[Item], update: &Refresh) {
             "delta previous values preserve exact owned item metadata"
         );
     }
-    for change in update.changes() {
-        let current = match change {
-            Change::Addition(current) | Change::Modification { current, .. } => current,
-            Change::Deletion(_) => continue,
-        };
+    for current in update.changes().filter_map(Change::current) {
         assert!(
             items.insert(ItemKey::from(current), current.clone()).is_none(),
             "delta additions identify vacant side, path and origin keys after all removals"
@@ -157,6 +150,11 @@ fn one_refresh_reports_additions_deletions_and_modifications() -> TestResult {
         ),
         "the tracked path changes from modified to removed within the same status side"
     );
+    assert_eq!(
+        update.changes().flat_map(Change::locations).collect::<Vec<_>>(),
+        ["gone", "new", "tracked"],
+        "each ordinary change contributes one path, even a deletion or modification"
+    );
     assert_delta_reconstructs(&previous, &update);
     Ok(())
 }
@@ -190,6 +188,53 @@ fn staging_a_path_deletes_the_worktree_item_and_adds_the_staged_item() -> TestRe
         "staging adds a separate HEAD-to-index status item"
     );
     assert_delta_reconstructs(&previous, &update);
+    Ok(())
+}
+
+#[test]
+fn locations_follow_a_changed_rename_source_and_staging() -> TestResult {
+    let fixture = fixture_rw()?;
+    let root = fixture.path();
+    std::fs::rename(root.join("a"), root.join("moved"))?;
+    let last = std::fs::read(root.join("z"))?;
+    std::fs::remove_file(root.join("z"))?;
+    let (_project, mut monitor) = super::rewrite_monitor(root, Default::default())?;
+    let initial = refresh(&mut monitor, root)?;
+    let added = initial
+        .changes()
+        .find(|change| change.current().is_some_and(|item| item.location() == "moved"))
+        .expect("the initial rename is an addition");
+    assert_eq!(added.previous(), None);
+    assert_eq!(added.locations().collect::<Vec<_>>(), ["moved", "a"]);
+
+    std::fs::write(root.join("moved"), last)?;
+    let update = super::refresh_rewrite_path(&mut monitor, root, "moved")?;
+    let changed = update
+        .changes()
+        .find(|change| change.current().is_some_and(|item| item.location() == "moved"))
+        .expect("the destination keeps its key but changes source");
+    assert_eq!(changed.previous().and_then(Item::source_location), Some(BStr::new("a")));
+    assert_eq!(changed.current().and_then(Item::source_location), Some(BStr::new("z")));
+    assert_eq!(
+        changed.locations().collect::<Vec<_>>(),
+        ["moved", "a", "z"],
+        "both the former and the new source can have stale cached data"
+    );
+
+    git(root, &["add", "--all"])?;
+    let staged = super::refresh_rewrite_index(&mut monitor, root)?;
+    let removed = staged
+        .changes()
+        .find(|change| change.previous().is_some_and(|item| item.location() == "moved"))
+        .expect("staging removes the worktree rename");
+    assert_eq!(removed.current(), None);
+    assert_eq!(removed.locations().collect::<Vec<_>>(), ["moved", "z"]);
+    let added = staged
+        .changes()
+        .find(|change| change.current().is_some_and(|item| item.location() == "moved"))
+        .expect("staging adds the HEAD-to-index rename");
+    assert_eq!(added.current().and_then(Item::source_location), Some(BStr::new("z")));
+    assert_eq!(added.locations().collect::<Vec<_>>(), ["moved", "z"]);
     Ok(())
 }
 
