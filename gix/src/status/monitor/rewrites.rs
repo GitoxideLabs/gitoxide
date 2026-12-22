@@ -1,10 +1,26 @@
 use gix_error::{ErrorExt, Result, message};
-use gix_status::index_as_worktree_with_renames::{Entry, Sorting, track_rewrites};
+use gix_status::index_as_worktree_with_renames::{Entry, Sorting, Summary, track_rewrites};
 
 use crate::{
     Repository,
+    bstr::BStr,
     status::{Item, collect::Recorder, index_worktree::Item as WorktreeItem},
 };
+
+pub(super) fn needed(items: &[Item], rewrites: gix_diff::Rewrites) -> bool {
+    // Copy tracking also filters stat-only sources out of the published snapshot.
+    rewrites.copies.is_some() || (items.iter().any(is_source) && items.iter().any(is_destination))
+}
+
+fn is_source(item: &Item) -> bool {
+    matches!(item, Item::IndexWorktree(item) if item.summary() == Some(Summary::Removed))
+}
+
+fn is_destination(item: &Item) -> bool {
+    use gix_dir::entry::Kind;
+    matches!(item, Item::IndexWorktree(WorktreeItem::DirectoryContents { entry, .. })
+        if matches!(entry.disk_kind, Some(Kind::File | Kind::Symlink)))
+}
 
 pub(super) fn apply(
     repo: &Repository,
@@ -12,6 +28,7 @@ pub(super) fn apply(
     items: &[Item],
     rewrites: gix_diff::Rewrites,
     should_interrupt: &dyn Fn() -> bool,
+    mut reconsider: impl FnMut(&BStr),
     mut recorder: Recorder<'_>,
 ) -> Result<Vec<Item>> {
     let worktree = repo
@@ -35,13 +52,12 @@ pub(super) fn apply(
     for item in items {
         super::check_interrupted(should_interrupt)?;
         match item {
-            Item::TreeIndex(_) => recorder.items.push(item.clone()),
             Item::IndexWorktree(WorktreeItem::Modification {
                 entry,
                 entry_index,
                 rela_path,
                 status,
-            }) => entries.push(Entry::Modification {
+            }) if rewrites.copies.is_some() || is_source(item) => entries.push(Entry::Modification {
                 entries: index.entries(),
                 entry,
                 entry_index: *entry_index,
@@ -51,14 +67,20 @@ pub(super) fn apply(
             Item::IndexWorktree(WorktreeItem::DirectoryContents {
                 entry,
                 collapsed_directory_status,
-            }) => entries.push(Entry::DirectoryContents {
+            }) if rewrites.copies.is_some() || is_destination(item) => entries.push(Entry::DirectoryContents {
                 entry: entry.clone(),
                 collapsed_directory_status: *collapsed_directory_status,
             }),
             Item::IndexWorktree(WorktreeItem::Rewrite { .. }) => {
                 return Err(message("cached rewrite candidates must contain underlying status entries").raise());
             }
+            _ => {
+                recorder.items.push(item.clone());
+                continue;
+            }
         }
+        // Include candidates even when hashing or scoring them later reports an entry error.
+        reconsider(item.location());
     }
     track_rewrites(
         index,

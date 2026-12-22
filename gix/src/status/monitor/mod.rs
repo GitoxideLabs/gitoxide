@@ -211,7 +211,8 @@ pub struct Options {
     /// How staged rename/copy detection is configured. Defaults to repository configuration.
     pub tree_index_track_renames: crate::status::tree_index::TrackRenames,
     /// Optional worktree rename/copy detection, recomputed over retained status candidates.
-    /// Scoped refreshes check changed paths and rehash untracked candidates without walking clean tracked files.
+    /// Scoped refreshes also cover retained candidates reconsidered for pairing. Without copies,
+    /// this requires both a deletion and a destination and excludes unrelated tracked modifications.
     pub worktree_rewrites: Option<gix_diff::Rewrites>,
     /// Limit the number of threads used for tracked worktree status.
     ///
@@ -1149,18 +1150,10 @@ impl WorktreeStatusHandle {
             check_interrupted(should_interrupt)?;
             refresh_item_metadata(item, &index)?;
         }
-        // Without deleted sources or copy tracking, raw entries already are the final status.
-        let rewrite_options = self.options.worktree_rewrites.filter(|options| {
-            repo.workdir().is_some()
-                && (options.copies.is_some()
-                    || next.iter().any(|item| {
-                        matches!(
-                            item,
-                            Item::IndexWorktree(item)
-                                if item.summary() == Some(gix_status::index_as_worktree_with_renames::Summary::Removed)
-                        )
-                    }))
-        });
+        let rewrite_options = self
+            .options
+            .worktree_rewrites
+            .filter(|options| repo.workdir().is_some() && rewrites::needed(&next, *options));
         let unrewritten_snapshot = if let Some(options) = rewrite_options {
             let rewritten = rewrites::apply(
                 repo,
@@ -1168,21 +1161,17 @@ impl WorktreeStatusHandle {
                 &next,
                 options,
                 should_interrupt,
+                |path| {
+                    if !matches!(unstaged, Some(Scope::All)) {
+                        self.notifications
+                            .insert_worktree_path(&mut unstaged, path_change(path.to_owned()));
+                    }
+                },
                 Recorder {
                     entry_errors: Some(&mut entry_errors),
                     ..Default::default()
                 },
             )?;
-            // Global pairing rehashes retained candidates, so content caches need their coverage too.
-            for item in &next {
-                if matches!(unstaged, Some(Scope::All)) {
-                    break;
-                }
-                if matches!(item, Item::IndexWorktree(_)) {
-                    self.notifications
-                        .insert_worktree_path(&mut unstaged, path_change(item.location().to_owned()));
-                }
-            }
             Some(std::mem::replace(&mut next, rewritten))
         } else {
             None

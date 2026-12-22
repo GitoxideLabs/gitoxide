@@ -355,3 +355,53 @@ fn repeated_modified_classifications_keep_coverage_without_an_item_delta() -> Te
     assert_delta_reconstructs(&previous, &update);
     Ok(())
 }
+
+#[test]
+fn rename_coverage_ignores_unrelated_tracked_modifications() -> TestResult {
+    let fixture = fixture_rw()?;
+    let root = fixture.path();
+    let files: Vec<_> = (0..128).map(|i| root.join(format!("file-{i}"))).collect();
+    for file in &files {
+        std::fs::write(file, "original\n")?;
+    }
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-qm", "track unrelated files"])?;
+    for file in &files {
+        std::fs::write(file, "modified contents\n")?;
+    }
+    let contents = std::fs::read(root.join("a"))?;
+    std::fs::remove_file(root.join("a"))?;
+    let (_project, mut monitor) = super::rewrite_monitor(root, Default::default())?;
+    let initial = refresh(&mut monitor, root)?;
+    assert_eq!(initial.snapshot().len(), 129, "128 modifications and a deletion");
+
+    std::fs::write(root.join("tracked"), "edited\n")?;
+    let edit = super::refresh_rewrite_path(&mut monitor, root, "tracked")?;
+    assert_eq!(
+        edit.coverage().unstaged().cloned(),
+        scope(&["tracked"]),
+        "without destinations only the edited path needs rechecking"
+    );
+
+    std::fs::write(root.join("destination"), contents)?;
+    let paired = super::refresh_rewrite_path(&mut monitor, root, "destination")?;
+    assert!(
+        super::has_worktree_rewrite(&monitor, "a", "destination", false),
+        "the retained deletion pairs with a late destination"
+    );
+    assert!(
+        matches!(paired.coverage().unstaged(), Some(Scope::Paths(paths)) if paths.len() == 2)
+            && paired.coverage().covers_worktree_path("a".into()),
+        "only the destination and its retained source participate"
+    );
+
+    std::fs::write(root.join("destination"), "different\n")?;
+    let late = super::refresh_rewrite_path(&mut monitor, root, "tracked")?;
+    assert!(
+        matches!(late.coverage().unstaged(), Some(Scope::Paths(paths)) if paths.len() == 3)
+            && late.coverage().covers_worktree_path("a".into())
+            && late.coverage().covers_worktree_path("destination".into()),
+        "both candidates are reconsidered even before the destination event arrives"
+    );
+    Ok(())
+}
