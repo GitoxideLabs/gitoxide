@@ -37,6 +37,8 @@
 //!
 //! # Known differences to the `git config` specification
 //!
+//! - Git treats the first NUL byte in a configuration value as the end of the string. We preserve the entire
+//!   value for every key so that a NUL cannot hide trailing bytes from readers or validation.
 //! - Legacy headers like `[section.subsection]` are supposed to be turned into lower case. We keep their case,
 //!   but like git, look them up by their subsection name in lower case and compare it case-sensitively.
 //!

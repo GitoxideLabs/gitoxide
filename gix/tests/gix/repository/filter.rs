@@ -633,3 +633,53 @@ fn blame_can_normalize_an_unsaved_crlf_buffer() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn pipeline_does_not_truncate_core_eol_at_nul() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args(
+        "make_filter_config_repo.sh",
+        ["nul-in-eol-checkout", std::env::consts::FAMILY],
+    )?;
+    let repo = gix::open_opts(&fixture, crate::restricted().strict_config(true))?;
+    assert_eq!(
+        std::fs::read(fixture.join("git-worktree"))?,
+        b"hi\r\n",
+        "Git recognizes the CRLF prefix before the NUL"
+    );
+    assert_eq!(
+        gix::filter::Pipeline::options(&repo)?.eol_config.eol,
+        None,
+        "gix considers the entire value unrecognized and falls back to native line endings"
+    );
+    Ok(())
+}
+
+#[test]
+fn pipeline_with_checkout_eol_modes() -> TestResult {
+    use std::io::Read;
+
+    for case in [
+        "mixed-case-autocrlf-checkout",
+        "mixed-case-eol-checkout",
+        "implicit-after-lf-checkout",
+        "implicit-after-crlf-checkout",
+        "unknown-after-lf-checkout",
+        "unknown-after-crlf-checkout",
+    ] {
+        let fixture = gix_testtools::scripted_fixture_read_only_with_args(
+            "make_filter_config_repo.sh",
+            [case, std::env::consts::FAMILY],
+        )?;
+        let repo = gix::open_opts(&fixture, crate::restricted().strict_config(true))?;
+        let (mut pipe, _) = repo.filter_pipeline(None)?;
+        let mut actual = Vec::new();
+        pipe.convert_to_worktree(b"hi\n", "file".into(), to_worktree::Options::default())?
+            .read_to_end(&mut actual)?;
+        assert_eq!(
+            actual,
+            std::fs::read(fixture.join("git-worktree"))?,
+            "the configured checkout line endings match Git in {case}"
+        );
+    }
+    Ok(())
+}
