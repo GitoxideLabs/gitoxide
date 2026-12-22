@@ -449,6 +449,49 @@ fn pipeline_with_autocrlf() -> TestResult {
 }
 
 #[test]
+fn pipeline_with_safecrlf_modes() -> TestResult {
+    use gix_filter::pipeline::CrlfRoundTripCheck;
+
+    for (case, mode) in [
+        ("implicit-safecrlf", CrlfRoundTripCheck::Fail),
+        ("mixed-case-safecrlf", CrlfRoundTripCheck::Warn),
+    ] {
+        let fixture = gix_testtools::scripted_fixture_read_only_with_args("make_filter_config_repo.sh", [case])?;
+        let repo = gix::open_opts(&fixture, crate::restricted().strict_config(true))?;
+        let (mut pipe, index) = repo.filter_pipeline(None)?;
+        let input = std::fs::File::open(fixture.join("file"))?;
+        let git_succeeded = std::fs::read_to_string(fixture.join("git-status"))?.trim() == "0";
+        assert_eq!(
+            pipe.convert_to_git(input, Path::new("file"), &index).is_ok(),
+            git_succeeded,
+            "safecrlf accepts or rejects a lossy conversion as Git does in {case}"
+        );
+        assert_eq!(
+            gix::filter::Pipeline::options(&repo)?.crlf_roundtrip_check,
+            mode,
+            "safecrlf selects the requested round-trip mode in {case}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn pipeline_validates_overridden_safecrlf() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args(
+        "make_filter_config_repo.sh",
+        ["invalid-safecrlf-before-implicit"],
+    )?;
+    let repo = gix::open_opts(&fixture, crate::restricted().strict_config(true))?;
+    let git_succeeded = std::fs::read_to_string(fixture.join("git-status"))?.trim() == "0";
+    assert_eq!(
+        gix::filter::Pipeline::options(&repo).is_ok(),
+        git_succeeded,
+        "an invalid earlier core.safecrlf value is an error in strict mode"
+    );
+    Ok(())
+}
+
+#[test]
 #[cfg(feature = "status")]
 fn safecrlf_does_not_prevent_status_or_diff() -> TestResult {
     use gix::diff::blob::{ResourceKind, pipeline::WorktreeRoots};
