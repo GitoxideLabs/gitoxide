@@ -6,6 +6,8 @@ use gix::{
     bstr::BStr,
     config::tree,
     error::{ResultExt, message},
+    filter::plumbing::pipeline::CrlfRoundTripCheck,
+    index::entry::Mode,
     utils::AsBStr,
 };
 
@@ -39,7 +41,8 @@ pub fn blame_file(
             new_root: None,
         },
     )?;
-    let start = start_for_blame(&repo, file.as_bstr(), &mut resource_cache)?;
+    resource_cache.filter.worktree_filter.options_mut().crlf_roundtrip_check = CrlfRoundTripCheck::Skip;
+    let start = start_for_blame(&repo, file.as_bstr(), &index, &mut resource_cache)?;
     // The worktree root is only for constructing `start`; historical `OldOrSource` resources must be loaded by
     // object ID, and we make sure that worktree contents can't possibly be used.
     resource_cache.filter.roots = Default::default();
@@ -61,11 +64,12 @@ pub fn blame_file(
     Ok(())
 }
 
-/// Start at `HEAD`, overlaying diffable worktree contents so uncommitted changes are included.
-/// Missing or binary worktree files fall back to blaming `HEAD` directly.
+/// Start at `repo`'s `HEAD`, using `resources` to convert the worktree `file` with the line endings
+/// recorded in `index`. Missing or binary files fall back to blaming `HEAD` directly.
 fn start_for_blame<'a>(
     repo: &'a gix::Repository,
     file: &'a gix::bstr::BStr,
+    index: &gix::index::State,
     resources: &mut gix::diff::blob::Platform,
 ) -> Result<gix::blame::Start<'a>> {
     let first_suspect: gix::ObjectId = repo.head()?.into_peeled_id()?.into();
@@ -89,8 +93,12 @@ fn start_for_blame<'a>(
         // executable bits don't matter.
         gix::objs::tree::EntryKind::Blob
     };
+    let index_blob_id = index
+        .entry_by_path(file)
+        .filter(|entry| matches!(entry.mode, Mode::FILE | Mode::FILE_EXECUTABLE))
+        .map(|entry| entry.id);
     resources.set_resource(
-        None,
+        index_blob_id,
         entry_kind,
         file,
         gix::diff::blob::ResourceKind::OldOrSource,

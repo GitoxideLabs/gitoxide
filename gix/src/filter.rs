@@ -75,6 +75,19 @@ impl<'repo> Pipeline<'repo> {
         self.repo
     }
 
+    /// Adjust the filter options for all subsequent conversions on this pipeline.
+    pub fn options_mut(&mut self) -> &mut gix_filter::pipeline::Options {
+        self.inner.options_mut()
+    }
+
+    /// Retrieve the static context that is made available to the process filters.
+    ///
+    /// The context set here is relevant for the [`convert_to_git()`][Self::convert_to_git()] and
+    /// [`convert_to_worktree()`][Self::convert_to_worktree()] methods.
+    pub fn driver_context_mut(&mut self) -> &mut gix_filter::pipeline::Context {
+        self.inner.driver_context_mut()
+    }
+
     /// Detach the repository and obtain the individual functional parts.
     pub fn into_parts(self) -> (gix_filter::Pipeline, gix_worktree::Stack) {
         (self.inner, self.cache)
@@ -225,14 +238,6 @@ impl Pipeline<'_> {
         };
 
         Ok(Some((id.detach(), kind, md)))
-    }
-
-    /// Retrieve the static context that is made available to the process filters.
-    ///
-    /// The context set here is relevant for the [`convert_to_git()`][Self::convert_to_git()] and
-    /// [`convert_to_worktree()`][Self::convert_to_worktree()] methods.
-    pub fn driver_context_mut(&mut self) -> &mut gix_filter::pipeline::Context {
-        self.inner.driver_context_mut()
     }
 }
 
