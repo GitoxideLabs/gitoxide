@@ -243,7 +243,7 @@ fn invalid_stat_boolean_is_validation_error() -> TestResult {
     let mut diagnostics = Vec::new();
     for key in [
         "core.trustCTime",
-        "gitoxide.core.useNsec",
+        "core.useNanosec",
         "gitoxide.core.useStdev",
         "core.checkStat",
     ] {
@@ -253,26 +253,27 @@ fn invalid_stat_boolean_is_validation_error() -> TestResult {
         assert!(err.is_validation(), "invalid {key} is classified as a validation error");
         diagnostics.push((key, err));
     }
-    insta::assert_debug_snapshot!(diagnostics, "invalid stat options identify their configuration key and rejected value", @r#"
+    insta::with_settings!({ filters => vec![(r"(?m)^[ \t]+$", "")] }, {
+        insta::assert_debug_snapshot!(diagnostics, "invalid stat options identify their configuration key and rejected value", @r#"
     [
         (
             "core.trustCTime",
             Invalid boolean, key="core.trustCTime"
-            
+
             Caused by:
                 0: Booleans need to be 'no', 'off', 'false', '' or 'yes', 'on', 'true' or any number, input="invalid",
         ),
         (
-            "gitoxide.core.useNsec",
-            Invalid boolean, key="gitoxide.core.useNsec"
-            
+            "core.useNanosec",
+            Invalid boolean, key="core.useNanosec"
+
             Caused by:
                 0: Booleans need to be 'no', 'off', 'false', '' or 'yes', 'on', 'true' or any number, input="invalid",
         ),
         (
             "gitoxide.core.useStdev",
             Invalid boolean, key="gitoxide.core.useStdev"
-            
+
             Caused by:
                 0: Booleans need to be 'no', 'off', 'false', '' or 'yes', 'on', 'true' or any number, input="invalid",
         ),
@@ -282,6 +283,7 @@ fn invalid_stat_boolean_is_validation_error() -> TestResult {
         ),
     ]
     "#);
+    });
     Ok(())
 }
 

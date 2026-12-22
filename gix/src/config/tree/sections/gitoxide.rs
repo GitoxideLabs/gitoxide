@@ -121,9 +121,6 @@ mod subsections {
             keys::UnsignedInteger::new_unsigned_integer("defaultPackCacheMemoryLimit", &Gitoxide::CORE).with_note(
                 "If unset, we default to 96MB memory cap for the default 64 slot LRU cache for object deltas.",
             );
-        /// The `gitoxide.core.useNsec` key.
-        pub const USE_NSEC: keys::Boolean = keys::Boolean::new_boolean("useNsec", &Gitoxide::CORE)
-            .with_note("A runtime version of the USE_NSEC build flag.");
 
         /// The `gitoxide.core.useStdev` key.
         pub const USE_STDEV: keys::Boolean = keys::Boolean::new_boolean("useStdev", &Gitoxide::CORE)
@@ -194,7 +191,6 @@ mod subsections {
         fn keys(&self) -> &[&dyn Key] {
             &[
                 &Self::DEFAULT_PACK_CACHE_MEMORY_LIMIT,
-                &Self::USE_NSEC,
                 &Self::USE_STDEV,
                 &Self::SHALLOW_FILE,
                 &Self::INDEX_FILE,

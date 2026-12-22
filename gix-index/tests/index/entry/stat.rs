@@ -293,6 +293,17 @@ fn is_racy() {
         "entry with mtime before (nanoseconds) timestamp is not racy (use_nsec=true)"
     );
     assert!(
+        stat1.is_racy(
+            FileTime::from_unix_time(1, 20),
+            Options {
+                check_stat: false,
+                use_nsec: true,
+                ..Default::default()
+            },
+        ),
+        "minimal stat matching retains the whole-second racy window"
+    );
+    assert!(
         !stat1.is_racy(FileTime::from_unix_time(2, 0), Options::default()),
         "entry with mtime before (seconds) timestamp is not racy (use_nsec=false)"
     );

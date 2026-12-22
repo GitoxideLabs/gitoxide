@@ -832,6 +832,72 @@ mod into_iter {
     }
 
     #[test]
+    fn core_use_nanosec() -> TestResult {
+        use gix::index::{entry::Stat, fs::Metadata};
+        use std::time::{Duration, SystemTime};
+
+        let repo = repo("git-mv")?;
+        let workdir = repo.workdir().expect("the fixture has a worktree");
+        let mut index = repo.open_index()?;
+        let stat = Stat::from_fs(&Metadata::from_path_no_follow(&workdir.join("renamed"))?)?;
+        let scan = |config: &[&str], index: &gix::index::File| -> gix::Result<_> {
+            let repo = gix::open_opts(
+                workdir,
+                gix::open::Options::isolated().config_overrides(config.iter().copied()),
+            )?;
+            let mut status = repo
+                .status(gix::progress::Discard)?
+                .index(gix::worktree::IndexPersistedOrInMemory::InMemory(index.clone()))
+                .untracked_files(gix::status::UntrackedFiles::None)
+                .into_index_worktree_iter(None)?;
+            assert!(
+                status.next().transpose()?.is_none(),
+                "the file contents match the index"
+            );
+            Ok(status
+                .into_outcome()
+                .expect("scan completed")
+                .index_worktree
+                .tracked_file_modification)
+        };
+
+        let mut changed_mtime = stat;
+        changed_mtime.mtime.nsecs ^= 1;
+        let mut changed_ctime = stat;
+        changed_ctime.ctime.nsecs ^= 1;
+        index.set_timestamp((SystemTime::from(stat.mtime) + Duration::from_secs(1)).into());
+        for (config, reads) in [
+            (&[][..], [0, 0]),
+            (&["core.useNanosec=true"], [1, 1]),
+            (&["core.useNanosec=true", "core.checkStat=minimal"], [0, 0]),
+            (&["core.useNanosec=true", "core.trustCTime=false"], [1, 0]),
+            (&["core.useNanosec=false"], [0, 0]),
+        ] {
+            for (cached, expected_reads) in [changed_mtime, changed_ctime].into_iter().zip(reads) {
+                index.entries_mut()[0].stat = cached;
+                assert_eq!(
+                    scan(config, &index)?.worktree_files_read,
+                    expected_reads,
+                    "{config:?} determines whether a subsecond stat difference needs a content check"
+                );
+            }
+        }
+
+        index.entries_mut()[0].stat = stat;
+        let mtime = SystemTime::from(stat.mtime);
+        // A 100-nanosecond offset is representable on Windows too.
+        for (timestamp, racy) in [(mtime, 1), (mtime + Duration::from_nanos(100), 0)] {
+            index.set_timestamp(timestamp.into());
+            assert_eq!(
+                scan(&["core.useNanosec=true"], &index)?.racy_clean,
+                racy,
+                "the file mtime is racy at or after the index timestamp"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn untracked_unborn() -> TestResult {
         let repo = repo("untracked-unborn")?;
         let mut status = repo.status(gix::progress::Discard)?.into_iter(None)?;
