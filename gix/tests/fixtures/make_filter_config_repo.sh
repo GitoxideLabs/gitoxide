@@ -1,10 +1,37 @@
 #!/usr/bin/env bash
 set -eu -o pipefail
 
-# Compare how Git applies core.safecrlf when staging, diffing, and merging.
+# Preserve the difference between a bare key and an explicitly empty value.
 git init -q
 printf 'hi\r\n' >file
 case "$1" in
+    invalid-autocrlf-before-implicit)
+        printf '[core]\n  autocrlf = invalid\n[core]\n  autocrlf\n' >>.git/config
+        status=0
+        git hash-object file >/dev/null 2>&1 || status=$?
+        printf '%s\n' "$status" >git-status
+        exit 0
+        ;;
+    implicit-autocrlf)
+        printf '[core]\n  autocrlf\n' >>.git/config
+        ;;
+    implicit-autocrlf-overrides-false)
+        printf '[core]\n  autocrlf = false\n[core]\n  autocrlf\n' >>.git/config
+        ;;
+    empty-autocrlf-overrides-implicit)
+        printf '[core]\n  autocrlf\n  autocrlf =\n' >>.git/config
+        ;;
+    mixed-case-input-before-false)
+        printf '[core]\n  autocrlf = InPuT\n  autocrlf = false\n' >>.git/config
+        ;;
+    implicit-autocrlf-and-safecrlf)
+        printf '[core]\n  autocrlf\n  safecrlf\n' >>.git/config
+        printf 'hi\r\nthere\n' >file
+        status=0
+        git add file >/dev/null 2>&1 || status=$?
+        printf '%s\n' "$status" >git-status
+        exit 0
+        ;;
     implicit-safecrlf|mixed-case-safecrlf|invalid-safecrlf-before-implicit)
         # With input mode, normalization would lose the worktree's CRLF.
         printf '[core]\n  autocrlf = input\n  safecrlf = false\n[core]\n' >>.git/config
@@ -53,3 +80,4 @@ case "$1" in
         ;;
     *) exit 1 ;;
 esac
+git cat-file blob "$(git hash-object -w file)" >git-clean

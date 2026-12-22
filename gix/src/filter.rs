@@ -7,7 +7,7 @@ use crate::{
     Error, Repository, Result,
     bstr::BStr,
     config::{
-        cache::util::{ApplyLeniency, ApplyLeniencyDefaultValue},
+        cache::util::{ApplyLeniencyDefault, ApplyLeniencyDefaultValue},
         tree::Core,
     },
     prelude::ObjectIdExt,
@@ -42,11 +42,14 @@ impl<'repo> Pipeline<'repo> {
                     .with_lenient_default_value(repo.config.lenient_config, CrlfRoundTripCheck::Fail)
             })?;
         let auto_crlf = config
-            .string("core.autocrlf")
-            .map(|value| Core::AUTO_CRLF.try_into_autocrlf(value))
-            .transpose()
-            .with_leniency(repo.config.lenient_config)?
-            .unwrap_or_default();
+            .strings_implicit(Core::AUTO_CRLF)
+            .into_iter()
+            .flatten()
+            .try_fold(gix_filter::eol::AutoCrlf::default(), |_, value| {
+                Core::AUTO_CRLF
+                    .try_into_autocrlf_implicit(value)
+                    .with_lenient_default(repo.config.lenient_config)
+            })?;
         let eol = config
             .string("core.eol")
             .map(|value| Core::EOL.try_into_eol(value))
