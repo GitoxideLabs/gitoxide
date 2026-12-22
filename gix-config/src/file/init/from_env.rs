@@ -48,19 +48,29 @@ impl File {
                 validation(format!("GIT_CONFIG_KEY_{i} was set to an invalid value")).with_input(key.as_bstr())
             })?;
 
-            config
-                .section_mut_or_create_new_inner(key.section_name, key.subsection_name)?
-                .push(
-                    key.value_name,
-                    Some(
-                        gix_path::os_str_into_bstr(&value)
-                            .or_raise(|| {
-                                validation(format!("Configuration value at index {i} contained illformed UTF-8"))
-                            })?
-                            .as_bytes()
-                            .into(),
-                    ),
-                )?;
+            let same_section = config.section_order.last().copied().filter(|id| {
+                let header = &config.sections[id].header;
+                header
+                    .name
+                    .as_bstr_in(&config.backing)
+                    .eq_ignore_ascii_case(key.section_name.as_bytes())
+                    && header.subsection_name(&config.backing) == key.subsection_name
+            });
+            let mut section = match same_section {
+                Some(id) => config
+                    .section_mut_from_id(id, config.detect_newline_style_smallvec())
+                    .expect("last section exists"),
+                None => config.new_section(key.section_name, key.subsection_name.map(ToOwned::to_owned))?,
+            };
+            section.push(
+                key.value_name,
+                Some(
+                    gix_path::os_str_into_bstr(&value)
+                        .or_raise(|| validation(format!("Configuration value at index {i} contained illformed UTF-8")))?
+                        .as_bytes()
+                        .into(),
+                ),
+            )?;
         }
 
         let mut buf = Vec::new();

@@ -392,17 +392,10 @@ pub(crate) fn load(
     if let Some(git_dir_config) = git_dir_config {
         globals.append(git_dir_config)?;
     }
-    globals.resolve_includes_with_observer(options, &mut *observe)?;
-    if use_env {
-        // Keep environment includes separate: their `hasconfig` conditions cannot see file configuration.
-        let mut environment = gix_config::File::from_env(gix_config::file::init::Options {
-            includes: gix_config::file::includes::Options::no_follow(),
-            ..options
-        })?
-        .unwrap_or_default();
-        environment.resolve_includes_with_observer(options, &mut *observe)?;
+    if use_env && let Some(environment) = gix_config::File::from_env(Default::default())? {
         globals.append(environment)?;
     }
+    globals.resolve_includes_with_observer(options, &mut *observe)?;
     if !cli_config_overrides.is_empty() {
         config::overrides::append(&mut globals, cli_config_overrides, gix_config::Source::Cli, |_| None).or_raise(
             || {

@@ -4,15 +4,12 @@ use std::{
 };
 
 use bstr::{BStr, BString, ByteSlice, ByteVec};
-use gix_error::{ErrorExt, OptionExt, Result, ResultExt, bail, message, not_found, validation};
-use gix_parallel::OwnShared;
+use gix_error::{OptionExt, Result, ResultExt, message, not_found, validation};
 use gix_ref::Category;
 
-use crate::{
-    File, file,
-    file::{Metadata, SectionId, includes, init},
-    parse::Event,
-};
+use crate::{File, file::init, parse::Event};
+
+mod resolve;
 
 impl File {
     /// Traverse all `include` and `includeIf` directives found in this instance and follow them, loading the
@@ -24,6 +21,7 @@ impl File {
     /// [`conditional::Context`]. On Windows, drive-less rooted include paths use the current drive.
     /// `hostname:<glob>` matches the hostname provided by [`conditional::Context::hostname`] case-sensitively,
     /// even outside a repository.
+    /// `hasconfig:remote.*.url` conditions look ahead through the sources and includes for remote URLs.
     ///
     /// # Limitations
     ///
@@ -31,11 +29,6 @@ impl File {
     ///   times. It's recommended use is as part of a multi-step bootstrapping which needs fine-grained control,
     ///   and unless that's given one should prefer one of the other ways of initialization that resolve includes
     ///   at the right time.
-    ///
-    /// # Deviation
-    ///
-    /// - `hasconfig:remote.*.url` will not prevent itself to include files with `[remote "name"]\nurl = x` values, but it also
-    ///   won't match them, i.e. one cannot include something that will cause the condition to match or to always be true.
     pub fn resolve_includes(&mut self, options: init::Options<'_>) -> Result {
         self.resolve_includes_with_observer(options, |_| {})
     }
@@ -51,186 +44,29 @@ impl File {
         options: init::Options<'_>,
         mut observe: impl FnMut(&Path),
     ) -> Result {
-        resolve_includes_recursive(None, self, 0, options, &mut State::new(&mut Vec::new(), &mut observe))
+        let mut buf = Vec::new();
+        resolve_with_observer(self, &mut buf, options, &mut observe)
     }
 }
 
 pub(crate) fn resolve(config: &mut File, buf: &mut Vec<u8>, options: init::Options<'_>) -> Result {
-    resolve_includes_recursive(None, config, 0, options, &mut State::new(buf, &mut |_| {}))
+    resolve_with_observer(config, buf, options, &mut |_| {})
 }
 
-struct State<'a> {
-    buf: &'a mut Vec<u8>,
-    observe: &'a mut dyn FnMut(&Path),
-    hostname: Option<Result<BString>>,
-}
-
-impl<'a> State<'a> {
-    fn new(buf: &'a mut Vec<u8>, observe: &'a mut dyn FnMut(&Path)) -> Self {
-        State {
-            buf,
-            observe,
-            hostname: None,
-        }
-    }
-}
-
-fn resolve_includes_recursive(
-    search_config: Option<&File>,
-    target_config: &mut File,
-    depth: u8,
+fn resolve_with_observer(
+    config: &mut File,
+    buf: &mut Vec<u8>,
     options: init::Options<'_>,
-    state: &mut State<'_>,
+    observe: &mut dyn FnMut(&Path),
 ) -> Result {
-    if depth == options.includes.max_depth && !options.includes.err_on_max_depth_exceeded {
-        return Ok(());
+    resolve::Resolver {
+        options,
+        buf,
+        observe,
+        remote_urls: None,
+        hostname: None,
     }
-
-    for id in target_config.section_order.clone().into_iter() {
-        let section = &target_config.sections[&id];
-        let header = &section.header;
-        let backing = &target_config.backing;
-        let header_name = header.name.as_bstr_in(backing);
-        let mut paths = None;
-        if header_name.eq_ignore_ascii_case(b"include") && header.subsection_name.is_none() {
-            paths = Some(gather_paths(section, backing));
-        } else if header_name.eq_ignore_ascii_case(b"includeIf")
-            && let Some(condition) = &header.subsection_name
-        {
-            let target_config_path = section.meta.path.as_deref();
-            if include_condition_match(
-                condition.value_in(backing),
-                target_config_path,
-                search_config.unwrap_or(target_config),
-                options.includes,
-                &mut state.hostname,
-            )? {
-                paths = Some(gather_paths(section, backing));
-            }
-        }
-        if let Some(paths) = paths.filter(|paths| !paths.is_empty()) {
-            insert_includes_recursively(id, paths, target_config, depth, options, state)?;
-        }
-    }
-    Ok(())
-}
-
-fn insert_includes_recursively(
-    mut section_id: SectionId,
-    include_paths: Vec<(usize, Option<BString>)>,
-    target_config: &mut File,
-    depth: u8,
-    options: init::Options<'_>,
-    state: &mut State<'_>,
-) -> Result {
-    let meta = OwnShared::clone(&target_config.sections[&section_id].meta);
-    let mut events = std::mem::take(
-        &mut target_config
-            .sections
-            .get_mut(&section_id)
-            .expect("include section is present")
-            .body
-            .0,
-    )
-    .into_iter();
-    let mut consumed_events = 0;
-    let result = (|| {
-        for (value_end, config_path) in include_paths {
-            let config_path =
-                crate::Path::from(config_path.ok_or_raise(|| validation("Missing value for include path"))?);
-            let target_config_path = meta.path.as_deref();
-            let config_path = match resolve_path(config_path, target_config_path, options.includes)? {
-                Some(p) => p,
-                None => continue,
-            };
-            (state.observe)(&config_path);
-            match std::fs::metadata(&config_path) {
-                Ok(meta) if meta.is_file() => {}
-                Ok(meta) if meta.is_dir() => bail!(validation(format!(
-                    "Included configuration is a directory: {}",
-                    config_path.display()
-                ))),
-                Ok(_) => continue,
-                Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => continue,
-                Err(_) if options.ignore_io_errors => continue,
-                Err(err) => {
-                    return Err(err.and_raise(message!(
-                        "Could not inspect included configuration at {}",
-                        config_path.display()
-                    )));
-                }
-            }
-            if depth == options.includes.max_depth {
-                bail!(validation(format!(
-                    "The maximum allowed length {} of the file include chain built by following nested resolve_includes is exceeded",
-                    options.includes.max_depth
-                )));
-            }
-
-            let buf = &mut *state.buf;
-            buf.clear();
-            if let Err(err) = std::fs::File::open(&config_path).and_then(|mut file| std::io::copy(&mut file, buf)) {
-                if options.ignore_io_errors {
-                    continue;
-                }
-                return Err(err.and_raise(message!(
-                    "Could not read included configuration file at {}",
-                    config_path.display()
-                )));
-            }
-            let config_meta = Metadata {
-                path: Some(config_path),
-                trust: meta.trust,
-                level: meta.level + 1,
-                source: meta.source,
-            };
-            let no_follow_options = init::Options {
-                includes: includes::Options::no_follow(),
-                ..options
-            };
-
-            let mut include_config = File::from_bytes_owned(buf, config_meta, no_follow_options)
-                .or_raise(|| message("Could not parse included configuration file"))?;
-            resolve_includes_recursive(Some(target_config), &mut include_config, depth + 1, options, state)?;
-
-            if include_config.section_order.is_empty() && include_config.frontmatter_events.is_empty() {
-                continue;
-            }
-            let anchor = section_id;
-            if !include_config.section_order.is_empty()
-                && let Some(split_at) = split_after_directive(events.as_slice(), value_end - consumed_events)
-            {
-                let section = target_config
-                    .sections
-                    .get_mut(&anchor)
-                    .expect("include section is present");
-                section.body.0.extend(events.by_ref().take(split_at));
-                let continuation = file::SectionData {
-                    header: section.header.clone(),
-                    body: Default::default(),
-                    meta: OwnShared::clone(&meta),
-                    id: anchor,
-                };
-                section_id = target_config.insert_section_after(continuation, anchor);
-                if let Some(postmatter) = target_config.frontmatter_post_section.remove(&anchor) {
-                    target_config.frontmatter_post_section.insert(section_id, postmatter);
-                }
-                consumed_events += split_at;
-            }
-            target_config
-                .append_or_insert(include_config, Some(anchor))
-                .or_raise(|| message("Could not append included configuration"))?;
-        }
-        Ok(())
-    })();
-    target_config
-        .sections
-        .get_mut(&section_id)
-        .expect("include section is present")
-        .body
-        .0
-        .extend(events);
-    result
+    .resolve(config, None, 0)
 }
 
 fn split_after_directive(events: &[Event], value_end: usize) -> Option<usize> {
@@ -248,14 +84,9 @@ fn split_after_directive(events: &[Event], value_end: usize) -> Option<usize> {
     )
 }
 
-fn gather_paths(section: &file::SectionData, backing: &[u8]) -> Vec<(usize, Option<BString>)> {
-    section.body.values_with_end_in(backing, "path").collect()
-}
-
 fn include_condition_match(
     condition: &BStr,
     target_config_path: Option<&Path>,
-    search_config: &File,
     options: Options<'_>,
     hostname: &mut Option<Result<BString>>,
 ) -> Result<bool> {
@@ -286,32 +117,6 @@ fn include_condition_match(
             Ok(hostname.get_or_insert_with(lookup).as_ref().is_ok_and(|hostname| {
                 gix_glob::wildmatch(condition, hostname.as_bstr(), gix_glob::wildmatch::Mode::empty())
             }))
-        }
-        b"hasconfig" => {
-            let mut tokens = condition.splitn(2, |b| *b == b':');
-            let (key_glob, value_glob) = match (tokens.next(), tokens.next()) {
-                (Some(a), Some(b)) => (a, b),
-                _ => return Ok(false),
-            };
-            if key_glob.as_bstr() != "remote.*.url" {
-                return Ok(false);
-            }
-            let Some(sections) = search_config.sections_by_name("remote") else {
-                return Ok(false);
-            };
-            for remote in sections {
-                for url in remote.values("url") {
-                    let glob_matches = gix_glob::wildmatch(
-                        value_glob.as_bstr(),
-                        url.as_ref(),
-                        gix_glob::wildmatch::Mode::NO_MATCH_SLASH_LITERAL,
-                    );
-                    if glob_matches {
-                        return Ok(true);
-                    }
-                }
-            }
-            Ok(false)
         }
         _ => Ok(false),
     }
@@ -517,12 +322,12 @@ fn check_interpolation_result(disable: bool, res: Result<impl Into<PathBuf>>) ->
 fn resolve_path(
     path: crate::Path,
     target_config_path: Option<&Path>,
-    includes::Options {
+    Options {
         interpolate: context,
         err_on_interpolation_failure,
         err_on_missing_config_path,
         ..
-    }: includes::Options<'_>,
+    }: Options<'_>,
 ) -> Result<Option<PathBuf>> {
     let path = match check_interpolation_result(err_on_interpolation_failure, path.interpolate(context))
         .or_raise(|| message("Could not interpolate include path"))?

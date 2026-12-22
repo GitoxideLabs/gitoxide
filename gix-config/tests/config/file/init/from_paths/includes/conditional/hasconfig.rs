@@ -14,7 +14,7 @@ fn simple() -> TestResult {
 #[test]
 fn inclusion_order() -> TestResult {
     let (config, root) = config_with_includes("inclusion-order")?;
-    for key in ["one", "two", "three"] {
+    for key in ["one", "two", "three", "four", "five"] {
         compare_baseline(&config, format!("user.{key}"), root.join(format!("expected.{key}")));
     }
     Ok(())
@@ -33,9 +33,48 @@ fn globs() -> TestResult {
 #[test]
 fn cycle_breaker() -> TestResult {
     for name in ["cycle-breaker-direct", "cycle-breaker-indirect"] {
-        let (_config, _root) = config_with_includes(name)?;
+        let err = config_with_includes(name).expect_err("remote URLs in a hasconfig branch are rejected");
+        assert!(format!("{err:?}").contains("remote URLs"), "{name}: {err:?}");
     }
 
+    Ok(())
+}
+
+#[test]
+fn searches_all_config_sources_and_their_nested_includes() -> TestResult {
+    use crate::file::init::from_paths::into_meta;
+    let dir = crate::scripted_fixture_read_only("include-remote-urls.sh")?;
+    let config = gix_config::File::from_paths_metadata(
+        into_meta([dir.join("global"), dir.join("repo/.git/config")]),
+        init::Options {
+            includes: includes::Options::follow(Default::default(), Default::default()),
+            ..Default::default()
+        },
+    )?
+    .expect("configuration files exist");
+    let expected = std::fs::read_to_string(dir.join("expected"))?;
+    assert_eq!(
+        config.raw_values("test.marker").unwrap_or_default(),
+        expected.lines().collect::<Vec<_>>(),
+        "both conditions match the later URL and the nameless remote is ignored"
+    );
+    Ok(())
+}
+
+#[test]
+fn validates_inactive_hasconfig_includes() -> TestResult {
+    let dir = crate::scripted_fixture_read_only("include-remote-urls.sh")?;
+    let mut config = gix_config::File::from_path_no_includes(dir.join("invalid"), gix_config::Source::Local)?;
+    let result = config.resolve_includes(init::Options {
+        includes: includes::Options::follow(Default::default(), Default::default()),
+        ..Default::default()
+    });
+    let status = std::fs::read_to_string(dir.join("invalid.status"))?;
+    assert_eq!(
+        result.is_err(),
+        status.trim_end() != "0",
+        "Git and gix reject the same config"
+    );
     Ok(())
 }
 
