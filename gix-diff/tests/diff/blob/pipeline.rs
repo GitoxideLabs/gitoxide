@@ -4,7 +4,7 @@ pub(crate) mod convert_to_diffable {
         ResourceKind, pipeline,
         pipeline::{Options, WorktreeRoots},
     };
-    use gix_filter::{eol, eol::AutoCrlf};
+    use gix_filter::{eol, eol::AutoCrlf, pipeline::CrlfRoundTripCheck};
     use gix_object::{bstr::ByteSlice, tree::EntryKind};
     use gix_testtools::TestResult;
 
@@ -503,6 +503,7 @@ pub(crate) mod convert_to_diffable {
                 Default::default(),
                 gix_testtools::object_hash(),
                 gix_filter::pipeline::Options {
+                    crlf_roundtrip_check: CrlfRoundTripCheck::Fail,
                     eol_config: eol::Configuration {
                         auto_crlf: AutoCrlf::Input,
                         ..Default::default()
@@ -539,7 +540,7 @@ pub(crate) mod convert_to_diffable {
                 assert_eq!(
                     out.data,
                     Some(pipeline::Data::Buffer { is_derived: false }),
-                    "worktree content remains available for diffing"
+                    "diff can read worktree contents even when safecrlf would reject staging them"
                 );
                 assert_eq!(
                     buf.as_bstr(),
@@ -548,6 +549,11 @@ pub(crate) mod convert_to_diffable {
                 );
             }
         }
+        assert_eq!(
+            filter.worktree_filter.options_mut().crlf_roundtrip_check,
+            CrlfRoundTripCheck::Fail,
+            "diff leaves the configured policy in place for other callers"
+        );
         Ok(())
     }
 
