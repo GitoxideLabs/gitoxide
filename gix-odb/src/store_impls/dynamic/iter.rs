@@ -85,7 +85,7 @@ impl AllObjects {
             .iter()
             .fold(0usize, |dbc, index| dbc.saturating_add(index.num_objects() as usize));
         let mut index_iter = snapshot.indices.into_iter();
-        let loose_dbs = snapshot.loose_dbs;
+        let loose_dbs = Arc::clone(&snapshot.index.loose_dbs);
         let order = Default::default();
         let state = match index_iter.next() {
             Some(index) => {

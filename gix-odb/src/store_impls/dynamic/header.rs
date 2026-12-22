@@ -42,7 +42,9 @@ where
             id = self.store.replacements[pos].1.as_ref();
         }
 
+        let mut skip_loose = false;
         'outer: loop {
+            let check_loose = !std::mem::take(&mut skip_loose);
             {
                 let marker = snapshot.marker;
                 'indices: for (mut idx, index) in snapshot.indices.iter_mut().enumerate() {
@@ -166,14 +168,17 @@ where
                 }
             }
 
-            for lodb in snapshot.loose_dbs.iter() {
-                if let Some(header) = lodb.try_header(id)? {
-                    return Ok(Some(header.into()));
+            if check_loose {
+                for lodb in snapshot.index.loose_dbs.iter() {
+                    if let Some(header) = lodb.try_header(id)? {
+                        return Ok(Some(header.into()));
+                    }
                 }
             }
 
             match self.store.load_one_index(self.index_ctx(snapshot.marker))? {
                 Some(new_snapshot) => {
+                    skip_loose = snapshot.has_same_catalog(&new_snapshot);
                     *snapshot = new_snapshot;
                     self.clear_cache();
                 }

@@ -138,7 +138,9 @@ where
             id = self.store.replacements[pos].1.as_ref();
         }
 
+        let mut skip_loose = false;
         'outer: loop {
+            let check_loose = !std::mem::take(&mut skip_loose);
             {
                 let marker = snapshot.marker;
                 'indices: for (mut idx, index) in snapshot.indices.iter_mut().enumerate() {
@@ -322,15 +324,16 @@ where
                 }
             }
 
-            for lodb in snapshot.loose_dbs.iter() {
+            if check_loose {
                 // TODO: remove this double-lookup once the borrow checker allows it.
-                if lodb.contains(id) {
+                if let Some(lodb) = snapshot.index.loose_dbs.iter().find(|lodb| lodb.contains(id)) {
                     return lodb.try_find(id, buffer).map(|obj| obj.map(|obj| (obj, None)));
                 }
             }
 
             match self.store.load_one_index(self.index_ctx(snapshot.marker))? {
                 Some(new_snapshot) => {
+                    skip_loose = snapshot.has_same_catalog(&new_snapshot);
                     *snapshot = new_snapshot;
                     self.clear_cache();
                 }
@@ -358,7 +361,9 @@ where
         ignore_index_errors: bool,
     ) -> Result<bool> {
         let mut snapshot = self.snapshot.borrow_mut();
+        let mut skip_loose = false;
         loop {
+            let check_loose = !std::mem::take(&mut skip_loose);
             for (idx, index) in snapshot.indices.iter().enumerate() {
                 let contains = match index.contains(id) {
                     Ok(contains) => contains,
@@ -371,10 +376,8 @@ where
                 }
             }
 
-            for lodb in snapshot.loose_dbs.iter() {
-                if lodb.contains(id) {
-                    return Ok(true);
-                }
+            if check_loose && snapshot.index.loose_dbs.iter().any(|lodb| lodb.contains(id)) {
+                return Ok(true);
             }
 
             match self.store.load_one_index(super::IndexCtx {
@@ -382,6 +385,7 @@ where
                 ..self.index_ctx(snapshot.marker)
             }) {
                 Ok(Some(new_snapshot)) => {
+                    skip_loose = snapshot.has_same_catalog(&new_snapshot);
                     *snapshot = new_snapshot;
                     self.clear_cache();
                 }
