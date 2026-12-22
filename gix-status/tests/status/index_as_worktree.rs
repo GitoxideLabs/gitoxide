@@ -1212,6 +1212,60 @@ fn unchanged_despite_filter() {
 }
 
 #[test]
+fn safecrlf_allows_comparing_normalized_tracked_contents() -> gix_testtools::TestResult {
+    use gix_filter::pipeline::CrlfRoundTripCheck;
+
+    let worktree = crate::scripted_fixture_read_only("status_safecrlf.sh")?;
+    let git_dir = worktree.join(".git");
+    let object_hash = gix_testtools::object_hash();
+    let index = gix_index::File::at(git_dir.join("index"), object_hash, false, Default::default())?;
+    let mut recorder = Recorder::default();
+    let outcome = index_as_worktree(
+        &index,
+        &worktree,
+        &mut recorder,
+        HashEq,
+        SubmoduleStatusMock { dirty: false },
+        odb_at(&git_dir, object_hash),
+        &mut gix_utils::progress::Discard,
+        Context {
+            pathspec: gix_pathspec::Search::from_specs(to_pathspecs(&["tracked"]), None, std::path::Path::new(""))?,
+            stack: attributes_stack(&worktree, &index),
+            filter: gix_filter::Pipeline::new(
+                Default::default(),
+                object_hash,
+                gix_filter::pipeline::Options {
+                    eol_config: gix_filter::eol::Configuration {
+                        auto_crlf: AutoCrlf::Input,
+                        ..Default::default()
+                    },
+                    crlf_roundtrip_check: CrlfRoundTripCheck::Fail,
+                    ..Default::default()
+                },
+            ),
+        },
+        || false,
+        Options {
+            stat: TEST_OPTIONS,
+            ..Default::default()
+        },
+    )?;
+    let git_status = std::fs::read(git_dir.join("clean-status.baseline"))?;
+    assert!(git_status.is_empty(), "Git considers the normalized file clean");
+    for record in recorder.records {
+        assert!(
+            matches!(record?.status, WorktreeEntryStatus::NeedsUpdate(..)),
+            "like Git, status only needs to update the stat information"
+        );
+    }
+    assert_eq!(
+        outcome.worktree_files_read, 1,
+        "status reads the file with a stale mtime"
+    );
+    Ok(())
+}
+
+#[test]
 fn clean_filter_receives_worktree_relative_path_from_worktree_root() -> gix_testtools::TestResult {
     // Use an absolute worktree path, as `gix` does.
     let worktree = gix_path::realpath(fixture_path("status_filter_path"))?;

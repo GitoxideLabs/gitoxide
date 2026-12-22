@@ -449,13 +449,31 @@ fn pipeline_with_autocrlf() -> TestResult {
 }
 
 #[test]
-#[cfg(feature = "blob-diff")]
-fn safecrlf_does_not_prevent_diff() -> TestResult {
+#[cfg(feature = "status")]
+fn safecrlf_does_not_prevent_status_or_diff() -> TestResult {
     use gix::diff::blob::{ResourceKind, pipeline::WorktreeRoots};
 
     let fixture =
         gix_testtools::scripted_fixture_read_only_with_args("make_filter_config_repo.sh", ["safecrlf-status"])?;
     let repo = gix::open_opts(&fixture, crate::restricted())?;
+    let git_reports_changes = !std::fs::read(fixture.join("git-status"))?.is_empty();
+    assert_eq!(
+        repo.is_dirty()?,
+        git_reports_changes,
+        "status reports a modified CRLF file"
+    );
+    let git_reports_same = !std::fs::read(fixture.join("git-status-same"))?.is_empty();
+    assert!(
+        !git_reports_same,
+        "the CRLF worktree form matches the staged LF contents"
+    );
+    let mut status = repo.status(gix::progress::Discard)?.into_iter(["same".into()])?;
+    assert_eq!(
+        status.next().transpose()?.is_some(),
+        git_reports_same,
+        "status compares the normalized contents of the CRLF file"
+    );
+
     let mut diff = repo.diff_resource_cache(
         gix::diff::blob::pipeline::Mode::ToGit,
         WorktreeRoots {
