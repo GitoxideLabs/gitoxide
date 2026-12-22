@@ -227,6 +227,41 @@ fn dot_slash_path_with_dot_git_suffix_matches() -> TestResult {
 }
 
 #[test]
+fn dot_slash_matches_the_literal_real_config_parent() -> TestResult {
+    use gix_config::{File, Source};
+
+    let fixture = gix_testtools::scripted_fixture_read_only("gitdir-relative-config.sh")?;
+    if !gix_testtools::fixture_has_symlinks(&fixture)? {
+        return Ok(());
+    }
+    for source in ["[d]", "link"] {
+        for repo in ["[d]", "d"] {
+            let source_dir = fixture.join(source);
+            let git_dir = fixture.join(repo).join("repo/.git");
+            let mut config = File::from_path_no_includes(source_dir.join("root"), Source::Local)?;
+            config.resolve_includes(super::options_with_git_dir(&git_dir))?;
+            let expected = std::fs::read_to_string(source_dir.join(format!("expected-{repo}")))?;
+            assert_eq!(
+                config.string("test.marker"),
+                expected.lines().next().map(crate::file::bstring),
+                "Git and gix agree for {source}/root and {repo}/repo"
+            );
+        }
+    }
+    #[cfg(unix)]
+    {
+        let mut config = File::from_path_no_includes(fixture.join("link/parent-of-root"), Source::Local)?;
+        config.resolve_includes(super::options_with_git_dir(&fixture.join("[d]/repo/.git")))?;
+        assert_eq!(
+            config.raw_value("test.marker")?,
+            std::fs::read_to_string(fixture.join("link/expected-parent-of-root"))?.trim_end(),
+            "a parent component at the filesystem root is harmless"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn globbing_and_wildcards() -> TestResult {
     Ok(assert_section_value(
         Condition::new("gitdir:stan?ard/glo*ng/[xwz]ildcards/.git").set_user_config_instead_of_repo_config(),

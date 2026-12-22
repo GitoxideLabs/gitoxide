@@ -19,7 +19,8 @@ impl File {
     /// referenced files from their location and adding their content right past the value that included them.
     /// A section is split when inserted sections are followed by more values in the including section.
     /// `gitdir` and `gitdir/i` conditions match the strictly resolved Git directory first, then its absolute spelling
-    /// without resolving symlinks. A relative Git directory requires a working directory in
+    /// without resolving symlinks. Patterns starting with `./` use the real parent of the including config file as a
+    /// literal prefix. A relative Git directory requires a working directory in
     /// [`conditional::Context`]. On Windows, drive-less rooted include paths use the current drive.
     /// `hostname:<glob>` matches the hostname provided by [`conditional::Context::hostname`] case-sensitively,
     /// even outside a repository.
@@ -437,35 +438,57 @@ fn gitdir_matches(
         pattern_path = gix_path::to_unix_separators_on_windows(pattern_path).into_owned();
     }
 
+    let match_descendants = pattern_path.ends_with(b"/");
+    let mut literal_prefix = BString::default();
     if let Some(relative_pattern_path) = pattern_path.strip_prefix(b"./") {
         if !err_on_missing_config_path && target_config_path.is_none() {
             return Ok(false);
         }
-        let parent_dir = target_config_path
-            .ok_or_raise(|| {
-                not_found("Include paths from environment variables must not be relative as no config file path exists as root")
-            })?
+        let target_config_path = target_config_path.ok_or_raise(|| {
+            not_found(
+                "Include paths from environment variables must not be relative as no config file path exists as root",
+            )
+        })?;
+        let real_config_path = if cfg!(unix) {
+            match target_config_path.canonicalize() {
+                Err(err) if err.kind() == ErrorKind::NotFound => gix_path::realpath(target_config_path),
+                path => path.or_error(),
+            }
+        } else {
+            gix_path::realpath(target_config_path)
+        }
+        .or_raise(|| message("Could not resolve the including configuration file to its real path"))?;
+        let parent_dir = real_config_path
             .parent()
-            .expect("config path can never be /");
-        let mut joined_path = gix_path::to_unix_separators_on_windows(gix_path::into_bstr(parent_dir)?).into_owned();
-        joined_path.push(b'/');
-        joined_path.extend_from_slice(relative_pattern_path);
-        pattern_path = joined_path;
-    }
-
-    // NOTE: this special handling of leading backslash is needed to do it like git does
-    if pattern_path.iter().next() != Some(&(std::path::MAIN_SEPARATOR as u8))
+            .ok_or_raise(|| validation("The including configuration path must have a parent directory"))?;
+        literal_prefix = gix_path::to_unix_separators_on_windows(gix_path::into_bstr(parent_dir)?).into_owned();
+        if !literal_prefix.ends_with(b"/") {
+            literal_prefix.push(b'/');
+        }
+        pattern_path = relative_pattern_path.into();
+    } else if pattern_path.iter().next() != Some(&(std::path::MAIN_SEPARATOR as u8))
         && !gix_path::from_bstr(pattern_path.clone())?.is_absolute()
     {
+        // A leading backslash anchors a pattern on Windows.
         pattern_path.insert_str(0, "**/");
     }
-    if pattern_path.ends_with(b"/") {
+    if match_descendants {
         pattern_path.push_str("**");
     }
 
     let match_mode = gix_glob::wildmatch::Mode::NO_MATCH_SLASH_LITERAL | wildmatch_mode;
-    if gix_glob::wildmatch(pattern_path.as_bstr(), expanded_git_dir.as_ref(), match_mode) {
-        return Ok(true);
+    let matches = |path: &BStr| {
+        let (prefix, path) = path.split_at_checked(literal_prefix.len())?;
+        let prefix_matches = if match_mode.contains(gix_glob::wildmatch::Mode::IGNORE_CASE) {
+            prefix.eq_ignore_ascii_case(&literal_prefix)
+        } else {
+            prefix == literal_prefix.as_slice()
+        };
+        prefix_matches.then(|| gix_glob::wildmatch(pattern_path.as_bstr(), path.as_bstr(), match_mode))
+    };
+    match matches(expanded_git_dir.as_ref()) {
+        Some(false) => {}
+        result => return Ok(result.unwrap_or(false)),
     }
 
     let git_dir_spelling = gix_path::into_bstr(git_dir)?;
@@ -477,11 +500,7 @@ fn gitdir_matches(
             gix_path::into_bstr(cwd.join(git_dir))?
         },
     );
-    Ok(gix_glob::wildmatch(
-        pattern_path.as_bstr(),
-        absolute_git_dir.as_ref(),
-        match_mode,
-    ))
+    Ok(matches(absolute_git_dir.as_ref()).unwrap_or(false))
 }
 
 fn check_interpolation_result(disable: bool, res: Result<impl Into<PathBuf>>) -> Result<Option<PathBuf>> {

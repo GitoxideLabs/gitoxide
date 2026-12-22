@@ -24,7 +24,7 @@ pub fn submodule_git_dir(git_dir: &Path) -> bool {
 ///
 /// Returns the `Kind` of git directory that was passed, possibly alongside the supporting private worktree git dir.
 ///
-/// Note that `.git` files are followed to a valid git directory, which then requires…
+/// Note that `.git` files are followed to a resolved Git directory, which then requires…
 ///
 ///   * …a valid head
 ///   * …an objects directory
@@ -63,7 +63,13 @@ pub(crate) fn git_with_metadata(
 
     let dot_git = if git_dir_metadata.is_file() {
         let private_git_dir = crate::path::from_gitdir_file(git_dir)?;
-        Cow::Owned(private_git_dir)
+        let resolved = if cfg!(unix) {
+            private_git_dir.canonicalize().or_error()
+        } else {
+            gix_path::realpath_strict(&private_git_dir, cwd, gix_path::realpath::MAX_SYMLINKS)
+        }
+        .or_raise(|| message!("Could not resolve the Git directory at {}", private_git_dir.display()))?;
+        Cow::Owned(resolved)
     } else {
         Cow::Borrowed(git_dir)
     };
