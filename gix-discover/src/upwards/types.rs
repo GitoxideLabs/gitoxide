@@ -1,4 +1,8 @@
-use std::{env, ffi::OsStr, path::PathBuf};
+use std::{
+    env,
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 
 /// A repository-discovery outcome that callers may handle separately from operational failures.
 /// Missing repositories and search limits are classified as [`gix_error::Class::NotFound`].
@@ -15,7 +19,7 @@ pub enum Error {
     NoGitRepositoryWithinCeiling {
         /// The normalized starting path.
         path: PathBuf,
-        /// The number of parent directories reached when the ceiling stopped discovery.
+        /// The number of parent steps from the starting path to the unsearched ceiling directory.
         ceiling_height: usize,
     },
     /// No repository was found on the starting filesystem.
@@ -180,10 +184,8 @@ impl Options<'_> {
     }
 }
 
-/// Parse a byte-string of `:`-separated paths into `Vec<PathBuf>`.
-/// On Windows, paths are separated by `;`.
-/// Non-absolute paths are discarded.
-/// To match git, all paths are normalized, until an empty path is encountered.
+/// Parse absolute paths from `ceiling_dirs`, separated by `:` on Unix and `;` on Windows.
+/// Until the first empty entry, resolve each path as Git does and discard it if resolution fails.
 pub(crate) fn parse_ceiling_dirs(ceiling_dirs: &OsStr) -> Vec<PathBuf> {
     let mut should_normalize = true;
     let mut out = Vec::new();
@@ -198,11 +200,12 @@ pub(crate) fn parse_ceiling_dirs(ceiling_dirs: &OsStr) -> Vec<PathBuf> {
             continue;
         }
 
-        let mut dir = ceiling_dir;
-        if should_normalize && let Ok(normalized) = gix_path::realpath(&dir) {
-            dir = normalized;
+        if !should_normalize {
+            out.push(ceiling_dir);
+        } else if let Ok(dir) = gix_path::realpath_strict(&ceiling_dir, Path::new(""), gix_path::realpath::MAX_SYMLINKS)
+        {
+            out.push(dir);
         }
-        out.push(dir);
     }
     out
 }
@@ -226,14 +229,15 @@ mod tests {
 
         // Parse & build ceiling dirs string
         let symlink_str = symlink_path.to_str().expect("symlink path is valid utf8");
-        let ceiling_dir_string = format!("{symlink_str}:relative::{symlink_str}");
+        let ceiling_dir_string =
+            format!("{symlink_str}:relative:{symlink_str}/missing/..:{symlink_str}/missing::{symlink_str}");
         let ceiling_dirs = parse_ceiling_dirs(OsStr::new(ceiling_dir_string.as_str()));
 
-        assert_eq!(ceiling_dirs.len(), 2, "Relative path is discarded");
-        assert_eq!(ceiling_dirs[0], symlink_path.canonicalize()?, "Symlinks are resolved");
+        let resolved = symlink_path.canonicalize()?;
         assert_eq!(
-            ceiling_dirs[1], symlink_path,
-            "Symlink are not resolved after empty item"
+            ceiling_dirs,
+            [resolved.clone(), resolved.join("missing"), symlink_path],
+            "discard relative paths and missing parents, allow a missing leaf, and stop resolving after an empty entry"
         );
 
         dir.close()?;

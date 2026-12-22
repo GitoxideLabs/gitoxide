@@ -333,7 +333,7 @@ pub(crate) mod function {
 
         let mut height = 0;
         'outer: loop {
-            if max_height.is_some_and(|max| height > max) {
+            if max_height.is_some_and(|max| height >= max) {
                 bail!(Error::NoGitRepositoryWithinCeiling {
                     path: search.logical,
                     ceiling_height: height,

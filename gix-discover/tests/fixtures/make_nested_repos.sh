@@ -6,3 +6,9 @@ set -eu -o pipefail
 git init -q .
 git init -q inner
 mkdir -p inner/some/very/deeply/nested/subdir
+
+# Git stops before probing the ceiling directory itself.
+ceiling=$(git -C inner rev-parse --show-toplevel)
+status=0
+GIT_CEILING_DIRECTORIES="$ceiling" git -C inner/some rev-parse --show-toplevel >/dev/null 2>&1 || status=$?
+echo "$status" >ceiling-at-inner.exit
