@@ -73,6 +73,7 @@ pub struct PrepareFetch {
     /// The clone source, retaining the spelling used for URL rewrites and config.
     #[cfg_attr(not(feature = "blocking-network-client"), allow(dead_code))]
     url: Location,
+    pool: Option<gix_parallel::ThreadPool>,
     /// How to handle shallow clones
     #[cfg_attr(not(feature = "blocking-network-client"), allow(dead_code))]
     shallow: remote::fetch::Shallow,
@@ -228,6 +229,7 @@ impl PrepareFetch {
             configure_remote: None,
             #[cfg(any(feature = "async-network-client", feature = "blocking-network-client"))]
             configure_connection: None,
+            pool: None,
             shallow: remote::fetch::Shallow::NoChange,
             ref_name: None,
             revision: None,
