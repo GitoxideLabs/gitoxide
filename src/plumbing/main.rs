@@ -87,7 +87,10 @@ pub fn main() -> Result<()> {
                     .discover_with_environment_overrides(&repository),
                 None => gix::ThreadSafeRepository::discover_with_environment_overrides_opts(
                     &repository,
-                    Default::default(),
+                    gix::discover::upwards::Options {
+                        match_ceiling_dir_or_error: false,
+                        ..Default::default()
+                    },
                     |options, _| configure_open_options(options),
                 )
                 .map(Into::into),
