@@ -25,6 +25,10 @@ use crate::transport::client::blocking_io::{ExtendedBufRead, HandleProgress, Tra
 /// read any remaining bytes and the final flush packet, while `Ok(false)` skips draining. Leaving unread
 /// data in the stream can prevent `transport` from performing more operations or ending the interaction cleanly.
 ///
+/// `validate` runs before publishing shallow changes, including when negotiation skips the pack.
+/// It receives the proposed sorted shallow boundary. Return an error to abort or `Ok(false)`
+/// to leave the shallow file untouched for a dry run.
+///
 /// The `Context` and `Options` further define parts of this `fetch` operation.
 ///
 /// As opposed to a full `git fetch`, this operation does *not*…
@@ -46,6 +50,7 @@ pub async fn fetch<P, T>(
         &mut dyn DynNestedProgress,
         &(dyn Fn() -> bool + Sync),
     ) -> Result<bool>,
+    validate: impl FnOnce(&[gix_hash::ObjectId]) -> Result<bool>,
     mut progress: P,
     should_interrupt: &(dyn Fn() -> bool + Sync),
     Context {
@@ -112,11 +117,15 @@ where
         .or_raise(|| message("Failed to prepare fetch negotiation"))?;
     let mut previous_response = None::<crate::fetch::Response>;
     match &action {
-        negotiate::Action::NoChange | negotiate::Action::SkipToRefUpdate => Ok(None),
+        negotiate::Action::NoChange | negotiate::Action::SkipToRefUpdate => {
+            validate(&gix_shallow::apply(shallow_commits, &[]))?;
+            Ok(None)
+        }
         negotiate::Action::MustNegotiate {
             remote_ref_target_known,
         } => {
             if !negotiate.add_wants(&mut arguments, remote_ref_target_known) {
+                validate(&gix_shallow::apply(shallow_commits, &[]))?;
                 return Ok(None);
             }
             let mut rounds = Vec::new();
@@ -225,10 +234,15 @@ where
             }
             drop(reader);
 
-            if let Some(shallow_lock) = shallow_lock
+            let boundary = gix_shallow::apply(
+                shallow_commits,
+                if shallow_lock.is_some() { shallow_updates } else { &[] },
+            );
+            if validate(&boundary)?
+                && let Some(shallow_lock) = shallow_lock
                 && !shallow_updates.is_empty()
             {
-                gix_shallow::write(shallow_lock, shallow_commits, shallow_updates).or_raise(|| {
+                gix_shallow::write(shallow_lock, &boundary).or_raise(|| {
                     message("Could not write 'shallow' file to incorporate remote updates after fetching")
                 })?;
             }

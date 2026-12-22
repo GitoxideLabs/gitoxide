@@ -232,6 +232,7 @@ where
                 };
                 Ok(may_read_to_end)
             },
+            |_| Ok(matches!(self.dry_run, fetch::DryRun::No)),
             progress,
             should_interrupt,
             context,
