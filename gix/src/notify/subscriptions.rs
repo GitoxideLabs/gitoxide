@@ -13,12 +13,10 @@ impl RepositoryMonitor {
     ///   [`crate::Repository::common_dir()`] to select the main worktree. The filter applies only
     ///   when `all_worktrees` is enabled and never filters the primary.
     /// - `additional_paths` replaces [`Options::additional_paths`](super::Options::additional_paths).
-    ///   Each [`InvalidationPath`] pairs a file or directory to watch with the [`Changes`] to merge
-    ///   into [`Outcome::changes`](super::Outcome::changes) when that dependency changes. A bare
-    ///   path would tell the monitor what to watch, but not which cached information to invalidate.
-    ///   For example, an application settings file can set [`Changes::configuration`] so the caller
-    ///   knows to reload cached configuration when the file changes. Pass an empty vector to stop
-    ///   watching application dependencies.
+    ///   Each [`InvalidationPath`] supplies an ID for [`Outcome::additional_invalidations`](super::Outcome::additional_invalidations).
+    ///   Use `Changes::default()` to signal the application alone, or request Git invalidations
+    ///   to merge into [`Outcome::changes`](super::Outcome::changes) as well. Pass an empty vector
+    ///   to stop watching application dependencies.
     ///
     /// To change only one of these settings, clone the other from [`options()`](Self::options).
     /// For example, to clear application dependencies without changing the worktree filter:
@@ -38,7 +36,7 @@ impl RepositoryMonitor {
     /// The next [`service()`](Self::service) installs the changed watches without restarting
     /// unaffected checkout streams. Removed checkouts publish [`super::WorktreeChange::Removed`];
     /// newly selected checkouts publish `Added`. When application dependencies change, the monitor
-    /// merges the invalidations from both the old and new lists, so removing a dependency cannot
+    /// reports IDs and merges Git invalidations from both lists, so removing a dependency cannot
     /// silently drop a pending invalidation. Registration failures are reported in the outcome and
     /// retried with the new subscriptions retained.
     /// Equal resolved subscriptions are a no-op. Scheduling and coverage policies require a new monitor.
@@ -63,6 +61,7 @@ impl RepositoryMonitor {
         if dependencies_changed {
             let mut changes = Changes::default();
             for path in self.options.additional_paths.iter().chain(&additional_paths) {
+                self.pending_metadata.additional.insert(path.id);
                 changes.merge_with_options(path.changes.clone(), &self.options);
             }
             self.pending_metadata.add(changes, now, &self.options, true);

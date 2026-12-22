@@ -753,6 +753,7 @@ fn submodule_monitors_do_not_inherit_root_checkout_selection_or_application_depe
         all_worktrees: true,
         worktree_filter: Some(Vec::new()),
         additional_paths: vec![crate::notify::InvalidationPath {
+            id: crate::notify::InvalidationId(1),
             path: fixture.join("application-state"),
             changes: Changes {
                 references: true,

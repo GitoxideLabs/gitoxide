@@ -42,6 +42,7 @@ async fn processing_uses_the_service_worker_and_retains_simultaneous_changes_and
                     .update_subscriptions(
                         None,
                         vec![InvalidationPath {
+                            id: InvalidationId(1),
                             path: monitor.layout().git_dir.join("application-state"),
                             changes: Changes {
                                 operations: true,

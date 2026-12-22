@@ -26,7 +26,9 @@
 //!
 //! - [`primary`](crate::notify::Outcome::primary) reports when the primary Git directory disappears,
 //!   returns, or changes location. It describes a transition, not the current state.
-//! - [`changes`](crate::notify::Outcome::changes) identifies the cached data that may need refreshing.
+//! - [`changes`](crate::notify::Outcome::changes) identifies Git data that may need refreshing.
+//! - [`additional_invalidations`](crate::notify::Outcome::additional_invalidations) identifies application
+//!   dependencies that may have changed, even when there are no Git changes.
 //! - [`errors`](crate::notify::Outcome::errors) lists failures encountered during the same call.
 //!   A failure does not discard changes.
 //! - [`coverage`](crate::notify::Outcome::coverage) describes the state of the watches. It can change
@@ -67,7 +69,9 @@
 //! broaden the invalidation to the entire checkout.
 //!
 //! [`Options::additional_paths`](crate::notify::Options::additional_paths) extends monitoring to
-//! application files and specifies which caches their changes invalidate.
+//! application files. Give each [dependency](crate::notify::InvalidationPath) a caller-chosen
+//! [ID](crate::notify::InvalidationId) and use [`Changes::default()`](crate::notify::Changes) to
+//! receive its ID without requesting a Git refresh.
 //!
 //! In repositories that use reftable, the monitor reports possible reference changes without reading
 //! reference values. When evaluating ignore rules, the monitor shares `gix`'s limitations with
@@ -164,7 +168,7 @@ scheduling refresh retries separately from watch repairs."
 )]
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -219,8 +223,9 @@ pub struct Dependency {
     pub kind: DependencyKind,
 }
 
-impl From<Dependency> for InvalidationPath {
-    fn from(dependency: Dependency) -> Self {
+impl InvalidationPath {
+    /// Watch `dependency` under `id` and invalidate the Git data described by its kind.
+    pub fn from_dependency(id: InvalidationId, dependency: Dependency) -> Self {
         let mut changes = Changes::default();
         match dependency.kind {
             DependencyKind::Configuration => changes.configuration = true,
@@ -228,6 +233,7 @@ impl From<Dependency> for InvalidationPath {
             DependencyKind::Attributes => changes.attributes = true,
         }
         Self {
+            id,
             path: dependency.path,
             changes,
         }
@@ -278,9 +284,17 @@ pub enum WorktreeCoverage {
     All,
 }
 
+/// An application-defined key for one or more [watched paths](InvalidationPath).
+///
+/// Reuse a key for paths that invalidate the same cache. No value is reserved.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct InvalidationId(pub u64);
+
 /// An application filesystem dependency and the caches to invalidate when it changes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InvalidationPath {
+    /// Report this key in [`Outcome::additional_invalidations`], independently of [`Self::changes`].
+    pub id: InvalidationId,
     /// A file or directory in native filesystem spelling, including paths outside the repository.
     ///
     /// Nonempty absolute or relative paths are accepted without prior normalization or
@@ -295,9 +309,9 @@ pub struct InvalidationPath {
     pub path: PathBuf,
     /// Invalidations merged into [`Outcome::changes`], using the selected checkout's relative paths.
     ///
-    /// Normal metadata debounce and `metadata = false` suppression apply. These invalidations
-    /// are also published on startup, rescan and coverage loss, even without checkout coverage.
-    /// Additional paths belong to the primary monitor, not its other linked-worktree outcomes.
+    /// Use `Changes::default()` to report only the ID. This does not suppress ordinary Git
+    /// classification of the same event. Disabling [`Options::metadata`] suppresses Git metadata
+    /// flags, not IDs. Scopes apply to the primary checkout, not other linked worktrees.
     pub changes: Changes,
 }
 
@@ -313,8 +327,8 @@ pub struct Options {
     pub watch_pool: Option<plumbing::WatchPool>,
     /// Publish repository metadata invalidations, including the index when worktree coverage is enabled.
     ///
-    /// Defaults to `true`. If disabled, outcomes contain only worktree scopes, even after errors or
-    /// coverage loss. Ignore-aware worktree coverage still watches configuration (including
+    /// Defaults to `true`. If disabled, only worktree scopes and application IDs are published,
+    /// even after errors or coverage loss. Ignore-aware worktree coverage still watches configuration (including
     /// `HEAD` for branch-conditioned includes), ignore, index and layout dependencies internally,
     /// without enumerating refs or linked worktrees.
     pub metadata: bool,
@@ -394,7 +408,7 @@ pub struct Options {
     /// This also applies to submodule watches. It does not schedule status refreshes
     /// or periodic wakeups for asynchronous callers.
     pub poll_interval: Duration,
-    /// Wait this long after a metadata event before publishing its invalidation.
+    /// Wait this long after a metadata or application event before publishing its invalidation.
     pub metadata_debounce: Duration,
     /// Publish a continuous metadata burst within this duration of its first observed event.
     pub max_latency: Duration,
@@ -585,7 +599,8 @@ impl Changes {
 
 /// Inspect and combine invalidations for one checkout.
 impl Changes {
-    /// Return whether no cached information was invalidated.
+    /// Return whether no Git data was invalidated for this checkout. Use [`Outcome::has_invalidations()`]
+    /// to include application dependencies and other checkouts.
     pub fn is_empty(&self) -> bool {
         !self.references
             && !self.index
@@ -666,14 +681,6 @@ impl Options {
 
 // Invalidate an entire watch domain when individual changes are unknown.
 impl Changes {
-    fn metadata_all_for(options: &Options) -> Self {
-        let mut changes = Self::metadata_all();
-        for path in &options.additional_paths {
-            changes.merge_with_options(path.changes.clone(), options);
-        }
-        changes
-    }
-
     fn metadata_all() -> Self {
         Self {
             references: true,
@@ -787,8 +794,15 @@ After rediscovery, use [`RepositoryMonitor::worktree_status()`] with the reopene
 and [`refresh()`](crate::status::WorktreeStatusHandle::refresh) the new handle for a fresh baseline."
     )]
     pub primary: Option<PrimaryChange>,
-    /// Cached information to refresh.
+    /// Git data to refresh. Can be empty even when [`Self::additional_invalidations`] is not.
     pub changes: Changes,
+    /// IDs of [application dependencies](Options::additional_paths) to refresh, sorted and deduplicated.
+    ///
+    /// Matching events share the metadata debounce and maximum latency with [`Self::changes`].
+    /// Startup, a rescan, or recovery from metadata coverage loss invalidates every subscribed ID
+    /// without waiting for debounce.
+    /// Changing the dependencies invalidates both old and new IDs, including removed ones.
+    pub additional_invalidations: Vec<InvalidationId>,
     /// Changes in other checkouts when [`Options::all_worktrees`] is enabled.
     ///
     /// Paths within each entry are relative to that entry's `worktree`, not the selected checkout.
@@ -805,18 +819,36 @@ and [`refresh()`](crate::status::WorktreeStatusHandle::refresh) the new handle f
     pub statistics: Statistics,
 }
 
+impl Outcome {
+    /// Return whether any checkout changed or any Git data or application dependency was invalidated.
+    /// Check [`Self::errors`] and [`Self::coverage`] separately, even when this returns `false`.
+    pub fn has_invalidations(&self) -> bool {
+        self.primary.is_some()
+            || !self.changes.is_empty()
+            || !self.additional_invalidations.is_empty()
+            || !self.other_worktrees.is_empty()
+    }
+}
+
 #[derive(Default)]
 struct Pending {
     changes: Changes,
+    additional: BTreeSet<InvalidationId>,
     first: Option<Instant>,
     deadline: Option<Instant>,
 }
 
 impl Pending {
-    fn add(&mut self, changes: Changes, now: Instant, options: &Options, immediate: bool) {
-        if changes.is_empty() {
-            return;
+    fn invalidate_all(&mut self, now: Instant, options: &Options) {
+        let mut changes = Changes::metadata_all();
+        for path in &options.additional_paths {
+            self.additional.insert(path.id);
+            changes.merge_with_options(path.changes.clone(), options);
         }
+        self.add(changes, now, options, true);
+    }
+
+    fn add(&mut self, changes: Changes, now: Instant, options: &Options, immediate: bool) {
         self.changes.merge_with_options(changes, options);
         let first = *self.first.get_or_insert(now);
         let deadline = if immediate {
@@ -831,11 +863,11 @@ impl Pending {
         );
     }
 
-    fn take_due(&mut self, now: Instant) -> Changes {
+    fn take_due(&mut self, now: Instant) -> Self {
         if self.deadline.is_some_and(|deadline| deadline <= now) {
-            return std::mem::take(self).changes;
+            return std::mem::take(self);
         }
-        Changes::default()
+        Self::default()
     }
 }
 
@@ -1042,7 +1074,7 @@ impl Repository {
     ///
     /// Includes external paths and missing candidates before [`Layout::dependencies`] restricts
     /// native watches to the monitor's coverage. This does not start watches. To observe additional
-    /// sources, select the desired dependencies, convert them with [`InvalidationPath::from`]
+    /// sources, select the desired dependencies, assign IDs with [`InvalidationPath::from_dependency()`]
     /// and pass them in [`Options::additional_paths`]. Recompute from a freshly opened repository
     /// after configuration or branch changes and use [`RepositoryMonitor::update_subscriptions()`].
     pub fn notification_dependencies(&self) -> Result<Vec<Dependency>> {
@@ -1544,7 +1576,7 @@ impl RepositoryMonitor {
     /// switching to a different primary checkout requires a new monitor. See [`Outcome::primary`].
     /// Other repository handles are derived only during maintenance and are never retained.
     /// Worktree-only [`WorktreeCoverage::All`] does not call it. With metadata disabled, only
-    /// worktree scopes are published; errors are still returned. Both domains disabled is a no-op
+    /// worktree scopes and application IDs are published. Both domains disabled is a no-op
     /// unless additional paths are configured.
     pub fn service(&mut self, now: Instant, mut opener: impl FnMut() -> Result<Repository>) -> Outcome {
         let mut out = Outcome::default();
@@ -1612,7 +1644,7 @@ impl RepositoryMonitor {
                 }
             }
         }
-        out.changes = self.take_changes(now);
+        (out.changes, out.additional_invalidations) = self.take_invalidations(now);
         out.other_worktrees.append(&mut self.retired_worktrees);
         for other in self.other_worktrees.values_mut() {
             other.started = true;
@@ -1636,7 +1668,7 @@ impl RepositoryMonitor {
             out.coverage = self.retained_coverage(out.coverage);
         }
         self.pending_statistics.merge(std::mem::take(&mut out.statistics));
-        if !out.changes.is_empty() || !out.other_worktrees.is_empty() || !out.errors.is_empty() {
+        if out.has_invalidations() || !out.errors.is_empty() {
             out.statistics = std::mem::take(&mut self.pending_statistics);
         }
         #[cfg(feature = "async-notify")]
@@ -1687,9 +1719,10 @@ impl RepositoryMonitor {
     /// deciding how long to wait, typically after calling [`service()`](Self::service). `now` is
     /// subtracted from pending maintenance and publication deadlines; overdue deadlines
     /// or queued native backlog yield `Some(Duration::ZERO)`.
-    /// Return `None` when monitoring is inactive or no wakeup is scheduled. This does not service the monitor.
+    /// Removing the last application path still schedules delivery of its ID. Once inactive with
+    /// no outstanding delivery, return `None`. This does not service the monitor.
     pub fn next_timeout(&self, now: Instant) -> Option<Duration> {
-        if !self.active() {
+        if !self.active() && self.pending_metadata.additional.is_empty() {
             return None;
         }
         if self.backlog {
@@ -1727,8 +1760,7 @@ impl RepositoryMonitor {
 impl RepositoryMonitor {
     fn maintenance_failed(&mut self, now: Instant) {
         if !self.maintenance_failed {
-            self.pending_metadata
-                .add(Changes::metadata_all_for(&self.options), now, &self.options, true);
+            self.pending_metadata.invalidate_all(now, &self.options);
             if self.worktree_enabled() {
                 self.pending_worktree.invalidate_all();
             }
@@ -1739,8 +1771,7 @@ impl RepositoryMonitor {
 
     fn maintenance_recovered(&mut self, now: Instant) {
         if std::mem::take(&mut self.maintenance_failed) {
-            self.pending_metadata
-                .add(Changes::metadata_all_for(&self.options), now, &self.options, true);
+            self.pending_metadata.invalidate_all(now, &self.options);
             if self.worktree_enabled() {
                 self.pending_worktree.invalidate_all();
             }
@@ -1759,8 +1790,7 @@ impl RepositoryMonitor {
             for other in self.other_worktrees.values_mut() {
                 other.coverage_lost(false, now);
             }
-            self.pending_metadata
-                .add(Changes::metadata_all_for(&self.options), now, &self.options, true);
+            self.pending_metadata.invalidate_all(now, &self.options);
             self.metadata_dirty = true;
             self.inventory_dirty = true;
             self.index_dirty = true;
@@ -1875,8 +1905,7 @@ impl RepositoryMonitor {
                 self.directory_inventory = None;
             }
             self.layout = layout;
-            self.pending_metadata
-                .add(Changes::metadata_all_for(&self.options), now, &self.options, true);
+            self.pending_metadata.invalidate_all(now, &self.options);
             if self.worktree_enabled() {
                 self.pending_worktree.invalidate_all();
             }
@@ -1941,8 +1970,7 @@ impl RepositoryMonitor {
                 let changed = self.replace_watches(false, watches, now, statistics)?;
                 self.metadata_dirty = false;
                 if changed {
-                    self.pending_metadata
-                        .add(Changes::metadata_all_for(&self.options), now, &self.options, true);
+                    self.pending_metadata.invalidate_all(now, &self.options);
                     if self.worktree_enabled() {
                         self.pending_worktree.invalidate_all();
                     }
@@ -2164,8 +2192,7 @@ impl RepositoryMonitor {
             let changed = self.replace_watches(false, watches, now, statistics)?;
             self.metadata_dirty = false;
             if changed {
-                self.pending_metadata
-                    .add(Changes::metadata_all_for(&self.options), now, &self.options, true);
+                self.pending_metadata.invalidate_all(now, &self.options);
                 self.maintenance = Some(now);
             }
         }
@@ -2206,6 +2233,7 @@ impl RepositoryMonitor {
         let may_remove = may_rename || event.kind == EventKind::Remove;
         let mut filter_error = None;
         let mut changes = Changes::default();
+        let mut matched_additional = false;
         for original in &event.paths {
             let path = if self.precompose_unicode {
                 gix_utils::str::precompose_path(original.as_path().into())
@@ -2389,6 +2417,8 @@ impl RepositoryMonitor {
                     if strip_prefix(path, &dependency.path, self.ignore_case).is_some()
                         || strip_prefix(&dependency.path, path, self.ignore_case).is_some()
                     {
+                        matched_additional = true;
+                        self.pending_metadata.additional.insert(dependency.id);
                         additional.merge_with_options(dependency.changes.clone(), &self.options);
                         if strip_prefix(&dependency.path, path, self.ignore_case).is_some()
                             && (event.path_kind != PathKind::File
@@ -2429,8 +2459,10 @@ impl RepositoryMonitor {
                     classify_metadata_scoped(path, &self.layout, self.ignore_case, MetadataScope::Primary)
                 } else if self.options.metadata {
                     classify_metadata(path, &self.layout, self.ignore_case)
-                } else {
+                } else if self.worktree_enabled() && self.ignore_aware() {
                     classify_dependencies(path, &self.layout, self.ignore_case)
+                } else {
+                    (Changes::default(), false)
                 };
                 let refresh = refresh
                     || additional.configuration
@@ -2451,7 +2483,7 @@ impl RepositoryMonitor {
         }
         if worktree {
             self.pending_worktree.add(changes, &self.options);
-        } else {
+        } else if matched_additional || !changes.is_empty() {
             if self.worktree_enabled() && (changes.configuration || changes.ignores || changes.attributes) {
                 changes.worktree = Some(Scope::All);
                 changes.index = true;

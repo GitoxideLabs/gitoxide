@@ -1132,6 +1132,7 @@ fn live_subscriptions_preserve_snapshots_pending_refresh_and_failed_updates() ->
     project.update_subscriptions(
         Some(vec![]),
         vec![gix::notify::InvalidationPath {
+            id: gix::notify::InvalidationId(1),
             path: root.join("application-state"),
             changes: Changes {
                 operations: true,
@@ -1154,6 +1155,7 @@ fn live_subscriptions_preserve_snapshots_pending_refresh_and_failed_updates() ->
             .update_subscriptions(
                 None,
                 vec![gix::notify::InvalidationPath {
+                    id: gix::notify::InvalidationId(2),
                     path: std::path::PathBuf::new(),
                     changes: Changes::default(),
                 }]

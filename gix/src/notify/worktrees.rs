@@ -7,8 +7,8 @@ use std::{
 use gix_error::{ErrorExt, ResultExt, message};
 
 use super::{
-    Changes, Event, EventKind, Layout, Options, RepositoryMonitor, Scope, Statistics, WorktreeChange, WorktreeChanges,
-    absolute_path, same_path, strip_prefix,
+    Changes, Event, EventKind, InvalidationId, Layout, Options, RepositoryMonitor, Scope, Statistics, WorktreeChange,
+    WorktreeChanges, absolute_path, same_path, strip_prefix,
 };
 use crate::{Error, Repository, Result, bstr::BStr};
 
@@ -118,7 +118,14 @@ impl RepositoryMonitor {
 // Collect index and worktree invalidations for one checkout.
 impl RepositoryMonitor {
     pub(super) fn take_changes(&mut self, now: Instant) -> Changes {
-        let mut changes = self.pending_metadata.take_due(now);
+        let (changes, ids) = self.take_invalidations(now);
+        debug_assert!(ids.is_empty(), "only the primary watches application dependencies");
+        changes
+    }
+
+    pub(super) fn take_invalidations(&mut self, now: Instant) -> (Changes, Vec<InvalidationId>) {
+        let pending = self.pending_metadata.take_due(now);
+        let mut changes = pending.changes;
         self.pending_worktree.merge_due(&mut changes, now, &self.options);
         if !self.options.metadata {
             changes = Changes {
@@ -129,7 +136,7 @@ impl RepositoryMonitor {
         if let Some(Scope::Paths(paths)) = &mut changes.worktree {
             paths.sort_by(|a, b| a.path.cmp(&b.path));
         }
-        changes
+        (changes, pending.additional.into_iter().collect())
     }
 
     pub(super) fn is_index_path(&self, path: &Path, may_rename: bool) -> bool {

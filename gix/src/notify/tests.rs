@@ -227,11 +227,11 @@ fn metadata_debounce_has_a_maximum_latency() {
     pending.add(references(), now + Duration::from_millis(90), &options, false);
     pending.add(references(), now + Duration::from_millis(180), &options, false);
     assert!(
-        pending.take_due(now + Duration::from_millis(249)).is_empty(),
+        pending.take_due(now + Duration::from_millis(249)).changes.is_empty(),
         "a continuing burst remains pending before its maximum age"
     );
     assert!(
-        pending.take_due(now + Duration::from_millis(250)).references,
+        pending.take_due(now + Duration::from_millis(250)).changes.references,
         "continuous events cannot postpone publication indefinitely"
     );
 }
@@ -544,28 +544,101 @@ fn additional_paths_keep_component_boundaries_debounce_and_loss_invalidations() 
         let mut monitor = monitor();
         monitor.options.worktree_coverage = None;
         monitor.options.additional_paths = vec![InvalidationPath {
+            id: InvalidationId(1),
             path: "/external/state.lock".into(),
             changes: expected.clone(),
         }];
         monitor.ignore_case = ignore_case;
         monitor.observe(&event(path, EventKind::Modify, PathKind::File), false, now);
+        let (changes, ids) = monitor.take_invalidations(now);
         assert!(
-            monitor.take_changes(now).is_empty(),
+            changes.is_empty() && ids.is_empty(),
             "custom metadata respects debounce"
         );
+        let (changes, ids) = monitor.take_invalidations(now + monitor.options.metadata_debounce);
+        assert_eq!(ids, if matched { vec![InvalidationId(1)] } else { vec![] }, "{path}");
         assert_eq!(
-            monitor.take_changes(now + monitor.options.metadata_debounce),
+            changes,
             if matched { expected.clone() } else { Changes::default() },
             "custom paths use native case rules and component boundaries: {path}"
         );
         monitor.coverage_lost(false, now);
-        let lost = monitor.take_changes(now);
+        let (lost, ids) = monitor.take_invalidations(now);
+        assert_eq!(
+            ids,
+            [InvalidationId(1)],
+            "loss invalidates every application dependency"
+        );
         assert!(lost.operations, "loss invalidates application operation state");
         assert_eq!(
             lost.worktree, expected.worktree,
             "loss retains custom scopes without built-in checkout coverage"
         );
     }
+}
+
+#[test]
+fn application_only_coverage_does_not_classify_git_dependencies() {
+    let mut monitor = monitor();
+    let now = Instant::now();
+    monitor.options.metadata = false;
+    monitor.options.worktree_coverage = None;
+    monitor.options.additional_paths = vec![InvalidationPath {
+        id: InvalidationId(1),
+        path: monitor.layout.git_dir.join("config"),
+        changes: Changes::default(),
+    }];
+    monitor.observe(&modified("/repo/.git/config"), false, now);
+    let (changes, ids) = monitor.take_invalidations(now + monitor.options.metadata_debounce);
+    assert_eq!(ids, [InvalidationId(1)]);
+    assert!(changes.is_empty(), "there is no ignore-aware checkout to refresh");
+}
+
+#[test]
+fn application_ids_share_metadata_deadlines_without_inventing_git_changes() {
+    let mut monitor = monitor();
+    let now = Instant::now();
+    let dependency = |id, path: &str| InvalidationPath {
+        id: InvalidationId(id),
+        path: path.into(),
+        changes: Changes::default(),
+    };
+    monitor.options.additional_paths = vec![
+        dependency(9, "/external"),
+        dependency(2, "/external/state.lock"),
+        dependency(9, "/external/state.lock"),
+        dependency(4, "/repo/.git/refs/heads/main"),
+    ];
+    let debounce = monitor.options.metadata_debounce;
+    let last = now + debounce / 2;
+    for at in [now, last] {
+        monitor.observe(&modified("/external/state.lock"), false, at);
+    }
+    monitor.observe(&modified("/unrelated"), false, now + debounce);
+    let service =
+        |monitor: &mut RepositoryMonitor, at| monitor.service(at, || panic!("file edits need no maintenance"));
+    let early = service(&mut monitor, now + debounce);
+    assert!(
+        early.additional_invalidations.is_empty(),
+        "a repeated ID extends debounce"
+    );
+    let due = service(&mut monitor, last + debounce);
+    assert_eq!(due.additional_invalidations, [InvalidationId(2), InvalidationId(9)]);
+    assert!(due.changes.is_empty(), "an ID alone does not invalidate Git data");
+    assert!(
+        service(&mut monitor, last + debounce)
+            .additional_invalidations
+            .is_empty()
+    );
+
+    let next = last + debounce;
+    monitor.observe(&modified("/repo/.git/refs/heads/main"), false, next);
+    let git = service(&mut monitor, next + debounce);
+    assert_eq!(git.additional_invalidations, [InvalidationId(4)]);
+    assert!(
+        git.changes.references,
+        "the same path still receives ordinary Git classification"
+    );
 }
 
 fn modified(path: impl Into<PathBuf>) -> Event {
@@ -608,7 +681,7 @@ fn immediate_metadata_does_not_get_delayed_by_a_later_event() {
         false,
     );
     assert!(
-        pending.take_due(now).configuration,
+        pending.take_due(now).changes.configuration,
         "a coverage loss is delivered immediately even alongside debounced refs"
     );
 }
@@ -1381,7 +1454,7 @@ fn pathless_events_and_lost_coverage_invalidate_conservatively() {
     let mut monitor = monitor();
     monitor.coverage_lost(false, now);
     assert!(
-        monitor.pending_metadata.take_due(now).configuration,
+        monitor.pending_metadata.take_due(now).changes.configuration,
         "metadata loss invalidates all semantic metadata"
     );
     assert_eq!(
@@ -3709,6 +3782,7 @@ fn existing_application_files_keep_their_native_path() -> TestResult {
         "the normalized file remains accessible to inventory"
     );
     let watches = inventory::additional_watches(&[InvalidationPath {
+        id: InvalidationId(1),
         path: normalized,
         changes: Changes {
             layout: true,

@@ -16462,6 +16462,7 @@ added
                 all_worktrees,
                 worktree_filter: Some(Vec::new()),
                 additional_paths: vec![gix::notify::InvalidationPath {
+                    id: gix::notify::InvalidationId(1),
                     path: fixture.join("application-state"),
                     changes: gix::notify::Changes::index(),
                 }],

@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use gix::notify::{
-    Changes, CoverageStatus, DependencyKind, InvalidationPath, Layout, Options, Outcome, RepositoryMonitor, Scope,
-    WorktreeChange, WorktreeCoverage,
+    Changes, CoverageStatus, DependencyKind, InvalidationId, InvalidationPath, Layout, Options, Outcome,
+    RepositoryMonitor, Scope, WorktreeChange, WorktreeCoverage,
 };
 use gix_error::TestResult;
 
@@ -667,7 +667,8 @@ fn pattern_dependencies_respect_permissions_and_watch_boundaries() -> TestResult
             dependency.kind == DependencyKind::Attributes && dependency.path == outside.join("git/attributes")
         })
         .expect("callers can select external candidates even when the file is missing");
-    let additional = InvalidationPath::from(attributes);
+    let additional = InvalidationPath::from_dependency(InvalidationId(7), attributes);
+    assert_eq!(additional.id, InvalidationId(7));
     assert!(additional.changes.attributes && !additional.changes.ignores);
     let monitor = repo.monitor(Options::default())?;
     assert!(
@@ -2440,6 +2441,7 @@ mod all_worktrees {
             let mut monitor = repo.monitor(Options {
                 additional_paths: vec![
                     InvalidationPath {
+                        id: InvalidationId(1),
                         path: missing.clone(),
                         changes: Changes {
                             operations: true,
@@ -2447,6 +2449,7 @@ mod all_worktrees {
                         },
                     },
                     InvalidationPath {
+                        id: InvalidationId(2),
                         path: directory.clone(),
                         changes: Changes {
                             attributes: true,
@@ -2461,22 +2464,49 @@ mod all_worktrees {
             wait_for_quiet(&mut monitor, &repo, "additional-path startup", |_| true);
             std::fs::create_dir_all(missing.parent().expect("the missing file has parents"))?;
             wait_for_quiet(&mut monitor, &repo, "missing-parent discovery", |out| {
-                out.changes.operations
+                out.changes.operations && out.additional_invalidations.contains(&InvalidationId(1))
             });
             std::fs::write(&missing, b"application state")?;
             wait_for_quiet(&mut monitor, &repo, "additional lock-file creation", |out| {
-                out.changes.operations
+                out.changes.operations && out.additional_invalidations.contains(&InvalidationId(1))
             });
             let replacement = missing.with_extension("replacement");
             std::fs::write(&replacement, b"replacement state")?;
             std::fs::rename(&replacement, &missing)?;
             wait_for_quiet(&mut monitor, &repo, "atomic application-state replacement", |out| {
-                out.changes.operations
+                out.changes.operations && out.additional_invalidations.contains(&InvalidationId(1))
             });
             std::fs::write(directory.join("nested/event"), b"event")?;
             wait_for(&mut monitor, &repo, "external directory descendant", |out| {
-                out.changes.attributes
+                out.changes.attributes && out.additional_invalidations.contains(&InvalidationId(2))
             });
+            Ok(())
+        }
+
+        #[test]
+        fn application_only_write_reports_its_id_and_statistics_without_git_changes() -> TestResult {
+            let Some(fixture) = writable_fixture("files")? else {
+                return Ok(());
+            };
+            let repo = gix::open_opts(fixture.path().join("main"), crate::restricted())?;
+            let path = fixture.path().join("application-state.lock");
+            let mut monitor = repo.monitor(Options {
+                metadata: false,
+                worktree_coverage: None,
+                additional_paths: vec![InvalidationPath {
+                    id: InvalidationId(0),
+                    path: path.clone(),
+                    changes: Changes::default(),
+                }],
+                ..Options::default()
+            })?;
+            wait_for_quiet(&mut monitor, &repo, "application startup", |_| true);
+            std::fs::write(path, b"state")?;
+            let out = wait_for(&mut monitor, &repo, "ID-only write", |out| {
+                out.additional_invalidations == [InvalidationId(0)]
+            });
+            assert!(out.changes.is_empty(), "the write only invalidates application state");
+            assert!(out.statistics.received > 0, "the ID releases accumulated event counts");
             Ok(())
         }
 
@@ -2491,6 +2521,7 @@ mod all_worktrees {
                 metadata: false,
                 worktree_coverage: None,
                 additional_paths: vec![InvalidationPath {
+                    id: InvalidationId(1),
                     path: path.clone(),
                     changes: Changes {
                         operations: true,
@@ -2513,6 +2544,7 @@ mod all_worktrees {
                     "additional-path coverage succeeds: {:?}",
                     out.errors
                 );
+                assert_eq!(out.additional_invalidations, [InvalidationId(1)]);
                 assert_worktree_only(&out.changes);
                 assert_eq!(
                     out.changes.worktree,
@@ -2523,7 +2555,7 @@ mod all_worktrees {
             wait_for_quiet(&mut monitor, &repo, "additional-only startup", |_| true);
             std::fs::write(path, b"state")?;
             let out = wait_for(&mut monitor, &repo, "additional-only write", |out| {
-                out.changes.worktree.is_some()
+                out.changes.worktree.is_some() && out.additional_invalidations == [InvalidationId(1)]
             });
             assert_worktree_only(&out.changes);
             Ok(())
@@ -2627,6 +2659,7 @@ mod all_worktrees {
                 let out = service(monitor, repo);
                 observed |= done(&out);
                 if !out.changes.is_empty()
+                    || !out.additional_invalidations.is_empty()
                     || !out.other_worktrees.is_empty()
                     || out.statistics.received != 0
                     || out.statistics.rescans != 0
