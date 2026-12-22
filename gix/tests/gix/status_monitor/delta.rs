@@ -5,7 +5,7 @@ use gix::{
     status::{
         Item, WorktreeStatusHandle,
         index_worktree::Item as WorktreeItem,
-        monitor::{Change, ItemKey, Refresh},
+        monitor::{Change, ItemKey, Refresh, SnapshotId},
     },
 };
 use gix_error::TestResult;
@@ -311,15 +311,27 @@ fn stat_metadata_changes_report_exact_previous_and_current_items() -> TestResult
 fn clean_idle_refresh_has_no_delta() -> TestResult {
     let fixture = gix_testtools::scripted_fixture_read_only("make_status_monitor_index.sh")?;
     let root = fixture.as_path();
-    let (_project, mut monitor) = super::monitor(root)?;
-    refresh(&mut monitor, root)?;
+    let (project, mut monitor) = super::monitor(root)?;
+    let initial = refresh(&mut monitor, root)?;
+    let id: SnapshotId = initial.snapshot().id();
+    assert_eq!(initial.previous_id(), None, "the first snapshot has no predecessor");
+    assert_eq!(initial.snapshot().clone().id(), id, "clones share one publication");
+    let mut other = project.worktree_status(&open(root)?, Default::default())?;
+    let other = refresh(&mut other, root)?;
+    assert_ne!(other.snapshot().id(), id, "handles have independent identities");
     let previous = cached_items(&monitor);
 
     let update = refresh(&mut monitor, root)?;
+    assert_eq!(update.previous_id(), Some(id));
+    assert_eq!(update.snapshot().id(), id, "a cache hit reuses the snapshot");
     assert!(
         !update.changed() && !update.coverage().staged() && update.coverage().unstaged().is_none(),
         "an idle refresh has no coverage, changed flag, or delta"
     );
+    monitor.invalidate_changes(&Changes::index());
+    let verified = refresh(&mut monitor, root)?;
+    assert_eq!(verified.previous_id(), Some(id));
+    assert_eq!(verified.snapshot().id(), id, "verifying an unchanged index is a no-op");
     assert_delta_reconstructs(&previous, &update);
     Ok(())
 }
@@ -330,7 +342,7 @@ fn repeated_modified_classifications_keep_coverage_without_an_item_delta() -> Te
     let root = fixture.path();
     std::fs::write(root.join("tracked"), "change one\n")?;
     let (_project, mut monitor) = super::monitor(root)?;
-    refresh(&mut monitor, root)?;
+    let id = refresh(&mut monitor, root)?.snapshot().id();
     let previous = cached_items(&monitor);
 
     std::fs::write(root.join("tracked"), "change two\n")?;
@@ -338,7 +350,30 @@ fn repeated_modified_classifications_keep_coverage_without_an_item_delta() -> Te
         worktree: scope(&["tracked"]),
         ..Default::default()
     });
+    assert!(monitor.refresh(&open(root)?, || true).is_err());
+    assert_eq!(
+        monitor.snapshot().map(super::Snapshot::id),
+        Some(id),
+        "cancellation preserves the baseline"
+    );
+    let index_path = open(root)?.index_path().to_owned();
+    let index = std::fs::read(&index_path)?;
+    std::fs::write(&index_path, "broken index")?;
+    assert!(monitor.refresh(&open(root)?, || false).is_err());
+    assert_eq!(
+        monitor.snapshot().map(super::Snapshot::id),
+        Some(id),
+        "a failed refresh publishes nothing"
+    );
+    std::fs::write(&index_path, index)?;
+
     let update = refresh(&mut monitor, root)?;
+    assert_eq!(update.previous_id(), Some(id), "a retry follows the last success");
+    assert_ne!(
+        update.snapshot().id(),
+        id,
+        "rechecking modified contents advances identity"
+    );
     assert!(
         !update.changed(),
         "same-sized content edits can leave owned status items equal"

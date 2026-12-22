@@ -170,7 +170,9 @@ for an example that switches between these strategies without polling."
 
 use std::{
     collections::{BTreeMap, HashSet},
+    num::NonZeroUsize,
     ops::Bound,
+    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
@@ -271,6 +273,15 @@ impl Refresh {
         &self.snapshot
     }
 
+    /// The identity of the snapshot that [`Self::changes()`] and [`Self::coverage()`] advance from.
+    ///
+    /// `None` on the first successful refresh. On a cache hit this equals the current
+    /// [snapshot ID](Snapshot::id). If it differs from the ID a consumer last applied,
+    /// that consumer missed a refresh or switched handles and should rebuild from [`Self::snapshot()`].
+    pub fn previous_id(&self) -> Option<SnapshotId> {
+        self.previous.as_ref().map(Snapshot::id)
+    }
+
     /// What this refresh recomputed, including any widening of the worktree scope.
     ///
     /// Use this to invalidate or revalidate caller-owned caches even when [`Self::changes()`] is
@@ -334,6 +345,25 @@ impl RefreshCoverage {
     }
 }
 
+/// Opaque, process-local identity of one published status [snapshot](Snapshot).
+///
+/// IDs are unique across handles, even for the same checkout. Compare them for equality only;
+/// they are neither content hashes nor persistent repository identifiers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct SnapshotId(NonZeroUsize);
+
+impl SnapshotId {
+    fn next() -> Result<Self> {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        // Only uniqueness matters. Publication itself is guarded by the subscription.
+        NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .map(Self)
+            .ok_or_else(|| message("status snapshot IDs exhausted").raise())
+    }
+}
+
 /// The results of one successful status refresh, identified by checkout and baseline HEAD.
 ///
 /// Each `Ok` holds a [status item](Item), ordered by [`ItemKey`]. Each `Err` holds a shared
@@ -355,7 +385,13 @@ struct SnapshotData {
     scan_errors: usize,
     layout: OwnShared<Layout>,
     namespace: Option<gix_ref::Namespace>,
-    head: Head,
+    head: SnapshotHead,
+}
+
+#[derive(Clone, Debug)]
+struct SnapshotHead {
+    id: SnapshotId,
+    reference: Head,
 }
 
 /// Inspect the collected changes and any entry errors.
@@ -387,8 +423,16 @@ impl Snapshot {
     }
 }
 
-/// Identify the checkout and `HEAD` used to collect this snapshot.
+/// Identify the snapshot, its checkout and the `HEAD` used to collect it.
 impl Snapshot {
+    /// The identity of this publication. Clones and no-op refreshes keep the same ID.
+    ///
+    /// Rechecking status advances the ID even if [`Refresh::changes()`] is empty, for example
+    /// after editing an already modified file. Failed or interrupted refreshes publish no new ID.
+    pub fn id(&self) -> SnapshotId {
+        self.0.head.id
+    }
+
     /// Check whether `repo` still refers to the same checkout and `HEAD` as this snapshot.
     ///
     /// An application displaying cached status alongside the current branch name can use this check
@@ -403,7 +447,7 @@ impl Snapshot {
     pub fn matches_repository(&self, repo: &Repository) -> Result<bool> {
         Ok(self.0.namespace.as_ref() == repo.namespace()
             && self.0.layout.matches_repository(repo)?
-            && self.0.head == Head::read(repo)?)
+            && self.0.head.reference == Head::read(repo)?)
     }
 
     /// The absolute private Git directory identifying the checkout.
@@ -413,7 +457,7 @@ impl Snapshot {
 
     /// The commit used for this snapshot, or `None` for an unborn HEAD.
     pub fn head_id(&self) -> Option<gix_hash::ObjectId> {
-        self.0.head.commit_id()
+        self.0.head.reference.commit_id()
     }
 }
 
@@ -1011,10 +1055,10 @@ impl WorktreeStatusHandle {
             })
         };
         let head = match previous {
-            Some(base) if !self.pending.head && !staged => base.snapshot.0.head.clone(),
+            Some(base) if !self.pending.head && !staged => base.snapshot.0.head.reference.clone(),
             _ => {
                 let head = Head::read(repo)?;
-                staged |= previous.is_none_or(|base| base.snapshot.0.head != head);
+                staged |= previous.is_none_or(|base| base.snapshot.0.head.reference != head);
                 head
             }
         };
@@ -1178,15 +1222,28 @@ impl WorktreeStatusHandle {
         };
         next.sort_by(|a, b| ItemKey::from(a).cmp(&ItemKey::from(b)));
         check_interrupted(should_interrupt)?;
-        let mut items: Vec<_> = next.into_iter().map(Ok).collect();
-        items.extend(entry_errors.into_iter().map(Err));
-        let snapshot = Snapshot(OwnShared::new(SnapshotData {
-            items,
-            scan_errors,
-            layout: self.subscription.layout.clone(),
-            namespace: self.subscription.namespace.clone(),
-            head,
-        }));
+        let snapshot = if let Some(base) = &self.baseline
+            && !staged
+            && unstaged.is_none()
+            && next.iter().eq(base.snapshot.iter().flatten())
+        {
+            // Verifying an invalidation can leave both domains untouched. Still compare items:
+            // an index rewrite can update their embedded metadata without requiring a scan.
+            base.snapshot.clone()
+        } else {
+            let mut items: Vec<_> = next.into_iter().map(Ok).collect();
+            items.extend(entry_errors.into_iter().map(Err));
+            Snapshot(OwnShared::new(SnapshotData {
+                items,
+                scan_errors,
+                layout: self.subscription.layout.clone(),
+                namespace: self.subscription.namespace.clone(),
+                head: SnapshotHead {
+                    id: SnapshotId::next()?,
+                    reference: head,
+                },
+            }))
+        };
         let baseline = Baseline {
             snapshot: snapshot.clone(),
             unrewritten: unrewritten_snapshot,
