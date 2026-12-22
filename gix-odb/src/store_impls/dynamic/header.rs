@@ -19,35 +19,42 @@ where
 {
     /// Delta resolution failures include [metadata](gix_error::Error::metadata()) `object_id` and `base_id` (hex text).
     /// Recursion limits include `object_id` (hex text) and `max_depth` (unsigned).
-    pub(crate) fn try_header_inner<'b>(
+    pub(crate) fn try_header_inner<'b, const RETRY: bool>(
         &'b self,
         mut id: &'b gix_hash::oid,
         inflate: &mut gix_zlib::Inflate,
         snapshot: &mut load_index::Snapshot,
         recursion: Option<&DeltaBaseRecursion<'_>>,
+        mut retry: Option<&mut Option<load_index::IndexCursor>>,
     ) -> Result<Option<Header>> {
-        if let Some(r) = recursion {
-            if r.depth >= self.max_recursion_depth {
-                bail!(delta_base_recursion_limit_error(
-                    self.max_recursion_depth,
-                    r.original_id
-                ));
+        if !RETRY {
+            if let Some(r) = recursion {
+                if r.depth >= self.max_recursion_depth {
+                    bail!(delta_base_recursion_limit_error(
+                        self.max_recursion_depth,
+                        r.original_id
+                    ));
+                }
+            } else if !self.ignore_replacements
+                && let Ok(pos) = self
+                    .store
+                    .replacements
+                    .binary_search_by(|(map_this, _)| map_this.as_ref().cmp(id))
+            {
+                id = self.store.replacements[pos].1.as_ref();
             }
-        } else if !self.ignore_replacements
-            && let Ok(pos) = self
-                .store
-                .replacements
-                .binary_search_by(|(map_this, _)| map_this.as_ref().cmp(id))
-        {
-            id = self.store.replacements[pos].1.as_ref();
         }
 
-        let mut skip_loose = false;
         'outer: loop {
-            let check_loose = !std::mem::take(&mut skip_loose);
-            {
-                let marker = snapshot.marker;
-                'indices: for (mut idx, index) in snapshot.indices.iter_mut().enumerate() {
+            let mut cursor = if RETRY {
+                retry.as_deref_mut().and_then(Option::take)
+            } else {
+                None
+            };
+            let check_loose = cursor.is_none();
+            let marker = snapshot.marker;
+            load_index::scan_indices!(cursor, snapshot.indices, iter_mut,
+                'indices: for (mut idx, index) => {
                     if let Some(handle::index_lookup::Outcome {
                         object_index:
                             handle::IndexForObjectInPack {
@@ -109,8 +116,7 @@ where
                                     recursion,
                                     (marker, slot_id, pack_offset),
                                     err,
-                                )?
-                                else {
+                                )? else {
                                     continue 'outer;
                                 };
                                 idx = resolved_idx;
@@ -122,7 +128,7 @@ where
                         return Ok(Some(res));
                     }
                 }
-            }
+            );
 
             if check_loose {
                 for lodb in snapshot.index.loose_dbs.iter() {
@@ -134,9 +140,13 @@ where
 
             match self.store.load_one_index(self.index_ctx(snapshot.marker))? {
                 Some(new_snapshot) => {
-                    skip_loose = snapshot.has_same_catalog(&new_snapshot);
-                    *snapshot = new_snapshot;
+                    let mut cursor = snapshot.resume_after_miss(new_snapshot);
                     self.clear_cache();
+                    if RETRY && let Some(retry) = retry.as_deref_mut() {
+                        *retry = cursor;
+                    } else if cursor.is_some() {
+                        return self.try_header_inner::<true>(id, inflate, snapshot, recursion, Some(&mut cursor));
+                    }
                 }
                 None => return Ok(None),
             }
@@ -164,7 +174,7 @@ where
             .copied()
             .map_or_else(|| DeltaBaseRecursion::new(id), DeltaBaseRecursion::inc_depth);
         let hdr = self
-            .try_header_inner(&base_id, inflate, snapshot, Some(&base_recursion))
+            .try_header_inner::<false>(&base_id, inflate, snapshot, Some(&base_recursion), None)
             .or_raise(|| delta_base_lookup_error(&base_id, id))?
             .ok_or_raise(|| {
                 not_found("Could not resolve delta base object: delta base object is missing")
@@ -211,6 +221,6 @@ where
     fn try_header(&self, id: &oid) -> Result<Option<Header>> {
         let mut snapshot = self.snapshot.borrow_mut();
         let mut inflate = self.inflate.borrow_mut();
-        self.try_header_inner(id, &mut inflate, &mut snapshot, None)
+        self.try_header_inner::<false>(id, &mut inflate, &mut snapshot, None, None)
     }
 }
