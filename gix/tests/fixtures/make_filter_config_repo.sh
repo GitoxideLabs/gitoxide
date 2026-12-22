@@ -19,6 +19,7 @@ case "$1" in
         git --no-optional-locks status --porcelain -- file >git-status
         git --no-optional-locks status --porcelain -- same >git-status-same
         git diff -- file >git-diff
+        git blame --porcelain --contents same -- same >git-blame
         exit 0
         ;;
     safecrlf-merge)

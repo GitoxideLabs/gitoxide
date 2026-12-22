@@ -503,3 +503,41 @@ fn safecrlf_does_not_prevent_status_or_diff() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+#[cfg(feature = "blame")]
+fn blame_can_normalize_an_unsaved_crlf_buffer() -> TestResult {
+    use std::io::Read;
+
+    let fixture =
+        gix_testtools::scripted_fixture_read_only_with_args("make_filter_config_repo.sh", ["safecrlf-status"])?;
+    let repo = gix::open_opts(&fixture, crate::restricted())?;
+    let (mut pipe, index) = repo.filter_pipeline(None)?;
+    pipe.set_crlf_roundtrip_check(gix_filter::pipeline::CrlfRoundTripCheck::Skip);
+    let mut contents = Vec::new();
+    pipe.convert_to_git(b"original\r\n".as_slice(), Path::new("same"), &index)?
+        .read_to_end(&mut contents)?;
+    let blame = repo.blame_file(
+        "same".into(),
+        gix::blame::Start::Contents {
+            first_suspect: repo.head_id()?.detach(),
+            contents: contents.into(),
+        },
+        Default::default(),
+    )?;
+    let git_blame = std::fs::read(fixture.join("git-blame"))?;
+    let git_commit_id = git_blame
+        .split(|byte| *byte == b' ')
+        .next()
+        .expect("Git reports a commit");
+    assert_eq!(
+        blame
+            .entries
+            .first()
+            .expect("blame reports the buffer's line")
+            .commit_id,
+        gix::ObjectId::from_hex(git_commit_id)?,
+        "both blame the same commit for the normalized CRLF content"
+    );
+    Ok(())
+}

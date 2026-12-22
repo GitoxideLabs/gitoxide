@@ -75,6 +75,11 @@ impl<'repo> Pipeline<'repo> {
         self.repo
     }
 
+    /// Set the CRLF round-trip policy for subsequent conversions to Git form.
+    pub fn set_crlf_roundtrip_check(&mut self, check: gix_filter::pipeline::CrlfRoundTripCheck) {
+        self.inner.options_mut().crlf_roundtrip_check = check;
+    }
+
     /// Detach the repository and obtain the individual functional parts.
     pub fn into_parts(self) -> (gix_filter::Pipeline, gix_worktree::Stack) {
         (self.inner, self.cache)
