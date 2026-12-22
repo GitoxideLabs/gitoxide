@@ -43,6 +43,42 @@ fn open_permissions_is_isolated() {
 }
 
 #[test]
+fn environment_discovery_defaults_to_ignoring_unrelated_ceilings() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = gix_testtools::scripted_fixture_read_only("make_basic_repo.sh")?;
+    let ceiling = gix_testtools::tempfile::tempdir()?;
+    let _environment = gix_testtools::Env::new().set("GIT_CEILING_DIRECTORIES", ceiling.path().display().to_string());
+
+    for repo in [
+        gix::discover_with_environment_overrides(&fixture)?,
+        gix::open::Options::isolated().discover_with_environment_overrides(&fixture)?,
+    ] {
+        assert_eq!(
+            repo.workdir(),
+            Some(fixture.as_path()),
+            "an unrelated ceiling allows discovery"
+        );
+    }
+
+    let result = gix::discover_with_environment_overrides_opts(
+        &fixture,
+        gix::discover::upwards::Options {
+            match_ceiling_dir_or_error: true,
+            ..Default::default()
+        },
+        gix::open::Options::isolated(),
+    );
+    let err = result.expect_err("an explicit strict policy requires a matching environment ceiling");
+    assert!(
+        err.is_validation(),
+        "a nonmatching ceiling violates the explicit policy"
+    );
+    Ok(())
+}
+
+#[test]
 #[serial_test::serial]
 fn git_dir_environment_override_supplies_initial_trust() -> TestResult {
     use gix::sec::Trust;

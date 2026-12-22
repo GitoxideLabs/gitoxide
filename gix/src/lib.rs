@@ -301,7 +301,8 @@ pub fn discover_opts(
     discover::discover_with_open_options(directory.as_ref(), options, open_options, false)
 }
 
-/// Try to discover a git repository directly from the environment.
+/// Open the repository selected by `GIT_DIR`, or search upwards from `directory`.
+/// Like Git, ignore environment ceilings that are outside the ancestors of the starting directory.
 ///
 /// For details, see [`ThreadSafeRepository::discover_with_environment_overrides_opts()`].
 pub fn discover_with_environment_overrides(directory: impl AsRef<std::path::Path>) -> Result<Repository> {
