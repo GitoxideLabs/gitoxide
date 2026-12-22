@@ -16,6 +16,8 @@ case "$1" in
         # Keep the staged sizes and change the timestamps to force content comparison.
         printf 'modified\r\n' >file
         touch -t 200001010000 file same
+        git --no-optional-locks status --porcelain -- file >git-status
+        git --no-optional-locks status --porcelain -- same >git-status-same
         git diff -- file >git-diff
         exit 0
         ;;
