@@ -137,7 +137,7 @@ where
                 }
             }
 
-            for lodb in snapshot.loose_dbs.iter() {
+            for lodb in snapshot.index.loose_dbs.iter() {
                 // needed as it's the equivalent of a reborrow.
                 let lookup_result = lodb
                     .lookup_prefix(prefix, candidates.as_deref_mut())

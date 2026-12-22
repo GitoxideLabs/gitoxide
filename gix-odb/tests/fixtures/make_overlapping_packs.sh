@@ -50,3 +50,8 @@ for slot in 3 4 5 6 7 8; do
 done
 pack 0 "$in_9" "$in_9_and_front"
 rm "${source_pack[@]}" .git/blob-marks
+
+# Benchmark cold lookups through an alternate, including a hit in the primary loose store.
+git init -q --bare primary
+echo '../../.git/objects' >primary/objects/info/alternates
+echo loose | git --git-dir=primary hash-object -w --stdin >/dev/null

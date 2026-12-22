@@ -142,7 +142,9 @@ use store::types;
 ///
 /// - creating an instance does not scan the object directory unless
 ///   [`Slots::AsNeededByDiskState`][store::init::Slots::AsNeededByDiskState] is used.
-/// - multi-threaded lazy-loading of indices and packs
+/// - multi-threaded lazy-loading of indices and packs. A full object ID lookup searches loaded indices
+///   across all object directories, then checks loose objects before loading more indices. It skips
+///   repeated loose checks while loading indices from the same catalog.
 /// - per-thread pack and object caching avoiding cache trashing.
 /// - most-recently-used packs are always first for speedups if objects are stored in the same pack, typical for packs organized by
 ///   commit graph and object age.
