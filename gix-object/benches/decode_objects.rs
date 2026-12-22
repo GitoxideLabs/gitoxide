@@ -20,6 +20,29 @@ fn parse_commit(c: &mut Criterion) {
     });
 }
 
+fn parse_trailers(c: &mut Criterion) {
+    use gix_object::commit::message::BodyRef;
+
+    let sign_off = "Signed-off-by: Alice <alice@example.org>\n";
+    let mut long_body = "Explain why this change is needed and how it affects callers.\n".repeat(64);
+    long_body.push('\n');
+    long_body.push_str(sign_off);
+    let mut group = c.benchmark_group("BodyRef::trailers");
+    for (name, body) in [
+        ("short prose", "Fix the missing case.\n"),
+        ("sign-off", sign_off),
+        ("long body with sign-off", long_body.as_str()),
+    ] {
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                for trailer in BodyRef::from_bytes(black_box(body.as_bytes())).trailers() {
+                    black_box(trailer);
+                }
+            });
+        });
+    }
+}
+
 fn parse_tag(c: &mut Criterion) {
     c.bench_function("TagRef(sig)", |b| {
         b.iter(|| black_box(gix_object::TagRef::from_bytes(TAG_WITH_SIGNATURE, gix_hash::Kind::Sha1)).unwrap());
@@ -39,7 +62,7 @@ fn parse_tree(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, parse_commit, parse_tag, parse_tree);
+criterion_group!(benches, parse_commit, parse_trailers, parse_tag, parse_tree);
 criterion_main!(benches);
 
 const COMMIT_WITH_MULTI_LINE_HEADERS: &[u8] = include_bytes!("../tests/fixtures/commit/two-multiline-headers.txt");

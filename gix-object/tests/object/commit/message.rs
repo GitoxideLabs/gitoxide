@@ -671,6 +671,89 @@ perf(response): avoid copying the body again in `text()`
     }
 
     #[test]
+    fn message_blocks_use_the_whole_message_cutoff_for_the_footer() -> gix_testtools::TestResult {
+        let root = gix_testtools::scripted_fixture_read_only("make_commit_message_baselines.sh")?;
+        for name in ["conflicts_before_space_only_line", "above_retained_scissors"] {
+            let case = root.join("trailers").join(name);
+            let input = std::fs::read(case.join("message"))?;
+            let baseline = std::fs::read(case.join("baseline"))?;
+            let body = MessageRef::from_bytes(&input)
+                .body()
+                .expect("the fixture message has a body after its subject");
+            let expected = BodyRef::from_bytes(&baseline).trailers().collect::<Vec<_>>();
+            assert_eq!(
+                body.message_blocks()
+                    .flat_map(|block| block.trailers())
+                    .collect::<Vec<_>>(),
+                expected,
+                "{name}: block parsing uses the same footer cutoff as Git"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conflicts_below_trailers_are_neither_trailers_nor_body() {
+        for input in [
+            "body paragraph
+
+Co-authored-by: Bob <bob@example.com>
+
+# Conflicts:
+#\tsrc/lib.rs
+",
+            "body paragraph
+
+Co-authored-by: Bob <bob@example.com>
+
+Conflicts:
+\tsrc/lib.rs
+",
+        ] {
+            let body = body(input);
+            assert_eq!(
+                body.trailers().collect::<Vec<_>>(),
+                vec![TrailerRef {
+                    token: "Co-authored-by".into(),
+                    value: b"Bob <bob@example.com>".as_bstr().into(),
+                }],
+                "the list of conflicts doesn't hide the trailer, and isn't one itself"
+            );
+            assert_eq!(body.without_trailer(), "body paragraph");
+        }
+    }
+
+    #[test]
+    fn conflicts_without_trailers_remain_in_the_body() {
+        for input in [
+            "body paragraph
+
+Conflicts:
+\tsrc/lib.rs
+",
+            "body paragraph
+
+(cherry picked from commit 0123456789012345678901234567890123456789)
+
+# Conflicts:
+#\tsrc/lib.rs
+",
+        ] {
+            let body = body(input);
+            assert_eq!(
+                body.trailers().count(),
+                0,
+                "neither the cherry-pick marker nor the conflicts are key/value trailers"
+            );
+            assert_eq!(
+                body.without_trailer(),
+                input,
+                "nothing is removed if there are no trailers"
+            );
+        }
+    }
+
+    #[test]
     fn recognized_prefix_footer_at_exactly_twenty_five_percent_is_a_trailer_block() {
         let input = "Signed-off-by: Alice <alice@example.com>\n\
 not a trailer 1\n\
