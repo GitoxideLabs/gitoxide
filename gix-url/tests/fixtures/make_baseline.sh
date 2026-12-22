@@ -118,6 +118,15 @@ tests+=(
   "git://host%/"
   "ssh://[fe80::1%eth0]/repo"
 )
+# The path of a `file://` URL is decoded by the same rules, while local paths are taken literally.
+tests+=(
+  "/a%20b"
+  "./a%20b"
+)
+for url in "file:///a%20b" "file:///a%2520b" "file:///a%2Fb" "file:///100%/done" "file:///%zz" "file:///a%00%41"; do
+  tests_unix+=("$url")
+  tests_windows+=("$url")
+done
 # Only brackets at the start of the host can hide colons from the SCP separator search.
 tests+=(
   "foo[bar:baz]"
