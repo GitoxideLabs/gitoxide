@@ -7,7 +7,10 @@ use std::{
 use bstr::BStr;
 use gix_filter::{
     driver::apply::{Delay, MaybeDelayed},
-    pipeline::convert::{ToGitOutcome, ToWorktreeOutcome, to_worktree},
+    pipeline::{
+        CrlfRoundTripCheck,
+        convert::{ToGitOutcome, ToWorktreeOutcome, to_worktree},
+    },
 };
 use gix_object::tree::EntryKind;
 
@@ -43,6 +46,7 @@ pub enum Mode {
     /// Sources that are located in a worktree are merely converted to what *would* be stored in Git.
     ///
     /// This is useful to prevent merge conflicts due to inconsistent whitespace.
+    /// As in Git, renormalization skips the CRLF round-trip check.
     Renormalize,
 }
 
@@ -180,7 +184,12 @@ impl Pipeline {
                         if let Some(file) = file {
                             match convert {
                                 Mode::ToGit | Mode::Renormalize => {
-                                    let res = self.filter.convert_to_git(
+                                    let crlf_check = if convert == Mode::Renormalize {
+                                        CrlfRoundTripCheck::Skip
+                                    } else {
+                                        self.filter.options_mut().crlf_roundtrip_check
+                                    };
+                                    let res = self.filter.convert_to_git_with_crlf_check(
                                         file,
                                         gix_path::from_bstr(rela_path)?.as_ref(),
                                         attributes,
@@ -193,6 +202,7 @@ impl Pipeline {
                                                 })
                                             }
                                         },
+                                        crlf_check,
                                     )?;
 
                                     match res {
@@ -277,11 +287,12 @@ impl Pipeline {
                                 }
                             }
 
-                            let res = self.filter.convert_to_git(
+                            let res = self.filter.convert_to_git_with_crlf_check(
                                 &**out,
                                 &gix_path::from_bstr(rela_path)?,
                                 attributes,
                                 &mut |_buf| Ok(None),
+                                CrlfRoundTripCheck::Skip,
                             )?;
 
                             match res {

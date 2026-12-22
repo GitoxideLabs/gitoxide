@@ -21,5 +21,21 @@ case "$1" in
         git diff -- file >git-diff
         exit 0
         ;;
+    safecrlf-merge)
+        git config core.autocrlf false
+        printf 'first\r\nmiddle\r\nlast\r\n' >file
+        git add file
+        git commit -qm base
+        git branch other
+        printf 'ours\r\nmiddle\r\nlast\r\n' >file
+        git commit -qam ours
+        git branch ours
+        git checkout -q other
+        printf 'first\r\nmiddle\r\ntheirs\r\n' >file
+        git commit -qam theirs
+        printf '[core]\n  autocrlf = input\n  safecrlf = true\n[merge]\n  renormalize = true\n' >>.git/config
+        git merge-tree --write-tree HEAD ours >git-tree
+        exit 0
+        ;;
     *) exit 1 ;;
 esac

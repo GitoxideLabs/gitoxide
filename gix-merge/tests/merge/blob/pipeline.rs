@@ -1,5 +1,5 @@
 use bstr::ByteSlice;
-use gix_filter::{eol, eol::AutoCrlf};
+use gix_filter::{eol, eol::AutoCrlf, pipeline::CrlfRoundTripCheck};
 use gix_merge::blob::{
     Pipeline, ResourceKind,
     pipeline::{self, Mode, WorktreeRoots},
@@ -410,6 +410,41 @@ fn worktree_filter() -> TestResult {
         }
     }
 
+    let options = filter.filter.options_mut();
+    options.eol_config.auto_crlf = AutoCrlf::Input;
+    options.crlf_roundtrip_check = CrlfRoundTripCheck::Fail;
+    let out = filter.convert_to_mergeable(
+        None,
+        EntryKind::Blob,
+        a_name.into(),
+        ResourceKind::CommonAncestorOrBase,
+        &mut |_, _| {},
+        &gix_object::find::Never::panic_on_access(),
+        Mode::Renormalize,
+        &mut buf,
+    )?;
+    assert_eq!(out, Some(pipeline::Data::Buffer));
+    assert_eq!(
+        buf.as_bstr(),
+        "a-content\n",
+        "renormalization accepts the CRLF worktree file"
+    );
+    assert!(
+        filter
+            .convert_to_mergeable(
+                None,
+                EntryKind::Blob,
+                a_name.into(),
+                ResourceKind::CommonAncestorOrBase,
+                &mut |_, _| {},
+                &gix_object::find::Never::panic_on_access(),
+                Mode::ToGit,
+                &mut buf,
+            )
+            .is_err(),
+        "ordinary conversion still rejects CRLF that checkout would not restore"
+    );
+
     drop(tmp);
 
     let b_content = "b-content\n";
@@ -447,8 +482,7 @@ fn worktree_filter() -> TestResult {
     assert_eq!(
         buf.as_bstr(),
         "b-content\n",
-        "we see what would have been stored if the file was checked out and checked in again.\
-                    It explicitly ignores what's in Git already (or it wouldn't do anything)"
+        "renormalization also accepts the CRLF blob from the object database"
     );
 
     Ok(())
