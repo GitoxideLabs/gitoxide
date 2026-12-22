@@ -1,11 +1,11 @@
-use gix_error::Result;
-
 use std::{borrow::Cow, fmt::Display, str::FromStr};
 
 use bstr::{BStr, BString, ByteSlice};
-use gix_error::{Message, ResultExt, ensure, validation};
+use gix_error::{Message, Result, ResultExt, ensure, validation};
 
 use crate::Integer;
+
+const SUFFIX_OVERFLOW: &str = "integer suffix multiplication overflows `i64`";
 
 impl Integer {
     /// Parse `input`, apply its optional suffix multiplier, and convert it to the signed or unsigned integer `T`.
@@ -35,11 +35,9 @@ impl Integer {
         T::Error: std::error::Error + Send + Sync + 'static,
     {
         let input = input.as_bstr();
-        let value = Self::try_from(input)?.to_decimal().ok_or_else(|| {
-            gix_error::message("integer suffix multiplication overflows `i64`")
-                .with_input(input)
-                .validation_error()
-        })?;
+        let value = Self::try_from(input)?
+            .to_decimal()
+            .ok_or_else(|| gix_error::message(SUFFIX_OVERFLOW).with_input(input).validation_error())?;
         T::try_from(value).or_raise(|| {
             validation(format!("integer is out of range for `{}`", std::any::type_name::<T>())).with_input(input)
         })
@@ -80,11 +78,10 @@ impl serde::Serialize for Integer {
     where
         S: serde::Serializer,
     {
-        if let Some(suffix) = self.suffix {
-            serializer.serialize_i64(self.value << suffix.bitwise_offset())
-        } else {
-            serializer.serialize_i64(self.value)
-        }
+        let value = self
+            .to_decimal()
+            .ok_or_else(|| serde::ser::Error::custom(SUFFIX_OVERFLOW))?;
+        serializer.serialize_i64(value)
     }
 }
 
