@@ -28,6 +28,7 @@ pub enum Credentials {
 }
 
 /// Returns true if the given `path` is owned by the user who is executing the current process.
+/// On Unix, a process running as root also accepts the user identified by `SUDO_UID`.
 ///
 /// Note that this method is very specific to avoid having to deal with any operating system types.
 pub fn is_path_owned_by_current_user(path: &Path) -> std::io::Result<bool> {
@@ -63,15 +64,29 @@ mod impl_ {
 
         let owner_of_path = owner_from_path(path)?;
         let owner_of_process = owner_of_current_process()?;
-        if owner_of_path == owner_of_process {
-            Ok(true)
-        } else if let Some(sudo_uid) =
+        Ok(owns_path(owner_of_path, owner_of_process, || {
             std::env::var_os("SUDO_UID").and_then(|val| val.to_str().and_then(|val_str| u32::from_str(val_str).ok()))
-        {
-            Ok(owner_of_path == sudo_uid)
-        } else {
-            Ok(false)
-        }
+        }))
+    }
+
+    fn owns_path(path_uid: u32, effective_uid: u32, sudo_uid: impl FnOnce() -> Option<u32>) -> bool {
+        path_uid == effective_uid || (effective_uid == 0 && sudo_uid() == Some(path_uid))
+    }
+
+    #[test]
+    fn only_root_may_use_sudo_uid_for_ownership() {
+        assert!(
+            owns_path(1001, 0, || Some(1001)),
+            "root may recognize the invoking user"
+        );
+        assert!(
+            owns_path(0, 0, || Some(1001)),
+            "root retains ownership of its own paths"
+        );
+        assert!(
+            !owns_path(1001, 1002, || Some(1001)),
+            "a non-root process cannot claim another user's paths"
+        );
     }
 }
 
