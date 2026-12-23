@@ -1,8 +1,11 @@
-use std::{io, path::Path};
+use std::{io, path::Path, time::Duration};
 
 use gix_error::{OptionExt, Result, ResultExt, message};
 
 use super::{protocol, transport};
+
+pub(crate) const REFRESH_STATUS: &[u8] = b"gix:refresh-status";
+pub(crate) const STATUS_REFRESH_QUEUED: &[u8] = b"gix:status-refresh-queued";
 
 /// Probe `endpoint` without requesting filesystem changes or starting a server.
 /// Missing endpoints and refused connections return `false`; other connection errors are reported.
@@ -12,7 +15,7 @@ pub fn is_running(endpoint: &Path) -> Result<bool> {
     #[cfg(windows)]
     let probe = transport::probe(endpoint);
     #[cfg(unix)]
-    let probe = transport::connect(endpoint).map(drop);
+    let probe = transport::connect(endpoint, Duration::from_secs(5)).map(drop);
     match probe {
         Ok(()) => Ok(true),
         Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => Ok(false),
@@ -41,14 +44,24 @@ pub enum Request<'a> {
 /// One five-second I/O deadline covers connection, request, and response, with at most 32 MiB of response data.
 /// No daemon is started if the endpoint is unavailable.
 pub fn query(endpoint: &Path, request: Request<'_>) -> Result<Vec<u8>> {
-    let mut stream = transport::connect(endpoint).or_raise(|| message("connecting to the filesystem monitor"))?;
     let request = match request {
         Request::Quit => b"quit".as_slice(),
         Request::Flush => b"flush".as_slice(),
         Request::Message(message) => message,
     };
+    query_with_timeout(endpoint, request, Duration::from_secs(5), 32 * 1024 * 1024)
+}
+
+pub(crate) fn query_with_timeout(
+    endpoint: &Path,
+    request: &[u8],
+    timeout: Duration,
+    response_limit: usize,
+) -> Result<Vec<u8>> {
+    let mut stream =
+        transport::connect(endpoint, timeout).or_raise(|| message("connecting to the filesystem monitor"))?;
     protocol::write_message(&mut stream, request).or_raise(|| message("sending an IPC query"))?;
-    protocol::read_message(&mut stream, 32 * 1024 * 1024)
+    protocol::read_message(&mut stream, response_limit)
         .or_raise(|| message("reading the filesystem monitor response"))?
         .ok_or_raise(|| message("filesystem monitor closed without a response"))
 }

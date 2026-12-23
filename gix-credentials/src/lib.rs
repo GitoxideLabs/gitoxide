@@ -10,6 +10,11 @@
 #![forbid(unsafe_code)]
 
 use gix_error::Result;
+
+/// Access generic password entries in the native macOS Keychain.
+#[cfg(all(target_os = "macos", feature = "macos-keychain"))]
+pub use keyring;
+
 /// A program/executable implementing the credential helper protocol.
 #[derive(Debug)]
 pub struct Program {

@@ -25,7 +25,7 @@ mod indirect {
                 use std::fmt::Write;
 
                 let items = repo
-                    .status(gix::progress::Discard)?
+                    .status(gix::progress::Discard, None)?
                     .into_iter(None)?
                     .collect::<gix::Result<Vec<_>>>()?;
                 let mut actual = String::new();

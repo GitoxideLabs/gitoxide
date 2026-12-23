@@ -32,7 +32,7 @@ sha256 = ["gix/sha256"]
 clap = { version = "4.5.42", features = ["derive"] }
 crossterm = { version = "0.29.0", features = ["osc52"] }
 directories = "6.0.0"
-gix = { version = "^0.91.0", path = "../gix", default-features = false, features = ["blob-diff", "error-print-location", "interrupt", "mailmap", "merge", "notes", "status-monitor", "parallel", "progress-tree", "revision", "command", "status", "tracing", "worktree-mutation"] }
+gix = { version = "^0.91.0", path = "../gix", default-features = false, features = ["blob-diff", "error-print-location", "interrupt", "mailmap", "merge", "notes", "status-monitor", "parallel", "progress-tree", "reqwest-client-rustls", "revision", "command", "status", "tracing", "worktree-mutation"] }
 gix-trace = { version = "^0.3.2", path = "../gix-trace", features = ["forest"] }
 gix-worktree = { version = "^0.60.0", path = "../gix-worktree", default-features = false, features = ["remove"] }
 gix-error = { version = "^0.5.3", path = "../gix-error" }
@@ -55,6 +55,9 @@ tui-markdown = { version = "0.3.9", default-features = false }
 gix = { version = "^0.91.0", path = "../gix", default-features = false, features = ["async-notify"] }
 rustix = { version = "1.1.4", features = ["fs"] }
 tokio = { version = "1.54.1", features = ["macros", "net", "rt", "sync", "time"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gix = { version = "^0.91.0", path = "../gix", default-features = false, features = ["macos-keychain"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1.1.4", features = ["event", "pty", "termios", "process"] }

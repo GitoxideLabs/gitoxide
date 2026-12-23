@@ -10,6 +10,7 @@ mod diff_colors;
 mod edit;
 mod emoji;
 mod enrich;
+mod forge;
 mod github;
 mod graph_tiles;
 mod history;
@@ -35,7 +36,7 @@ mod worktrunk;
 use std::{
     collections::{HashMap, VecDeque},
     ffi::OsString,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     num::NonZeroU16,
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
@@ -50,8 +51,8 @@ use std::{
 type Terminal = ratatui::Terminal<kitty::Backend<std::io::Stdout>>;
 
 use app::{
-    Action, App, ChangeGroup, ChangeKind, ChangePane, Changes, ChangesMode, ComparedParent, Effect, PathChange,
-    SelectionRelation, SharedCommitRow, State,
+    Action, App, ChangeGroup, ChangeKind, ChangePane, Changes, ChangesMode, ComparedParent, Effect, NoticeKind,
+    PathChange, SelectionRelation, SharedCommitRow, State,
 };
 use command_menu::{Command as MenuCommand, CommandId};
 use crossterm::{
@@ -216,19 +217,13 @@ fn worktree_watcher_needed(repository_is_bare: bool, mode: Option<ChangesMode>) 
 struct FilesystemMonitor {
     repository: gix::notify::RepositoryMonitor,
     status: Option<gix::status::WorktreeStatusHandle>,
-    status_options: gix::status::monitor::Options,
 }
 
 impl FilesystemMonitor {
-    fn new(
-        repo: &gix::Repository,
-        notifications: gix::notify::Options,
-        status_options: gix::status::monitor::Options,
-    ) -> Result<Self> {
+    fn new(repo: &gix::Repository, notifications: gix::notify::Options) -> Result<Self> {
         Ok(Self {
             repository: repo.monitor(notifications)?,
             status: None,
-            status_options,
         })
     }
 
@@ -252,7 +247,7 @@ impl FilesystemMonitor {
             Some(status) => status,
             None => self
                 .status
-                .insert(self.repository.worktree_status(repo, self.status_options)?),
+                .insert(self.repository.worktree_status(repo, Default::default())?),
         };
         if full {
             status.invalidate();
@@ -281,11 +276,10 @@ fn sync_worktree_monitor(
     let mut notifications = current.repository.options().clone();
     notifications.worktree_coverage =
         enabled.then_some(notifications.worktree_coverage.unwrap_or(WORKTREE_MONITOR_COVERAGE));
-    let status_options = current.status_options;
     let repository = open().or_raise(|| message("could not reopen repository for filesystem monitoring"))?;
     drop(monitor.take());
     *monitor = Some(
-        FilesystemMonitor::new(&repository, notifications, status_options)
+        FilesystemMonitor::new(&repository, notifications)
             .or_raise(|| message("could not create replacement filesystem monitor"))?,
     );
     Ok(())
@@ -321,6 +315,27 @@ fn take_due(deadline: &mut Option<Instant>, now: Instant) -> bool {
     } else {
         false
     }
+}
+
+fn emit_remote_branch_ci(
+    mut writer: impl Write,
+    previous: &mut Option<&'static str>,
+    status: Option<forge::Status>,
+) -> io::Result<()> {
+    use forge::Status;
+    let assignment = match status {
+        Some(Status::Queued | Status::Running) => "=cGVuZGluZw==",
+        Some(Status::Failed) => "=ZmFpbHVyZQ==",
+        Some(Status::Passed) => "=c3VjY2Vzcw==",
+        Some(Status::Incomplete) | None => "",
+    };
+    if *previous != Some(assignment) {
+        // A name-only assignment unsets an iTerm2 user variable.
+        write!(writer, "\x1b]1337;SetUserVar=remote-branch-ci-status{assignment}\x1b\\")?;
+        writer.flush()?;
+        *previous = Some(assignment);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1516,6 +1531,19 @@ fn event_loop(
     let (mut view_repository, recovered_at_startup) = open_history_repository(&mut repository_path, &common_dir)?;
     view_repository.object_cache_size(None);
     let mut app = App::new(1);
+    let mut forge_enabled = !preview_mode && !recovered_at_startup;
+    let mut forge_monitor = forge::Monitor::default();
+    let export_remote_branch_ci = !preview_mode && !quit_on_finish && io::stdout().is_terminal();
+    let mut emitted_remote_branch_ci = None;
+    if forge_enabled {
+        if let Err(err) = forge_monitor.configure(&view_repository, !quit_on_finish, &mut app.forge_ci) {
+            tracing::warn!(error = %err, "could not configure forge CI sync");
+        }
+        if let Some(err) = forge_monitor.authentication_error() {
+            app.leave_attention(format!("forge CI: {err:#}"));
+        }
+    }
+    app.forge_sync_available = !quit_on_finish && forge_monitor.has_target();
     let mut repository_monitor = if preview_mode {
         None
     } else {
@@ -1524,11 +1552,7 @@ fn event_loop(
             gix::notify::Options {
                 worktree_coverage: worktree_watcher_needed(view_repository.workdir().is_none(), app.changes_mode)
                     .then_some(WORKTREE_MONITOR_COVERAGE),
-                ..Default::default()
-            },
-            gix::status::monitor::Options {
-                // Match `gix status`: concurrent metadata checks scale poorly on macOS.
-                thread_limit: cfg!(target_os = "macos").then_some(3),
+                thread_pool: Some(view_repository.status_thread_pool(None, None)?),
                 ..Default::default()
             },
         )?;
@@ -1731,6 +1755,10 @@ fn event_loop(
             worktree_changes = None;
             worktree_status_retry = None;
             line_diff_pool = None;
+            forge_enabled = false;
+            forge_monitor = forge::Monitor::default();
+            app.forge_ci = forge::Snapshot::default();
+            app.forge_sync_available = false;
             tracing::warn!(common_dir = %repository_path.display(), "worktree disappeared; recovered with common repository");
             sync_worktree_monitor(&mut repository_monitor, false, true, || Ok(recovered))?;
             app.leave_attention("worktree removed; using the common repository without worktree changes");
@@ -1767,6 +1795,44 @@ fn event_loop(
             }
             filesystem_responses.observe_monitor(&outcome.changes, &outcome.statistics);
             monitor_changes = outcome.changes;
+        }
+        if forge_enabled && (monitor_changes.configuration || monitor_changes.references || monitor_changes.layout) {
+            match open_repository(&repository_path, repository_is_bare, false)
+                .and_then(|repo| forge_monitor.configure(&repo, !quit_on_finish, &mut app.forge_ci))
+            {
+                Ok(changed) => {
+                    dirty |= changed;
+                    if changed && let Some(err) = forge_monitor.authentication_error() {
+                        app.leave_attention(format!("forge CI: {err:#}"));
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not reconfigure forge CI sync");
+                    forge_monitor = forge::Monitor::default();
+                    app.forge_ci = forge::Snapshot::default();
+                    dirty = true;
+                }
+            }
+            app.forge_sync_available = !quit_on_finish && forge_monitor.has_target();
+        }
+        let (forge_changed, forge_sync) = forge_monitor.service(&mut app.forge_ci);
+        dirty |= forge_changed;
+        if app.set_forge_syncing(forge_monitor.is_syncing()) {
+            dirty = true;
+            urgent = true;
+        }
+        if let Some(result) = forge_sync {
+            let (kind, notice) = match result {
+                Ok(count) => (NoticeKind::Success, format!("synced forge CI for {count} commits")),
+                Err(err) => (NoticeKind::Error, format!("forge sync: {err:#}")),
+            };
+            if ref_tree.is_active() {
+                ref_tree.leave_notice(kind, notice);
+            } else {
+                app.leave_notice(kind, notice);
+            }
+            dirty = true;
+            urgent = true;
         }
         let checkout_changed = monitor_changes.references
             || monitor_changes.index
@@ -2743,6 +2809,16 @@ fn event_loop(
                 }
             }
         }
+        // A refresh worker can own the graph while the previous history is still displayed.
+        if export_remote_branch_ci && (history_graph.is_some() || emitted_remote_branch_ci.is_none()) {
+            let status = forge_monitor.remote_branch_ci(&app.forge_ci, |tip| {
+                history_graph
+                    .as_ref()
+                    .is_some_and(|graph| ref_tree.contains_history_commit(graph, tip))
+            });
+            emit_remote_branch_ci(terminal.backend_mut(), &mut emitted_remote_branch_ci, status)
+                .or_raise(|| message("could not publish remote branch CI to the terminal"))?;
+        }
         let streaming = matches!(app.state, State::Loading | State::Cancelling | State::Computing)
             || refresh_receiver.is_some()
             || worktree_metadata_receiver.is_some()
@@ -2842,6 +2918,7 @@ fn event_loop(
             history_status_timeout,
             line_diff_timeout,
             background_task_timeout,
+            forge_monitor.timeout(Instant::now()),
             picker_timeout,
         ]
         .into_iter()
@@ -2888,7 +2965,11 @@ fn event_loop(
         };
         match &terminal_event {
             TerminalEvent::Mouse(mouse) => mouse_position = Some(Position::new(mouse.column, mouse.row)),
-            TerminalEvent::FocusLost | TerminalEvent::FocusGained => mouse_position = None,
+            TerminalEvent::FocusLost => mouse_position = None,
+            TerminalEvent::FocusGained => {
+                mouse_position = None;
+                forge_monitor.sync_on_focus(Instant::now());
+            }
             _ => {}
         }
         let modifiers_enabled =
@@ -3303,8 +3384,8 @@ fn event_loop(
             urgent = true;
             continue;
         }
-        let prefix_action = if ref_tree.is_active() && command_picker.is_open() {
-            let input = command_menu_input(&terminal_event, &mut command_picker, &ref_tree.commands());
+        let mut prefix_action = if ref_tree.is_active() && command_picker.is_open() {
+            let input = command_menu_input(&terminal_event, &mut command_picker, &ref_tree.commands(&app));
             if !command_picker.is_open()
                 && let TerminalEvent::Key(key) = &terminal_event
             {
@@ -3351,6 +3432,7 @@ fn event_loop(
             };
             match tree_input {
                 Some(input) => match input {
+                    ref_tree::Input::ForgeSync => prefix_action = Some(Action::ForgeSync),
                     ref_tree::Input::PullRequests { refresh } => {
                         if ref_tree.show_pull_requests && !refresh {
                             ref_tree.show_pull_requests = false;
@@ -3421,7 +3503,7 @@ fn event_loop(
                                 Err(err) => ref_tree.leave_error(format!("remote actions: {err:#}")),
                             }
                         }
-                        command_picker.open(&command_picker_items(&ref_tree.commands()));
+                        command_picker.open(&command_picker_items(&ref_tree.commands(&app)));
                         dirty = true;
                         urgent = true;
                         continue;
@@ -5557,6 +5639,18 @@ fn event_loop(
                         }
                         Ok(None) => {}
                         Err(err) => app.leave_error(format!("Git note: {err:#}")),
+                    }
+                }
+                Effect::ForgeSync => {
+                    if let Err(err) = open_repository(&repository_path, repository_is_bare, false)
+                        .and_then(|repo| forge_monitor.sync_now(&repo, &mut app.forge_ci))
+                    {
+                        let notice = format!("forge sync: {err:#}");
+                        if ref_tree.is_active() {
+                            ref_tree.leave_error(notice);
+                        } else {
+                            app.leave_error(notice);
+                        }
                     }
                 }
                 Effect::Push(branch) => {
@@ -9314,7 +9408,7 @@ fn load_worktree_changes_without_lines(
     untracked: gix::status::UntrackedFiles,
 ) -> Result<Changes> {
     let items = repository
-        .status(gix::progress::Discard)?
+        .status(gix::progress::Discard, Some(repository.status_thread_pool(None, None)?))?
         .should_interrupt(gix::interrupt::is_triggered)
         .untracked_files(untracked)
         .index_worktree_options_mut(|options| {
@@ -9381,7 +9475,7 @@ fn add_worktree_line_counts(mut out: Changes, line_diff_pool: &mut LineDiffPool)
 
 fn load_worktree_changes(repository: &gix::Repository, line_diff_pool: &mut LineDiffPool) -> Result<Changes> {
     let status = repository
-        .status(gix::progress::Discard)
+        .status(gix::progress::Discard, Some(repository.status_thread_pool(None, None)?))
         .or_raise(|| message("could not initialize worktree status"))?
         .should_interrupt(gix::interrupt::is_triggered)
         .untracked_files(gix::status::UntrackedFiles::Collapsed)
@@ -9676,7 +9770,7 @@ fn command_picker_items(commands: &[MenuCommand]) -> Vec<MenuItem<'_, CommandId>
 
 fn view_commands(app: &App, decorations: &Decorations, ref_tree: &ref_tree::Tree) -> Vec<MenuCommand> {
     if ref_tree.is_active() {
-        ref_tree.commands()
+        ref_tree.commands(app)
     } else {
         command_menu::commands(app, decorations, app.has_verifiable_signatures())
     }
@@ -10008,6 +10102,8 @@ fn app_action(key: KeyEvent, app: &App) -> Option<Action> {
         app.information_expanded || app.changes_focus.is_some(),
     );
     match action {
+        Some(Action::ForgeSync) if !app.forge_sync_available => Some(Action::First),
+        Some(Action::ForgeSync) if key.kind != KeyEventKind::Press => None,
         Some(Action::Push) if app.changes_focus == Some(ChangePane::Tree) && !app.actions_expanded => {
             Some(Action::CycleChangesParent)
         }
@@ -10689,6 +10785,65 @@ mod tests {
             CommandMenuInput::Submit(Action::ToggleAlign),
             "digits execute their visible row"
         );
+    }
+
+    #[test]
+    fn forge_sync_is_available_from_the_palette_and_actions() {
+        use command_menu::CommandGroup;
+
+        let mut app = App::new(1);
+        let decorations = Decorations::default();
+        let mut ref_tree = ref_tree::Tree::default();
+        assert!(
+            view_commands(&app, &decorations, &ref_tree)
+                .iter()
+                .all(|command| command.id != CommandId::ForgeSync),
+            "a worktree without a forge target has no sync command"
+        );
+        app.forge_sync_available = true;
+        for (from_ref_tree, commands) in [
+            (false, view_commands(&app, &decorations, &ref_tree)),
+            (true, ref_tree.commands(&app)),
+        ] {
+            let command = commands
+                .iter()
+                .find(|command| command.id == CommandId::ForgeSync)
+                .expect("both views share the forge sync command");
+            assert_eq!(
+                (command.group, command.shortcut),
+                (CommandGroup::Actions, "ag"),
+                "the action menu offers a g"
+            );
+            let items = command_picker_items(&commands);
+            let mut menu = Menu::default();
+            menu.open(&items);
+            command_menu_input(&TerminalEvent::Paste("forge sync".into()), &mut menu, &commands);
+            let CommandMenuInput::Submit(action) = command_menu_input(
+                &TerminalEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+                &mut menu,
+                &commands,
+            ) else {
+                panic!("the palette finds Forge sync");
+            };
+            assert_eq!(action, Action::ForgeSync, "the palette dispatches Forge sync");
+
+            let shortcut = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE);
+            app.actions_expanded = true;
+            if from_ref_tree {
+                assert_eq!(
+                    ref_tree.handle_key(shortcut, &mut app),
+                    ref_tree::Input::ForgeSync,
+                    "the ref-tree shortcut requests the same sync"
+                );
+            } else {
+                assert_eq!(
+                    app_action(shortcut, &app),
+                    Some(action.clone()),
+                    "the history shortcut dispatches the same action"
+                );
+                assert_eq!(app.update(action), vec![Effect::ForgeSync], "history requests a sync");
+            }
+        }
     }
 
     #[test]
@@ -16389,7 +16544,7 @@ added
         gix_testtools::git(root, "-c protocol.file.allow=always submodule add -q ./ child")?;
         gix_testtools::git(root, "commit -qm 'record submodule' -- .gitmodules child")?;
         let repo = test_repository::open(root)?;
-        let mut monitor = FilesystemMonitor::new(&repo, Default::default(), Default::default())?;
+        let mut monitor = FilesystemMonitor::new(&repo, Default::default())?;
         let startup = monitor.service(Instant::now(), || Ok(repo.clone()));
         assert!(startup.errors.is_empty(), "project watches start: {:?}", startup.errors);
         let mut pool = LineDiffPool::new(root, false, 1);
@@ -16469,16 +16624,10 @@ added
                 metadata_debounce: Duration::from_millis(42),
                 max_latency: Duration::from_millis(84),
                 retry_interval: Duration::from_secs(2),
+                thread_pool: Some(gix::parallel::ThreadPool::new(2, None)?),
                 ..Default::default()
             };
-            let initial = FilesystemMonitor::new(
-                &test_repository::open(&fixture)?,
-                options,
-                gix::status::monitor::Options {
-                    thread_limit: Some(2),
-                    ..Default::default()
-                },
-            )?;
+            let initial = FilesystemMonitor::new(&test_repository::open(&fixture)?, options)?;
             let options = initial.repository.options().clone();
             let mut monitor = Some(initial);
             sync_worktree_monitor(&mut monitor, true, false, || {
@@ -16506,13 +16655,9 @@ added
                     .repository
                     .options();
                 assert_eq!(
-                    monitor
-                        .as_ref()
-                        .expect("monitoring was restored")
-                        .status_options
-                        .thread_limit,
+                    actual.thread_pool.as_ref().map(gix::parallel::ThreadPool::size),
                     Some(2),
-                    "coverage transitions preserve the tracked-worker limit"
+                    "coverage transitions preserve the shared worker budget"
                 );
                 assert_eq!(
                     actual.worktree_coverage,
@@ -16552,11 +16697,7 @@ added
     #[test]
     fn worktree_monitor_keeps_coverage_when_reopening_fails() -> gix_error::TestResult {
         let fixture = gix_testtools::scripted_fixture_read_only("history.sh")?;
-        let initial = FilesystemMonitor::new(
-            &test_repository::open(&fixture)?,
-            Default::default(),
-            Default::default(),
-        )?;
+        let initial = FilesystemMonitor::new(&test_repository::open(&fixture)?, Default::default())?;
         let layout = initial.repository.layout().clone();
         let mut monitor = Some(initial);
         let err = sync_worktree_monitor(&mut monitor, false, false, || bail!(message("repository unavailable")))
@@ -16599,7 +16740,6 @@ added
         let mut monitor = Some(FilesystemMonitor::new(
             &test_repository::open(&fixture)?,
             Default::default(),
-            Default::default(),
         )?);
         // Isolated opens cannot expand '~': dependency discovery fails only when constructing the monitor.
         let repository = test_repository::open_with(&fixture, ["core.excludesFile=~/ignore"])?;
@@ -16627,7 +16767,6 @@ added
                     worktree_coverage,
                     ..Default::default()
                 },
-                Default::default(),
             )?);
             let mut recovered = test_repository::open_with(repository.common_dir(), ["core.bare=true"])?;
             recovered.set_workdir(None)?;
@@ -16682,7 +16821,7 @@ added
     fn hidden_status_and_presentation_retries_preserve_monitor_service_deadlines() -> gix_testtools::Result {
         let fixture = gix_testtools::scripted_fixture_writable("history.sh")?;
         let repository = test_repository::open(fixture.path())?;
-        let mut monitor = FilesystemMonitor::new(&repository, Default::default(), Default::default())?;
+        let mut monitor = FilesystemMonitor::new(&repository, Default::default())?;
         monitor.status = Some(monitor.repository.worktree_status(&repository, Default::default())?);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {

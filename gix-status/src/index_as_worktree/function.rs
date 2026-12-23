@@ -1,4 +1,4 @@
-use gix_error::{ExnResult, Result};
+use gix_error::{ExnResult, Result, bail};
 use std::{
     path::Path,
     slice::Chunks,
@@ -11,15 +11,15 @@ use gix_error::{ErrorExt, ResultExt, message};
 use gix_filter::pipeline::convert::ToGitOutcome;
 use gix_fs::symlink::Junctions;
 use gix_object::FindExt;
-use gix_parallel::{Reduce, in_parallel_if};
+use gix_parallel::{Reduce, ThreadPool};
 
 #[cfg(windows)]
-use crate::fscache::FsCache;
+use crate::fscache::{CachedMetadata, FsCache};
 use crate::index_as_worktree::types::ConflictIndexEntry;
 use crate::{
     AtomicU64, EntryError, SymlinkCheck,
     index_as_worktree::{
-        Change, Conflict, Context, EntryStatus, Outcome, VisitEntry, traits,
+        Change, Conflict, Context, EntryStatus, FsMonitor, Outcome, VisitEntry, traits,
         traits::{CompareBlobs, SubmoduleStatus, read_data::Stream},
         types::Options,
     },
@@ -66,11 +66,7 @@ pub fn index_as_worktree<'index, T, U, Find>(
     submodule: impl SubmoduleStatus<Output = U> + Send + Clone,
     objects: Find,
     progress: &mut dyn gix_utils::progress::Progress,
-    Context {
-        pathspec,
-        stack,
-        filter,
-    }: Context,
+    ctx: Context<'_>,
     should_interrupt: impl Fn() -> bool + Sync,
     options: Options,
 ) -> Result<Outcome>
@@ -79,17 +75,52 @@ where
     U: Send,
     Find: gix_object::Find + Send + Clone,
 {
+    index_as_worktree_inner(
+        index,
+        worktree,
+        collector,
+        compare,
+        submodule,
+        objects,
+        progress,
+        ctx,
+        should_interrupt,
+        options,
+        None,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn index_as_worktree_inner<'index, T, U, Find>(
+    index: &'index gix_index::State,
+    worktree: &Path,
+    collector: &mut impl VisitEntry<'index, ContentChange = T, SubmoduleStatus = U>,
+    compare: impl CompareBlobs<Output = T> + Send + Clone,
+    submodule: impl SubmoduleStatus<Output = U> + Send + Clone,
+    objects: Find,
+    progress: &mut dyn gix_utils::progress::Progress,
+    Context {
+        pathspec,
+        stack,
+        filter,
+        fsmonitor,
+    }: Context<'_>,
+    should_interrupt: impl Fn() -> bool + Sync,
+    options: Options,
+    directory_stats: Option<&gix_parallel::Mutable<crate::DirectoryStats>>,
+) -> Result<Outcome>
+where
+    T: Send,
+    U: Send,
+    Find: gix_object::Find + Send + Clone,
+{
+    if fsmonitor.is_some_and(|monitor| monitor.valid.len() != index.entries().len()) {
+        bail!(message("Filesystem-monitor validity must match the index entry count"));
+    }
     // the order is absolutely critical here we use the old timestamp to detect racy index entries
     // (modified at or after the last index update) during the index update we then set those
     // entries size to 0 (see below) to ensure they keep showing up as racy and reset the timestamp.
     let timestamp = index.timestamp();
-    let (chunk_size, thread_limit, _) = gix_parallel::optimize_chunk_size_and_thread_limit(
-        500, // just like git
-        index.entries().len().into(),
-        options.thread_limit,
-        None,
-    );
-
     let range = index
         .prefixed_entries_range(pathspec.common_prefix())
         .unwrap_or(0..index.entries().len());
@@ -98,15 +129,39 @@ where
     let mut num_entries = entries.len();
     let entry_index_offset = range.start;
     let entries = &entries[range];
+    // Small pathspec ranges are common in submodules. Aim for at least 500 entries per worker.
+    const ENTRIES_PER_WORKER: usize = 500;
+    let worker_limit = options
+        .thread_pool
+        .as_ref()
+        .map_or(1, ThreadPool::size)
+        .min((entries.len() / ENTRIES_PER_WORKER).max(1));
+    let (chunk_size, _, workers) = gix_parallel::optimize_chunk_size_and_thread_limit(
+        ENTRIES_PER_WORKER,
+        entries.len().into(),
+        Some(worker_limit),
+        None,
+    );
+    let chunk_size =
+        if cfg!(windows) && options.fscache && fsmonitor.is_none() && directory_stats.is_some() && workers > 1 {
+            // The directory walk waits for these stats. Keep neighboring paths together so a worker
+            // can reuse its directory listings and checked parents.
+            chunk_size.max(entries.len().div_ceil(workers))
+        } else {
+            chunk_size
+        };
 
-    let _span = gix_trace::detail!("gix_status::index_as_worktree",
-                                             num_entries = entries.len(),
-                                             chunk_size = chunk_size,
-                                             thread_limit = ?thread_limit);
+    let _span = gix_trace::detail!(
+        "gix_status::index_as_worktree",
+        num_entries = entries.len(),
+        chunk_size = chunk_size,
+        workers = workers
+    );
 
     let entries_skipped_by_common_prefix = num_entries - entries.len();
-    let (skipped_by_pathspec, skipped_by_entry_flags, entries_to_update) = Default::default();
+    let (skipped_by_pathspec, entries_to_update) = Default::default();
     let symlink_metadata_calls = AtomicUsize::new(0);
+    let skipped_by_entry_flags = AtomicUsize::default();
     let (worktree_bytes, worktree_reads, odb_bytes, odb_reads, racy_clean) = Default::default();
 
     num_entries = entries.len();
@@ -115,28 +170,38 @@ where
 
     let new_state = {
         let options = &options;
-        let (skipped_by_pathspec, skipped_by_entry_flags) = (&skipped_by_pathspec, &skipped_by_entry_flags);
+        let skipped_by_pathspec = &skipped_by_pathspec;
         let entries_to_update = &entries_to_update;
         let (racy_clean, worktree_bytes) = (&racy_clean, &worktree_bytes);
         let (worktree_reads, odb_bytes, odb_reads) = (&worktree_reads, &odb_bytes, &odb_reads);
         move |_| {
+            let mut path_stack = SymlinkCheck::new(worktree.into(), Junctions::Allow);
+            if cfg!(target_os = "macos") && options.fscache && directory_stats.is_some() {
+                path_stack.directory_stats = Some(Vec::new());
+            }
             (
                 State {
                     buf: Vec::new(),
                     buf2: Vec::new(),
                     attr_stack: stack,
                     worktree,
-                    path_stack: SymlinkCheck::new(worktree.into(), Junctions::Allow),
+                    path_stack,
                     timestamp,
                     path_backing,
                     filter,
                     options,
+                    fsmonitor,
                     #[cfg(windows)]
-                    fscache: options.fscache.then(|| FsCache::new(worktree)),
+                    fscache: options.fscache.then(|| {
+                        let mut cache = FsCache::new(worktree);
+                        cache.paths.directory_stats = directory_stats.map(|_| Vec::new());
+                        cache
+                    }),
 
                     skipped_by_pathspec,
-                    skipped_by_entry_flags,
+                    skipped_by_entry_flags: 0,
                     symlink_metadata_calls: 0,
+                    metadata_permit: None,
                     entries_to_update,
                     racy_clean,
                     worktree_reads,
@@ -152,19 +217,20 @@ where
         }
     };
     let interrupted = &should_interrupt;
-    in_parallel_if(
-        || true, // TODO: heuristic: when is parallelization not worth it? Git says 500 items per thread, but to 20 threads, we can be more fine-grained though.
+    ThreadPool::in_parallel(
+        options.thread_pool.as_ref(),
         OffsetIter {
             inner: entries.chunks(chunk_size),
             offset: entry_index_offset,
         }
         .take_while(|_| !interrupted()),
-        thread_limit,
+        workers,
         new_state,
         |(entry_offset, chunk_entries), (state, blobdiff, submdule, objects, pathspec)| {
             let all_entries = index.entries();
             let mut out = Vec::new();
             let mut idx = 0;
+            let mut processed = 0;
             while let Some(entry) = chunk_entries.get(idx) {
                 // Allow a cooperative early-out *within* a chunk: once `should_interrupt` is set
                 // (e.g. by a caller that only needs to know whether *any* change exists, like
@@ -192,6 +258,7 @@ where
                         continue;
                     }
                 }
+                let skipped_before = state.skipped_by_entry_flags;
                 let res = state.process(
                     all_entries,
                     entry,
@@ -203,14 +270,47 @@ where
                     &mut idx,
                 );
                 idx += 1;
-                count.fetch_add(1, Ordering::Relaxed);
+                if state.skipped_by_entry_flags == skipped_before {
+                    processed += 1;
+                    // Keep reporting during slow chunks without contending on the counter for each cached stat.
+                    if processed == 32 {
+                        count.fetch_add(processed, Ordering::Relaxed);
+                        processed = 0;
+                    }
+                }
                 if let Some(res) = res {
                     out.push(res);
                 }
             }
+            state.metadata_permit = None;
             let metadata_calls = std::mem::take(&mut state.symlink_metadata_calls);
             if metadata_calls != 0 {
                 symlink_metadata_calls.fetch_add(metadata_calls, Ordering::Relaxed);
+            }
+            let skipped = std::mem::take(&mut state.skipped_by_entry_flags);
+            if skipped != 0 {
+                skipped_by_entry_flags.fetch_add(skipped, Ordering::Relaxed);
+            }
+            if processed + skipped != 0 {
+                count.fetch_add(processed + skipped, Ordering::Relaxed);
+            }
+            #[cfg(windows)]
+            let observed = state
+                .fscache
+                .as_mut()
+                .and_then(|cache| cache.paths.directory_stats.as_mut());
+            #[cfg(not(windows))]
+            let observed = state.path_stack.directory_stats.as_mut();
+            if let (Some(directory_stats), Some(observed)) = (directory_stats, observed)
+                && !observed.is_empty()
+            {
+                let mut stats = gix_parallel::lock(directory_stats);
+                for (path, stat) in observed.drain(..) {
+                    let previous = stats.0.entry(path).or_insert(Some(stat));
+                    if *previous != Some(stat) {
+                        *previous = None;
+                    }
+                }
             }
             out
         },
@@ -251,14 +351,16 @@ struct State<'a, 'b> {
     filter: gix_filter::Pipeline,
     path_backing: &'b gix_index::PathStorageRef,
     options: &'a Options,
+    fsmonitor: Option<FsMonitor<'a>>,
     /// Optional lazy worktree stats cache for faster status checks on Windows.
     /// Lookups happen before falling back to per-file syscalls.
     #[cfg(windows)]
     fscache: Option<FsCache>,
 
     skipped_by_pathspec: &'a AtomicUsize,
-    skipped_by_entry_flags: &'a AtomicUsize,
+    skipped_by_entry_flags: usize,
     symlink_metadata_calls: usize,
+    metadata_permit: Option<gix_parallel::MetadataPermit<'a>>,
     entries_to_update: &'a AtomicUsize,
     racy_clean: &'a AtomicUsize,
     worktree_bytes: &'a AtomicU64,
@@ -286,13 +388,17 @@ impl<'index> State<'_, 'index> {
     where
         Find: gix_object::Find,
     {
+        let can_use_fsmonitor = entry.stage_raw() == 0
+            && !entry.mode.is_submodule()
+            && !entry.flags.contains(gix_index::entry::Flags::INTENT_TO_ADD);
+        let fsmonitor_valid = self.fsmonitor.and_then(|monitor| monitor.valid.get(entry_index));
         if entry.flags.intersects(
             gix_index::entry::Flags::UPTODATE
                 | gix_index::entry::Flags::SKIP_WORKTREE
-                | gix_index::entry::Flags::ASSUME_VALID
-                | gix_index::entry::Flags::FSMONITOR_VALID,
-        ) {
-            self.skipped_by_entry_flags.fetch_add(1, Ordering::Relaxed);
+                | gix_index::entry::Flags::ASSUME_VALID,
+        ) || (can_use_fsmonitor && fsmonitor_valid.is_some_and(|valid| valid.load(Ordering::Relaxed)))
+        {
+            self.skipped_by_entry_flags += 1;
             return None;
         }
         let path = entry.path_in(self.path_backing);
@@ -340,6 +446,13 @@ impl<'index> State<'_, 'index> {
         } else {
             self.compute_status(entry, entry_index, path, diff, submodule, objects)
         };
+        if can_use_fsmonitor
+            && matches!(status, Ok(None | Some(EntryStatus::NeedsUpdate(_))))
+            && let Some(monitor) = self.fsmonitor
+        {
+            monitor.valid[entry_index].store(true, Ordering::Relaxed);
+            monitor.changed.store(true, Ordering::Relaxed);
+        }
         status
             .transpose()
             .map(|res| res.map(|status| (entry, entry_index, path, status)))
@@ -397,36 +510,38 @@ impl<'index> State<'_, 'index> {
         Find: gix_object::Find,
     {
         let failure = |operation| EntryError::at(self.worktree, rela_path, Some(entry_index), operation);
-        let relative = gix_path::from_byte_slice(rela_path).or_raise_typed(|| failure("decode index path"))?;
-        let worktree_path = match self.path_stack.verified_path(relative) {
-            Ok(path) => path,
-            Err(err) if crate::stack::is_symlink_step_error(&err) => return Ok(Some(Change::Removed.into())),
-            Err(err) if gix_fs::io_err::is_not_found(err.kind(), err.raw_os_error()) => {
-                return Ok(Some(Change::Removed.into()));
-            }
-            Err(err) => return Err(err.and_raise_typed(failure("access worktree path"))),
-        };
-
         // Acquire metadata. On Windows we consult the cached metadata first and
         // only fall back to a syscall on miss; on other platforms per-file
         // `lstat` is already fast, so we just do the syscall directly.
         #[cfg(windows)]
         let cached = self.fscache.as_mut().and_then(|c| c.get(rela_path));
+        #[cfg(windows)]
+        let cached = cached.map(WorktreeMetadata::Cached);
         #[cfg(not(windows))]
-        let cached: Option<&gix_index::fs::Metadata> = None;
+        let cached = None;
         let live;
-        let metadata = if let Some(cached) = cached {
-            cached
+        let (metadata, verified_path) = if let Some(cached) = cached {
+            (cached, None)
         } else {
+            // Amortize one reservation across consecutive live lookups in a chunk.
+            // Monitor hits require no reservation. Never hold one across nested work.
+            if self.metadata_permit.is_none()
+                && let Some(pool) = &self.options.thread_pool
+            {
+                self.metadata_permit = Some(pool.acquire_metadata());
+            }
+            let Some(path) = verified_worktree_path(&mut self.path_stack, rela_path, failure)? else {
+                return Ok(Some(Change::Removed.into()));
+            };
             self.symlink_metadata_calls += 1;
-            live = match gix_index::fs::Metadata::from_path_no_follow(worktree_path) {
+            live = match gix_index::fs::Metadata::from_path_no_follow(path) {
                 Ok(md) => md,
                 Err(err) if gix_fs::io_err::is_not_found(err.kind(), err.raw_os_error()) => {
                     return Ok(Some(Change::Removed.into()));
                 }
                 Err(err) => return Err(err.and_raise_typed(failure("read worktree metadata"))),
             };
-            &live
+            (WorktreeMetadata::Live(&live), Some(path))
         };
 
         // Handle directory: index entries are normally only for files/symlinks.
@@ -434,11 +549,28 @@ impl<'index> State<'_, 'index> {
         // The only exception here are submodules which are part of the index despite being directories.
         let is_dir = metadata.is_dir();
         #[cfg(windows)]
-        let is_dir = is_dir || (metadata.is_symlink() && gix_fs::symlink::is_directory_junction(worktree_path));
+        let (is_dir, verified_path) = if !is_dir && metadata.is_symlink() {
+            let path = match verified_path {
+                Some(path) => path,
+                None => match verified_worktree_path(&mut self.path_stack, rela_path, failure)? {
+                    Some(path) => path,
+                    None => return Ok(Some(Change::Removed.into())),
+                },
+            };
+            (gix_fs::symlink::is_directory_junction(path), Some(path))
+        } else {
+            (is_dir, verified_path)
+        };
         if is_dir {
             if entry.mode.is_submodule() {
+                if verified_path.is_none()
+                    && verified_worktree_path(&mut self.path_stack, rela_path, failure)?.is_none()
+                {
+                    return Ok(Some(Change::Removed.into()));
+                }
+                self.metadata_permit = None;
                 let status = submodule
-                    .status(entry, rela_path)
+                    .status(entry, rela_path, self.options.thread_pool.as_ref())
                     .or_raise_typed(|| failure("determine submodule status"))?;
                 return Ok(status.map(|status| Change::SubmoduleModification(status).into()));
             } else {
@@ -450,14 +582,12 @@ impl<'index> State<'_, 'index> {
             return Ok(Some(EntryStatus::IntentToAdd));
         }
 
-        let new_stat = gix_index::entry::Stat::from_fs(metadata)
+        let new_stat = metadata
+            .stat()
             .or_raise(|| message("The clock was off when reading file metadata"))
             .or_raise_typed(|| failure("read worktree timestamp"))?;
 
-        let mode_change =
-            entry
-                .mode
-                .change_to_match_fs(metadata, self.options.fs.symlink, self.options.fs.executable_bit);
+        let mode_change = metadata.mode_change(entry.mode, &self.options.fs);
         let executable_bit_changed = match mode_change {
             Some(gix_index::entry::mode::Change::Type { new_mode }) => {
                 return Ok(Some(
@@ -495,6 +625,14 @@ impl<'index> State<'_, 'index> {
             }
         }
 
+        self.metadata_permit = None;
+        let worktree_path = match verified_path {
+            Some(path) => path,
+            None => match verified_worktree_path(&mut self.path_stack, rela_path, failure)? {
+                Some(path) => path,
+                None => return Ok(Some(Change::Removed.into())),
+            },
+        };
         self.buf.clear();
         self.buf2.clear();
         let file_size_bytes = if cfg!(windows) && metadata.is_symlink() {
@@ -504,6 +642,8 @@ impl<'index> State<'_, 'index> {
         } else {
             metadata.len()
         };
+        #[cfg(windows)]
+        let mut new_stat = new_stat;
         let fetch_data = ReadDataImpl {
             buf: &mut self.buf,
             path: worktree_path,
@@ -527,6 +667,8 @@ impl<'index> State<'_, 'index> {
             worktree_reads: self.worktree_reads,
             worktree_bytes: self.worktree_bytes,
             odb_reads: self.odb_reads,
+            #[cfg(windows)]
+            symlink_size: &mut new_stat.size,
             odb_bytes: self.odb_bytes,
         };
         let content_change = diff
@@ -543,9 +685,70 @@ impl<'index> State<'_, 'index> {
                 }
                 .into(),
             ))
-        } else {
+        } else if racy_clean || new_stat != entry.stat {
             self.entries_to_update.fetch_add(1, Ordering::Relaxed);
             Ok(Some(EntryStatus::NeedsUpdate(new_stat)))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+enum WorktreeMetadata<'a> {
+    Live(&'a gix_index::fs::Metadata),
+    #[cfg(windows)]
+    Cached(&'a CachedMetadata),
+}
+
+impl WorktreeMetadata<'_> {
+    fn is_dir(&self) -> bool {
+        match self {
+            Self::Live(metadata) => metadata.is_dir(),
+            #[cfg(windows)]
+            Self::Cached(metadata) => metadata.file_type.is_dir(),
+        }
+    }
+
+    fn is_symlink(&self) -> bool {
+        match self {
+            Self::Live(metadata) => metadata.is_symlink(),
+            #[cfg(windows)]
+            Self::Cached(metadata) => metadata.file_type.is_symlink(),
+        }
+    }
+
+    fn len(&self) -> u64 {
+        match self {
+            Self::Live(metadata) => metadata.len(),
+            #[cfg(windows)]
+            Self::Cached(metadata) => metadata.size,
+        }
+    }
+
+    fn stat(&self) -> std::result::Result<gix_index::entry::Stat, std::time::SystemTimeError> {
+        match self {
+            Self::Live(metadata) => gix_index::entry::Stat::from_fs(metadata),
+            #[cfg(windows)]
+            Self::Cached(metadata) => Ok(metadata.stat()),
+        }
+    }
+
+    fn mode_change(
+        &self,
+        mode: gix_index::entry::Mode,
+        caps: &gix_fs::Capabilities,
+    ) -> Option<gix_index::entry::mode::Change> {
+        match self {
+            Self::Live(metadata) => mode.change_to_match_fs(metadata, caps.symlink, caps.executable_bit),
+            #[cfg(windows)]
+            Self::Cached(metadata) => mode.change_to_match_fs_with_values(
+                metadata.file_type.is_file(),
+                metadata.file_type.is_dir(),
+                metadata.file_type.is_symlink(),
+                false,
+                caps.symlink,
+                caps.executable_bit,
+            ),
         }
     }
 }
@@ -606,6 +809,8 @@ where
     worktree_reads: &'a AtomicUsize,
     odb_bytes: &'a AtomicU64,
     odb_reads: &'a AtomicUsize,
+    #[cfg(windows)]
+    symlink_size: &'a mut u32,
 }
 
 impl<'a, Find> traits::ReadData<'a> for ReadDataImpl<'a, Find>
@@ -648,6 +853,11 @@ where
                 std::fs::read_link(self.path).or_raise(|| message("Could not read symbolic link"))?,
             )?);
             self.buf.extend_from_slice(&symlink_path);
+            // Git for Windows saves the encoded target length in the index.
+            #[cfg(windows)]
+            {
+                *self.symlink_size = symlink_path.len() as u32;
+            }
             self.worktree_bytes.fetch_add(self.buf.len() as u64, Ordering::Relaxed);
             Stream {
                 inner: ToGitOutcome::Buffer(self.buf),
@@ -776,5 +986,19 @@ impl Conflict {
                 seen,
             )
         })
+    }
+}
+
+fn verified_worktree_path<'a>(
+    stack: &'a mut SymlinkCheck,
+    rela_path: &BStr,
+    failure: impl Fn(&'static str) -> EntryError,
+) -> ExnResult<Option<&'a Path>, EntryError> {
+    let relative = gix_path::from_byte_slice(rela_path).or_raise_typed(|| failure("decode index path"))?;
+    match stack.verified_path(relative) {
+        Ok(_) => Ok(Some(stack.inner.current())),
+        Err(err) if crate::stack::is_symlink_step_error(&err) => Ok(None),
+        Err(err) if gix_fs::io_err::is_not_found(err.kind(), err.raw_os_error()) => Ok(None),
+        Err(err) => Err(err.and_raise_typed(failure("access worktree path"))),
     }
 }

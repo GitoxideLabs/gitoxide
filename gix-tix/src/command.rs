@@ -65,6 +65,9 @@ enum Command {
     /// Manage commit and tree enrichments.
     #[command(subcommand)]
     Enrich(enrich::Command),
+    /// Refresh information from the repository's forge.
+    #[command(subcommand)]
+    Forge(Forge),
     /// Add staged changes, or worktree changes when nothing is staged, to HEAD.
     Amend(Amend),
     /// Move changes introduced by HEAD into the worktree.
@@ -100,6 +103,12 @@ enum Command {
         #[command(subcommand)]
         command: Option<WorktrunkCommand>,
     },
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum Forge {
+    /// Synchronize CI results into the worktree's cache.
+    Sync,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -397,6 +406,11 @@ impl Platform {
         let command = match command {
             Command::RefTree(args) => return print_ref_tree(&repository, args),
             Command::Show(args) => return show(&repository, args),
+            Command::Forge(Forge::Sync) => {
+                let count = crate::forge::sync(&repository)?;
+                eprintln!("synced forge CI for {count} commits");
+                return Ok(());
+            }
             Command::Worktrunk { command } => {
                 if matches!(
                     &command,
@@ -454,7 +468,9 @@ impl Platform {
             crate::edit::rebase::session::ensure_idle(&repository)?;
         }
         match command {
-            Command::RefTree(_) | Command::Show(_) => unreachable!("display commands return before logging"),
+            Command::RefTree(_) | Command::Show(_) | Command::Forge(_) => {
+                unreachable!("read and sync commands return before edit handling")
+            }
             Command::Amend(args) => {
                 let graph = crate::edit::loaded_view_graph(&repository)?;
                 let output_repository = repository.clone();
@@ -728,21 +744,30 @@ fn write_history(
 
     let change_ids = crate::change_id::abbreviations(repository, app.rows.iter().map(|row| row.id), 7)?;
 
+    let forge_ci = crate::forge::Target::discover(repository)
+        .and_then(|target| target.map(|target| target.load()).transpose())
+        .unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "ignored forge CI cache");
+            None
+        })
+        .unwrap_or_default();
+    let marker = |id| {
+        let mut marker = crate::enrich::marker(
+            todo_ids.contains(&id),
+            enrichment_note_ids.contains(&id),
+            checks_pass_messages.get(&id).map(|message| message.as_bstr()),
+            refackiewed_ids.contains(&id),
+        );
+        marker.push_str(forge_ci.marker(id));
+        marker
+    };
     let mailmap = repository.open_mailmap();
     let lanes = app.render_lanes(0..app.rows.len());
     let head = crate::decoration_head(&decorations);
     let enrichment_gutter = app
         .rows
         .iter()
-        .map(|row| {
-            Line::raw(crate::enrich::marker(
-                todo_ids.contains(&row.id),
-                enrichment_note_ids.contains(&row.id),
-                checks_pass_messages.get(&row.id).map(|message| message.as_bstr()),
-                refackiewed_ids.contains(&row.id),
-            ))
-            .width()
-        })
+        .map(|row| Line::raw(marker(row.id)).width())
         .max()
         .unwrap_or_default();
     let ambiguity_gutter = (!change_ids.ambiguous.is_empty()).then(|| Line::raw("💥").width());
@@ -756,12 +781,7 @@ fn write_history(
             note_ids.contains(&row.id),
             change_ids.values.get(&row.id).copied(),
         );
-        let enrichment_marker = crate::enrich::marker(
-            todo_ids.contains(&row.id),
-            enrichment_note_ids.contains(&row.id),
-            checks_pass_messages.get(&row.id).map(|message| message.as_bstr()),
-            refackiewed_ids.contains(&row.id),
-        );
+        let enrichment_marker = marker(row.id);
         let ambiguity_marker = if change_ids.ambiguous.contains(&row.id) {
             "💥"
         } else {

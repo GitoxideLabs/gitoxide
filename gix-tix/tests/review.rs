@@ -142,6 +142,98 @@ fn starts_and_finishes_a_review_from_head() -> TestResult {
 }
 
 #[test]
+fn finishing_reports_the_linked_worktree_that_blocks_the_update() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_writable_with_args(
+        "review-linked-worktree.sh",
+        None::<String>,
+        gix_testtools::Creation::Execute,
+    )?;
+    let path = fixture.path().join("repo");
+    let linked = gix::path::realpath(fixture.path().join("linked"))?;
+    success(tix(&path, &["review", "start", "--base", "HEAD^"])?)?;
+    fs::write(path.join("file"), "correction\n")?;
+    git(&path, "add file")?;
+    success(tix(&path, &["amend", "--index"])?)?;
+    let review = gix_testtools::repository::snapshot(&path)?;
+    let other = gix_testtools::repository::snapshot(&linked)?;
+
+    let blocked = failure(tix(&path, &["review", "finish"])?)?;
+    assert!(
+        blocked.contains(linked.to_string_lossy().as_ref()) && blocked.contains("'file'"),
+        "finish identifies both the blocking checkout and file: {blocked}"
+    );
+    assert_eq!(
+        gix_testtools::repository::snapshot(&path)?,
+        review,
+        "the review remains active"
+    );
+    assert_eq!(
+        gix_testtools::repository::snapshot(&linked)?,
+        other,
+        "the linked edit stays intact"
+    );
+    Ok(())
+}
+
+#[test]
+fn finishes_a_multi_commit_review_from_an_ancestor() -> TestResult {
+    for (checkout, branch) in [
+        ("checkout --detach HEAD^", None),
+        ("checkout -b departure HEAD^^", Some("refs/heads/departure\n")),
+    ] {
+        let fixture = fixture()?;
+        let path = fixture.path().join("repo");
+        let base = git(&path, "rev-parse HEAD^")?;
+        fs::write(path.join("file"), "second tip\n")?;
+        git(&path, "commit -am 'second reviewed commit'")?;
+        let tip = git(&path, "rev-parse HEAD")?;
+        success(tix(&path, &["pin", "main"])?)?;
+        git(&path, checkout)?;
+        let departure = git(&path, "rev-parse HEAD")?;
+
+        let started = success(tix(&path, &["review", "start", "--base", base.trim(), "main"])?)?;
+        let (_, change) = ids(&started)?;
+        fs::write(path.join("file"), "correction\n")?;
+        git(&path, "add file")?;
+        success(tix(&path, &["amend", "--index"])?)?;
+        let finished = success(tix(&path, &["review", "finish", change])?)?;
+        let (commit, finished_change) = ids(&finished)?;
+
+        assert_eq!(finished_change, change, "the integrated review retains its change ID");
+        assert_eq!(
+            git(&path, "rev-parse main")?.trim(),
+            commit,
+            "the reviewed branch retains the result"
+        );
+        assert_eq!(
+            git(&path, "rev-parse main^")?,
+            tip,
+            "the result extends the reviewed tip"
+        );
+        assert_eq!(
+            git(&path, "show main:file")?,
+            "correction\n",
+            "finish integrates the review edits"
+        );
+        assert_eq!(
+            git(&path, "rev-parse HEAD")?,
+            departure,
+            "finish restores the saved ancestor"
+        );
+        assert_eq!(
+            git(&path, "symbolic-ref -q HEAD").ok().as_deref(),
+            branch,
+            "finish restores attachment"
+        );
+        assert!(
+            git(&path, "status --porcelain")?.is_empty(),
+            "the returned checkout is clean"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn finishes_an_explicit_review_with_a_replacement_checkout() -> TestResult {
     let fixture = fixture()?;
     let path = fixture.path().join("repo");

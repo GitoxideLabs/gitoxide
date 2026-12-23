@@ -152,7 +152,7 @@ impl Target<'_> {
                     }
                     let status = validation.add_child("status");
                     let mut iter = linked_repo
-                        .status(status)
+                        .status(status, Some(linked_repo.status_thread_pool(None, None)?))
                         .or_raise(|| message("Could not prepare status for the linked worktree"))?
                         // Never let status.showUntrackedFiles hide files that removal would destroy.
                         .untracked_files(crate::status::UntrackedFiles::Files)

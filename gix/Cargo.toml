@@ -156,7 +156,7 @@ encoding-asian = ["gix-filter?/encoding-asian"]
 command = ["dep:gix-command", "gix-object/signature"]
 
 ## Obtain information similar to `git status`.
-status = ["gix-status", "dirwalk", "index", "blob-diff", "gix-diff/index"]
+status = ["gix-status", "dirwalk", "index", "blob-diff", "gix-diff/index", "command", "fsmonitor"]
 
 ## Expose object database connectivity checks as `gix::fsck`.
 fsck = ["dep:gix-fsck"]
@@ -200,6 +200,8 @@ status-monitor = ["notify", "status"]
 ## Access to credential helpers, which provide credentials for URLs.
 # Note that `gix-negotiate` just piggibacks here, as 'credentials' is equivalent to 'fetch & push' right now.
 credentials = ["dep:gix-credentials", "dep:gix-prompt", "dep:gix-negotiate"]
+## Provide native macOS Keychain access through `credentials::keyring`.
+macos-keychain = ["credentials", "gix-credentials/macos-keychain"]
 
 ## Add, inspect, update, relocate, and remove worktrees.
 worktree-mutation = [
@@ -281,6 +283,8 @@ async-network-client = [
     "attributes",
     "credentials",
 ]
+## Expose `protocol::transport::gix_reqwest` with rustls for HTTP APIs independently of Git transports.
+reqwest-client-rustls = ["gix-transport/reqwest-client-rustls"]
 ## Use this if your crate uses `async-std` as runtime, and enable basic runtime integration when connecting to remote servers via the `git://` protocol.
 async-network-client-async-std = [
     "async-std",

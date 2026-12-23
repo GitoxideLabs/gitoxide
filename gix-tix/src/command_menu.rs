@@ -45,6 +45,7 @@ pub(crate) enum CommandId {
     #[cfg(feature = "blocking-network-client")]
     Fetch,
     Push,
+    ForgeSync,
     StartReview,
     FinishReview,
     Squash,
@@ -113,6 +114,7 @@ const BINDINGS: &[(CommandId, CommandGroup, &str, Action)] = {
         #[cfg(feature = "blocking-network-client")]
         (Id::Fetch, Actions, "aF", Action::Fetch),
         (Id::Push, Actions, "aP", Action::Push),
+        (Id::ForgeSync, Actions, "ag", Action::ForgeSync),
         (Id::StartReview, Actions, "ar", Action::Review),
         (Id::FinishReview, Actions, "ar", Action::Review),
         (Id::Squash, Actions, "as", Action::Squash),
@@ -293,6 +295,7 @@ impl Command {
             #[cfg(feature = "blocking-network-client")]
             CommandId::Fetch => "Fetch the configured remote in the background.",
             CommandId::Push => "Push the active branch in the background.",
+            CommandId::ForgeSync => "Refresh GitHub Actions results for this worktree in the background.",
             CommandId::StartReview => "Choose a base and review the selected history as worktree changes.",
             CommandId::FinishReview => "Finish the review and return to its recorded checkout.",
             CommandId::Squash => "Fold the selected commit into an eligible ancestor.",
@@ -327,6 +330,7 @@ impl Command {
 
     pub(crate) fn search_prefix(&self) -> &'static str {
         match self.group {
+            CommandGroup::Actions if self.id == CommandId::ForgeSync => "Actions",
             CommandGroup::Actions if self.id == CommandId::Discard => "Actions worktree",
             CommandGroup::Actions
                 if matches!(
@@ -411,7 +415,7 @@ pub(crate) fn commands(app: &App, decorations: &Decorations, has_verifiable_sign
     }
 
     let selected_is_segment = app.selected_is_segment();
-    if app.actions_visible() {
+    if app.commit_actions_visible() {
         if app.can_discard() {
             push(CommandId::Discard, 0, "discard", true);
         }
@@ -529,6 +533,9 @@ pub(crate) fn commands(app: &App, decorations: &Decorations, has_verifiable_sign
         if app.changes_focus.is_none() && app.can_attach() {
             push(CommandId::Attach, 1, "attach", true);
         }
+    }
+    if app.forge_sync_available {
+        push(CommandId::ForgeSync, 1, "Forge sync", true);
     }
 
     if !selected_is_segment && let Some(row) = app.selected.and_then(|index| app.rows.get(index)) {

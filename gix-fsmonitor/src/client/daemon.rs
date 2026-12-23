@@ -51,10 +51,72 @@ pub fn query(
     start: impl FnOnce() -> Result<std::result::Result<(), gix_command::Context>>,
     options: Options,
 ) -> Result<Vec<u8>> {
-    let _span = gix_trace::coarse!("gix_fsmonitor::client::daemon::query", protocol = 2);
-    let mut stream = match connect(socket_path, &options) {
+    query_inner(socket_path, token, Some(start), options)
+}
+
+/// Query an already-running filesystem monitor with the connection and exchange limits of [`query()`].
+/// Missing endpoints and refused connections return an error and leave startup to the caller.
+pub fn query_running(socket_path: &Path, token: &BStr, options: Options) -> Result<Vec<u8>> {
+    query_inner(
+        socket_path,
+        token,
+        None::<fn() -> Result<std::result::Result<(), gix_command::Context>>>,
+        options,
+    )
+}
+
+/// Query a running Windows daemon after checking the ownership of the connected pipe.
+///
+/// Return `None` if the pipe is absent, busy, or has a different owner.
+/// This discovery request makes a single connection attempt, never starts a daemon, and resolves
+/// `options` only after verifying the pipe. The exchange honors the timeout and response limit.
+#[cfg(windows)]
+pub fn query_running_owned(
+    socket_path: &Path,
+    token: &BStr,
+    options: impl FnOnce() -> Result<Options>,
+) -> Result<Option<Vec<u8>>> {
+    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+
+    let _span = gix_trace::coarse!("gix_fsmonitor::client::daemon::query_running_owned", protocol = 2);
+    let pipe = crate::normalize_endpoint(socket_path)
+        .and_then(|path| crate::pipe::name(&path))
+        .or_raise(|| message("Could not resolve the filesystem monitor pipe"))?;
+    let mut stream = match crate::named_pipe::Stream::connect(&pipe, None) {
         Ok(stream) => stream,
-        Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
+        Err(err)
+            if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused)
+                || err.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) =>
+        {
+            return Ok(None);
+        }
+        Err(err) => return Err(err.and_raise(message("Could not connect to the filesystem monitor"))),
+    };
+    if !stream
+        .is_owned_by_current_user(socket_path)
+        .or_raise(|| message("Could not verify the filesystem monitor pipe owner"))?
+    {
+        return Ok(None);
+    }
+    let options = options()?;
+    stream
+        .set_timeout(options.socket_timeout)
+        .or_raise(|| message("Could not configure the filesystem monitor exchange deadline"))?;
+    exchange(&mut stream, token, options.max_response_size)
+        .map(Some)
+        .or_raise(|| message("Could not query the filesystem monitor"))
+}
+
+fn query_inner(
+    socket_path: &Path,
+    token: &BStr,
+    start: Option<impl FnOnce() -> Result<std::result::Result<(), gix_command::Context>>>,
+    options: Options,
+) -> Result<Vec<u8>> {
+    let _span = gix_trace::coarse!("gix_fsmonitor::client::daemon::query", protocol = 2);
+    let mut stream = match (connect(socket_path, &options), start) {
+        (Ok(stream), _) => stream,
+        (Err(err), Some(start)) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
             gix_trace::debug!(error_kind = ?err.kind(), "filesystem monitor daemon is not listening");
             gix_trace::debug!("invoking filesystem monitor daemon startup callback");
             if let Err(context) = start()
@@ -109,7 +171,7 @@ pub fn query(
                 })
                 .or_raise(|| message("Could not connect to the filesystem monitor after starting it"))?
         }
-        Err(err) => {
+        (Err(err), _) => {
             gix_trace::debug!(error_kind = ?err.kind(), "filesystem monitor daemon connection failed");
             return Err(err).or_raise(|| message("Could not connect to the filesystem monitor"));
         }

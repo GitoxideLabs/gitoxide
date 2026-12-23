@@ -810,6 +810,50 @@ without trading responsiveness for metadata that is not visible.
   The commit pane displays the enrichment note, the checks-pass title and body in
   green, then the commit message, with separators between them. Unselected rows
   and `tix show` retain only the commit title.
+- `tix forge sync` refreshes GitHub Actions state for the forge repository
+  selected from the active branch's fetch remote, including the remembered
+  branch while detached, then the default or sole GitHub fetch remote. It uses
+  HTTPS via `gix-reqwest` and makes one request for up to
+  100 recent workflow runs. Within each workflow, event and head branch, the
+  newest run for a commit supersedes earlier runs. Across workflows, active runs
+  take precedence, then failure, incomplete results, and success.
+- On macOS, in a trusted Git directory, `tix.forge.githubKeychainService` and
+  `tix.forge.githubKeychainAccount` together select a generic password item in the
+  login Keychain. Only user Git config supplies the selector. Manual sync and the
+  initial foreground configuration of automatic polling resolve the item. The
+  background worker uses the resulting sensitive bearer header in memory for
+  `https://api.github.com`. Changes to the selector or item take effect in a new
+  Tix session. A lookup error pauses automatic polling and leaves the last
+  observation available as stale. Sync without a selector is anonymous, as is
+  sync on other platforms. An anonymous rate-limit delay gives way to the
+  authenticated budget when credentials become available.
+- Forge CI observations are cached by full commit SHA under the worktree's Git
+  directory at `tix/forge/github/<owner>/<repo>/ci.json`. The TUI and `tix show`
+  place `⏳`, `🟢`, `🔴`, or `⚪` beside existing enrichments for queued or running,
+  passed, failed, or incomplete CI. A selected row shows its status and identifies
+  PR CI, which GitHub can run on a merge result while reporting the PR head SHA.
+  A different commit with the same tree has its own CI result.
+- The interactive history view synchronizes forge CI in a background worker.
+  When a GitHub fetch remote is available for the worktree, the command palette
+  (`p`) and Actions menu (`a g`) offer **Forge sync** in history and the ref-tree.
+  Manual sync starts a background refresh regardless of the polling interval
+  and reports completion or errors in the active view. History and the ref-tree
+  use the background progress area while a sync is running.
+  An in-flight refresh for the same forge target prevents a duplicate request.
+  `tix.forge.syncInterval` sets the interval in seconds and defaults to 120.
+  Set it to zero for manual sync only. With automatic sync enabled, regaining
+  terminal focus refreshes authenticated CI once the cached observation is at
+  least `tix.forge.focusFreshness` seconds old. The setting defaults to 30.
+  The same window delays focus retries after a failed sync. GitHub's reported
+  rate limit delays all requests. Errors retain the last observation and the TUI
+  marks it stale. `tix show` and `--quit-on-finish` read cached results.
+- Interactive Tix publishes the OSC 1337 user variable `remote-branch-ci-status`
+  on startup and when its value changes. It reads the active branch's configured
+  remote-tracking tip for the selected forge when that commit is in the history
+  view. Queued or running CI yields `pending`, failed CI yields `failure`, and
+  passed CI yields `success`. A tip outside the history view or an unavailable
+  result, including incomplete CI, unsets the variable with the name-only
+  `SetUserVar=remote-branch-ci-status` payload.
 - Commit and selected-note titles render Markdown styling. Block-shaped title
   output is flattened onto the single history row; plain command output retains
   the rendered text without terminal styling. Markdown code preserves the
@@ -2332,8 +2376,9 @@ views.
   commit, so finishing one cannot consume another review's return path.
   Finishing maps the recorded return target through the rewrite, deletes that
   exact pin with the review resources, and uses normal time-travel checkout
-  semantics to restore attached or detached HEAD. Existing symbolic review refs
-  remain readable.
+  semantics to restore attached or detached HEAD. The saved checkout can be
+  the review base or another ancestor of the reviewed tip. Existing symbolic
+  review refs remain readable.
 - Reviewed-tip refs are resources, not traversal tips; review-root refs retain
   review history without named or pin decorations. Reviewed-tip refs
   remain visible in every ref mode: one active ref is shown as `review`, while
@@ -2364,6 +2409,9 @@ views.
   after it; with multiple leaves they branch directly after the finished review.
   AutoMerge boundaries and their descendants rebuild after the input refs settle;
   they do not become insertion points for the reviewed history.
+  Finishing checks the update in every affected checkout before moving refs. If
+  local changes block the update, it reports the affected worktree's path and
+  leaves the review active.
   The resulting review commit's current patch is automatically marked
   `refackiewed` (`✨`), including an empty patch. This marks the finished review
   commit even when checkout returns to a descendant. The approval and review-ref
@@ -2413,7 +2461,7 @@ views.
   descendants. A checkout conflict exits nonzero without materializing it.
 - On success, both commands print only the full Git commit ID and full Tix
   change ID of the resulting review commit, separated by a space, on stdout.
-  Finishing reports that commit even when `HEAD` returns to a descendant.
+  Finishing reports the integrated review commit regardless of the restored checkout.
 
 ### Delete commits
 
@@ -3118,9 +3166,9 @@ views.
 - Index changes refresh only affected worktree paths when possible, while staged
   status is recomputed with configured rename detection. Ignore, attribute, and
   other status dependencies widen coverage when needed for a correct snapshot.
-- Monitored status uses at most three tracked-file workers on macOS, matching
-  `gix status` to avoid excessive CPU spent in concurrent metadata checks.
-  Other platforms retain their available parallelism.
+- Monitored status reuses a worker pool sized by `gitoxide.core.ioThreads`,
+  matching `gix status`. The default is four workers on macOS and one per
+  logical core elsewhere. Zero selects all logical cores.
 - Staged status reuses one detached index expanded from the captured `HEAD` tree
   while its tree ID and effective path-protection settings remain unchanged.
   Full, configuration, layout, and status-target invalidations discard it.
