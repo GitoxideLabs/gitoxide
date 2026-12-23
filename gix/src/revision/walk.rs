@@ -546,13 +546,23 @@ pub(crate) struct Objects<'repo> {
     pub(crate) shallow: Option<crate::shallow::Commits>,
 }
 
+impl<'repo> Objects<'repo> {
+    fn is_shallow(&self, id: &gix_hash::oid) -> bool {
+        self.shallow
+            .as_ref()
+            .is_some_and(|commits| commits.binary_search(&id.to_owned()).is_ok())
+    }
+
+    #[cfg(feature = "revision")]
+    pub(crate) fn parent_ids(&self, commit: &crate::Commit<'repo>) -> impl Iterator<Item = crate::Id<'repo>> {
+        let shallow = self.is_shallow(&commit.id);
+        commit.parent_ids().take_while(move |_| !shallow)
+    }
+}
+
 impl Find for Objects<'_> {
     fn try_find<'a>(&self, id: &gix_hash::oid, buffer: &'a mut Vec<u8>) -> Result<Option<gix_object::Data<'a>>> {
-        if self
-            .shallow
-            .as_ref()
-            .is_none_or(|commits| commits.binary_search(&id.to_owned()).is_err())
-        {
+        if !self.is_shallow(id) {
             return self.repo.objects.try_find(id, buffer);
         }
         let Some(data) = self.repo.objects.try_find(id, buffer)? else {
