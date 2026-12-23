@@ -10,6 +10,7 @@ mod diff_colors;
 mod edit;
 mod emoji;
 mod enrich;
+mod forge;
 mod github;
 mod graph_tiles;
 mod history;
@@ -1509,6 +1510,11 @@ fn event_loop(
     let (mut view_repository, recovered_at_startup) = open_history_repository(&mut repository_path, &common_dir)?;
     view_repository.object_cache_size(None);
     let mut app = App::new(1);
+    let mut forge_enabled = !preview_mode && !recovered_at_startup;
+    let mut forge_monitor = forge::Monitor::default();
+    if forge_enabled && let Err(err) = forge_monitor.configure(&view_repository, !quit_on_finish, &mut app.forge_ci) {
+        tracing::warn!(error = %err, "could not configure forge CI sync");
+    }
     let mut repository_monitor = if preview_mode {
         None
     } else {
@@ -1720,6 +1726,9 @@ fn event_loop(
             worktree_changes = None;
             worktree_status_retry = None;
             line_diff_pool = None;
+            forge_enabled = false;
+            forge_monitor = forge::Monitor::default();
+            app.forge_ci = forge::Snapshot::default();
             tracing::warn!(common_dir = %repository_path.display(), "worktree disappeared; recovered with common repository");
             sync_worktree_monitor(&mut repository_monitor, false, true, || Ok(recovered))?;
             app.leave_attention("worktree removed; using the common repository without worktree changes");
@@ -1757,6 +1766,20 @@ fn event_loop(
             filesystem_responses.observe_monitor(&outcome.changes, &outcome.statistics);
             monitor_changes = outcome.changes;
         }
+        if forge_enabled && (monitor_changes.configuration || monitor_changes.references) {
+            match open_repository(&repository_path, repository_is_bare, false)
+                .and_then(|repo| forge_monitor.configure(&repo, !quit_on_finish, &mut app.forge_ci))
+            {
+                Ok(changed) => dirty |= changed,
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not reconfigure forge CI sync");
+                    forge_monitor = forge::Monitor::default();
+                    app.forge_ci = forge::Snapshot::default();
+                    dirty = true;
+                }
+            }
+        }
+        dirty |= forge_monitor.service(&mut app.forge_ci);
         let checkout_changed = monitor_changes.references
             || monitor_changes.index
             || monitor_changes.layout
@@ -2831,6 +2854,7 @@ fn event_loop(
             history_status_timeout,
             line_diff_timeout,
             background_task_timeout,
+            forge_monitor.timeout(Instant::now()),
             picker_timeout,
         ]
         .into_iter()

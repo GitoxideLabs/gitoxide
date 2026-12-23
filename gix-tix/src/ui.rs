@@ -869,7 +869,8 @@ fn draw_history(
         })
         .collect();
     let lanes = app.render_lanes(start..render_end);
-    let enrichment_gutter = Line::raw("🚧📝✔️✨").width() as u16;
+    let show_forge = !app.forge_ci.records.is_empty();
+    let enrichment_gutter = Line::raw("🚧📝✔️✨").width() as u16 + if show_forge { 2 } else { 0 };
     let has_duplicate_change_id = app.has_duplicate_change_ids();
     let change_id_gutter = if has_duplicate_change_id {
         Line::raw("👯‍♂️").width() as u16
@@ -1322,6 +1323,7 @@ fn draw_history(
         let checks_marker = app
             .checks_pass_message(row.id)
             .map_or("", crate::enrich::checks_pass_marker);
+        let forge_marker = app.forge_ci.marker(row.id);
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::raw(if app.todo(row.id) { "🚧" } else { "  " }),
@@ -1331,6 +1333,14 @@ fn draw_history(
                     " ".repeat(2usize.saturating_sub(Line::raw(checks_marker).width()))
                 )),
                 Span::raw(if app.refackiewed(row.id) { "✨" } else { "  " }),
+                Span::raw(if show_forge {
+                    format!(
+                        "{forge_marker}{}",
+                        " ".repeat(2usize.saturating_sub(Line::raw(forge_marker).width()))
+                    )
+                } else {
+                    String::new()
+                }),
             ])),
             Rect::new(body.x, y, enrichment_gutter, 1),
         );
@@ -1708,6 +1718,11 @@ fn draw_history(
         State::Cancelled => " · cancelled",
     };
     let mut footer_spans = vec![Span::raw(status)];
+    if let Some(ci) = app.selected_history_commit().and_then(|id| app.forge_ci.get(id)) {
+        let scope = if ci.pull_request { "PR CI" } else { "CI" };
+        let stale = if app.forge_ci.stale { " (stale)" } else { "" };
+        footer_spans.push(Span::raw(format!(" · {scope} {}{stale}", ci.label())));
+    }
     let mut actions_prefix_spans = Vec::new();
     if app.actions_visible() {
         actions_prefix_spans.push(Span::raw(" · "));
@@ -5505,6 +5520,30 @@ Native tests: 2s"
             !rendered_line(&terminal, 0).contains("fast checks"),
             "unselected rows keep the checks emoji without their message title"
         );
+        app.selected = Some(0);
+        use crate::forge::{Ci, Status};
+        for (status, marker) in [(Status::Running, "⏳"), (Status::Passed, "🟢"), (Status::Failed, "🔴")] {
+            app.forge_ci.records.insert(
+                id.to_hex().to_string(),
+                Ci {
+                    status,
+                    pull_request: true,
+                },
+            );
+            terminal.draw(|frame| draw(frame, &mut app, &head))?;
+            let row = terminal.backend().buffer();
+            assert_eq!(
+                row[(4, 0)].symbol(),
+                "©",
+                "forge CI keeps the local checks emoji visible"
+            );
+            assert_eq!(
+                row[(8, 0)].symbol(),
+                marker,
+                "the current forge CI state uses its own gutter slot"
+            );
+            assert_eq!(row[(10, 0)].symbol(), ">", "CI updates preserve the selection offset");
+        }
         Ok(())
     }
 

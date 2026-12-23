@@ -1,0 +1,368 @@
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::PathBuf,
+    sync::mpsc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use gix::{
+    ObjectId, Result,
+    error::{OptionExt, ResultExt, bail, message},
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Repository {
+    GitHub(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Target {
+    repository: Repository,
+    git_dir: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+// The order determines which result is displayed when several workflows report on one commit.
+pub(crate) enum Status {
+    Passed,
+    Incomplete,
+    Failed,
+    Queued,
+    Running,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct Ci {
+    pub status: Status,
+    pub pull_request: bool,
+}
+
+impl Ci {
+    pub(crate) fn marker(&self) -> &'static str {
+        match self.status {
+            Status::Queued | Status::Running => "⏳",
+            Status::Passed => "🟢",
+            Status::Failed => "🔴",
+            Status::Incomplete => "⚪",
+        }
+    }
+
+    pub(crate) fn label(&self) -> &'static str {
+        match self.status {
+            Status::Queued => "queued",
+            Status::Running => "running",
+            Status::Passed => "passed",
+            Status::Failed => "failed",
+            Status::Incomplete => "incomplete",
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub(crate) struct Snapshot {
+    observed_at: u64,
+    retry_at: u64,
+    #[serde(default)]
+    pub stale: bool,
+    pub records: BTreeMap<String, Ci>,
+}
+
+impl Snapshot {
+    pub(crate) fn get(&self, id: ObjectId) -> Option<&Ci> {
+        if self.records.is_empty() {
+            return None;
+        }
+        self.records.get(&*id.hex_to_buf(&mut [0; 64]))
+    }
+
+    pub(crate) fn marker(&self, id: ObjectId) -> &'static str {
+        self.get(id).map_or("", Ci::marker)
+    }
+
+    fn delay(&self, interval: Duration, now: u64) -> Duration {
+        Duration::from_secs(
+            self.observed_at
+                .saturating_add(interval.as_secs())
+                .max(self.retry_at)
+                .saturating_sub(now),
+        )
+    }
+}
+
+pub(crate) enum Fetch {
+    Updated {
+        records: BTreeMap<String, Ci>,
+        retry_at: u64,
+    },
+    RateLimited(u64),
+}
+
+impl Target {
+    pub(crate) fn discover(repo: &gix::Repository) -> Result<Option<Self>> {
+        let Some(github) = crate::github::find_repository(repo)? else {
+            return Ok(None);
+        };
+        Ok(Some(Target {
+            repository: Repository::GitHub(github.full_name.to_ascii_lowercase()),
+            git_dir: gix::path::realpath(repo.git_dir())
+                .or_raise(|| message("could not resolve the worktree Git directory"))?,
+        }))
+    }
+
+    fn cache_path(&self) -> PathBuf {
+        match &self.repository {
+            Repository::GitHub(name) => self.git_dir.join("tix/forge/github").join(name).join("ci.json"),
+        }
+    }
+
+    pub(crate) fn load(&self) -> Result<Snapshot> {
+        let path = self.cache_path();
+        match fs::read(&path) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_else(|err| {
+                tracing::warn!(%err, path = %path.display(), "ignored malformed forge CI cache");
+                Snapshot::default()
+            })),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Snapshot::default()),
+            Err(err) => Err(err).or_raise(|| message!("could not read forge CI cache at {}", path.display())),
+        }
+    }
+
+    fn sync(&self, interval: Option<Duration>) -> Result<(Snapshot, bool)> {
+        // Hold the cache lock across the request so a second Tix cannot replace a fresher observation.
+        let mut lock = gix::lock::File::acquire_to_update_resource(
+            self.cache_path(),
+            gix::lock::acquire::Fail::Immediately,
+            Some(self.git_dir.clone()),
+            Default::default(),
+        )
+        .or_raise(|| message("could not lock forge CI cache"))?;
+        let mut snapshot = self.load()?;
+        let now = unix_seconds();
+        if snapshot.retry_at > now || interval.is_some_and(|interval| !snapshot.delay(interval, now).is_zero()) {
+            return Ok((snapshot, false));
+        }
+        let fetched = match &self.repository {
+            Repository::GitHub(name) => crate::github::fetch_ci(name)?,
+        };
+        let updated = match fetched {
+            Fetch::Updated { records, retry_at } => {
+                snapshot = Snapshot {
+                    observed_at: unix_seconds(),
+                    retry_at,
+                    records,
+                    stale: false,
+                };
+                true
+            }
+            Fetch::RateLimited(retry_at) => {
+                snapshot.retry_at = retry_at;
+                snapshot.stale = true;
+                false
+            }
+        };
+        serde_json::to_writer(&mut lock, &snapshot).or_raise(|| message("could not write forge CI cache"))?;
+        lock.commit().or_raise(|| message("could not publish forge CI cache"))?;
+        Ok((snapshot, updated))
+    }
+}
+
+pub(crate) fn sync(repo: &gix::Repository) -> Result<usize> {
+    let target = Target::discover(repo)?.ok_or_raise(|| message("forge sync requires a github.com fetch remote"))?;
+    let (snapshot, updated) = target.sync(None)?;
+    if !updated {
+        bail!(message!(
+            "forge CI is rate limited for another {} seconds",
+            snapshot.retry_at.saturating_sub(unix_seconds())
+        ));
+    }
+    Ok(snapshot.records.len())
+}
+
+pub(crate) fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn interval(repo: &gix::Repository) -> Result<Duration> {
+    let seconds = repo
+        .config_snapshot()
+        .try_integer("tix.forge.syncInterval")?
+        .unwrap_or(120);
+    let seconds = u64::try_from(seconds).or_raise(|| message("tix.forge.syncInterval must be nonnegative"))?;
+    Ok(Duration::from_secs(seconds))
+}
+
+#[derive(Default)]
+pub(crate) struct Monitor {
+    target: Option<Target>,
+    interval: Duration,
+    next: Option<Instant>,
+    receiver: Option<mpsc::Receiver<Result<(Snapshot, bool)>>>,
+}
+
+impl Monitor {
+    pub(crate) fn configure(
+        &mut self,
+        repo: &gix::Repository,
+        automatic: bool,
+        snapshot: &mut Snapshot,
+    ) -> Result<bool> {
+        let target = Target::discover(repo)?;
+        let interval = if automatic && target.is_some() {
+            interval(repo)?
+        } else {
+            Duration::ZERO
+        };
+        if target != self.target {
+            self.receiver = None;
+            *snapshot = target.as_ref().map(Target::load).transpose()?.unwrap_or_default();
+        } else if interval == self.interval {
+            return Ok(false);
+        }
+        self.target = target;
+        self.interval = interval;
+        self.schedule(snapshot);
+        Ok(true)
+    }
+
+    fn schedule(&mut self, snapshot: &Snapshot) {
+        self.next = (!self.interval.is_zero())
+            .then(|| Instant::now().checked_add(snapshot.delay(self.interval, unix_seconds())))
+            .flatten();
+    }
+
+    pub(crate) fn service(&mut self, snapshot: &mut Snapshot) -> bool {
+        if let Some(receiver) = self.receiver.as_ref() {
+            let result = match receiver.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Disconnected) => Err(message("forge CI worker stopped unexpectedly").into()),
+            };
+            self.receiver = None;
+            match result {
+                Ok((updated, _)) => {
+                    self.schedule(&updated);
+                    let changed = snapshot.records != updated.records || snapshot.stale != updated.stale;
+                    *snapshot = updated;
+                    if changed {
+                        return true;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "forge CI sync failed");
+                    self.next = (!self.interval.is_zero())
+                        .then(|| Instant::now().checked_add(self.interval))
+                        .flatten();
+                    return !std::mem::replace(&mut snapshot.stale, true);
+                }
+            }
+        }
+        if crate::take_due(&mut self.next, Instant::now())
+            && let Some(target) = self.target.clone()
+        {
+            let (sender, receiver) = mpsc::channel();
+            let interval = self.interval;
+            std::thread::spawn(gix::trace::in_thread(move || {
+                let _ = sender.send(target.sync(Some(interval)));
+            }));
+            self.receiver = Some(receiver);
+        }
+        false
+    }
+
+    pub(crate) fn timeout(&self, now: Instant) -> Option<Duration> {
+        if self.receiver.is_some() {
+            return Some(crate::REF_EVENT_INTERVAL);
+        }
+        self.next.map(|next| next.saturating_duration_since(now))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_and_timer_are_private_to_the_worktree() -> gix::error::TestResult {
+        let fixture = gix_testtools::scripted_fixture_writable("history.sh")?;
+        let linked_path = fixture.path().join("linked");
+        let linked = gix_testtools::git_command(fixture.path())
+            .args(["worktree", "add", "-q", "--detach"])
+            .arg(&linked_path)
+            .status()?;
+        assert!(linked.success(), "the fixture has a linked worktree");
+        let github = "remote.origin.url=https://github.com/Owner/Repo.git";
+        let main = crate::test_repository::open_with(fixture.path(), [github, "tix.forge.syncInterval=240"])?;
+        let linked = crate::test_repository::open_with(&linked_path, [github, "tix.forge.syncInterval=0"])?;
+        let target = Target::discover(&main)?.expect("main has a GitHub remote");
+        let linked_target = Target::discover(&linked)?.expect("linked has the same GitHub remote");
+        let head = main.head_id()?.detach();
+        let snapshot = Snapshot {
+            observed_at: unix_seconds(),
+            retry_at: 0,
+            stale: false,
+            records: BTreeMap::from([(
+                head.to_hex().to_string(),
+                Ci {
+                    status: Status::Running,
+                    pull_request: true,
+                },
+            )]),
+        };
+        let path = target.cache_path();
+        fs::create_dir_all(path.parent().expect("the cache has a parent"))?;
+        fs::write(path, serde_json::to_vec(&snapshot)?)?;
+
+        let mut monitor = Monitor::default();
+        let mut visible = Snapshot::default();
+        assert!(monitor.configure(&main, true, &mut visible)?);
+        assert_eq!(
+            visible.marker(head),
+            "⏳",
+            "the cached CI applies to the reported commit"
+        );
+        assert_eq!(
+            visible.marker(ObjectId::Sha1([0; 20])),
+            "",
+            "a different commit gets no result"
+        );
+        assert!(
+            monitor
+                .timeout(Instant::now())
+                .is_some_and(|delay| delay > Duration::from_secs(235))
+        );
+        assert!(monitor.configure(&linked, true, &mut visible)?);
+        assert_ne!(
+            target.cache_path(),
+            linked_target.cache_path(),
+            "the shared repo has separate worktree caches"
+        );
+        assert!(
+            visible.records.is_empty(),
+            "switching worktrees discards the former cache"
+        );
+        assert_eq!(
+            monitor.timeout(Instant::now()),
+            None,
+            "zero disables the background timer"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_rate_limit_defers_background_sync_past_its_normal_interval() {
+        let snapshot = Snapshot {
+            observed_at: 60,
+            retry_at: 300,
+            stale: true,
+            ..Snapshot::default()
+        };
+        assert_eq!(snapshot.delay(Duration::from_secs(120), 100), Duration::from_secs(200));
+        assert_eq!(snapshot.delay(Duration::from_secs(120), 300), Duration::ZERO);
+    }
+}

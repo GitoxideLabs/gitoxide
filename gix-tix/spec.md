@@ -810,6 +810,23 @@ without trading responsiveness for metadata that is not visible.
   The commit pane displays the enrichment note, the checks-pass title and body in
   green, then the commit message, with separators between them. Unselected rows
   and `tix show` retain only the commit title.
+- `tix forge sync` refreshes public GitHub Actions state for the forge repository
+  selected by the same fetch-remote rules as the PR overlay. It uses HTTPS via
+  `gix-reqwest` without credentials and makes one request for up to 100 recent
+  workflow runs. Within each workflow, event and head branch, the newest run for
+  a commit supersedes earlier runs. Across workflows, active runs take precedence,
+  then failure, incomplete results, and success.
+- Forge CI observations are cached by full commit SHA under the worktree's Git
+  directory at `tix/forge/github/<owner>/<repo>/ci.json`. The TUI and `tix show`
+  place `⏳`, `🟢`, `🔴`, or `⚪` beside existing enrichments for queued or running,
+  passed, failed, or incomplete CI. A selected row shows its status and identifies
+  PR CI, which GitHub can run on a merge result while reporting the PR head SHA.
+  A different commit with the same tree has its own CI result.
+- The interactive history view synchronizes forge CI in a background worker.
+  `tix.forge.syncInterval` sets the interval in seconds and defaults to 120.
+  Set it to zero for manual sync only. `tix show` and `--quit-on-finish` read
+  cached results. GitHub's reported rate limit delays further requests. Errors
+  retain the last observation and the TUI marks it stale.
 - Commit and selected-note titles render Markdown styling. Block-shaped title
   output is flattened onto the single history row; plain command output retains
   the rendered text without terminal styling. Markdown code preserves the

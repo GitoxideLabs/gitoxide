@@ -92,6 +92,14 @@ Titles and PR identity are cached in
 `<common-git-dir>/tix/github/<owner>/<repo>/pulls.json`, shared by all worktrees.
 Closing a PR or disabling the overlay keeps prepared local branches and pins.
 
+## GitHub CI
+
+Run `tix forge sync` to refresh public GitHub Actions results for this worktree.
+The interactive history view refreshes in the background every two minutes.
+Set `git config tix.forge.syncInterval 180` to poll every three minutes, or use
+`0` for manual sync only. The gutter shows ⏳ for active CI, 🟢 for success, 🔴
+for failure, and ⚪ for incomplete runs. `tix show` reads the worktree cache.
+
 ## Marking reviewed patches
 
 Press `n r` to mark the selected patch **refackiewed** (refactored and reviewed)
