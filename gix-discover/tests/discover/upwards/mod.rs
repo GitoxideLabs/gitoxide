@@ -844,6 +844,27 @@ mod submodules {
 
     #[cfg(unix)]
     #[test]
+    fn gitfile_target_is_returned_from_the_repository_that_was_checked() -> TestResult {
+        let root = gix_testtools::scripted_fixture_read_only("make_symlinked_nested_repo.sh")?;
+        let expected_git_dir = gix_path::realpath(root.join("real-parent/repo/.git"))?;
+        for checkout in [root.join("gitfile-checkout"), root.join("gitfile-symlink-checkout")] {
+            let (path, _) = gix_discover::upwards(&checkout)?;
+            let (git_dir, worktree) = path.into_repository_and_work_tree_directories();
+            assert_eq!(
+                git_dir, expected_git_dir,
+                "discovery returns the directory whose ownership it checked for {checkout:?}"
+            );
+            assert_eq!(
+                worktree.as_deref(),
+                Some(checkout.as_path()),
+                "the gitfile identifies its checkout"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn gitfile_is_resolved_from_the_physical_configured_directory() -> TestResult {
         let fixture = gix_testtools::scripted_fixture_read_only("make_submodules.sh")?;
         let parent = fixture.join("with-submodules");
