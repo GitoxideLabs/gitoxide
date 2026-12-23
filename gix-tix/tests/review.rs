@@ -142,6 +142,40 @@ fn starts_and_finishes_a_review_from_head() -> TestResult {
 }
 
 #[test]
+fn finishing_reports_the_linked_worktree_that_blocks_the_update() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_writable_with_args(
+        "review-linked-worktree.sh",
+        None::<String>,
+        gix_testtools::Creation::Execute,
+    )?;
+    let path = fixture.path().join("repo");
+    let linked = gix::path::realpath(fixture.path().join("linked"))?;
+    success(tix(&path, &["review", "start", "--base", "HEAD^"])?)?;
+    fs::write(path.join("file"), "correction\n")?;
+    git(&path, "add file")?;
+    success(tix(&path, &["amend", "--index"])?)?;
+    let review = gix_testtools::repository::snapshot(&path)?;
+    let other = gix_testtools::repository::snapshot(&linked)?;
+
+    let blocked = failure(tix(&path, &["review", "finish"])?)?;
+    assert!(
+        blocked.contains(linked.to_string_lossy().as_ref()) && blocked.contains("'file'"),
+        "finish identifies both the blocking checkout and file: {blocked}"
+    );
+    assert_eq!(
+        gix_testtools::repository::snapshot(&path)?,
+        review,
+        "the review remains active"
+    );
+    assert_eq!(
+        gix_testtools::repository::snapshot(&linked)?,
+        other,
+        "the linked edit stays intact"
+    );
+    Ok(())
+}
+
+#[test]
 fn finishes_a_multi_commit_review_from_an_ancestor() -> TestResult {
     for (checkout, branch) in [
         ("checkout --detach HEAD^", None),

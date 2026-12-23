@@ -2408,6 +2408,9 @@ views.
   after it; with multiple leaves they branch directly after the finished review.
   AutoMerge boundaries and their descendants rebuild after the input refs settle;
   they do not become insertion points for the reviewed history.
+  Finishing checks the update in every affected checkout before moving refs. If
+  local changes block the update, it reports the affected worktree's path and
+  leaves the review active.
   The resulting review commit's current patch is automatically marked
   `refackiewed` (`✨`), including an empty patch. This marks the finished review
   commit even when checkout returns to a descendant. The approval and review-ref
