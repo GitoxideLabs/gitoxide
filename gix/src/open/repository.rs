@@ -212,7 +212,7 @@ impl ThreadSafeRepository {
         options.open_path_as_is = false;
         let retain_inferred_worktree_when_bare = std::mem::take(&mut options.retain_inferred_worktree_when_bare);
         let Options {
-            ref mut git_dir_trust,
+            git_dir_trust,
             configure_related_repository: _,
             ref config_overrides_by_trust,
             object_store_slots,
@@ -234,10 +234,10 @@ impl ThreadSafeRepository {
             ref git_installation_config_path,
             ref system_config_path,
             use_repository_local_environment,
-            ref mut current_dir,
+            current_dir: _,
             reload_worktree: _,
         } = options;
-        let git_dir_trust = git_dir_trust.as_mut().expect("trust must be determined by now");
+        let mut git_dir_trust = git_dir_trust.expect("trust must be determined by now");
         if bail_if_untrusted && matches!(git_dir_trust, RepositoryTrust::Enforced(Trust::Reduced)) {
             return Err(message!(
                 "Full trust is required to open \"{}\", but reduced trust was enforced",
@@ -258,7 +258,10 @@ impl ThreadSafeRepository {
                 .map(|path| {
                     absolute_path(
                         &path,
-                        current_dir.as_deref().expect("BUG: current_dir must be set by caller"),
+                        options
+                            .current_dir
+                            .as_deref()
+                            .expect("BUG: current_dir must be set by caller"),
                     )
                 })
                 .transpose()?;
@@ -288,15 +291,16 @@ impl ThreadSafeRepository {
         }
         let common_dir_ref = common_dir.as_deref().unwrap_or(&git_dir);
 
-        let current_dir = {
-            let current_dir_ref = current_dir.as_mut().expect("BUG: current_dir must be set by caller");
-            if repo_config.precompose_unicode
-                && let Cow::Owned(precomposed) = gix_utils::str::precompose_path((&*current_dir_ref).into())
-            {
-                *current_dir_ref = precomposed;
-            }
-            current_dir_ref.as_path()
-        };
+        if repo_config.precompose_unicode
+            && let Some(current_dir) = options.current_dir.as_mut()
+            && let Cow::Owned(precomposed) = gix_utils::str::precompose_path((&*current_dir).into())
+        {
+            *current_dir = precomposed;
+        }
+        let current_dir = options
+            .current_dir
+            .as_deref()
+            .expect("BUG: current_dir must be set by caller");
 
         let (mut refs, is_linked_worktree) = {
             let reflog = repo_config.reflog.unwrap_or(gix_ref::store::WriteReflog::Disable);
@@ -348,10 +352,20 @@ impl ThreadSafeRepository {
                 use_repository_local_environment,
             )
             .or_raise(|| message("Repository configuration could not be loaded"))?;
+        // Protected policy has no repository context. Without protected conditional includes, both loads agree.
+        let protected_config = (config.includes
+            && matches!(git_dir_trust, RepositoryTrust::Precomputed(_))
+            && resolved
+                .file
+                .sections_by_name_and_filter("includeIf", Safe::directory_filter)
+                .is_some_and(|mut sections| sections.next().is_some()))
+        .then(|| crate::config(None, &options))
+        .transpose()
+        .or_raise(|| message("Protected configuration could not be loaded"))?;
+        let safety_config = protected_config.as_ref().unwrap_or(&resolved.file);
         let safe_dirs = match git_dir_trust {
             RepositoryTrust::Enforced(_) => Vec::new(),
-            RepositoryTrust::Precomputed(_) => resolved
-                .file
+            RepositoryTrust::Precomputed(_) => safety_config
                 .strings_filter(Safe::DIRECTORY, Safe::directory_filter)
                 .unwrap_or_default(),
         };
@@ -367,7 +381,7 @@ impl ThreadSafeRepository {
         let is_safe = |path: &Path| !safe_dirs.is_empty() && check_safe_directory(path).is_ok();
         if discovered_directly
             && matches!(git_dir_trust, RepositoryTrust::Precomputed(_))
-            && requires_explicit_bare(&resolved.file, &git_dir, current_dir)?
+            && requires_explicit_bare(safety_config, &git_dir, current_dir)?
         {
             if bail_if_untrusted {
                 return Err(message!(
@@ -376,9 +390,9 @@ impl ThreadSafeRepository {
                 )
                 .permission_denied_error());
             }
-            *git_dir_trust = RepositoryTrust::Precomputed(Trust::Reduced);
+            git_dir_trust = RepositoryTrust::Precomputed(Trust::Reduced);
             update_repository_section_trust(&mut resolved.file, Trust::Reduced, |_| false);
-        } else if let RepositoryTrust::Precomputed(trust @ Trust::Reduced) = git_dir_trust
+        } else if let RepositoryTrust::Precomputed(trust @ Trust::Reduced) = &mut git_dir_trust
             && (bail_if_untrusted || !safe_dirs.is_empty())
         {
             // Repository configuration can change the checkout after discovery.
@@ -492,7 +506,7 @@ impl ThreadSafeRepository {
             }
 
             // A configured checkout can differ from the one used to determine initial trust.
-            if let RepositoryTrust::Precomputed(trust @ Trust::Full) = git_dir_trust
+            if let RepositoryTrust::Precomputed(trust @ Trust::Full) = &mut git_dir_trust
                 && let Some(worktree) = worktree_dir.as_deref()
                 && !gix_sec::identity::is_path_owned_by_current_user(worktree).unwrap_or(false)
                 && let Err(err) = check_safe_directory(worktree)
@@ -586,6 +600,7 @@ impl ThreadSafeRepository {
         let replacements = replacements.unwrap_or_default();
         let decode_limits =
             gitoxide::Objects::decode_limits(&config.resolved, trust, filter_config_section, lenient_config)?;
+        options.git_dir_trust = Some(git_dir_trust);
 
         Ok(ThreadSafeRepository {
             #[allow(clippy::needless_update, reason = "test-support adds a feature-gated field")]
@@ -623,9 +638,7 @@ impl ThreadSafeRepository {
 }
 
 fn requires_explicit_bare(config: &gix_config::File, git_dir: &Path, current_dir: &Path) -> Result<bool> {
-    let Some(value) = config.string_implicit_filter(Safe::BARE_REPOSITORY, |meta| {
-        meta.source.kind() != gix_config::source::Kind::Repository
-    }) else {
+    let Some(value) = config.string_implicit_filter(Safe::BARE_REPOSITORY, Safe::directory_filter) else {
         return Ok(false);
     };
     let value = value.unwrap_or_default();

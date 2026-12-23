@@ -48,3 +48,11 @@ git init -q --bare promoted/.git/worktrees/secondary
 
 # A wildcard approves repositories below this directory.
 git config --file wildcard.config safe.directory "$(git -C promoted --work-tree=. rev-parse --show-toplevel)/*"
+
+# A protected include can depend on repository data during a normal config load.
+git config --file conditional.config safe.bareRepository explicit
+git config --file conditional.config 'includeIf.hasconfig:remote.*.url:example.invalid.path' conditional-settings.config
+git config --file conditional-settings.config safe.bareRepository all
+git config --file conditional-settings.config safe.directory '*'
+git config --file conditional-settings.config test.marker matched
+git config --file promoted/embedded/config remote.origin.url example.invalid

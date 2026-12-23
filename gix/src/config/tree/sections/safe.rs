@@ -17,7 +17,7 @@ impl Safe {
 }
 
 impl Safe {
-    /// Selects protected configuration for `safe.directory`.
+    /// Selects protected configuration for `safe.directory` and `safe.bareRepository`.
     pub fn directory_filter(meta: &gix_config::file::Metadata) -> bool {
         meta.source.kind() != gix_config::source::Kind::Repository
     }

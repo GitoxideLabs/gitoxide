@@ -31,6 +31,8 @@
 //! reduces trust for bare repositories even when owned by the current user or listed in `safe.directory`.
 //! Git directories named `.git` or below `.git/modules` or `.git/worktrees` are exempt. Direct [`open()`]
 //! and selection via `GIT_DIR` are explicit. The default, `all`, leaves ownership checks unchanged.
+//! The `safe.bareRepository` and `safe.directory` policies are resolved without repository configuration or
+//! repository context for conditional includes.
 //!
 //! Use [`open::Options::with_enforced_trust()`] only as an I/O optimization when you already know that
 //! the repository and its configured worktree are trustworthy. It sets the final trust level, skipping

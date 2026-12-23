@@ -758,6 +758,36 @@ fn safe_bare_repository_distinguishes_gitfiles_from_direct_discovery() -> TestRe
 }
 
 #[test]
+fn repository_dependent_includes_do_not_change_safety_policy() -> TestResult {
+    use gix::sec::Trust;
+
+    let fixture = gix_testtools::scripted_fixture_read_only("make_repository_trust.sh")?;
+    let git_dir = fixture.join("promoted/embedded");
+    let options = || {
+        let mut options = crate::restricted().system_config_path(fixture.join("conditional.config"));
+        options.permissions.config.system = true;
+        options.permissions.config.includes = true;
+        options
+    };
+    for repo in [
+        options().discover(&git_dir)?,
+        options().with_trust(Trust::Reduced).open(&git_dir)?,
+    ] {
+        assert_eq!(
+            repo.git_dir_trust(),
+            Trust::Reduced,
+            "safety policy is resolved without repository data"
+        );
+        assert_eq!(
+            repo.config_snapshot().string("test.marker"),
+            Some(BString::from("matched")),
+            "normal configuration still resolves repository-dependent includes"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn safe_directory_accepts_command_scope() -> TestResult {
     use gix::sec::Trust;
 
