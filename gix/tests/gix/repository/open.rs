@@ -776,6 +776,32 @@ fn safe_directory_accepts_command_scope() -> TestResult {
 }
 
 #[test]
+fn safe_directory_wildcard_approves_only_descendants() -> TestResult {
+    use gix::sec::Trust;
+
+    let fixture = gix_testtools::scripted_fixture_read_only("make_repository_trust.sh")?;
+    let base = fixture.join("promoted");
+    let options = || {
+        let mut options = crate::restricted()
+            .with_trust(Trust::Reduced)
+            .system_config_path(fixture.join("wildcard.config"));
+        options.permissions.config.system = true;
+        options
+    };
+    assert_eq!(
+        options().open(&base)?.git_dir_trust(),
+        Trust::Reduced,
+        "the wildcard excludes the base"
+    );
+    assert_eq!(
+        options().open(base.join("embedded"))?.git_dir_trust(),
+        Trust::Full,
+        "the wildcard includes repositories below the base"
+    );
+    Ok(())
+}
+
+#[test]
 fn safe_directory_matches_the_discovered_checkout_or_bare_git_directory() -> TestResult {
     use gix::sec::Trust;
 

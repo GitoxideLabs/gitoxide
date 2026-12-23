@@ -45,3 +45,6 @@ git config --file explicit.config safe.bareRepository explicit
 git config --file explicit.config safe.directory '*'
 git init -q --bare promoted/.git/modules/nested/sub
 git init -q --bare promoted/.git/worktrees/secondary
+
+# A wildcard approves repositories below this directory.
+git config --file wildcard.config safe.directory "$(git -C promoted --work-tree=. rev-parse --show-toplevel)/*"

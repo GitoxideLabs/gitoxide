@@ -835,7 +835,10 @@ fn check_safe_directories(
             }
             if safe_dir.ends_with("*") {
                 let safe_dir = safe_dir.parent().expect("* is last component");
-                if path_to_test.strip_prefix(realpath_or_original(safe_dir)).is_ok() {
+                if path_to_test
+                    .strip_prefix(realpath_or_original(safe_dir))
+                    .is_ok_and(|relative| !relative.as_os_str().is_empty())
+                {
                     is_safe = true;
                 }
             } else if realpath_or_original(&safe_dir) == path_to_test {
