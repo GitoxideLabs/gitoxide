@@ -233,7 +233,8 @@ fn can_override_computed_trust() -> TestResult {
 #[test]
 fn from_bare_git_dir() -> TestResult {
     let dir = repo_path()?.join("bare.git");
-    let (path, trust) = gix_discover::upwards(&dir)?;
+    let (path, trust, direct) = gix_discover::upwards_opts_with_probe(&dir, Default::default())?;
+    assert!(direct, "the bare directory itself matched");
     assert_eq!(path.as_ref(), dir, "the bare .git dir is directly returned");
     assert_eq!(path.kind(), Kind::PossiblyBare);
     assert_eq!(trust, expected_trust());
@@ -318,7 +319,8 @@ fn from_git_dir() -> TestResult {
 #[test]
 fn from_working_dir() -> TestResult {
     let dir = repo_path()?;
-    let (path, trust) = gix_discover::upwards(&dir)?;
+    let (path, trust, direct) = gix_discover::upwards_opts_with_probe(&dir, Default::default())?;
+    assert!(!direct, "the checkout matched through its .git entry");
     assert_eq!(path.as_ref(), dir, "a working tree dir yields the git dir");
     assert_eq!(path.kind(), Kind::WorkTree { linked_git_dir: None });
     assert_eq!(trust, expected_trust());
@@ -589,7 +591,12 @@ fn from_existing_worktree_with_relative_linking_files() -> TestResult {
     );
 
     for discover_path in [&linked, &private_git_dir] {
-        let (path, trust) = gix_discover::upwards(discover_path)?;
+        let (path, trust, direct) = gix_discover::upwards_opts_with_probe(discover_path, Default::default())?;
+        assert_eq!(
+            direct,
+            discover_path == &private_git_dir,
+            "only the checkout follows a gitfile"
+        );
         assert_eq!(trust, expected_trust());
         let (actual_git_dir, actual_worktree) = path.into_repository_and_work_tree_directories();
         assert_eq!(

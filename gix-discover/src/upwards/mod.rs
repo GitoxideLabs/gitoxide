@@ -221,6 +221,15 @@ pub(crate) mod function {
     /// Downcast to [`Error`] to distinguish a missing repository or a search limit from an untrusted candidate.
     /// Filesystem and other operational failures retain their original causes.
     pub fn discover_opts(directory: &Path, options: Options<'_>) -> Result<(crate::repository::Path, gix_sec::Trust)> {
+        discover_opts_with_probe(directory, options).map(|(path, trust, _)| (path, trust))
+    }
+
+    /// Like [`crate::upwards_opts()`], also returning whether discovery probed the directory itself
+    /// instead of its `.git` entry. A gitfile and a direct probe can resolve to the same private Git directory.
+    pub fn discover_opts_with_probe(
+        directory: &Path,
+        options: Options<'_>,
+    ) -> Result<(crate::repository::Path, Trust, bool)> {
         discover_opts_with_trust(directory, options, Trust::from_path_ownership)
     }
 
@@ -237,7 +246,7 @@ pub(crate) mod function {
             dot_git_only,
         }: Options<'_>,
         mut trust_from_path: impl FnMut(&Path) -> std::io::Result<Trust>,
-    ) -> Result<(crate::repository::Path, gix_sec::Trust)> {
+    ) -> Result<(crate::repository::Path, Trust, bool)> {
         // Normalize the path so that `Path::parent()` _actually_ gives
         // us the parent directory. (`Path::parent` just strips off the last
         // path component, which means it will not do what you expect when
@@ -395,6 +404,7 @@ pub(crate) mod function {
                                 ))
                             })?,
                             trust,
+                            !appended_dot_git,
                         ));
                     }
                 }
@@ -464,7 +474,7 @@ pub(crate) mod function {
                     expected_paths.push(repository.clone());
                 }
                 let mut checked_paths = Vec::new();
-                let (_, trust) = discover_opts_with_trust(&repository, Options::default(), |path| {
+                let (_, trust, _) = discover_opts_with_trust(&repository, Options::default(), |path| {
                     checked_paths.push(path.to_path_buf());
                     Ok(Trust::Reduced)
                 })?;
@@ -501,7 +511,7 @@ pub(crate) mod function {
                         Trust::Full
                     })
                 };
-                let (_, trust) = discover_opts_with_trust(&worktree, Options::default(), &mut ownership)?;
+                let (_, trust, _) = discover_opts_with_trust(&worktree, Options::default(), &mut ownership)?;
                 assert_eq!(
                     trust,
                     Trust::Reduced,
@@ -521,7 +531,7 @@ pub(crate) mod function {
                     "requiring full trust rejects every untrusted link in the repository paths"
                 );
             }
-            let (_, trust) = discover_opts_with_trust(
+            let (_, trust, _) = discover_opts_with_trust(
                 &worktree,
                 Options {
                     trust: TrustPolicy::Assume(Trust::Full),
