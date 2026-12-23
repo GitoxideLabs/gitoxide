@@ -284,43 +284,50 @@ mod path {
         ///
         /// `None` is returned if `dir` could not be resolved due to being relative and trying to reach outside of the filesystem root.
         pub fn from_dot_git_dir(dir: PathBuf, kind: Kind, current_dir: &std::path::Path) -> Option<Self> {
-            let cwd = current_dir;
-            let normalize_on_trailing_dot_dot = |dir: PathBuf| -> Option<PathBuf> {
-                if !matches!(dir.components().next_back(), Some(std::path::Component::ParentDir)) {
-                    dir
-                } else {
-                    gix_path::normalize(dir.into(), cwd)?.into_owned()
-                }
-                .into()
-            };
-
-            match kind {
-                Kind::Submodule { git_dir } => Path::LinkedWorkTree {
-                    git_dir: gix_path::normalize(git_dir.into(), cwd)?.into_owned(),
-                    work_dir: without_dot_git_dir(normalize_on_trailing_dot_dot(dir)?),
-                },
-                Kind::SubmoduleGitDir => Path::Repository(dir),
-                Kind::WorkTreeGitDir { work_dir } => Path::LinkedWorkTree { git_dir: dir, work_dir },
-                Kind::WorkTree { linked_git_dir } => match linked_git_dir {
-                    Some(git_dir) => Path::LinkedWorkTree {
-                        git_dir,
-                        work_dir: without_dot_git_dir(normalize_on_trailing_dot_dot(dir)?),
-                    },
-                    None => {
-                        let mut dir = normalize_on_trailing_dot_dot(dir)?;
-                        dir.pop(); // ".git" suffix
-                        let work_dir = if dir.as_os_str().is_empty() {
-                            PathBuf::from(".")
-                        } else {
-                            dir
-                        };
-                        Path::WorkTree(work_dir)
-                    }
-                },
-                Kind::PossiblyBare => Path::Repository(dir),
-            }
-            .into()
+            let (dir, kind) = Self::normalize_dot_git_dir(dir, kind, current_dir)?;
+            Some(Self::from_normalized_dot_git_dir(dir, kind))
         }
+
+        pub(crate) fn normalize_dot_git_dir(
+            mut dir: PathBuf,
+            kind: Kind,
+            current_dir: &std::path::Path,
+        ) -> Option<(PathBuf, Kind)> {
+            if matches!(kind, Kind::WorkTree { .. } | Kind::Submodule { .. })
+                && matches!(dir.components().next_back(), Some(std::path::Component::ParentDir))
+            {
+                dir = gix_path::normalize(dir.into(), current_dir)?.into_owned();
+            }
+            let kind = match kind {
+                Kind::Submodule { git_dir } => Kind::Submodule {
+                    git_dir: gix_path::normalize(git_dir.into(), current_dir)?.into_owned(),
+                },
+                other => other,
+            };
+            Some((dir, kind))
+        }
+
+        pub(crate) fn from_normalized_dot_git_dir(mut dir: PathBuf, kind: Kind) -> Self {
+            match kind {
+                Kind::Submodule { git_dir }
+                | Kind::WorkTree {
+                    linked_git_dir: Some(git_dir),
+                } => Path::LinkedWorkTree {
+                    git_dir,
+                    work_dir: without_dot_git_dir(dir),
+                },
+                Kind::WorkTreeGitDir { work_dir } => Path::LinkedWorkTree { git_dir: dir, work_dir },
+                Kind::WorkTree { linked_git_dir: None } => {
+                    dir.pop(); // ".git" suffix
+                    if dir.as_os_str().is_empty() {
+                        dir.push(".");
+                    }
+                    Path::WorkTree(dir)
+                }
+                Kind::PossiblyBare | Kind::SubmoduleGitDir => Path::Repository(dir),
+            }
+        }
+
         /// Returns the [kind][Kind] of this repository path.
         pub fn kind(&self) -> Kind {
             match self {

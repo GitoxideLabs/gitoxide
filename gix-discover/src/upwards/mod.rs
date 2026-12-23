@@ -1,5 +1,5 @@
 mod types;
-pub use types::{Error, Options, TrustPolicy};
+pub use types::{Error, Options, Outcome, Probe, TrustPolicy};
 
 mod util;
 
@@ -15,7 +15,7 @@ pub(crate) mod function {
     use gix_error::{ErrorExt, OptionExt, ResultExt, bail, message, validation};
     use gix_sec::Trust;
 
-    use super::{Error, Options, TrustPolicy};
+    use super::{Error, Options, Outcome, Probe, TrustPolicy};
     #[cfg(unix)]
     use crate::upwards::util::device_id;
     use crate::{
@@ -133,9 +133,9 @@ pub(crate) mod function {
         /// Convert the discovered physical cursor into a caller-facing repository candidate.
         ///
         /// After physical traversal, replay the recorded ascents on `logical` and mirror an appended `.git`
-        /// as per `append_dot_git`. Use that caller-provided spelling only if it resolves to the same
+        /// according to the successful `probe`. Use that caller-provided spelling only if it resolves to the same
         /// location as `current`; otherwise retain `current`.
-        pub fn into_candidate(self, cwd: &Path, append_dot_git: bool) -> PathBuf {
+        pub fn into_candidate(self, cwd: &Path, probe: Probe) -> PathBuf {
             let Some(parent_steps) = self.physical_parent_steps else {
                 return self.current;
             };
@@ -149,7 +149,7 @@ pub(crate) mod function {
                     return self.current;
                 }
             }
-            if append_dot_git {
+            if probe == Probe::DotGit {
                 logical.push(DOT_GIT_DIR);
             }
             let (logical_dir, current_dir) = if self.current.ends_with(DOT_GIT_DIR) {
@@ -174,9 +174,8 @@ pub(crate) mod function {
         /// Probe `current/.git`, then `current` as a possible bare repository unless `dot_git_only` is set.
         ///
         /// If `current` itself is named `.git`, it is probed directly.
-        /// On success, the boolean indicates whether `.git` was appended to `current`,
-        /// which remains at the discovered repository.
-        pub fn probe_repository(&mut self, cwd: &Path, dot_git_only: bool) -> Option<(crate::repository::Kind, bool)> {
+        /// On success, `current` remains at the matching candidate.
+        pub fn probe_repository(&mut self, cwd: &Path, dot_git_only: bool) -> Option<(crate::repository::Kind, Probe)> {
             if cwd.ends_with(DOT_GIT_DIR) {
                 self.make_absolute_if_needed(cwd);
             }
@@ -186,7 +185,7 @@ pub(crate) mod function {
                 let kind = is_git_with_cwd(&self.path_for_access(&dot_git), cwd);
                 if let Ok(kind) = kind {
                     self.set_current(dot_git);
-                    return Some((kind, true));
+                    return Some((kind, Probe::DotGit));
                 }
             }
             if started_as_dot_git || !dot_git_only {
@@ -195,7 +194,7 @@ pub(crate) mod function {
                     Some(metadata) => is_git_with_metadata(&current, metadata, cwd),
                     None => is_git_with_cwd(&current, cwd),
                 };
-                return kind.ok().map(|kind| (kind, false));
+                return kind.ok().map(|kind| (kind, Probe::Directory));
             }
             None
         }
@@ -218,16 +217,16 @@ pub(crate) mod function {
     }
 
     /// Find the location of the git repository directly in `directory` or in any of its parent directories,
-    /// controlling discovery using `options`, and return its path and associated trust level.
+    /// controlling discovery using `options`, and return the successful probe and associated trust level.
     ///
     /// [`Options::trust`] determines whether trust is [derived from ownership of all relevant repository paths][TrustPolicy::Required]
     /// or [supplied by the caller without ownership checks][TrustPolicy::Assume]. The returned trust is not
-    /// necessarily derived only from the returned path; see [`TrustPolicy`] for details.
+    /// necessarily derived only from the [matching candidate][Outcome::candidate]; see [`TrustPolicy`] for details.
     ///
     /// Fail if no valid-looking git repository could be found.
     /// Downcast to [`Error`] to distinguish a missing repository or a search limit from an untrusted candidate.
     /// Filesystem and other operational failures retain their original causes.
-    pub fn discover_opts(directory: &Path, options: Options<'_>) -> Result<(crate::repository::Path, gix_sec::Trust)> {
+    pub fn discover_opts(directory: &Path, options: Options<'_>) -> Result<Outcome> {
         discover_opts_with_trust(directory, options, Trust::from_path_ownership)
     }
 
@@ -244,7 +243,7 @@ pub(crate) mod function {
             dot_git_only,
         }: Options<'_>,
         mut trust_from_path: impl FnMut(&Path) -> std::io::Result<Trust>,
-    ) -> Result<(crate::repository::Path, gix_sec::Trust)> {
+    ) -> Result<Outcome> {
         // Normalize the path so that `Path::parent()` _actually_ gives
         // us the parent directory. (`Path::parent` just strips off the last
         // path component, which means it will not do what you expect when
@@ -375,7 +374,7 @@ pub(crate) mod function {
                 });
             }
 
-            if let Some((kind, appended_dot_git)) = search.probe_repository(cwd.as_ref(), dot_git_only) {
+            if let Some((kind, probe)) = search.probe_repository(cwd.as_ref(), dot_git_only) {
                 match filter_by_trust(&search.current, &kind)? {
                     Err((required, trust)) => {
                         break 'outer Err(Error::NoTrustedGitRepository {
@@ -387,7 +386,7 @@ pub(crate) mod function {
                         .raise());
                     }
                     Ok(trust) => {
-                        let cursor = search.into_candidate(cwd.as_ref(), appended_dot_git);
+                        let cursor = search.into_candidate(cwd.as_ref(), probe);
                         // Shortening must preserve the checked checkout even when `cwd` contains symlinks.
                         let path = if directory.is_relative() && cursor.is_absolute() && cursor.ends_with(DOT_GIT_DIR) {
                             shorten_path_with_cwd(&cursor, cwd.as_ref())
@@ -402,15 +401,21 @@ pub(crate) mod function {
                         } else {
                             cursor
                         };
-                        break 'outer Ok((
-                            crate::repository::Path::from_dot_git_dir(path, kind, cwd.as_ref()).ok_or_raise(|| {
-                                validation(format!(
-                                    "Relative path \"{}\" tries to reach beyond root filesystem",
-                                    directory.display()
-                                ))
-                            })?,
+                        let (candidate, kind) =
+                            crate::repository::Path::normalize_dot_git_dir(path, kind, cwd.as_ref()).ok_or_raise(
+                                || {
+                                    validation(format!(
+                                        "Relative path \"{}\" tries to reach beyond root filesystem",
+                                        directory.display()
+                                    ))
+                                },
+                            )?;
+                        break 'outer Ok(Outcome {
+                            candidate,
+                            kind,
+                            probe,
                             trust,
-                        ));
+                        });
                     }
                 }
             }
@@ -449,14 +454,14 @@ pub(crate) mod function {
     }
 
     /// Find the location of the git repository directly in `directory` or in any of its parent directories,
-    /// and return its path and ownership-derived trust level.
+    /// and return the successful probe and ownership-derived trust level.
     ///
     /// Uses default options with [`TrustPolicy::Required`] set to [`Trust::Reduced`]. The returned trust is the
-    /// minimum ownership-derived trust of all paths described by that policy, not just the returned path,
+    /// minimum ownership-derived trust of all paths described by that policy, not just the matching candidate,
     /// and can be [`Trust::Full`]. See [`crate::upwards_opts()`] to customize discovery and its trust policy.
     ///
     /// Fail if no valid-looking git repository could be found.
-    pub fn discover(directory: &Path) -> Result<(crate::repository::Path, gix_sec::Trust)> {
+    pub fn discover(directory: &Path) -> Result<Outcome> {
         discover_opts(directory, Default::default())
     }
 
@@ -479,7 +484,7 @@ pub(crate) mod function {
                     expected_paths.push(repository.clone());
                 }
                 let mut checked_paths = Vec::new();
-                let (_, trust) = discover_opts_with_trust(&repository, Options::default(), |path| {
+                let outcome = discover_opts_with_trust(&repository, Options::default(), |path| {
                     checked_paths.push(path.to_path_buf());
                     Ok(Trust::Reduced)
                 })?;
@@ -488,7 +493,7 @@ pub(crate) mod function {
                     "{name} discovery checks each distinct repository path exactly once"
                 );
                 assert_eq!(
-                    trust,
+                    outcome.trust,
                     Trust::Reduced,
                     "skipping a duplicate must preserve ownership-derived trust"
                 );
@@ -516,9 +521,9 @@ pub(crate) mod function {
                         Trust::Full
                     })
                 };
-                let (_, trust) = discover_opts_with_trust(&worktree, Options::default(), &mut ownership)?;
+                let outcome = discover_opts_with_trust(&worktree, Options::default(), &mut ownership)?;
                 assert_eq!(
-                    trust,
+                    outcome.trust,
                     Trust::Reduced,
                     "untrusted {} must constrain discovery",
                     foreign_path.display()
@@ -536,7 +541,7 @@ pub(crate) mod function {
                     "requiring full trust rejects every untrusted link in the repository paths"
                 );
             }
-            let (_, trust) = discover_opts_with_trust(
+            let outcome = discover_opts_with_trust(
                 &worktree,
                 Options {
                     trust: TrustPolicy::Assume(Trust::Full),
@@ -544,7 +549,11 @@ pub(crate) mod function {
                 },
                 |_| panic!("explicit trust overrides must not inspect ownership"),
             )?;
-            assert_eq!(trust, Trust::Full, "explicit trust overrides remain authoritative");
+            assert_eq!(
+                outcome.trust,
+                Trust::Full,
+                "explicit trust overrides remain authoritative"
+            );
             Ok(())
         }
     }

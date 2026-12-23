@@ -1,7 +1,7 @@
 use gix_testtools::TestResult;
 use std::path::Path;
 
-use gix_discover::upwards::Options;
+use gix_discover::upwards::{Options, Outcome};
 
 use crate::upwards::repo_path;
 
@@ -68,13 +68,14 @@ fn ceiling_matching_can_differ_from_git_on_case_insensitive_filesystems() -> Tes
             Some(gix_discover::upwards::Error::NoGitRepositoryWithinCeiling { path, ceiling_height: 1 }) if path == &start),
         "the ceiling applies without changing the caller's spelling of the start directory"
     );
-    assert_repo_is_current_workdir(discover(unrelated)?.0, &inner);
+    assert_repo_is_current_workdir(discover(unrelated)?, &inner);
     Ok(())
 }
 
-fn assert_repo_is_current_workdir(path: gix_discover::repository::Path, work_dir: &Path) {
+fn assert_repo_is_current_workdir(outcome: Outcome, work_dir: &Path) {
     assert_eq!(
-        path.into_repository_and_work_tree_directories()
+        outcome
+            .into_repository_and_work_tree_directories()
             .1
             .expect("work dir")
             .file_name(),
@@ -87,14 +88,14 @@ fn git_dir_candidate_within_ceiling_allows_discovery() -> TestResult {
     let outer = gix_testtools::scripted_fixture_read_only("make_nested_repos.sh")?;
     let work_dir = outer.join("inner");
     let dir = work_dir.join("some/very/deeply/nested/subdir");
-    let (repo_path, _trust) = gix_discover::upwards_opts(
+    let outcome = gix_discover::upwards_opts(
         &dir,
         Options {
             ceiling_dirs: vec![outer],
             ..Default::default()
         },
     )?;
-    assert_repo_is_current_workdir(repo_path, &work_dir);
+    assert_repo_is_current_workdir(outcome, &work_dir);
 
     Ok(())
 }
@@ -106,7 +107,7 @@ fn ceiling_dir_is_ignored_if_we_are_standing_on_the_ceiling_and_no_match_is_requ
     // the ceiling dir is equal to the input dir, which itself doesn't contain a repository.
     // But we can ignore that just like git does (see https://github.com/GitoxideLabs/gitoxide/pull/723 for more information)
     // and imagine us to 'stand on the ceiling', hence we are already past it.
-    let (repo_path, _trust) = gix_discover::upwards_opts(
+    let outcome = gix_discover::upwards_opts(
         &dir.clone(),
         Options {
             ceiling_dirs: vec![dir],
@@ -114,7 +115,7 @@ fn ceiling_dir_is_ignored_if_we_are_standing_on_the_ceiling_and_no_match_is_requ
             ..Default::default()
         },
     )?;
-    assert_repo_is_current_workdir(repo_path, &work_dir);
+    assert_repo_is_current_workdir(outcome, &work_dir);
 
     Ok(())
 }
@@ -173,7 +174,7 @@ fn ceiling_dir_limits_are_respected_and_prevent_discovery() -> TestResult {
 fn no_matching_ceiling_dir_error_can_be_suppressed() -> TestResult {
     let work_dir = repo_path()?;
     let dir = work_dir.join("some/very/deeply/nested/subdir");
-    let (repo_path, _trust) = gix_discover::upwards_opts(
+    let outcome = gix_discover::upwards_opts(
         &dir,
         Options {
             match_ceiling_dir_or_error: false,
@@ -185,7 +186,7 @@ fn no_matching_ceiling_dir_error_can_be_suppressed() -> TestResult {
             ..Default::default()
         },
     )?;
-    assert_repo_is_current_workdir(repo_path, &work_dir);
+    assert_repo_is_current_workdir(outcome, &work_dir);
 
     Ok(())
 }
@@ -213,7 +214,7 @@ fn nonmatching_relative_ceiling_is_ignored_after_resolving_start_path() -> TestR
     let outer = gix_testtools::scripted_fixture_read_only("make_nested_repos.sh")?;
     let inner = outer.join("inner");
     let dir = Path::new("some/very/deeply/nested/subdir/../../../../../..");
-    let (repo_path, _trust) = gix_discover::upwards_opts(
+    let outcome = gix_discover::upwards_opts(
         dir,
         Options {
             current_dir: Some(&inner),
@@ -224,7 +225,7 @@ fn nonmatching_relative_ceiling_is_ignored_after_resolving_start_path() -> TestR
     )?;
 
     assert_eq!(
-        repo_path.into_repository_and_work_tree_directories().1.as_deref(),
+        outcome.into_repository_and_work_tree_directories().1.as_deref(),
         Some(Path::new("..")),
         "the start path resolves to the outer fixture; the relative ceiling does not contain it and is ignored"
     );
@@ -263,7 +264,7 @@ fn ceilings_are_adjusted_to_match_search_dir() -> TestResult {
     let outer = gix_testtools::scripted_fixture_read_only("make_nested_repos.sh")?;
     let work_dir = outer.join("inner");
     let _cwd = gix_testtools::set_current_dir(&work_dir)?;
-    let (repo_path, _trust) = gix_discover::upwards_opts(
+    let outcome = gix_discover::upwards_opts(
         Path::new("some"),
         Options {
             ceiling_dirs: vec![outer],
@@ -271,12 +272,12 @@ fn ceilings_are_adjusted_to_match_search_dir() -> TestResult {
         },
     )?;
     assert_eq!(
-        repo_path.into_repository_and_work_tree_directories().1.as_deref(),
+        outcome.into_repository_and_work_tree_directories().1.as_deref(),
         Some(Path::new(".")),
         "an absolute ceiling matches the relative search and preserves its relative result"
     );
 
-    let (repo_path, _trust) = gix_discover::upwards_opts(
+    let outcome = gix_discover::upwards_opts(
         &work_dir.join("some"),
         Options {
             ceiling_dirs: vec![Path::new("..").into()],
@@ -284,7 +285,7 @@ fn ceilings_are_adjusted_to_match_search_dir() -> TestResult {
         },
     )?;
     assert_eq!(
-        repo_path.into_repository_and_work_tree_directories().1.as_deref(),
+        outcome.into_repository_and_work_tree_directories().1.as_deref(),
         Some(work_dir.as_path()),
         "a relative ceiling matches the absolute search and preserves its absolute result"
     );

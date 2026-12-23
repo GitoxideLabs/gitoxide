@@ -189,7 +189,7 @@ fn can_override_computed_trust() -> TestResult {
         gix_sec::Trust::Reduced => gix_sec::Trust::Full,
     };
 
-    let (path, trust) = gix_discover::upwards_opts(
+    let outcome = gix_discover::upwards_opts(
         &dir,
         gix_discover::upwards::Options {
             trust: gix_discover::upwards::TrustPolicy::Assume(overridden_trust),
@@ -198,12 +198,12 @@ fn can_override_computed_trust() -> TestResult {
     )?;
 
     assert_eq!(
-        path.kind(),
+        outcome.kind,
         Kind::WorkTree { linked_git_dir: None },
         "discovery still finds the worktree"
     );
     assert_eq!(
-        trust, overridden_trust,
+        outcome.trust, overridden_trust,
         "the caller-provided trust is returned instead of the computed ownership trust"
     );
     if expected_trust() == gix_sec::Trust::Reduced {
@@ -233,44 +233,50 @@ fn can_override_computed_trust() -> TestResult {
 #[test]
 fn from_bare_git_dir() -> TestResult {
     let dir = repo_path()?.join("bare.git");
-    let (path, trust) = gix_discover::upwards(&dir)?;
+    let outcome = gix_discover::upwards(&dir)?;
+    assert!(outcome.probe.is_direct(), "the bare directory itself matched");
+    assert_eq!(outcome.candidate, dir);
+    assert_eq!(outcome.trust, expected_trust());
+    let path = outcome.into_path();
     assert_eq!(path.as_ref(), dir, "the bare .git dir is directly returned");
     assert_eq!(path.kind(), Kind::PossiblyBare);
-    assert_eq!(trust, expected_trust());
     Ok(())
 }
 
 #[test]
 fn from_bare_with_index() -> TestResult {
     let dir = repo_path()?.join("bare-with-index.git");
-    let (path, trust) = gix_discover::upwards(&dir)?;
+    let outcome = gix_discover::upwards(&dir)?;
+    assert_eq!(outcome.trust, expected_trust());
+    let path = outcome.into_path();
     assert_eq!(path.as_ref(), dir, "the bare .git dir is directly returned");
     assert_eq!(path.kind(), Kind::PossiblyBare);
-    assert_eq!(trust, expected_trust());
     Ok(())
 }
 
 #[test]
 fn from_non_bare_without_index() -> TestResult {
     let dir = repo_path()?.join("non-bare-without-index");
-    let (path, trust) = gix_discover::upwards(&dir)?;
+    let outcome = gix_discover::upwards(&dir)?;
+    assert_eq!(outcome.trust, expected_trust());
+    let path = outcome.into_path();
     assert_eq!(path.as_ref(), dir, "now we refer to a worktree");
     assert_eq!(path.kind(), Kind::WorkTree { linked_git_dir: None });
-    assert_eq!(trust, expected_trust());
     Ok(())
 }
 
 #[test]
 fn from_non_bare_repo_with_git_extension() -> TestResult {
     let dir = repo_path()?.join("repo.git");
-    let (path, trust) = gix_discover::upwards(&dir)?;
+    let outcome = gix_discover::upwards(&dir)?;
+    assert_eq!(outcome.trust, expected_trust());
+    let path = outcome.into_path();
     assert_eq!(
         path.as_ref(),
         dir,
         "a non-bare repository named repo.git is returned as a worktree"
     );
     assert_eq!(path.kind(), Kind::WorkTree { linked_git_dir: None });
-    assert_eq!(trust, expected_trust());
     Ok(())
 }
 
@@ -278,10 +284,11 @@ fn from_non_bare_repo_with_git_extension() -> TestResult {
 fn from_bare_git_dir_without_config_file() -> TestResult {
     for name in ["bare-no-config.git", "bare-no-config-after-init.git"] {
         let dir = repo_path()?.join(name);
-        let (path, trust) = gix_discover::upwards(&dir)?;
+        let outcome = gix_discover::upwards(&dir)?;
+        assert_eq!(outcome.trust, expected_trust());
+        let path = outcome.into_path();
         assert_eq!(path.as_ref(), dir, "the bare .git dir is directly returned");
         assert_eq!(path.kind(), Kind::PossiblyBare);
-        assert_eq!(trust, expected_trust());
     }
     Ok(())
 }
@@ -290,38 +297,46 @@ fn from_bare_git_dir_without_config_file() -> TestResult {
 fn from_inside_bare_git_dir() -> TestResult {
     let git_dir = repo_path()?.join("bare.git");
     let dir = git_dir.join("objects");
-    let (path, trust) = gix_discover::upwards(&dir)?;
+    let outcome = gix_discover::upwards(&dir)?;
+    assert_eq!(outcome.trust, expected_trust());
+    let path = outcome.into_path();
     assert_eq!(
         path.as_ref(),
         git_dir,
         "the bare .git dir is found while traversing upwards"
     );
     assert_eq!(path.kind(), Kind::PossiblyBare);
-    assert_eq!(trust, expected_trust());
     Ok(())
 }
 
 #[test]
 fn from_git_dir() -> TestResult {
     let dir = repo_path()?.join(".git");
-    let (path, trust) = gix_discover::upwards(&dir)?;
-    assert_eq!(path.kind(), Kind::WorkTree { linked_git_dir: None });
+    let outcome = gix_discover::upwards(&dir)?;
+    assert!(outcome.probe.is_direct(), "a directory named .git can itself match");
+    assert_eq!(outcome.trust, expected_trust());
+    assert_eq!(outcome.kind, Kind::WorkTree { linked_git_dir: None });
     assert_eq!(
-        path.into_repository_and_work_tree_directories().0,
+        outcome.into_repository_and_work_tree_directories().0,
         dir,
         "the .git dir is directly returned if valid"
     );
-    assert_eq!(trust, expected_trust());
     Ok(())
 }
 
 #[test]
 fn from_working_dir() -> TestResult {
     let dir = repo_path()?;
-    let (path, trust) = gix_discover::upwards(&dir)?;
+    let outcome = gix_discover::upwards(&dir)?;
+    assert!(
+        !outcome.probe.is_direct(),
+        "the checkout matched through its .git entry"
+    );
+    assert_eq!(outcome.candidate, dir.join(".git"));
+    assert_eq!(outcome.trust, expected_trust());
+    let path = outcome.into_path();
     assert_eq!(path.as_ref(), dir, "a working tree dir yields the git dir");
     assert_eq!(path.kind(), Kind::WorkTree { linked_git_dir: None });
-    assert_eq!(trust, expected_trust());
     Ok(())
 }
 
@@ -329,10 +344,11 @@ fn from_working_dir() -> TestResult {
 fn from_working_dir_no_config() -> TestResult {
     for name in ["worktree-no-config-after-init", "worktree-no-config"] {
         let dir = repo_path()?.join(name);
-        let (path, trust) = gix_discover::upwards(&dir)?;
+        let outcome = gix_discover::upwards(&dir)?;
+        assert_eq!(outcome.trust, expected_trust());
+        let path = outcome.into_path();
         assert_eq!(path.kind(), Kind::WorkTree { linked_git_dir: None });
         assert_eq!(path.as_ref(), dir, "a working tree dir yields the git dir");
-        assert_eq!(trust, expected_trust());
     }
     Ok(())
 }
@@ -341,10 +357,11 @@ fn from_working_dir_no_config() -> TestResult {
 fn from_nested_dir() -> TestResult {
     let working_dir = repo_path()?;
     let dir = working_dir.join("some/very/deeply/nested/subdir");
-    let (path, trust) = gix_discover::upwards(&dir)?;
+    let outcome = gix_discover::upwards(&dir)?;
+    assert_eq!(outcome.trust, expected_trust());
+    let path = outcome.into_path();
     assert_eq!(path.kind(), Kind::WorkTree { linked_git_dir: None });
     assert_eq!(path.as_ref(), working_dir, "a working tree dir yields the git dir");
-    assert_eq!(trust, expected_trust());
     Ok(())
 }
 
@@ -353,7 +370,7 @@ fn an_invalid_dot_git_directory_does_not_skip_ancestors() -> TestResult {
     let repo = gix_path::realpath(repo_path()?)?;
     let start = repo.join("non-repo/.git");
 
-    let (path, _trust) = gix_discover::upwards(&start)?;
+    let path = gix_discover::upwards(&start)?.into_path();
     assert_eq!(
         path.as_ref(),
         repo,
@@ -367,7 +384,9 @@ fn an_invalid_dot_git_directory_does_not_skip_ancestors() -> TestResult {
 fn from_symlinked_nested_dir_follows_target_ancestors() -> TestResult {
     let root = gix_testtools::scripted_fixture_read_only("make_symlinked_nested_repo.sh")?;
     for link in ["lexical-parent/link", "same-admin/link"] {
-        let (path, trust) = gix_discover::upwards(&root.join(link))?;
+        let outcome = gix_discover::upwards(&root.join(link))?;
+        assert_eq!(outcome.trust, expected_trust());
+        let path = outcome.into_path();
         assert_eq!(
             path.kind(),
             Kind::WorkTree { linked_git_dir: None },
@@ -378,7 +397,6 @@ fn from_symlinked_nested_dir_follows_target_ancestors() -> TestResult {
             gix_path::realpath(&root)?,
             "the checkout through {link} must be the physical parent even when the Git directory is shared"
         );
-        assert_eq!(trust, expected_trust());
     }
     Ok(())
 }
@@ -394,7 +412,7 @@ fn symlink_is_resolved_before_parent_component() -> TestResult {
         "lexical-parent/link/..",
         "lexical-parent/link",
     ] {
-        let (actual, _trust) = gix_discover::upwards(&root.join(path))?;
+        let actual = gix_discover::upwards(&root.join(path))?.into_path();
         assert_eq!(
             gix_path::realpath(actual.as_ref())?,
             gix_path::realpath(&root)?,
@@ -412,7 +430,7 @@ fn relative_discovery_uses_the_configured_current_dir() -> TestResult {
     let outer = gix_testtools::scripted_fixture_read_only("make_nested_repos.sh")?;
     let _cwd = gix_testtools::set_current_dir(outer.join("inner/some"))?;
     for start in ["inner", "inner/.git", "inner/some/very"] {
-        let (path, _) = gix_discover::upwards_opts(
+        let outcome = gix_discover::upwards_opts(
             start.as_ref(),
             gix_discover::upwards::Options {
                 current_dir: Some(&outer),
@@ -420,8 +438,14 @@ fn relative_discovery_uses_the_configured_current_dir() -> TestResult {
                 ..Default::default()
             },
         )?;
+        assert_eq!(outcome.candidate, std::path::Path::new("inner/.git"));
         assert_eq!(
-            path.as_ref(),
+            outcome.probe.is_direct(),
+            start == "inner/.git",
+            "only a direct probe starts inside .git"
+        );
+        assert_eq!(
+            outcome.into_path().as_ref(),
             std::path::Path::new("inner"),
             "{start} finds the inner repository relative to the configured directory"
         );
@@ -442,7 +466,7 @@ fn relative_symlinks_use_the_configured_current_dir() -> TestResult {
             std::path::Path::new("linked-parent/repo"),
         ),
     ] {
-        let (path, _trust) = gix_discover::upwards_opts(
+        let outcome = gix_discover::upwards_opts(
             input.as_ref(),
             gix_discover::upwards::Options {
                 current_dir: Some(&cwd),
@@ -450,7 +474,7 @@ fn relative_symlinks_use_the_configured_current_dir() -> TestResult {
             },
         )?;
         assert_eq!(
-            path.into_repository_and_work_tree_directories().1.as_deref(),
+            outcome.into_repository_and_work_tree_directories().1.as_deref(),
             Some(expected_worktree),
             "{input} is resolved and returned relative to the configured current directory"
         );
@@ -463,13 +487,14 @@ fn relative_symlinks_use_the_configured_current_dir() -> TestResult {
 fn shortening_from_a_symlinked_current_dir_preserves_the_checkout() -> TestResult {
     let root = gix_testtools::scripted_fixture_read_only("make_symlinked_nested_repo.sh")?;
     let cwd = root.join("lexical-parent/link");
-    let (path, _) = gix_discover::upwards_opts(
+    let path = gix_discover::upwards_opts(
         ".".as_ref(),
         gix_discover::upwards::Options {
             current_dir: Some(&cwd),
             ..Default::default()
         },
-    )?;
+    )?
+    .into_path();
     assert_eq!(
         path.as_ref(),
         root.canonicalize()?,
@@ -487,20 +512,25 @@ fn from_dir_with_dot_dot() -> TestResult {
         (relative.to_owned(), PathBuf::from("..")),
         (inner.join(relative), outer.clone()),
     ] {
-        let (path, trust) = gix_discover::upwards_opts(
+        let outcome = gix_discover::upwards_opts(
             &input,
             gix_discover::upwards::Options {
                 current_dir: Some(&inner),
                 ..Default::default()
             },
         )?;
+        assert_eq!(
+            outcome.trust,
+            expected_trust(),
+            "the repository has the fixture's ownership"
+        );
+        let path = outcome.into_path();
         assert_eq!(path.kind(), Kind::WorkTree { linked_git_dir: None });
         assert_eq!(
             path.as_ref(),
             expected,
             "normalizing dot-dot components discovers the outer repository with minimal path components"
         );
-        assert_eq!(trust, expected_trust(), "the repository has the fixture's ownership");
     }
     Ok(())
 }
@@ -509,20 +539,22 @@ fn from_dir_with_dot_dot() -> TestResult {
 fn from_nested_dir_inside_a_git_dir() -> TestResult {
     let working_dir = repo_path()?;
     let dir = working_dir.join(".git").join("objects");
-    let (path, trust) = gix_discover::upwards(&dir)?;
+    let outcome = gix_discover::upwards(&dir)?;
+    assert!(outcome.probe.is_direct(), "the ancestor .git directory itself matched");
+    assert_eq!(outcome.trust, expected_trust());
+    let path = outcome.into_path();
     assert_eq!(path.kind(), Kind::WorkTree { linked_git_dir: None });
     assert_eq!(path.as_ref(), working_dir, "we find .git directories on the way");
-    assert_eq!(trust, expected_trust());
     Ok(())
 }
 
 #[test]
 fn from_non_existing_worktree() -> TestResult {
     let top_level_repo = repo_path()?;
-    let (path, _trust) = gix_discover::upwards(&top_level_repo.join("worktrees/b-private-dir-deleted"))?;
+    let path = gix_discover::upwards(&top_level_repo.join("worktrees/b-private-dir-deleted"))?.into_path();
     assert_eq!(path, gix_discover::repository::Path::WorkTree(top_level_repo.clone()));
 
-    let (path, _trust) = gix_discover::upwards(&top_level_repo.join("worktrees/from-bare/d-private-dir-deleted"))?;
+    let path = gix_discover::upwards(&top_level_repo.join("worktrees/from-bare/d-private-dir-deleted"))?.into_path();
     assert_eq!(path, gix_discover::repository::Path::WorkTree(top_level_repo));
     Ok(())
 }
@@ -530,7 +562,7 @@ fn from_non_existing_worktree() -> TestResult {
 #[test]
 fn from_existing_worktree_inside_dot_git() -> TestResult {
     let top_level_repo = repo_path()?;
-    let (path, _trust) = gix_discover::upwards(&top_level_repo.join(".git/worktrees/a"))?;
+    let path = gix_discover::upwards(&top_level_repo.join(".git/worktrees/a"))?.into_path();
     let suffix = std::path::Path::new(top_level_repo.file_name().unwrap())
         .join("worktrees")
         .join("a");
@@ -542,16 +574,17 @@ fn from_existing_worktree_inside_dot_git() -> TestResult {
 }
 
 #[test]
-fn from_non_existing_worktree_inside_dot_git() {
-    let top_level_repo = repo_path().unwrap();
-    let (path, _trust) = gix_discover::upwards(&top_level_repo.join(".git/worktrees/c-worktree-deleted")).unwrap();
-    let suffix = std::path::Path::new(top_level_repo.file_name().unwrap())
+fn from_non_existing_worktree_inside_dot_git() -> TestResult {
+    let top_level_repo = repo_path()?;
+    let path = gix_discover::upwards(&top_level_repo.join(".git/worktrees/c-worktree-deleted"))?.into_path();
+    let suffix = std::path::Path::new(top_level_repo.file_name().expect("fixture has a name"))
         .join("worktrees")
         .join("c-worktree-deleted");
     assert!(
         matches!(path, gix_discover::repository::Path::LinkedWorkTree { work_dir, .. } if work_dir.ends_with(suffix)),
         "it's no problem if work-dirs don't exist - this can be discovered later and a lot of operations are possible anyway."
     );
+    Ok(())
 }
 
 #[test]
@@ -565,10 +598,10 @@ fn from_existing_worktree() -> TestResult {
             "bare.git/worktrees/c",
         ),
     ] {
-        let (path, trust) = gix_discover::upwards(&discover_path)?;
+        let outcome = gix_discover::upwards(&discover_path)?;
+        assert_eq!(outcome.trust, expected_trust());
+        let path = outcome.into_path();
         assert!(matches!(path, gix_discover::repository::Path::LinkedWorkTree { .. }));
-
-        assert_eq!(trust, expected_trust());
         let (git_dir, worktree) = path.into_repository_and_work_tree_directories();
         assert_eq!(
             git_dir.strip_prefix(gix_path::realpath(&top_level_repo)?),
@@ -609,9 +642,26 @@ fn from_existing_worktree_with_relative_linking_files() -> TestResult {
     );
 
     for discover_path in [&linked, &private_git_dir] {
-        let (path, trust) = gix_discover::upwards(discover_path)?;
-        assert_eq!(trust, expected_trust());
-        let (actual_git_dir, actual_worktree) = path.into_repository_and_work_tree_directories();
+        let outcome = gix_discover::upwards(discover_path)?;
+        assert_eq!(outcome.trust, expected_trust());
+        assert_eq!(
+            outcome.probe.is_direct(),
+            discover_path == &private_git_dir,
+            "only the checkout follows a gitfile"
+        );
+        if outcome.probe.is_direct() {
+            assert_eq!(outcome.candidate, private_git_dir);
+            assert!(matches!(outcome.kind, Kind::WorkTreeGitDir { .. }));
+        } else {
+            assert_eq!(outcome.candidate, linked.join(".git"));
+            assert!(matches!(
+                outcome.kind,
+                Kind::WorkTree {
+                    linked_git_dir: Some(_)
+                }
+            ));
+        }
+        let (actual_git_dir, actual_worktree) = outcome.into_repository_and_work_tree_directories();
         assert_eq!(
             gix_path::realpath(&actual_git_dir)?,
             gix_path::realpath(&private_git_dir)?,
@@ -640,9 +690,9 @@ fn from_symlinked_worktree_with_relative_linking_files() -> TestResult {
     let main = fixture.join("actual/main");
     let linked_symlink = fixture.join("linked-symlink");
 
-    let (path, trust) = gix_discover::upwards(&linked_symlink)?;
-    assert_eq!(trust, expected_trust());
-    let (actual_git_dir, actual_worktree) = path.into_repository_and_work_tree_directories();
+    let outcome = gix_discover::upwards(&linked_symlink)?;
+    assert_eq!(outcome.trust, expected_trust());
+    let (actual_git_dir, actual_worktree) = outcome.into_repository_and_work_tree_directories();
     assert_eq!(
         gix_path::realpath(&actual_git_dir)?,
         gix_path::realpath(main.join(".git/worktrees/linked"))?,
@@ -721,7 +771,7 @@ fn cross_fs() -> TestResult {
         "a filesystem search limit allows the fallback"
     );
 
-    let (repo_path, _trust) = gix_discover::upwards_opts(
+    let outcome = gix_discover::upwards_opts(
         &top_level_repo.path().join("remote"),
         Options {
             cross_fs: true,
@@ -730,7 +780,7 @@ fn cross_fs() -> TestResult {
     )?;
 
     assert_eq!(
-        repo_path
+        outcome
             .into_repository_and_work_tree_directories()
             .1
             .expect("work dir")
@@ -744,7 +794,7 @@ fn cross_fs() -> TestResult {
 #[test]
 fn do_not_shorten_absolute_paths() -> TestResult {
     let top_level_repo = repo_path()?;
-    let (repo_path, _trust) = gix_discover::upwards(&top_level_repo)?;
+    let repo_path = gix_discover::upwards(&top_level_repo)?.into_path();
 
     match repo_path {
         gix_discover::repository::Path::WorkTree(work_dir) => {
@@ -763,8 +813,8 @@ fn preserves_symlinked_ancestor_of_absolute_paths() -> TestResult {
     let worktree = root.join("linked-parent/repo");
 
     for input in ["", "nested", "nested/..", ".git/objects"] {
-        let (path, _trust) = gix_discover::upwards(&worktree.join(input))?;
-        let (git_dir, actual_worktree) = path.into_repository_and_work_tree_directories();
+        let outcome = gix_discover::upwards(&worktree.join(input))?;
+        let (git_dir, actual_worktree) = outcome.into_repository_and_work_tree_directories();
         assert_eq!(
             git_dir,
             worktree.join(".git"),
@@ -779,8 +829,8 @@ fn preserves_symlinked_ancestor_of_absolute_paths() -> TestResult {
 
     let bare = root.join("linked-parent/bare.git");
     for input in ["", "objects"] {
-        let (path, _trust) = gix_discover::upwards(&bare.join(input))?;
-        let (git_dir, actual_worktree) = path.into_repository_and_work_tree_directories();
+        let outcome = gix_discover::upwards(&bare.join(input))?;
+        let (git_dir, actual_worktree) = outcome.into_repository_and_work_tree_directories();
         assert_eq!(
             git_dir, bare,
             "{input} retains the symlinked spelling for a bare repository"
@@ -803,7 +853,7 @@ mod dot_git_only {
             },
         )
         .expect("we can discover the repo")
-        .0
+        .into_path()
     }
 
     fn assert_is_worktree_at(repo_path: gix_discover::repository::Path, expected: impl AsRef<std::path::Path>) {
@@ -861,8 +911,8 @@ mod submodules {
         let root = gix_testtools::scripted_fixture_read_only("make_symlinked_nested_repo.sh")?;
         let expected_git_dir = gix_path::realpath(root.join("real-parent/repo/.git"))?;
         for checkout in [root.join("gitfile-checkout"), root.join("gitfile-symlink-checkout")] {
-            let (path, _) = gix_discover::upwards(&checkout)?;
-            let (git_dir, worktree) = path.into_repository_and_work_tree_directories();
+            let outcome = gix_discover::upwards(&checkout)?;
+            let (git_dir, worktree) = outcome.into_repository_and_work_tree_directories();
             assert_eq!(
                 git_dir, expected_git_dir,
                 "discovery returns the directory whose ownership it checked for {checkout:?}"
@@ -884,14 +934,14 @@ mod submodules {
         let alias = gix_testtools::tempfile::tempdir()?;
         std::os::unix::fs::symlink(parent.join("m1"), alias.path().join("link"))?;
         let cwd = alias.path().join("link/..");
-        let (path, _) = gix_discover::upwards_opts(
+        let outcome = gix_discover::upwards_opts(
             "m1".as_ref(),
             gix_discover::upwards::Options {
                 current_dir: Some(&cwd),
                 ..Default::default()
             },
         )?;
-        let (git_dir, _) = path.into_repository_and_work_tree_directories();
+        let (git_dir, _) = outcome.into_repository_and_work_tree_directories();
         assert_eq!(
             cwd.join(git_dir).canonicalize()?,
             parent.join(".git/modules/m1").canonicalize()?,
@@ -908,13 +958,18 @@ mod submodules {
         for module in ["m1", "dir/m1"] {
             let submodule_m1_workdir = parent.join(module);
             let submodule_m1_gitdir = modules.join(module);
-            let (path, _trust) = gix_discover::upwards(&submodule_m1_workdir)?;
+            let outcome = gix_discover::upwards(&submodule_m1_workdir)?;
+            assert!(
+                matches!(outcome.kind, gix_discover::repository::Kind::Submodule { .. }),
+                "the original probe identifies a submodule before conversion to a linked worktree"
+            );
+            let path = outcome.into_path();
             assert!(
                 matches!(path, gix_discover::repository::Path::LinkedWorkTree{ref work_dir, ref git_dir} if work_dir == &submodule_m1_workdir && git_dir == &submodule_m1_gitdir),
                 "{path:?} should match {submodule_m1_workdir:?} {submodule_m1_gitdir:?}"
             );
 
-            let (path, _trust) = gix_discover::upwards(&submodule_m1_workdir.join("subdir"))?;
+            let path = gix_discover::upwards(&submodule_m1_workdir.join("subdir"))?.into_path();
             assert!(
                 matches!(path, gix_discover::repository::Path::LinkedWorkTree{ref work_dir, ref git_dir} if work_dir == &submodule_m1_workdir && git_dir == &submodule_m1_gitdir),
                 "{path:?} should match {submodule_m1_workdir:?} {submodule_m1_gitdir:?}"
@@ -929,7 +984,7 @@ mod submodules {
         let modules = dir.join("with-submodules").join(".git").join("modules");
         for module in ["m1", "dir/m1"] {
             let submodule_m1_gitdir = modules.join(module);
-            let (path, _trust) = gix_discover::upwards(&submodule_m1_gitdir)?;
+            let path = gix_discover::upwards(&submodule_m1_gitdir)?.into_path();
             assert!(
                 matches!(path, gix_discover::repository::Path::Repository(ref dir) if dir == &submodule_m1_gitdir),
                 "{path:?} should match {submodule_m1_gitdir:?}"

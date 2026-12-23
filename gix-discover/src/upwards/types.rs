@@ -4,6 +4,50 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// The successful probe at the directory where the upward search stopped.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum Probe {
+    /// The directory itself was a Git directory, possibly named `.git`.
+    Directory,
+    /// Appending `.git` found a Git directory or a gitfile.
+    DotGit,
+}
+
+impl Probe {
+    /// Return whether the search matched a directory itself rather than its `.git` entry.
+    /// This can be true even after ascending from the starting directory.
+    pub fn is_direct(self) -> bool {
+        self == Self::Directory
+    }
+}
+
+/// The result of [`crate::upwards()`] or [`crate::upwards_opts()`], before converting the match
+/// into a [repository path][crate::repository::Path].
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct Outcome {
+    /// The matching Git directory or gitfile, relative to [`Options::current_dir`] if not absolute.
+    pub candidate: PathBuf,
+    /// The kind detected at `candidate`, including the target of a gitfile, if any.
+    pub kind: crate::repository::Kind,
+    /// How the search reached `candidate`.
+    pub probe: Probe,
+    /// The trust level obtained according to [`Options::trust`].
+    pub trust: gix_sec::Trust,
+}
+
+impl Outcome {
+    /// Convert the match into a repository path. A linked checkout's gitfile and its private
+    /// Git directory can yield the same path despite having different [kinds][Self::kind].
+    pub fn into_path(self) -> crate::repository::Path {
+        crate::repository::Path::from_normalized_dot_git_dir(self.candidate, self.kind)
+    }
+
+    /// Return the Git directory and optional worktree directory of the discovered repository.
+    pub fn into_repository_and_work_tree_directories(self) -> (PathBuf, Option<PathBuf>) {
+        self.into_path().into_repository_and_work_tree_directories()
+    }
+}
+
 /// A repository-discovery outcome that callers may handle separately from operational failures.
 /// Missing repositories and search limits are classified as [`gix_error::Class::NotFound`].
 /// Rejected trust is classified as [`gix_error::Class::PermissionDenied`].
@@ -82,7 +126,7 @@ impl std::error::Error for Error {
     }
 }
 
-/// How to obtain the trust level returned alongside a discovered [`repository::Path`][crate::repository::Path].
+/// How to obtain the [trust level][Outcome::trust] of a discovered repository.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum TrustPolicy {
     /// Derive trust from ownership via [`gix_sec::Trust::from_path_ownership()`] and require it to be at least
@@ -93,8 +137,8 @@ pub enum TrustPolicy {
     /// known from repository detection if it exists. A missing worktree is skipped. Other ownership errors
     /// reduce trust for the worktree and propagate for Git directories. A trusted target cannot upgrade an untrusted gitfile.
     ///
-    /// This trust describes all checked paths, not just the returned [`repository::Path`][crate::repository::Path],
-    /// which does not retain the original gitfile. The given level is only an acceptance threshold, not the
+    /// This trust describes all checked paths, not just the [matching candidate][Outcome::candidate].
+    /// The given level is only an acceptance threshold, not the
     /// returned value: `Required(Reduced)` can return `Full` when all checked paths are owned by the current user.
     /// If the minimum falls below the threshold, discovery fails with [`Error::NoTrustedGitRepository`].
     Required(gix_sec::Trust),
