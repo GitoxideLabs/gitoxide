@@ -213,12 +213,9 @@ pub(crate) fn unix_seconds() -> u64 {
         .as_secs()
 }
 
-fn interval(repo: &gix::Repository) -> Result<Duration> {
-    let seconds = repo
-        .config_snapshot()
-        .try_integer("tix.forge.syncInterval")?
-        .unwrap_or(120);
-    let seconds = u64::try_from(seconds).or_raise(|| message("tix.forge.syncInterval must be nonnegative"))?;
+fn configured_seconds(repo: &gix::Repository, key: &str, default: i64) -> Result<Duration> {
+    let seconds = repo.config_snapshot().try_integer(key)?.unwrap_or(default);
+    let seconds = u64::try_from(seconds).or_raise(|| message!("{key} must be nonnegative"))?;
     Ok(Duration::from_secs(seconds))
 }
 
@@ -228,7 +225,9 @@ pub(crate) struct Monitor {
     authorization: Option<Result<Option<HeaderValue>>>,
     remote_tracking_tip: Option<ObjectId>,
     interval: Duration,
+    focus_freshness: Duration,
     next: Option<Instant>,
+    next_focus: Option<Instant>,
     worker: Option<Worker>,
 }
 
@@ -259,18 +258,24 @@ impl Monitor {
         };
         let target = resolved.map(|(target, _)| target);
         let interval = if automatic && target.is_some() {
-            interval(repo)?
+            configured_seconds(repo, "tix.forge.syncInterval", 120)?
+        } else {
+            Duration::ZERO
+        };
+        let focus_freshness = if !interval.is_zero() {
+            configured_seconds(repo, "tix.forge.focusFreshness", 30)?
         } else {
             Duration::ZERO
         };
         if target != self.target {
             self.worker = None;
             *snapshot = target.as_ref().map(Target::load).transpose()?.unwrap_or_default();
-        } else if interval == self.interval {
+        } else if (interval, focus_freshness) == (self.interval, self.focus_freshness) {
             return Ok(false);
         }
         self.target = target;
         self.interval = interval;
+        self.focus_freshness = focus_freshness;
         if !interval.is_zero()
             && let Err(err) = self
                 .authorization
@@ -298,12 +303,32 @@ impl Monitor {
     }
 
     fn schedule(&mut self, snapshot: &Snapshot) {
-        self.next = match &self.authorization {
+        (self.next, self.next_focus) = match &self.authorization {
             Some(Ok(authorization)) if !self.interval.is_zero() => {
-                Instant::now().checked_add(snapshot.delay(self.interval, unix_seconds(), authorization.is_some()))
+                let now = Instant::now();
+                let unix_now = unix_seconds();
+                let next = now.checked_add(snapshot.delay(self.interval, unix_now, authorization.is_some()));
+                let next_focus = authorization
+                    .as_ref()
+                    .and_then(|_| now.checked_add(snapshot.delay(self.focus_freshness, unix_now, true)));
+                (next, next_focus)
             }
-            _ => None,
+            _ => (None, None),
         };
+    }
+
+    pub(crate) fn sync_on_focus(&mut self, now: Instant) {
+        if self.worker.is_none()
+            && self.next_focus.is_some_and(|next| now >= next)
+            && let Some(Ok(Some(authorization))) = &self.authorization
+            && let Some(target) = self.target.clone()
+        {
+            self.start_sync(target, Some(authorization.clone()), Some(self.focus_freshness));
+        }
+    }
+
+    pub(crate) fn is_syncing(&self) -> bool {
+        self.worker.is_some()
     }
 
     pub(crate) fn sync_now(&mut self, repo: &gix::Repository, snapshot: &mut Snapshot) -> Result<()> {
@@ -355,9 +380,13 @@ impl Monitor {
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "forge CI sync failed");
-                    self.next = (!self.interval.is_zero())
-                        .then(|| Instant::now().checked_add(self.interval))
-                        .flatten();
+                    let now = Instant::now();
+                    self.next = if self.interval.is_zero() {
+                        None
+                    } else {
+                        now.checked_add(self.interval)
+                    };
+                    self.next_focus = self.next_focus.and_then(|_| now.checked_add(self.focus_freshness));
                     (
                         !std::mem::replace(&mut snapshot.stale, true),
                         manual.then_some(Err(err)),
@@ -375,7 +404,7 @@ impl Monitor {
     }
 
     pub(crate) fn timeout(&self, now: Instant) -> Option<Duration> {
-        if self.worker.is_some() {
+        if self.is_syncing() {
             return Some(crate::REF_EVENT_INTERVAL);
         }
         self.next.map(|next| next.saturating_duration_since(now))
@@ -448,6 +477,8 @@ mod tests {
                 .timeout(Instant::now())
                 .is_some_and(|delay| delay > Duration::from_secs(235))
         );
+        monitor.sync_on_focus(Instant::now() + Duration::from_secs(300));
+        assert!(!monitor.is_syncing(), "anonymous polling does not refresh on focus");
         let mut denied = Monitor {
             authorization: Some(Err(message("keychain lookup denied").into())),
             ..Monitor::default()
@@ -477,6 +508,78 @@ mod tests {
             monitor.timeout(Instant::now()),
             None,
             "zero disables the background timer"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn authenticated_focus_refresh_respects_freshness_and_rate_limits() -> gix::error::TestResult {
+        let fixture = gix_testtools::scripted_fixture_writable("history.sh")?;
+        let remote = "remote.origin.url=https://github.com/Owner/Repo.git";
+        let repo = crate::test_repository::open_with(fixture.path(), [remote])?;
+        let target = Target::discover(&repo)?.expect("the fixture has a GitHub fetch remote");
+        let observed_at = unix_seconds();
+        let cached = Snapshot {
+            observed_at,
+            retry_at: observed_at + 600,
+            authenticated: true,
+            ..Snapshot::default()
+        };
+        let path = target.cache_path();
+        fs::create_dir_all(path.parent().expect("the cache has a parent"))?;
+        fs::write(path, serde_json::to_vec(&cached)?)?;
+        let mut monitor = Monitor {
+            authorization: Some(Ok(Some(HeaderValue::from_static("Bearer test-token")))),
+            ..Monitor::default()
+        };
+        let mut snapshot = Snapshot::default();
+        monitor.configure(&repo, true, &mut snapshot)?;
+        assert_eq!(monitor.focus_freshness, Duration::from_secs(30));
+        // This Tix has yet to read the rate limit written by another process.
+        snapshot.retry_at = 0;
+        monitor.schedule(&snapshot);
+        let default_deadline = monitor.next_focus.expect("the observation has a freshness deadline");
+        let repo = crate::test_repository::open_with(fixture.path(), [remote, "tix.forge.focusFreshness=60"])?;
+        assert!(monitor.configure(&repo, true, &mut snapshot)?);
+        assert_eq!(monitor.focus_freshness, Duration::from_secs(60));
+        let due = monitor
+            .next_focus
+            .expect("the new freshness setting updates the deadline");
+        assert!(due > default_deadline, "a longer freshness window delays the refresh");
+        monitor.sync_on_focus(due - Duration::from_millis(1));
+        assert!(!monitor.is_syncing(), "focus retains a fresh observation");
+        monitor.sync_on_focus(due);
+        assert!(
+            monitor.is_syncing(),
+            "focus starts a refresh when the observation expires"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while monitor.is_syncing() {
+            let (_, result) = monitor.service(&mut snapshot);
+            assert!(result.is_none(), "an automatic refresh has no manual completion notice");
+            assert!(
+                Instant::now() < deadline,
+                "the on-disk rate limit skips the network request"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            snapshot.retry_at, cached.retry_at,
+            "the worker reloads the shared rate limit"
+        );
+        monitor.sync_on_focus(due);
+        assert!(
+            !monitor.is_syncing(),
+            "focus respects the rate limit beyond the freshness window"
+        );
+
+        let repo = crate::test_repository::open_with(fixture.path(), [remote, "tix.forge.syncInterval=0"])?;
+        monitor.configure(&repo, true, &mut snapshot)?;
+        monitor.sync_on_focus(due + Duration::from_secs(600));
+        assert!(
+            !monitor.is_syncing(),
+            "manual-only mode disables focus refresh with credentials"
         );
         Ok(())
     }

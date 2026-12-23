@@ -1817,6 +1817,10 @@ fn event_loop(
         }
         let (forge_changed, forge_sync) = forge_monitor.service(&mut app.forge_ci);
         dirty |= forge_changed;
+        if app.set_forge_syncing(forge_monitor.is_syncing()) {
+            dirty = true;
+            urgent = true;
+        }
         if let Some(result) = forge_sync {
             let (kind, notice) = match result {
                 Ok(count) => (NoticeKind::Success, format!("synced forge CI for {count} commits")),
@@ -2959,7 +2963,11 @@ fn event_loop(
         };
         match &terminal_event {
             TerminalEvent::Mouse(mouse) => mouse_position = Some(Position::new(mouse.column, mouse.row)),
-            TerminalEvent::FocusLost | TerminalEvent::FocusGained => mouse_position = None,
+            TerminalEvent::FocusLost => mouse_position = None,
+            TerminalEvent::FocusGained => {
+                mouse_position = None;
+                forge_monitor.sync_on_focus(Instant::now());
+            }
             _ => {}
         }
         let modifiers_enabled =

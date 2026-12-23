@@ -792,6 +792,7 @@ pub(crate) struct App {
     #[cfg(feature = "blocking-network-client")]
     fetch_remote: Option<BString>,
     background_progress: Option<BackgroundProgress>,
+    forge_sync_progress: Option<BackgroundProgress>,
     worktree_head_has_descendants: bool,
     worktree_head_unborn: bool,
     pending_rebase_conflict: Option<ObjectId>,
@@ -944,6 +945,7 @@ impl App {
             #[cfg(feature = "blocking-network-client")]
             fetch_remote: None,
             background_progress: None,
+            forge_sync_progress: None,
             worktree_head_has_descendants: false,
             worktree_head_unborn: false,
             pending_rebase_conflict: None,
@@ -1258,8 +1260,20 @@ impl App {
         self.background_progress = None;
     }
 
+    pub(crate) fn set_forge_syncing(&mut self, syncing: bool) -> bool {
+        if self.forge_sync_progress.is_some() == syncing {
+            return false;
+        }
+        self.forge_sync_progress = syncing.then(|| BackgroundProgress {
+            text: "syncing Forge CI…".into(),
+            completed: 0,
+            total: 0,
+        });
+        true
+    }
+
     pub(crate) fn background_progress(&self) -> Option<&BackgroundProgress> {
-        self.background_progress.as_ref()
+        self.background_progress.as_ref().or(self.forge_sync_progress.as_ref())
     }
 
     pub(crate) fn set_worktree_head_unborn(&mut self, unborn: bool) {

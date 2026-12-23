@@ -98,9 +98,13 @@ To refresh GitHub Actions results for this worktree, run `tix forge sync`,
 select **Forge sync** from the command palette (`p`), or press `a g` in the
 Actions menu.
 The interactive history view refreshes in the background every two minutes.
-Set `git config tix.forge.syncInterval 180` to poll every three minutes, or use
-`0` for manual sync only. The gutter shows ⏳ for active CI, 🟢 for success, 🔴
-for failure, and ⚪ for incomplete runs. `tix show` reads the worktree cache.
+Authenticated sessions also refresh when the terminal regains focus and the CI
+result is at least 30 seconds old. Set `git config tix.forge.focusFreshness 60`
+to keep it fresh for a minute on focus changes. Set
+`git config tix.forge.syncInterval 180` to poll every three minutes, or use `0`
+for manual sync only. History and the ref-tree show progress during a sync.
+The gutter shows ⏳ for active CI, 🟢 for success, 🔴 for failure, and ⚪ for
+incomplete runs. `tix show` reads the worktree cache.
 Interactive Tix also publishes `remote-branch-ci-status` via OSC 1337 for
 terminal integrations. It reports `pending`, `failure`, or `success` for the
 active branch's remote-tracking tip and unsets the variable when unavailable.

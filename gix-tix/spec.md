@@ -836,13 +836,17 @@ without trading responsiveness for metadata that is not visible.
 - The interactive history view synchronizes forge CI in a background worker.
   When a GitHub fetch remote is available for the worktree, the command palette
   (`p`) and Actions menu (`a g`) offer **Forge sync** in history and the ref-tree.
-  Manual sync starts a background refresh regardless of the polling interval,
-  honors rate limits, and reports completion or errors in the active view.
+  Manual sync starts a background refresh regardless of the polling interval
+  and reports completion or errors in the active view. History and the ref-tree
+  use the background progress area while a sync is running.
   An in-flight refresh for the same forge target prevents a duplicate request.
   `tix.forge.syncInterval` sets the interval in seconds and defaults to 120.
-  Set it to zero for manual sync only. `tix show` and `--quit-on-finish` read
-  cached results. GitHub's reported rate limit delays further requests. Errors
-  retain the last observation and the TUI marks it stale.
+  Set it to zero for manual sync only. With automatic sync enabled, regaining
+  terminal focus refreshes authenticated CI once the cached observation is at
+  least `tix.forge.focusFreshness` seconds old. The setting defaults to 30.
+  The same window delays focus retries after a failed sync. GitHub's reported
+  rate limit delays all requests. Errors retain the last observation and the TUI
+  marks it stale. `tix show` and `--quit-on-finish` read cached results.
 - Interactive Tix publishes the OSC 1337 user variable `remote-branch-ci-status`
   on startup and when its value changes. It reads the active branch's configured
   remote-tracking tip for the selected forge. Queued or running CI yields `pending`,

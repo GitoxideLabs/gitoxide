@@ -23,7 +23,7 @@ use crate::{
     graph_tiles::{Hit, Tile},
     history::{CommitIndex, Decoration, DecorationKind, Decorations, HistoryGraph, RefSnapshot},
     index_set::IndexSet,
-    ui::{decoration_style, notice_area, render_notice},
+    ui::{decoration_style, notice_area, render_background_progress, render_notice},
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -885,19 +885,25 @@ impl Tree {
                 })
             })
             .or_else(|| self.notice.clone());
+        let background_progress = app.background_progress().cloned();
+        let background_text = background_progress.as_ref().map(|progress| progress.text.as_str());
         let notice_bottom = footer
             .y
             .saturating_sub(popup.as_ref().map_or(0, |popup| popup.rows.len() as u16));
         let mut notice_area = notice
             .as_ref()
-            .and_then(|notice| notice_area(notice, body, body.y, notice_bottom));
+            .map(|notice| notice.text.as_str())
+            .or(background_text)
+            .and_then(|text| notice_area(text, body, body.y, notice_bottom));
         if notice.is_some() && notice_area.is_none() {
             app.cancel_held_prefix();
             popup = None;
             notice.clone_from(&self.notice);
             notice_area = notice
                 .as_ref()
-                .and_then(|notice| crate::ui::notice_area(notice, body, body.y, body.bottom()));
+                .map(|notice| notice.text.as_str())
+                .or(background_text)
+                .and_then(|text| crate::ui::notice_area(text, body, body.y, body.bottom()));
         }
         if let Some(notice_area) = notice_area {
             body.height = notice_area.y.saturating_sub(body.y);
@@ -1018,8 +1024,12 @@ impl Tree {
             self.mouse_overlay =
                 crate::ui::render_prefix_popup(frame, area, footer, anchor, popup, app.held_prefix_selection());
         }
-        if let (Some(area), Some(notice)) = (notice_area, notice.as_ref()) {
-            render_notice(frame, area, notice);
+        if let Some(area) = notice_area {
+            if let Some(notice) = &notice {
+                render_notice(frame, area, notice);
+            } else if let Some(progress) = &background_progress {
+                render_background_progress(frame, area, progress);
+            }
         }
     }
 
@@ -2590,6 +2600,7 @@ mod tests {
         let mut tree = Tree::default();
         let mut app = App::new(10);
         app.graphics_enabled = true;
+        assert!(app.set_forge_syncing(true));
         tree.rebuild(&graph, &refs, &decorations);
         let bounds = Rect::new(4, 2, 32, 8);
         let mut terminal = Terminal::new(TestBackend::new(40, 12))?;
@@ -2603,6 +2614,13 @@ mod tests {
             tree.draw(frame, bounds, Some(&graph), &mut app);
         })?;
 
+        let progress: String = (bounds.left()..bounds.right())
+            .map(|x| terminal.backend().buffer()[(x, bounds.bottom() - 2)].symbol())
+            .collect();
+        assert!(
+            progress.contains("syncing Forge CI…"),
+            "the ref-tree shows Forge progress"
+        );
         for y in 0..12 {
             for x in 0..40 {
                 if x < bounds.x || x >= bounds.right() || y < bounds.y || y >= bounds.bottom() {
