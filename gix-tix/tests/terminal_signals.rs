@@ -28,6 +28,71 @@ fn normal_quit_restores_the_terminal() -> gix_error::TestResult {
 }
 
 #[test]
+fn osc_user_variable_follows_the_remote_tip_of_the_remembered_branch() -> gix_error::TestResult {
+    let repository = fixture()?;
+    let path = repository.path();
+    for command in [
+        "commit --allow-empty -m local-tip",
+        "remote add origin https://github.com/other/repo",
+        "remote add upstream https://github.com/test/repo",
+        "config branch.main.remote upstream",
+        "config branch.main.merge refs/heads/published",
+        "config tix.forge.syncInterval 0",
+        "update-ref refs/remotes/upstream/published main~2",
+        "symbolic-ref refs/worktree/tix/pins/HEAD refs/heads/main",
+        "checkout --detach main",
+    ] {
+        git(path, command)?;
+    }
+    let cache = path.join(".git/tix/forge/github/test/repo");
+    std::fs::create_dir_all(&cache)?;
+    let mut records = serde_json::Map::new();
+    for (revision, status) in [("main~2", "failed"), ("main~1", "running"), ("main", "passed")] {
+        let sha = git(path, &format!("rev-parse {revision}"))?;
+        records.insert(
+            sha.trim().into(),
+            serde_json::json!({"status": status, "pull_request": false}),
+        );
+    }
+    std::fs::write(
+        cache.join("ci.json"),
+        serde_json::to_vec(&serde_json::json!({"observed_at": 1, "retry_at": 0, "records": records}))?,
+    )?;
+
+    let (mut terminal, _) = Pty::spawn(path, true)?;
+    terminal.wait_for(|output| {
+        contains(
+            output,
+            b"\x1b]1337;SetUserVar=remote-branch-ci-status=ZmFpbHVyZQ==\x1b\\",
+        )
+    })?;
+    for (command, sequence) in [
+        (
+            "update-ref refs/remotes/upstream/published main~1",
+            b"\x1b]1337;SetUserVar=remote-branch-ci-status=cGVuZGluZw==\x1b\\".as_slice(),
+        ),
+        (
+            "update-ref refs/remotes/upstream/published main",
+            b"\x1b]1337;SetUserVar=remote-branch-ci-status=c3VjY2Vzcw==\x1b\\".as_slice(),
+        ),
+        (
+            "update-ref -d refs/remotes/upstream/published",
+            b"\x1b]1337;SetUserVar=remote-branch-ci-status\x1b\\".as_slice(),
+        ),
+    ] {
+        let before = terminal.output.len();
+        git(path, command)?;
+        terminal.wait_for(|output| contains(&output[before..], sequence))?;
+    }
+    terminal.master.write_all(b"qq")?;
+    assert!(
+        terminal.wait_for_exit()?.success(),
+        "publishing remote CI leaves Tix usable"
+    );
+    Ok(())
+}
+
+#[test]
 fn an_idle_session_recovers_when_its_working_directory_is_replaced() -> gix_error::TestResult {
     let repository = fixture()?;
     let cwd = repository.path().join("ignored-cwd");

@@ -99,6 +99,9 @@ The interactive history view refreshes in the background every two minutes.
 Set `git config tix.forge.syncInterval 180` to poll every three minutes, or use
 `0` for manual sync only. The gutter shows ⏳ for active CI, 🟢 for success, 🔴
 for failure, and ⚪ for incomplete runs. `tix show` reads the worktree cache.
+Interactive Tix also publishes `remote-branch-ci-status` via OSC 1337 for
+terminal integrations. It reports `pending`, `failure`, or `success` for the
+active branch's remote-tracking tip and unsets the variable when unavailable.
 
 ## Marking reviewed patches
 

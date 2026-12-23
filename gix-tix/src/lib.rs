@@ -36,7 +36,7 @@ mod worktrunk;
 use std::{
     collections::{HashMap, VecDeque},
     ffi::OsString,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     num::NonZeroU16,
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
@@ -315,6 +315,27 @@ fn take_due(deadline: &mut Option<Instant>, now: Instant) -> bool {
     } else {
         false
     }
+}
+
+fn emit_remote_branch_ci(
+    mut writer: impl Write,
+    previous: &mut Option<&'static str>,
+    status: Option<forge::Status>,
+) -> io::Result<()> {
+    use forge::Status;
+    let assignment = match status {
+        Some(Status::Queued | Status::Running) => "=cGVuZGluZw==",
+        Some(Status::Failed) => "=ZmFpbHVyZQ==",
+        Some(Status::Passed) => "=c3VjY2Vzcw==",
+        Some(Status::Incomplete) | None => "",
+    };
+    if *previous != Some(assignment) {
+        // A name-only assignment unsets an iTerm2 user variable.
+        write!(writer, "\x1b]1337;SetUserVar=remote-branch-ci-status{assignment}\x1b\\")?;
+        writer.flush()?;
+        *previous = Some(assignment);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1512,6 +1533,8 @@ fn event_loop(
     let mut app = App::new(1);
     let mut forge_enabled = !preview_mode && !recovered_at_startup;
     let mut forge_monitor = forge::Monitor::default();
+    let export_remote_branch_ci = !preview_mode && !quit_on_finish && io::stdout().is_terminal();
+    let mut emitted_remote_branch_ci = None;
     if forge_enabled && let Err(err) = forge_monitor.configure(&view_repository, !quit_on_finish, &mut app.forge_ci) {
         tracing::warn!(error = %err, "could not configure forge CI sync");
     }
@@ -1766,7 +1789,7 @@ fn event_loop(
             filesystem_responses.observe_monitor(&outcome.changes, &outcome.statistics);
             monitor_changes = outcome.changes;
         }
-        if forge_enabled && (monitor_changes.configuration || monitor_changes.references) {
+        if forge_enabled && (monitor_changes.configuration || monitor_changes.references || monitor_changes.layout) {
             match open_repository(&repository_path, repository_is_bare, false)
                 .and_then(|repo| forge_monitor.configure(&repo, !quit_on_finish, &mut app.forge_ci))
             {
@@ -1780,6 +1803,14 @@ fn event_loop(
             }
         }
         dirty |= forge_monitor.service(&mut app.forge_ci);
+        if export_remote_branch_ci {
+            emit_remote_branch_ci(
+                terminal.backend_mut(),
+                &mut emitted_remote_branch_ci,
+                forge_monitor.remote_branch_ci(&app.forge_ci),
+            )
+            .or_raise(|| message("could not publish remote branch CI to the terminal"))?;
+        }
         let checkout_changed = monitor_changes.references
             || monitor_changes.index
             || monitor_changes.layout

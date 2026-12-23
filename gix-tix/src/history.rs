@@ -2001,10 +2001,7 @@ fn pins_for_head(repo: &gix::Repository) -> Result<(Vec<Pin>, Option<gix::refs::
         .or_raise(|| message("could not read HEAD while resolving tix pins"))?;
     let detached = head.is_detached();
     let has_head = head.id().is_some();
-    let attached_branch = head
-        .referent_name()
-        .filter(|name| name.as_bstr().starts_with(b"refs/heads/"))
-        .map(ToOwned::to_owned);
+    let attached_branch = attached_local_branch(&head);
     drop(head);
     let mut pins = all_pins(repo)?;
     let remembered_branch = pins
@@ -2018,6 +2015,20 @@ fn pins_for_head(repo: &gix::Repository) -> Result<(Vec<Pin>, Option<gix::refs::
         pins.retain(|pin| !pin.is_head());
     }
     Ok((pins, has_head.then(|| attached_branch.or(remembered_branch)).flatten()))
+}
+
+pub(crate) fn active_branch(repo: &gix::Repository) -> Result<Option<gix::refs::FullName>> {
+    let head = repo.head()?;
+    if head.is_detached() {
+        return Ok(pins_for_head(repo)?.1);
+    }
+    Ok(head.id().and_then(|_| attached_local_branch(&head)))
+}
+
+fn attached_local_branch(head: &gix::Head<'_>) -> Option<gix::refs::FullName> {
+    head.referent_name()
+        .filter(|name| name.as_bstr().starts_with(b"refs/heads/"))
+        .map(ToOwned::to_owned)
 }
 
 pub(crate) fn referenced_refs(

@@ -81,12 +81,14 @@ fn github_url(url: &gix::url::Url) -> Option<String> {
 }
 
 pub(crate) fn repository(repo: &gix::Repository) -> Result<Repository> {
-    find_repository(repo)?.ok_or_raise(|| message("PRs require a github.com fetch remote"))
+    find_repository(repo, repo.head_name()?.as_ref())?.ok_or_raise(|| message("PRs require a github.com fetch remote"))
 }
 
-pub(crate) fn find_repository(repo: &gix::Repository) -> Result<Option<Repository>> {
-    let preferred = repo
-        .head_name()?
+pub(crate) fn find_repository(
+    repo: &gix::Repository,
+    branch: Option<&gix::refs::FullName>,
+) -> Result<Option<Repository>> {
+    let preferred = branch
         .and_then(|branch| {
             repo.branch_remote_name(branch.shorten(), gix::remote::Direction::Fetch)
                 .map(|name| name.as_bstr().to_owned())

@@ -8,7 +8,9 @@ use std::{
 
 use gix::{
     ObjectId, Result,
+    bstr::BString,
     error::{OptionExt, ResultExt, bail, message},
+    remote::Direction,
 };
 use serde::{Deserialize, Serialize};
 
@@ -102,14 +104,21 @@ pub(crate) enum Fetch {
 
 impl Target {
     pub(crate) fn discover(repo: &gix::Repository) -> Result<Option<Self>> {
-        let Some(github) = crate::github::find_repository(repo)? else {
+        Ok(Self::resolve(repo, crate::history::active_branch(repo)?.as_ref())?.map(|(target, _)| target))
+    }
+
+    fn resolve(repo: &gix::Repository, branch: Option<&gix::refs::FullName>) -> Result<Option<(Self, BString)>> {
+        let Some(github) = crate::github::find_repository(repo, branch)? else {
             return Ok(None);
         };
-        Ok(Some(Target {
-            repository: Repository::GitHub(github.full_name.to_ascii_lowercase()),
-            git_dir: gix::path::realpath(repo.git_dir())
-                .or_raise(|| message("could not resolve the worktree Git directory"))?,
-        }))
+        Ok(Some((
+            Target {
+                repository: Repository::GitHub(github.full_name.to_ascii_lowercase()),
+                git_dir: gix::path::realpath(repo.git_dir())
+                    .or_raise(|| message("could not resolve the worktree Git directory"))?,
+            },
+            github.remote,
+        )))
     }
 
     fn cache_path(&self) -> PathBuf {
@@ -200,6 +209,7 @@ fn interval(repo: &gix::Repository) -> Result<Duration> {
 #[derive(Default)]
 pub(crate) struct Monitor {
     target: Option<Target>,
+    remote_tracking_tip: Option<ObjectId>,
     interval: Duration,
     next: Option<Instant>,
     receiver: Option<mpsc::Receiver<Result<(Snapshot, bool)>>>,
@@ -212,7 +222,20 @@ impl Monitor {
         automatic: bool,
         snapshot: &mut Snapshot,
     ) -> Result<bool> {
-        let target = Target::discover(repo)?;
+        let branch = crate::history::active_branch(repo)?;
+        let resolved = Target::resolve(repo, branch.as_ref())?;
+        self.remote_tracking_tip = match (&resolved, branch.as_ref()) {
+            (Some((_, remote)), Some(branch))
+                if repo.branch_remote_name(branch.shorten(), Direction::Fetch).as_ref() == Some(remote) =>
+            {
+                remote_tracking_tip(repo, branch).unwrap_or_else(|err| {
+                    tracing::warn!(error = %err, "could not resolve the remote-tracking CI commit");
+                    None
+                })
+            }
+            _ => None,
+        };
+        let target = resolved.map(|(target, _)| target);
         let interval = if automatic && target.is_some() {
             interval(repo)?
         } else {
@@ -228,6 +251,12 @@ impl Monitor {
         self.interval = interval;
         self.schedule(snapshot);
         Ok(true)
+    }
+
+    pub(crate) fn remote_branch_ci(&self, snapshot: &Snapshot) -> Option<Status> {
+        self.remote_tracking_tip
+            .and_then(|tip| snapshot.get(tip))
+            .map(|ci| ci.status)
     }
 
     fn schedule(&mut self, snapshot: &Snapshot) {
@@ -281,6 +310,18 @@ impl Monitor {
         }
         self.next.map(|next| next.saturating_duration_since(now))
     }
+}
+
+fn remote_tracking_tip(repo: &gix::Repository, branch: &gix::refs::FullName) -> Result<Option<ObjectId>> {
+    let Some(name) = repo
+        .branch_remote_tracking_ref_name(branch.as_ref(), Direction::Fetch)
+        .transpose()?
+    else {
+        return Ok(None);
+    };
+    repo.try_find_reference(name.as_bstr())?
+        .map(|mut reference| reference.peel_to_id().map(gix::Id::detach))
+        .transpose()
 }
 
 #[cfg(test)]
