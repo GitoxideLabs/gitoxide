@@ -137,6 +137,7 @@ pub(crate) enum Input {
     PullRequests {
         refresh: bool,
     },
+    ForgeSync,
     OpenCommandMenu(Vec<gix::refs::FullName>),
     PinReferences {
         id: ObjectId,
@@ -237,7 +238,7 @@ impl Tree {
         self.leave_notice(NoticeKind::Error, message);
     }
 
-    fn leave_notice(&mut self, kind: NoticeKind, message: impl Into<String>) {
+    pub(crate) fn leave_notice(&mut self, kind: NoticeKind, message: impl Into<String>) {
         self.notice = Some(Notice {
             kind,
             text: message.into(),
@@ -371,6 +372,9 @@ impl Tree {
             return Input::Handled;
         }
         if let Some(action) = self.action(key, app) {
+            if action == Action::ForgeSync && key.kind != crossterm::event::KeyEventKind::Press {
+                return Input::Handled;
+            }
             return self.handle_action(action, app);
         }
         if key.code == KeyCode::Char('p')
@@ -456,7 +460,7 @@ impl Tree {
         self.topological_choice.is_some()
     }
 
-    pub(crate) fn commands(&self) -> Vec<Command> {
+    pub(crate) fn commands(&self, app: &App) -> Vec<Command> {
         let mut commands = Vec::new();
         if self.selected_pin_target().is_some() {
             commands.push(command_menu::command(
@@ -481,6 +485,9 @@ impl Tree {
                 "delete on remote",
                 true,
             ));
+        }
+        if app.forge_sync_available {
+            commands.push(command_menu::command(CommandId::ForgeSync, 0, "Forge sync", true));
         }
         commands.extend([
             command_menu::command(CommandId::Tags, 0, "tags", !self.hide_tags),
@@ -535,7 +542,7 @@ impl Tree {
         if key.modifiers.contains(KeyModifiers::SHIFT) {
             letter = letter.to_ascii_uppercase();
         }
-        self.commands()
+        self.commands(app)
             .into_iter()
             .find(|command| command.group == group && command.key() == Some(letter))
             .map(|command| command.action)
@@ -603,6 +610,7 @@ impl Tree {
             }
             Action::TogglePullRequests => Input::PullRequests { refresh: false },
             Action::RefreshPullRequests => Input::PullRequests { refresh: true },
+            Action::ForgeSync => Input::ForgeSync,
             Action::ToggleCountAnchor => {
                 self.toggle_count_anchor();
                 Input::Handled
@@ -839,7 +847,7 @@ impl Tree {
         }
         let [mut body, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
         frame.render_widget(Clear, area);
-        let commands = self.commands();
+        let commands = self.commands(app);
         let (_, active_prefix) = self.footer(app);
         let anchor = active_prefix.map_or(0, |(_, anchor)| anchor);
         let mut popup = active_prefix.map(|(group, _)| {
@@ -3760,7 +3768,7 @@ exit 1
                 Outcome::Submit(command)
             );
         }
-        let commands = tree.commands();
+        let commands = tree.commands(&app);
         let mut menu = Menu::default();
         menu.open(&crate::command_picker_items(&commands));
         crate::command_menu_input(&Event::Paste("v tags".into()), &mut menu, &commands);
@@ -4843,7 +4851,7 @@ exit 1
         tree.rebuild(&graph, &refs, &decorations);
         tree.toggle();
         let prefix = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE);
-        let commands = tree.commands();
+        let commands = tree.commands(&app);
         for (suffix, position, command_id, shortcut) in [
             ('z', ViewportPosition::Center, CommandId::ViewportCenter, "zz"),
             ('t', ViewportPosition::Top, CommandId::ViewportTop, "zt"),
@@ -5033,7 +5041,7 @@ exit 1
         );
         tree.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), &mut app);
         assert!(
-            tree.commands()
+            tree.commands(&app)
                 .iter()
                 .all(|command| command.group != CommandGroup::Actions),
             "synthetic nodes offer no pin or deletion commands"

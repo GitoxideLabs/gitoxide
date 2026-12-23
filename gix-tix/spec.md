@@ -834,6 +834,11 @@ without trading responsiveness for metadata that is not visible.
   PR CI, which GitHub can run on a merge result while reporting the PR head SHA.
   A different commit with the same tree has its own CI result.
 - The interactive history view synchronizes forge CI in a background worker.
+  When a GitHub fetch remote is available for the worktree, the command palette
+  (`p`) and Actions menu (`a g`) offer **Forge sync** in history and the ref-tree.
+  Manual sync starts a background refresh regardless of the polling interval,
+  honors rate limits, and reports completion or errors in the active view.
+  An in-flight refresh for the same forge target prevents a duplicate request.
   `tix.forge.syncInterval` sets the interval in seconds and defaults to 120.
   Set it to zero for manual sync only. `tix show` and `--quit-on-finish` read
   cached results. GitHub's reported rate limit delays further requests. Errors

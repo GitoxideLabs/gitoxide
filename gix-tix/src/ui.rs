@@ -1897,7 +1897,7 @@ fn time_travel_shortcuts(
     decorations: &Decorations,
     worktree_changes: Option<&Changes>,
 ) -> Vec<Span<'static>> {
-    if !app.actions_visible()
+    if !app.commit_actions_visible()
         || !app.time_travel_shortcut_visible()
         || !decorations
             .values()
@@ -7744,6 +7744,7 @@ Native tests: 2s"
         app.set_active_branch(Some("topic".into()));
         #[cfg(feature = "blocking-network-client")]
         app.set_fetch_remote(Some("origin".into()));
+        app.forge_sync_available = true;
         app.actions_expanded = true;
         let mut terminal = Terminal::new(TestBackend::new(160, 5))?;
 
@@ -7760,6 +7761,10 @@ Native tests: 2s"
         #[cfg(feature = "blocking-network-client")]
         assert!(popup.contains("Fetch"));
         assert!(popup.contains("Push"));
+        assert!(
+            popup.contains("Forge sync"),
+            "the worktree can sync forge CI from Actions"
+        );
         assert!(!popup.contains("cherry-"));
         let push = popup[..popup.find("Push").expect("the push action is visible")]
             .chars()

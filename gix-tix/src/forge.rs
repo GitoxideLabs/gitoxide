@@ -193,6 +193,10 @@ impl Target {
 pub(crate) fn sync(repo: &gix::Repository) -> Result<usize> {
     let target = Target::discover(repo)?.ok_or_raise(|| message("forge sync requires a github.com fetch remote"))?;
     let (snapshot, updated) = target.sync(None, crate::github::ci_authorization(repo)?)?;
+    sync_count(&snapshot, updated)
+}
+
+fn sync_count(snapshot: &Snapshot, updated: bool) -> Result<usize> {
     if !updated {
         bail!(message!(
             "forge CI is rate limited for another {} seconds",
@@ -225,7 +229,12 @@ pub(crate) struct Monitor {
     remote_tracking_tip: Option<ObjectId>,
     interval: Duration,
     next: Option<Instant>,
-    receiver: Option<mpsc::Receiver<Result<(Snapshot, bool)>>>,
+    worker: Option<Worker>,
+}
+
+struct Worker {
+    manual: bool,
+    receiver: mpsc::Receiver<Result<(Snapshot, bool)>>,
 }
 
 impl Monitor {
@@ -255,7 +264,7 @@ impl Monitor {
             Duration::ZERO
         };
         if target != self.target {
-            self.receiver = None;
+            self.worker = None;
             *snapshot = target.as_ref().map(Target::load).transpose()?.unwrap_or_default();
         } else if interval == self.interval {
             return Ok(false);
@@ -272,6 +281,10 @@ impl Monitor {
         }
         self.schedule(snapshot);
         Ok(true)
+    }
+
+    pub(crate) fn has_target(&self) -> bool {
+        self.target.is_some()
     }
 
     pub(crate) fn remote_branch_ci(&self, snapshot: &Snapshot) -> Option<Status> {
@@ -293,49 +306,76 @@ impl Monitor {
         };
     }
 
-    pub(crate) fn service(&mut self, snapshot: &mut Snapshot) -> bool {
-        if let Some(receiver) = self.receiver.as_ref() {
-            let result = match receiver.try_recv() {
+    pub(crate) fn sync_now(&mut self, repo: &gix::Repository, snapshot: &mut Snapshot) -> Result<()> {
+        gix::error::ensure!(self.worker.is_none(), "forge CI sync is already running");
+        let target = self
+            .target
+            .clone()
+            .ok_or_raise(|| message("forge sync requires a github.com fetch remote"))?;
+        let authorization = match self
+            .authorization
+            .get_or_insert_with(|| crate::github::ci_authorization(repo))
+        {
+            Ok(authorization) => authorization.clone(),
+            Err(err) => {
+                snapshot.stale = true;
+                bail!(message!("{err:#}"));
+            }
+        };
+        self.start_sync(target, authorization, None);
+        Ok(())
+    }
+
+    fn start_sync(&mut self, target: Target, authorization: Option<HeaderValue>, interval: Option<Duration>) {
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(gix::trace::in_thread(move || {
+            let _ = sender.send(target.sync(interval, authorization));
+        }));
+        self.worker = Some(Worker {
+            manual: interval.is_none(),
+            receiver,
+        });
+    }
+
+    pub(crate) fn service(&mut self, snapshot: &mut Snapshot) -> (bool, Option<Result<usize>>) {
+        if let Some(worker) = self.worker.as_ref() {
+            let result = match worker.receiver.try_recv() {
                 Ok(result) => result,
-                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Empty) => return (false, None),
                 Err(mpsc::TryRecvError::Disconnected) => Err(message("forge CI worker stopped unexpectedly").into()),
             };
-            self.receiver = None;
-            match result {
-                Ok((updated, _)) => {
-                    self.schedule(&updated);
-                    let changed = snapshot.records != updated.records || snapshot.stale != updated.stale;
-                    *snapshot = updated;
-                    if changed {
-                        return true;
-                    }
+            let manual = worker.manual;
+            self.worker = None;
+            return match result {
+                Ok((current, updated)) => {
+                    self.schedule(&current);
+                    let changed = snapshot.records != current.records || snapshot.stale != current.stale;
+                    *snapshot = current;
+                    (changed, manual.then(|| sync_count(snapshot, updated)))
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "forge CI sync failed");
                     self.next = (!self.interval.is_zero())
                         .then(|| Instant::now().checked_add(self.interval))
                         .flatten();
-                    return !std::mem::replace(&mut snapshot.stale, true);
+                    (
+                        !std::mem::replace(&mut snapshot.stale, true),
+                        manual.then_some(Err(err)),
+                    )
                 }
-            }
+            };
         }
         if crate::take_due(&mut self.next, Instant::now())
             && let Some(target) = self.target.clone()
             && let Some(Ok(authorization)) = &self.authorization
         {
-            let (sender, receiver) = mpsc::channel();
-            let interval = self.interval;
-            let authorization = authorization.clone();
-            std::thread::spawn(gix::trace::in_thread(move || {
-                let _ = sender.send(target.sync(Some(interval), authorization));
-            }));
-            self.receiver = Some(receiver);
+            self.start_sync(target, authorization.clone(), Some(self.interval));
         }
-        false
+        (false, None)
     }
 
     pub(crate) fn timeout(&self, now: Instant) -> Option<Duration> {
-        if self.receiver.is_some() {
+        if self.worker.is_some() {
             return Some(crate::REF_EVENT_INTERVAL);
         }
         self.next.map(|next| next.saturating_duration_since(now))
@@ -438,6 +478,55 @@ mod tests {
             None,
             "zero disables the background timer"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn manual_sync_runs_with_polling_disabled_and_reports_rate_limits() -> gix::error::TestResult {
+        let fixture = gix_testtools::scripted_fixture_writable("history.sh")?;
+        let repo = crate::test_repository::open_with(
+            fixture.path(),
+            [
+                "remote.origin.url=https://github.com/Owner/Repo.git",
+                "tix.forge.syncInterval=0",
+            ],
+        )?;
+        let target = Target::discover(&repo)?.expect("the fixture has a GitHub fetch remote");
+        let mut snapshot = Snapshot {
+            observed_at: unix_seconds(),
+            retry_at: unix_seconds() + 300,
+            stale: true,
+            ..Snapshot::default()
+        };
+        let path = target.cache_path();
+        fs::create_dir_all(path.parent().expect("the cache has a parent"))?;
+        fs::write(path, serde_json::to_vec(&snapshot)?)?;
+        let mut monitor = Monitor::default();
+        monitor.configure(&repo, true, &mut snapshot)?;
+        assert!(monitor.timeout(Instant::now()).is_none(), "no poll is scheduled");
+
+        monitor.sync_now(&repo, &mut snapshot)?;
+        assert!(monitor.timeout(Instant::now()).is_some(), "the worker wakes the TUI");
+        assert!(
+            monitor.sync_now(&repo, &mut snapshot).is_err(),
+            "one worker services the cache"
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let result = loop {
+            if let (_, Some(result)) = monitor.service(&mut snapshot) {
+                break result;
+            }
+            assert!(Instant::now() < deadline, "the existing rate limit skips the request");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert!(
+            result
+                .expect_err("the manual request reports the active rate limit")
+                .to_string()
+                .contains("forge CI is rate limited"),
+            "the TUI gets a rate-limit diagnostic"
+        );
+        assert!(monitor.timeout(Instant::now()).is_none(), "polling stays disabled");
         Ok(())
     }
 

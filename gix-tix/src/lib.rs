@@ -51,8 +51,8 @@ use std::{
 type Terminal = ratatui::Terminal<kitty::Backend<std::io::Stdout>>;
 
 use app::{
-    Action, App, ChangeGroup, ChangeKind, ChangePane, Changes, ChangesMode, ComparedParent, Effect, PathChange,
-    SelectionRelation, SharedCommitRow, State,
+    Action, App, ChangeGroup, ChangeKind, ChangePane, Changes, ChangesMode, ComparedParent, Effect, NoticeKind,
+    PathChange, SelectionRelation, SharedCommitRow, State,
 };
 use command_menu::{Command as MenuCommand, CommandId};
 use crossterm::{
@@ -1543,6 +1543,7 @@ fn event_loop(
             app.leave_attention(format!("forge CI: {err:#}"));
         }
     }
+    app.forge_sync_available = !quit_on_finish && forge_monitor.has_target();
     let mut repository_monitor = if preview_mode {
         None
     } else {
@@ -1757,6 +1758,7 @@ fn event_loop(
             forge_enabled = false;
             forge_monitor = forge::Monitor::default();
             app.forge_ci = forge::Snapshot::default();
+            app.forge_sync_available = false;
             tracing::warn!(common_dir = %repository_path.display(), "worktree disappeared; recovered with common repository");
             sync_worktree_monitor(&mut repository_monitor, false, true, || Ok(recovered))?;
             app.leave_attention("worktree removed; using the common repository without worktree changes");
@@ -1811,8 +1813,23 @@ fn event_loop(
                     dirty = true;
                 }
             }
+            app.forge_sync_available = !quit_on_finish && forge_monitor.has_target();
         }
-        dirty |= forge_monitor.service(&mut app.forge_ci);
+        let (forge_changed, forge_sync) = forge_monitor.service(&mut app.forge_ci);
+        dirty |= forge_changed;
+        if let Some(result) = forge_sync {
+            let (kind, notice) = match result {
+                Ok(count) => (NoticeKind::Success, format!("synced forge CI for {count} commits")),
+                Err(err) => (NoticeKind::Error, format!("forge sync: {err:#}")),
+            };
+            if ref_tree.is_active() {
+                ref_tree.leave_notice(kind, notice);
+            } else {
+                app.leave_notice(kind, notice);
+            }
+            dirty = true;
+            urgent = true;
+        }
         if export_remote_branch_ci {
             emit_remote_branch_ci(
                 terminal.backend_mut(),
@@ -3357,8 +3374,8 @@ fn event_loop(
             urgent = true;
             continue;
         }
-        let prefix_action = if ref_tree.is_active() && command_picker.is_open() {
-            let input = command_menu_input(&terminal_event, &mut command_picker, &ref_tree.commands());
+        let mut prefix_action = if ref_tree.is_active() && command_picker.is_open() {
+            let input = command_menu_input(&terminal_event, &mut command_picker, &ref_tree.commands(&app));
             if !command_picker.is_open()
                 && let TerminalEvent::Key(key) = &terminal_event
             {
@@ -3405,6 +3422,7 @@ fn event_loop(
             };
             match tree_input {
                 Some(input) => match input {
+                    ref_tree::Input::ForgeSync => prefix_action = Some(Action::ForgeSync),
                     ref_tree::Input::PullRequests { refresh } => {
                         if ref_tree.show_pull_requests && !refresh {
                             ref_tree.show_pull_requests = false;
@@ -3475,7 +3493,7 @@ fn event_loop(
                                 Err(err) => ref_tree.leave_error(format!("remote actions: {err:#}")),
                             }
                         }
-                        command_picker.open(&command_picker_items(&ref_tree.commands()));
+                        command_picker.open(&command_picker_items(&ref_tree.commands(&app)));
                         dirty = true;
                         urgent = true;
                         continue;
@@ -5611,6 +5629,18 @@ fn event_loop(
                         }
                         Ok(None) => {}
                         Err(err) => app.leave_error(format!("Git note: {err:#}")),
+                    }
+                }
+                Effect::ForgeSync => {
+                    if let Err(err) = open_repository(&repository_path, repository_is_bare, false)
+                        .and_then(|repo| forge_monitor.sync_now(&repo, &mut app.forge_ci))
+                    {
+                        let notice = format!("forge sync: {err:#}");
+                        if ref_tree.is_active() {
+                            ref_tree.leave_error(notice);
+                        } else {
+                            app.leave_error(notice);
+                        }
                     }
                 }
                 Effect::Push(branch) => {
@@ -9730,7 +9760,7 @@ fn command_picker_items(commands: &[MenuCommand]) -> Vec<MenuItem<'_, CommandId>
 
 fn view_commands(app: &App, decorations: &Decorations, ref_tree: &ref_tree::Tree) -> Vec<MenuCommand> {
     if ref_tree.is_active() {
-        ref_tree.commands()
+        ref_tree.commands(app)
     } else {
         command_menu::commands(app, decorations, app.has_verifiable_signatures())
     }
@@ -10062,6 +10092,8 @@ fn app_action(key: KeyEvent, app: &App) -> Option<Action> {
         app.information_expanded || app.changes_focus.is_some(),
     );
     match action {
+        Some(Action::ForgeSync) if !app.forge_sync_available => Some(Action::First),
+        Some(Action::ForgeSync) if key.kind != KeyEventKind::Press => None,
         Some(Action::Push) if app.changes_focus == Some(ChangePane::Tree) && !app.actions_expanded => {
             Some(Action::CycleChangesParent)
         }
@@ -10743,6 +10775,65 @@ mod tests {
             CommandMenuInput::Submit(Action::ToggleAlign),
             "digits execute their visible row"
         );
+    }
+
+    #[test]
+    fn forge_sync_is_available_from_the_palette_and_actions() {
+        use command_menu::CommandGroup;
+
+        let mut app = App::new(1);
+        let decorations = Decorations::default();
+        let mut ref_tree = ref_tree::Tree::default();
+        assert!(
+            view_commands(&app, &decorations, &ref_tree)
+                .iter()
+                .all(|command| command.id != CommandId::ForgeSync),
+            "a worktree without a forge target has no sync command"
+        );
+        app.forge_sync_available = true;
+        for (from_ref_tree, commands) in [
+            (false, view_commands(&app, &decorations, &ref_tree)),
+            (true, ref_tree.commands(&app)),
+        ] {
+            let command = commands
+                .iter()
+                .find(|command| command.id == CommandId::ForgeSync)
+                .expect("both views share the forge sync command");
+            assert_eq!(
+                (command.group, command.shortcut),
+                (CommandGroup::Actions, "ag"),
+                "the action menu offers a g"
+            );
+            let items = command_picker_items(&commands);
+            let mut menu = Menu::default();
+            menu.open(&items);
+            command_menu_input(&TerminalEvent::Paste("forge sync".into()), &mut menu, &commands);
+            let CommandMenuInput::Submit(action) = command_menu_input(
+                &TerminalEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+                &mut menu,
+                &commands,
+            ) else {
+                panic!("the palette finds Forge sync");
+            };
+            assert_eq!(action, Action::ForgeSync, "the palette dispatches Forge sync");
+
+            let shortcut = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE);
+            app.actions_expanded = true;
+            if from_ref_tree {
+                assert_eq!(
+                    ref_tree.handle_key(shortcut, &mut app),
+                    ref_tree::Input::ForgeSync,
+                    "the ref-tree shortcut requests the same sync"
+                );
+            } else {
+                assert_eq!(
+                    app_action(shortcut, &app),
+                    Some(action.clone()),
+                    "the history shortcut dispatches the same action"
+                );
+                assert_eq!(app.update(action), vec![Effect::ForgeSync], "history requests a sync");
+            }
+        }
     }
 
     #[test]

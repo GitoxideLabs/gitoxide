@@ -522,6 +522,7 @@ pub(crate) enum Action {
     #[cfg(feature = "blocking-network-client")]
     Fetch,
     Push,
+    ForgeSync,
     Squash,
     SelectTree,
     SelectSubtree,
@@ -589,6 +590,7 @@ pub(crate) enum Effect {
     #[cfg(feature = "blocking-network-client")]
     Fetch(BString),
     Push(BString),
+    ForgeSync,
     Squash {
         source: ObjectId,
         target: ObjectId,
@@ -697,6 +699,7 @@ pub(crate) struct App {
     enrichments: HashMap<ObjectId, crate::enrich::Enrichment>,
     tree_enrichments: HashMap<ObjectId, crate::enrich::TreeEnrichment>,
     pub(crate) forge_ci: crate::forge::Snapshot,
+    pub(crate) forge_sync_available: bool,
     patch_enrichments: HashMap<ObjectId, PatchEnrichmentState>,
     graph: Option<Graph>,
     view_tips: HashSet<ObjectId>,
@@ -840,6 +843,7 @@ impl App {
             enrichments: HashMap::new(),
             tree_enrichments: HashMap::new(),
             forge_ci: crate::forge::Snapshot::default(),
+            forge_sync_available: false,
             patch_enrichments: HashMap::new(),
             graph: None,
             view_tips: HashSet::new(),
@@ -1062,7 +1066,7 @@ impl App {
         self.information_expanded = false;
     }
 
-    fn leave_notice(&mut self, kind: NoticeKind, message: impl Into<String>) {
+    pub(crate) fn leave_notice(&mut self, kind: NoticeKind, message: impl Into<String>) {
         self.undo_redo_confirmation = None;
         self.notice = Some(Notice {
             kind,
@@ -2350,6 +2354,7 @@ impl App {
                 | Action::Rebase
                 | Action::RebaseUpdate
                 | Action::Push
+                | Action::ForgeSync
                 | Action::Squash
                 | Action::SelectTree
                 | Action::SelectSubtree
@@ -2889,6 +2894,7 @@ impl App {
                     self.active_branch.clone().expect("push availability requires a branch"),
                 )];
             }
+            Action::ForgeSync if self.forge_sync_available => return vec![Effect::ForgeSync],
             Action::Squash if self.can_squash() => {
                 let source = self.rows[self.selected.expect("squash requires a selection")].id;
                 self.squash_source = Some(source);
@@ -4089,6 +4095,10 @@ impl App {
     }
 
     pub(crate) fn actions_visible(&self) -> bool {
+        self.forge_sync_available || self.commit_actions_visible()
+    }
+
+    pub(crate) fn commit_actions_visible(&self) -> bool {
         self.can_discard()
             || (!self.selected_is_segment() && (self.changes_focus != Some(ChangePane::Worktree) || self.can_amend()))
     }

@@ -94,7 +94,9 @@ Closing a PR or disabling the overlay keeps prepared local branches and pins.
 
 ## GitHub CI
 
-Run `tix forge sync` to refresh GitHub Actions results for this worktree.
+To refresh GitHub Actions results for this worktree, run `tix forge sync`,
+select **Forge sync** from the command palette (`p`), or press `a g` in the
+Actions menu.
 The interactive history view refreshes in the background every two minutes.
 Set `git config tix.forge.syncInterval 180` to poll every three minutes, or use
 `0` for manual sync only. The gutter shows ⏳ for active CI, 🟢 for success, 🔴
