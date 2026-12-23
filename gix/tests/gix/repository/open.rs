@@ -165,6 +165,43 @@ fn git_dir_environment_override_supplies_initial_trust() -> TestResult {
 }
 
 #[test]
+fn git_dir_environment_override_respects_worktree_permissions() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = gix_testtools::scripted_fixture_read_only("make_repository_trust.sh")?;
+    let git_dir = fixture.join("promoted/embedded");
+    let checkout = fixture.join("checkout");
+    let _environment = gix_testtools::Env::new()
+        .set("GIT_DIR", git_dir.display().to_string())
+        .set("GIT_WORK_TREE", checkout.display().to_string());
+
+    let repo = crate::restricted().discover_with_environment_overrides(&fixture)?;
+    assert_eq!(repo.git_dir(), git_dir, "explicit GIT_DIR still selects the repository");
+    assert_eq!(
+        repo.workdir()
+            .expect("the repository config supplies a checkout")
+            .canonicalize()?,
+        fixture.join("promoted").canonicalize()?,
+        "the denied environment override leaves the configured checkout in use"
+    );
+    let repo = crate::restricted_and_git().discover_with_environment_overrides(&fixture)?;
+    assert_eq!(
+        repo.workdir(),
+        Some(checkout.as_path()),
+        "permitted GIT_WORK_TREE takes precedence"
+    );
+    let repo = crate::restricted()
+        .with_trust(gix::sec::Trust::Reduced)
+        .discover_with_environment_overrides(&fixture)?;
+    assert!(
+        repo.workdir().is_none(),
+        "denied GIT_WORK_TREE cannot supply a fallback checkout"
+    );
+    Ok(())
+}
+
+#[test]
 #[cfg(any(unix, windows))]
 fn discovery_checks_ownership_before_applying_open_trust() -> TestResult {
     use gix::{discover::upwards, sec::Trust};

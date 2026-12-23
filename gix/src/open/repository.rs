@@ -23,32 +23,6 @@ fn not_a_repository(source: Error, path: PathBuf) -> Error {
     source.and_raise(message!("\"{}\" does not appear to be a git repository", path.display()).not_found())
 }
 
-#[derive(Default, Clone)]
-pub(crate) struct EnvironmentOverrides {
-    /// An override of the worktree typically from the environment, and overrides even worktree dirs set as parameter.
-    ///
-    /// This emulates the way git handles this override.
-    worktree_dir: Option<PathBuf>,
-    /// An override for the .git directory, typically from the environment.
-    ///
-    /// If set, the passed in `git_dir` parameter will be ignored in favor of this one.
-    git_dir: Option<PathBuf>,
-}
-
-impl EnvironmentOverrides {
-    fn from_env() -> std::result::Result<Self, gix_sec::permission::Error<std::path::PathBuf>> {
-        let mut worktree_dir = None;
-        if let Some(path) = std::env::var_os(Core::WORKTREE.the_environment_override()) {
-            worktree_dir = PathBuf::from(path).into();
-        }
-        let mut git_dir = None;
-        if let Some(path) = std::env::var_os("GIT_DIR") {
-            git_dir = PathBuf::from(path).into();
-        }
-        Ok(EnvironmentOverrides { worktree_dir, git_dir })
-    }
-}
-
 impl ThreadSafeRepository {
     /// Open a git repository at the given `path`, possibly expanding it to `path/.git` if `path` is a work tree dir.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
@@ -149,8 +123,9 @@ impl ThreadSafeRepository {
     /// Call `open_options_by_trust` with the ownership-derived trust level and corresponding opening defaults,
     /// as in [`Self::discover_opts()`]. Initial trust comes from the candidate path (`GIT_DIR` if set, otherwise
     /// `fallback_directory`) before resolving a possible gitfile. Ownership checks of the resolved Git directory,
-    /// common directory, and existing worktree can only lower that level, so a trusted target cannot upgrade an
-    /// untrusted gitfile. An explicit trust setting returned by the callback is preserved.
+    /// common directory, and inferred worktree can only lower that level, so a trusted target cannot upgrade an
+    /// untrusted gitfile. An explicit trust setting returned by the callback is preserved. `GIT_WORK_TREE` is applied
+    /// subject to the returned options during worktree selection, before the final worktree ownership check.
     ///
     /// Note that this will read various `GIT_*` environment variables to check for overrides, and is probably most useful when implementing
     /// custom hooks.
@@ -175,8 +150,7 @@ impl ThreadSafeRepository {
         open_options: impl FnOnce(Trust) -> Options,
     ) -> Result<Self> {
         let _span = gix_trace::coarse!("ThreadSafeRepository::open_with_environment_overrides()");
-        let overrides = EnvironmentOverrides::from_env().or_error()?;
-        let (path, path_kind): (PathBuf, _) = match overrides.git_dir {
+        let (path, path_kind): (PathBuf, _) = match std::env::var_os("GIT_DIR").map(PathBuf::from) {
             Some(git_dir) => gix_discover::is_git(&git_dir)
                 .map_err(|err| not_a_repository(err, git_dir.clone()))
                 .map(|kind| (git_dir, kind))?,
@@ -198,21 +172,13 @@ impl ThreadSafeRepository {
         let (git_dir, worktree_dir) = gix_discover::repository::Path::from_dot_git_dir(path.clone(), path_kind, &cwd)
             .expect("we have sanitized path with is_git()")
             .into_repository_and_work_tree_directories();
-        let inferred_checkout = worktree_dir.is_some();
-        let worktree_dir = worktree_dir.or(overrides.worktree_dir);
-
         let git_dir_trust = match assumed_trust {
             Some(trust) => trust,
             None => gix_discover::repository::trust(&git_dir, worktree_dir.as_deref(), &cwd, (&path, candidate_trust))?,
         };
         let mut options = open_options(git_dir_trust);
         options.current_dir = Some(cwd);
-        let mut repo = ThreadSafeRepository::open_from_paths(git_dir, worktree_dir, options, None)?;
-        if !inferred_checkout {
-            // GIT_WORK_TREE must be read afresh on reload.
-            repo.linked_worktree_options.reload_worktree = None;
-        }
-        Ok(repo)
+        ThreadSafeRepository::open_from_paths(git_dir, worktree_dir, options, None)
     }
 
     /// Initialize a repository from already resolved repository paths, loading configuration and creating its stores.
