@@ -77,9 +77,9 @@ pub enum Trust {
     Full,
     /// Start with reduced trust and allow approval by `safe.directory`.
     Reduced,
-    /// Force full trust, skipping ownership and `safe.directory` checks when opening.
+    /// Force full trust, skipping ownership, `safe.bareRepository` and `safe.directory` checks when opening.
     ForceFull,
-    /// Force reduced trust, skipping ownership and `safe.directory` checks when opening.
+    /// Force reduced trust, skipping ownership, `safe.bareRepository` and `safe.directory` checks when opening.
     ForceReduced,
 }
 

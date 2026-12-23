@@ -36,9 +36,10 @@ impl ThreadSafeRepository {
     ) -> Result<Self> {
         let _span = gix_trace::coarse!("ThreadSafeRepository::discover()");
         let current_dir = options.current_dir;
-        let (path, trust) = upwards_opts(directory, options)?;
+        let (path, trust, direct_probe) = upwards_opts_with_probe(directory, options)?;
         let (mut git_dir, mut worktree_dir) = path.into_repository_and_work_tree_directories();
         let mut options = open_options(trust);
+        options.discovered_directly = direct_probe;
         // Note that we will adjust the `current_dir` later so it matches the value of `core.precomposeUnicode`.
         options.current_dir = Some(if let Some(cwd) = current_dir {
             git_dir = cwd.join(git_dir);

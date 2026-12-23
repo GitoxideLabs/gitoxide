@@ -27,9 +27,14 @@
 //! to supply a trust level you have already determined. This skips the initial ownership check but still
 //! considers `safe.directory` and the ownership of the final worktree. Pass `None` to use the default.
 //!
+//! With `safe.bareRepository=explicit` in system, global or command configuration, upward discovery
+//! reduces trust for bare repositories even when owned by the current user or listed in `safe.directory`.
+//! Git directories named `.git` or below `.git/modules` or `.git/worktrees` are exempt. Direct [`open()`]
+//! and selection via `GIT_DIR` are explicit. The default, `all`, leaves ownership checks unchanged.
+//!
 //! Use [`open::Options::with_enforced_trust()`] only as an I/O optimization when you already know that
 //! the repository and its configured worktree are trustworthy. It sets the final trust level, skipping
-//! repository and worktree ownership checks as well as `safe.directory` approval.
+//! repository and worktree ownership checks, `safe.bareRepository` and `safe.directory` approval.
 //!
 //! Configuration sections carry their own trust level. Sensitive configuration reads, such as lookups
 //! of executable paths, can filter out untrusted sources without rejecting the repository outright.
@@ -292,7 +297,7 @@ pub fn discover(directory: impl AsRef<std::path::Path>) -> Result<Repository> {
 /// Use [`discover::upwards::TrustPolicy::Assume`] to skip ownership checks during the search.
 /// Once a repository is found, its discovered trust is used as initial trust for opening unless overridden by
 /// [`open::Options::with_trust()`] or [`open::Options::with_enforced_trust()`]. Unless trust is enforced,
-/// opening still considers `safe.directory` and the ownership of the final worktree.
+/// opening still considers `safe.bareRepository`, `safe.directory` and the ownership of the final worktree.
 pub fn discover_opts(
     directory: impl AsRef<std::path::Path>,
     options: discover::upwards::Options<'_>,

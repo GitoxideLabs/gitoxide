@@ -33,3 +33,15 @@ cat >fallback.config <<EOF
   refsNamespace = system
 EOF
 cat fallback.config >>trusted-worktrees.config
+
+# A repository found without a .git entry cannot opt out of protected policy
+# by declaring a checkout or setting safe.bareRepository locally.
+git init -q --bare promoted/embedded
+git config --file promoted/embedded/config core.bare false
+git config --file promoted/embedded/config core.worktree ..
+git config --file promoted/embedded/config core.sshCommand local-program
+git config --file promoted/embedded/config safe.bareRepository all
+git config --file explicit.config safe.bareRepository explicit
+git config --file explicit.config safe.directory '*'
+git init -q --bare promoted/.git/modules/nested/sub
+git init -q --bare promoted/.git/worktrees/secondary

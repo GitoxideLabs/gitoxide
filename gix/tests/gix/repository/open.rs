@@ -598,6 +598,121 @@ fn safe_directory_promotion_applies_to_worktree_and_namespace() -> TestResult {
 }
 
 #[test]
+fn safe_bare_repository_in_global_config_respects_git_dir() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = gix_testtools::scripted_fixture_read_only("make_repository_trust.sh")?;
+    let bare = fixture.join("bare.git");
+    let env = gix_testtools::Env::new().set(
+        "GIT_CONFIG_GLOBAL",
+        fixture.join("explicit.config").display().to_string(),
+    );
+    assert_eq!(
+        gix::discover(&bare)?.git_dir_trust(),
+        gix::sec::Trust::Reduced,
+        "global policy applies to discovery"
+    );
+    let _env = env.set("GIT_DIR", bare.display().to_string());
+    let selected = gix::discover_with_environment_overrides(&fixture)?;
+    assert_eq!(selected.git_dir(), bare, "GIT_DIR selects a bare repository explicitly");
+    assert_eq!(
+        selected.git_dir_trust(),
+        gix::sec::Trust::Full,
+        "explicit selection retains ownership trust"
+    );
+    Ok(())
+}
+
+#[test]
+fn safe_bare_repository_limits_discovery_before_using_local_configuration() -> TestResult {
+    use gix::{config::tree::Core, sec::Trust};
+
+    let fixture = gix_testtools::scripted_fixture_read_only("make_repository_trust.sh")?;
+    let options = || {
+        let mut opts = crate::restricted().system_config_path(fixture.join("explicit.config"));
+        opts.permissions.config.system = true;
+        opts
+    };
+    let embedded = fixture.join("promoted/embedded");
+    let mut repo = options().discover(embedded.join("objects"))?;
+    assert_eq!(
+        repo.git_dir_trust(),
+        Trust::Reduced,
+        "even safe.directory=* cannot approve discovery"
+    );
+    assert_eq!(
+        repo.config_snapshot().trusted_program(Core::SSH_COMMAND)?,
+        None,
+        "ignore local commands"
+    );
+    assert_eq!(repo.workdir(), None, "local core.worktree cannot supply a checkout");
+    repo.reload()?;
+    assert_eq!(
+        repo.git_dir_trust(),
+        Trust::Reduced,
+        "reload retains the discovery policy"
+    );
+    let err = options()
+        .bail_if_untrusted(true)
+        .discover(&embedded)
+        .expect_err("Git rejects implicit bare repositories");
+    assert!(
+        err.is_permission_denied() && err.to_string().contains("safe.bareRepository"),
+        "{err}"
+    );
+    for invalid in ["safe.bareRepository", "safe.bareRepository=unknown"] {
+        let err = options()
+            .cli_overrides([invalid])
+            .discover(&embedded)
+            .expect_err("invalid policy");
+        assert!(err.is_validation(), "{invalid} must not silently allow discovery");
+    }
+    for repo in [
+        options().open(&embedded)?,
+        options()
+            .cli_overrides(["safe.bareRepository=all"])
+            .discover(&embedded)?,
+        options().with_enforced_trust(Trust::Full).discover(&embedded)?,
+    ] {
+        assert_eq!(
+            repo.git_dir_trust(),
+            Trust::Full,
+            "explicit selection or policy permits full trust"
+        );
+    }
+    for path in [
+        "declared-bare",
+        "promoted/.git/objects",
+        "promoted/.git/modules/nested/sub",
+        "promoted/.git/worktrees/secondary",
+    ] {
+        let repo = options().bail_if_untrusted(true).discover(fixture.join(path))?;
+        assert_eq!(repo.git_dir_trust(), Trust::Full, "Git permits {path}");
+    }
+    Ok(())
+}
+
+#[test]
+fn safe_bare_repository_distinguishes_gitfiles_from_direct_discovery() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only("make_worktree_repo.sh")?;
+    let options = || {
+        crate::restricted()
+            .config_overrides(["safe.bareRepository=explicit"])
+            .bail_if_untrusted(true)
+    };
+    let linked = options().discover(fixture.join("worktree-of-natively-bare-repo"))?;
+    let err = options()
+        .discover(linked.git_dir())
+        .expect_err("the private directory is outside .git/worktrees");
+    assert!(
+        err.is_permission_denied(),
+        "only the checkout selected this directory via a gitfile"
+    );
+    Ok(())
+}
+
+#[test]
 fn safe_directory_matches_the_discovered_checkout_or_bare_git_directory() -> TestResult {
     use gix::sec::Trust;
 

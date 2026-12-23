@@ -102,6 +102,8 @@ pub struct Options {
     pub(crate) lossy_config: bool,
     pub(crate) lenient_config: bool,
     pub(crate) bail_if_untrusted: bool,
+    /// An upward search found the directory itself. Retain this for safe.bareRepository on reload.
+    pub(crate) discovered_directly: bool,
     pub(crate) api_config_overrides: Vec<BString>,
     pub(crate) cli_config_overrides: Vec<BString>,
     pub(crate) git_installation_config_path: Option<Box<std::path::Path>>,
