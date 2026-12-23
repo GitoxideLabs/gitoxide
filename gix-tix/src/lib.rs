@@ -1834,14 +1834,6 @@ fn event_loop(
             dirty = true;
             urgent = true;
         }
-        if export_remote_branch_ci {
-            emit_remote_branch_ci(
-                terminal.backend_mut(),
-                &mut emitted_remote_branch_ci,
-                forge_monitor.remote_branch_ci(&app.forge_ci),
-            )
-            .or_raise(|| message("could not publish remote branch CI to the terminal"))?;
-        }
         let checkout_changed = monitor_changes.references
             || monitor_changes.index
             || monitor_changes.layout
@@ -2816,6 +2808,16 @@ fn event_loop(
                     drop(app.update(Action::Cancelled));
                 }
             }
+        }
+        // A refresh worker can own the graph while the previous history is still displayed.
+        if export_remote_branch_ci && (history_graph.is_some() || emitted_remote_branch_ci.is_none()) {
+            let status = forge_monitor.remote_branch_ci(&app.forge_ci, |tip| {
+                history_graph
+                    .as_ref()
+                    .is_some_and(|graph| ref_tree.contains_history_commit(graph, tip))
+            });
+            emit_remote_branch_ci(terminal.backend_mut(), &mut emitted_remote_branch_ci, status)
+                .or_raise(|| message("could not publish remote branch CI to the terminal"))?;
         }
         let streaming = matches!(app.state, State::Loading | State::Cancelling | State::Computing)
             || refresh_receiver.is_some()

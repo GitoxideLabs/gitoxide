@@ -254,6 +254,12 @@ impl Tree {
         }
     }
 
+    pub(crate) fn contains_history_commit(&self, graph: &HistoryGraph, commit_id: ObjectId) -> bool {
+        graph
+            .index(commit_id)
+            .is_some_and(|index| self.history_commits.contains(index.as_usize()))
+    }
+
     pub(crate) fn rebuild(&mut self, graph: &HistoryGraph, refs: &RefSnapshot, decorations: &Decorations) {
         let selected = self
             .selected

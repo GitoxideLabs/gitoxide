@@ -66,22 +66,27 @@ fn osc_user_variable_follows_the_remote_tip_of_the_remembered_branch() -> gix_er
             b"\x1b]1337;SetUserVar=remote-branch-ci-status=ZmFpbHVyZQ==\x1b\\",
         )
     })?;
-    for (command, sequence) in [
+    let passed = b"\x1b]1337;SetUserVar=remote-branch-ci-status=c3VjY2Vzcw==\x1b\\";
+    let cleared = b"\x1b]1337;SetUserVar=remote-branch-ci-status\x1b\\";
+    let updates: [(&[&str], &[u8]); 5] = [
         (
-            "update-ref refs/remotes/upstream/published main~1",
-            b"\x1b]1337;SetUserVar=remote-branch-ci-status=cGVuZGluZw==\x1b\\".as_slice(),
+            &["update-ref refs/remotes/upstream/published main~1"],
+            b"\x1b]1337;SetUserVar=remote-branch-ci-status=cGVuZGluZw==\x1b\\",
         ),
+        (&["update-ref refs/remotes/upstream/published main"], passed),
+        // Preserve the remote tip and cache while replacing the local history row.
         (
-            "update-ref refs/remotes/upstream/published main",
-            b"\x1b]1337;SetUserVar=remote-branch-ci-status=c3VjY2Vzcw==\x1b\\".as_slice(),
+            &["checkout main", "commit --amend --allow-empty -m rewritten-local-tip"],
+            cleared,
         ),
-        (
-            "update-ref -d refs/remotes/upstream/published",
-            b"\x1b]1337;SetUserVar=remote-branch-ci-status\x1b\\".as_slice(),
-        ),
-    ] {
+        (&["update-ref refs/heads/main refs/remotes/upstream/published"], passed),
+        (&["update-ref -d refs/remotes/upstream/published"], cleared),
+    ];
+    for (commands, sequence) in updates {
         let before = terminal.output.len();
-        git(path, command)?;
+        for command in commands {
+            git(path, command)?;
+        }
         terminal.wait_for(|output| contains(&output[before..], sequence))?;
     }
     terminal.master.write_all(b"qq")?;

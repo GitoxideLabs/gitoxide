@@ -107,7 +107,8 @@ The gutter shows ⏳ for active CI, 🟢 for success, 🔴 for failure, and ⚪ 
 incomplete runs. `tix show` reads the worktree cache.
 Interactive Tix also publishes `remote-branch-ci-status` via OSC 1337 for
 terminal integrations. It reports `pending`, `failure`, or `success` for the
-active branch's remote-tracking tip and unsets the variable when unavailable.
+active branch's remote-tracking tip while that commit is in the history view.
+Tix unsets the variable when the commit leaves the view or its status is unavailable.
 
 On macOS, put the token in a generic password item in your login Keychain and
 configure its service and account in your user Git config. This example selects

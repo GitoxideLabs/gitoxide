@@ -292,8 +292,13 @@ impl Monitor {
         self.target.is_some()
     }
 
-    pub(crate) fn remote_branch_ci(&self, snapshot: &Snapshot) -> Option<Status> {
+    pub(crate) fn remote_branch_ci(
+        &self,
+        snapshot: &Snapshot,
+        in_history: impl FnOnce(ObjectId) -> bool,
+    ) -> Option<Status> {
         self.remote_tracking_tip
+            .filter(|&tip| in_history(tip))
             .and_then(|tip| snapshot.get(tip))
             .map(|ci| ci.status)
     }

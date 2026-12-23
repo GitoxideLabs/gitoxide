@@ -849,8 +849,9 @@ without trading responsiveness for metadata that is not visible.
   marks it stale. `tix show` and `--quit-on-finish` read cached results.
 - Interactive Tix publishes the OSC 1337 user variable `remote-branch-ci-status`
   on startup and when its value changes. It reads the active branch's configured
-  remote-tracking tip for the selected forge. Queued or running CI yields `pending`,
-  failed CI yields `failure`, and passed CI yields `success`. A missing tip or
+  remote-tracking tip for the selected forge when that commit is in the history
+  view. Queued or running CI yields `pending`, failed CI yields `failure`, and
+  passed CI yields `success`. A tip outside the history view or an unavailable
   result, including incomplete CI, unsets the variable with the name-only
   `SetUserVar=remote-branch-ci-status` payload.
 - Commit and selected-note titles render Markdown styling. Block-shaped title
