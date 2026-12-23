@@ -9,20 +9,26 @@ use std::{
 
 use futures_io::{AsyncBufRead, AsyncRead};
 
-use super::read::StreamingPeekableIter;
+use super::read::{PartialLine, StreamingPeekableIter};
 use crate::{BandRef, PacketLineRef, TextRef, U16_HEX_BYTES, read::ProgressAction};
 
 type ReadLineResult<'a> = Option<std::io::Result<Result<PacketLineRef<'a>>>>;
 /// An implementor of [`AsyncBufRead`] yielding packet lines on each call to `read_line()`.
 /// It's also possible to hide the underlying packet lines using the [`Read`](AsyncRead) implementation which is useful
 /// if they represent binary data, like the one of a pack file.
+///
+/// # Cancellation
+///
+/// If an [`AsyncRead`] or [`AsyncBufRead`] operation is cancelled while a packet is being read,
+/// the next read through the same adapter resumes that packet. Dropping the adapter instead
+/// discards the partial read state and may leave the underlying reader in the middle of a packet.
 pub struct WithSidebands<'a, T, F>
 where
     T: AsyncRead,
 {
     parent: &'a mut StreamingPeekableIter<T>,
-    /// The amount of bytes already read of the line that `poll_fill_buf()` is waiting for, or `None` if it isn't waiting.
-    partial_line: Option<usize>,
+    /// The state of the line that `poll_fill_buf()` is waiting for, or `None` if it isn't waiting.
+    partial_line: Option<PartialLine>,
     handle_progress: Option<F>,
     pos: usize,
     cap: usize,
@@ -252,7 +258,10 @@ where
         let this = self.get_mut();
         if this.pos >= this.cap {
             let (ofs, cap) = loop {
-                let line = ready!(this.parent.poll_fill_line(this.partial_line.get_or_insert(0), cx));
+                let line = ready!(
+                    this.parent
+                        .poll_fill_line(this.partial_line.get_or_insert_default(), cx)
+                );
                 // Do this before invoking the handler so the reader stays usable if it panics.
                 this.partial_line = None;
 

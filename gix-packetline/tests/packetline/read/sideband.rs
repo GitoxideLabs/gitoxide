@@ -318,6 +318,25 @@ fn lines_are_continued_after_pending_reads_with_block_on() -> gix_testtools::Tes
 
 #[cfg(all(feature = "async-io", not(feature = "blocking-io")))]
 #[test]
+fn truncated_prefix_or_payload_after_pending_reads() -> gix_testtools::TestResult {
+    let packet = b"000a\x01world";
+    for end in 1..packet.len() {
+        let input = &packet[..end];
+        let mut rd = StreamingPeekableIter::new(Stutter { input, ready: true }, &[], false);
+        let mut reader = rd.as_read_with_sidebands(|_, _| ProgressAction::Continue(()));
+        let err = futures_lite::future::block_on(reader.read(&mut [0; 5]))
+            .expect_err("a truncated packet must not yield partial data or signal a clean end");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::UnexpectedEof,
+            "packet truncated after {end} bytes"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "async-io", not(feature = "blocking-io")))]
+#[test]
 fn with_sidebands_is_send() {
     fn assert_send<T: Send>(_: T) {}
 
