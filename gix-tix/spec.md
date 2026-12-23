@@ -2375,8 +2375,9 @@ views.
   commit, so finishing one cannot consume another review's return path.
   Finishing maps the recorded return target through the rewrite, deletes that
   exact pin with the review resources, and uses normal time-travel checkout
-  semantics to restore attached or detached HEAD. Existing symbolic review refs
-  remain readable.
+  semantics to restore attached or detached HEAD. The saved checkout can be
+  the review base or another ancestor of the reviewed tip. Existing symbolic
+  review refs remain readable.
 - Reviewed-tip refs are resources, not traversal tips; review-root refs retain
   review history without named or pin decorations. Reviewed-tip refs
   remain visible in every ref mode: one active ref is shown as `review`, while
@@ -2456,7 +2457,7 @@ views.
   descendants. A checkout conflict exits nonzero without materializing it.
 - On success, both commands print only the full Git commit ID and full Tix
   change ID of the resulting review commit, separated by a space, on stdout.
-  Finishing reports that commit even when `HEAD` returns to a descendant.
+  Finishing reports the integrated review commit regardless of the restored checkout.
 
 ### Delete commits
 
