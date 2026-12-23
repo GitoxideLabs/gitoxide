@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 
+use gix_diff::index::source;
 use gix_error::{Result, bail, message};
 use gix_index::entry::{Flags, Mode, Stat, stat};
 use gix_parallel::OwnShared;
@@ -95,21 +96,47 @@ impl Tree {
         })
     }
 
-    /// Only HEAD trees are expanded. They have no conflict stages, stat data or index flags.
-    pub(super) fn expand(&self) -> Result<gix_index::State> {
-        let mut index = gix_index::State::new(self.object_hash);
-        let mut paths = self.paths.cursor();
-        for (id, mode) in self.records() {
-            let path = paths.next_path().expect("each compact tree entry has one path");
-            index.dangerously_push_entry(
-                Stat::default(),
-                gix_hash::ObjectId::try_from(id)?,
-                Flags::empty(),
-                mode,
-                path,
-            );
+    /// Only validated HEAD trees can serve as unconflicted diff sources.
+    pub(super) fn source<'a>(&'a self, should_interrupt: &'a dyn Fn() -> bool) -> HeadSource<'a> {
+        HeadSource {
+            tree: self,
+            should_interrupt,
         }
-        Ok(index)
+    }
+}
+
+pub(super) struct HeadSource<'a> {
+    tree: &'a Tree,
+    should_interrupt: &'a dyn Fn() -> bool,
+}
+
+impl gix_diff::index::Source for HeadSource<'_> {
+    fn visit<'a>(
+        &'a self,
+        prefix: &BStr,
+        cb: &mut dyn FnMut(source::Entry<'a, '_>) -> Result<gix_diff::index::Action>,
+    ) -> Result<gix_diff::index::Action> {
+        super::check_interrupted(self.should_interrupt)?;
+        let mut paths = self.tree.paths.cursor();
+        for (index, (id, mode)) in self.tree.records().enumerate() {
+            let path = paths.next_path().expect("each compact tree entry has one path");
+            if !path.starts_with(prefix) {
+                if path > prefix {
+                    break;
+                }
+                continue;
+            }
+            let action = cb(source::Entry {
+                index,
+                path: source::Path::Temporary(path),
+                mode,
+                id: gix_hash::oid::try_from_bytes(id)?,
+            })?;
+            if action.is_break() {
+                return Ok(action);
+            }
+        }
+        Ok(std::ops::ControlFlow::Continue(()))
     }
 }
 
@@ -348,7 +375,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_tree_expands_all_leaf_modes_and_raw_paths() -> TestResult {
+    fn compact_tree_streams_all_leaf_modes_and_raw_paths() -> TestResult {
         let mut tree = state(&[b"file", b"run", b"sub", b"\xfflink"]);
         for (i, mode) in [Mode::FILE, Mode::FILE_EXECUTABLE, Mode::COMMIT, Mode::SYMLINK]
             .into_iter()
@@ -363,17 +390,39 @@ mod tests {
             4 * 21,
             "each tree leaf needs only a SHA-1 digest and a mode byte"
         );
-        let expanded = compact.expand()?;
-        assert_eq!(
-            expanded.entries(),
-            tree.entries(),
-            "mode, object, stat, flags and path ranges agree"
+        use gix_diff::index::Source;
+        assert!(
+            compact
+                .source(&|| true)
+                .visit("".into(), &mut |_| unreachable!())
+                .is_err(),
+            "cancellation stops traversal"
         );
-        assert_eq!(
-            expanded.path_backing(),
-            tree.path_backing(),
-            "Git path bytes are unchanged"
-        );
+        assert_source_matches(&compact, &tree)?;
+        let mut positions = Vec::new();
+        let action = compact.source(&|| false).visit("su".into(), &mut |entry| {
+            positions.push(entry.index);
+            Ok(std::ops::ControlFlow::Continue(()))
+        })?;
+        assert!(action.is_continue());
+        assert_eq!(positions, [2], "prefix filtering preserves absolute positions");
+        Ok(())
+    }
+
+    fn assert_source_matches(compact: &Tree, tree: &gix_index::State) -> TestResult {
+        use gix_diff::index::Source;
+        let mut count = 0;
+        let action = compact.source(&|| false).visit("".into(), &mut |entry| {
+            let expected = &tree.entries()[count];
+            assert_eq!(entry.index, count);
+            assert_eq!(entry.path.as_ref(), expected.path(tree));
+            assert_eq!(entry.mode, expected.mode);
+            assert_eq!(entry.id, expected.id.as_ref());
+            count += 1;
+            Ok(std::ops::ControlFlow::Continue(()))
+        })?;
+        assert!(action.is_continue());
+        assert_eq!(count, tree.entries().len());
         Ok(())
     }
 
@@ -687,11 +736,7 @@ mod tests {
         bytes[31] = 1;
         current.entries_mut()[0].id = gix_hash::ObjectId::try_from(&bytes[..])?;
         let compact = Tree::new(&current, &|| false, None)?;
-        assert_eq!(
-            compact.expand()?.entries(),
-            current.entries(),
-            "SHA-256 survives expansion"
-        );
+        assert_source_matches(&compact, &current)?;
         assert_eq!(
             changes(&previous, &current)?,
             [(

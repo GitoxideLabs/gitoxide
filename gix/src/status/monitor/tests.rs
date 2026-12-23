@@ -294,6 +294,50 @@ fn captured_head_tree_is_stable_after_reference_moves() -> TestResult {
 }
 
 #[test]
+fn cached_tree_keeps_rewrite_sources_across_path_buffer_reuse() -> gix_error::TestResult {
+    use gix_diff::rewrites::{Copies, CopySource};
+    let fixture = gix_testtools::scripted_fixture_writable("make_status_monitor_index.sh")?;
+    let root = fixture.path();
+    let (_project, mut monitor) = monitor(root)?;
+    monitor.options.tree_index_track_renames = crate::status::tree_index::TrackRenames::Given(gix_diff::Rewrites {
+        copies: Some(Copies {
+            source: CopySource::FromSetOfModifiedFilesAndAllSources,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    refresh(&mut monitor, root)?;
+    git(root, &["mv", "a", "after"])?;
+    std::fs::copy(root.join("tracked"), root.join("copy"))?;
+    git(root, &["add", "copy"])?;
+    monitor.invalidate_changes(&Changes::index());
+    refresh(&mut monitor, root)?;
+    let items = cached_items(&monitor);
+    let rewrites: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::TreeIndex(gix_diff::index::Change::Rewrite {
+                source_location,
+                source_index,
+                location,
+                copy,
+                ..
+            }) => Some((source_location.as_ref(), *source_index, location.as_ref(), *copy)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        rewrites,
+        [
+            ("a".into(), 0, "after".into(), false),
+            ("tracked".into(), 1, "copy".into(), true)
+        ],
+        "both the merge and the exhaustive copy pass retain the original source path and position"
+    );
+    Ok(())
+}
+
+#[test]
 fn head_tree_index_is_reused_until_tree_or_configuration_changes() -> TestResult {
     let fixture = gix_testtools::tempfile::tempdir()?;
     let root = fixture.path();

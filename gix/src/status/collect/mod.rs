@@ -85,8 +85,8 @@ impl<P: gix_utils::progress::Progress> Platform<'_, P> {
     /// run in one call, with staged changes collected first.
     ///
     /// For staged collection, `tree_index` must represent the selected tree if supplied.
-    /// `None` builds an index from that tree on demand. The monitor passes `Some` to transfer
-    /// its expanded index without cloning it, freeing it before the worktree scan.
+    /// `None` builds an index from that tree on demand. The monitor lends its compact HEAD
+    /// tree as a source without expanding it into a full index.
     ///
     /// `should_interrupt` requests cancellation by returning `true`. All scoped work finishes
     /// before return, and cancellation returns an error instead of partial results.
@@ -100,7 +100,7 @@ impl<P: gix_utils::progress::Progress> Platform<'_, P> {
         staged: bool,
         unstaged: bool,
         should_interrupt: &(dyn Fn() -> bool + Sync),
-        tree_index: Option<gix_index::State>,
+        tree_index: Option<&dyn gix_diff::index::Source>,
         mut recorder: Recorder<'_>,
     ) -> Result<Vec<Item>> {
         let interrupted = || {
@@ -121,6 +121,7 @@ impl<P: gix_utils::progress::Progress> Platform<'_, P> {
             ),
         };
         if staged && let Some(tree_id) = self.head_tree {
+            let expanded: gix_index::State;
             let tree_index = match tree_index {
                 Some(index) => index,
                 None => {
@@ -132,7 +133,8 @@ impl<P: gix_utils::progress::Progress> Platform<'_, P> {
                             .or_raise(|| message("could not resolve HEAD tree for status"))?
                             .into(),
                     };
-                    self.repo.index_from_tree(&tree_id)?.into()
+                    expanded = self.repo.index_from_tree(&tree_id)?.into();
+                    &expanded
                 }
             };
             let mut pathspec = self
@@ -142,11 +144,11 @@ impl<P: gix_utils::progress::Progress> Platform<'_, P> {
             interrupted()?;
             self.repo
                 .tree_index_status_from_index(
-                    &tree_index,
+                    tree_index,
                     &index,
                     Some(&mut pathspec),
                     self.tree_index_renames,
-                    |change, _, _| {
+                    |change| {
                         let action = if should_interrupt() {
                             std::ops::ControlFlow::Break(())
                         } else {

@@ -44,7 +44,7 @@ impl Repository {
         worktree_index: &gix_index::State,
         pathspec: Option<&mut crate::Pathspec<'repo>>,
         renames: TrackRenames,
-        cb: impl FnMut(
+        mut cb: impl FnMut(
             gix_diff::index::ChangeRef<'_, '_>,
             &gix_index::State,
             &gix_index::State,
@@ -52,21 +52,19 @@ impl Repository {
     ) -> Result<Outcome> {
         let _span = gix_trace::coarse!("gix::tree_index_status");
         let tree_index: gix_index::State = self.index_from_tree(tree_id)?.into();
-        let rewrite = self.tree_index_status_from_index(&tree_index, worktree_index, pathspec, renames, cb)?;
+        let rewrite = self.tree_index_status_from_index(&tree_index, worktree_index, pathspec, renames, |change| {
+            cb(change, &tree_index, worktree_index)
+        })?;
         Ok(Outcome { rewrite, tree_index })
     }
 
     pub(crate) fn tree_index_status_from_index<'repo>(
         &'repo self,
-        tree_index: &gix_index::State,
+        tree_index: &dyn gix_diff::index::Source,
         worktree_index: &gix_index::State,
         pathspec: Option<&mut crate::Pathspec<'repo>>,
         renames: TrackRenames,
-        mut cb: impl FnMut(
-            gix_diff::index::ChangeRef<'_, '_>,
-            &gix_index::State,
-            &gix_index::State,
-        ) -> Result<gix_diff::index::Action>,
+        cb: impl FnMut(gix_diff::index::ChangeRef<'_, '_>) -> Result<gix_diff::index::Action>,
     ) -> Result<Option<gix_diff::rewrites::Outcome>> {
         let rewrites = match renames {
             TrackRenames::AsConfigured => {
@@ -109,7 +107,7 @@ impl Repository {
         gix_diff::index(
             tree_index,
             worktree_index,
-            |change| cb(change, tree_index, worktree_index),
+            cb,
             rewrites
                 .zip(resource_cache.as_mut())
                 .map(|(rewrites, resource_cache)| gix_diff::index::RewriteOptions {

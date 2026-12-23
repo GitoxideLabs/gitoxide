@@ -1164,16 +1164,14 @@ impl WorktreeStatusHandle {
             self.reconcile_submodules(repo, should_interrupt)?;
         }
         let mut next_tree_index = None;
-        let mut tree_index = if let Some(tree_id) = head_tree_id.filter(|_| repo.workdir().is_some()) {
+        let tree_index = if let Some(tree_id) = head_tree_id.filter(|_| repo.workdir().is_some()) {
             let protect = repo.config.protect_options()?;
-            if let Some(cached) = &self.head_tree_index
-                && cached.tree_id == tree_id
-                && cached.protect.protect_windows == protect.protect_windows
-                && cached.protect.protect_hfs == protect.protect_hfs
-                && cached.protect.protect_ntfs == protect.protect_ntfs
-            {
-                Some(cached.index.expand()?)
-            } else {
+            if self.head_tree_index.as_ref().is_none_or(|cached| {
+                cached.tree_id != tree_id
+                    || cached.protect.protect_windows != protect.protect_windows
+                    || cached.protect.protect_hfs != protect.protect_hfs
+                    || cached.protect.protect_ntfs != protect.protect_ntfs
+            }) {
                 let expanded = repo.index_from_tree(&tree_id)?.into();
                 let mut compact = index::Tree::new(&expanded, should_interrupt, None)?;
                 compact.share_entries_with(&next_index.snapshot.tree);
@@ -1182,8 +1180,11 @@ impl WorktreeStatusHandle {
                     protect,
                     index: compact,
                 });
-                Some(expanded)
             }
+            next_tree_index
+                .as_ref()
+                .or(self.head_tree_index.as_ref())
+                .map(|head| head.index.source(should_interrupt))
         } else {
             None
         };
@@ -1210,7 +1211,7 @@ impl WorktreeStatusHandle {
                     staged,
                     unstaged,
                     should_interrupt,
-                    tree_index.take(),
+                    tree_index.as_ref().map(|source| source as &dyn gix_diff::index::Source),
                     Recorder {
                         entry_errors: Some(&mut entry_errors),
                         retain_needs_update: self
