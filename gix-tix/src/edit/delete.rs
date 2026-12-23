@@ -186,7 +186,7 @@ pub(super) fn preflight_tree_transition(
         bail!("{}", refresh.stderr.to_str_lossy().trim());
     }
     run_read_tree(workdir, Some(index.path()), true, old, new)
-        .or_raise(|| message("local changes conflict with deleting this commit"))
+        .or_raise(|| message!("local changes prevent updating the worktree at '{}'", workdir.display()))
 }
 
 pub(super) fn apply_tree_transition(workdir: &Path, old: ObjectId, new: ObjectId) -> Result<()> {
