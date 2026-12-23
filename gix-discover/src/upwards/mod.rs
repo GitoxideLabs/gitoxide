@@ -328,6 +328,7 @@ pub(crate) mod function {
                             work_dir,
                             cwd.as_ref(),
                             (dir, None),
+                            None,
                             &mut trust_from_path,
                         )?;
                         Ok(if trust >= required {
