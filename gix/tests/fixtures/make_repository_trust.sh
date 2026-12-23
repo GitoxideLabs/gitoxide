@@ -46,6 +46,9 @@ git config --file explicit.config safe.directory '*'
 git init -q --bare promoted/.git/modules/nested/sub
 git init -q --bare promoted/.git/worktrees/secondary
 
+# A wildcard approves repositories below this directory.
+git config --file wildcard.config safe.directory "$(git -C promoted --work-tree=. rev-parse --show-toplevel)/*"
+
 # Exercise discovery policy with ordinary metadata and checkout paths, without running configured commands.
 mkdir -p promoted/embedded/deep/nested
 for repo in promoted/docs/meta promoted/local-include promoted/no-checkout; do
