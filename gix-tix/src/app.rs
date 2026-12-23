@@ -472,6 +472,7 @@ pub(crate) enum Action {
     ToggleEmail,
     ToggleTrailers,
     ToggleMailmap,
+    ToggleForgeCi,
     CycleRefs,
     ToggleRefs,
     SelectEntry,
@@ -522,6 +523,7 @@ pub(crate) enum Action {
     #[cfg(feature = "blocking-network-client")]
     Fetch,
     Push,
+    ForgeSync,
     Squash,
     SelectTree,
     SelectSubtree,
@@ -589,6 +591,7 @@ pub(crate) enum Effect {
     #[cfg(feature = "blocking-network-client")]
     Fetch(BString),
     Push(BString),
+    ForgeSync,
     Squash {
         source: ObjectId,
         target: ObjectId,
@@ -696,6 +699,9 @@ pub(crate) struct App {
     notes: HashMap<ObjectId, Vec<BString>>,
     enrichments: HashMap<ObjectId, crate::enrich::Enrichment>,
     tree_enrichments: HashMap<ObjectId, crate::enrich::TreeEnrichment>,
+    pub(crate) forge_ci: crate::forge::Snapshot,
+    pub(crate) show_forge_ci: bool,
+    pub(crate) forge_sync_available: bool,
     patch_enrichments: HashMap<ObjectId, PatchEnrichmentState>,
     graph: Option<Graph>,
     view_tips: HashSet<ObjectId>,
@@ -788,6 +794,7 @@ pub(crate) struct App {
     #[cfg(feature = "blocking-network-client")]
     fetch_remote: Option<BString>,
     background_progress: Option<BackgroundProgress>,
+    forge_sync_progress: Option<BackgroundProgress>,
     worktree_head_has_descendants: bool,
     worktree_head_unborn: bool,
     pending_rebase_conflict: Option<ObjectId>,
@@ -838,6 +845,9 @@ impl App {
             notes: HashMap::new(),
             enrichments: HashMap::new(),
             tree_enrichments: HashMap::new(),
+            forge_ci: crate::forge::Snapshot::default(),
+            show_forge_ci: true,
+            forge_sync_available: false,
             patch_enrichments: HashMap::new(),
             graph: None,
             view_tips: HashSet::new(),
@@ -938,6 +948,7 @@ impl App {
             #[cfg(feature = "blocking-network-client")]
             fetch_remote: None,
             background_progress: None,
+            forge_sync_progress: None,
             worktree_head_has_descendants: false,
             worktree_head_unborn: false,
             pending_rebase_conflict: None,
@@ -1060,8 +1071,12 @@ impl App {
         self.information_expanded = false;
     }
 
-    fn leave_notice(&mut self, kind: NoticeKind, message: impl Into<String>) {
+    pub(crate) fn leave_notice(&mut self, kind: NoticeKind, message: impl Into<String>) {
         self.undo_redo_confirmation = None;
+        self.leave_background_notice(kind, message);
+    }
+
+    pub(crate) fn leave_background_notice(&mut self, kind: NoticeKind, message: impl Into<String>) {
         self.notice = Some(Notice {
             kind,
             text: message.into(),
@@ -1252,8 +1267,20 @@ impl App {
         self.background_progress = None;
     }
 
+    pub(crate) fn set_forge_syncing(&mut self, syncing: bool) -> bool {
+        if self.forge_sync_progress.is_some() == syncing {
+            return false;
+        }
+        self.forge_sync_progress = syncing.then(|| BackgroundProgress {
+            text: "syncing Forge CI…".into(),
+            completed: 0,
+            total: 0,
+        });
+        true
+    }
+
     pub(crate) fn background_progress(&self) -> Option<&BackgroundProgress> {
-        self.background_progress.as_ref()
+        self.background_progress.as_ref().or(self.forge_sync_progress.as_ref())
     }
 
     pub(crate) fn set_worktree_head_unborn(&mut self, unborn: bool) {
@@ -1660,6 +1687,14 @@ impl App {
 
     pub(crate) fn set_tree_enrichment(&mut self, id: ObjectId, enrichment: crate::enrich::TreeEnrichment) {
         self.tree_enrichments.insert(id, enrichment);
+    }
+
+    pub(crate) fn tree_ci(&self, id: ObjectId) -> Option<&crate::forge::Ci> {
+        self.tree_enrichments.get(&id)?.forge_ci.as_ref()
+    }
+
+    pub(crate) fn clear_tree_enrichments(&mut self) {
+        self.tree_enrichments.clear();
     }
 
     pub(crate) fn checks_pass(&self, id: ObjectId) -> bool {
@@ -2323,6 +2358,7 @@ impl App {
                 | Action::ToggleName
                 | Action::ToggleTrailers
                 | Action::ToggleMailmap
+                | Action::ToggleForgeCi
                 | Action::CycleRefs
                 | Action::ToggleHidden
         ) {
@@ -2348,6 +2384,7 @@ impl App {
                 | Action::Rebase
                 | Action::RebaseUpdate
                 | Action::Push
+                | Action::ForgeSync
                 | Action::Squash
                 | Action::SelectTree
                 | Action::SelectSubtree
@@ -2569,6 +2606,7 @@ impl App {
             }
             Action::ToggleTrailers => self.show_trailers = !self.show_trailers,
             Action::ToggleMailmap => self.use_mailmap = !self.use_mailmap,
+            Action::ToggleForgeCi => self.show_forge_ci = !self.show_forge_ci,
             Action::ToggleHistoryDisplay => self.history_display_expanded = !self.history_display_expanded,
             Action::ToggleViewport => self.viewport_expanded = !self.viewport_expanded,
             Action::ToggleActions if self.actions_visible() => {
@@ -2887,6 +2925,7 @@ impl App {
                     self.active_branch.clone().expect("push availability requires a branch"),
                 )];
             }
+            Action::ForgeSync if self.forge_sync_available => return vec![Effect::ForgeSync],
             Action::Squash if self.can_squash() => {
                 let source = self.rows[self.selected.expect("squash requires a selection")].id;
                 self.squash_source = Some(source);
@@ -4087,6 +4126,10 @@ impl App {
     }
 
     pub(crate) fn actions_visible(&self) -> bool {
+        self.forge_sync_available || self.commit_actions_visible()
+    }
+
+    pub(crate) fn commit_actions_visible(&self) -> bool {
         self.can_discard()
             || (!self.selected_is_segment() && (self.changes_focus != Some(ChangePane::Worktree) || self.can_amend()))
     }

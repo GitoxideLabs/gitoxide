@@ -90,6 +90,42 @@ Titles and PR identity are cached in
 `<common-git-dir>/tix/github/<owner>/<repo>/pulls.json`, shared by all worktrees.
 Closing a PR or disabling the overlay keeps prepared local branches and pins.
 
+## GitHub CI
+
+To refresh GitHub Actions tree notes for this worktree, run `tix forge sync`,
+select **Forge sync** from the command palette (`p`), or press `a g` in the
+Actions menu.
+The interactive history view refreshes in the background every two minutes
+while the terminal has focus. An in-flight refresh can finish in the background.
+Authenticated sessions also refresh when the terminal regains focus and the CI
+result is at least 30 seconds old. Set `git config tix.forge.focusFreshness 60`
+to keep it fresh for a minute on focus changes. Set
+`git config tix.forge.syncInterval 180` to poll every three minutes, or use `0`
+for manual sync only. History and the ref-tree show progress during a sync.
+The gutter shows ⏳ for active CI, 🟢 for success, 🔴 for failure, and ⚪ for
+incomplete runs. Press `v f` to toggle CI status in the history view.
+`tix show` reads the worktree's notes. Commits with the same tree share CI status.
+Interactive Tix also publishes `remote-branch-ci-status` via OSC 1337 for
+terminal integrations. It reports `pending`, `failure`, or `success` for the
+active branch's remote-tracking tip while that commit is in the history view.
+Tix unsets the variable when CI is hidden, the commit leaves the view, or its
+status is unavailable.
+
+On macOS, put the token in a generic password item in your login Keychain and
+configure its service and account in your user Git config. This example selects
+a GitButler OAuth entry for `YOUR_LOGIN`.
+
+```sh
+git config --global tix.forge.githubKeychainService com.gitbutler.app-github_oauth_YOUR_LOGIN
+git config --global tix.forge.githubKeychainAccount GitButler
+tix forge sync
+```
+
+Keychain may ask you to allow Tix to read the item. A running Tix session keeps
+the authorization header in memory and uses it for background syncs. Restart
+Tix after changing the item or its selector. With no selector, sync uses public
+access.
+
 ## Marking reviewed patches
 
 Press `n r` to mark the selected patch **refackiewed** (refactored and reviewed)

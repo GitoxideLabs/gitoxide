@@ -69,7 +69,7 @@ fn note_style() -> Style {
         .remove_modifier(Modifier::REVERSED)
 }
 
-pub(crate) fn notice_area(notice: &Notice, horizontal: Rect, top: u16, bottom: u16) -> Option<Rect> {
+pub(crate) fn notice_area(text: &str, horizontal: Rect, top: u16, bottom: u16) -> Option<Rect> {
     if horizontal.width == 0 || top >= bottom {
         return None;
     }
@@ -78,7 +78,7 @@ pub(crate) fn notice_area(notice: &Notice, horizontal: Rect, top: u16, bottom: u
         vertical: 0,
     });
     let height = u16::try_from(
-        Paragraph::new(notice.text.as_str())
+        Paragraph::new(text)
             .wrap(Wrap { trim: false })
             .line_count(horizontal.width),
     )
@@ -616,10 +616,7 @@ fn draw_history(
     mouse_regions.clear();
     app.mouse_graph = None;
     let background_progress = app.background_progress().cloned();
-    let background_notice = background_progress.as_ref().map(|progress| Notice {
-        kind: NoticeKind::Success,
-        text: progress.text.clone(),
-    });
+    let background_text = background_progress.as_ref().map(|progress| progress.text.as_str());
     let [mut body, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
     let full_body = body;
     let selected_segment = app.selected_is_segment();
@@ -784,8 +781,9 @@ fn draw_history(
     );
     let mut notice_area = notice
         .as_ref()
-        .or(background_notice.as_ref())
-        .and_then(|notice| notice_area(notice, notice_horizontal, body.y, notice_bottom));
+        .map(|notice| notice.text.as_str())
+        .or(background_text)
+        .and_then(|text| notice_area(text, notice_horizontal, body.y, notice_bottom));
     let popup_rows = prefix_popup.as_ref().map_or(0, |(_, popup)| popup.rows.len());
     let mut prefix_popup_allowed = prefix_popup
         .as_ref()
@@ -804,8 +802,9 @@ fn draw_history(
         notice = app.notice();
         notice_area = notice
             .as_ref()
-            .or(background_notice.as_ref())
-            .and_then(|notice| self::notice_area(notice, notice_horizontal, body.y, notice_bottom));
+            .map(|notice| notice.text.as_str())
+            .or(background_text)
+            .and_then(|text| self::notice_area(text, notice_horizontal, body.y, notice_bottom));
     }
     if let Some(notice_area) = notice_area {
         body.height = notice_area.y.saturating_sub(body.y);
@@ -869,7 +868,8 @@ fn draw_history(
         })
         .collect();
     let lanes = app.render_lanes(start..render_end);
-    let enrichment_gutter = Line::raw("🚧📝✔️✨").width() as u16;
+    let show_forge = app.show_forge_ci && app.forge_ci.has_records();
+    let enrichment_gutter = Line::raw("🚧📝✔️✨").width() as u16 + if show_forge { 2 } else { 0 };
     let has_duplicate_change_id = app.has_duplicate_change_ids();
     let change_id_gutter = if has_duplicate_change_id {
         Line::raw("👯‍♂️").width() as u16
@@ -1331,6 +1331,15 @@ fn draw_history(
                     " ".repeat(2usize.saturating_sub(Line::raw(checks_marker).width()))
                 )),
                 Span::raw(if app.refackiewed(row.id) { "✨" } else { "  " }),
+                Span::raw(if show_forge {
+                    let forge_marker = app.tree_ci(row.id).map_or("", crate::forge::Ci::marker);
+                    format!(
+                        "{forge_marker}{}",
+                        " ".repeat(2usize.saturating_sub(Line::raw(forge_marker).width()))
+                    )
+                } else {
+                    String::new()
+                }),
             ])),
             Rect::new(body.x, y, enrichment_gutter, 1),
         );
@@ -1708,6 +1717,11 @@ fn draw_history(
         State::Cancelled => " · cancelled",
     };
     let mut footer_spans = vec![Span::raw(status)];
+    if show_forge && let Some(ci) = app.selected_history_commit().and_then(|id| app.tree_ci(id)) {
+        let scope = if ci.pull_request { "PR CI" } else { "CI" };
+        let stale = if app.forge_ci.stale { " (stale)" } else { "" };
+        footer_spans.push(Span::raw(format!(" · {scope} {}{stale}", ci.label())));
+    }
     let mut actions_prefix_spans = Vec::new();
     if app.actions_visible() {
         actions_prefix_spans.push(Span::raw(" · "));
@@ -1823,7 +1837,7 @@ fn scrolled_row_area(area: Rect, columns: std::ops::Range<usize>, offset: usize)
     Rect::new(area.x + start, area.y, end.saturating_sub(start), area.height)
 }
 
-fn render_background_progress(frame: &mut Frame<'_>, area: Rect, progress: &crate::app::BackgroundProgress) {
+pub(crate) fn render_background_progress(frame: &mut Frame<'_>, area: Rect, progress: &crate::app::BackgroundProgress) {
     frame.render_widget(
         Paragraph::new(progress.text.as_str())
             .wrap(Wrap { trim: false })
@@ -1882,7 +1896,7 @@ fn time_travel_shortcuts(
     decorations: &Decorations,
     worktree_changes: Option<&Changes>,
 ) -> Vec<Span<'static>> {
-    if !app.actions_visible()
+    if !app.commit_actions_visible()
         || !app.time_travel_shortcut_visible()
         || !decorations
             .values()
@@ -5337,6 +5351,7 @@ mod tests {
             id,
             crate::enrich::TreeEnrichment {
                 checks_pass: Some(BString::default()),
+                ..Default::default()
             },
         );
         app.set_patch_enrichment(id, crate::app::PatchEnrichmentState::Fresh { refackiewed: true });
@@ -5462,6 +5477,7 @@ Native tests: 2s"
                         )
                         .into(),
                     ),
+                    ..Default::default()
                 },
             );
             terminal.draw(|frame| draw(frame, &mut app, &head))?;
@@ -5505,6 +5521,62 @@ Native tests: 2s"
             !rendered_line(&terminal, 0).contains("fast checks"),
             "unselected rows keep the checks emoji without their message title"
         );
+        app.selected = Some(0);
+        use crate::forge::{Ci, Status};
+        app.forge_ci.notes_tree_id = Some(id);
+        for (status, marker) in [(Status::Running, "⏳"), (Status::Passed, "🟢"), (Status::Failed, "🔴")] {
+            app.set_tree_enrichment(
+                id,
+                crate::enrich::TreeEnrichment {
+                    checks_pass: Some("© fast checks".into()),
+                    forge_ci: Some(Ci {
+                        status,
+                        pull_request: true,
+                    }),
+                },
+            );
+            terminal.draw(|frame| draw(frame, &mut app, &head))?;
+            let row = terminal.backend().buffer();
+            assert_eq!(
+                row[(4, 0)].symbol(),
+                "©",
+                "forge CI keeps the local checks emoji visible"
+            );
+            assert_eq!(
+                row[(8, 0)].symbol(),
+                marker,
+                "the current forge CI state uses its own gutter slot"
+            );
+            assert_eq!(row[(10, 0)].symbol(), ">", "CI updates preserve the selection offset");
+        }
+        assert!(
+            rendered_line(&terminal, 1).contains("PR CI failed"),
+            "CI appears in the footer"
+        );
+        for (visible, selection_column) in [(false, 8), (true, 10)] {
+            app.update(Action::ToggleForgeCi);
+            terminal.draw(|frame| draw(frame, &mut app, &head))?;
+            let command = command_menu::commands(&app, &head, false)
+                .into_iter()
+                .find(|command| command.id == CommandId::ForgeCi)
+                .expect("cached CI makes the View toggle available");
+            assert_eq!(command.active, visible, "View reflects the current CI visibility");
+            assert_eq!(
+                rendered_line(&terminal, 0).contains('🔴'),
+                visible,
+                "the CI marker follows View"
+            );
+            assert_eq!(
+                rendered_line(&terminal, 1).contains("PR CI failed"),
+                visible,
+                "the CI footer follows View"
+            );
+            assert_eq!(
+                terminal.backend().buffer()[(selection_column, 0)].symbol(),
+                ">",
+                "hidden CI frees the gutter column"
+            );
+        }
         Ok(())
     }
 
@@ -5546,6 +5618,7 @@ Native tests: 2s"
             ids[2],
             crate::enrich::TreeEnrichment {
                 checks_pass: Some(BString::default()),
+                ..Default::default()
             },
         );
         app.set_patch_enrichment(ids[3], crate::app::PatchEnrichmentState::Fresh { refackiewed: true });
@@ -5667,6 +5740,7 @@ Native tests: 2s"
         app.set_active_branch(Some("topic".into()));
         app.start_background_task("fetching origin…");
         assert!(app.update_background_progress("fetching origin: indexing 40/100".into(), 40, 100));
+        assert!(app.set_forge_syncing(true));
         app.leave_attention("working tree notice");
         let mut terminal = Terminal::new(TestBackend::new(100, 5))?;
         let shows = |terminal: &Terminal<TestBackend>, text: &str| {
@@ -5763,7 +5837,13 @@ Native tests: 2s"
         app.finish_background_task();
         terminal.draw(|frame| draw(frame, &mut app, &Decorations::new()))?;
         assert!(
-            !shows(&terminal, "fetching origin"),
+            rendered_line(&terminal, 3).contains("syncing Forge CI…"),
+            "Forge progress uses the same message area when the other task finishes"
+        );
+        assert!(app.set_forge_syncing(false));
+        terminal.draw(|frame| draw(frame, &mut app, &Decorations::new()))?;
+        assert!(
+            !shows(&terminal, "syncing Forge CI…"),
             "a finished task releases the message area"
         );
         Ok(())
@@ -7705,6 +7785,7 @@ Native tests: 2s"
         app.set_active_branch(Some("topic".into()));
         #[cfg(feature = "blocking-network-client")]
         app.set_fetch_remote(Some("origin".into()));
+        app.forge_sync_available = true;
         app.actions_expanded = true;
         let mut terminal = Terminal::new(TestBackend::new(160, 5))?;
 
@@ -7721,6 +7802,10 @@ Native tests: 2s"
         #[cfg(feature = "blocking-network-client")]
         assert!(popup.contains("Fetch"));
         assert!(popup.contains("Push"));
+        assert!(
+            popup.contains("Forge sync"),
+            "the worktree can sync forge CI from Actions"
+        );
         assert!(!popup.contains("cherry-"));
         let push = popup[..popup.find("Push").expect("the push action is visible")]
             .chars()
