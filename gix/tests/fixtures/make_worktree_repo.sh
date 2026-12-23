@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -eu -o pipefail
 
-bare="${1:-}"
+mode="${1:-}"
 
 mkdir repo
 (
@@ -17,7 +17,7 @@ mkdir repo
   git commit -q -am c2
 )
 
-(if [ "$bare" == "bare" ]; then
+(if [ "$mode" == "bare" ]; then
   git clone --bare --shared repo repo.git
   cd repo.git
 else
@@ -36,6 +36,10 @@ fi
   git worktree list --porcelain > ../worktree-list.baseline
 )
 
+if [ "$mode" == "foreign-checkout" ]; then
+  # Only the backlink changes. The fixture still owns both linked-worktree Git directories.
+  printf '/.git\n' >repo/.git/worktrees/wt-a/gitdir
+fi
 
 git --git-dir=repo-with-worktree-in-config-unborn-no-worktreedir --work-tree=does-not-exist-yet init
 worktree=repo-with-worktree-in-config-unborn-worktree

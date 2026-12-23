@@ -129,9 +129,14 @@ impl ThreadSafeRepository {
             .map(|path| path.to_path_buf())
             .or(worktree_dir);
         if let Some(candidate_trust) = candidate_trust {
+            // A linked worktree identifies only the common Git directory. Check any effective checkout after core.bare.
+            let checkout = match related {
+                Some((_, RelatedRepositoryKind::MainRepository)) => None,
+                _ => worktree_dir.as_deref(),
+            };
             options = options.with_trust(gix_discover::repository::trust(
                 &git_dir,
-                worktree_dir.as_deref(),
+                checkout,
                 &cwd,
                 (&path, Some(candidate_trust)),
             )?);

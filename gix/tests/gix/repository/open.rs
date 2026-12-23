@@ -546,47 +546,55 @@ fn size_limits_accept_only_trusted_configuration() -> TestResult {
 }
 
 #[test]
-fn enforced_trust_is_local_to_the_opened_worktree() -> TestResult {
+fn opening_trust_is_local_to_each_worktree() -> TestResult {
     use gix::{config::tree::Core, sec::Trust};
     let fixture = gix_testtools::scripted_fixture_read_only("make_worktree_repo.sh")?;
-    let options = || {
-        crate::restricted()
-            .with_enforced_trust(Trust::Reduced)
-            .config_overrides_by_trust(|trust, _| {
-                let abbrev = match trust {
-                    Trust::Reduced => "12",
-                    Trust::Full => "14",
-                };
-                Ok(vec![Core::ABBREV.validated_assignment(abbrev.into())?])
-            })
+    let options = |enforced| {
+        let options = crate::restricted().config_overrides_by_trust(|trust, _| {
+            let abbrev = match trust {
+                Trust::Reduced => "12",
+                Trust::Full => "14",
+            };
+            Ok(vec![Core::ABBREV.validated_assignment(abbrev.into())?])
+        });
+        if enforced {
+            options.with_enforced_trust(Trust::Reduced)
+        } else {
+            options.with_trust(Trust::Reduced)
+        }
     };
-    let mut main = gix::open_opts(fixture.join("repo"), options())?;
-    assert_eq!(
-        main.config_snapshot().integer("core.abbrev"),
-        Some(12),
-        "the main repository applies its own trust policy"
-    );
-    let linked = main
-        .worktree_proxy_by_id("wt-a")?
-        .expect("the fixture has a registered worktree")
-        .into_repo()?;
-    assert_eq!(
-        linked.git_dir_trust(),
-        Trust::Full,
-        "a linked checkout determines its own trust"
-    );
-    assert_eq!(
-        linked.config_snapshot().integer("core.abbrev"),
-        Some(14),
-        "the linked checkout reruns the same callback with its own trust"
-    );
-    let linked = gix::open_opts(fixture.join("wt-a"), options())?;
-    assert_eq!(
-        linked.main_repo()?.git_dir_trust(),
-        Trust::Full,
-        "the main checkout determines its own trust"
-    );
-    main.reload_with(|options| options.with_enforced_trust(Trust::Full).bail_if_untrusted(true))?;
+    for enforced in [true, false] {
+        let main = gix::open_opts(fixture.join("repo"), options(enforced))?;
+        assert_eq!(
+            main.config_snapshot().integer("core.abbrev"),
+            Some(12),
+            "the main repository applies its own trust policy"
+        );
+        let linked = main
+            .worktree_proxy_by_id("wt-a")?
+            .expect("the fixture has a registered worktree")
+            .into_repo()?;
+        assert_eq!(
+            linked.git_dir_trust(),
+            Trust::Full,
+            "a linked checkout determines its own trust"
+        );
+        assert_eq!(
+            linked.config_snapshot().integer("core.abbrev"),
+            Some(14),
+            "the linked checkout reruns the same callback with its own trust"
+        );
+        let linked = gix::open_opts(fixture.join("wt-a"), options(enforced))?;
+        assert_eq!(
+            linked.main_repo()?.git_dir_trust(),
+            Trust::Full,
+            "the main checkout determines its own trust"
+        );
+    }
+    let main = gix::open_opts(
+        fixture.join("repo"),
+        options(true).with_enforced_trust(Trust::Full).bail_if_untrusted(true),
+    )?;
     let err = main
         .worktree_proxy_by_id("wt-deleted")?
         .expect("the deleted checkout is still registered")
@@ -1266,8 +1274,23 @@ fn worktree_of_bare_repo() -> TestResult {
     let repo = named_subrepo_opts(
         "make_worktree_repo.sh",
         "worktree-of-bare-repo",
-        gix::open::Options::isolated(),
+        gix::open::Options::isolated().bail_if_untrusted(true),
     )?;
+    let main = repo.main_repo()?;
+    assert!(
+        main.git_dir().ends_with(".git"),
+        "the bare main repository looks like a checkout"
+    );
+    assert_eq!(
+        main.workdir(),
+        None,
+        "the parent of the common directory is not a checkout"
+    );
+    assert_eq!(
+        main.git_dir_trust(),
+        gix::sec::Trust::Full,
+        "the main Git directory is owned"
+    );
     assert_ne!(
         repo.workdir(),
         None,

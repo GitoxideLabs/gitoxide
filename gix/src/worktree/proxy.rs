@@ -134,16 +134,11 @@ impl Proxy<'_> {
     fn open(self, base: Option<PathBuf>) -> Result<Repository> {
         let cwd = self.parent.current_dir();
         let common_dir = cwd.join(self.parent.common_dir());
-        let mut options = self.parent.options.clone_for_linked_worktree();
-        if options.git_dir_trust.is_none() {
-            // The proxy opens its parent's common directory even if the private `commondir` file points elsewhere.
-            options = options.with_trust(gix_discover::repository::trust(
-                &self.git_dir,
-                base.as_deref(),
-                cwd,
-                (&common_dir, None),
-            )?);
-        }
+        // A proxy can check an accessible inferred checkout now. Opening checks the effective checkout again.
+        let work_dir = base.as_deref().filter(|path| path.is_dir());
+        let trust = gix_discover::repository::trust_with_common_dir(&self.git_dir, &common_dir, work_dir, cwd)?;
+        let mut options = self.parent.options.clone_without_trust().with_trust(trust);
+        options.current_dir = Some(cwd.to_owned());
         let options = options
             .configure_related_open(
                 self.parent,
