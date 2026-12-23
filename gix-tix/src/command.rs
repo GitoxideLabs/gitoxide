@@ -107,7 +107,7 @@ enum Command {
 
 #[derive(Debug, clap::Subcommand)]
 enum Forge {
-    /// Synchronize public CI results into the worktree's cache.
+    /// Synchronize CI results into the worktree's cache.
     Sync,
 }
 

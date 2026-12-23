@@ -56,6 +56,9 @@ gix = { version = "^0.91.0", path = "../gix", default-features = false, features
 rustix = { version = "1.1.4", features = ["fs"] }
 tokio = { version = "1.54.1", features = ["macros", "net", "rt", "sync", "time"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+gix = { version = "^0.91.0", path = "../gix", default-features = false, features = ["macos-keychain"] }
+
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1.1.4", features = ["event", "pty", "termios", "process"] }
 

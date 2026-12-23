@@ -810,13 +810,23 @@ without trading responsiveness for metadata that is not visible.
   The commit pane displays the enrichment note, the checks-pass title and body in
   green, then the commit message, with separators between them. Unselected rows
   and `tix show` retain only the commit title.
-- `tix forge sync` refreshes public GitHub Actions state for the forge repository
+- `tix forge sync` refreshes GitHub Actions state for the forge repository
   selected from the active branch's fetch remote, including the remembered
   branch while detached, then the default or sole GitHub fetch remote. It uses
-  HTTPS via `gix-reqwest` without credentials and makes one request for up to
+  HTTPS via `gix-reqwest` and makes one request for up to
   100 recent workflow runs. Within each workflow, event and head branch, the
   newest run for a commit supersedes earlier runs. Across workflows, active runs
   take precedence, then failure, incomplete results, and success.
+- On macOS, in a trusted Git directory, `tix.forge.githubKeychainService` and
+  `tix.forge.githubKeychainAccount` together select a generic password item in the
+  login Keychain. Only user Git config supplies the selector. Manual sync and the
+  initial foreground configuration of automatic polling resolve the item. The
+  background worker uses the resulting sensitive bearer header in memory for
+  `https://api.github.com`. Changes to the selector or item take effect in a new
+  Tix session. A lookup error pauses automatic polling and leaves the last
+  observation available as stale. Sync without a selector is anonymous, as is
+  sync on other platforms. An anonymous rate-limit delay gives way to the
+  authenticated budget when credentials become available.
 - Forge CI observations are cached by full commit SHA under the worktree's Git
   directory at `tix/forge/github/<owner>/<repo>/ci.json`. The TUI and `tix show`
   place `⏳`, `🟢`, `🔴`, or `⚪` beside existing enrichments for queued or running,

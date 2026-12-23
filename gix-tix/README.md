@@ -94,7 +94,7 @@ Closing a PR or disabling the overlay keeps prepared local branches and pins.
 
 ## GitHub CI
 
-Run `tix forge sync` to refresh public GitHub Actions results for this worktree.
+Run `tix forge sync` to refresh GitHub Actions results for this worktree.
 The interactive history view refreshes in the background every two minutes.
 Set `git config tix.forge.syncInterval 180` to poll every three minutes, or use
 `0` for manual sync only. The gutter shows ⏳ for active CI, 🟢 for success, 🔴
@@ -102,6 +102,21 @@ for failure, and ⚪ for incomplete runs. `tix show` reads the worktree cache.
 Interactive Tix also publishes `remote-branch-ci-status` via OSC 1337 for
 terminal integrations. It reports `pending`, `failure`, or `success` for the
 active branch's remote-tracking tip and unsets the variable when unavailable.
+
+On macOS, put the token in a generic password item in your login Keychain and
+configure its service and account in your user Git config. This example selects
+a GitButler OAuth entry for `YOUR_LOGIN`.
+
+```sh
+git config --global tix.forge.githubKeychainService com.gitbutler.app-github_oauth_YOUR_LOGIN
+git config --global tix.forge.githubKeychainAccount GitButler
+tix forge sync
+```
+
+Keychain may ask you to allow Tix to read the item. A running Tix session keeps
+the authorization header in memory and uses it for background syncs. Restart
+Tix after changing the item or its selector. With no selector, sync uses public
+access.
 
 ## Marking reviewed patches
 

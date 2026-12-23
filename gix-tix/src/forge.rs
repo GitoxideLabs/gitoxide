@@ -10,6 +10,7 @@ use gix::{
     ObjectId, Result,
     bstr::BString,
     error::{OptionExt, ResultExt, bail, message},
+    protocol::transport::gix_reqwest::header::HeaderValue,
     remote::Direction,
 };
 use serde::{Deserialize, Serialize};
@@ -68,6 +69,8 @@ pub(crate) struct Snapshot {
     observed_at: u64,
     retry_at: u64,
     #[serde(default)]
+    authenticated: bool,
+    #[serde(default)]
     pub stale: bool,
     pub records: BTreeMap<String, Ci>,
 }
@@ -84,7 +87,10 @@ impl Snapshot {
         self.get(id).map_or("", Ci::marker)
     }
 
-    fn delay(&self, interval: Duration, now: u64) -> Duration {
+    fn delay(&self, interval: Duration, now: u64, authenticated: bool) -> Duration {
+        if self.authenticated != authenticated {
+            return Duration::ZERO;
+        }
         Duration::from_secs(
             self.observed_at
                 .saturating_add(interval.as_secs())
@@ -139,7 +145,7 @@ impl Target {
         }
     }
 
-    fn sync(&self, interval: Option<Duration>) -> Result<(Snapshot, bool)> {
+    fn sync(&self, interval: Option<Duration>, authorization: Option<HeaderValue>) -> Result<(Snapshot, bool)> {
         // Hold the cache lock across the request so a second Tix cannot replace a fresher observation.
         let mut lock = gix::lock::File::acquire_to_update_resource(
             self.cache_path(),
@@ -150,17 +156,22 @@ impl Target {
         .or_raise(|| message("could not lock forge CI cache"))?;
         let mut snapshot = self.load()?;
         let now = unix_seconds();
-        if snapshot.retry_at > now || interval.is_some_and(|interval| !snapshot.delay(interval, now).is_zero()) {
+        let authenticated = authorization.is_some();
+        if snapshot.authenticated == authenticated
+            && (snapshot.retry_at > now
+                || interval.is_some_and(|interval| !snapshot.delay(interval, now, authenticated).is_zero()))
+        {
             return Ok((snapshot, false));
         }
         let fetched = match &self.repository {
-            Repository::GitHub(name) => crate::github::fetch_ci(name)?,
+            Repository::GitHub(name) => crate::github::fetch_ci(name, authorization)?,
         };
         let updated = match fetched {
             Fetch::Updated { records, retry_at } => {
                 snapshot = Snapshot {
                     observed_at: unix_seconds(),
                     retry_at,
+                    authenticated,
                     records,
                     stale: false,
                 };
@@ -168,6 +179,7 @@ impl Target {
             }
             Fetch::RateLimited(retry_at) => {
                 snapshot.retry_at = retry_at;
+                snapshot.authenticated = authenticated;
                 snapshot.stale = true;
                 false
             }
@@ -180,7 +192,7 @@ impl Target {
 
 pub(crate) fn sync(repo: &gix::Repository) -> Result<usize> {
     let target = Target::discover(repo)?.ok_or_raise(|| message("forge sync requires a github.com fetch remote"))?;
-    let (snapshot, updated) = target.sync(None)?;
+    let (snapshot, updated) = target.sync(None, crate::github::ci_authorization(repo)?)?;
     if !updated {
         bail!(message!(
             "forge CI is rate limited for another {} seconds",
@@ -209,6 +221,7 @@ fn interval(repo: &gix::Repository) -> Result<Duration> {
 #[derive(Default)]
 pub(crate) struct Monitor {
     target: Option<Target>,
+    authorization: Option<Result<Option<HeaderValue>>>,
     remote_tracking_tip: Option<ObjectId>,
     interval: Duration,
     next: Option<Instant>,
@@ -249,6 +262,14 @@ impl Monitor {
         }
         self.target = target;
         self.interval = interval;
+        if !interval.is_zero()
+            && let Err(err) = self
+                .authorization
+                .get_or_insert_with(|| crate::github::ci_authorization(repo))
+        {
+            tracing::warn!(error = %err, "could not configure forge CI authentication");
+            snapshot.stale = true;
+        }
         self.schedule(snapshot);
         Ok(true)
     }
@@ -259,10 +280,17 @@ impl Monitor {
             .map(|ci| ci.status)
     }
 
+    pub(crate) fn authentication_error(&self) -> Option<&gix::Error> {
+        self.authorization.as_ref()?.as_ref().err()
+    }
+
     fn schedule(&mut self, snapshot: &Snapshot) {
-        self.next = (!self.interval.is_zero())
-            .then(|| Instant::now().checked_add(snapshot.delay(self.interval, unix_seconds())))
-            .flatten();
+        self.next = match &self.authorization {
+            Some(Ok(authorization)) if !self.interval.is_zero() => {
+                Instant::now().checked_add(snapshot.delay(self.interval, unix_seconds(), authorization.is_some()))
+            }
+            _ => None,
+        };
     }
 
     pub(crate) fn service(&mut self, snapshot: &mut Snapshot) -> bool {
@@ -293,11 +321,13 @@ impl Monitor {
         }
         if crate::take_due(&mut self.next, Instant::now())
             && let Some(target) = self.target.clone()
+            && let Some(Ok(authorization)) = &self.authorization
         {
             let (sender, receiver) = mpsc::channel();
             let interval = self.interval;
+            let authorization = authorization.clone();
             std::thread::spawn(gix::trace::in_thread(move || {
-                let _ = sender.send(target.sync(Some(interval)));
+                let _ = sender.send(target.sync(Some(interval), authorization));
             }));
             self.receiver = Some(receiver);
         }
@@ -346,6 +376,7 @@ mod tests {
         let snapshot = Snapshot {
             observed_at: unix_seconds(),
             retry_at: 0,
+            authenticated: false,
             stale: false,
             records: BTreeMap::from([(
                 head.to_hex().to_string(),
@@ -377,6 +408,21 @@ mod tests {
                 .timeout(Instant::now())
                 .is_some_and(|delay| delay > Duration::from_secs(235))
         );
+        let mut denied = Monitor {
+            authorization: Some(Err(message("keychain lookup denied").into())),
+            ..Monitor::default()
+        };
+        let mut cached = Snapshot::default();
+        denied.configure(&main, true, &mut cached)?;
+        assert!(
+            cached.stale && cached.get(head).is_some(),
+            "a lookup failure leaves the last CI result visible"
+        );
+        assert!(
+            denied.timeout(Instant::now()).is_none(),
+            "a lookup failure pauses polling for the session"
+        );
+
         assert!(monitor.configure(&linked, true, &mut visible)?);
         assert_ne!(
             target.cache_path(),
@@ -403,7 +449,15 @@ mod tests {
             stale: true,
             ..Snapshot::default()
         };
-        assert_eq!(snapshot.delay(Duration::from_secs(120), 100), Duration::from_secs(200));
-        assert_eq!(snapshot.delay(Duration::from_secs(120), 300), Duration::ZERO);
+        assert_eq!(
+            snapshot.delay(Duration::from_secs(120), 100, false),
+            Duration::from_secs(200)
+        );
+        assert_eq!(snapshot.delay(Duration::from_secs(120), 300, false), Duration::ZERO);
+        assert_eq!(
+            snapshot.delay(Duration::from_secs(120), 100, true),
+            Duration::ZERO,
+            "authenticated requests can use their own budget immediately"
+        );
     }
 }

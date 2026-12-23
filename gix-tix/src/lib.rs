@@ -1535,8 +1535,13 @@ fn event_loop(
     let mut forge_monitor = forge::Monitor::default();
     let export_remote_branch_ci = !preview_mode && !quit_on_finish && io::stdout().is_terminal();
     let mut emitted_remote_branch_ci = None;
-    if forge_enabled && let Err(err) = forge_monitor.configure(&view_repository, !quit_on_finish, &mut app.forge_ci) {
-        tracing::warn!(error = %err, "could not configure forge CI sync");
+    if forge_enabled {
+        if let Err(err) = forge_monitor.configure(&view_repository, !quit_on_finish, &mut app.forge_ci) {
+            tracing::warn!(error = %err, "could not configure forge CI sync");
+        }
+        if let Some(err) = forge_monitor.authentication_error() {
+            app.leave_attention(format!("forge CI: {err:#}"));
+        }
     }
     let mut repository_monitor = if preview_mode {
         None
@@ -1793,7 +1798,12 @@ fn event_loop(
             match open_repository(&repository_path, repository_is_bare, false)
                 .and_then(|repo| forge_monitor.configure(&repo, !quit_on_finish, &mut app.forge_ci))
             {
-                Ok(changed) => dirty |= changed,
+                Ok(changed) => {
+                    dirty |= changed;
+                    if changed && let Some(err) = forge_monitor.authentication_error() {
+                        app.leave_attention(format!("forge CI: {err:#}"));
+                    }
+                }
                 Err(err) => {
                     tracing::warn!(error = %err, "could not reconfigure forge CI sync");
                     forge_monitor = forge::Monitor::default();
