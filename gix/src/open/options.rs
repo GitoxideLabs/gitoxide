@@ -371,17 +371,6 @@ impl Options {
         self
     }
 
-    /// Related worktrees can share computed repository trust. A caller's override applies only to the original one.
-    pub(crate) fn clone_for_linked_worktree(&self) -> Self {
-        let mut options = self.clone_with_trust().without_repository_environment_overrides();
-        options.reload_worktree = None;
-        options.discovered_directly = false;
-        if matches!(options.git_dir_trust, Some(RepositoryTrust::Enforced(_))) {
-            options.git_dir_trust = None;
-        }
-        options
-    }
-
     pub(crate) fn from_trust_callback(
         trust: gix_sec::Trust,
         open_options_by_trust: impl FnOnce(Self, gix_sec::Trust) -> Self,

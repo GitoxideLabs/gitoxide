@@ -38,6 +38,7 @@
 //!
 //! Configuration sections carry their own trust level. Sensitive configuration reads, such as lookups
 //! of executable paths, can filter out untrusted sources without rejecting the repository outright.
+//! Related worktrees determine their own trust from the paths used to open them.
 //! To reject repositories whose final trust level is [`Reduced`](sec::Trust::Reduced), set
 //! [`open::Options::bail_if_untrusted()`] to `true`.
 //!
