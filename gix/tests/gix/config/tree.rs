@@ -52,12 +52,37 @@ mod keys {
     }
 
     #[test]
+    fn safe_bare_repository() -> TestResult {
+        use gix::config::tree::Safe;
+
+        let key = Safe::BARE_REPOSITORY;
+        assert!(
+            Safe.keys().iter().any(|k| k.name() == key.name()),
+            "the safe section exposes bareRepository"
+        );
+        for value in ["all", "explicit"] {
+            assert_eq!(
+                key.validated_assignment(value.into())?,
+                format!("safe.bareRepository={value}")
+            );
+        }
+        for invalid in ["", "Explicit", "true"] {
+            let err = key
+                .validate(invalid.into())
+                .expect_err("Git requires an exact policy name");
+            crate::config::key::assert_config_error(&err, "safe.bareRepository", Some(invalid.as_bytes().into()), None);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn default_values() {
         for (key, expected) in [
             (
                 &gix::config::tree::Clone::DEFAULT_REMOTE_NAME as &dyn Key,
                 BStr::new(b"origin"),
             ),
+            (&gix::config::tree::Safe::BARE_REPOSITORY, BStr::new(b"all")),
             (&gix::config::tree::Core::NOTES_REF, BStr::new(b"refs/notes/commits")),
             (&gix::config::tree::Diff::ALGORITHM, BStr::new(b"myers")),
             (&gix::config::tree::Gpg::FORMAT, BStr::new(b"openpgp")),
