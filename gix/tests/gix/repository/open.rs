@@ -758,6 +758,24 @@ fn safe_bare_repository_distinguishes_gitfiles_from_direct_discovery() -> TestRe
 }
 
 #[test]
+fn safe_directory_accepts_command_scope() -> TestResult {
+    use gix::sec::Trust;
+
+    let fixture = gix_testtools::scripted_fixture_read_only("make_repository_trust.sh")?;
+    let git_dir = fixture.join("bare.git");
+    let repo = crate::restricted()
+        .with_trust(Trust::Reduced)
+        .cli_overrides([format!("safe.directory={}", git_dir.display())])
+        .open(&git_dir)?;
+    assert_eq!(
+        repo.git_dir_trust(),
+        Trust::Full,
+        "command scope can approve a repository"
+    );
+    Ok(())
+}
+
+#[test]
 fn safe_directory_matches_the_discovered_checkout_or_bare_git_directory() -> TestResult {
     use gix::sec::Trust;
 

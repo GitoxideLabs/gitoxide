@@ -17,10 +17,9 @@ impl Safe {
 }
 
 impl Safe {
-    /// Implements the directory filter to trust only global and system files, for use with `safe.directory`.
+    /// Selects protected configuration for `safe.directory`.
     pub fn directory_filter(meta: &gix_config::file::Metadata) -> bool {
-        let kind = meta.source.kind();
-        kind == gix_config::source::Kind::System || kind == gix_config::source::Kind::Global
+        meta.source.kind() != gix_config::source::Kind::Repository
     }
 }
 
