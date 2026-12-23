@@ -257,6 +257,74 @@ fn progress_and_data_sidebands_with_block_on() -> gix_testtools::TestResult {
     Ok(())
 }
 
+/// Every other poll is pending, and the others produce a single byte.
+#[cfg(all(feature = "async-io", not(feature = "blocking-io")))]
+struct Stutter<'a> {
+    input: &'a [u8],
+    ready: bool,
+}
+
+#[cfg(all(feature = "async-io", not(feature = "blocking-io")))]
+impl futures_io::AsyncRead for Stutter<'_> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut [u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.ready = !self.ready;
+        if !self.ready {
+            cx.waker().wake_by_ref();
+            return std::task::Poll::Pending;
+        }
+        let len = buf.len().min(1);
+        std::pin::Pin::new(&mut self.input).poll_read(cx, &mut buf[..len])
+    }
+}
+
+#[cfg(all(feature = "async-io", not(feature = "blocking-io")))]
+#[test]
+fn lines_are_continued_after_pending_reads_with_block_on() -> gix_testtools::TestResult {
+    let input = b"000b\x02hello
+000a\x01world0005\x010008\x03no
+0007\x01!!0000rest";
+    let mut rd = StreamingPeekableIter::new(Stutter { input, ready: true }, &[PacketLineRef::Flush], false);
+    let mut seen = Vec::new();
+    let mut reader = rd.as_read_with_sidebands(|is_err, data| {
+        seen.push((is_err, data.to_owned()));
+        ProgressAction::Continue(())
+    });
+
+    let mut out = Vec::new();
+    futures_lite::future::block_on(reader.read_to_end(&mut out))?;
+    assert_eq!(
+        reader.stopped_at(),
+        Some(PacketLineRef::Flush),
+        "the delimiter is recognized even though it was read byte by byte"
+    );
+    drop(reader);
+
+    assert_eq!(
+        out, b"world!!",
+        "only data is returned, without losing bytes at pending reads"
+    );
+    assert_eq!(
+        seen,
+        [(false, b"hello".to_vec()), (true, b"no".to_vec())],
+        "progress and errors go to the handler, without their trailing newline"
+    );
+    assert_eq!(rd.into_inner().input, b"rest", "nothing is read past the delimiter");
+    Ok(())
+}
+
+#[cfg(all(feature = "async-io", not(feature = "blocking-io")))]
+#[test]
+fn with_sidebands_is_send() {
+    fn assert_send<T: Send>(_: T) {}
+
+    let mut rd = StreamingPeekableIter::new(&[][..], &[], false);
+    assert_send(rd.as_read());
+}
+
 #[cfg(all(feature = "async-io", not(feature = "blocking-io")))]
 #[test]
 fn progress_handler_panic_leaves_reader_reusable_with_block_on() -> gix_testtools::TestResult {

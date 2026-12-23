@@ -1,13 +1,15 @@
 use gix_error::ErrorExt;
 use gix_error::Result;
 use std::{
+    future::poll_fn,
     io,
     ops::{Deref, DerefMut},
+    pin::Pin,
+    task::{Context, Poll, ready},
 };
 
 use bstr::ByteSlice;
 use futures_io::AsyncRead;
-use futures_lite::AsyncReadExt;
 
 pub use super::sidebands::WithSidebands;
 use crate::{
@@ -24,6 +26,16 @@ pub struct StreamingPeekableIter<T> {
     pub(super) state: StreamingPeekableIterState<T>,
 }
 
+/// The outcome of [`StreamingPeekableIter::poll_fill_line()`], for use in [`StreamingPeekableIter::finish_line()`].
+pub(super) enum FilledLine {
+    /// There is no line as the iteration is done.
+    Done,
+    /// The line was peeked before and thus is known to be valid.
+    Peeked,
+    /// The line was read just now, if there was no error.
+    Read(io::Result<Result<()>>),
+}
+
 /// Non-IO methods
 impl<T> StreamingPeekableIter<T>
 where
@@ -37,29 +49,56 @@ where
         }
     }
 
-    async fn read_line_inner<'a>(reader: &mut T, buf: &'a mut [u8]) -> io::Result<Result<PacketLineRef<'a>>> {
-        if buf.len() < U16_HEX_BYTES {
-            return Ok(Err(decode::not_enough_data(U16_HEX_BYTES - buf.len()).raise()));
+    /// Read from `reader` until `buf` is full, with `filled` being the amount of bytes in it that are already read.
+    fn poll_read_exact(
+        reader: &mut T,
+        buf: &mut [u8],
+        filled: &mut usize,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        while *filled < buf.len() {
+            let unfilled = &mut buf[*filled..];
+            let num_read = ready!(Pin::new(&mut *reader).poll_read(cx, unfilled))?;
+            assert!(
+                num_read <= unfilled.len(),
+                "`reader` returned more bytes than requested"
+            );
+            if num_read == 0 {
+                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+            }
+            *filled += num_read;
         }
-        let (hex_bytes, data_bytes) = buf.split_at_mut(U16_HEX_BYTES);
-        reader.read_exact(hex_bytes).await?;
-        let num_data_bytes = match decode::hex_prefix(hex_bytes) {
-            Ok(decode::PacketLineOrWantedSize::Line(line)) => return Ok(Ok(line)),
+        Poll::Ready(Ok(()))
+    }
+
+    /// Read a single packet line including its prefix from `reader` into the beginning of `buf`.
+    ///
+    /// `filled` is the amount of bytes of the line that were already read, and must be 0 to start a new line.
+    /// On [`Poll::Pending`], pass the same `buf` and `filled` again to continue where it left off.
+    fn poll_read_line_inner(
+        reader: &mut T,
+        buf: &mut [u8],
+        filled: &mut usize,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<Result<()>>> {
+        if buf.len() < U16_HEX_BYTES {
+            return Poll::Ready(Ok(Err(decode::not_enough_data(U16_HEX_BYTES - buf.len()).raise())));
+        }
+        if *filled < U16_HEX_BYTES {
+            ready!(Self::poll_read_exact(reader, &mut buf[..U16_HEX_BYTES], filled, cx))?;
+        }
+        let num_data_bytes = match decode::hex_prefix(&buf[..U16_HEX_BYTES]) {
+            Ok(decode::PacketLineOrWantedSize::Line(_)) => return Poll::Ready(Ok(Ok(()))),
             Ok(decode::PacketLineOrWantedSize::Wanted(additional_bytes)) => additional_bytes as usize,
-            Err(err) => return Ok(Err(err)),
+            Err(err) => return Poll::Ready(Ok(Err(err))),
         };
-        if num_data_bytes > data_bytes.len() {
-            return Ok(Err(
-                decode::data_length_limit_exceeded(num_data_bytes + U16_HEX_BYTES).validation_error()
-            ));
+        let line_len = num_data_bytes + U16_HEX_BYTES;
+        if line_len > buf.len() {
+            return Poll::Ready(Ok(Err(decode::data_length_limit_exceeded(line_len).validation_error())));
         }
 
-        let (data_bytes, _) = data_bytes.split_at_mut(num_data_bytes);
-        reader.read_exact(data_bytes).await?;
-        match decode::to_data_line(data_bytes) {
-            Ok(line) => Ok(Ok(line)),
-            Err(err) => Ok(Err(err)),
-        }
+        ready!(Self::poll_read_exact(reader, &mut buf[..line_len], filled, cx))?;
+        Poll::Ready(Ok(decode::to_data_line(&buf[U16_HEX_BYTES..line_len]).map(|_| ())))
     }
 
     /// This function is needed to help the borrow checker allow us to return references all the time
@@ -72,11 +111,26 @@ where
         buf_resize: bool,
         trace: bool,
     ) -> ExhaustiveOutcome<'a> {
+        let mut filled = 0;
+        let line = poll_fn(|cx| Self::poll_read_line_inner(reader, buf, &mut filled, cx)).await;
+        Self::check_line(line, buf, delimiters, fail_on_err_lines, buf_resize, trace)
+    }
+
+    /// Determine what to return for a `line` that was just read into `buf`.
+    fn check_line<'a>(
+        line: io::Result<Result<()>>,
+        buf: &'a mut Vec<u8>,
+        delimiters: &[PacketLineRef<'static>],
+        fail_on_err_lines: bool,
+        buf_resize: bool,
+        trace: bool,
+    ) -> ExhaustiveOutcome<'a> {
         (
             false,
             None,
-            Some(match Self::read_line_inner(reader, buf).await {
-                Ok(Ok(line)) => {
+            Some(match line {
+                Ok(Ok(())) => {
+                    let line = crate::decode(buf).expect("only valid data here");
                     if trace {
                         match line {
                             #[allow(unused_variables, reason = "Used when tracing is enabled at compile time.")]
@@ -133,31 +187,51 @@ where
     ///  * ERR packet line encountered if [`fail_on_err_lines()`](StreamingPeekableIterState::fail_on_err_lines()) is true.
     ///  * A `delimiter` packet line encountered
     pub async fn read_line(&mut self) -> Option<io::Result<Result<PacketLineRef<'_>>>> {
+        let mut filled = 0;
+        let line = poll_fn(|cx| self.poll_fill_line(&mut filled, cx)).await;
+        self.finish_line(line)
+    }
+
+    /// The part of [`read_line()`](Self::read_line()) that performs IO, to be followed by [`finish_line()`](Self::finish_line()).
+    ///
+    /// `filled` must be 0 to start a new line. On [`Poll::Pending`], pass it again to continue with the same line.
+    pub(super) fn poll_fill_line(&mut self, filled: &mut usize, cx: &mut Context<'_>) -> Poll<FilledLine> {
         let state = &mut self.state;
         if state.is_done {
-            return None;
+            return Poll::Ready(FilledLine::Done);
         }
         if !state.peek_buf.is_empty() {
             std::mem::swap(&mut state.peek_buf, &mut state.buf);
             state.peek_buf.clear();
-            Some(Ok(Ok(crate::decode(&state.buf).expect("only valid data in peek buf"))))
-        } else {
-            if state.buf.len() != MAX_LINE_LEN {
-                state.buf.resize(MAX_LINE_LEN, 0);
-            }
-            let (is_done, stopped_at, res) = Self::read_line_inner_exhaustive(
-                &mut state.read,
-                &mut state.buf,
-                state.delimiters,
-                state.fail_on_err_lines,
-                false,
-                state.trace,
-            )
-            .await;
-            state.is_done = is_done;
-            state.stopped_at = stopped_at;
-            res
+            return Poll::Ready(FilledLine::Peeked);
         }
+        if state.buf.len() != MAX_LINE_LEN {
+            state.buf.resize(MAX_LINE_LEN, 0);
+        }
+        Self::poll_read_line_inner(&mut state.read, &mut state.buf, filled, cx).map(FilledLine::Read)
+    }
+
+    /// Update our state according to `line` and return it.
+    pub(super) fn finish_line(&mut self, line: FilledLine) -> Option<io::Result<Result<PacketLineRef<'_>>>> {
+        let state = &mut self.state;
+        let line = match line {
+            FilledLine::Done => return None,
+            FilledLine::Peeked => {
+                return Some(Ok(Ok(crate::decode(&state.buf).expect("only valid data in peek buf"))));
+            }
+            FilledLine::Read(line) => line,
+        };
+        let (is_done, stopped_at, res) = Self::check_line(
+            line,
+            &mut state.buf,
+            state.delimiters,
+            state.fail_on_err_lines,
+            false,
+            state.trace,
+        );
+        state.is_done = is_done;
+        state.stopped_at = stopped_at;
+        res
     }
 
     /// Peek the next packet line without consuming it. Returns `None` if a stop-packet or an error
