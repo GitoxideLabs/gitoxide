@@ -300,51 +300,31 @@ mod blocking_io {
                 (Some("invalid"), None),
             ] {
                 let _env = env_value.map(|value| gix_testtools::Env::new().set("GIT_PROTOCOL_FROM_USER", value));
-                let repo = gix::open_opts(
-                    remote::repo("protocol_file_user").git_dir(),
-                    gix::open::Options::isolated().permissions(gix::open::Permissions {
-                        env: gix::open::permissions::Environment {
-                            git_prefix: gix_sec::Permission::Allow,
-                            http_transport: gix_sec::Permission::Deny,
-                            ..gix::open::permissions::Environment::all()
-                        },
-                        ..gix::open::Permissions::isolated()
-                    }),
-                )?;
-                let remote = repo.find_remote("origin")?;
-                let result = remote.connect(Fetch);
-                if let Some(should_allow) = should_allow {
-                    assert_eq!(result.is_ok(), should_allow, "Value = {env_value:?}");
-                } else {
-                    assert!(result.is_err(), "invalid booleans must be reported");
+                // `clone` has no protocol configuration, so its default must match `protocol.file.allow=user`.
+                for name in ["protocol_file_user", "clone"] {
+                    let repo = gix::open_opts(
+                        remote::repo(name).git_dir(),
+                        gix::open::Options::isolated().permissions(gix::open::Permissions {
+                            env: gix::open::permissions::Environment {
+                                git_prefix: gix_sec::Permission::Allow,
+                                http_transport: gix_sec::Permission::Deny,
+                                ..gix::open::permissions::Environment::all()
+                            },
+                            ..gix::open::Permissions::isolated()
+                        }),
+                    )?;
+                    let remote = repo.find_remote("origin")?;
+                    let result = remote.connect(Fetch);
+                    match should_allow {
+                        Some(true) => assert!(result.is_ok(), "{name}: expected access for {env_value:?}"),
+                        Some(false) => assert!(
+                            result.is_err_and(|err| err.is_permission_denied()),
+                            "{name}: expected a policy denial for {env_value:?}"
+                        ),
+                        None => assert!(result.is_err(), "{name}: invalid booleans must be reported"),
+                    }
                 }
             }
-            Ok(())
-        }
-
-        #[test]
-        #[serial]
-        fn user_is_the_default_policy_of_the_file_transport() -> TestResult {
-            let _environment = gix_testtools::isolate_git_environment()?;
-            let _env = gix_testtools::Env::new().set("GIT_PROTOCOL_FROM_USER", "false");
-            // `clone` carries no protocol configuration, so the built-in policy decides here.
-            let repo = gix::open_opts(
-                remote::repo("clone").git_dir(),
-                gix::open::Options::isolated().permissions(gix::open::Permissions {
-                    env: gix::open::permissions::Environment {
-                        git_prefix: gix_sec::Permission::Allow,
-                        http_transport: gix_sec::Permission::Deny,
-                        ..gix::open::permissions::Environment::all()
-                    },
-                    ..gix::open::Permissions::isolated()
-                }),
-            )?;
-            let err = repo
-                .find_remote("origin")?
-                .connect(Fetch)
-                .err()
-                .expect("a local location that didn't come from the user needs explicit permission");
-            assert!(err.is_permission_denied(), "the local transport is denied by policy");
             Ok(())
         }
     }

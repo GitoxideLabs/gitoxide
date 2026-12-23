@@ -228,7 +228,10 @@ mod tests {
             permissions(None).allow(&gix_url::Scheme::File),
             "without an opinion on the origin of the location, local repositories stay usable"
         );
-        assert!(permissions(Some(true)).allow(&gix_url::Scheme::File));
+        assert!(
+            permissions(Some(true)).allow(&gix_url::Scheme::File),
+            "the default `user` policy allows local repository locations supplied by the user"
+        );
         assert!(
             !permissions(Some(false)).allow(&gix_url::Scheme::File),
             "`protocol.file.allow` defaults to `user`, so a location that didn't come from the user needs explicit permission"
