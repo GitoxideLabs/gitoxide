@@ -66,6 +66,7 @@ impl crate::Repository {
     /// Reload reuses the stored trust level unless `configure` changes or clears it with
     /// [`with_trust()`][crate::open::Options::with_trust()] or
     /// [`with_enforced_trust()`][crate::open::Options::with_enforced_trust()].
+    /// The original discovery method still determines whether `safe.bareRepository` applies.
     /// The modified options are stored for subsequent reloads. On failure, this handle remains unchanged.
     /// Like [`reload()`][Self::reload()], this discards transient state and refreshes configuration and caches.
     ///
@@ -93,6 +94,7 @@ impl crate::Repository {
             worktree = Some(self.current_dir().join(path).into());
         }
         let mut options = configure(options).open_path_as_is(true);
+        options.discovered_directly = self.options.discovered_directly;
         options.reload_worktree = worktree;
         options.current_dir = current_dir;
         *self = crate::ThreadSafeRepository::open_opts(git_dir, options)?.to_thread_local();

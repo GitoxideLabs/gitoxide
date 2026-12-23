@@ -262,6 +262,7 @@ impl ThreadSafeRepository {
             lossy_config,
             lenient_config,
             bail_if_untrusted,
+            discovered_directly,
             open_path_as_is: _,
             retain_inferred_worktree_when_bare: _,
             permissions:
@@ -406,7 +407,20 @@ impl ThreadSafeRepository {
             )
         };
         let is_safe = |path: &Path| !safe_dirs.is_empty() && check_safe_directory(path).is_ok();
-        if let RepositoryTrust::Precomputed(trust @ Trust::Reduced) = git_dir_trust
+        if discovered_directly
+            && matches!(git_dir_trust, RepositoryTrust::Precomputed(_))
+            && requires_explicit_bare(&resolved.file, &git_dir, current_dir)?
+        {
+            if bail_if_untrusted {
+                return Err(message!(
+                    "Cannot use bare repository '{}' with safe.bareRepository=explicit",
+                    git_dir.display()
+                )
+                .permission_denied_error());
+            }
+            *git_dir_trust = RepositoryTrust::Precomputed(Trust::Reduced);
+            update_repository_section_trust(&mut resolved.file, Trust::Reduced, |_| false);
+        } else if let RepositoryTrust::Precomputed(trust @ Trust::Reduced) = git_dir_trust
             && (bail_if_untrusted || !safe_dirs.is_empty())
         {
             // Repository configuration can change the checkout after discovery.
@@ -652,6 +666,26 @@ impl ThreadSafeRepository {
             modules: gix_fs::SharedFileSnapshotMut::new().into(),
         })
     }
+}
+
+fn requires_explicit_bare(config: &gix_config::File, git_dir: &Path, current_dir: &Path) -> Result<bool> {
+    let mut explicit = false;
+    for value in config
+        .strings_filter(Safe::BARE_REPOSITORY, |meta| {
+            meta.source.kind() != gix_config::source::Kind::Repository
+        })
+        .unwrap_or_default()
+    {
+        Safe::BARE_REPOSITORY.validate(value.as_bstr())?;
+        explicit = value == "explicit";
+    }
+    if !explicit {
+        // TODO(git3): change default to `true`
+        return Ok(false);
+    }
+    // Git exempts .git itself and private directories under .git/{modules,worktrees}.
+    let path = gix_path::realpath_opts(git_dir, current_dir, gix_path::realpath::MAX_SYMLINKS)?;
+    Ok(gix_discover::path::repository_kind(&path).is_none())
 }
 
 /// Apply the current repository `trust` to the resolved config's file metadata and repository-local sections.

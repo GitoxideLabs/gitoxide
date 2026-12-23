@@ -33,3 +33,47 @@ cat >fallback.config <<EOF
   refsNamespace = system
 EOF
 cat fallback.config >>trusted-worktrees.config
+
+# A repository found without a .git entry cannot opt out of protected policy
+# by declaring a checkout or setting safe.bareRepository locally.
+git init -q --bare promoted/embedded
+git config --file promoted/embedded/config core.bare false
+git config --file promoted/embedded/config core.worktree ..
+git config --file promoted/embedded/config core.sshCommand local-program
+git config --file promoted/embedded/config safe.bareRepository all
+git config --file explicit.config safe.bareRepository explicit
+git config --file explicit.config safe.directory '*'
+git init -q --bare promoted/.git/modules/nested/sub
+git init -q --bare promoted/.git/worktrees/secondary
+
+# Exercise discovery policy with ordinary metadata and checkout paths, without running configured commands.
+mkdir -p promoted/embedded/deep/nested
+for repo in promoted/docs/meta promoted/local-include promoted/no-checkout; do
+  git init -q --bare "$repo"
+  git config --file "$repo/config" core.bare false
+done
+git config --file promoted/docs/meta/config core.worktree ..
+git config --file promoted/local-include/config core.worktree ..
+git config --file promoted/local-include/config include.path policy.config
+git config --file promoted/local-include/policy.config safe.bareRepository all
+git config --file promoted/local-include/policy.config test.includeMarker loaded
+
+record_discovery() {
+  local start="$1" output="discovery-baseline/$2/$1" status=0
+  shift 2
+  mkdir -p "$output"
+  LC_ALL=C git -C "$start" "$@" rev-parse --absolute-git-dir >"$output/git-dir" 2>"$output/error" || status=$?
+  printf '%s\n' "$status" >"$output/exit"
+  if [ "$status" -eq 0 ]; then
+    git -C "$start" "$@" rev-parse --show-toplevel >"$output/worktree" 2>/dev/null || :
+    git -C "$start" "$@" symbolic-ref --short HEAD >"$output/branch"
+  fi
+}
+
+for start in promoted/embedded promoted/embedded/deep/nested promoted/docs/meta promoted/local-include promoted/no-checkout bare.git; do
+  record_discovery "$start" unset
+  record_discovery "$start" wildcard -c safe.directory='*'
+  record_discovery "$start" all -c safe.bareRepository=all
+  record_discovery "$start" explicit -c safe.bareRepository=explicit
+  record_discovery "$start" explicit-wildcard -c safe.bareRepository=explicit -c safe.directory='*'
+done

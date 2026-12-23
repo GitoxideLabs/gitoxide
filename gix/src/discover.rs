@@ -38,6 +38,7 @@ impl ThreadSafeRepository {
         let current_dir = options.current_dir;
         let outcome = upwards_opts(directory, options)?;
         let mut options = open_options(outcome.trust);
+        options.discovered_directly = outcome.probe.is_direct();
         let (mut git_dir, mut worktree_dir) = outcome.into_repository_and_work_tree_directories();
         // Note that we will adjust the `current_dir` later so it matches the value of `core.precomposeUnicode`.
         options.current_dir = Some(if let Some(cwd) = current_dir {
