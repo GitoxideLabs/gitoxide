@@ -90,8 +90,8 @@ pub enum TrustPolicy {
     ///
     /// The returned trust is the minimum across the repository candidate itself (a gitfile or git directory),
     /// its target git directory (if gitfile), the common directory referenced by `commondir` if present, and the worktree
-    /// known from repository detection if it exists. A missing worktree is skipped, but missing git or common
-    /// directories are errors. A trusted target cannot upgrade an untrusted gitfile.
+    /// known from repository detection if it exists. A missing worktree is skipped. Other ownership errors
+    /// reduce trust for the worktree and propagate for Git directories. A trusted target cannot upgrade an untrusted gitfile.
     ///
     /// This trust describes all checked paths, not just the returned [`repository::Path`][crate::repository::Path],
     /// which does not retain the original gitfile. The given level is only an acceptance threshold, not the
