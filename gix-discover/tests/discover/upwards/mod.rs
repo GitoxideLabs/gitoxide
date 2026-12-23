@@ -368,20 +368,20 @@ fn an_invalid_dot_git_directory_does_not_skip_ancestors() -> TestResult {
 #[cfg(unix)]
 fn from_symlinked_nested_dir_follows_target_ancestors() -> TestResult {
     let root = gix_testtools::scripted_fixture_read_only("make_symlinked_nested_repo.sh")?;
-    let link = root.join("lexical-parent/link");
-
-    let (path, trust) = gix_discover::upwards(&link)?;
-    assert_eq!(
-        path.kind(),
-        Kind::WorkTree { linked_git_dir: None },
-        "discovery through the symlink finds the target's worktree"
-    );
-    assert_eq!(
-        gix_path::realpath(path.as_ref())?,
-        gix_path::realpath(&root)?,
-        "parent traversal follows the symlink target instead of the symlink's parent"
-    );
-    assert_eq!(trust, expected_trust());
+    for link in ["lexical-parent/link", "same-admin/link"] {
+        let (path, trust) = gix_discover::upwards(&root.join(link))?;
+        assert_eq!(
+            path.kind(),
+            Kind::WorkTree { linked_git_dir: None },
+            "discovery through {link} finds the target's worktree"
+        );
+        assert_eq!(
+            gix_path::realpath(path.as_ref())?,
+            gix_path::realpath(&root)?,
+            "the checkout through {link} must be the physical parent even when the Git directory is shared"
+        );
+        assert_eq!(trust, expected_trust());
+    }
     Ok(())
 }
 

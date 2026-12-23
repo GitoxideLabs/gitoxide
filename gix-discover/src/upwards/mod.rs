@@ -152,15 +152,22 @@ pub(crate) mod function {
             if append_dot_git {
                 logical.push(DOT_GIT_DIR);
             }
-            // Worktree reconstruction needs the literal `.git` component.
-            if self.current.ends_with(DOT_GIT_DIR) && !logical.ends_with(DOT_GIT_DIR) {
-                return self.current;
-            }
-
-            let logical_resolved = gix_path::realpath_opts(&logical, cwd, gix_path::realpath::MAX_SYMLINKS).ok();
-            let same_candidate = logical_resolved.as_deref() == Some(self.current.as_path())
+            let (logical_dir, current_dir) = if self.current.ends_with(DOT_GIT_DIR) {
+                // The Git directory may be shared by checkouts. Confirm the checked checkout's spelling.
+                if !logical.ends_with(DOT_GIT_DIR) {
+                    return self.current;
+                }
+                (
+                    logical.parent().expect("a .git entry has a parent"),
+                    self.current.parent().expect("a .git entry has a parent"),
+                )
+            } else {
+                (logical.as_path(), self.current.as_path())
+            };
+            let logical_resolved = gix_path::realpath_opts(logical_dir, cwd, gix_path::realpath::MAX_SYMLINKS).ok();
+            let same_candidate = logical_resolved.as_deref() == Some(current_dir)
                 || logical_resolved.is_some_and(|logical_resolved| {
-                    gix_path::realpath_opts(&self.current, cwd, gix_path::realpath::MAX_SYMLINKS)
+                    gix_path::realpath_opts(current_dir, cwd, gix_path::realpath::MAX_SYMLINKS)
                         .is_ok_and(|physical| logical_resolved == physical)
                 });
             if same_candidate { logical } else { self.current }

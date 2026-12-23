@@ -13,3 +13,8 @@ mkdir real-parent/repo/nested
 # This exercises preserving the symlinked spelling when a bare repository is found directly or from objects/.
 git init -q --bare real-parent/bare.git
 ln -s real-parent linked-parent
+
+# Two checkouts may point at the same Git directory without being the same checkout.
+mkdir same-admin
+ln -s ../.git same-admin/.git
+ln -s ../subdir same-admin/link
