@@ -354,9 +354,6 @@ pub(crate) fn finish_with_progress(
                     .peel_to_id()
                     .or_raise(|| message("the review return reference does not resolve"))?
                     .detach();
-                if !graph.is_ancestor(tip, id) {
-                    bail!("the review return reference no longer descends from the reviewed commit");
-                }
                 Ok(Some((id, checkout_reference)))
             })
             .transpose()?
