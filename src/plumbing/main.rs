@@ -151,14 +151,13 @@ pub fn main() -> Result<()> {
                 let out = std::io::stdout().lock();
                 let color = out.is_terminal() && std::env::var_os("NO_COLOR").is_none();
                 let repo = repository(Mode::Lenient)?;
-                let thread_pool = repo.status_thread_pool(thread_limit, Some(std::time::Duration::from_secs(5)))?;
                 return core::repository::watch::status(
                     repo,
                     || repository(Mode::Lenient),
                     &additional_repos,
                     core::repository::watch::StatusOptions {
                         worktrees,
-                        thread_pool: &thread_pool,
+                        thread_limit,
                         poll_interval: options.poll_interval,
                         retry_interval: options.retry_interval,
                         color,

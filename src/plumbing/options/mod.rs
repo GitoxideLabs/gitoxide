@@ -30,7 +30,7 @@ pub struct Args {
     ///
     /// If unset, the operation's default is used: usually one per logical core,
     /// but fewer for some operations on macOS. For status and watch status, this
-    /// overrides gitoxide.core.ioThreads and is shared across all checkouts.
+    /// overrides gitoxide.core.ioThreads and sets the I/O pool size per repository.
     /// Index decoding still uses index.threads. A value of 0 allows all logical cores to be used.
     #[clap(long)]
     pub threads: Option<usize>,
@@ -340,7 +340,8 @@ pub mod watch {
         /// Idle status workers exit after five seconds and restart on demand.
         /// Rapid changes can coalesce between observations. Press Ctrl-C to stop.
         Status {
-            /// Limit concurrent checkout inventories and status scans. Defaults to the I/O pool size.
+            /// Limit concurrent checkout inventories and status scans per repository.
+            /// Defaults to that repository's I/O pool size.
             #[clap(long)]
             worktrees: Option<std::num::NonZeroUsize>,
             /// Disable the shared filesystem watch pool.
