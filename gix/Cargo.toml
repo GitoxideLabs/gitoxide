@@ -281,6 +281,8 @@ async-network-client = [
     "attributes",
     "credentials",
 ]
+## Expose `protocol::transport::gix_reqwest` with rustls for HTTP APIs independently of Git transports.
+reqwest-client-rustls = ["gix-transport/reqwest-client-rustls"]
 ## Use this if your crate uses `async-std` as runtime, and enable basic runtime integration when connecting to remote servers via the `git://` protocol.
 async-network-client-async-std = [
     "async-std",

@@ -62,6 +62,8 @@ http-client-curl-openssl = ["http-client-curl", "curl/ssl"]
 ##
 ## Only Basic authentication is supported with HTTP and HTTPS proxies.
 http-client-reqwest = ["dep:gix-reqwest", "http-client", "dep:hyper-util"]
+## Expose the blocking `gix-reqwest` client with rustls independently of Git transports.
+reqwest-client-rustls = ["dep:gix-reqwest", "gix-reqwest/rustls"]
 ## Stacks with `http-client-reqwest` and enables `https://` via the `rustls` crate, which by default prefers
 ## hybrid post-quantum key exchange (`X25519MLKEM768`), falling back to classical key exchange (`SECP384R1`
 ## first) when a server does not support it.
