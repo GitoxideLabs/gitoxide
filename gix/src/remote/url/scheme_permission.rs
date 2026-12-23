@@ -116,8 +116,11 @@ impl SchemePermission {
                 || {
                     use gix_url::Scheme::*;
                     match scheme {
-                        File | Git | Ssh | Http | Https => true,
+                        Git | Ssh | Http | Https => true,
                         Ext => false,
+                        // Git stopped treating the local transport as known-safe, so `protocol.file.allow`
+                        // defaults to `user` and a location we didn't get from the user is denied.
+                        File => Allow::User.to_bool(self.user_allowed),
                         Helper(name) | HelperUrl(name) => match name.as_str() {
                             // Git applies its known-safe defaults by transport name even when that name selects a
                             // remote helper, so e.g. `ssh::address` inherits the default policy of `ssh`.
@@ -210,6 +213,25 @@ mod tests {
         assert!(
             !no_user.allow(&gix_url::Scheme::Helper("file".into())),
             "file::address invokes git-remote-file, which has the default user policy and is denied when GIT_PROTOCOL_FROM_USER is false"
+        );
+    }
+
+    #[test]
+    fn the_file_transport_defaults_to_the_user_policy() {
+        let permissions = |user_allowed| SchemePermission {
+            user_allowed,
+            allow: None,
+            allow_per_scheme: Default::default(),
+        };
+
+        assert!(
+            permissions(None).allow(&gix_url::Scheme::File),
+            "without an opinion on the origin of the location, local repositories stay usable"
+        );
+        assert!(permissions(Some(true)).allow(&gix_url::Scheme::File));
+        assert!(
+            !permissions(Some(false)).allow(&gix_url::Scheme::File),
+            "`protocol.file.allow` defaults to `user`, so a location that didn't come from the user needs explicit permission"
         );
     }
 

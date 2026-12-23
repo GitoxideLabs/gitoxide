@@ -321,5 +321,31 @@ mod blocking_io {
             }
             Ok(())
         }
+
+        #[test]
+        #[serial]
+        fn user_is_the_default_policy_of_the_file_transport() -> TestResult {
+            let _environment = gix_testtools::isolate_git_environment()?;
+            let _env = gix_testtools::Env::new().set("GIT_PROTOCOL_FROM_USER", "false");
+            // `clone` carries no protocol configuration, so the built-in policy decides here.
+            let repo = gix::open_opts(
+                remote::repo("clone").git_dir(),
+                gix::open::Options::isolated().permissions(gix::open::Permissions {
+                    env: gix::open::permissions::Environment {
+                        git_prefix: gix_sec::Permission::Allow,
+                        http_transport: gix_sec::Permission::Deny,
+                        ..gix::open::permissions::Environment::all()
+                    },
+                    ..gix::open::Permissions::isolated()
+                }),
+            )?;
+            let err = repo
+                .find_remote("origin")?
+                .connect(Fetch)
+                .err()
+                .expect("a local location that didn't come from the user needs explicit permission");
+            assert!(err.is_permission_denied(), "the local transport is denied by policy");
+            Ok(())
+        }
     }
 }
