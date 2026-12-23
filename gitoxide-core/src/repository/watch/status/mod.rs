@@ -27,8 +27,9 @@ use crate::repository::status::{
 
 /// Options for watching status.
 #[derive(Clone, Copy)]
-pub struct StatusOptions<'a> {
-    pub thread_pool: &'a gix::parallel::ThreadPool,
+pub struct StatusOptions {
+    /// Override the status I/O worker count for each repository.
+    pub thread_limit: Option<usize>,
     pub worktrees: Option<std::num::NonZeroUsize>,
     pub poll_interval: Duration,
     pub retry_interval: Duration,
@@ -59,6 +60,7 @@ pub enum PoolMode {
 /// Show status from every checkout of the selected repositories, including newly
 /// discovered nested repositories. `open` rediscovers the primary `repo` on reload.
 /// Paths in `additional_repos` are opened directly using the primary repository's options without inheriting its trust.
+/// Each repository shares its status I/O workers across its checkouts.
 /// Use `settings` to configure watch pooling and refresh scheduling. When discovery exceeds the polling interval,
 /// recheck the live repositories before opening more nested repositories.
 /// Write events to `out` and diagnostics to `err`, use `settings` for terminal styling, and stop when
@@ -67,7 +69,7 @@ pub fn status(
     repo: Repository,
     mut open: impl FnMut() -> Result<Repository>,
     additional_repos: &[PathBuf],
-    settings: StatusOptions<'_>,
+    settings: StatusOptions,
     mut out: impl Write,
     mut err: impl Write,
     mut should_interrupt: impl FnMut() -> bool,
@@ -249,7 +251,7 @@ impl<'a> Root<'a> {
     fn new(
         repo: &Repository,
         path: Option<&'a Path>,
-        settings: StatusOptions<'_>,
+        settings: StatusOptions,
         pool: Option<WatchPool>,
     ) -> Result<Self> {
         Ok(Self {
@@ -387,11 +389,11 @@ impl Project {
         Ok(())
     }
 
-    fn new(repo: &Repository, settings: StatusOptions<'_>, pool: Option<WatchPool>) -> Result<Self> {
+    fn new(repo: &Repository, settings: StatusOptions, watch_pool: Option<WatchPool>) -> Result<Self> {
         Ok(Self {
             monitor: repo.monitor(gix::notify::Options {
-                watch_pool: pool,
-                thread_pool: Some(settings.thread_pool.clone()),
+                watch_pool,
+                thread_pool: Some(repo.status_thread_pool(settings.thread_limit, Some(Duration::from_secs(5)))?),
                 worktree_limit: settings.worktrees,
                 all_worktrees: true,
                 poll_interval: settings.poll_interval,
@@ -428,7 +430,7 @@ impl Project {
     fn refresh(
         &mut self,
         outcome: Outcome,
-        settings: StatusOptions<'_>,
+        settings: StatusOptions,
         identify_repository: bool,
         log: &mut Log<'_, impl Write>,
     ) -> Result<Instant> {
@@ -525,7 +527,12 @@ impl Project {
             }
             jobs.push((layout, hints, std::mem::take(checkout), Vec::new(), false, Ok(())));
         }
-        let pool = settings.thread_pool;
+        let pool = self
+            .monitor
+            .options()
+            .thread_pool
+            .as_ref()
+            .expect("watch status creates a status I/O pool for every project");
         pool.for_each(
             &mut jobs,
             settings.worktrees.map_or(pool.size(), Into::into),
@@ -626,7 +633,7 @@ impl Checkout {
         monitor: &RepositoryMonitor,
         layout: &Layout,
         hints: &Changes,
-        settings: StatusOptions<'_>,
+        settings: StatusOptions,
         lines: &mut Vec<String>,
         redraw: &mut bool,
     ) -> Result<()> {
@@ -741,9 +748,9 @@ impl Checkout {
 mod tests {
     use super::*;
 
-    fn interactive_settings(thread_pool: &gix::parallel::ThreadPool) -> StatusOptions<'_> {
+    fn interactive_settings() -> StatusOptions {
         StatusOptions {
-            thread_pool,
+            thread_limit: Some(2),
             worktrees: None,
             poll_interval: Duration::from_millis(250),
             retry_interval: Duration::from_secs(5),
@@ -758,8 +765,7 @@ mod tests {
     fn interactive_refresh_counts_each_checkout_once_without_collecting_refs() -> gix::error::TestResult {
         let root = gix_testtools::scripted_fixture_read_only("index-entries-json.sh")?;
         let open = || gix::open_opts(&root, gix::open::Options::isolated());
-        let pool = gix::parallel::ThreadPool::new(2, None)?;
-        let settings = interactive_settings(&pool);
+        let settings = interactive_settings();
         let mut project = Project::new(&open()?, settings, None)?;
         let outcome = project.poll(open);
         project.refresh(
@@ -812,8 +818,7 @@ mod tests {
         )?;
         let root = fixture.path().join("primary");
         let open = || gix::open_opts(&root, gix::open::Options::isolated());
-        let pool = gix::parallel::ThreadPool::new(2, None)?;
-        let settings = interactive_settings(&pool);
+        let settings = interactive_settings();
         let mut project = Project::new(&open()?, settings, None)?;
         let initial = project.poll(open);
         let linked = project
@@ -897,8 +902,7 @@ mod tests {
             Ok(())
         })?;
         let repo = gix::open_opts(&root, gix::open::Options::isolated())?;
-        let pool = gix::parallel::ThreadPool::new(2, None)?;
-        let mut project = Project::new(&repo, interactive_settings(&pool), None)?;
+        let mut project = Project::new(&repo, interactive_settings(), None)?;
         project.recovering = true;
         let mut handle = project.monitor.worktree_status(&repo, Default::default())?;
         let git_dir = project.monitor.layout().git_dir.clone();
@@ -927,6 +931,37 @@ mod tests {
             snapshot.lines().any(|line| line.starts_with("## status unavailable ")),
             "the checkout state comes before the label so it survives clipping"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn each_project_sizes_its_own_status_io_pool() -> gix::error::TestResult {
+        let fixture = gix_testtools::scripted_fixture_read_only("watch-status-pools.sh")?;
+        for (name, configured_threads) in [("one", 2), ("two", 3)] {
+            let repo = gix::open_opts(fixture.join(name), gix::open::Options::isolated())?;
+            for (thread_limit, expected) in [(None, configured_threads), (Some(1), 1)] {
+                let project = Project::new(
+                    &repo,
+                    StatusOptions {
+                        thread_limit,
+                        worktrees: None,
+                        poll_interval: Duration::from_secs(1),
+                        retry_interval: Duration::from_secs(1),
+                        color: false,
+                        pool: PoolMode::None,
+                        terminal_size: None,
+                        untracked_files: UntrackedFiles::Files,
+                    },
+                    None,
+                )?;
+                let pool = project.monitor.options().thread_pool.as_ref().expect("status I/O pool");
+                assert_eq!(
+                    pool.size(),
+                    expected,
+                    "{name} uses its own configured size unless the command sets a thread limit"
+                );
+            }
+        }
         Ok(())
     }
 }
