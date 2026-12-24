@@ -7,11 +7,11 @@ use clap::{CommandFactory, Parser};
 use gitoxide_core as core;
 use gitoxide_core::{pack::verify, repository::PathsOrPatterns};
 #[cfg(feature = "gitoxide-core-tools-corpus")]
-use gix::error::OptionExt;
+use gix::error::{OptionExt, message};
 use gix::{
     Result,
     bstr::{BString, io::BufReadExt},
-    error::{ResultExt, bail, message},
+    error::bail,
 };
 
 use crate::{
@@ -95,11 +95,6 @@ pub fn main() -> Result<()> {
                 )
                 .map(Into::into),
             }?;
-            if !config_overrides.values.is_empty() {
-                repo.config_snapshot_mut()
-                    .append_config(config_overrides.values.iter(), gix::config::Source::Cli)
-                    .or_raise(|| message("Unable to parse command-line configuration"))?;
-            }
             {
                 let mut config_mut = repo.config_snapshot_mut();
                 // Enable precious file parsing unless the user made a choice.

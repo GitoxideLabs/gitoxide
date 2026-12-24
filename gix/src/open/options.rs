@@ -148,7 +148,8 @@ impl Options {
 
     /// Set configuration values of the form `core.abbrev=5` or `remote.origin.url = foo` or `core.bool-implicit-true` for application
     /// as CLI overrides to the repository configuration, marked with [source CLI][gix_config::Source::Cli].
-    /// These are equivalent to CLI overrides passed with `-c` in `git`, for example.
+    /// These are equivalent to CLI overrides passed with `-c` in `git`, including directives when
+    /// [`Permissions::config`] allows following includes.
     pub fn cli_overrides(mut self, values: impl IntoIterator<Item = impl Into<BString>>) -> Self {
         self.cli_config_overrides = values.into_iter().map(Into::into).collect();
         self

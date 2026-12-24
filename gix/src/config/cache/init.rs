@@ -404,7 +404,6 @@ pub(crate) fn load(
         .unwrap_or_default();
         globals.append(environment)?;
     }
-    globals.resolve_includes_with_observer(options, &mut *observe)?;
     if !cli_config_overrides.is_empty() {
         config::overrides::append(&mut globals, cli_config_overrides, gix_config::Source::Cli, |_| None).or_raise(
             || {
@@ -415,6 +414,7 @@ pub(crate) fn load(
             },
         )?;
     }
+    globals.resolve_includes_with_observer(options, &mut *observe)?;
     if !api_config_overrides.is_empty() {
         config::overrides::append(&mut globals, api_config_overrides, gix_config::Source::Api, |_| None).or_raise(
             || {
