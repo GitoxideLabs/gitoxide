@@ -37,3 +37,14 @@ EOF
 (mkdir utf16 && cd utf16
   echo '* -text working-tree-encoding=UTF-16' >.gitattributes
 )
+
+# Unlike `working-tree-encoding` without a value, Git ignores these, and `ident` only works without a value.
+(mkdir ignored-attribute-values && cd ignored-attribute-values
+  cat <<EOF > .gitattributes
+* -text working-tree-encoding=UTF-16
+unset -working-tree-encoding
+empty working-tree-encoding=
+set working-tree-encoding
+ident-with-value -working-tree-encoding ident=1
+EOF
+)
