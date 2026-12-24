@@ -1,11 +1,14 @@
-//! A [`RepositoryMonitor`](crate::notify::RepositoryMonitor) watches for changes to a repository
+//! Owned [status snapshots](crate::status::monitor::Snapshot) maintained by repository and submodule notifications.
+//!
+//! Subscribe with [`RepositoryMonitor::worktree_status()`](crate::notify::RepositoryMonitor::worktree_status).
+//! A [`RepositoryMonitor`] watches for changes to a repository
 //! and its worktrees. [`worktree_status()`](crate::notify::RepositoryMonitor::worktree_status)
 //! creates a [`WorktreeStatusHandle`] that caches Git status for one of those worktrees.
 //!
 //! ## Notifications and status snapshots
 //!
 //! The first call to [`refresh()`](crate::status::WorktreeStatusHandle::refresh) computes a
-//! [`Snapshot`](crate::status::monitor::Snapshot) of staged changes, unstaged changes and, by default,
+//! [`Snapshot`] of staged changes, unstaged changes and, by default,
 //! untracked files. Subsequent calls can reuse the previous snapshot and recompute only the parts
 //! that may have changed.
 //!
@@ -150,7 +153,7 @@
 //!
 //! ### On-demand status
 //!
-//! [Subscriptions](crate::status::monitor::Subscriptions) manages checkout opening, status handles and
+//! [Subscriptions] manages checkout opening, status handles and
 //! one-shot retry deadlines for on-demand consumers. For manually managed handles, use the following strategy.
 //!
 //! While the status view is hidden, the event loop can omit the refresh timeout. It waits until

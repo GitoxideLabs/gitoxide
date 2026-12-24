@@ -1,6 +1,7 @@
+//! Filesystem notifications interpreted using repository layout and ignore rules.
 //! Filesystem monitoring for Git repositories and their worktrees.
 //!
-//! A [`RepositoryMonitor`](crate::notify::RepositoryMonitor) watches Git metadata and worktree files
+//! A [`RepositoryMonitor`] watches Git metadata and worktree files
 //! for changes. The operating system reports filesystem events such as file creation, modification
 //! and removal. The monitor groups these events into *notifications*, each identifying a part of
 //! the repository that may have changed.
@@ -22,7 +23,7 @@
 //! [`next_timeout()`](crate::notify::RepositoryMonitor::next_timeout) determines how long an event
 //! loop can wait before the next call to `service()`.
 //!
-//! Each call to `service()` returns an [`Outcome`](crate::notify::Outcome):
+//! Each call to `service()` returns an [`Outcome`]:
 //!
 //! - [`primary`](crate::notify::Outcome::primary) reports when the primary Git directory disappears,
 //!   returns, or changes location. It describes a transition, not the current state.
@@ -60,7 +61,7 @@
 //!
 //! ## Watched paths
 //!
-//! By default, [`WorktreeCoverage::ExcludeIgnoredFiles`](crate::notify::WorktreeCoverage::ExcludeIgnoredFiles)
+//! By default, [`WorktreeCoverage::ExcludeIgnoredFiles`]
 //! skips fully ignored directories that contain no tracked files and filters out events for ignored,
 //! untracked files. A notification for a directory or the entire worktree still requires a check
 //! of the full reported scope against the current repository state. When the backend can update
@@ -116,7 +117,7 @@
 //!
 //! ## Raw filesystem events and shared watches
 //!
-//! [`plumbing::Watcher`](crate::notify::plumbing::Watcher) provides the underlying filesystem events
+//! [`plumbing::Watcher`](gix_notify::Watcher) provides the underlying filesystem events
 //! without interpreting Git layouts, ignore rules or repository dependencies. The caller registers
 //! paths with [`replace()`](crate::notify::plumbing::Watcher::replace) before reading the initial state
 //! and manages subsequent watch updates, bounded event batches, delivery fences and recovery from event loss.
@@ -139,7 +140,7 @@ and outcome processing on a Tokio blocking worker. Between calls, [crate::notify
 waits for events or deadlines without polling. Cancellation and idle drop release resources on the
 blocking pool. [crate::notify::AsyncRepositoryMonitor::shutdown()] waits for cleanup.
 
-The blocking APIs remain available. The raw [`plumbing::asynchronous::Watcher`](crate::notify::plumbing::asynchronous::Watcher)
+The blocking APIs remain available. The raw [`plumbing::asynchronous::Watcher`](gix_notify::asynchronous::Watcher)
 does not require Tokio."
 )]
 #![cfg_attr(
