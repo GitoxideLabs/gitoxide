@@ -65,6 +65,55 @@ fn delete_a_ref_which_is_gone_succeeds() -> TestResult {
 }
 
 #[test]
+fn delete_without_packed_refs_succeeds_after_waiting_for_their_lock() -> TestResult {
+    let (_keep, store) = empty_store()?;
+    let id = hex_to_id("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
+    store
+        .transaction()
+        .prepare(
+            Some(RefEdit::update(
+                "refs/heads/loose".try_into()?,
+                id,
+                PreviousValue::MustNotExist,
+                "",
+            )),
+            Fail::Immediately,
+            Fail::Immediately,
+        )?
+        .commit(committer().to_ref(&mut TimeBuf::default()))?;
+
+    for name in ["refs/heads/does-not-exist", "refs/heads/loose"] {
+        let edit = RefEdit::delete(name.try_into()?, PreviousValue::Any);
+        let lock_path = store.packed_refs_path().with_extension("lock");
+        std::fs::write(&lock_path, b"")?;
+        let edits = std::thread::scope(|scope| {
+            // Another process, like `git`, holds the lock for a moment.
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::fs::remove_file(&lock_path).expect("the lock is still there");
+            });
+            store
+                .transaction()
+                .prepare(
+                    Some(edit),
+                    Fail::Immediately,
+                    Fail::AfterDurationWithBackoff(std::time::Duration::from_secs(20)),
+                )?
+                .commit(committer().to_ref(&mut TimeBuf::default()))
+        })?;
+
+        assert_eq!(edits.len(), 1, "{name}: the edit was applied");
+        assert!(store.try_find(name)?.is_none(), "{name}: the reference is gone");
+        assert!(
+            !store.packed_refs_path().exists(),
+            "{name}: no packed-refs file is created"
+        );
+        assert!(!lock_path.exists(), "{name}: our lock is released");
+    }
+    Ok(())
+}
+
+#[test]
 fn delete_a_ref_which_is_gone_but_must_exist_fails() -> TestResult {
     let (_keep, store) = empty_store()?;
     let res = store.transaction().prepare(

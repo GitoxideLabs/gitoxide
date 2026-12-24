@@ -73,7 +73,7 @@ impl packed::Transaction {
                 edit.name = namespace.clone().into_namespaced_name(edit.name.as_ref());
             }
             if matches!(edit.change, Change::Delete { .. })
-                && buffer.as_ref().is_some_and(|b| b.find(edit.name.as_ref()).is_err())
+                && buffer.as_ref().is_none_or(|b| b.find(edit.name.as_ref()).is_err())
             {
                 continue;
             }
