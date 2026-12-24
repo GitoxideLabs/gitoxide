@@ -739,6 +739,116 @@ fn safe_bare_repository_limits_discovery_before_using_local_configuration() -> T
 }
 
 #[test]
+fn safe_bare_repository_discovery_matches_git_in_strict_mode() -> TestResult {
+    use gix::{bstr::ByteSlice, sec::Trust};
+
+    let Some(fixture) =
+        gix_testtools::scripted_fixture_read_only_with_git_version("make_repository_trust.sh", |version| {
+            version >= (2, 38, 0)
+        })?
+    else {
+        return Ok(());
+    };
+    let read_path = |path: &Path| -> TestResult<Option<std::path::PathBuf>> {
+        let bytes = std::fs::read(path)?;
+        let bytes = bytes.trim_end();
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(gix::path::from_bstr(bytes.as_bstr())?.canonicalize()?))
+    };
+    for (start, git_dir, checkout) in [
+        ("promoted/embedded", "promoted/embedded", Some("promoted")),
+        ("promoted/embedded/deep/nested", "promoted/embedded", Some("promoted")),
+        ("promoted/docs/meta", "promoted/docs/meta", Some("promoted/docs")),
+        ("promoted/local-include", "promoted/local-include", Some("promoted")),
+        ("promoted/no-checkout", "promoted/no-checkout", None),
+        ("bare.git", "bare.git", None),
+    ] {
+        let git_dir = fixture.join(git_dir).canonicalize()?;
+        let checkout = checkout.map(|path| fixture.join(path).canonicalize()).transpose()?;
+        for (policy, overrides, explicit) in [
+            ("unset", &[][..], false),
+            ("wildcard", &["safe.directory=*"], false),
+            ("all", &["safe.bareRepository=all"], false),
+            ("explicit", &["safe.bareRepository=explicit"], true),
+            (
+                "explicit-wildcard",
+                &["safe.bareRepository=explicit", "safe.directory=*"],
+                true,
+            ),
+        ] {
+            let options = || {
+                let mut options = gix::open::Options::isolated().cli_overrides(overrides.iter().copied());
+                options.permissions.config.includes = true;
+                options
+            };
+            let baseline = fixture.join("discovery-baseline").join(policy).join(start);
+            let git_exit = std::fs::read_to_string(baseline.join("exit"))?;
+            let git_error = std::fs::read_to_string(baseline.join("error"))?;
+            let strict = options().bail_if_untrusted(true).discover(fixture.join(start));
+            let repo = if explicit {
+                assert_eq!(git_exit.trim(), "128", "{start} with {policy}: Git refuses discovery");
+                assert!(
+                    git_error.contains("safe.bareRepository"),
+                    "{start} with {policy}: {git_error}"
+                );
+                let err = strict.expect_err("strict discovery rejects an implicitly selected Git directory");
+                assert!(
+                    err.is_permission_denied() && err.to_string().contains("safe.bareRepository"),
+                    "{start} with {policy}: {err}"
+                );
+                options().discover(fixture.join(start))?
+            } else {
+                assert_eq!(git_exit.trim(), "0", "{start} with {policy}: {git_error}");
+                assert_eq!(
+                    read_path(&baseline.join("git-dir"))?.as_deref(),
+                    Some(git_dir.as_path()),
+                    "{start} with {policy}: Git finds the expected metadata directory"
+                );
+                assert_eq!(
+                    read_path(&baseline.join("worktree"))?,
+                    checkout,
+                    "{start} with {policy}: Git finds a checkout only when configured"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(baseline.join("branch"))?.trim_end(),
+                    "main",
+                    "{start} with {policy}: Git reads the fixture's branch"
+                );
+                strict?
+            };
+            assert_eq!(repo.git_dir().canonicalize()?, git_dir, "{start} with {policy}");
+            assert_eq!(
+                repo.git_dir_trust(),
+                if explicit { Trust::Reduced } else { Trust::Full },
+                "{start} with {policy}"
+            );
+            assert_eq!(
+                repo.workdir().map(Path::canonicalize).transpose()?.as_deref(),
+                if explicit { None } else { checkout.as_deref() },
+                "{start} with {policy}: only full trust uses the configured checkout"
+            );
+            assert_eq!(
+                repo.is_bare(),
+                start == "bare.git",
+                "{start} with {policy}: core.bare still describes the repository layout"
+            );
+            let branch = repo.head_name()?.expect("the fixture initializes a symbolic HEAD");
+            assert_eq!(branch.shorten(), "main", "{start} with {policy}: HEAD remains readable");
+            if start == "promoted/local-include" {
+                assert_eq!(
+                    repo.config_snapshot().string("test.includeMarker"),
+                    Some(BString::from("loaded")),
+                    "{policy}: the local include is loaded without controlling protected policy"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn safe_bare_repository_distinguishes_gitfiles_from_direct_discovery() -> TestResult {
     let fixture = gix_testtools::scripted_fixture_read_only("make_worktree_repo.sh")?;
     let options = || {

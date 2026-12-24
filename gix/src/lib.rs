@@ -29,6 +29,7 @@
 //!
 //! With `safe.bareRepository=explicit` in system, global or command configuration, upward discovery
 //! reduces trust for bare repositories even when owned by the current user or listed in `safe.directory`.
+//! Git rejects these discoveries. A reduced-trust `gix` handle still supports inspecting references.
 //! Git directories named `.git` or below `.git/modules` or `.git/worktrees` are exempt. Direct [`open()`]
 //! and selection via `GIT_DIR` are explicit. The default, `all`, leaves ownership checks unchanged.
 //! The `safe.bareRepository` and `safe.directory` policies are resolved without repository configuration or
