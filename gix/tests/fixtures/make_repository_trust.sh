@@ -45,6 +45,8 @@ git config --file explicit.config safe.bareRepository explicit
 git config --file explicit.config safe.directory '*'
 git init -q --bare promoted/.git/modules/nested/sub
 git init -q --bare promoted/.git/worktrees/secondary
+# The outer .git/modules ancestor still exempts a repository below another .git.
+git init -q --bare promoted/.git/modules/sub/.git/archive
 
 # A wildcard approves repositories below this directory.
 git config --file wildcard.config safe.directory "$(git -C promoted --work-tree=. rev-parse --show-toplevel)/*"
@@ -96,3 +98,4 @@ record_discovery promoted/embedded cli-after-include \
 
 # Git resolves relative configuration sources after handling -C.
 GIT_CONFIG_GLOBAL=../../explicit.config record_discovery promoted/embedded relative-global
+record_discovery promoted/.git/modules/sub/.git/archive/objects explicit -c safe.bareRepository=explicit
