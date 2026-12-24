@@ -790,10 +790,10 @@ fn safe_bare_repository_limits_discovery_before_using_local_configuration() -> T
     );
     for invalid in ["safe.bareRepository", "safe.bareRepository=unknown"] {
         let err = options()
-            .cli_overrides([invalid])
+            .cli_overrides([invalid, "safe.bareRepository=all"])
             .discover(&embedded)
-            .expect_err("invalid policy");
-        assert!(err.is_validation(), "{invalid} must not silently allow discovery");
+            .expect_err("a later valid assignment cannot mask an invalid one");
+        assert!(err.is_validation(), "{invalid} must fail validation: {err}");
     }
     for repo in [
         options().open(&embedded)?,

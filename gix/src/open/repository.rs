@@ -640,12 +640,15 @@ impl ThreadSafeRepository {
 }
 
 fn requires_explicit_bare(config: &gix_config::File, git_dir: &Path, current_dir: &Path) -> Result<bool> {
-    let Some(value) = config.string_implicit_filter(Safe::BARE_REPOSITORY, Safe::directory_filter) else {
-        return Ok(false);
-    };
-    let value = value.unwrap_or_default();
-    Safe::BARE_REPOSITORY.validate(value.as_bstr())?;
-    if value == "all" {
+    let mut explicit = false;
+    for value in config
+        .strings_filter(Safe::BARE_REPOSITORY, Safe::directory_filter)
+        .unwrap_or_default()
+    {
+        Safe::BARE_REPOSITORY.validate(value.as_bstr())?;
+        explicit = value == "explicit";
+    }
+    if !explicit {
         return Ok(false);
     }
     // Git exempts .git itself and private directories under .git/{modules,worktrees}.
