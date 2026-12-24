@@ -22,4 +22,18 @@ git init -q root
   git submodule update -q --init --recursive
   git commit -qm 'add outer'
   echo changed >>outer/inner/file
+
+  # A ref-only update should affect ignore rules only when HEAD supplies .gitmodules.
+  if [[ $# != 0 ]]; then
+    git config -f .gitmodules submodule.outer.ignore all
+    git commit -qm 'ignore outer' -- .gitmodules
+    git branch ignore-outer
+    git reset -q --hard HEAD~
+    case "$1" in
+      HEAD) git rm -q .gitmodules ;;
+      index) rm .gitmodules ;;
+      worktree) ;;
+      *) exit 1 ;;
+    esac
+  fi
 )
