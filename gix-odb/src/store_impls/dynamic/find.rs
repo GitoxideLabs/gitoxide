@@ -18,6 +18,12 @@ pub(crate) struct DeltaBaseRecursion<'a> {
     pub original_id: &'a gix_hash::oid,
 }
 
+struct PackedObject {
+    kind: gix_object::Kind,
+    object_hash: gix_hash::Kind,
+    location: gix_pack::data::entry::Location,
+}
+
 impl<'a> DeltaBaseRecursion<'a> {
     pub fn new(id: &'a gix_hash::oid) -> Self {
         Self {
@@ -120,7 +126,7 @@ where
         inflate: &mut gix_zlib::Inflate,
         pack_cache: &mut dyn DecodeEntry,
         snapshot: &mut load_index::Snapshot,
-        recursion: Option<DeltaBaseRecursion<'_>>,
+        recursion: Option<&DeltaBaseRecursion<'_>>,
     ) -> Result<Option<(gix_object::Data<'a>, Option<gix_pack::data::entry::Location>)>> {
         if let Some(r) = recursion {
             if r.depth >= self.max_recursion_depth {
@@ -210,116 +216,42 @@ where
                             let pack = Arc::clone(pack_arc);
                             self.retain_pack(index, pack_index, pack);
                         }
-                        let res = match res {
-                            Ok(r) => Ok((
-                                gix_object::Data {
-                                    kind: r.kind,
-                                    object_hash,
-                                    data: buffer.as_slice(),
-                                },
-                                Some(gix_pack::data::entry::Location {
+                        let object = match res {
+                            Ok(r) => PackedObject {
+                                kind: r.kind,
+                                object_hash,
+                                location: gix_pack::data::entry::Location {
                                     pack_id,
                                     pack_offset,
                                     entry_size: r.compressed_size + header_size,
-                                }),
-                            )),
+                                },
+                            },
                             Err(err) => {
-                                let Some(base_id) = err
-                                    .downcast_any_ref::<gix_pack::data::decode::DeltaBaseUnresolved>()
-                                    .map(|err| err.0)
-                                else {
-                                    return Err(err);
-                                };
-                                // Only with multi-pack indices it's allowed to jump to refer to other packs within this
-                                // multi-pack. Otherwise this would constitute a thin pack which is only allowed in transit.
-                                // However, if we somehow end up with that, we will resolve it safely, even though we could
-                                // avoid handling this case and error instead.
-
-                                // Since this is a special case, we just allocate here to make it work. It's an actual delta-ref object
-                                // which is sent by some servers that points to an object outside of the pack we are looking
-                                // at right now. With the complexities of loading packs, we go into recursion here. Git itself
-                                // doesn't do a cycle check, and we won't either but limit the recursive depth.
-                                // The whole ordeal isn't as efficient as it could be due to memory allocation and
-                                // later mem-copying when trying again.
-                                let mut buf = Vec::new();
-                                let context = || delta_base_lookup_error(&base_id, id);
-                                let obj_kind = self
-                                    .try_find_cached_inner(
-                                        &base_id,
-                                        &mut buf,
-                                        inflate,
-                                        pack_cache,
-                                        snapshot,
-                                        recursion
-                                            .map(DeltaBaseRecursion::inc_depth)
-                                            .or_else(|| DeltaBaseRecursion::new(id).into()),
-                                    )
-                                    .or_raise(context)?
-                                    .ok_or_raise(|| {
-                                        not_found("Could not resolve delta base object: delta base object is missing")
-                                            .with("base_id", base_id.to_string())
-                                            .with("object_id", id.to_string())
-                                    })?
-                                    .0
-                                    .kind;
-                                // A refreshed snapshot may reuse slots; retry through normal pack loading.
-                                if snapshot.store_state_changed_since(marker) {
-                                    continue 'outer;
-                                }
-                                // Base lookup can reorder indices; keep the original pack and delta representation.
-                                idx = match snapshot.indices.iter().position(|index| index.slot_id == slot_id) {
-                                    Some(idx) => idx,
-                                    None => continue 'outer,
-                                };
-                                let Some(handle::index_lookup::Outcome {
-                                    index_file,
-                                    pack: Some(pack),
-                                    ..
-                                }) = snapshot.indices[idx].lookup(id)?
-                                else {
-                                    continue 'outer;
-                                };
-                                let entry = pack.entry(pack_offset)?;
-                                let header_size = entry.header_size();
-                                pack.decode_entry(
-                                    entry,
+                                let Some((resolved_idx, object)) = self.resolve_packed_delta(
+                                    id,
                                     buffer,
-                                    inflate,
-                                    &|id, out| match index_file.pack_offset_by_id(id)? {
-                                        Some(pack_offset) => pack
-                                            .entry(pack_offset)
-                                            .map(gix_pack::data::decode::entry::ResolvedBase::InPack)
-                                            .map(Some),
-                                        None => Ok((id == base_id).then(|| {
-                                            out.resize(buf.len(), 0);
-                                            out.copy_from_slice(buf.as_slice());
-                                            gix_pack::data::decode::entry::ResolvedBase::OutOfPack {
-                                                kind: obj_kind,
-                                                end: out.len(),
-                                            }
-                                        })),
-                                    },
-                                    pack_cache,
-                                )
-                                .map(move |r| {
-                                    (
-                                        gix_object::Data {
-                                            kind: r.kind,
-                                            object_hash: pack.object_hash(),
-                                            data: buffer.as_slice(),
-                                        },
-                                        Some(gix_pack::data::entry::Location {
-                                            pack_id: pack.id,
-                                            pack_offset,
-                                            entry_size: r.compressed_size + header_size,
-                                        }),
-                                    )
-                                })
+                                    (inflate, pack_cache),
+                                    snapshot,
+                                    recursion,
+                                    ((marker, slot_id, pack_offset), err),
+                                )?
+                                else {
+                                    continue 'outer;
+                                };
+                                idx = resolved_idx;
+                                object
                             }
-                        }?;
+                        };
 
                         snapshot.move_to_front(idx);
-                        return Ok(Some(res));
+                        return Ok(Some((
+                            gix_object::Data {
+                                kind: object.kind,
+                                object_hash: object.object_hash,
+                                data: buffer.as_slice(),
+                            },
+                            Some(object.location),
+                        )));
                     }
                 }
             }
@@ -340,6 +272,93 @@ where
                 None => return Ok(None),
             }
         }
+    }
+
+    #[cold]
+    fn resolve_packed_delta(
+        &self,
+        id: &gix_hash::oid,
+        buffer: &mut Vec<u8>,
+        (inflate, pack_cache): (&mut gix_zlib::Inflate, &mut dyn DecodeEntry),
+        snapshot: &mut load_index::Snapshot,
+        recursion: Option<&DeltaBaseRecursion<'_>>,
+        ((marker, slot_id, pack_offset), err): ((super::types::SlotIndexMarker, usize, u64), gix_error::Error),
+    ) -> Result<Option<(usize, PackedObject)>> {
+        let Some(base_id) = err
+            .downcast_any_ref::<gix_pack::data::decode::DeltaBaseUnresolved>()
+            .map(|err| err.0)
+        else {
+            return Err(err);
+        };
+        // Keep the out-of-pack base in a separate buffer while decoding the original delta.
+        let mut base = Vec::new();
+        let base_recursion = recursion
+            .copied()
+            .map_or_else(|| DeltaBaseRecursion::new(id), DeltaBaseRecursion::inc_depth);
+        let kind = self
+            .try_find_cached_inner(
+                &base_id,
+                &mut base,
+                inflate,
+                pack_cache,
+                snapshot,
+                Some(&base_recursion),
+            )
+            .or_raise(|| delta_base_lookup_error(&base_id, id))?
+            .ok_or_raise(|| {
+                not_found("Could not resolve delta base object: delta base object is missing")
+                    .with("base_id", base_id.to_string())
+                    .with("object_id", id.to_string())
+            })?
+            .0
+            .kind;
+        // A refreshed snapshot may reuse slots; retry through normal pack loading.
+        if snapshot.store_state_changed_since(marker) {
+            return Ok(None);
+        }
+        // Base lookup can reorder indices; keep the original pack and delta representation.
+        let Some(idx) = snapshot.indices.iter().position(|index| index.slot_id == slot_id) else {
+            return Ok(None);
+        };
+        let Some(handle::index_lookup::Outcome {
+            index_file,
+            pack: Some(pack),
+            ..
+        }) = snapshot.indices[idx].lookup(id)?
+        else {
+            return Ok(None);
+        };
+        let entry = pack.entry(pack_offset)?;
+        let header_size = entry.header_size();
+        let decoded = pack.decode_entry(
+            entry,
+            buffer,
+            inflate,
+            &|id, out| match index_file.pack_offset_by_id(id)? {
+                Some(pack_offset) => pack
+                    .entry(pack_offset)
+                    .map(gix_pack::data::decode::entry::ResolvedBase::InPack)
+                    .map(Some),
+                None => Ok((id == base_id).then(|| {
+                    out.resize(base.len(), 0);
+                    out.copy_from_slice(base.as_slice());
+                    gix_pack::data::decode::entry::ResolvedBase::OutOfPack { kind, end: out.len() }
+                })),
+            },
+            pack_cache,
+        )?;
+        Ok(Some((
+            idx,
+            PackedObject {
+                kind: decoded.kind,
+                object_hash: pack.object_hash(),
+                location: gix_pack::data::entry::Location {
+                    pack_id: pack.id,
+                    pack_offset,
+                    entry_size: decoded.compressed_size + header_size,
+                },
+            },
+        )))
     }
 
     pub(crate) fn clear_cache(&self) {

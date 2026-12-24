@@ -24,7 +24,7 @@ where
         mut id: &'b gix_hash::oid,
         inflate: &mut gix_zlib::Inflate,
         snapshot: &mut load_index::Snapshot,
-        recursion: Option<DeltaBaseRecursion<'_>>,
+        recursion: Option<&DeltaBaseRecursion<'_>>,
     ) -> Result<Option<Header>> {
         if let Some(r) = recursion {
             if r.depth >= self.max_recursion_depth {
@@ -100,67 +100,23 @@ where
                                 .transpose()
                         });
                         let res = match res {
-                            Ok(header) => Ok(header.into()),
+                            Ok(header) => header.into(),
                             Err(err) => {
-                                let Some(base_id) = err
-                                    .downcast_any_ref::<gix_pack::data::decode::DeltaBaseUnresolved>()
-                                    .map(|err| err.0)
-                                else {
-                                    return Err(err);
-                                };
-                                // Only with multi-pack indices it's allowed to jump to refer to other packs within this
-                                // multi-pack. Otherwise this would constitute a thin pack which is only allowed in transit.
-                                // However, if we somehow end up with that, we will resolve it safely, even though we could
-                                // avoid handling this case and error instead.
-                                let context = || delta_base_lookup_error(&base_id, id);
-                                let hdr = self
-                                    .try_header_inner(
-                                        &base_id,
-                                        inflate,
-                                        snapshot,
-                                        recursion
-                                            .map(DeltaBaseRecursion::inc_depth)
-                                            .or_else(|| DeltaBaseRecursion::new(id).into()),
-                                    )
-                                    .or_raise(context)?
-                                    .ok_or_raise(|| {
-                                        not_found("Could not resolve delta base object: delta base object is missing")
-                                            .with("base_id", base_id.to_string())
-                                            .with("object_id", id.to_string())
-                                    })?;
-                                // A refreshed snapshot may reuse slots; retry through normal pack loading.
-                                if snapshot.store_state_changed_since(marker) {
-                                    continue 'outer;
-                                }
-                                // Base lookup can reorder indices; keep the original pack and delta representation.
-                                idx = match snapshot.indices.iter().position(|index| index.slot_id == slot_id) {
-                                    Some(idx) => idx,
-                                    None => continue 'outer,
-                                };
-                                let Some(handle::index_lookup::Outcome {
-                                    index_file,
-                                    pack: Some(pack),
-                                    ..
-                                }) = snapshot.indices[idx].lookup(id)?
+                                let Some((resolved_idx, header)) = self.resolve_header_delta(
+                                    id,
+                                    inflate,
+                                    snapshot,
+                                    recursion,
+                                    (marker, slot_id, pack_offset),
+                                    err,
+                                )?
                                 else {
                                     continue 'outer;
                                 };
-                                let entry = pack.entry(pack_offset)?;
-                                pack.decode_header(entry, inflate, &|id| match index_file.pack_offset_by_id(id)? {
-                                    Some(pack_offset) => pack
-                                        .entry(pack_offset)
-                                        .map(gix_pack::data::decode::header::ResolvedBase::InPack)
-                                        .map(Some),
-                                    None => Ok((id == base_id).then(|| {
-                                        gix_pack::data::decode::header::ResolvedBase::OutOfPack {
-                                            kind: hdr.kind(),
-                                            num_deltas: hdr.num_deltas(),
-                                        }
-                                    })),
-                                })
-                                .map(Into::into)
+                                idx = resolved_idx;
+                                header
                             }
-                        }?;
+                        };
 
                         snapshot.move_to_front(idx);
                         return Ok(Some(res));
@@ -185,6 +141,66 @@ where
                 None => return Ok(None),
             }
         }
+    }
+
+    #[cold]
+    fn resolve_header_delta(
+        &self,
+        id: &oid,
+        inflate: &mut gix_zlib::Inflate,
+        snapshot: &mut load_index::Snapshot,
+        recursion: Option<&DeltaBaseRecursion<'_>>,
+        (marker, slot_id, pack_offset): (super::types::SlotIndexMarker, usize, u64),
+        err: gix_error::Error,
+    ) -> Result<Option<(usize, Header)>> {
+        let Some(base_id) = err
+            .downcast_any_ref::<gix_pack::data::decode::DeltaBaseUnresolved>()
+            .map(|err| err.0)
+        else {
+            return Err(err);
+        };
+        // Also resolve out-of-pack bases in a standalone thin pack if one made it onto disk.
+        let base_recursion = recursion
+            .copied()
+            .map_or_else(|| DeltaBaseRecursion::new(id), DeltaBaseRecursion::inc_depth);
+        let hdr = self
+            .try_header_inner(&base_id, inflate, snapshot, Some(&base_recursion))
+            .or_raise(|| delta_base_lookup_error(&base_id, id))?
+            .ok_or_raise(|| {
+                not_found("Could not resolve delta base object: delta base object is missing")
+                    .with("base_id", base_id.to_string())
+                    .with("object_id", id.to_string())
+            })?;
+        // A refreshed snapshot may reuse slots; retry through normal pack loading.
+        if snapshot.store_state_changed_since(marker) {
+            return Ok(None);
+        }
+        // Base lookup can reorder indices; keep the original pack and delta representation.
+        let Some(idx) = snapshot.indices.iter().position(|index| index.slot_id == slot_id) else {
+            return Ok(None);
+        };
+        let Some(handle::index_lookup::Outcome {
+            index_file,
+            pack: Some(pack),
+            ..
+        }) = snapshot.indices[idx].lookup(id)?
+        else {
+            return Ok(None);
+        };
+        let entry = pack.entry(pack_offset)?;
+        let header = pack.decode_header(entry, inflate, &|id| match index_file.pack_offset_by_id(id)? {
+            Some(pack_offset) => pack
+                .entry(pack_offset)
+                .map(gix_pack::data::decode::header::ResolvedBase::InPack)
+                .map(Some),
+            None => Ok(
+                (id == base_id).then(|| gix_pack::data::decode::header::ResolvedBase::OutOfPack {
+                    kind: hdr.kind(),
+                    num_deltas: hdr.num_deltas(),
+                }),
+            ),
+        })?;
+        Ok(Some((idx, header.into())))
     }
 }
 
