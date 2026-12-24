@@ -41,6 +41,26 @@ fn delegate_can_refuse_spec_kinds() {
     insta::assert_snapshot!(err, @"delegate.kind(ExcludeReachable) failed");
 }
 
+#[test]
+fn cannot_use_parent_shorthands_after_another_kind() {
+    let mut messages = Vec::new();
+    for invalid_spec in ["a..b^-", "a...b^-2", "a..b^!", "a..b^@", "..^-", "^a^-", "^a^!", "^a^@"] {
+        messages.push(try_parse(invalid_spec).unwrap_err().to_string());
+    }
+    insta::assert_debug_snapshot!(messages, "each spec has one kind, and Git's `rev-parse` rejects all of these as well", @r#"
+    [
+        "cannot set spec kind more than once (was RangeBetween, now RangeBetween)",
+        "cannot set spec kind more than once (was ReachableToMergeBase, now RangeBetween)",
+        "cannot set spec kind more than once (was RangeBetween, now ExcludeReachableFromParents)",
+        "cannot set spec kind more than once (was RangeBetween, now IncludeReachableFromParents)",
+        "cannot set spec kind more than once (was RangeBetween, now RangeBetween)",
+        "cannot set spec kind more than once (was ExcludeReachable, now RangeBetween)",
+        "cannot set spec kind more than once (was ExcludeReachable, now ExcludeReachableFromParents)",
+        "cannot set spec kind more than once (was ExcludeReachable, now IncludeReachableFromParents)",
+    ]
+    "#);
+}
+
 mod include_parents {
     use gix_revision::spec;
 
@@ -258,6 +278,52 @@ mod range {
                 Call::DisambiguatePrefix
             ]
         );
+        assert!(rec.done);
+    }
+
+    #[test]
+    fn minus_ends_the_range_at_the_revision_in_front_of_it() {
+        let rec = parse("r1~2^-");
+        assert_eq!(rec.kind.unwrap(), spec::Kind::RangeBetween);
+        assert_eq!(rec.get_ref(0), "r1");
+        assert_eq!(rec.get_ref(1), "r1");
+        assert_eq!(
+            rec.traversal,
+            [
+                Traversal::NthAncestor(2),
+                Traversal::NthParent(1),
+                Traversal::NthAncestor(2)
+            ],
+            "the range ends at `r1~2`, not at `r1`"
+        );
+        assert_eq!(
+            rec.order,
+            [
+                Call::FindRef,
+                Call::Traverse,
+                Call::Traverse,
+                Call::Kind,
+                Call::FindRef,
+                Call::Traverse
+            ]
+        );
+        assert!(rec.done);
+
+        let rec = parse("r1@{1}^-");
+        assert_eq!(
+            rec.current_branch_reflog_entry,
+            [Some("1".to_string()), Some("1".to_string())],
+            "selectors apply to both ends"
+        );
+        assert!(rec.done);
+
+        let rec = parse("@{-1}^-2");
+        assert_eq!(
+            rec.nth_checked_out_branch,
+            [Some(1), Some(1)],
+            "the revision doesn't need a name"
+        );
+        assert_eq!(rec.traversal, [Traversal::NthParent(2)]);
         assert!(rec.done);
     }
 

@@ -16,16 +16,11 @@ use gix_error::{Error, ErrorExt, Result, ResultExt, bail, message, validation};
 /// Errors with input context include the offending or unconsumed `input` bytes as
 /// [metadata](gix_error::Error::metadata()).
 pub fn parse(mut input: &BStr, delegate: &mut impl Delegate) -> Result {
-    use delegate::{Kind, Revision};
+    use delegate::Revision;
     let mut delegate = InterceptRev::new(delegate);
-    let mut prev_kind = None;
     if let Some(b'^') = input.first() {
         input = next(input).1;
-        let kind = spec::Kind::ExcludeReachable;
-        delegate
-            .kind(kind)
-            .or_raise(|| message!("delegate.kind({kind:?}) failed").validation())?;
-        prev_kind = kind.into();
+        set_kind(&mut delegate, spec::Kind::ExcludeReachable)?;
     }
 
     let mut found_revision;
@@ -41,17 +36,12 @@ pub fn parse(mut input: &BStr, delegate: &mut impl Delegate) -> Result {
         };
     }
     if let Some((rest, kind)) = try_range(input) {
-        if let Some(prev_kind) = prev_kind {
-            bail!("cannot set spec kind more than once (was {prev_kind:?}, now {kind:?})".validation());
-        }
         if !found_revision {
             delegate
                 .find_ref("HEAD".into())
                 .or_raise(|| validation("delegate did not find the HEAD reference"))?;
         }
-        delegate
-            .kind(kind)
-            .or_raise(|| message!("delegate.kind({kind:?}) failed").validation())?;
+        set_kind(&mut delegate, kind)?;
         (input, found_revision) = {
             let remainder = revision(rest.as_bstr(), &mut delegate)?;
             (remainder, remainder != rest)
@@ -73,45 +63,17 @@ pub fn parse(mut input: &BStr, delegate: &mut impl Delegate) -> Result {
 }
 
 mod intercept {
-    use crate::spec::parse::{Delegate, delegate};
-    use bstr::{BStr, BString};
+    use crate::spec::{
+        self,
+        parse::{Delegate, delegate},
+    };
+    use bstr::BStr;
 
     use gix_error::Result;
 
-    #[derive(PartialEq, Eq, Debug, Hash, Ord, PartialOrd, Clone)]
-    pub(crate) enum PrefixHintOwned {
-        MustBeCommit,
-        DescribeAnchor { ref_name: BString, generation: usize },
-    }
-
-    impl PrefixHintOwned {
-        pub fn to_ref(&self) -> delegate::PrefixHint<'_> {
-            match self {
-                PrefixHintOwned::MustBeCommit => delegate::PrefixHint::MustBeCommit,
-                PrefixHintOwned::DescribeAnchor { ref_name, generation } => delegate::PrefixHint::DescribeAnchor {
-                    ref_name: ref_name.as_ref(),
-                    generation: *generation,
-                },
-            }
-        }
-    }
-
-    impl<'a> From<delegate::PrefixHint<'a>> for PrefixHintOwned {
-        fn from(v: delegate::PrefixHint<'a>) -> Self {
-            match v {
-                delegate::PrefixHint::MustBeCommit => PrefixHintOwned::MustBeCommit,
-                delegate::PrefixHint::DescribeAnchor { generation, ref_name } => PrefixHintOwned::DescribeAnchor {
-                    ref_name: ref_name.to_owned(),
-                    generation,
-                },
-            }
-        }
-    }
-
     pub(crate) struct InterceptRev<'a, T> {
         pub inner: &'a mut T,
-        pub last_ref: Option<BString>, // TODO: smallvec to save the unnecessary allocation? Can't keep ref due to lifetime constraints in traits
-        pub last_prefix: Option<(gix_hash::Prefix, Option<PrefixHintOwned>)>,
+        pub kind: Option<spec::Kind>,
         pub done: bool,
     }
 
@@ -122,8 +84,7 @@ mod intercept {
         pub fn new(delegate: &'a mut T) -> Self {
             InterceptRev {
                 inner: delegate,
-                last_ref: None,
-                last_prefix: None,
+                kind: None,
                 done: false,
             }
         }
@@ -144,7 +105,6 @@ mod intercept {
         T: Delegate,
     {
         fn find_ref(&mut self, name: &BStr) -> Result<()> {
-            self.last_ref = name.to_owned().into();
             self.inner.find_ref(name)
         }
 
@@ -153,7 +113,6 @@ mod intercept {
             prefix: gix_hash::Prefix,
             hint: Option<delegate::PrefixHint<'_>>,
         ) -> Result<()> {
-            self.last_prefix = Some((prefix, hint.map(Into::into)));
             self.inner.disambiguate_prefix(prefix, hint)
         }
 
@@ -195,7 +154,8 @@ mod intercept {
     where
         T: Delegate,
     {
-        fn kind(&mut self, kind: crate::spec::Kind) -> Result<()> {
+        fn kind(&mut self, kind: spec::Kind) -> Result<()> {
+            self.kind = Some(kind);
             self.inner.kind(kind)
         }
     }
@@ -221,6 +181,17 @@ impl ResultExt2 for Result {
             }
         }
     }
+}
+
+/// Tell `delegate` about `kind`, or fail if the kind of the spec is already known, as in `a..b^!`.
+fn set_kind(delegate: &mut InterceptRev<'_, impl Delegate>, kind: spec::Kind) -> Result {
+    use delegate::Kind;
+    if let Some(prev_kind) = delegate.kind {
+        bail!("cannot set spec kind more than once (was {prev_kind:?}, now {kind:?})".validation());
+    }
+    delegate
+        .kind(kind)
+        .or_raise(|| message!("delegate.kind({kind:?}) failed").validation())
 }
 
 fn try_set_prefix(
@@ -365,6 +336,7 @@ where
     fn consume_all(res: Result, err: impl FnOnce() -> String) -> Result<&'static BStr> {
         res.map(|_| "".into()).or_raise(|| validation(err()))
     }
+    let start = input;
     match input.as_bytes() {
         [b':'] => {
             bail!(validation(
@@ -586,14 +558,15 @@ where
         }
     };
 
-    navigate(input, delegate)
+    navigate(start, input, delegate)
 }
 
-fn navigate<'a, T>(input: &'a BStr, delegate: &mut InterceptRev<'_, T>) -> Result<&'a BStr>
+/// Navigate along `input`, the end of `revision` that follows its anchor.
+fn navigate<'a, T>(revision: &'a BStr, input: &'a BStr, delegate: &mut InterceptRev<'_, T>) -> Result<&'a BStr>
 where
     T: Delegate,
 {
-    use delegate::{Kind, Navigate, Revision};
+    use delegate::Navigate;
     let mut cursor = 0;
     let done_msg = "navigation succeeded, but no revision was produced as intermediate step";
     while let Some(b) = input.get(cursor) {
@@ -632,28 +605,10 @@ where
                             validation("delegate.traverse({traversal:?}) failed")
                                 .with_input(past_sep.unwrap_or_default())
                         })?;
-                        let kind = spec::Kind::RangeBetween;
-                        delegate.kind(kind).or_raise(|| {
-                            validation(format!("delegate.kind({kind:?}) failed"))
-                                .with_input(past_sep.unwrap_or_default())
-                        })?;
-                        if let Some((prefix, hint)) = delegate.last_prefix.take() {
-                            match &hint {
-                                Some(hint) => delegate.disambiguate_prefix(prefix, hint.to_ref().into()),
-                                None => delegate.disambiguate_prefix(prefix, None),
-                            }
-                            .or_raise(|| {
-                                validation(format!("delegate.disambiguate_prefix({hint:?}) failed"))
-                                    .with_input(past_sep.unwrap_or_default())
-                            })?;
-                        } else if let Some(name) = delegate.last_ref.take() {
-                            delegate.find_ref(name.as_bstr()).or_raise(|| {
-                                validation(format!("delegate.find_ref({name}) failed"))
-                                    .with_input(past_sep.unwrap_or_default())
-                            })?;
-                        } else {
-                            bail!(validation("unconsumed input").with_input(&input[cursor..]));
-                        }
+                        set_kind(delegate, spec::Kind::RangeBetween)?;
+                        // The parent starts the range. Resolve everything in front of `^-` again to end it there.
+                        let end = &revision[..revision.len() - input.len() + cursor - 1];
+                        self::revision(end.as_bstr(), delegate)?;
                         cursor += consumed;
                         let rest = input[cursor..].as_bstr();
                         delegate.done().or_raise(|| validation(done_msg).with_input(rest))?;
@@ -695,18 +650,12 @@ where
                     })?;
                 } else if past_sep.and_then(<[_]>::first) == Some(&b'!') {
                     let rest = input[cursor + 1..].as_bstr();
-                    let kind = spec::Kind::ExcludeReachableFromParents;
-                    delegate
-                        .kind(kind)
-                        .or_raise(|| validation(format!("delegate.kind({kind:?}) failed")).with_input(rest))?;
+                    set_kind(delegate, spec::Kind::ExcludeReachableFromParents)?;
                     delegate.done().or_raise(|| validation(done_msg).with_input(rest))?;
                     return Ok(rest);
                 } else if past_sep.and_then(<[_]>::first) == Some(&b'@') {
                     let rest = input[cursor + 1..].as_bstr();
-                    let kind = spec::Kind::IncludeReachableFromParents;
-                    delegate
-                        .kind(kind)
-                        .or_raise(|| validation(format!("delegate.kind({kind:?}) failed")).with_input(rest))?;
+                    set_kind(delegate, spec::Kind::IncludeReachableFromParents)?;
                     delegate.done().or_raise(|| validation(done_msg).with_input(rest))?;
                     return Ok(rest);
                 } else {
