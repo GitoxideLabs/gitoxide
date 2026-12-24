@@ -58,9 +58,7 @@ impl file::Store {
     }
 
     pub(crate) fn packed_refs_lock_path(&self) -> PathBuf {
-        let mut p = self.packed_refs_path();
-        p.set_extension("lock");
-        p
+        gix_lock::acquire::lock_path(&self.packed_refs_path())
     }
 }
 

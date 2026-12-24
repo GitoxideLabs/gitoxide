@@ -46,7 +46,7 @@ impl packed::Transaction {
 
 /// Lifecycle
 impl packed::Transaction {
-    /// Prepare the transaction by checking all edits for applicability.
+    /// Prepare the transaction by checking `edits` for applicability.
     /// Use `objects` to access objects for the purpose of peeling them - this is only used if packed-refs are involved.
     /// Object lookup failures include [metadata](gix_error::Error::metadata()) `object_id` (hex text) and `reference`
     /// (name bytes).
@@ -54,7 +54,6 @@ impl packed::Transaction {
     pub fn prepare(mut self, edits: &mut dyn Iterator<Item = RefEdit>, objects: &dyn gix_object::Find) -> Result<Self> {
         assert!(self.edits.is_none(), "BUG: cannot call prepare(…) more than once");
         let buffer = &self.buffer;
-        // Remove all edits which are deletions that aren't here in the first place
         let mut prepared_edits = Vec::new();
         for mut edit in edits {
             use gix_object::bstr::ByteSlice;
@@ -73,7 +72,7 @@ impl packed::Transaction {
                 edit.name = namespace.clone().into_namespaced_name(edit.name.as_ref());
             }
             if matches!(edit.change, Change::Delete { .. })
-                && buffer.as_ref().is_some_and(|b| b.find(edit.name.as_ref()).is_err())
+                && buffer.as_ref().is_none_or(|b| b.find(edit.name.as_ref()).is_err())
             {
                 continue;
             }
@@ -290,4 +289,39 @@ pub(crate) fn buffer_into_transaction(
         precompose_unicode,
         namespace,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use gix_lock::acquire::Fail;
+
+    use crate::{
+        file,
+        transaction::{PreviousValue, RefEdit},
+    };
+
+    #[test]
+    fn deletion_without_packed_refs_succeeds_after_lock_acquisition() -> gix_error::TestResult {
+        let dir = gix_testtools::tempfile::tempdir()?;
+        let store = file::Store::at(dir.path().to_owned(), gix_hash::Kind::Sha1);
+        let mut edits = std::iter::once(RefEdit::delete("refs/heads/topic".try_into()?, PreviousValue::Any));
+
+        let transaction = store
+            .packed_transaction(Fail::Immediately)?
+            .prepare(&mut edits, &gix_object::find::Never)?;
+        assert!(
+            store.packed_refs_lock_path().is_file(),
+            "the transaction keeps the lock after preparing the deletion"
+        );
+        transaction.commit()?;
+        assert!(
+            !store.packed_refs_path().try_exists()?,
+            "the deletion leaves packed-refs absent"
+        );
+        assert!(
+            !store.packed_refs_lock_path().try_exists()?,
+            "the transaction releases the lock"
+        );
+        Ok(())
+    }
 }
