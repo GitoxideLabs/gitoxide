@@ -649,8 +649,16 @@ fn requires_explicit_bare(config: &gix_config::File, git_dir: &Path, current_dir
         return Ok(false);
     }
     // Git exempts .git itself and private directories under .git/{modules,worktrees}.
-    let path = gix_path::realpath_opts(git_dir, current_dir, gix_path::realpath::MAX_SYMLINKS)?;
-    Ok(gix_discover::path::repository_kind(&path).is_none())
+    let path = gix_path::realpath_opts(
+        &current_dir.join(git_dir),
+        current_dir,
+        gix_path::realpath::MAX_SYMLINKS,
+    )?;
+    Ok(!path.ends_with(gix_discover::DOT_GIT_DIR)
+        && !path
+            .ancestors()
+            .skip(1)
+            .any(|ancestor| ancestor.ends_with(".git/modules") || ancestor.ends_with(".git/worktrees")))
 }
 
 /// Apply the current repository `trust` to the resolved config's file metadata and repository-local sections.

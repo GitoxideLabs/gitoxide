@@ -821,6 +821,48 @@ fn safe_bare_repository_limits_discovery_before_using_local_configuration() -> T
 }
 
 #[test]
+#[cfg(unix)]
+fn safe_bare_repository_honors_an_outer_admin_ancestor_from_absolute_and_relative_paths() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = gix_testtools::scripted_fixture_read_only("make_repository_trust.sh")?;
+    let name = "promoted/.git/modules/sub/.git/archive";
+    let status = std::fs::read_to_string(
+        fixture
+            .join("discovery-baseline/explicit")
+            .join(name)
+            .join("objects/exit"),
+    )?;
+    assert_eq!(
+        status.trim(),
+        "0",
+        "Git allows discovery beneath the outer .git/modules"
+    );
+    let git_dir = fixture.join(name);
+    let options = || {
+        crate::restricted()
+            .cli_overrides(["safe.bareRepository=explicit"])
+            .bail_if_untrusted(true)
+    };
+    let direct = options().discover(&git_dir);
+    let _cwd = gix_testtools::set_current_dir(&git_dir)?;
+    let from_child = options().discover("objects");
+    assert!(
+        direct.is_ok() && from_child.is_ok(),
+        "both searches find the exempt repository: {direct:?}, {from_child:?}"
+    );
+    for repo in [direct?, from_child?] {
+        assert_eq!(
+            repo.current_dir().join(repo.git_dir()).canonicalize()?,
+            git_dir.canonicalize()?,
+            "both spellings designate the same Git directory"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn safe_bare_repository_discovery_matches_git_in_strict_mode() -> TestResult {
     use gix::{bstr::ByteSlice, sec::Trust};
 
