@@ -83,25 +83,36 @@ fn attribute_values_without_effect_are_ignored() -> TestResult {
         can_delay: gix_filter::driver::apply::Delay::Forbid,
         unknown_encoding: to_worktree::UnknownEncoding::Fail,
     };
-    let input = b"$Id$ $Id: x $\n".as_slice();
+    let baseline = gix_testtools::scripted_fixture_read_only("pipeline_repos.sh")?.join("ignored-attribute-values");
+    let input = std::fs::read(baseline.join("input"))?;
+    let input = input.as_slice();
     for path in ["unset", "empty", "ident-with-value"] {
         let mut actual = Vec::new();
         pipe.convert_to_git(input, Path::new(path), &mut attributes, &mut |_| Ok(None))?
             .read_to_end(&mut actual)?;
-        assert_eq!(actual.as_bstr(), input.as_bstr(), "{path}: no filter applies");
+        assert_eq!(
+            actual.as_bstr(),
+            std::fs::read(baseline.join(format!("{path}.clean")))?.as_bstr(),
+            "{path}: Git stores the same"
+        );
         actual.clear();
         pipe.convert_to_worktree(input, path.into(), &mut attributes, options)?
             .read_to_end(&mut actual)?;
         assert_eq!(
             actual.as_bstr(),
-            input.as_bstr(),
-            "{path}: no filter applies during checkout"
+            std::fs::read(baseline.join(format!("{path}.smudge")))?.as_bstr(),
+            "{path}: Git checks out the same"
         );
     }
+    assert_eq!(
+        std::fs::read_to_string(baseline.join("set.exit-code"))?.trim(),
+        "128",
+        "Git fails if the attribute has no value"
+    );
     let err = pipe
         .convert_to_worktree(input, "set".into(), &mut attributes, options)
         .map(|_| ())
-        .expect_err("Git also fails if the attribute has no value");
+        .expect_err("an attribute without a value isn't an encoding");
     assert!(err.is_validation(), "the attribute is invalid");
     Ok(())
 }
