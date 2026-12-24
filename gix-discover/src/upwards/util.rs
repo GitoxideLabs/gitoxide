@@ -2,7 +2,13 @@ use std::path::{Path, PathBuf};
 
 use crate::DOT_GIT_DIR;
 
-pub(crate) fn shorten_path_with_cwd(cursor: PathBuf, cwd: &Path) -> PathBuf {
+pub(crate) fn same_location(a: &Path, b: &Path, cwd: &Path) -> bool {
+    cwd.join(a)
+        .canonicalize()
+        .is_ok_and(|a| cwd.join(b).canonicalize().is_ok_and(|b| a == b))
+}
+
+pub(crate) fn shorten_path_with_cwd(cursor: &Path, cwd: &Path) -> Option<PathBuf> {
     fn comp_len(c: std::path::Component<'_>) -> usize {
         use std::path::Component::*;
         match c {
@@ -16,18 +22,15 @@ pub(crate) fn shorten_path_with_cwd(cursor: PathBuf, cwd: &Path) -> PathBuf {
 
     debug_assert_eq!(cursor.file_name().and_then(std::ffi::OsStr::to_str), Some(DOT_GIT_DIR));
     let parent = cursor.parent().expect(".git appended");
-    cwd.strip_prefix(parent)
-        .ok()
-        .and_then(|path_relative_to_cwd| {
-            let relative_path_components = path_relative_to_cwd.components().count();
-            let current_component_len = cursor.components().map(comp_len).sum::<usize>();
-            (relative_path_components * "..".len() < current_component_len).then(|| {
-                std::iter::repeat_n("..", relative_path_components)
-                    .chain(Some(DOT_GIT_DIR))
-                    .collect()
-            })
+    cwd.strip_prefix(parent).ok().and_then(|path_relative_to_cwd| {
+        let relative_path_components = path_relative_to_cwd.components().count();
+        let current_component_len = cursor.components().map(comp_len).sum::<usize>();
+        (relative_path_components * "..".len() < current_component_len).then(|| {
+            std::iter::repeat_n("..", relative_path_components)
+                .chain(Some(DOT_GIT_DIR))
+                .collect()
         })
-        .unwrap_or(cursor)
+    })
 }
 
 /// Find the number of components parenting the `search_dir` before the first directory in `ceiling_dirs`.
@@ -100,7 +103,7 @@ mod tests {
             ("relative path is not shorter", "a/.git", "a/b/c/d", "a/.git"),
         ] {
             assert_eq!(
-                shorten_path_with_cwd(PathBuf::from(cursor), Path::new(cwd)),
+                shorten_path_with_cwd(Path::new(cursor), Path::new(cwd)).unwrap_or_else(|| PathBuf::from(cursor)),
                 PathBuf::from(expected),
                 "{case_name}"
             );

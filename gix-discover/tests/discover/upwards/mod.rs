@@ -461,6 +461,26 @@ fn relative_symlinks_use_the_configured_current_dir() -> TestResult {
 }
 
 #[test]
+#[cfg(unix)]
+fn shortening_from_a_symlinked_current_dir_preserves_the_checkout() -> TestResult {
+    let root = gix_testtools::scripted_fixture_read_only("make_symlinked_nested_repo.sh")?;
+    let cwd = root.join("lexical-parent/link");
+    let (path, _) = gix_discover::upwards_opts(
+        ".".as_ref(),
+        gix_discover::upwards::Options {
+            current_dir: Some(&cwd),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(
+        path.as_ref(),
+        root.canonicalize()?,
+        "retain the checked checkout when ../../.git would reach a different directory"
+    );
+    Ok(())
+}
+
+#[test]
 fn from_dir_with_dot_dot() -> TestResult {
     let outer = gix_testtools::scripted_fixture_read_only("make_nested_repos.sh")?;
     let inner = outer.join("inner");

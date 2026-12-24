@@ -21,7 +21,7 @@ pub(crate) mod function {
     use crate::{
         DOT_GIT_DIR,
         is::{git_with_cwd as is_git_with_cwd, git_with_metadata as is_git_with_metadata},
-        upwards::util::{find_ceiling_height, shorten_path_with_cwd},
+        upwards::util::{find_ceiling_height, same_location, shorten_path_with_cwd},
     };
 
     /// Resolve `directory` before lexical normalization so a symlink followed by `..` ascends from its target.
@@ -164,13 +164,11 @@ pub(crate) mod function {
             } else {
                 (logical.as_path(), self.current.as_path())
             };
-            let logical_resolved = gix_path::realpath_opts(logical_dir, cwd, gix_path::realpath::MAX_SYMLINKS).ok();
-            let same_candidate = logical_resolved.as_deref() == Some(current_dir)
-                || logical_resolved.is_some_and(|logical_resolved| {
-                    gix_path::realpath_opts(current_dir, cwd, gix_path::realpath::MAX_SYMLINKS)
-                        .is_ok_and(|physical| logical_resolved == physical)
-                });
-            if same_candidate { logical } else { self.current }
+            if same_location(logical_dir, current_dir, cwd) {
+                logical
+            } else {
+                self.current
+            }
         }
 
         /// Probe `current/.git`, then `current` as a possible bare repository unless `dot_git_only` is set.
@@ -397,10 +395,17 @@ pub(crate) mod function {
                     }
                     Ok(trust) => {
                         let cursor = search.into_candidate(cwd.as_ref(), appended_dot_git);
-                        // Prefer a shorter `../…/.git` spelling when the repository is a lexical ancestor of `cwd`;
-                        // otherwise retain the discovered spelling.
+                        // Shortening must preserve the checked checkout even when `cwd` contains symlinks.
                         let path = if directory.is_relative() && cursor.is_absolute() && cursor.ends_with(DOT_GIT_DIR) {
-                            shorten_path_with_cwd(cursor, cwd.as_ref())
+                            shorten_path_with_cwd(&cursor, cwd.as_ref())
+                                .filter(|shorter| {
+                                    same_location(
+                                        shorter.parent().expect("a .git entry has a parent"),
+                                        cursor.parent().expect("a .git entry has a parent"),
+                                        cwd.as_ref(),
+                                    )
+                                })
+                                .unwrap_or(cursor)
                         } else {
                             cursor
                         };
