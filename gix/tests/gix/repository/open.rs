@@ -868,20 +868,75 @@ fn safe_bare_repository_distinguishes_gitfiles_from_direct_discovery() -> TestRe
 }
 
 #[test]
+fn safe_bare_repository_honors_command_line_includes_in_order() -> TestResult {
+    let Some(fixture) =
+        gix_testtools::scripted_fixture_read_only_with_git_version("make_repository_trust.sh", |version| {
+            version >= (2, 38, 0)
+        })?
+    else {
+        return Ok(());
+    };
+    let start = "promoted/embedded";
+    let include = format!("include.path={}", fixture.join("explicit.config").display());
+    let options = |overrides, includes| {
+        let mut options = gix::open::Options::isolated()
+            .bail_if_untrusted(true)
+            .cli_overrides(overrides);
+        options.permissions.config.includes = includes;
+        options
+    };
+    let overrides = ["safe.bareRepository=all", include.as_str()];
+    let baseline = fixture.join("discovery-baseline");
+    let git_exit = |policy: &str| std::fs::read_to_string(baseline.join(policy).join(start).join("exit"));
+    assert_eq!(git_exit("cli-include")?.trim(), "128", "Git reads the included policy");
+    let err = options(overrides.to_vec(), true)
+        .discover(fixture.join(start))
+        .expect_err("the included policy denies implicit discovery");
+    assert!(
+        err.is_permission_denied() && err.to_string().contains("safe.bareRepository"),
+        "{err}"
+    );
+
+    assert_eq!(
+        git_exit("cli-after-include")?.trim(),
+        "0",
+        "Git applies the final assignment"
+    );
+    let repo =
+        options([overrides.as_slice(), &["safe.bareRepository=all"]].concat(), true).discover(fixture.join(start))?;
+    assert_eq!(repo.git_dir_trust(), gix::sec::Trust::Full, "the final assignment wins");
+    assert_eq!(
+        repo.config_snapshot().string("safe.directory"),
+        Some("*".into()),
+        "normal config loads the include too"
+    );
+    options(overrides.to_vec(), false).discover(fixture.join(start))?;
+    Ok(())
+}
+
+#[test]
 fn repository_dependent_includes_do_not_change_safety_policy() -> TestResult {
     use gix::sec::Trust;
 
     let fixture = gix_testtools::scripted_fixture_read_only("make_repository_trust.sh")?;
     let git_dir = fixture.join("promoted/embedded");
-    let options = || {
-        let mut options = crate::restricted().system_config_path(fixture.join("conditional.config"));
-        options.permissions.config.system = true;
+    let conditional = fixture.join("conditional.config");
+    let options = |from_cli| {
+        let mut options = crate::restricted();
+        if from_cli {
+            options = options.cli_overrides([format!("include.path={}", conditional.display())]);
+        } else {
+            options = options.system_config_path(&conditional);
+            options.permissions.config.system = true;
+        }
         options.permissions.config.includes = true;
         options
     };
     for repo in [
-        options().discover(&git_dir)?,
-        options().with_trust(Trust::Reduced).open(&git_dir)?,
+        options(false).discover(&git_dir)?,
+        options(true).discover(&git_dir)?,
+        options(false).with_trust(Trust::Reduced).open(&git_dir)?,
+        options(true).with_trust(Trust::Reduced).open(&git_dir)?,
     ] {
         assert_eq!(
             repo.git_dir_trust(),

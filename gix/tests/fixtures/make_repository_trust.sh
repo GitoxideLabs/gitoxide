@@ -88,3 +88,8 @@ for start in promoted/embedded promoted/embedded/deep/nested promoted/docs/meta 
   record_discovery "$start" explicit -c safe.bareRepository=explicit
   record_discovery "$start" explicit-wildcard -c safe.bareRepository=explicit -c safe.directory='*'
 done
+
+# Command-line includes take effect where they appear among the assignments.
+record_discovery promoted/embedded cli-include -c safe.bareRepository=all -c include.path="$PWD/explicit.config"
+record_discovery promoted/embedded cli-after-include \
+  -c safe.bareRepository=all -c include.path="$PWD/explicit.config" -c safe.bareRepository=all

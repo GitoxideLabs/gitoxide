@@ -22,6 +22,9 @@ pub struct Options<'a> {
     /// Allow missing parent directories when resolving the Git directory for `gitdir` and `gitdir/i` conditions.
     /// Defaults to false. Enable this when loading configuration for a repository that has not been created yet.
     pub allow_missing_git_dir_parents: bool,
+    /// When set, a `hasconfig` condition considers a value only if the filter accepts the source of the
+    /// include directive and the source of that value, in that order.
+    pub hasconfig_source_filter: Option<fn(crate::Source, crate::Source) -> bool>,
     /// Used during path interpolation, both for include paths before trying to read the file, and for
     /// paths used in conditional `gitdir` includes.
     pub interpolate: interpolate::Context<'a>,
@@ -39,6 +42,7 @@ impl<'a> Options<'a> {
             err_on_interpolation_failure: false,
             err_on_missing_config_path: false,
             allow_missing_git_dir_parents: false,
+            hasconfig_source_filter: None,
             interpolate: Default::default(),
             conditional: Default::default(),
         }
@@ -54,6 +58,7 @@ impl<'a> Options<'a> {
             err_on_interpolation_failure: false,
             err_on_missing_config_path: true,
             allow_missing_git_dir_parents: false,
+            hasconfig_source_filter: None,
             interpolate,
             conditional,
         }
@@ -79,6 +84,7 @@ impl<'a> Options<'a> {
             err_on_interpolation_failure: false,
             err_on_missing_config_path: true,
             allow_missing_git_dir_parents: false,
+            hasconfig_source_filter: None,
             interpolate: interpolate::Context {
                 git_install_dir: None,
                 home_dir,
