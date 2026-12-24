@@ -821,6 +821,51 @@ fn safe_bare_repository_limits_discovery_before_using_local_configuration() -> T
 }
 
 #[test]
+fn strict_safe_bare_repository_rejects_a_candidate_before_loading_local_config() -> TestResult {
+    let Some(fixture) =
+        gix_testtools::scripted_fixture_read_only_with_git_version("make_repository_trust.sh", |version| {
+            version >= (2, 38, 0)
+        })?
+    else {
+        return Ok(());
+    };
+    let git_dir = fixture.join("malformed.git");
+    let baseline = fixture.join("discovery-baseline/explicit/malformed.git");
+    assert_eq!(
+        std::fs::read_to_string(baseline.join("exit"))?.trim(),
+        "128",
+        "Git rejects discovery"
+    );
+    let git_error = std::fs::read_to_string(baseline.join("error"))?;
+    assert!(
+        git_error.contains("safe.bareRepository"),
+        "Git reports the protected policy: {git_error}"
+    );
+
+    let options = || {
+        crate::restricted()
+            .cli_overrides(["safe.bareRepository=explicit"])
+            .strict_config(true)
+    };
+    let err = options()
+        .bail_if_untrusted(true)
+        .discover(&git_dir)
+        .expect_err("strict discovery stops at the protected policy");
+    assert!(
+        err.is_permission_denied() && err.to_string().contains("safe.bareRepository"),
+        "{err}"
+    );
+    let err = options()
+        .discover(&git_dir)
+        .expect_err("inspection still parses the local config");
+    assert!(
+        err.to_string().contains("Repository configuration could not be loaded"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
 #[cfg(unix)]
 fn safe_bare_repository_honors_an_outer_admin_ancestor_from_absolute_and_relative_paths() -> TestResult {
     if gix_testtools::run_in_isolated_process()? {

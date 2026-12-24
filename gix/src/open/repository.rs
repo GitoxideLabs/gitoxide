@@ -246,6 +246,31 @@ impl ThreadSafeRepository {
             .permission_denied_error());
         }
 
+        let current_dir = options
+            .current_dir
+            .as_deref()
+            .expect("BUG: current_dir must be set by caller");
+        let load_protected_config = |options: &Options| {
+            crate::config(None, options).or_raise(|| message("Protected configuration could not be loaded"))
+        };
+        let mut protected_config = (discovered_directly && matches!(git_dir_trust, RepositoryTrust::Precomputed(_)))
+            .then(|| load_protected_config(&options))
+            .transpose()?;
+        let disallowed_bare = match &protected_config {
+            Some(config) => implicit_bare_disallowed(config, &git_dir, current_dir)?,
+            None => false,
+        };
+        if disallowed_bare {
+            if bail_if_untrusted {
+                return Err(message!(
+                    "Cannot use bare repository '{}' with safe.bareRepository=explicit",
+                    current_dir.join(&git_dir).display()
+                )
+                .permission_denied_error());
+            }
+            git_dir_trust = RepositoryTrust::Precomputed(Trust::Reduced);
+        }
+
         let mut common_dir = match known_common_dir {
             Some(common_dir) => Some(common_dir),
             None => gix_discover::path::from_plain_file(git_dir.join("commondir").as_ref())
@@ -254,17 +279,7 @@ impl ThreadSafeRepository {
                 .map(|cd| git_dir.join(cd)),
         };
         if git_dir.is_absolute() {
-            common_dir = common_dir
-                .map(|path| {
-                    absolute_path(
-                        &path,
-                        options
-                            .current_dir
-                            .as_deref()
-                            .expect("BUG: current_dir must be set by caller"),
-                    )
-                })
-                .transpose()?;
+            common_dir = common_dir.map(|path| absolute_path(&path, current_dir)).transpose()?;
         }
         let mut filter_config_section = filter_config_section.unwrap_or(config::section::is_trusted);
         let repo_config = config::cache::StageOne::new(
@@ -353,15 +368,16 @@ impl ThreadSafeRepository {
             )
             .or_raise(|| message("Repository configuration could not be loaded"))?;
         // Protected policy has no repository context. Without protected conditional includes, both loads agree.
-        let protected_config = (config.includes
+        if protected_config.is_none()
+            && config.includes
             && matches!(git_dir_trust, RepositoryTrust::Precomputed(_))
             && resolved
                 .file
                 .sections_by_name_and_filter("includeIf", Safe::directory_filter)
-                .is_some_and(|mut sections| sections.next().is_some()))
-        .then(|| crate::config(None, &options))
-        .transpose()
-        .or_raise(|| message("Protected configuration could not be loaded"))?;
+                .is_some_and(|mut sections| sections.next().is_some())
+        {
+            protected_config = Some(load_protected_config(&options)?);
+        }
         let safety_config = protected_config.as_ref().unwrap_or(&resolved.file);
         let safe_dirs = match git_dir_trust {
             RepositoryTrust::Enforced(_) => Vec::new(),
@@ -379,20 +395,8 @@ impl ThreadSafeRepository {
             )
         };
         let is_safe = |path: &Path| !safe_dirs.is_empty() && check_safe_directory(path).is_ok();
-        if discovered_directly
-            && matches!(git_dir_trust, RepositoryTrust::Precomputed(_))
-            && requires_explicit_bare(safety_config, &git_dir, current_dir)?
-        {
-            if bail_if_untrusted {
-                return Err(message!(
-                    "Cannot use bare repository '{}' with safe.bareRepository=explicit",
-                    git_dir.display()
-                )
-                .permission_denied_error());
-            }
-            git_dir_trust = RepositoryTrust::Precomputed(Trust::Reduced);
-            update_repository_section_trust(&mut resolved.file, Trust::Reduced, |_| false);
-        } else if let RepositoryTrust::Precomputed(trust @ Trust::Reduced) = &mut git_dir_trust
+        if !disallowed_bare
+            && let RepositoryTrust::Precomputed(trust @ Trust::Reduced) = &mut git_dir_trust
             && (bail_if_untrusted || !safe_dirs.is_empty())
         {
             // Repository configuration can change the checkout after discovery.
@@ -639,7 +643,7 @@ impl ThreadSafeRepository {
     }
 }
 
-fn requires_explicit_bare(config: &gix_config::File, git_dir: &Path, current_dir: &Path) -> Result<bool> {
+fn implicit_bare_disallowed(config: &gix_config::File, git_dir: &Path, current_dir: &Path) -> Result<bool> {
     let mut explicit = false;
     for value in config
         .strings_filter(Safe::BARE_REPOSITORY, Safe::directory_filter)

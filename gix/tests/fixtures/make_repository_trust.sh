@@ -18,6 +18,10 @@ git config --file declared-bare/.git/config core.bare true
 git init --bare -q bare.git
 git config --file trusted-git-dirs.config --add safe.directory "$(git -C bare.git rev-parse --absolute-git-dir)"
 
+# Its layout is recognizable without reading the malformed repository config.
+git init --bare -q malformed.git
+printf '[broken\n' >>malformed.git/config
+
 # The candidate is recognizable, but discovery cannot check ownership of its common directory.
 git init --bare -q missing-common.git
 echo missing >missing-common.git/commondir
@@ -99,3 +103,4 @@ record_discovery promoted/embedded cli-after-include \
 # Git resolves relative configuration sources after handling -C.
 GIT_CONFIG_GLOBAL=../../explicit.config record_discovery promoted/embedded relative-global
 record_discovery promoted/.git/modules/sub/.git/archive/objects explicit -c safe.bareRepository=explicit
+record_discovery malformed.git explicit -c safe.bareRepository=explicit
