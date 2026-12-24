@@ -752,16 +752,20 @@ fn safe_bare_repository_in_global_config_respects_git_dir() -> TestResult {
     Ok(())
 }
 
+fn bare_repository_baseline() -> TestResult<Option<std::path::PathBuf>> {
+    Ok(gix_testtools::scripted_fixture_read_only_with_args_with_git_version(
+        "make_repository_trust.sh",
+        ["discovery-baseline"],
+        |version| version >= (2, 38, 0),
+    )?)
+}
+
 #[test]
 fn safe_bare_repository_resolves_relative_global_config_from_the_configured_cwd() -> TestResult {
     if gix_testtools::run_in_isolated_process()? {
         return Ok(());
     }
-    let Some(fixture) =
-        gix_testtools::scripted_fixture_read_only_with_git_version("make_repository_trust.sh", |version| {
-            version >= (2, 38, 0)
-        })?
-    else {
+    let Some(fixture) = bare_repository_baseline()? else {
         return Ok(());
     };
     let cwd = fixture.join("promoted/embedded");
@@ -868,6 +872,11 @@ fn safe_bare_repository_limits_discovery_before_using_local_configuration() -> T
             "explicit selection or policy permits full trust"
         );
     }
+    let mixed_case = fixture.join("declared-bare/.GIT");
+    if mixed_case.is_dir() {
+        let repo = options().bail_if_untrusted(true).discover(&mixed_case)?;
+        assert_eq!(repo.git_dir(), mixed_case, "policy leaves the caller's spelling intact");
+    }
     for path in [
         "declared-bare",
         "promoted/.git/objects",
@@ -881,12 +890,55 @@ fn safe_bare_repository_limits_discovery_before_using_local_configuration() -> T
 }
 
 #[test]
+fn strict_safe_bare_repository_rejects_a_candidate_before_loading_local_config() -> TestResult {
+    let Some(fixture) = bare_repository_baseline()? else {
+        return Ok(());
+    };
+    let git_dir = fixture.join("malformed.git");
+    let baseline = fixture.join("discovery-baseline/explicit/malformed.git");
+    assert_eq!(
+        std::fs::read_to_string(baseline.join("exit"))?.trim(),
+        "128",
+        "Git rejects discovery"
+    );
+    let git_error = std::fs::read_to_string(baseline.join("error"))?;
+    assert!(
+        git_error.contains("safe.bareRepository"),
+        "Git reports the protected policy: {git_error}"
+    );
+
+    let options = || {
+        crate::restricted()
+            .cli_overrides(["safe.bareRepository=explicit"])
+            .strict_config(true)
+    };
+    let err = options()
+        .bail_if_untrusted(true)
+        .discover(&git_dir)
+        .expect_err("strict discovery stops at the protected policy");
+    assert!(
+        err.is_permission_denied() && err.to_string().contains("safe.bareRepository"),
+        "{err}"
+    );
+    let err = options()
+        .discover(&git_dir)
+        .expect_err("inspection still parses the local config");
+    assert!(
+        err.to_string().contains("Repository configuration could not be loaded"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
 #[cfg(unix)]
 fn safe_bare_repository_honors_an_outer_admin_ancestor_from_absolute_and_relative_paths() -> TestResult {
     if gix_testtools::run_in_isolated_process()? {
         return Ok(());
     }
-    let fixture = gix_testtools::scripted_fixture_read_only("make_repository_trust.sh")?;
+    let Some(fixture) = bare_repository_baseline()? else {
+        return Ok(());
+    };
     let name = "promoted/.git/modules/sub/.git/archive";
     let status = std::fs::read_to_string(
         fixture
@@ -926,11 +978,7 @@ fn safe_bare_repository_honors_an_outer_admin_ancestor_from_absolute_and_relativ
 fn safe_bare_repository_discovery_matches_git_in_strict_mode() -> TestResult {
     use gix::{bstr::ByteSlice, sec::Trust};
 
-    let Some(fixture) =
-        gix_testtools::scripted_fixture_read_only_with_git_version("make_repository_trust.sh", |version| {
-            version >= (2, 38, 0)
-        })?
-    else {
+    let Some(fixture) = bare_repository_baseline()? else {
         return Ok(());
     };
     let read_path = |path: &Path| -> TestResult<Option<std::path::PathBuf>> {
@@ -1053,11 +1101,7 @@ fn safe_bare_repository_distinguishes_gitfiles_from_direct_discovery() -> TestRe
 
 #[test]
 fn safe_bare_repository_honors_command_line_includes_in_order() -> TestResult {
-    let Some(fixture) =
-        gix_testtools::scripted_fixture_read_only_with_git_version("make_repository_trust.sh", |version| {
-            version >= (2, 38, 0)
-        })?
-    else {
+    let Some(fixture) = bare_repository_baseline()? else {
         return Ok(());
     };
     let start = "promoted/embedded";
