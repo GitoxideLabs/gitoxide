@@ -93,3 +93,6 @@ done
 record_discovery promoted/embedded cli-include -c safe.bareRepository=all -c include.path="$PWD/explicit.config"
 record_discovery promoted/embedded cli-after-include \
   -c safe.bareRepository=all -c include.path="$PWD/explicit.config" -c safe.bareRepository=all
+
+# Git resolves relative configuration sources after handling -C.
+GIT_CONFIG_GLOBAL=../../explicit.config record_discovery promoted/embedded relative-global
