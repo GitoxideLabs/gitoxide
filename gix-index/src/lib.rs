@@ -24,6 +24,25 @@ pub mod extension;
 ///
 pub mod entry;
 
+pub mod path_list;
+
+/// An immutable sequence of index paths in byte order, including repeated paths for conflict stages.
+///
+/// A `PathList` supports scanning many paths or finding those under a directory without
+/// keeping full index entries in memory. For example, a [cursor](Self::cursor) can
+/// [seek](path_list::Cursor::lower_bound) to `src/` and scan until the prefix no longer
+/// matches, reusing a single buffer for all paths.
+///
+/// Paths share prefixes with their predecessors within blocks of 16. Each block starts with
+/// a complete path so a lookup only needs to decode one block and possibly the next block's first path.
+#[derive(Debug, Eq, PartialEq)]
+pub struct PathList {
+    /// Each path stores its shared prefix length as a varint followed by its NUL-terminated suffix.
+    data: Vec<u8>,
+    /// Byte ranges in `data` covering each block's first path, excluding the varint and trailing NUL.
+    first: Vec<std::ops::Range<usize>>,
+}
+
 mod access;
 
 ///
@@ -242,6 +261,18 @@ mod impls {
 }
 
 pub(crate) mod util {
+    pub fn write_varint(out: &mut Vec<u8>, mut value: usize) {
+        let mut buffer = [0u8; 10];
+        let mut position = buffer.len() - 1;
+        buffer[position] = (value & 0x7f) as u8;
+        while value > 0x7f {
+            value = (value >> 7) - 1;
+            position -= 1;
+            buffer[position] = 0x80 | (value & 0x7f) as u8;
+        }
+        out.extend_from_slice(&buffer[position..]);
+    }
+
     #[inline]
     pub fn var_int(data: &[u8]) -> Option<(u64, &[u8])> {
         let (num, consumed) = gix_utils::decode::leb64_from_read(data).ok()?;

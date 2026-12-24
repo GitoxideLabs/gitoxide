@@ -61,6 +61,46 @@ pub enum Change<'a> {
     },
 }
 
+impl<'a> Change<'a> {
+    /// The item in the previous snapshot, or `None` for an addition.
+    pub fn previous(self) -> Option<&'a Item> {
+        match self {
+            Self::Addition(_) => None,
+            Self::Deletion(previous) | Self::Modification { previous, .. } => Some(previous),
+        }
+    }
+
+    /// The item in the current snapshot, or `None` for a deletion.
+    pub fn current(self) -> Option<&'a Item> {
+        match self {
+            Self::Deletion(_) => None,
+            Self::Addition(current) | Self::Modification { current, .. } => Some(current),
+        }
+    }
+
+    /// The distinct repository-relative paths affected by this item change.
+    ///
+    /// Yields the [item location](Item::location) first, including for a deletion, followed by
+    /// any [rewrite sources](Item::source_location) in previous then current order. A destination
+    /// can keep its [`ItemKey`] while switching sources. For edits without an item change, see
+    /// [`Refresh::coverage()`](super::Refresh::coverage).
+    pub fn locations(self) -> impl Iterator<Item = &'a BStr> {
+        let (item, next_source) = match self {
+            Self::Addition(item) | Self::Deletion(item) => (item, None),
+            Self::Modification { previous, current } => (previous, current.source_location()),
+        };
+        let location = item.location();
+        let source = item.source_location();
+        [
+            Some(location),
+            source.filter(|path| *path != location),
+            next_source.filter(|path| *path != location && Some(*path) != source),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
 pub(super) fn changes<'a>(
     previous: &'a [SnapshotEntry],
     current: &'a [SnapshotEntry],

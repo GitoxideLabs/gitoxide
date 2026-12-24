@@ -1,7 +1,7 @@
-use gix_testtools::Result as TestResult;
+use gix_testtools::{Creation, Result as TestResult};
 
 use super::*;
-use std::{fmt::Write, path::Path};
+use std::path::Path;
 
 fn git(root: &Path, args: &[&str]) -> TestResult {
     let output = gix_testtools::git_command(root).args(args).output()?;
@@ -13,18 +13,10 @@ fn git(root: &Path, args: &[&str]) -> TestResult {
     Ok(())
 }
 
-fn initialize(root: &Path) -> TestResult {
-    std::fs::create_dir_all(root)?;
-    git(root, &["init", "--quiet", "--initial-branch=main"])?;
-    std::fs::write(root.join("tracked"), "initial\n")?;
-    git(root, &["add", "tracked"])?;
-    git(root, &["commit", "--quiet", "-m", "initial"])
-}
+const FIXTURE: &str = "make_status_monitor.sh";
 
-fn fixture() -> TestResult<gix_testtools::tempfile::TempDir> {
-    let root = gix_testtools::tempfile::tempdir()?;
-    initialize(root.path())?;
-    Ok(root)
+fn fixture(state: &str) -> TestResult<gix_testtools::tempfile::TempDir> {
+    gix_testtools::scripted_fixture_writable_with_args(FIXTURE, [state], Creation::CopyFromReadOnly)
 }
 
 fn open(root: &Path) -> Result<Repository> {
@@ -73,7 +65,7 @@ fn invalidate_path(monitor: &mut WorktreeStatusHandle, path: impl Into<BString>)
 
 #[test]
 fn full_and_scoped_snapshots_match_fresh_status() -> TestResult {
-    let fixture = fixture()?;
+    let fixture = fixture("clean")?;
     let root = fixture.path();
     let (_project, mut monitor) = monitor(root)?;
     assert!(
@@ -114,10 +106,9 @@ fn full_and_scoped_snapshots_match_fresh_status() -> TestResult {
 
 #[test]
 fn equal_items_still_report_content_refresh_coverage() -> TestResult {
-    let fixture = fixture()?;
+    let fixture = fixture("modified")?;
     let root = fixture.path();
     let (_project, mut monitor) = monitor(root)?;
-    std::fs::write(root.join("tracked"), "change one\n")?;
     refresh(&mut monitor, root)?;
     std::fs::write(root.join("tracked"), "change two\n")?;
     invalidate_path(&mut monitor, "tracked");
@@ -137,10 +128,8 @@ fn equal_items_still_report_content_refresh_coverage() -> TestResult {
 
 #[test]
 fn collapsed_untracked_scopes_expand_to_their_top_level_ancestor() -> TestResult {
-    let fixture = fixture()?;
+    let fixture = fixture("untracked")?;
     let root = fixture.path();
-    std::fs::create_dir_all(root.join("new/deep"))?;
-    std::fs::write(root.join("new/deep/file"), "new\n")?;
     let (_project, mut monitor) = monitor(root)?;
     refresh(&mut monitor, root)?;
     std::fs::remove_file(root.join("new/deep/file"))?;
@@ -160,13 +149,8 @@ fn collapsed_untracked_scopes_expand_to_their_top_level_ancestor() -> TestResult
 
 #[test]
 fn ignored_nested_targets_remain_ignored_during_scoped_refresh() -> TestResult {
-    let fixture = fixture()?;
+    let fixture = fixture("ignored")?;
     let root = fixture.path();
-    std::fs::create_dir_all(root.join("project/fuzz/target/deep/out"))?;
-    std::fs::write(root.join(".gitignore"), "target/\n")?;
-    std::fs::write(root.join("project/.gitignore"), "!out/\n")?;
-    git(root, &["add", ".gitignore", "project/.gitignore"])?;
-    git(root, &["commit", "--quiet", "-m", "ignore targets"])?;
     let (_project, mut monitor) = monitor(root)?;
     refresh(&mut monitor, root)?;
     std::fs::write(root.join("project/fuzz/target/deep/out/artifact"), "artifact\n")?;
@@ -184,7 +168,7 @@ fn unrelated_refs_do_not_recompute_staged_or_worktree_status() -> TestResult {
     let started = Instant::now();
     let phase = |phase| eprintln!("unrelated_refs ({:?}): {phase}", started.elapsed());
     phase("create fixture");
-    let fixture = fixture()?;
+    let fixture = fixture("clean")?;
     let root = fixture.path();
     phase("create monitor");
     let (_project, mut monitor) = monitor(root)?;
@@ -240,7 +224,7 @@ fn unrelated_refs_do_not_recompute_staged_or_worktree_status() -> TestResult {
 
 #[test]
 fn captured_head_tree_is_stable_after_reference_moves() -> TestResult {
-    let fixture = fixture()?;
+    let fixture = fixture("clean")?;
     let root = fixture.path();
     let repo = open(root)?;
     let captured = Head::read(&repo)?;
@@ -294,12 +278,53 @@ fn captured_head_tree_is_stable_after_reference_moves() -> TestResult {
 }
 
 #[test]
-fn head_tree_index_is_reused_until_tree_or_configuration_changes() -> TestResult {
-    let fixture = gix_testtools::tempfile::tempdir()?;
+fn cached_tree_keeps_rewrite_sources_across_path_buffer_reuse() -> gix_error::TestResult {
+    use gix_diff::rewrites::{Copies, CopySource};
+    let fixture = gix_testtools::scripted_fixture_writable("make_status_monitor_index.sh")?;
     let root = fixture.path();
-    git(root, &["init", "--quiet", "--initial-branch=main"])?;
-    std::fs::write(root.join("tracked"), "initial\n")?;
-    git(root, &["add", "tracked"])?;
+    let (_project, mut monitor) = monitor(root)?;
+    monitor.options.tree_index_track_renames = crate::status::tree_index::TrackRenames::Given(gix_diff::Rewrites {
+        copies: Some(Copies {
+            source: CopySource::FromSetOfModifiedFilesAndAllSources,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    refresh(&mut monitor, root)?;
+    git(root, &["mv", "a", "after"])?;
+    std::fs::copy(root.join("tracked"), root.join("copy"))?;
+    git(root, &["add", "copy"])?;
+    monitor.invalidate_changes(&Changes::index());
+    refresh(&mut monitor, root)?;
+    let items = cached_items(&monitor);
+    let rewrites: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::TreeIndex(gix_diff::index::Change::Rewrite {
+                source_location,
+                source_index,
+                location,
+                copy,
+                ..
+            }) => Some((source_location.as_ref(), *source_index, location.as_ref(), *copy)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        rewrites,
+        [
+            ("a".into(), 0, "after".into(), false),
+            ("tracked".into(), 1, "copy".into(), true)
+        ],
+        "both the merge and the exhaustive copy pass retain the original source path and position"
+    );
+    Ok(())
+}
+
+#[test]
+fn head_tree_index_is_reused_until_tree_or_configuration_changes() -> TestResult {
+    let fixture = fixture("unborn")?;
+    let root = fixture.path();
     let (_project, mut monitor) = monitor(root)?;
     refresh(&mut monitor, root)?;
     let empty_tree_id = open(root)?.object_hash().empty_tree();
@@ -324,11 +349,27 @@ fn head_tree_index_is_reused_until_tree_or_configuration_changes() -> TestResult
         changed_paths(&monitor).is_empty(),
         "the first commit clears staged changes"
     );
-    let (initial_tree_id, initial_entries) = monitor
+    let cached = monitor
         .head_tree_index
         .as_ref()
-        .map(|cached| (cached.tree_id, cached.index.entries().as_ptr()))
         .expect("refresh caches the committed tree");
+    let initial_tree_id = cached.tree_id;
+    let initial_entries = cached.index.entries.as_ptr();
+    let baseline = &monitor
+        .baseline
+        .as_ref()
+        .expect("status is current")
+        .index
+        .snapshot
+        .tree;
+    assert!(
+        OwnShared::ptr_eq(&cached.index.paths, &baseline.paths),
+        "HEAD shares the baseline paths"
+    );
+    assert!(
+        OwnShared::ptr_eq(&cached.index.entries, &baseline.entries),
+        "a clean checkout shares IDs and modes"
+    );
     assert_ne!(
         initial_tree_id, empty_tree_id,
         "the committed tree replaces the unborn tree"
@@ -342,12 +383,27 @@ fn head_tree_index_is_reused_until_tree_or_configuration_changes() -> TestResult
     });
     refresh(&mut monitor, root)?;
     let cached = monitor.head_tree_index.as_ref().expect("the head tree remains cached");
+    let baseline = &monitor
+        .baseline
+        .as_ref()
+        .expect("status is current")
+        .index
+        .snapshot
+        .tree;
+    assert!(
+        OwnShared::ptr_eq(&cached.index.paths, &baseline.paths),
+        "staging content keeps the path allocation shared"
+    );
+    assert!(
+        !OwnShared::ptr_eq(&cached.index.entries, &baseline.entries),
+        "the staged blob differs from HEAD"
+    );
     assert_eq!(
         cached.tree_id, initial_tree_id,
         "staging does not change the comparison tree"
     );
     assert_eq!(
-        cached.index.entries().as_ptr(),
+        cached.index.entries.as_ptr(),
         initial_entries,
         "staging reuses the existing tree index allocation instead of rebuilding it"
     );
@@ -366,7 +422,7 @@ fn head_tree_index_is_reused_until_tree_or_configuration_changes() -> TestResult
     let (changed_tree_id, changed_entries) = monitor
         .head_tree_index
         .as_ref()
-        .map(|cached| (cached.tree_id, cached.index.entries().as_ptr()))
+        .map(|cached| (cached.tree_id, cached.index.entries.as_ptr()))
         .expect("refresh caches the changed tree");
     assert_ne!(
         changed_tree_id, initial_tree_id,
@@ -387,7 +443,7 @@ fn head_tree_index_is_reused_until_tree_or_configuration_changes() -> TestResult
         monitor
             .head_tree_index
             .as_ref()
-            .map(|cached| cached.index.entries().as_ptr()),
+            .map(|cached| cached.index.entries.as_ptr()),
         Some(changed_entries),
         "a different commit with the same tree reuses the cached index"
     );
@@ -422,7 +478,7 @@ fn head_tree_index_is_reused_until_tree_or_configuration_changes() -> TestResult
 
 #[test]
 fn cached_head_tree_rechecks_path_protection_from_fresh_repositories() -> TestResult {
-    let fixture = fixture()?;
+    let fixture = fixture("clean")?;
     let root = fixture.path();
     let open_with = |overrides| {
         crate::open_opts(
@@ -469,7 +525,7 @@ fn cached_head_tree_rechecks_path_protection_from_fresh_repositories() -> TestRe
             .as_ref()
             .expect("the tree remains cached")
             .index
-            .entries()
+            .entries
             .as_ptr();
         monitor.invalidate_changes(&Changes {
             index: true,
@@ -482,7 +538,7 @@ fn cached_head_tree_rechecks_path_protection_from_fresh_repositories() -> TestRe
             .expect("refresh caches the validated tree");
         assert_eq!(cached.tree_id, tree_id, "the head tree did not change");
         assert_ne!(
-            cached.index.entries().as_ptr(),
+            cached.index.entries.as_ptr(),
             previous_entries,
             "each stricter path protection rebuilds the tree index without a configuration notification"
         );
@@ -514,7 +570,7 @@ fn cached_head_tree_rechecks_path_protection_from_fresh_repositories() -> TestRe
 
 #[test]
 fn failed_refresh_does_not_publish_a_new_head_tree_index() -> TestResult {
-    let fixture = fixture()?;
+    let fixture = fixture("clean")?;
     let root = fixture.path();
     let (_project, mut monitor) = monitor(root)?;
     refresh(&mut monitor, root)?;
@@ -568,7 +624,7 @@ fn failed_refresh_does_not_publish_a_new_head_tree_index() -> TestResult {
 
 #[test]
 fn failures_and_interruptions_preserve_snapshot_and_pending_work() -> TestResult {
-    let fixture = fixture()?;
+    let fixture = fixture("clean")?;
     let root = fixture.path();
     let (_project, mut monitor) = monitor(root)?;
     refresh(&mut monitor, root)?;
@@ -623,11 +679,8 @@ fn failures_and_interruptions_preserve_snapshot_and_pending_work() -> TestResult
 
 #[test]
 fn invalidation_bounds_and_literal_scopes_are_preserved() -> TestResult {
-    let fixture = fixture()?;
+    let fixture = fixture("literal")?;
     let root = fixture.path();
-    std::fs::write(root.join("literal[glob]"), "old\n")?;
-    git(root, &["add", "literal[glob]"])?;
-    git(root, &["commit", "--quiet", "-m", "literal"])?;
     let (_project, mut monitor) = monitor(root)?;
     refresh(&mut monitor, root)?;
     std::fs::write(root.join("literal[glob]"), "new\n")?;
@@ -696,32 +749,6 @@ fn invalidation_bounds_and_literal_scopes_are_preserved() -> TestResult {
     Ok(())
 }
 
-fn add_submodule(parent: &Path, name: &str) -> TestResult {
-    let child = parent.join(name);
-    initialize(&child)?;
-    let modules_path = parent.join(".gitmodules");
-    let mut modules = if modules_path.exists() {
-        std::fs::read_to_string(&modules_path)?
-    } else {
-        String::new()
-    };
-    writeln!(modules, "[submodule \"{name}\"]\npath = {name}\nurl = ./unused")?;
-    std::fs::write(modules_path, modules)?;
-    git(parent, &["add", ".gitmodules"])?;
-    let child_repo = open(&child)?;
-    let commit_id = child_repo.head_id()?;
-    git(
-        parent,
-        &[
-            "update-index",
-            "--add",
-            "--cacheinfo",
-            &format!("160000,{commit_id},{name}"),
-        ],
-    )?;
-    git(parent, &["commit", "--quiet", "-m", "add submodule"])
-}
-
 #[test]
 fn submodule_monitor_discovery_respects_ignore_configuration_trust() -> TestResult {
     let fixture = gix_testtools::scripted_fixture_read_only("make_status_monitor_submodules.sh")?;
@@ -753,6 +780,7 @@ fn submodule_monitors_do_not_inherit_root_checkout_selection_or_application_depe
         all_worktrees: true,
         worktree_filter: Some(Vec::new()),
         additional_paths: vec![crate::notify::InvalidationPath {
+            id: crate::notify::InvalidationId(1),
             path: fixture.join("application-state"),
             changes: Changes {
                 references: true,
@@ -798,15 +826,15 @@ fn submodule_monitors_do_not_inherit_root_checkout_selection_or_application_depe
 
 #[test]
 fn failed_child_preparation_preserves_the_previous_watch_topology() -> TestResult {
-    let fixture = fixture()?;
+    let fixture = fixture("add-child")?;
     let root = fixture.path();
-    add_submodule(root, "a")?;
     let (_project, mut monitor) = monitor(root)?;
     refresh(&mut monitor, root)?;
     let previous = monitor.watches.paths.clone();
 
     git(root, &["config", "submodule.a.ignore", "dirty"])?;
-    add_submodule(root, "b")?;
+    std::fs::rename(root.join(".git/b"), root.join("b"))?;
+    git(root, &["reset", "--hard", "with-b"])?;
     // Let discovery finish, then fail the second child's watch inventory on its index.
     std::fs::write(root.join("b/.gitmodules"), "")?;
     let index = root.join("b/.git/index");
@@ -840,12 +868,8 @@ fn failed_child_preparation_preserves_the_previous_watch_topology() -> TestResul
 
 #[test]
 fn initialized_submodules_are_live_recursive_and_obey_ignore_modes() -> TestResult {
-    let fixture = fixture()?;
+    let fixture = fixture("nested")?;
     let root = fixture.path();
-    add_submodule(root, "child")?;
-    add_submodule(&root.join("child"), "grandchild")?;
-    git(root, &["add", "child"])?;
-    git(root, &["commit", "--quiet", "-m", "update child"])?;
     let (_project, mut monitor) = monitor(root)?;
     refresh(&mut monitor, root)?;
     assert_eq!(
@@ -913,23 +937,12 @@ fn initialized_submodules_are_live_recursive_and_obey_ignore_modes() -> TestResu
 #[test]
 fn ref_updates_refresh_submodule_rows_and_watches_when_rules_come_from_head() -> gix_error::TestResult {
     for source in ["HEAD", "index", "worktree"] {
-        let fixture = gix_testtools::scripted_fixture_writable("make_status_monitor_submodules.sh")?;
-        let root = fixture.path().join("root");
-        let before = open(&root)?.head_id()?.to_string();
-        git(
-            &root,
-            &["config", "--file", ".gitmodules", "submodule.outer.ignore", "all"],
+        let fixture = gix_testtools::scripted_fixture_writable_with_args(
+            "make_status_monitor_submodules.sh",
+            [source],
+            Creation::CopyFromReadOnly,
         )?;
-        git(&root, &["commit", "-qm", "ignore outer", "--", ".gitmodules"])?;
-        let after = open(&root)?.head_id()?.to_string();
-        git(&root, &["update-ref", "HEAD", &before])?;
-        git(&root, &["checkout", "HEAD", "--", ".gitmodules"])?;
-        if source != "worktree" {
-            std::fs::remove_file(root.join(".gitmodules"))?;
-        }
-        if source == "HEAD" {
-            git(&root, &["update-index", "--force-remove", "--", ".gitmodules"])?;
-        }
+        let root = fixture.path().join("root");
 
         let (_project, mut monitor) = monitor(&root)?;
         refresh(&mut monitor, &root)?;
@@ -943,7 +956,7 @@ fn ref_updates_refresh_submodule_rows_and_watches_when_rules_come_from_head() ->
             "{source}: child watches are initially active"
         );
 
-        git(&root, &["update-ref", "HEAD", &after])?;
+        git(&root, &["update-ref", "HEAD", "refs/heads/ignore-outer"])?;
         monitor.invalidate_changes(&Changes {
             references: true,
             ..Default::default()
@@ -975,12 +988,10 @@ fn ref_updates_refresh_submodule_rows_and_watches_when_rules_come_from_head() ->
 
 #[test]
 fn submodule_initialization_and_removal_update_the_inventory() -> TestResult {
-    let fixture = fixture()?;
+    let fixture = fixture("absorbed")?;
     let root = fixture.path();
-    add_submodule(root, "child")?;
     // Toggle the checkout's backlink while keeping native watches live. Moving a directory
     // containing active metadata watches can be denied on Windows.
-    git(root, &["submodule", "absorbgitdirs", "child"])?;
     let git_file = root.join("child/.git");
     let backlink = std::fs::read(&git_file)?;
     std::fs::remove_file(&git_file)?;
@@ -1010,9 +1021,8 @@ fn submodule_initialization_and_removal_update_the_inventory() -> TestResult {
 
 #[test]
 fn checkout_coverage_controls_submodule_watches_and_refresh_deadlines() -> TestResult {
-    let fixture = fixture()?;
-    let root = fixture.path();
-    add_submodule(root, "child")?;
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args(FIXTURE, ["child"])?;
+    let root = fixture.as_path();
     let repo = open(root)?;
     let mut project = repo.monitor(Default::default())?;
     let mut monitor = project.worktree_status(&repo, Default::default())?;
@@ -1055,8 +1065,8 @@ fn checkout_coverage_controls_submodule_watches_and_refresh_deadlines() -> TestR
 
 #[test]
 fn monitoring_recovery_requires_successful_retry_and_inventory_verification() -> TestResult {
-    let fixture = fixture()?;
-    let root = fixture.path();
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args(FIXTURE, ["clean"])?;
+    let root = fixture.as_path();
     let (mut project, mut monitor) = monitor(root)?;
     assert_eq!(
         monitor.coverage_status(),
@@ -1149,9 +1159,8 @@ fn pending_submodule_discovery_reports_updating_without_recovery() -> TestResult
 
 #[test]
 fn child_recovery_remains_visible_between_bounded_service_rounds() -> TestResult {
-    let fixture = fixture()?;
-    let root = fixture.path();
-    add_submodule(root, "child")?;
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args(FIXTURE, ["child"])?;
+    let root = fixture.as_path();
     let (mut project, mut monitor) = monitor(root)?;
     refresh(&mut monitor, root)?;
     let now = Instant::now();
@@ -1274,12 +1283,13 @@ fn descendant_scope_mapping_is_component_aware() {
 
 #[test]
 fn child_service_is_fair_bounded_and_does_not_postpone_an_idle_deadline() -> TestResult {
-    let fixture = fixture()?;
-    let root = fixture.path();
     let budget = 3;
-    for number in 0..budget + 2 {
-        add_submodule(root, &format!("child-{number}"))?;
-    }
+    let fixture = gix_testtools::scripted_fixture_writable_with_args(
+        FIXTURE,
+        ["siblings", &(budget + 2).to_string()],
+        Creation::CopyFromReadOnly,
+    )?;
+    let root = fixture.path();
     let (_project, mut monitor) = monitor(root)?;
     refresh(&mut monitor, root)?;
     monitor.set_options(Options {
@@ -1342,25 +1352,8 @@ fn child_service_is_fair_bounded_and_does_not_postpone_an_idle_deadline() -> Tes
 #[cfg(unix)]
 #[test]
 fn symbolic_submodule_aliases_are_rejected() -> TestResult {
-    let fixture = fixture()?;
-    let root = fixture.path();
-    add_submodule(root, "child")?;
-    std::os::unix::fs::symlink("child", root.join("alias"))?;
-    let mut modules = std::fs::read_to_string(root.join(".gitmodules"))?;
-    modules.push_str("[submodule \"alias\"]\npath = alias\nurl = ./unused\n");
-    std::fs::write(root.join(".gitmodules"), modules)?;
-    let child = open(&root.join("child"))?;
-    let commit_id = child.head_id()?;
-    git(root, &["add", ".gitmodules"])?;
-    git(
-        root,
-        &[
-            "update-index",
-            "--add",
-            "--cacheinfo",
-            &format!("160000,{commit_id},alias"),
-        ],
-    )?;
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args(FIXTURE, ["alias"])?;
+    let root = fixture.as_path();
     let error = submodules::discover(&open(root)?, Submodule::default(), &Default::default(), &|| false)
         .err()
         .expect("symbolic submodule aliases are rejected");
@@ -1374,11 +1367,8 @@ fn symbolic_submodule_aliases_are_rejected() -> TestResult {
 #[cfg(target_os = "macos")]
 #[test]
 fn submodule_identity_uses_os_spelling_even_when_configuration_names_a_unicode_alias() -> TestResult {
-    let fixture = fixture()?;
+    let fixture = fixture("unicode")?;
     let root = fixture.path();
-    add_submodule(root, "Café")?;
-    std::fs::rename(root.join("Café"), root.join("temporary-child"))?;
-    std::fs::rename(root.join("temporary-child"), root.join("Cafe\u{301}"))?;
     let repo = crate::open_opts(
         root,
         crate::open::Options::isolated().config_overrides(["core.precomposeUnicode=false"]),

@@ -77,16 +77,30 @@ impl<P: gix_utils::progress::Progress> Platform<'_, P> {
         )
     }
 
-    /// Collect owned changes, joining all scoped work before returning on success or failure.
-    /// Borrow `tree_index` to reuse an already expanded head tree when available.
-    /// Set `recorder.retain_needs_update` to keep stat-only index updates as candidates for later copy detection.
+    /// Collect owned changes matching the pathspec `patterns` in both requested comparisons.
+    /// An empty `patterns` list imposes no path restriction.
+    ///
+    /// `staged` compares the selected HEAD tree to the index unless tree comparison is disabled
+    /// on this platform. `unstaged` compares the index to the worktree. Both comparisons may
+    /// run in one call, with staged changes collected first.
+    ///
+    /// For staged collection, `tree_index` must represent the selected tree if supplied.
+    /// `None` builds an index from that tree on demand. The monitor lends its compact HEAD
+    /// tree as a source without expanding it into a full index.
+    ///
+    /// `should_interrupt` requests cancellation by returning `true`. All scoped work finishes
+    /// before return, and cancellation returns an error instead of partial results.
+    ///
+    /// Both comparisons append to `recorder.items`, which is returned on success. Supplying
+    /// `recorder.entry_errors` collects per-entry worktree errors instead of failing the scan.
+    /// Set `recorder.retain_needs_update` to keep stat-only index updates for later copy detection.
     pub(super) fn collect_internal(
         mut self,
         patterns: Vec<BString>,
         staged: bool,
         unstaged: bool,
         should_interrupt: &(dyn Fn() -> bool + Sync),
-        tree_index: Option<&gix_index::State>,
+        tree_index: Option<&dyn gix_diff::index::Source>,
         mut recorder: Recorder<'_>,
     ) -> Result<Vec<Item>> {
         let interrupted = || {
@@ -107,7 +121,7 @@ impl<P: gix_utils::progress::Progress> Platform<'_, P> {
             ),
         };
         if staged && let Some(tree_id) = self.head_tree {
-            let uncached_tree_index;
+            let expanded: gix_index::State;
             let tree_index = match tree_index {
                 Some(index) => index,
                 None => {
@@ -119,8 +133,8 @@ impl<P: gix_utils::progress::Progress> Platform<'_, P> {
                             .or_raise(|| message("could not resolve HEAD tree for status"))?
                             .into(),
                     };
-                    uncached_tree_index = self.repo.index_from_tree(&tree_id)?.into();
-                    &uncached_tree_index
+                    expanded = self.repo.index_from_tree(&tree_id)?.into();
+                    &expanded
                 }
             };
             let mut pathspec = self
@@ -134,7 +148,7 @@ impl<P: gix_utils::progress::Progress> Platform<'_, P> {
                     &index,
                     Some(&mut pathspec),
                     self.tree_index_renames,
-                    |change, _, _| {
+                    |change| {
                         let action = if should_interrupt() {
                             std::ops::ControlFlow::Break(())
                         } else {

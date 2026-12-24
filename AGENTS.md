@@ -126,6 +126,8 @@ Follow "purposeful conventional commits" style:
 - Follow existing patterns in the codebase
 - Skip stylistic rewrites that increase SLOC after formatting; keep simpler existing forms instead of applying style rules unconditionally.
 - Start new Rust modules as `foo.rs`. Create a module directory only when it contains multiple module files; then use `foo/mod.rs` rather than a sibling `foo.rs` file.
+- Qualify ambiguous type names with their parent module (e.g. `source::Entry` and `source::Path`). If that isn't practical, use a more descriptive type name.
+- Give each public symbol a single import path. Don't re-export a symbol that's already accessible through a public module.
 - No `.unwrap()` - use `.expect("context")` if you are sure this can't fail.
 - Prefer references in plumbing crates to avoid expensive clones
 - Avoid calling `.detach()` unless an owned value is explicitly required. Many `gix` APIs accept attached ids and references directly, so prefer keeping repository-backed handles like `gix::Id` when possible.
@@ -280,6 +282,7 @@ even if only one caller needs the change today. Keep caller-specific policy with
 
 ## Documentation
 
+- In function and method doc-strings, mention every parameter by its exact name in backticks in the prose and explain its role. A signature or code example alone doesn't count.
 - High-level docs: README.md, CONTRIBUTING.md, DEVELOPMENT.md
 - Crate status: crate-status.md
 - Stability guide: STABILITY.md

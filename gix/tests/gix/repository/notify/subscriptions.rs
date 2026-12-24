@@ -28,6 +28,7 @@ fn subscription_resolution_is_atomic_and_keeps_the_original_relative_base() -> T
     let filter = Some(vec!["./.git/worktrees/linked-a".into()]);
     let checkout_filter = Some(vec!["./.git".into()]);
     let paths = vec![InvalidationPath {
+        id: InvalidationId(1),
         path: "./tracked/../application/state".into(),
         changes: Changes {
             operations: true,
@@ -50,10 +51,12 @@ fn subscription_resolution_is_atomic_and_keeps_the_original_relative_base() -> T
             None,
             vec![
                 InvalidationPath {
+                    id: InvalidationId(2),
                     path: root.join("valid"),
                     changes: Changes::default(),
                 },
                 InvalidationPath {
+                    id: InvalidationId(3),
                     path: std::path::PathBuf::new(),
                     changes: Changes::default(),
                 },
@@ -94,6 +97,7 @@ fn failed_updates_keep_the_new_selection_and_can_be_corrected_in_place() -> Test
     monitor.update_subscriptions(
         Some(vec![]),
         vec![InvalidationPath {
+            id: InvalidationId(1),
             path: parent.join("child"),
             changes: Changes {
                 operations: true,
@@ -116,6 +120,7 @@ fn failed_updates_keep_the_new_selection_and_can_be_corrected_in_place() -> Test
         },
         "failed registration is retried"
     );
+    assert_eq!(failed.additional_invalidations, [InvalidationId(1)]);
     assert!(failed.changes.operations, "failure retains dependency invalidations");
     assert_eq!(
         monitor.other_worktrees().count(),
@@ -141,6 +146,7 @@ fn failed_updates_keep_the_new_selection_and_can_be_corrected_in_place() -> Test
     monitor.update_subscriptions(
         worktree_filter,
         vec![InvalidationPath {
+            id: InvalidationId(2),
             path: fixture.join("main/application-state"),
             changes: Changes {
                 operations: true,
@@ -169,6 +175,7 @@ fn a_bare_monitor_can_activate_application_dependencies_without_an_opener() -> T
     monitor.update_subscriptions(
         None,
         vec![InvalidationPath {
+            id: InvalidationId(1),
             path: fixture.join("application-state"),
             changes: Changes {
                 worktree: Some(Scope::All),
@@ -298,6 +305,84 @@ fn selection_updates(repo: &gix::Repository, first: &std::path::Path, second: &s
 }
 
 #[test]
+fn application_only_ids_survive_rescan_reassignment_and_removal() -> TestResult {
+    let repo = crate::basic_repo()?;
+    let path = repo.git_dir().join("application-state");
+    let dependency = |id| InvalidationPath {
+        id: InvalidationId(id),
+        path: path.clone(),
+        changes: Changes::default(),
+    };
+    let mut monitor = repo.monitor(Options {
+        metadata: false,
+        worktree_coverage: None,
+        additional_paths: vec![dependency(7)],
+        ..Options::default()
+    })?;
+    let service = |monitor: &mut RepositoryMonitor, ids: &[InvalidationId], expected: &str| {
+        let out = monitor.service(Instant::now(), || {
+            panic!("{expected}: application-only monitoring needs no repository")
+        });
+        assert!(
+            out.errors.is_empty(),
+            "{expected}: application monitoring succeeds: {:?}",
+            out.errors
+        );
+        assert!(out.changes.is_empty(), "{expected}: no Git changes were requested");
+        assert_eq!(
+            out.has_invalidations(),
+            !ids.is_empty(),
+            "{expected}: IDs alone invalidate application data"
+        );
+        assert_eq!(out.additional_invalidations, ids, "{expected}");
+        out.statistics
+    };
+    let initial = service(
+        &mut monitor,
+        &[InvalidationId(7)],
+        "initial registration invalidates the ID",
+    );
+    assert_eq!(initial.added, 1, "the application path needs one watch");
+    service(
+        &mut monitor,
+        &[],
+        "idle service does not repeat the initial invalidation",
+    );
+    monitor.rescan();
+    service(
+        &mut monitor,
+        &[InvalidationId(7)],
+        "a rescan invalidates the current ID again",
+    );
+    monitor.update_subscriptions(None, vec![dependency(7)])?;
+    service(&mut monitor, &[], "an unchanged subscription preserves the baseline");
+    monitor.update_subscriptions(None, vec![dependency(3)])?;
+    service(
+        &mut monitor,
+        &[InvalidationId(3), InvalidationId(7)],
+        "reassigning the same path invalidates both the new and the retired ID",
+    );
+    monitor.update_subscriptions(None, vec![])?;
+    assert_eq!(
+        monitor.next_timeout(Instant::now()),
+        Some(Duration::ZERO),
+        "removing the last subscription requires immediate service"
+    );
+    let removed = service(
+        &mut monitor,
+        &[InvalidationId(3)],
+        "removal invalidates only the last assigned ID",
+    );
+    assert_eq!(removed.removed, 1, "removing the application path retires its watch");
+    assert_eq!(
+        monitor.next_timeout(Instant::now()),
+        None,
+        "no work remains after removal"
+    );
+    Ok(())
+}
+
+#[test]
 fn application_updates_preserve_invalidations_and_release_the_final_watch() -> TestResult {
     let repo = crate::basic_repo()?;
     let root = repo.workdir().expect("the fixture has a checkout");
@@ -321,6 +406,7 @@ fn application_updates_preserve_invalidations_and_release_the_final_watch() -> T
         metadata: false,
         worktree_coverage: None,
         additional_paths: vec![InvalidationPath {
+            id: InvalidationId(1),
             path: root.join("application-old"),
             changes: old_changes,
         }],
@@ -340,6 +426,7 @@ fn application_updates_preserve_invalidations_and_release_the_final_watch() -> T
     monitor.update_subscriptions(
         None,
         vec![InvalidationPath {
+            id: InvalidationId(2),
             path: root.join("application-new"),
             changes: new_changes.clone(),
         }],
@@ -349,6 +436,10 @@ fn application_updates_preserve_invalidations_and_release_the_final_watch() -> T
         replaced.errors.is_empty(),
         "application update succeeds: {:?}",
         replaced.errors
+    );
+    assert_eq!(
+        replaced.additional_invalidations,
+        [InvalidationId(1), InvalidationId(2)]
     );
     let Some(Scope::Paths(paths)) = replaced.changes.worktree else {
         panic!("both application invalidations remain literal");
@@ -366,6 +457,7 @@ fn application_updates_preserve_invalidations_and_release_the_final_watch() -> T
     settle(&mut monitor, &repo);
     monitor.update_subscriptions(None, vec![])?;
     let removed = monitor.service(Instant::now(), || panic!("inactive coverage does not reopen"));
+    assert_eq!(removed.additional_invalidations, [InvalidationId(2)]);
     assert_eq!(
         removed.changes, new_changes,
         "removal publishes the previous application's invalidation"
@@ -387,6 +479,7 @@ fn application_updates_preserve_invalidations_and_release_the_final_watch() -> T
     monitor.update_subscriptions(
         None,
         vec![InvalidationPath {
+            id: InvalidationId(2),
             path: root.join("application-new"),
             changes: Changes {
                 worktree: Some(Scope::All),

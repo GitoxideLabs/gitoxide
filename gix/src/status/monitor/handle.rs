@@ -2,8 +2,15 @@ use super::{Baseline, HeadTreeIndex, Options, OwnShared, PendingRefresh, Refresh
 
 /// An owned status cache and subscription for one checkout and reference namespace.
 /// Create it with [`RepositoryMonitor::worktree_status()`](crate::notify::RepositoryMonitor::worktree_status).
-/// Dropping it releases its cached status
-/// and index comparisons. The project continues observing the checkout and its discovered submodules.
+/// The handle can share compact index paths with the checkout's notification filter when
+/// their sorted paths match exactly. It retains HEAD as compact paths, object IDs and modes,
+/// sharing matching data with the index baseline. Only staged comparisons need to expand HEAD.
+/// Dropping the handle releases its cached status and index comparisons. The project continues
+/// observing the checkout and its discovered submodules.
+///
+/// Use this handle directly to supply your own repository on each refresh. To open checkouts
+/// on demand and manage handle lifetimes and retries across checkouts, use
+/// [`Subscriptions`](super::Subscriptions) instead.
 ///
 /// Call [`refresh()`](Self::refresh) for the first snapshot.
 /// Use [`RepositoryMonitor::service()`](crate::notify::RepositoryMonitor::service) to

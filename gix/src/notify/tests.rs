@@ -90,7 +90,7 @@ fn all_coverage_classifies_literal_paths_without_inventory() {
         .collect();
     expected.push(path_change("new-directory", EventKind::Create, PathKind::Directory));
     assert_eq!(
-        monitor.pending_worktree,
+        monitor.pending_worktree.immediate,
         Changes {
             worktree: Some(Scope::Paths(expected)),
             ..Changes::default()
@@ -227,13 +227,241 @@ fn metadata_debounce_has_a_maximum_latency() {
     pending.add(references(), now + Duration::from_millis(90), &options, false);
     pending.add(references(), now + Duration::from_millis(180), &options, false);
     assert!(
-        pending.take_due(now + Duration::from_millis(249)).is_empty(),
+        pending.take_due(now + Duration::from_millis(249)).changes.is_empty(),
         "a continuing burst remains pending before its maximum age"
     );
     assert!(
-        pending.take_due(now + Duration::from_millis(250)).references,
+        pending.take_due(now + Duration::from_millis(250)).changes.references,
         "continuous events cannot postpone publication indefinitely"
     );
+}
+
+#[test]
+fn worktree_batches_publish_the_first_change_and_keep_a_fixed_deadline() {
+    let mut monitor = monitor();
+    let interval = Duration::from_millis(60);
+    monitor.options.worktree_batch_interval = interval;
+    monitor.options.metadata_debounce = Duration::ZERO;
+    let now = Instant::now();
+    let before_deadline = now + Duration::from_millis(59);
+    let deadline = now + interval;
+    let observe = |monitor: &mut RepositoryMonitor, path, at| monitor.observe(&modified(path), true, at);
+    let file = |path| path_change(path, EventKind::Modify, PathKind::File);
+
+    monitor.pending_worktree.invalidate_all();
+    assert_eq!(
+        monitor.take_changes(now),
+        Changes::worktree_all(),
+        "startup is immediate"
+    );
+    observe(&mut monitor, "/repo/src/first", now);
+    assert_eq!(
+        monitor.take_changes(now).worktree,
+        Some(Scope::Paths(vec![file("src/first")])),
+        "the first edit after startup publishes immediately"
+    );
+    assert_eq!(monitor.next_timeout(now), None, "an empty window needs no wakeup");
+
+    let index_at = now + Duration::from_millis(1);
+    monitor.observe_index(&modified("/repo/.git/index"), index_at);
+    assert_eq!(
+        monitor.take_changes(index_at),
+        Changes::index(),
+        "index notifications publish independently of the batching window"
+    );
+    assert_eq!(
+        monitor.maintenance.take(),
+        Some(index_at),
+        "index maintenance is due immediately"
+    );
+    observe(&mut monitor, "/repo/src/second", index_at);
+
+    observe(&mut monitor, "/repo/docs/.gitattributes", index_at);
+    assert_eq!(
+        monitor.take_changes(index_at),
+        Changes {
+            attributes: true,
+            worktree: Some(Scope::Paths(vec![path_change(
+                "docs",
+                EventKind::Any,
+                PathKind::Directory
+            )])),
+            ..Changes::default()
+        },
+        "a scoped rule invalidation publishes on its own"
+    );
+    observe(&mut monitor, "/repo/src/third", before_deadline);
+    monitor.observe(&modified("/repo/.git/refs/heads/main"), false, before_deadline);
+    assert_eq!(
+        monitor.take_changes(before_deadline),
+        Changes {
+            references: true,
+            ..Changes::default()
+        },
+        "metadata can publish while ordinary worktree edits wait"
+    );
+    assert_eq!(
+        monitor.next_timeout(before_deadline),
+        Some(Duration::from_millis(1)),
+        "new edits leave the publication deadline in place"
+    );
+    #[cfg(feature = "async-notify")]
+    assert_eq!(
+        monitor.notification_deadline(before_deadline),
+        Some(deadline),
+        "async readiness waits for the same deadline"
+    );
+    assert_eq!(
+        monitor.take_changes(deadline).worktree,
+        Some(Scope::Paths(vec![file("src/second"), file("src/third")])),
+        "the trailing batch includes both paths without another native event"
+    );
+
+    observe(&mut monitor, "/repo/src/fourth", deadline);
+    assert!(
+        monitor.take_changes(deadline).is_empty(),
+        "the trailing batch starts another window"
+    );
+    monitor.layout.dependencies.push(Dependency {
+        path: "/repo/.git/info/exclude".into(),
+        kind: DependencyKind::Ignore,
+    });
+    monitor.observe(&modified("/repo/.git/info/exclude"), false, deadline);
+    let changes = monitor.take_changes(deadline);
+    assert!(
+        changes.ignores && changes.worktree == Some(Scope::All),
+        "metadata invalidates the whole checkout"
+    );
+    assert_eq!(
+        monitor.pending_worktree.deadline(deadline),
+        None,
+        "a full invalidation consumes the pending paths"
+    );
+
+    observe(&mut monitor, "/repo/src/fifth", deadline);
+    assert!(
+        monitor.take_changes(deadline).is_empty(),
+        "an early full invalidation preserves the window"
+    );
+    let mut out = Outcome::default();
+    monitor.process_batch(true, batch(Some(plumbing::Loss::Overflow), vec![]), deadline, &mut out);
+    assert_eq!(
+        monitor.take_changes(deadline),
+        Changes::worktree_all(),
+        "recovery bypasses batching"
+    );
+    assert!(
+        monitor.take_changes(deadline + interval).is_empty(),
+        "recovery absorbs the pending edit"
+    );
+}
+
+#[test]
+fn an_index_rename_bypasses_batching_only_for_its_own_paths() {
+    let now = Instant::now();
+    let interval = Duration::from_millis(60);
+    for shared in [false, true] {
+        let mut monitor = monitor();
+        monitor.options.all_worktrees = shared;
+        monitor.options.worktree_batch_interval = interval;
+        monitor.observe(&modified("/repo/first"), true, now);
+        assert!(
+            monitor.take_changes(now).worktree.is_some(),
+            "the first edit opens the window"
+        );
+        monitor.observe(&modified("/repo/unrelated"), true, now);
+
+        let rename = Event {
+            paths: vec!["/repo/prepared-index".into(), "/repo/.git/index".into()],
+            kind: EventKind::Rename,
+            path_kind: PathKind::File,
+        };
+        let mut out = Outcome::default();
+        if shared {
+            monitor.process_batch(false, batch(None, vec![rename.clone()]), now, &mut out);
+        }
+        monitor.process_batch(true, batch(None, vec![rename]), now, &mut out);
+        assert_eq!(
+            monitor.take_changes(now),
+            Changes {
+                worktree: Some(Scope::Paths(vec![path_change(
+                    "prepared-index",
+                    EventKind::Rename,
+                    PathKind::File
+                )])),
+                ..Changes::index()
+            },
+            "the index and its rename endpoint publish together (shared metadata: {shared})"
+        );
+        assert_eq!(
+            monitor.take_changes(now + interval).worktree,
+            Some(Scope::Paths(vec![path_change(
+                "unrelated",
+                EventKind::Modify,
+                PathKind::File
+            )])),
+            "only unrelated edits wait for the deadline"
+        );
+    }
+}
+
+#[test]
+fn worktree_batches_do_not_follow_retargeted_checkouts() -> TestResult {
+    let mut monitor = monitor();
+    monitor.options.checkout_filter = Some(vec![monitor.layout.git_dir.clone()]);
+    monitor.options.worktree_batch_interval = Duration::from_millis(60);
+    let now = Instant::now();
+    let edit = modified("/repo/src/file");
+    monitor.observe(&edit, true, now);
+    assert!(monitor.take_changes(now).worktree.is_some(), "the first edit publishes");
+    monitor.observe(&edit, true, now);
+    assert!(monitor.take_changes(now).is_empty(), "the next edit is queued");
+    monitor.observe(&modified("/repo/src/.gitattributes"), true, now);
+
+    let new_layout = Layout {
+        git_dir: "/repo/new-git-dir".into(),
+        ..monitor.layout.clone()
+    };
+    monitor.update_layout(new_layout, now);
+    assert_eq!(
+        monitor.take_changes(now).worktree,
+        None,
+        "neither immediate nor batched paths belong to the deselected layout"
+    );
+    assert_eq!(monitor.pending_worktree.deadline(now), None, "no old batch remains");
+
+    monitor.update_checkout_filter(None)?;
+    assert_eq!(monitor.take_changes(now).worktree, Some(Scope::All), "new baseline");
+    monitor.observe(&edit, true, now);
+    assert!(
+        monitor.take_changes(now).worktree.is_some(),
+        "the new checkout does not inherit the old window"
+    );
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn worktree_batches_with_full_scope_cover_new_watches() -> TestResult {
+    let root = gix_testtools::scripted_fixture_read_only("make_notify_repo.sh")?
+        .join("unignored")
+        .canonicalize()?;
+    let mut monitor = monitor();
+    monitor.layout.worktree = Some(root.clone());
+    monitor.worktree.registered = BTreeMap::from([(root.clone(), false)]);
+    let mut watcher = gix_notify::Watcher::new(Default::default())?;
+    watcher.replace(Domain::watches(&monitor.worktree.registered))?;
+    monitor.worktree.watcher = Some(watcher);
+    monitor.options.worktree_batch_interval = Duration::from_millis(60);
+    monitor.pending_worktree.add(Changes::all_worktree(), &monitor.options);
+
+    let mut watches = monitor.worktree.registered.clone();
+    watches.insert(root.join("ignored"), false);
+    assert!(
+        monitor.try_add_worktree_watches(&watches),
+        "the queued full scope covers the added directory without replacing the existing watches"
+    );
+    Ok(())
 }
 
 fn layout() -> Layout {
@@ -267,9 +495,10 @@ fn monitor() -> RepositoryMonitor {
         nested_repositories: HashSet::new(),
         index_fingerprint: None,
         directory_inventory: None,
+        tracked_paths: Default::default(),
         changed_directories: HashSet::new(),
         pending_metadata: Pending::default(),
-        pending_worktree: Changes::default(),
+        pending_worktree: PendingWorktree::default(),
         pending_statistics: Statistics::default(),
         metadata_dirty: false,
         inventory_dirty: false,
@@ -316,28 +545,101 @@ fn additional_paths_keep_component_boundaries_debounce_and_loss_invalidations() 
         let mut monitor = monitor();
         monitor.options.worktree_coverage = None;
         monitor.options.additional_paths = vec![InvalidationPath {
+            id: InvalidationId(1),
             path: "/external/state.lock".into(),
             changes: expected.clone(),
         }];
         monitor.ignore_case = ignore_case;
         monitor.observe(&event(path, EventKind::Modify, PathKind::File), false, now);
+        let (changes, ids) = monitor.take_invalidations(now);
         assert!(
-            monitor.take_changes(now).is_empty(),
+            changes.is_empty() && ids.is_empty(),
             "custom metadata respects debounce"
         );
+        let (changes, ids) = monitor.take_invalidations(now + monitor.options.metadata_debounce);
+        assert_eq!(ids, if matched { vec![InvalidationId(1)] } else { vec![] }, "{path}");
         assert_eq!(
-            monitor.take_changes(now + monitor.options.metadata_debounce),
+            changes,
             if matched { expected.clone() } else { Changes::default() },
             "custom paths use native case rules and component boundaries: {path}"
         );
         monitor.coverage_lost(false, now);
-        let lost = monitor.take_changes(now);
+        let (lost, ids) = monitor.take_invalidations(now);
+        assert_eq!(
+            ids,
+            [InvalidationId(1)],
+            "loss invalidates every application dependency"
+        );
         assert!(lost.operations, "loss invalidates application operation state");
         assert_eq!(
             lost.worktree, expected.worktree,
             "loss retains custom scopes without built-in checkout coverage"
         );
     }
+}
+
+#[test]
+fn application_only_coverage_does_not_classify_git_dependencies() {
+    let mut monitor = monitor();
+    let now = Instant::now();
+    monitor.options.metadata = false;
+    monitor.options.worktree_coverage = None;
+    monitor.options.additional_paths = vec![InvalidationPath {
+        id: InvalidationId(1),
+        path: monitor.layout.git_dir.join("config"),
+        changes: Changes::default(),
+    }];
+    monitor.observe(&modified("/repo/.git/config"), false, now);
+    let (changes, ids) = monitor.take_invalidations(now + monitor.options.metadata_debounce);
+    assert_eq!(ids, [InvalidationId(1)]);
+    assert!(changes.is_empty(), "there is no ignore-aware checkout to refresh");
+}
+
+#[test]
+fn application_ids_share_metadata_deadlines_without_inventing_git_changes() {
+    let mut monitor = monitor();
+    let now = Instant::now();
+    let dependency = |id, path: &str| InvalidationPath {
+        id: InvalidationId(id),
+        path: path.into(),
+        changes: Changes::default(),
+    };
+    monitor.options.additional_paths = vec![
+        dependency(9, "/external"),
+        dependency(2, "/external/state.lock"),
+        dependency(9, "/external/state.lock"),
+        dependency(4, "/repo/.git/refs/heads/main"),
+    ];
+    let debounce = monitor.options.metadata_debounce;
+    let last = now + debounce / 2;
+    for at in [now, last] {
+        monitor.observe(&modified("/external/state.lock"), false, at);
+    }
+    monitor.observe(&modified("/unrelated"), false, now + debounce);
+    let service =
+        |monitor: &mut RepositoryMonitor, at| monitor.service(at, || panic!("file edits need no maintenance"));
+    let early = service(&mut monitor, now + debounce);
+    assert!(
+        early.additional_invalidations.is_empty(),
+        "a repeated ID extends debounce"
+    );
+    let due = service(&mut monitor, last + debounce);
+    assert_eq!(due.additional_invalidations, [InvalidationId(2), InvalidationId(9)]);
+    assert!(due.changes.is_empty(), "an ID alone does not invalidate Git data");
+    assert!(
+        service(&mut monitor, last + debounce)
+            .additional_invalidations
+            .is_empty()
+    );
+
+    let next = last + debounce;
+    monitor.observe(&modified("/repo/.git/refs/heads/main"), false, next);
+    let git = service(&mut monitor, next + debounce);
+    assert_eq!(git.additional_invalidations, [InvalidationId(4)]);
+    assert!(
+        git.changes.references,
+        "the same path still receives ordinary Git classification"
+    );
 }
 
 fn modified(path: impl Into<PathBuf>) -> Event {
@@ -380,7 +682,7 @@ fn immediate_metadata_does_not_get_delayed_by_a_later_event() {
         false,
     );
     assert!(
-        pending.take_due(now).configuration,
+        pending.take_due(now).changes.configuration,
         "a coverage loss is delivered immediately even alongside debounced refs"
     );
 }
@@ -474,7 +776,7 @@ fn file_scopes_are_literal_and_do_not_reopen_a_repository() {
         let name = std::ffi::OsString::from_vec(vec![b'n', 0xff]);
         monitor.observe(&modified(Path::new("/repo").join(name)), true, now);
         assert_eq!(
-            monitor.pending_worktree.worktree,
+            monitor.pending_worktree.immediate.worktree,
             Some(Scope::Paths(vec![path_change(
                 vec![b'n', 0xff],
                 EventKind::Modify,
@@ -497,16 +799,28 @@ fn ignored_file_events_are_filtered_before_scope_limits_and_status_publication()
     project.options.max_scopes = 2;
     project.layout = Layout::for_options(&repo, &project.options)?;
     let root = project.layout.worktree.clone().expect("the fixture has a checkout");
+    #[cfg(feature = "status-monitor")]
+    let cached_paths;
     {
         let index = repo.index()?;
         let mut dirs = inventory::worktree_directories(&repo, &index)?;
-        dirs.files = Some(Box::new(excludes::FileFilter::new(&repo, &root, &index, true)?));
+        let files = excludes::FileFilter::new(&repo, &root, &index, true, &project.tracked_paths)?;
+        #[cfg(feature = "status-monitor")]
+        {
+            cached_paths = gix_parallel::OwnShared::downgrade(&files.tracked);
+        }
+        dirs.files = Some(Box::new(files));
         project.directory_inventory = Some(dirs);
     }
     #[cfg(feature = "status-monitor")]
     let status = {
         let mut status = project.worktree_status(&repo, Default::default())?;
         status.refresh(&repo, || false)?;
+        assert_eq!(
+            cached_paths.strong_count(),
+            2,
+            "the filter and baseline share the same path allocation"
+        );
         status
     };
     drop(repo);
@@ -810,16 +1124,16 @@ fn special_worktree_files_request_the_correct_refresh() {
         let mut monitor = monitor();
         monitor.observe(&modified(Path::new("/repo").join(path)), true, now);
         assert_eq!(
-            monitor.pending_worktree.worktree,
+            monitor.pending_worktree.immediate.worktree,
             Some(scope),
             "{path} invalidates its required scope"
         );
         assert_eq!(
-            monitor.pending_worktree.ignores, ignores,
+            monitor.pending_worktree.immediate.ignores, ignores,
             "{path} identifies ignore changes"
         );
         assert_eq!(
-            monitor.pending_worktree.attributes, attributes,
+            monitor.pending_worktree.immediate.attributes, attributes,
             "{path} identifies attribute/submodule changes"
         );
         assert_eq!(
@@ -837,13 +1151,13 @@ fn case_and_unicode_settings_apply_to_event_paths() {
     monitor.precompose_unicode = true;
     monitor.observe(&modified("/REPO/src/.GITIGNORE"), true, now);
     assert!(
-        monitor.pending_worktree.ignores,
+        monitor.pending_worktree.immediate.ignores,
         "case-insensitive filesystems recognize special filenames"
     );
-    monitor.pending_worktree = Changes::default();
+    monitor.pending_worktree = PendingWorktree::default();
     monitor.observe(&modified("/repo/a\u{308}"), true, now);
     assert_eq!(
-        monitor.pending_worktree.worktree,
+        monitor.pending_worktree.immediate.worktree,
         Some(Scope::Paths(vec![path_change("ä", EventKind::Modify, PathKind::File)])),
         "precomposed event paths match Git's index spelling"
     );
@@ -881,7 +1195,7 @@ fn directory_replacement_rebuilds_native_handles() {
         "remembered directory topology survives missing filesystem metadata"
     );
     assert_eq!(
-        monitor.pending_worktree.worktree,
+        monitor.pending_worktree.immediate.worktree,
         Some(Scope::Paths(vec![path_change("src", EventKind::Rename, PathKind::Any)])),
         "renamed directories invalidate all descendants without replacing the native path-kind hint"
     );
@@ -928,7 +1242,10 @@ fn index_and_metadata_dependencies_are_separate() {
         monitor.index_dirty && !monitor.inventory_dirty,
         "an index event compares topology before deciding to walk"
     );
-    assert!(monitor.pending_worktree.index, "index changes are explicitly surfaced");
+    assert!(
+        monitor.pending_worktree.immediate.index,
+        "index changes are explicitly surfaced"
+    );
     monitor.layout.dependencies.push(Dependency {
         path: "/repo/.git/info/exclude".into(),
         kind: DependencyKind::Ignore,
@@ -970,6 +1287,7 @@ fn repeated_loss_recovers_at_a_fixed_deadline_without_delaying_other_streams() {
     let interval = Duration::from_millis(75);
     monitor.options.retry_interval = interval;
     monitor.options.metadata_debounce = Duration::ZERO;
+    monitor.options.worktree_batch_interval = Duration::from_millis(10);
     let deadline = now + interval;
     monitor.process_batch(true, batch(Some(Loss::PoolChanged), vec![]), now, &mut out);
     assert_eq!(
@@ -990,12 +1308,16 @@ fn repeated_loss_recovers_at_a_fixed_deadline_without_delaying_other_streams() {
         None,
         "a cooldown alone does not wake the monitor"
     );
+    let file_edit = || batch(None, vec![modified("/repo/src/file")]);
+    monitor.process_batch(true, file_edit(), now, &mut out);
+    assert!(monitor.take_changes(now).worktree.is_some(), "the first edit publishes");
+    monitor.process_batch(true, file_edit(), now, &mut out);
 
     for elapsed in [1, 30, 74] {
         let at = now + Duration::from_millis(elapsed);
         let root = event("/repo", EventKind::Any, PathKind::Any);
         monitor.process_batch(true, batch(Some(Loss::Overflow), vec![root]), at, &mut out);
-        monitor.process_batch(true, batch(None, vec![modified("/repo/src/file")]), at, &mut out);
+        monitor.process_batch(true, file_edit(), at, &mut out);
         assert!(
             monitor.take_changes(at).is_empty(),
             "the full scan covers incomplete batches"
@@ -1132,7 +1454,7 @@ fn pathless_events_and_lost_coverage_invalidate_conservatively() {
         let mut monitor = monitor();
         monitor.process_batch(true, batch(None, vec![event]), now, &mut Outcome::default());
         assert_eq!(
-            monitor.pending_worktree.worktree,
+            monitor.pending_worktree.immediate.worktree,
             Some(Scope::All),
             "incomplete native observations cannot retain incremental state"
         );
@@ -1145,11 +1467,11 @@ fn pathless_events_and_lost_coverage_invalidate_conservatively() {
     let mut monitor = monitor();
     monitor.coverage_lost(false, now);
     assert!(
-        monitor.pending_metadata.take_due(now).configuration,
+        monitor.pending_metadata.take_due(now).changes.configuration,
         "metadata loss invalidates all semantic metadata"
     );
     assert_eq!(
-        monitor.pending_worktree.worktree,
+        monitor.pending_worktree.immediate.worktree,
         Some(Scope::All),
         "metadata loss can hide changed configuration or ignores"
     );
@@ -1165,7 +1487,7 @@ fn native_events_share_the_configured_scope_limits_until_publication() {
         project.observe(&modified("/repo/one"), true, now);
         if max_scopes > 0 && max_scope_bytes > 0 {
             assert!(
-                matches!(project.pending_worktree.worktree, Some(Scope::Paths(_))),
+                matches!(project.pending_worktree.immediate.worktree, Some(Scope::Paths(_))),
                 "a single path at the limit stays scoped"
             );
             project.observe(&modified("/repo/two"), true, now);
@@ -1486,7 +1808,7 @@ fn inventory_honors_nested_ignores_and_nested_repository_boundaries() -> TestRes
     monitor.nested_repositories = inventory.repositories;
     monitor.observe(&modified(root.join("nested/file")), true, Instant::now());
     assert_eq!(
-        monitor.pending_worktree.worktree,
+        monitor.pending_worktree.immediate.worktree,
         Some(Scope::Paths(vec![path_change(
             "nested",
             EventKind::Any,
@@ -2303,7 +2625,7 @@ fn unicode_and_case_aliases_use_the_native_physical_root_without_precomposition(
         let mut monitor = repo.monitor(Options::default())?;
         monitor.observe(&modified(physical.join("tracked")), true, Instant::now());
         assert_eq!(
-            monitor.pending_worktree.worktree,
+            monitor.pending_worktree.immediate.worktree,
             Some(Scope::Paths(vec![path_change(
                 "tracked",
                 EventKind::Modify,
@@ -2324,7 +2646,7 @@ fn unicode_and_case_aliases_use_the_native_physical_root_without_precomposition(
         );
         monitor.observe(&modified(physical.join(".git/index")), true, Instant::now());
         assert!(
-            monitor.pending_worktree.index,
+            monitor.pending_worktree.immediate.index,
             "native index events invalidate the selected index"
         );
         assert!(
@@ -2721,7 +3043,7 @@ fn all_worktrees_share_metadata_and_settle_without_reopening() -> TestResult {
         monitor
             .other_worktrees
             .values()
-            .all(|other| other.pending_worktree.worktree == Some(Scope::All)),
+            .all(|other| other.pending_worktree.immediate.worktree == Some(Scope::All)),
         "union loss invalidates every checkout baseline"
     );
     let options = Options {
@@ -3473,6 +3795,7 @@ fn existing_application_files_keep_their_native_path() -> TestResult {
         "the normalized file remains accessible to inventory"
     );
     let watches = inventory::additional_watches(&[InvalidationPath {
+        id: InvalidationId(1),
         path: normalized,
         changes: Changes {
             layout: true,

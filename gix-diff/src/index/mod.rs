@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use bstr::BStr;
+use gix_error::Result;
 
 /// What to do after a [ChangeRef] was passed to the callback of [`index()`](crate::index()).
 ///
@@ -103,3 +104,28 @@ pub type Change = ChangeRef<'static, 'static>;
 
 mod change;
 pub(super) mod function;
+
+/// Entries and paths provided by a [`Source`].
+pub mod source;
+
+/// A repeatable, sorted source of unconflicted, non-sparse entries for the left side of [`crate::index()`].
+pub trait Source {
+    /// Call `cb` in index order for every entry in `self` whose path starts with `prefix`.
+    /// Stop immediately if `cb` returns `Break` or an error and propagate that result.
+    /// Return `Continue` after a complete traversal.
+    ///
+    /// `prefix` is a byte prefix, not necessarily a complete directory name. An implementation
+    /// may use it to skip unrelated entries or visit the entire source if that is cheaper.
+    /// [`crate::index()`] applies the full pathspec to each entry during the comparison.
+    /// Keep [`source::Entry::index`] relative to the entire source even when skipping entries.
+    /// An empty `prefix` requests all entries.
+    ///
+    /// Before calling `cb` even once, return an error if `self` is sparse or contains unmerged
+    /// entries, even outside `prefix`. Sources that guarantee these invariants by construction
+    /// need not scan their entries to validate them again.
+    fn visit<'a>(
+        &'a self,
+        prefix: &BStr,
+        cb: &mut dyn FnMut(source::Entry<'a, '_>) -> Result<Action>,
+    ) -> Result<Action>;
+}

@@ -1,11 +1,12 @@
 use std::{collections::BTreeMap, path::Path};
 
 use gix::{
+    bstr::BStr,
     notify::{Changes, Scope},
     status::{
         Item, WorktreeStatusHandle,
         index_worktree::Item as WorktreeItem,
-        monitor::{Change, ItemKey, Refresh},
+        monitor::{Change, ItemKey, Refresh, SnapshotId},
     },
 };
 use gix_error::TestResult;
@@ -65,11 +66,7 @@ fn assert_delta_reconstructs(previous: &[Item], update: &Refresh) {
         previous.len(),
         "the fixture has one status item per side, path and origin"
     );
-    for change in update.changes() {
-        let previous = match change {
-            Change::Deletion(previous) | Change::Modification { previous, .. } => previous,
-            Change::Addition(_) => continue,
-        };
+    for previous in update.changes().filter_map(Change::previous) {
         let removed = items
             .remove(&ItemKey::from(previous))
             .expect("delta removals identify an existing previous item");
@@ -78,11 +75,7 @@ fn assert_delta_reconstructs(previous: &[Item], update: &Refresh) {
             "delta previous values preserve exact owned item metadata"
         );
     }
-    for change in update.changes() {
-        let current = match change {
-            Change::Addition(current) | Change::Modification { current, .. } => current,
-            Change::Deletion(_) => continue,
-        };
+    for current in update.changes().filter_map(Change::current) {
         assert!(
             items.insert(ItemKey::from(current), current.clone()).is_none(),
             "delta additions identify vacant side, path and origin keys after all removals"
@@ -157,6 +150,11 @@ fn one_refresh_reports_additions_deletions_and_modifications() -> TestResult {
         ),
         "the tracked path changes from modified to removed within the same status side"
     );
+    assert_eq!(
+        update.changes().flat_map(Change::locations).collect::<Vec<_>>(),
+        ["gone", "new", "tracked"],
+        "each ordinary change contributes one path, even a deletion or modification"
+    );
     assert_delta_reconstructs(&previous, &update);
     Ok(())
 }
@@ -190,6 +188,53 @@ fn staging_a_path_deletes_the_worktree_item_and_adds_the_staged_item() -> TestRe
         "staging adds a separate HEAD-to-index status item"
     );
     assert_delta_reconstructs(&previous, &update);
+    Ok(())
+}
+
+#[test]
+fn locations_follow_a_changed_rename_source_and_staging() -> TestResult {
+    let fixture = fixture_rw()?;
+    let root = fixture.path();
+    std::fs::rename(root.join("a"), root.join("moved"))?;
+    let last = std::fs::read(root.join("z"))?;
+    std::fs::remove_file(root.join("z"))?;
+    let (_project, mut monitor) = super::rewrite_monitor(root, Default::default())?;
+    let initial = refresh(&mut monitor, root)?;
+    let added = initial
+        .changes()
+        .find(|change| change.current().is_some_and(|item| item.location() == "moved"))
+        .expect("the initial rename is an addition");
+    assert_eq!(added.previous(), None);
+    assert_eq!(added.locations().collect::<Vec<_>>(), ["moved", "a"]);
+
+    std::fs::write(root.join("moved"), last)?;
+    let update = super::refresh_rewrite_path(&mut monitor, root, "moved")?;
+    let changed = update
+        .changes()
+        .find(|change| change.current().is_some_and(|item| item.location() == "moved"))
+        .expect("the destination keeps its key but changes source");
+    assert_eq!(changed.previous().and_then(Item::source_location), Some(BStr::new("a")));
+    assert_eq!(changed.current().and_then(Item::source_location), Some(BStr::new("z")));
+    assert_eq!(
+        changed.locations().collect::<Vec<_>>(),
+        ["moved", "a", "z"],
+        "both the former and the new source can have stale cached data"
+    );
+
+    git(root, &["add", "--all"])?;
+    let staged = super::refresh_rewrite_index(&mut monitor, root)?;
+    let removed = staged
+        .changes()
+        .find(|change| change.previous().is_some_and(|item| item.location() == "moved"))
+        .expect("staging removes the worktree rename");
+    assert_eq!(removed.current(), None);
+    assert_eq!(removed.locations().collect::<Vec<_>>(), ["moved", "z"]);
+    let added = staged
+        .changes()
+        .find(|change| change.current().is_some_and(|item| item.location() == "moved"))
+        .expect("staging adds the HEAD-to-index rename");
+    assert_eq!(added.current().and_then(Item::source_location), Some(BStr::new("z")));
+    assert_eq!(added.locations().collect::<Vec<_>>(), ["moved", "z"]);
     Ok(())
 }
 
@@ -311,15 +356,27 @@ fn stat_metadata_changes_report_exact_previous_and_current_items() -> TestResult
 fn clean_idle_refresh_has_no_delta() -> TestResult {
     let fixture = gix_testtools::scripted_fixture_read_only("make_status_monitor_index.sh")?;
     let root = fixture.as_path();
-    let (_project, mut monitor) = super::monitor(root)?;
-    refresh(&mut monitor, root)?;
+    let (project, mut monitor) = super::monitor(root)?;
+    let initial = refresh(&mut monitor, root)?;
+    let id: SnapshotId = initial.snapshot().id();
+    assert_eq!(initial.previous_id(), None, "the first snapshot has no predecessor");
+    assert_eq!(initial.snapshot().clone().id(), id, "clones share one publication");
+    let mut other = project.worktree_status(&open(root)?, Default::default())?;
+    let other = refresh(&mut other, root)?;
+    assert_ne!(other.snapshot().id(), id, "handles have independent identities");
     let previous = cached_items(&monitor);
 
     let update = refresh(&mut monitor, root)?;
+    assert_eq!(update.previous_id(), Some(id));
+    assert_eq!(update.snapshot().id(), id, "a cache hit reuses the snapshot");
     assert!(
         !update.changed() && !update.coverage().staged() && update.coverage().unstaged().is_none(),
         "an idle refresh has no coverage, changed flag, or delta"
     );
+    monitor.invalidate_changes(&Changes::index());
+    let verified = refresh(&mut monitor, root)?;
+    assert_eq!(verified.previous_id(), Some(id));
+    assert_eq!(verified.snapshot().id(), id, "verifying an unchanged index is a no-op");
     assert_delta_reconstructs(&previous, &update);
     Ok(())
 }
@@ -330,7 +387,7 @@ fn repeated_modified_classifications_keep_coverage_without_an_item_delta() -> Te
     let root = fixture.path();
     std::fs::write(root.join("tracked"), "change one\n")?;
     let (_project, mut monitor) = super::monitor(root)?;
-    refresh(&mut monitor, root)?;
+    let id = refresh(&mut monitor, root)?.snapshot().id();
     let previous = cached_items(&monitor);
 
     std::fs::write(root.join("tracked"), "change two\n")?;
@@ -338,7 +395,30 @@ fn repeated_modified_classifications_keep_coverage_without_an_item_delta() -> Te
         worktree: scope(&["tracked"]),
         ..Default::default()
     });
+    assert!(monitor.refresh(&open(root)?, || true).is_err());
+    assert_eq!(
+        monitor.snapshot().map(super::Snapshot::id),
+        Some(id),
+        "cancellation preserves the baseline"
+    );
+    let index_path = open(root)?.index_path().to_owned();
+    let index = std::fs::read(&index_path)?;
+    std::fs::write(&index_path, "broken index")?;
+    assert!(monitor.refresh(&open(root)?, || false).is_err());
+    assert_eq!(
+        monitor.snapshot().map(super::Snapshot::id),
+        Some(id),
+        "a failed refresh publishes nothing"
+    );
+    std::fs::write(&index_path, index)?;
+
     let update = refresh(&mut monitor, root)?;
+    assert_eq!(update.previous_id(), Some(id), "a retry follows the last success");
+    assert_ne!(
+        update.snapshot().id(),
+        id,
+        "rechecking modified contents advances identity"
+    );
     assert!(
         !update.changed(),
         "same-sized content edits can leave owned status items equal"
@@ -353,5 +433,55 @@ fn repeated_modified_classifications_keep_coverage_without_an_item_delta() -> Te
         "content-derived caches still receive refresh coverage"
     );
     assert_delta_reconstructs(&previous, &update);
+    Ok(())
+}
+
+#[test]
+fn rename_coverage_ignores_unrelated_tracked_modifications() -> TestResult {
+    let fixture = fixture_rw()?;
+    let root = fixture.path();
+    let files: Vec<_> = (0..128).map(|i| root.join(format!("file-{i}"))).collect();
+    for file in &files {
+        std::fs::write(file, "original\n")?;
+    }
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-qm", "track unrelated files"])?;
+    for file in &files {
+        std::fs::write(file, "modified contents\n")?;
+    }
+    let contents = std::fs::read(root.join("a"))?;
+    std::fs::remove_file(root.join("a"))?;
+    let (_project, mut monitor) = super::rewrite_monitor(root, Default::default())?;
+    let initial = refresh(&mut monitor, root)?;
+    assert_eq!(initial.snapshot().len(), 129, "128 modifications and a deletion");
+
+    std::fs::write(root.join("tracked"), "edited\n")?;
+    let edit = super::refresh_rewrite_path(&mut monitor, root, "tracked")?;
+    assert_eq!(
+        edit.coverage().unstaged().cloned(),
+        scope(&["tracked"]),
+        "without destinations only the edited path needs rechecking"
+    );
+
+    std::fs::write(root.join("destination"), contents)?;
+    let paired = super::refresh_rewrite_path(&mut monitor, root, "destination")?;
+    assert!(
+        super::has_worktree_rewrite(&monitor, "a", "destination", false),
+        "the retained deletion pairs with a late destination"
+    );
+    assert!(
+        matches!(paired.coverage().unstaged(), Some(Scope::Paths(paths)) if paths.len() == 2)
+            && paired.coverage().covers_worktree_path("a".into()),
+        "only the destination and its retained source participate"
+    );
+
+    std::fs::write(root.join("destination"), "different\n")?;
+    let late = super::refresh_rewrite_path(&mut monitor, root, "tracked")?;
+    assert!(
+        matches!(late.coverage().unstaged(), Some(Scope::Paths(paths)) if paths.len() == 3)
+            && late.coverage().covers_worktree_path("a".into())
+            && late.coverage().covers_worktree_path("destination".into()),
+        "both candidates are reconsidered even before the destination event arrives"
+    );
     Ok(())
 }

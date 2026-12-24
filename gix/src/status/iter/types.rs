@@ -154,11 +154,22 @@ impl From<gix_diff::index::Change> for Item {
 
 /// Access
 impl Item {
-    /// Return the relative path at which the item can currently be found in the working tree or index.
+    /// The repository-relative path of this item, or the destination of a rename or copy.
+    /// For deletions this is the path that was removed.
     pub fn location(&self) -> &BStr {
         match self {
             Item::IndexWorktree(change) => change.rela_path(),
             Item::TreeIndex(change) => change.location(),
+        }
+    }
+
+    /// The repository-relative source of a staged or worktree rename or copy.
+    /// Other items have no source. Use [`Self::location()`] for the destination.
+    pub fn source_location(&self) -> Option<&BStr> {
+        match self {
+            Item::TreeIndex(gix_diff::index::Change::Rewrite { source_location, .. }) => Some(source_location.as_ref()),
+            Item::IndexWorktree(index_worktree::Item::Rewrite { source, .. }) => Some(source.rela_path()),
+            _ => None,
         }
     }
 }

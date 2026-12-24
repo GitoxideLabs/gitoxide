@@ -4,7 +4,7 @@ use gix_hash::ObjectId;
 use crate::{
     entry,
     extension::{Signature, UntrackedCache},
-    util::{read_u32, split_at_byte_exclusive, var_int},
+    util::{read_u32, split_at_byte_exclusive, var_int, write_varint},
 };
 
 impl UntrackedCache {
@@ -159,18 +159,6 @@ impl UntrackedCache {
         )?;
         out.write_all(&data)
     }
-}
-
-fn write_varint(out: &mut Vec<u8>, mut value: usize) {
-    let mut buffer = [0u8; 10];
-    let mut position = buffer.len() - 1;
-    buffer[position] = (value & 0x7f) as u8;
-    while value > 0x7f {
-        value = (value >> 7) - 1;
-        position -= 1;
-        buffer[position] = 0x80 | (value & 0x7f) as u8;
-    }
-    out.extend_from_slice(&buffer[position..]);
 }
 
 fn write_stat(out: &mut Vec<u8>, stat: entry::Stat) {

@@ -420,7 +420,9 @@ pub mod watch {
                 additional_paths: self
                     .additional_paths
                     .into_iter()
-                    .map(|path| gix::notify::InvalidationPath {
+                    .enumerate()
+                    .map(|(index, path)| gix::notify::InvalidationPath {
+                        id: gix::notify::InvalidationId(index as u64),
                         path,
                         changes: gix::notify::Changes {
                             references: true,

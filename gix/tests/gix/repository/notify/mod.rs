@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use gix::notify::{
-    Changes, CoverageStatus, DependencyKind, InvalidationPath, Layout, Options, Outcome, RepositoryMonitor, Scope,
-    WorktreeChange, WorktreeCoverage,
+    Changes, CoverageStatus, DependencyKind, InvalidationId, InvalidationPath, Layout, Options, Outcome,
+    RepositoryMonitor, Scope, WorktreeChange, WorktreeCoverage,
 };
 use gix_error::TestResult;
 
@@ -92,6 +92,13 @@ fn overflowing_scheduling_durations_are_rejected() -> TestResult {
             },
         ),
         (
+            "worktree batch interval",
+            Options {
+                worktree_batch_interval: Duration::MAX,
+                ..Options::default()
+            },
+        ),
+        (
             "retry interval",
             Options {
                 retry_interval: Duration::MAX,
@@ -131,42 +138,41 @@ async fn async_service_readiness_and_shutdown_keep_the_shared_repository_behavio
     let (repo, _fixture) = crate::basic_rw_repo()?;
     let root = repo.workdir().expect("the fixture has a worktree").to_owned();
     let git_dir = repo.git_dir().to_owned();
-    let mut monitor = repo.monitor(worktree_only(WorktreeCoverage::All))?;
-    let open_at = git_dir.clone();
-    let (next, baseline) = monitor
-        .service_async(Instant::now(), move || gix::open_opts(&open_at, crate::restricted()))
+    let service = |monitor: &mut RepositoryMonitor, git_dir: &mut std::path::PathBuf| {
+        monitor.service(Instant::now(), || gix::open_opts(&*git_dir, crate::restricted()))
+    };
+    let (owner, baseline) = repo
+        .monitor(worktree_only(WorktreeCoverage::All))?
+        .into_async(git_dir)
+        .with_blocking(service)
         .await?;
-    monitor = next;
     assert!(
         baseline.errors.is_empty(),
         "async inventory and native registration succeed: {:?}",
         baseline.errors
     );
     assert_worktree_only(&baseline.changes);
-    monitor.rescan();
-    let baseline = monitor.service(Instant::now(), || gix::open_opts(&git_dir, crate::restricted()));
+    let (owner, baseline) = owner
+        .with_blocking(move |monitor, git_dir| {
+            monitor.rescan();
+            service(monitor, git_dir)
+        })
+        .await?;
     assert!(
         baseline.errors.is_empty(),
         "blocking service preserves async readiness after rebuilding coverage"
     );
-    let open_at = git_dir.clone();
-    let (next, verified) = monitor
-        .service_async(Instant::now(), move || gix::open_opts(&open_at, crate::restricted()))
-        .await?;
-    monitor = next;
+    let (mut owner, verified) = owner.with_blocking(service).await?;
     assert!(
         verified.errors.is_empty(),
         "rebuilt coverage completes its startup verification"
     );
     std::fs::write(root.join("async-change"), b"data")?;
-    let monitor = tokio::time::timeout(Duration::from_secs(5), async {
+    let owner = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            monitor.ready_async().await;
-            let open_at = git_dir.clone();
-            let (next, outcome) = monitor
-                .service_async(Instant::now(), move || gix::open_opts(&open_at, crate::restricted()))
-                .await?;
-            monitor = next;
+            owner.monitor().ready_async().await;
+            let (next, outcome) = owner.with_blocking(service).await?;
+            owner = next;
             assert!(
                 outcome.errors.is_empty(),
                 "async service preserves monitor diagnostics: {:?}",
@@ -180,10 +186,10 @@ async fn async_service_readiness_and_shutdown_keep_the_shared_repository_behavio
                 break;
             }
         }
-        Ok::<_, gix::Error>(monitor)
+        Ok::<_, gix::Error>(owner)
     })
     .await??;
-    monitor.shutdown_async().await?;
+    owner.shutdown().await?;
     Ok(())
 }
 
@@ -298,6 +304,10 @@ fn manual_monitor_refresh_invalidates_every_enabled_cache() -> TestResult {
 }
 
 fn assert_options(actual: &Options, expected: &Options) {
+    assert_eq!(
+        actual.worktree_batch_interval, expected.worktree_batch_interval,
+        "the options accessor reports the worktree batch interval"
+    );
     assert_eq!(
         (
             actual.metadata,
@@ -656,7 +666,8 @@ fn pattern_dependencies_respect_permissions_and_watch_boundaries() -> TestResult
             dependency.kind == DependencyKind::Attributes && dependency.path == outside.join("git/attributes")
         })
         .expect("callers can select external candidates even when the file is missing");
-    let additional = InvalidationPath::from(attributes);
+    let additional = InvalidationPath::from_dependency(InvalidationId(7), attributes);
+    assert_eq!(additional.id, InvalidationId(7));
     assert!(additional.changes.attributes && !additional.changes.ignores);
     let monitor = repo.monitor(Options::default())?;
     assert!(
@@ -785,6 +796,7 @@ fn all_coverage_services_a_malformed_index_without_opening_a_repository() -> Tes
         poll_interval: Duration::from_millis(800),
         metadata_debounce: Duration::from_millis(17),
         max_latency: Duration::from_millis(41),
+        worktree_batch_interval: Duration::from_millis(60),
         retry_interval: Duration::from_millis(83),
         ..worktree_only(WorktreeCoverage::All)
     };
@@ -1328,32 +1340,62 @@ mod native {
         let repo = gix::open_opts(fixture.path(), crate::restricted())?;
         let root = repo.workdir().expect("the fixture has a worktree");
         std::fs::write(root.join("new"), "prepared before monitoring\n")?;
+        std::fs::write(root.join("other"), "prepared before monitoring\n")?;
+        let interval = Duration::from_millis(60);
         let mut monitor = repo.monitor(Options {
             metadata_debounce: Duration::ZERO,
+            worktree_batch_interval: interval,
             ..Options::default()
         })?;
         let mut quiet_since = Instant::now();
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            let out = monitor.service(Instant::now(), || gix::open_opts(root, crate::restricted()));
-            assert!(out.errors.is_empty(), "startup succeeds: {:?}", out.errors);
+        wait_for(&mut monitor, &repo, "startup to settle", |out| {
             if !out.changes.is_empty() || out.statistics.received != 0 {
                 quiet_since = Instant::now();
             }
-            if quiet_since.elapsed() >= Duration::from_millis(500) {
+            quiet_since.elapsed() >= Duration::from_millis(500)
+        });
+        std::fs::write(root.join("new"), "first edit after startup\n")?;
+        let deadline = Instant::now() + TIMEOUT;
+        let now = loop {
+            let now = Instant::now();
+            let out = monitor.service(now, || gix::open_opts(root, crate::restricted()));
+            assert!(
+                out.errors.is_empty(),
+                "processing the first edit succeeds: {:?}",
+                out.errors
+            );
+            if matches!(out.changes.worktree, Some(Scope::Paths(paths)) if paths.iter().any(|path| path.path == "new"))
+            {
+                break now;
+            }
+            assert!(Instant::now() < deadline, "the first edit must publish");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        // Hold the monitor's clock in the batching window while waiting for native delivery.
+        std::fs::write(root.join("other"), "edited inside the window\n")?;
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let out = monitor.service(now, || gix::open_opts(root, crate::restricted()));
+            assert!(out.errors.is_empty(), "processing the edit succeeds: {:?}", out.errors);
+            assert_eq!(out.changes.worktree, None, "the edit waits for the batch deadline");
+            if monitor
+                .next_timeout(now)
+                .is_some_and(|wait| !wait.is_zero() && wait <= interval)
+            {
                 break;
             }
-            assert!(Instant::now() < deadline, "startup must settle");
+            assert!(Instant::now() < deadline, "an edit must be queued before staging");
             std::thread::sleep(Duration::from_millis(10));
         }
         gix_testtools::git(root, "add -- new")?;
         let deadline = Instant::now() + TIMEOUT;
         loop {
-            let out = monitor.service(Instant::now(), || gix::open_opts(root, crate::restricted()));
+            let out = monitor.service(now, || gix::open_opts(root, crate::restricted()));
             assert!(out.errors.is_empty(), "index refresh succeeds: {:?}", out.errors);
             assert_eq!(
                 out.changes.worktree, None,
-                "staging alone does not invalidate worktree content"
+                "staging leaves the queued worktree edit on its deadline"
             );
             assert_eq!(
                 (out.statistics.added, out.statistics.removed),
@@ -1366,6 +1408,12 @@ mod native {
             assert!(Instant::now() < deadline, "the index change must be reported");
             std::thread::sleep(Duration::from_millis(10));
         }
+        let out = monitor.service(now + interval, || gix::open_opts(root, crate::restricted()));
+        assert!(out.errors.is_empty(), "publishing the batch succeeds: {:?}", out.errors);
+        assert!(
+            matches!(out.changes.worktree, Some(Scope::Paths(paths)) if paths.iter().any(|path| path.path == "other")),
+            "the queued edit to other publishes after staging"
+        );
         Ok(())
     }
 
@@ -2392,6 +2440,7 @@ mod all_worktrees {
             let mut monitor = repo.monitor(Options {
                 additional_paths: vec![
                     InvalidationPath {
+                        id: InvalidationId(1),
                         path: missing.clone(),
                         changes: Changes {
                             operations: true,
@@ -2399,6 +2448,7 @@ mod all_worktrees {
                         },
                     },
                     InvalidationPath {
+                        id: InvalidationId(2),
                         path: directory.clone(),
                         changes: Changes {
                             attributes: true,
@@ -2413,22 +2463,49 @@ mod all_worktrees {
             wait_for_quiet(&mut monitor, &repo, "additional-path startup", |_| true);
             std::fs::create_dir_all(missing.parent().expect("the missing file has parents"))?;
             wait_for_quiet(&mut monitor, &repo, "missing-parent discovery", |out| {
-                out.changes.operations
+                out.changes.operations && out.additional_invalidations.contains(&InvalidationId(1))
             });
             std::fs::write(&missing, b"application state")?;
             wait_for_quiet(&mut monitor, &repo, "additional lock-file creation", |out| {
-                out.changes.operations
+                out.changes.operations && out.additional_invalidations.contains(&InvalidationId(1))
             });
             let replacement = missing.with_extension("replacement");
             std::fs::write(&replacement, b"replacement state")?;
             std::fs::rename(&replacement, &missing)?;
             wait_for_quiet(&mut monitor, &repo, "atomic application-state replacement", |out| {
-                out.changes.operations
+                out.changes.operations && out.additional_invalidations.contains(&InvalidationId(1))
             });
             std::fs::write(directory.join("nested/event"), b"event")?;
             wait_for(&mut monitor, &repo, "external directory descendant", |out| {
-                out.changes.attributes
+                out.changes.attributes && out.additional_invalidations.contains(&InvalidationId(2))
             });
+            Ok(())
+        }
+
+        #[test]
+        fn application_only_write_reports_its_id_and_statistics_without_git_changes() -> TestResult {
+            let Some(fixture) = writable_fixture("files")? else {
+                return Ok(());
+            };
+            let repo = gix::open_opts(fixture.path().join("main"), crate::restricted())?;
+            let path = fixture.path().join("application-state.lock");
+            let mut monitor = repo.monitor(Options {
+                metadata: false,
+                worktree_coverage: None,
+                additional_paths: vec![InvalidationPath {
+                    id: InvalidationId(0),
+                    path: path.clone(),
+                    changes: Changes::default(),
+                }],
+                ..Options::default()
+            })?;
+            wait_for_quiet(&mut monitor, &repo, "application startup", |_| true);
+            std::fs::write(path, b"state")?;
+            let out = wait_for(&mut monitor, &repo, "ID-only write", |out| {
+                out.additional_invalidations == [InvalidationId(0)]
+            });
+            assert!(out.changes.is_empty(), "the write only invalidates application state");
+            assert!(out.statistics.received > 0, "the ID releases accumulated event counts");
             Ok(())
         }
 
@@ -2443,6 +2520,7 @@ mod all_worktrees {
                 metadata: false,
                 worktree_coverage: None,
                 additional_paths: vec![InvalidationPath {
+                    id: InvalidationId(1),
                     path: path.clone(),
                     changes: Changes {
                         operations: true,
@@ -2465,6 +2543,7 @@ mod all_worktrees {
                     "additional-path coverage succeeds: {:?}",
                     out.errors
                 );
+                assert_eq!(out.additional_invalidations, [InvalidationId(1)]);
                 assert_worktree_only(&out.changes);
                 assert_eq!(
                     out.changes.worktree,
@@ -2475,7 +2554,7 @@ mod all_worktrees {
             wait_for_quiet(&mut monitor, &repo, "additional-only startup", |_| true);
             std::fs::write(path, b"state")?;
             let out = wait_for(&mut monitor, &repo, "additional-only write", |out| {
-                out.changes.worktree.is_some()
+                out.changes.worktree.is_some() && out.additional_invalidations == [InvalidationId(1)]
             });
             assert_worktree_only(&out.changes);
             Ok(())
@@ -2579,6 +2658,7 @@ mod all_worktrees {
                 let out = service(monitor, repo);
                 observed |= done(&out);
                 if !out.changes.is_empty()
+                    || !out.additional_invalidations.is_empty()
                     || !out.other_worktrees.is_empty()
                     || out.statistics.received != 0
                     || out.statistics.rescans != 0

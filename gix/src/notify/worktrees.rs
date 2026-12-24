@@ -7,8 +7,8 @@ use std::{
 use gix_error::{ErrorExt, ResultExt, message};
 
 use super::{
-    Changes, Event, EventKind, Layout, Options, RepositoryMonitor, Scope, Statistics, WorktreeChange, WorktreeChanges,
-    absolute_path, same_path, strip_prefix,
+    Changes, Event, EventKind, InvalidationId, Layout, Options, RepositoryMonitor, Scope, Statistics, WorktreeChange,
+    WorktreeChanges, absolute_path, same_path, strip_prefix,
 };
 use crate::{Error, Repository, Result, bstr::BStr};
 
@@ -118,8 +118,15 @@ impl RepositoryMonitor {
 // Collect index and worktree invalidations for one checkout.
 impl RepositoryMonitor {
     pub(super) fn take_changes(&mut self, now: Instant) -> Changes {
-        let mut changes = self.pending_metadata.take_due(now);
-        changes.merge_with_options(std::mem::take(&mut self.pending_worktree), &self.options);
+        let (changes, ids) = self.take_invalidations(now);
+        debug_assert!(ids.is_empty(), "only the primary watches application dependencies");
+        changes
+    }
+
+    pub(super) fn take_invalidations(&mut self, now: Instant) -> (Changes, Vec<InvalidationId>) {
+        let pending = self.pending_metadata.take_due(now);
+        let mut changes = pending.changes;
+        self.pending_worktree.merge_due(&mut changes, now, &self.options);
         if !self.options.metadata {
             changes = Changes {
                 worktree: changes.worktree,
@@ -129,28 +136,36 @@ impl RepositoryMonitor {
         if let Some(Scope::Paths(paths)) = &mut changes.worktree {
             paths.sort_by(|a, b| a.path.cmp(&b.path));
         }
-        changes
+        (changes, pending.additional.into_iter().collect())
+    }
+
+    pub(super) fn is_index_path(&self, path: &Path, may_rename: bool) -> bool {
+        if same_path(path, &self.layout.index, self.ignore_case) {
+            return true;
+        }
+        if !may_rename {
+            return false;
+        }
+        let mut index_lock = self.layout.index.as_os_str().to_owned();
+        index_lock.push(".lock");
+        same_path(path, Path::new(&index_lock), self.ignore_case)
     }
 
     pub(super) fn observe_index(&mut self, event: &Event, now: Instant) {
         if !self.worktree_enabled() {
             return;
         }
-        let mut index_lock = self.layout.index.as_os_str().to_owned();
-        index_lock.push(".lock");
         for path in &event.paths {
             let path = if self.precompose_unicode {
                 gix_utils::str::precompose_path(path.as_path().into())
             } else {
                 path.as_path().into()
             };
-            if same_path(&path, &self.layout.index, self.ignore_case)
-                || matches!(event.kind, EventKind::Rename | EventKind::Any)
-                    && same_path(&path, Path::new(&index_lock), self.ignore_case)
-            {
-                self.pending_worktree.index = true;
+            if self.is_index_path(&path, matches!(event.kind, EventKind::Rename | EventKind::Any)) {
+                self.pending_worktree.add(Changes::index(), &self.options);
                 self.index_dirty = true;
                 self.maintenance = Some(now);
+                break;
             }
         }
     }
@@ -325,7 +340,7 @@ impl RepositoryMonitor {
                 }
                 // Do not relabel pending old-root paths as paths in the new checkout.
                 other.pending_metadata = super::Pending::default();
-                other.pending_worktree = Changes::default();
+                other.pending_worktree = super::PendingWorktree::default();
             }
             other.maintenance = None;
             other.maintain(&repo, now, statistics, errors)?;

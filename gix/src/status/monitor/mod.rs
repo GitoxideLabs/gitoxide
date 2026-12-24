@@ -150,6 +150,9 @@
 //!
 //! ### On-demand status
 //!
+//! [Subscriptions](crate::status::monitor::Subscriptions) manages checkout opening, status handles and
+//! one-shot retry deadlines for on-demand consumers. For manually managed handles, use the following strategy.
+//!
 //! While the status view is hidden, the event loop can omit the refresh timeout. It waits until
 //! the application requests status or [`next_timeout_with_status()`](crate::notify::RepositoryMonitor::next_timeout_with_status)
 //! expires, whichever comes first.
@@ -170,7 +173,9 @@ for an example that switches between these strategies without polling."
 
 use std::{
     collections::{BTreeMap, HashSet},
+    num::NonZeroUsize,
     ops::Bound,
+    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
@@ -196,9 +201,81 @@ use handle::WorktreeStatusHandle;
 mod index;
 mod rewrites;
 pub(crate) mod submodules;
+/// Select a checkout and how to refresh its status with [`Subscriptions`].
+pub mod subscriptions;
 #[cfg(test)]
 mod tests;
 use submodules::Work;
+
+/// Compute status on demand for any checkout watched by one [`RepositoryMonitor`].
+///
+/// For example, an editor can watch every worktree but compute status only for tabs the user
+/// opens. Keep one collection for the lifetime of the project. Each [request](Self::refresh)
+/// opens the checkout and reuses its [`WorktreeStatusHandle`] or creates one on first use.
+/// Use separate collections for views that need independent status options and baselines.
+///
+/// [`RepositoryMonitor::update_subscriptions()`] selects which additional worktrees to watch.
+/// It doesn't request status for them. Conversely, [dropping a baseline](Self::remove) doesn't
+/// stop the monitor from watching that checkout.
+///
+/// # Example: switching between worktree tabs
+///
+/// The application starts in a linked worktree. It keeps servicing notifications even while
+/// a tab is hidden, but only requests a snapshot when it needs to display one.
+///
+/// ```no_run
+/// # fn example(linked: &std::path::Path) -> gix::Result<()> {
+/// use std::time::Instant;
+/// use gix::status::monitor::{Subscriptions, subscriptions::{CheckoutId, RefreshMode}};
+///
+/// let open = || gix::open(linked);
+/// let mut monitor = open()?.monitor(gix::notify::Options {
+///     all_worktrees: true,
+///     ..Default::default()
+/// })?;
+/// let mut statuses = Subscriptions::default();
+/// let options = |_: &gix::Repository| Ok(Default::default());
+///
+/// // Discover the other worktrees without computing status for any of them.
+/// // Report watch errors but keep servicing the monitor: it automatically retries
+/// // failed registrations on subsequent service calls, even without new edits.
+/// for error in statuses.service(&mut monitor, Instant::now(), open).errors {
+///     eprintln!("watch: {error}");
+/// }
+///
+/// // The user opens the main worktree, then switches to the linked one.
+/// let main = CheckoutId::Other(None);
+/// let first = statuses.refresh(&monitor, &main, RefreshMode::Pending, options, || false)?;
+/// let primary = CheckoutId::Primary;
+/// let active = statuses.refresh(&monitor, &primary, RefreshMode::Pending, options, || false)?;
+/// println!("Linked worktree clean: {}", active.snapshot().is_clean());
+///
+/// // On a notification or service timeout, record changes without refreshing either tab.
+/// for error in statuses.service(&mut monitor, Instant::now(), open).errors {
+///     eprintln!("watch: {error}");
+/// }
+///
+/// // Back on the main tab, check whether the delta applies to the displayed snapshot.
+/// let current = statuses.refresh(&monitor, &main, RefreshMode::Pending, options, || false)?;
+/// if current.previous_id() == Some(first.snapshot().id()) {
+///     println!("Changed items: {}", current.changes().count());
+/// } else {
+///     println!("Rebuild the view from snapshot {:?}", current.snapshot().id());
+/// }
+///
+/// // The user closes the main tab rather than just switching away.
+/// statuses.remove(&main);
+/// # Ok(()) }
+/// ```
+///
+/// See [`take_due_retries()`](Self::take_due_retries) for rescheduling failed requests.
+#[derive(Default)]
+pub struct Subscriptions {
+    handles: BTreeMap<subscriptions::CheckoutId, WorktreeStatusHandle>,
+    // Opening and option resolution may fail before a handle exists. A wakeup is consumed
+    // independently of the handle's backoff, so a hidden view doesn't stay ready forever.
+    retries: BTreeMap<subscriptions::CheckoutId, std::time::Instant>,
+}
 
 /// Control status collection and submodule monitoring for one worktree.
 /// Use [`WorktreeStatusHandle::set_options()`] to change these at runtime.
@@ -211,7 +288,8 @@ pub struct Options {
     /// How staged rename/copy detection is configured. Defaults to repository configuration.
     pub tree_index_track_renames: crate::status::tree_index::TrackRenames,
     /// Optional worktree rename/copy detection, recomputed over retained status candidates.
-    /// Scoped refreshes check changed paths and rehash untracked candidates without walking clean tracked files.
+    /// Scoped refreshes also cover retained candidates reconsidered for pairing. Without copies,
+    /// this requires both a deletion and a destination and excludes unrelated tracked modifications.
     pub worktree_rewrites: Option<gix_diff::Rewrites>,
     /// Limit the number of threads used for tracked worktree status.
     ///
@@ -268,6 +346,15 @@ impl Refresh {
     /// The published snapshot, still available after the subscription closes.
     pub fn snapshot(&self) -> &Snapshot {
         &self.snapshot
+    }
+
+    /// The identity of the snapshot that [`Self::changes()`] and [`Self::coverage()`] advance from.
+    ///
+    /// `None` on the first successful refresh. On a cache hit this equals the current
+    /// [snapshot ID](Snapshot::id). If it differs from the ID a consumer last applied,
+    /// that consumer missed a refresh or switched handles and should rebuild from [`Self::snapshot()`].
+    pub fn previous_id(&self) -> Option<SnapshotId> {
+        self.previous.as_ref().map(Snapshot::id)
     }
 
     /// What this refresh recomputed, including any widening of the worktree scope.
@@ -333,6 +420,25 @@ impl RefreshCoverage {
     }
 }
 
+/// Opaque, process-local identity of one published status [snapshot](Snapshot).
+///
+/// IDs are unique across handles, even for the same checkout. Compare them for equality only;
+/// they are neither content hashes nor persistent repository identifiers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct SnapshotId(NonZeroUsize);
+
+impl SnapshotId {
+    fn next() -> Result<Self> {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        // Only uniqueness matters. Publication itself is guarded by the subscription.
+        NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .map(Self)
+            .ok_or_else(|| message("status snapshot IDs exhausted").raise())
+    }
+}
+
 /// The results of one successful status refresh, identified by checkout and baseline HEAD.
 ///
 /// Each `Ok` holds a [status item](Item), ordered by [`ItemKey`]. Each `Err` holds a shared
@@ -354,7 +460,13 @@ struct SnapshotData {
     scan_errors: usize,
     layout: OwnShared<Layout>,
     namespace: Option<gix_ref::Namespace>,
-    head: Head,
+    head: SnapshotHead,
+}
+
+#[derive(Clone, Debug)]
+struct SnapshotHead {
+    id: SnapshotId,
+    reference: Head,
 }
 
 /// Inspect the collected changes and any entry errors.
@@ -386,8 +498,16 @@ impl Snapshot {
     }
 }
 
-/// Identify the checkout and `HEAD` used to collect this snapshot.
+/// Identify the snapshot, its checkout and the `HEAD` used to collect it.
 impl Snapshot {
+    /// The identity of this publication. Clones and no-op refreshes keep the same ID.
+    ///
+    /// Rechecking status advances the ID even if [`Refresh::changes()`] is empty, for example
+    /// after editing an already modified file. Failed or interrupted refreshes publish no new ID.
+    pub fn id(&self) -> SnapshotId {
+        self.0.head.id
+    }
+
     /// Check whether `repo` still refers to the same checkout and `HEAD` as this snapshot.
     ///
     /// An application displaying cached status alongside the current branch name can use this check
@@ -402,7 +522,7 @@ impl Snapshot {
     pub fn matches_repository(&self, repo: &Repository) -> Result<bool> {
         Ok(self.0.namespace.as_ref() == repo.namespace()
             && self.0.layout.matches_repository(repo)?
-            && self.0.head == Head::read(repo)?)
+            && self.0.head.reference == Head::read(repo)?)
     }
 
     /// The absolute private Git directory identifying the checkout.
@@ -412,7 +532,7 @@ impl Snapshot {
 
     /// The commit used for this snapshot, or `None` for an unborn HEAD.
     pub fn head_id(&self) -> Option<gix_hash::ObjectId> {
-        self.0.head.commit_id()
+        self.0.head.reference.commit_id()
     }
 }
 
@@ -555,7 +675,7 @@ impl PendingRefresh {
 struct HeadTreeIndex {
     tree_id: gix_hash::ObjectId,
     protect: gix_validate::path::component::Options,
-    index: gix_index::State,
+    index: index::Tree,
 }
 
 impl Drop for WorktreeStatusHandle {
@@ -1003,17 +1123,23 @@ impl WorktreeStatusHandle {
                 staged = true;
                 pending = Some(Scope::All);
             }
+            let mut snapshot =
+                index::Snapshot::new(&index, stat_options, should_interrupt, &self.subscription.tracked_paths)?;
+            if let Some(head) = &self.head_tree_index {
+                snapshot.tree.share_entries_with(&head.index);
+            }
             OwnShared::new(IndexBaseline {
-                snapshot: index::Snapshot::new(&index, stat_options, should_interrupt)?,
+                snapshot,
                 checksum,
                 timestamp,
             })
         };
+        let index_changed = previous.is_none_or(|base| !OwnShared::ptr_eq(&base.index, &next_index));
         let head = match previous {
-            Some(base) if !self.pending.head && !staged => base.snapshot.0.head.clone(),
+            Some(base) if !self.pending.head && !staged => base.snapshot.0.head.reference.clone(),
             _ => {
                 let head = Head::read(repo)?;
-                staged |= previous.is_none_or(|base| base.snapshot.0.head != head);
+                staged |= previous.is_none_or(|base| base.snapshot.0.head.reference != head);
                 head
             }
         };
@@ -1046,16 +1172,19 @@ impl WorktreeStatusHandle {
                     || cached.protect.protect_hfs != protect.protect_hfs
                     || cached.protect.protect_ntfs != protect.protect_ntfs
             }) {
+                let expanded = repo.index_from_tree(&tree_id)?.into();
+                let mut compact = index::Tree::new(&expanded, should_interrupt, None)?;
+                compact.share_entries_with(&next_index.snapshot.tree);
                 next_tree_index = Some(HeadTreeIndex {
                     tree_id,
                     protect,
-                    index: repo.index_from_tree(&tree_id)?.into(),
+                    index: compact,
                 });
             }
             next_tree_index
                 .as_ref()
                 .or(self.head_tree_index.as_ref())
-                .map(|cached| &cached.index)
+                .map(|head| head.index.source(should_interrupt))
         } else {
             None
         };
@@ -1082,7 +1211,7 @@ impl WorktreeStatusHandle {
                     staged,
                     unstaged,
                     should_interrupt,
-                    tree_index,
+                    tree_index.as_ref().map(|source| source as &dyn gix_diff::index::Source),
                     Recorder {
                         entry_errors: Some(&mut entry_errors),
                         retain_needs_update: self
@@ -1149,18 +1278,10 @@ impl WorktreeStatusHandle {
             check_interrupted(should_interrupt)?;
             refresh_item_metadata(item, &index)?;
         }
-        // Without deleted sources or copy tracking, raw entries already are the final status.
-        let rewrite_options = self.options.worktree_rewrites.filter(|options| {
-            repo.workdir().is_some()
-                && (options.copies.is_some()
-                    || next.iter().any(|item| {
-                        matches!(
-                            item,
-                            Item::IndexWorktree(item)
-                                if item.summary() == Some(gix_status::index_as_worktree_with_renames::Summary::Removed)
-                        )
-                    }))
-        });
+        let rewrite_options = self
+            .options
+            .worktree_rewrites
+            .filter(|options| repo.workdir().is_some() && rewrites::needed(&next, *options));
         let unrewritten_snapshot = if let Some(options) = rewrite_options {
             let rewritten = rewrites::apply(
                 repo,
@@ -1168,36 +1289,52 @@ impl WorktreeStatusHandle {
                 &next,
                 options,
                 should_interrupt,
+                |path| {
+                    if !matches!(unstaged, Some(Scope::All)) {
+                        self.notifications
+                            .insert_worktree_path(&mut unstaged, path_change(path.to_owned()));
+                    }
+                },
                 Recorder {
                     entry_errors: Some(&mut entry_errors),
                     ..Default::default()
                 },
             )?;
-            // Global pairing rehashes retained candidates, so content caches need their coverage too.
-            for item in &next {
-                if matches!(unstaged, Some(Scope::All)) {
-                    break;
-                }
-                if matches!(item, Item::IndexWorktree(_)) {
-                    self.notifications
-                        .insert_worktree_path(&mut unstaged, path_change(item.location().to_owned()));
-                }
-            }
             Some(std::mem::replace(&mut next, rewritten))
         } else {
             None
         };
         next.sort_by(|a, b| ItemKey::from(a).cmp(&ItemKey::from(b)));
         check_interrupted(should_interrupt)?;
-        let mut items: Vec<_> = next.into_iter().map(Ok).collect();
-        items.extend(entry_errors.into_iter().map(Err));
-        let snapshot = Snapshot(OwnShared::new(SnapshotData {
-            items,
-            scan_errors,
-            layout: self.subscription.layout.clone(),
-            namespace: self.subscription.namespace.clone(),
-            head,
-        }));
+        let snapshot = if let Some(base) = &self.baseline
+            && !staged
+            && unstaged.is_none()
+            && next.iter().eq(base.snapshot.iter().flatten())
+        {
+            // Verifying an invalidation can leave both domains untouched. Still compare items:
+            // an index rewrite can update their embedded metadata without requiring a scan.
+            base.snapshot.clone()
+        } else {
+            let mut items: Vec<_> = next.into_iter().map(Ok).collect();
+            items.extend(entry_errors.into_iter().map(Err));
+            Snapshot(OwnShared::new(SnapshotData {
+                items,
+                scan_errors,
+                layout: self.subscription.layout.clone(),
+                namespace: self.subscription.namespace.clone(),
+                head: SnapshotHead {
+                    id: SnapshotId::next()?,
+                    reference: head,
+                },
+            }))
+        };
+        if (next_tree_index.is_some() || index_changed)
+            && let Some(head) = next_tree_index.as_mut().or(self.head_tree_index.as_mut())
+            && head.index.paths == next_index.snapshot.tree.paths
+        {
+            // Keep the baseline's allocation as the notification filter can also own it.
+            head.index.paths.clone_from(&next_index.snapshot.tree.paths);
+        }
         let baseline = Baseline {
             snapshot: snapshot.clone(),
             unrewritten: unrewritten_snapshot,
