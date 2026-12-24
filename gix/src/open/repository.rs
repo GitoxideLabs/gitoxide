@@ -411,7 +411,7 @@ impl ThreadSafeRepository {
             })
             .map(Into::into);
         let inferred_worktree_dir = worktree_dir;
-        let mut worktree_dir = loop {
+        let worktree_dir = loop {
             let mut worktree_dir = inferred_worktree_dir.clone();
             let mut is_bare = resolved.is_bare;
             // Git's precedence is: GIT_WORK_TREE, core.bare, core.worktree, inferred worktree.
@@ -463,7 +463,7 @@ impl ThreadSafeRepository {
                     *worktree = gix_path::relativize_with_prefix(worktree, current_dir).into_owned();
                 }
                 #[allow(unused_variables, reason = "Used when tracing is enabled at compile time.")]
-                if let Some(worktree_path) = worktree_dir.as_deref().filter(|wtd| !wtd.is_dir()) {
+                if let Some(worktree_path) = worktree_dir.as_deref().filter(|wtd| !current_dir.join(wtd).is_dir()) {
                     gix_trace::warn!(
                         "The configured worktree path \"{}\" is not a directory or doesn't exist - `core.worktree` may be misleading",
                         worktree_path.display()
@@ -498,17 +498,22 @@ impl ThreadSafeRepository {
                 if retain_inferred_worktree_when_bare {
                     // Preserve the submodule checkout before checking its ownership, not after initialization.
                     if let Some(worktree) = worktree_dir.as_ref() {
-                        _ = std::fs::read_dir(worktree).or_error()?;
+                        _ = std::fs::read_dir(current_dir.join(worktree)).or_error()?;
                     }
                 } else {
                     worktree_dir = None;
                 }
             }
 
+            if git_dir.is_absolute()
+                && let Some(worktree) = worktree_dir.as_mut().filter(|path| path.is_relative())
+            {
+                *worktree = absolute_path(worktree, current_dir)?;
+            }
             // A configured checkout can differ from the one used to determine initial trust.
             if let RepositoryTrust::Precomputed(trust @ Trust::Full) = &mut git_dir_trust
                 && let Some(worktree) = worktree_dir.as_deref()
-                && !gix_sec::identity::is_path_owned_by_current_user(worktree).unwrap_or(false)
+                && !gix_sec::identity::is_path_owned_by_current_user(&current_dir.join(worktree)).unwrap_or(false)
                 && let Err(err) = check_safe_directory(worktree)
             {
                 if bail_if_untrusted {
@@ -566,9 +571,6 @@ impl ThreadSafeRepository {
             None => git_dir.join("index"),
         };
         let index_path = absolute_path(&index_path, current_dir)?;
-        if git_dir.is_absolute() {
-            worktree_dir = worktree_dir.map(|path| absolute_path(&path, current_dir)).transpose()?;
-        }
 
         refs.write_reflog = config::cache::util::reflog_or_default(config.reflog, worktree_dir.is_some());
         refs.shared_repository_permissions = config.shared_repository_permissions;
@@ -822,7 +824,7 @@ fn check_safe_directories(
             .or_else(|_| gix_path::realpath_opts(path, current_dir, gix_path::realpath::MAX_SYMLINKS))
             .unwrap_or_else(|_| path.to_owned())
     };
-    let path_to_test = realpath_or_original(path_to_test);
+    let path_to_test = realpath_or_original(&current_dir.join(path_to_test));
     for safe_dir in safe_dirs {
         let safe_dir = safe_dir.as_bstr();
         if safe_dir == "*" {

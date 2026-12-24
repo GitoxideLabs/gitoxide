@@ -110,6 +110,35 @@ fn discovery_opens_relative_paths_from_the_configured_current_dir() -> TestResul
 }
 
 #[test]
+fn discovery_checks_the_worktree_from_the_configured_current_dir() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = gix_testtools::scripted_fixture_read_only("make_repository_trust.sh")?;
+    let _cwd = gix_testtools::set_current_dir(fixture.join("bare.git"))?;
+    let _env = gix_testtools::Env::new().set("GIT_WORK_TREE", "checkout");
+    let repo = gix::discover_opts(
+        "promoted",
+        gix::discover::upwards::Options {
+            current_dir: Some(&fixture),
+            ..Default::default()
+        },
+        crate::restricted_and_git().bail_if_untrusted(true),
+    )?;
+    assert_eq!(
+        repo.workdir(),
+        Some(fixture.join("checkout").as_path()),
+        "strict discovery checks and opens the same checkout"
+    );
+    assert_eq!(
+        repo.git_dir_trust(),
+        gix::sec::Trust::Full,
+        "the configured checkout is owned by the current user"
+    );
+    Ok(())
+}
+
+#[test]
 #[serial_test::serial]
 fn git_dir_environment_override_supplies_initial_trust() -> TestResult {
     use gix::sec::Trust;
