@@ -670,6 +670,59 @@ fn safe_bare_repository_in_global_config_respects_git_dir() -> TestResult {
 }
 
 #[test]
+fn safe_bare_repository_resolves_relative_global_config_from_the_configured_cwd() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let Some(fixture) =
+        gix_testtools::scripted_fixture_read_only_with_git_version("make_repository_trust.sh", |version| {
+            version >= (2, 38, 0)
+        })?
+    else {
+        return Ok(());
+    };
+    let cwd = fixture.join("promoted/embedded");
+    let _cwd = gix_testtools::set_current_dir(cwd.join("deep"))?;
+    let _env = gix_testtools::Env::new().set("GIT_CONFIG_GLOBAL", "../../explicit.config");
+    let discover = |strict| {
+        let mut options = crate::restricted_and_git().bail_if_untrusted(strict);
+        options.permissions.config.user = true;
+        gix::discover_opts(
+            ".",
+            gix::discover::upwards::Options {
+                current_dir: Some(&cwd),
+                ..Default::default()
+            },
+            options,
+        )
+    };
+    let status = std::fs::read_to_string(fixture.join("discovery-baseline/relative-global/promoted/embedded/exit"))?;
+    assert_eq!(status.trim(), "128", "Git applies the global policy when run with -C");
+    let err = discover(true).expect_err("strict discovery honors the relative global policy");
+    assert!(
+        err.is_permission_denied() && err.to_string().contains("safe.bareRepository"),
+        "{err}"
+    );
+    let repo = discover(false)?;
+    assert_eq!(
+        repo.git_dir_trust(),
+        gix::sec::Trust::Reduced,
+        "the policy reduces trust"
+    );
+    assert_eq!(
+        repo.config_snapshot().string("safe.directory"),
+        Some("*".into()),
+        "the regular load reads the same file"
+    );
+    assert_eq!(
+        gix::config_path(gix::config::Source::User, repo.open_options())?.canonicalize()?,
+        fixture.join("explicit.config").canonicalize()?,
+        "path lookup with the captured options selects the loaded file"
+    );
+    Ok(())
+}
+
+#[test]
 fn safe_bare_repository_limits_discovery_before_using_local_configuration() -> TestResult {
     use gix::{config::tree::Core, sec::Trust};
 

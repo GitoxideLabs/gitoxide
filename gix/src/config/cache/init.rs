@@ -374,6 +374,10 @@ pub(crate) fn load(
             &mut source_env,
         )
         .map(|path| {
+            let path = match conditional.current_dir {
+                Some(cwd) if path.is_relative() => cwd.join(path),
+                _ => path,
+            };
             observe(&path);
             gix_config::file::Metadata::from(source)
                 .at(path)

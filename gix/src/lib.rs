@@ -435,6 +435,7 @@ pub fn open_opts(directory: impl Into<std::path::PathBuf>, options: open::Option
 ///
 /// `git_dir` supplies context for `includeIf.gitdir` conditions and does not have to exist. Without it, these
 /// conditions aren't matched. Repository-local and branch-dependent configuration isn't available at this stage.
+/// Relative source paths use the working directory captured in `options` when available.
 pub fn config(git_dir: Option<&std::path::Path>, options: &open::Options) -> Result<config::File> {
     use gix_error::{ResultExt, message};
 
@@ -477,7 +478,7 @@ pub fn config(git_dir: Option<&std::path::Path>, options: &open::Options) -> Res
 /// [`Git`](config::Source::Git) (the XDG Git configuration), and [`User`](config::Source::User).
 /// Path selection honors the configuration permissions, environment permissions and explicit paths in `options`,
 /// just like [`config()`]. Disabled sources and sources without an available path return an error.
-/// Relative paths are joined to the current directory when called.
+/// Relative paths use the current directory captured in `options` or the current directory when called.
 ///
 /// With a repository, use [`Repository::config_path()`] to also resolve local and worktree configuration paths.
 ///
@@ -501,12 +502,12 @@ pub fn config_path(source: config::Source, options: &open::Options) -> Result<st
         &mut config::Cache::make_source_env(options.permissions.env),
     )
     .ok_or_raise(|| message!("Configuration source {source:?} has no available path with these options"))?;
-    Ok(if path.is_absolute() {
-        path
-    } else {
-        std::env::current_dir()
+    Ok(match options.current_dir.as_deref() {
+        _ if path.is_absolute() => path,
+        Some(cwd) => cwd.join(path),
+        None => std::env::current_dir()
             .or_raise(|| message("Could not obtain the current directory for a relative configuration path"))?
-            .join(path)
+            .join(path),
     })
 }
 
