@@ -3307,6 +3307,54 @@ fn configure_related_repository_applies_to_linked_and_main_opens() -> TestResult
 }
 
 #[test]
+#[cfg(unix)]
+fn linked_worktree_callback_includes_checkout_ownership_in_initial_trust() -> TestResult {
+    use std::{ops::ControlFlow::Break, path::Path};
+
+    use gix::{open::RelatedRepositoryKind, sec::Trust};
+
+    if Trust::from_path_ownership(Path::new("/"))? == Trust::Full {
+        return Ok(());
+    }
+    let Some(fixture) = gix_testtools::scripted_fixture_read_only_with_args_with_git_version(
+        "make_worktree_repo.sh",
+        ["foreign-checkout"],
+        |version| version >= (2, 31, 0),
+    )?
+    else {
+        return Ok(());
+    };
+    let main = crate::restricted()
+        .with_enforced_trust(Trust::Full)
+        .configure_related_repository(|related, _| {
+            assert_eq!(
+                related.kind,
+                RelatedRepositoryKind::LinkedWorktree,
+                "the callback opens a linked checkout"
+            );
+            assert_eq!(
+                related.inferred_worktree,
+                Some(Path::new("/")),
+                "the accessible checkout belongs to another user"
+            );
+            assert_eq!(
+                related.initial_trust,
+                Trust::Reduced,
+                "the parent trust and ownership of the metadata cannot raise checkout trust"
+            );
+            Ok(Break(()))
+        })
+        .open(fixture.join("repo"))?;
+    let err = main
+        .worktree_proxy_by_id("wt-a")?
+        .expect("registered worktree")
+        .into_repo()
+        .expect_err("the callback skips the linked checkout");
+    assert!(err.to_string().contains("skipped by the callback"), "{err}");
+    Ok(())
+}
+
+#[test]
 fn from_bare_parent_repo() -> TestResult {
     let Some(dir) = gix_testtools::scripted_fixture_read_only_with_args_with_git_version(
         "make_worktree_repo.sh",

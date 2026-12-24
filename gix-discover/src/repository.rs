@@ -26,16 +26,17 @@ pub fn trust(
     )
 }
 
-/// Derive trust from `git_dir` and the supplied `common_dir`.
-/// Like [`trust()`], relative paths are accessed from `current_dir`.
+/// Derive trust from `git_dir`, the supplied `common_dir`, and an existing `work_dir` when provided.
+/// Like [`trust()`], relative paths are accessed from `current_dir` and a missing `work_dir` is skipped.
 pub fn trust_with_common_dir(
     git_dir: &std::path::Path,
     common_dir: &std::path::Path,
+    work_dir: Option<&std::path::Path>,
     current_dir: &std::path::Path,
 ) -> Result<Trust> {
     trust_with(
         git_dir,
-        None,
+        work_dir,
         current_dir,
         (git_dir, None),
         Some(common_dir),
@@ -188,7 +189,7 @@ mod trust_tests {
         let git_dir = root.join("main/.git/worktrees/linked");
         super::trust(&git_dir, None, &root, (&git_dir, None))?;
         assert!(
-            super::trust_with_common_dir(&git_dir, &root.join("missing"), &root).is_err(),
+            super::trust_with_common_dir(&git_dir, &root.join("missing"), None, &root).is_err(),
             "ownership checks must use the supplied directory even when commondir points to a valid one"
         );
         Ok(())
