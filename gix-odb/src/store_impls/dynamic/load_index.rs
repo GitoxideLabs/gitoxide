@@ -39,7 +39,7 @@ impl Snapshot {
     ///
     /// Swapping it with the front index instead would move that one to where the answer came from, so lookups that
     /// alternate between a few indices, like the two sides of a tree diff, would keep probing everything in between.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn move_to_front(&mut self, idx: usize) {
         // For the first few slots, adjacent swaps are cheaper than the `memmove()` of `rotate_right()`.
         if idx < 8 {
