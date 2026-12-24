@@ -21,6 +21,32 @@ fn from_globals() -> TestResult {
     Ok(())
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+#[serial]
+fn global_hostname_includes_are_resolved_once() -> TestResult {
+    let environment = gix_testtools::isolate_git_environment()?;
+    let fixture = crate::scripted_fixture_read_only("hostname-include.sh")?;
+    let git_dir = crate::scripted_fixture_read_only("make_config_repo.sh")?.join(".git");
+    let _environment = environment
+        .set("HOME", fixture.display().to_string())
+        .set("USERPROFILE", fixture.display().to_string())
+        .set("GIT_CONFIG_GLOBAL", fixture.join("shared.config").display().to_string());
+    let expected = std::fs::read_to_string(fixture.join("expected"))?;
+    let expected = expected.lines().map(crate::file::bstring).collect::<Vec<_>>();
+    assert_eq!(
+        gix_config::File::from_globals()?.raw_values("test.value")?,
+        expected,
+        "standalone globals resolve hostname includes"
+    );
+    assert_eq!(
+        gix_config::File::from_git_dir(git_dir, None)?.raw_values("test.value")?,
+        expected,
+        "repository context must not duplicate global includes"
+    );
+    Ok(())
+}
+
 #[test]
 #[serial]
 fn from_environment_overrides() -> TestResult {

@@ -16,6 +16,8 @@ impl File {
     /// `gitdir` and `gitdir/i` conditions match the strictly resolved Git directory first, then its absolute spelling
     /// without resolving symlinks. A relative Git directory requires a working directory in
     /// [`conditional::Context`]. On Windows, drive-less rooted include paths use the current drive.
+    /// `hostname:<glob>` matches the hostname provided by [`conditional::Context::hostname`] case-sensitively,
+    /// even outside a repository.
     ///
     /// # Limitations
     ///
@@ -51,22 +53,36 @@ impl File {
         if options.includes.max_depth == 0 {
             return Ok(());
         }
-        let mut buf = Vec::new();
-        resolve_includes_recursive(None, self, 0, &mut buf, options, &mut observe)
+        resolve_includes_recursive(None, self, 0, options, &mut State::new(&mut Vec::new(), &mut observe))
     }
 }
 
 pub(crate) fn resolve(config: &mut File, buf: &mut Vec<u8>, options: init::Options<'_>) -> Result {
-    resolve_includes_recursive(None, config, 0, buf, options, &mut |_| {})
+    resolve_includes_recursive(None, config, 0, options, &mut State::new(buf, &mut |_| {}))
+}
+
+struct State<'a> {
+    buf: &'a mut Vec<u8>,
+    observe: &'a mut dyn FnMut(&Path),
+    hostname: Option<Result<BString>>,
+}
+
+impl<'a> State<'a> {
+    fn new(buf: &'a mut Vec<u8>, observe: &'a mut dyn FnMut(&Path)) -> Self {
+        State {
+            buf,
+            observe,
+            hostname: None,
+        }
+    }
 }
 
 fn resolve_includes_recursive(
     search_config: Option<&File>,
     target_config: &mut File,
     depth: u8,
-    buf: &mut Vec<u8>,
     options: init::Options<'_>,
-    observe: &mut dyn FnMut(&Path),
+    state: &mut State<'_>,
 ) -> Result {
     if depth == options.includes.max_depth {
         return if options.includes.err_on_max_depth_exceeded {
@@ -96,12 +112,13 @@ fn resolve_includes_recursive(
                 target_config_path,
                 search_config.unwrap_or(target_config),
                 options.includes,
+                &mut state.hostname,
             )? {
                 paths = Some(gather_paths(section, backing));
             }
         }
         if let Some(paths) = paths {
-            insert_includes_recursively(id, paths, target_config, depth, options, buf, observe)?;
+            insert_includes_recursively(id, paths, target_config, depth, options, state)?;
         }
     }
     Ok(())
@@ -113,8 +130,7 @@ fn insert_includes_recursively(
     target_config: &mut File,
     depth: u8,
     options: init::Options<'_>,
-    buf: &mut Vec<u8>,
-    observe: &mut dyn FnMut(&Path),
+    state: &mut State<'_>,
 ) -> Result {
     let meta = OwnShared::clone(&target_config.sections[&section_id].meta);
     let mut insert_after = Some(section_id);
@@ -124,11 +140,12 @@ fn insert_includes_recursively(
             Some(p) => p,
             None => continue,
         };
-        observe(&config_path);
+        (state.observe)(&config_path);
         if !config_path.is_file() {
             continue;
         }
 
+        let buf = &mut *state.buf;
         buf.clear();
         std::io::copy(
             &mut std::fs::File::open(&config_path).or_raise(|| {
@@ -153,14 +170,7 @@ fn insert_includes_recursively(
 
         let mut include_config = File::from_bytes_owned(buf, config_meta, no_follow_options)
             .or_raise(|| message("Could not parse included configuration file"))?;
-        resolve_includes_recursive(
-            Some(target_config),
-            &mut include_config,
-            depth + 1,
-            buf,
-            options,
-            observe,
-        )?;
+        resolve_includes_recursive(Some(target_config), &mut include_config, depth + 1, options, state)?;
 
         insert_after = target_config
             .append_or_insert(include_config, insert_after)
@@ -183,6 +193,7 @@ fn include_condition_match(
     target_config_path: Option<&Path>,
     search_config: &File,
     options: Options<'_>,
+    hostname: &mut Option<Result<BString>>,
 ) -> Result<bool> {
     let mut tokens = condition.splitn(2, |b| *b == b':');
     let (prefix, condition) = match (tokens.next(), tokens.next()) {
@@ -204,6 +215,14 @@ fn include_condition_match(
             gix_glob::wildmatch::Mode::IGNORE_CASE,
         ),
         b"onbranch" => Ok(onbranch_matches(condition, options.conditional).is_some()),
+        b"hostname" => {
+            let Some(lookup) = options.conditional.hostname else {
+                return Ok(false);
+            };
+            Ok(hostname.get_or_insert_with(lookup).as_ref().is_ok_and(|hostname| {
+                gix_glob::wildmatch(condition, hostname.as_bstr(), gix_glob::wildmatch::Mode::empty())
+            }))
+        }
         b"hasconfig" => {
             let mut tokens = condition.splitn(2, |b| *b == b':');
             let (key_glob, value_glob) = match (tokens.next(), tokens.next()) {
@@ -232,6 +251,50 @@ fn include_condition_match(
         }
         _ => Ok(false),
     }
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn read_hostname(hostname: &mut [u8; 256]) -> Result<()> {
+    use gix_error::ErrorExt;
+
+    // SAFETY: The buffer is writable for the supplied length.
+    if unsafe { libc::gethostname(hostname.as_mut_ptr().cast(), hostname.len()) } != 0 {
+        return Err(std::io::Error::last_os_error().and_raise(message("Could not obtain the hostname")));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn read_hostname(hostname: &mut [u8; 256]) -> Result<()> {
+    use gix_error::ErrorExt;
+    use windows_sys::Win32::Networking::WinSock::{WSACleanup, WSADATA, WSAGetLastError, WSAStartup, gethostname};
+
+    let mut data = WSADATA::default();
+    let len = i32::try_from(hostname.len()).expect("the fixed hostname buffer length fits in i32");
+    // SAFETY: Both output buffers are valid, and each successful startup is paired with cleanup.
+    unsafe {
+        let status = WSAStartup(0x0202, &mut data);
+        if status != 0 {
+            return Err(std::io::Error::from_raw_os_error(status).and_raise(message("Could not initialize Winsock")));
+        }
+        let result = if gethostname(hostname.as_mut_ptr(), len) == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::from_raw_os_error(WSAGetLastError())
+                .and_raise(message("Could not obtain the hostname")))
+        };
+        WSACleanup();
+        result
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_hostname(_hostname: &mut [u8; 256]) -> Result<()> {
+    use gix_error::ErrorExt;
+
+    Err(gix_error::unsupported("Hostname lookup is not supported on this platform").raise())
 }
 
 fn onbranch_matches(

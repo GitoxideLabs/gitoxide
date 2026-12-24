@@ -13,8 +13,7 @@ use std::{
 ///
 /// ### Limitations
 ///
-/// Note that `includeIf` conditions in global files will cause failure as the required information
-/// to resolve them isn't present without a repository.
+/// `hostname` conditions work without a repository, but `gitdir` and `onbranch` lack repository context.
 ///
 /// Also note that relevant information to interpolate paths will be obtained from the environment or other
 /// source on unix.
@@ -29,6 +28,11 @@ impl File {
     ///
     /// Note that the file might [be empty][File::is_void()] in case no configuration file was found.
     pub fn from_globals() -> Result<File> {
+        let home = gix_path::env::home_dir();
+        Self::from_globals_with_includes(init::includes::Options::follow_without_conditional(home.as_deref()))
+    }
+
+    fn from_globals_with_includes(includes: init::includes::Options<'_>) -> Result<File> {
         let metas = [
             source::Kind::GitInstallation,
             source::Kind::System,
@@ -50,9 +54,8 @@ impl File {
             .into()
         });
 
-        let home = gix_path::env::home_dir();
         let options = init::Options {
-            includes: init::includes::Options::follow_without_conditional(home.as_deref()),
+            includes,
             ..Default::default()
         };
         File::from_paths_metadata(metas, options).map(Option::unwrap_or_default)
@@ -141,12 +144,14 @@ impl File {
                     git_dir: Some(dir.as_path()),
                     current_dir,
                     branch_name: None,
+                    hostname: Some(&init::includes::conditional::hostname),
                 },
             ),
             ..Default::default()
         };
 
-        let mut globals = Self::from_globals().or_raise(|| message("Could not read global configuration"))?;
+        let mut globals = Self::from_globals_with_includes(init::includes::Options::no_follow())
+            .or_raise(|| message("Could not read global configuration"))?;
         globals
             .resolve_includes(options)
             .or_raise(|| message("Could not resolve includes in global configuration"))?;

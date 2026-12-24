@@ -444,6 +444,7 @@ pub fn config(git_dir: Option<&std::path::Path>, options: &open::Options) -> Res
             git_dir,
             current_dir: options.current_dir.as_deref().or(current_dir.as_deref()),
             branch_name: None,
+            hostname: Some(&gix_config::file::includes::conditional::hostname),
         },
         git_install_dir.as_deref(),
         home.as_deref(),

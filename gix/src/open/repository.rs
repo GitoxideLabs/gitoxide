@@ -367,6 +367,7 @@ impl ThreadSafeRepository {
                     git_dir: Some(common_dir_ref),
                     current_dir: Some(current_dir),
                     branch_name: head.as_ref().and_then(|head| head.target.try_name()),
+                    hostname: Some(&gix_config::file::includes::conditional::hostname),
                 },
                 git_install_dir.as_deref(),
                 home.as_deref(),
