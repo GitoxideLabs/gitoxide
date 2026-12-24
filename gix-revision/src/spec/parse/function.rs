@@ -183,7 +183,7 @@ impl ResultExt2 for Result {
     }
 }
 
-/// Tell `delegate` about `kind`, or fail if the kind of the spec is already known, as in `a..b^!`.
+/// Tell `delegate` about `kind`, or fail if `delegate` already knows the kind of the spec, as in `a..b^!`.
 fn set_kind(delegate: &mut InterceptRev<'_, impl Delegate>, kind: spec::Kind) -> Result {
     use delegate::Kind;
     if let Some(prev_kind) = delegate.kind {
@@ -561,7 +561,8 @@ where
     navigate(start, input, delegate)
 }
 
-/// Navigate along `input`, the end of `revision` that follows its anchor.
+/// Navigate along `input`, the end of `revision` that follows its anchor, and tell `delegate` about each step.
+/// For `^-`, `delegate` also receives the calls for everything in `revision` in front of it once more, as end of the range.
 fn navigate<'a, T>(revision: &'a BStr, input: &'a BStr, delegate: &mut InterceptRev<'_, T>) -> Result<&'a BStr>
 where
     T: Delegate,

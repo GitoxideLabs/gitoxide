@@ -42,10 +42,13 @@ fn delegate_can_refuse_spec_kinds() {
 }
 
 #[test]
-fn cannot_use_parent_shorthands_after_another_kind() {
+fn cannot_use_parent_shorthands_after_another_kind() -> gix_error::TestResult {
     let mut messages = Vec::new();
     for invalid_spec in ["a..b^-", "a...b^-2", "a..b^!", "a..b^@", "..^-", "^a^-", "^a^!", "^a^@"] {
-        messages.push(try_parse(invalid_spec).unwrap_err().to_string());
+        let err = try_parse(invalid_spec)
+            .err()
+            .ok_or_else(|| gix_error::message!("{invalid_spec} should be rejected"))?;
+        messages.push(err.to_string());
     }
     insta::assert_debug_snapshot!(messages, "each spec has one kind, and Git's `rev-parse` rejects all of these as well", @r#"
     [
@@ -59,6 +62,7 @@ fn cannot_use_parent_shorthands_after_another_kind() {
         "cannot set spec kind more than once (was ExcludeReachable, now IncludeReachableFromParents)",
     ]
     "#);
+    Ok(())
 }
 
 mod include_parents {
@@ -282,11 +286,15 @@ mod range {
     }
 
     #[test]
-    fn minus_ends_the_range_at_the_revision_in_front_of_it() {
-        let rec = parse("r1~2^-");
-        assert_eq!(rec.kind.unwrap(), spec::Kind::RangeBetween);
-        assert_eq!(rec.get_ref(0), "r1");
-        assert_eq!(rec.get_ref(1), "r1");
+    fn minus_ends_the_range_at_the_revision_in_front_of_it() -> gix_error::TestResult {
+        let rec = try_parse("r1~2^-")?;
+        assert_eq!(
+            rec.kind,
+            Some(spec::Kind::RangeBetween),
+            "`^-` is a shorthand for a range"
+        );
+        assert_eq!(rec.get_ref(0), "r1", "the start of the range is based on `r1`");
+        assert_eq!(rec.get_ref(1), "r1", "the end of the range is based on `r1` as well");
         assert_eq!(
             rec.traversal,
             [
@@ -305,26 +313,32 @@ mod range {
                 Call::Kind,
                 Call::FindRef,
                 Call::Traverse
-            ]
+            ],
+            "the kind separates the parent that starts the range from the revision that ends it"
         );
-        assert!(rec.done);
+        assert!(rec.done, "nothing can follow `^-`");
 
-        let rec = parse("r1@{1}^-");
+        let rec = try_parse("r1@{1}^-")?;
         assert_eq!(
             rec.current_branch_reflog_entry,
             [Some("1".to_string()), Some("1".to_string())],
             "selectors apply to both ends"
         );
-        assert!(rec.done);
+        assert!(rec.done, "nothing can follow `^-`");
 
-        let rec = parse("@{-1}^-2");
+        let rec = try_parse("@{-1}^-2")?;
         assert_eq!(
             rec.nth_checked_out_branch,
             [Some(1), Some(1)],
             "the revision doesn't need a name"
         );
-        assert_eq!(rec.traversal, [Traversal::NthParent(2)]);
-        assert!(rec.done);
+        assert_eq!(
+            rec.traversal,
+            [Traversal::NthParent(2)],
+            "only the start of the range is a parent"
+        );
+        assert!(rec.done, "nothing can follow `^-2`");
+        Ok(())
     }
 
     #[test]
