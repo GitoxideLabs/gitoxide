@@ -29,6 +29,7 @@ pub enum Credentials {
 
 /// Returns true if the given `path` is owned by the user who is executing the current process.
 ///
+/// On Unix, `root` also owns a `path` belonging to the user who invoked `sudo`, as named by `SUDO_UID`.
 /// Note that this method is very specific to avoid having to deal with any operating system types.
 pub fn is_path_owned_by_current_user(path: &Path) -> std::io::Result<bool> {
     impl_::is_path_owned_by_current_user(path)
@@ -46,6 +47,9 @@ mod impl_ {
 mod impl_ {
     use std::path::Path;
 
+    /// The user id of `root`, the only effective user id for which `SUDO_UID` is consulted.
+    const ROOT_UID: u32 = 0;
+
     pub fn is_path_owned_by_current_user(path: &Path) -> std::io::Result<bool> {
         fn owner_from_path(path: &Path) -> std::io::Result<u32> {
             use std::os::unix::fs::MetadataExt;
@@ -59,18 +63,69 @@ mod impl_ {
             let uid = unsafe { libc::geteuid() };
             Ok(uid)
         }
-        use std::str::FromStr;
 
         let owner_of_path = owner_from_path(path)?;
         let owner_of_process = owner_of_current_process()?;
-        if owner_of_path == owner_of_process {
-            Ok(true)
-        } else if let Some(sudo_uid) =
-            std::env::var_os("SUDO_UID").and_then(|val| val.to_str().and_then(|val_str| u32::from_str(val_str).ok()))
-        {
-            Ok(owner_of_path == sudo_uid)
-        } else {
-            Ok(false)
+        Ok(is_owned_by(owner_of_path, owner_of_process, sudo_uid()))
+    }
+
+    /// Return the user id in `SUDO_UID`, or `None` if it is unset, empty, or not a user id.
+    fn sudo_uid() -> Option<u32> {
+        std::env::var_os("SUDO_UID").and_then(|value| value.to_str().and_then(|value| value.parse().ok()))
+    }
+
+    /// Return whether the owner of a path, `owner_of_path`, may be considered the current user, where
+    /// `euid` is the effective user id of this process and `sudo_uid` is the user id in `SUDO_UID`.
+    ///
+    /// Like Git, `sudo_uid` is only honored while running as `root`, so that `root` keeps access to the
+    /// repository of the user who invoked `sudo`. `SUDO_UID` is an ordinary environment variable that any
+    /// process can set, and for every other `euid` honoring it would let the environment alone turn a path
+    /// owned by somebody else into an owned one.
+    fn is_owned_by(owner_of_path: u32, euid: u32, sudo_uid: Option<u32>) -> bool {
+        if euid != ROOT_UID {
+            return owner_of_path == euid;
+        }
+        owner_of_path == ROOT_UID || sudo_uid == Some(owner_of_path)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{ROOT_UID, is_owned_by};
+
+        const USER: u32 = 1000;
+        const OTHER_USER: u32 = 1001;
+
+        #[test]
+        fn sudo_uid_is_honored_while_running_as_root_only() {
+            assert!(
+                is_owned_by(USER, USER, None),
+                "a path owned by the effective user is owned by the current user"
+            );
+            assert!(
+                !is_owned_by(OTHER_USER, USER, None),
+                "a path owned by another user is not owned by the current user"
+            );
+            assert!(
+                !is_owned_by(OTHER_USER, USER, Some(OTHER_USER)),
+                "`SUDO_UID` cannot make an unprivileged process accept a path owned by another user"
+            );
+
+            assert!(
+                is_owned_by(ROOT_UID, ROOT_UID, None),
+                "`root` owns the paths it owns itself"
+            );
+            assert!(
+                is_owned_by(USER, ROOT_UID, Some(USER)),
+                "`root` also owns the path of the user who invoked `sudo`"
+            );
+            assert!(
+                !is_owned_by(OTHER_USER, ROOT_UID, Some(USER)),
+                "`root` does not own a path of a user who did not invoke `sudo`"
+            );
+            assert!(
+                !is_owned_by(USER, ROOT_UID, None),
+                "without `SUDO_UID` there is no user whose paths `root` could adopt"
+            );
         }
     }
 }
