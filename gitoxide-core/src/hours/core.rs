@@ -101,9 +101,7 @@ pub fn spawn_tree_delta_threads<'scope>(
                     let mut out = Vec::new();
                     let (commits, changes, lines_count) = stats_counters;
                     let mut cache = line_stats
-                        .then(|| -> Result<_> {
-                            repo.diff_resource_cache(gix::diff::blob::pipeline::Mode::ToGit, Default::default())
-                        })
+                        .then(|| repo.diff_resource_cache_for_tree_diff())
                         .transpose()?;
                     for chunk in rx {
                         for (commit_idx, parent_commit, commit) in chunk {

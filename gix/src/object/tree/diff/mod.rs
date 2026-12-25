@@ -175,18 +175,22 @@ impl Platform<'_, '_> {
     /// These aggregate [`crate::object::blob::diff::Platform::line_counts`]. A replacement that changes only
     /// a line terminator, such as CRLF to LF or adding a final newline, contributes one addition and one removal.
     ///
+    /// Rewrite tracking affects these statistics. A detected rename of a text file counts its edits.
+    /// With [`track_rewrites(None)`](crate::diff::Options::track_rewrites), that rename contributes a deletion
+    /// and an addition, including all lines on each side.
+    /// Counting lines requires a blob-diff cache even with rewrite tracking disabled.
+    ///
     /// ### Performance Notes
     ///
-    /// Be sure to forcefully disable [`track_rewrites(None)`](crate::diff::Options::track_rewrites) to avoid
-    /// rename tracking, an operation that doesn't affect the statistics currently.
     /// As diffed resources aren't cached, if highly repetitive blobs are expected, performance
     /// may be diminished. In real-world scenarios where blobs are mostly unique, that's not an issue though.
     pub fn stats(&mut self, other: &Tree<'_>) -> Result<Stats> {
-        // let (mut number_of_files, mut lines_added, mut lines_removed) = (0, 0, 0);
         let mut resource_cache = self.lhs.repo.diff_resource_cache_for_tree_diff()?;
+        // Rewrite tracking and line counting mutate their caches independently.
+        let mut tree_diff_cache = self.options.rewrites.map(|_| resource_cache.clone());
 
         let (mut files_changed, mut lines_added, mut lines_removed) = (0, 0, 0);
-        self.for_each_to_obtain_tree(other, |change| {
+        self.for_each_to_obtain_tree_inner(other, tree_diff_cache.as_mut(), |change| {
             if let Some(counts) = change
                 .diff(&mut resource_cache)
                 .ok()

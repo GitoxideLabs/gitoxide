@@ -12,7 +12,7 @@ pub use utils::{new_rewrites, resource_cache};
 pub struct Options {
     location: Option<Location>,
     #[cfg(feature = "blob-diff")]
-    rewrites: Option<gix_diff::Rewrites>,
+    pub(crate) rewrites: Option<gix_diff::Rewrites>,
 }
 
 impl Default for Options {

@@ -1,6 +1,9 @@
 use gix_testtools::TestResult;
 
-use gix::object::{blob::diff::lines, tree::diff::Change};
+use gix::object::{
+    blob::diff::lines,
+    tree::diff::{Change, Stats},
+};
 use gix_object::{
     bstr::{BStr, ByteSlice},
     tree::EntryKind,
@@ -136,7 +139,7 @@ fn changes_against_tree_modified() -> TestResult {
 
     assert_eq!(
         from.changes()?.stats(&to)?,
-        gix::object::tree::diff::Stats {
+        Stats {
             lines_added: 2,
             lines_removed: 0,
             files_changed: 2,
@@ -144,6 +147,78 @@ fn changes_against_tree_modified() -> TestResult {
         "two files with one added line each"
     );
 
+    let from = tree_named(&repo, "@^{/r3-simple}~1");
+    let to = tree_named(&repo, ":/r3-simple");
+    let mut changes = from.changes()?;
+    assert_eq!(
+        changes
+            .options(|opts| {
+                opts.track_rewrites(Some(Default::default()));
+            })
+            .stats(&to)?,
+        Stats {
+            lines_added: 2,
+            lines_removed: 0,
+            files_changed: 2,
+        },
+        "the edited rename contributes only its added line and counts as one file"
+    );
+    assert_eq!(
+        changes
+            .options(|opts| {
+                opts.track_rewrites(None);
+            })
+            .stats(&to)?,
+        Stats {
+            lines_added: 4,
+            lines_removed: 2,
+            files_changed: 3,
+        },
+        "without rename tracking, all lines of the removed and added files count"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn tree_diff_only_loads_attributes_for_rewrites() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only("make_diff_repo.sh")?;
+    let repo = gix::open_opts(
+        fixture,
+        gix::open::Options::isolated().config_overrides(["core.attributesFile=~/.gitattributes", "diff.renames=true"]),
+    )?;
+    let from = tree_named(&repo, "@^{/c3-modification}~1");
+    let to = tree_named(&repo, ":/c3-modification");
+    let mut changes = from.changes()?;
+    let err = changes
+        .for_each_to_obtain_tree(&to, |_| panic!("attribute loading fails before visiting changes"))
+        .expect_err("the isolated repository cannot resolve the configured home directory");
+    assert!(
+        err.to_string().contains("Failed to interpolate the attribute file"),
+        "rewrite tracking still reports the attribute setup error: {err}"
+    );
+
+    let mut visited = Vec::new();
+    let outcome = changes
+        .options(|opts| {
+            opts.track_rewrites(None);
+        })
+        .for_each_to_obtain_tree(&to, |change| {
+            visited.push(change.detach());
+            Ok(std::ops::ControlFlow::Continue(()))
+        })?;
+    assert!(outcome.is_none(), "rewrite tracking is disabled");
+    assert_eq!(visited.len(), 3, "the tree diff still reports all three changes");
+    assert_eq!(
+        repo.diff_tree_to_tree(&from, &to, gix::diff::Options::default())?,
+        visited,
+        "both tree-diff APIs read the changes without loading attributes"
+    );
+    let err = changes.stats(&to).expect_err("line counts still need attributes");
+    assert!(
+        err.to_string().contains("Failed to interpolate the attribute file"),
+        "line counts still report the attribute setup error: {err}"
+    );
     Ok(())
 }
 

@@ -95,7 +95,7 @@ fn tree_and_index_copies_use_the_original_source() -> TestResult {
         gix_diff::tree_with_rewrites(
             before_tree,
             after_tree,
-            &mut cache,
+            || Ok(&mut cache),
             &mut Default::default(),
             &objects,
             |change| {
@@ -416,7 +416,7 @@ fn cancellation_stops_file_changes_and_inferred_directories() -> TestResult {
         gix_diff::tree_with_rewrites(
             objects.find_tree_iter(&before_tree_id, &mut before_buf)?,
             objects.find_tree_iter(&after_tree_id, &mut after_buf)?,
-            &mut cache,
+            || Ok(&mut cache),
             &mut Default::default(),
             &objects,
             |change| {
@@ -463,7 +463,7 @@ fn cancellation_stops_file_changes_and_inferred_directories() -> TestResult {
     let result = gix_diff::tree_with_rewrites(
         objects.find_tree_iter(&before_tree_id, &mut before_buf)?,
         objects.find_tree_iter(&after_tree_id, &mut after_buf)?,
-        &mut cache,
+        || Ok(&mut cache),
         &mut Default::default(),
         &objects,
         |change| {
@@ -526,7 +526,7 @@ fn location_projection_preserves_file_and_directory_matches() -> TestResult {
         gix_diff::tree_with_rewrites(
             objects.find_tree_iter(&before_tree_id, &mut before_buf)?,
             objects.find_tree_iter(&after_tree_id, &mut after_buf)?,
-            &mut cache,
+            || Ok(&mut cache),
             &mut Default::default(),
             &objects,
             |change| {
@@ -674,7 +674,7 @@ fn directory_rewrites_match_git(
     gix_diff::tree_with_rewrites(
         objects.find_tree_iter(&before_tree_id, &mut before_buf)?,
         objects.find_tree_iter(&after_tree_id, &mut after_buf)?,
-        &mut cache,
+        || Ok(&mut cache),
         &mut Default::default(),
         &objects,
         |change| {
