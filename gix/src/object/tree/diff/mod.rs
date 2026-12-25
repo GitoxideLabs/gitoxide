@@ -184,9 +184,10 @@ impl Platform<'_, '_> {
     pub fn stats(&mut self, other: &Tree<'_>) -> Result<Stats> {
         // let (mut number_of_files, mut lines_added, mut lines_removed) = (0, 0, 0);
         let mut resource_cache = self.lhs.repo.diff_resource_cache_for_tree_diff()?;
+        let mut tree_diff_cache = resource_cache.clone();
 
         let (mut files_changed, mut lines_added, mut lines_removed) = (0, 0, 0);
-        self.for_each_to_obtain_tree(other, |change| {
+        self.for_each_to_obtain_tree_with_cache(other, &mut tree_diff_cache, |change| {
             if let Some(counts) = change
                 .diff(&mut resource_cache)
                 .ok()
