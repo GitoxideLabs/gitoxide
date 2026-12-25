@@ -1,5 +1,4 @@
-//! Filesystem notifications interpreted using repository layout and ignore rules.
-//! Filesystem monitoring for Git repositories and their worktrees.
+//! Filesystem monitoring for Git repositories and their worktrees, interpreted using repository layout and ignore rules.
 //!
 //! A [`RepositoryMonitor`] watches Git metadata and worktree files
 //! for changes. The operating system reports filesystem events such as file creation, modification
