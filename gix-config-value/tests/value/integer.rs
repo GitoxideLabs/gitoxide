@@ -289,3 +289,23 @@ fn bases_match_git() {
         }
     }
 }
+
+#[cfg(feature = "serde")]
+#[test]
+fn serialization_checks_suffix_multiplication() -> gix_testtools::TestResult {
+    for input in ["8589934592g", "-8589934593g", "18014398509481984k"] {
+        let integer = Integer::try_from(input)?;
+        assert!(
+            serde_json::to_string(&integer).is_err(),
+            "{input} must not wrap to a different value during serialization"
+        );
+    }
+    for (input, expected) in [("-8589934592g", i64::MIN), ("2m", 2 * 1024 * 1024), ("42", 42)] {
+        assert_eq!(
+            serde_json::to_string(&Integer::try_from(input)?)?,
+            expected.to_string(),
+            "{input} serializes as its signed decimal value"
+        );
+    }
+    Ok(())
+}

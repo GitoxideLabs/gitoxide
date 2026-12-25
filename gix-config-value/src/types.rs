@@ -25,7 +25,8 @@ pub struct Color {
 ///
 /// Converting to this type with [`TryFrom`] instead preserves the suffix separately from the value,
 /// which must fit in an [`i64`] before applying the suffix. Use [`Integer::to_decimal()`] to obtain
-/// the multiplied value of an already-parsed integer.
+/// the multiplied value of an already-parsed integer. With the `serde` feature, serialization
+/// emits this value as an `i64` and fails if the multiplication overflows.
 /// Conversion errors expose invalid `input` bytes as [metadata](gix_error::Error::metadata()).
 #[derive(Default, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
 pub struct Integer {
