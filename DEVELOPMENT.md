@@ -268,7 +268,7 @@ zizmor. Crate documentation is a crate input because it can appear in rustdoc.
 Manifests, lockfiles, fuzzers, shared tests, CI/build configuration, unclassified paths and a
 missing base conservatively select exhaustive coverage. The plan explains each fallback.
 An unchanged checkout still checks licenses, dependency policy, advisories, workflow policy,
-script modes and the MSRV badge.
+script modes, the MSRV badge and modules documented in two places.
 
 Fast mode also checks declared feature and WASM configurations with Cargo
 (`cargo tree --locked --offline --target all`). It omits a configuration only when its normal, build and
@@ -430,7 +430,7 @@ environment produce new cache keys that need a `main` run to populate.
 | --- | --- |
 | `self-test` | Lightweight planner/runner tests; CI runs these once in the planning gate |
 | `policy`, `advisories`, `audit` | Dependency licenses, bans and sources; advisory reporting; `audit` selects both |
-| `housekeeping` | Workflow credentials/gate policy, executable script modes and MSRV badge |
+| `housekeeping` | Workflow credentials/gate policy, executable script modes, MSRV badge and modules documented in two places |
 | `lint`, `check` | Formatting and Clippy; `check` also compiles selected manifest configurations; exhaustive adds machete and workspace feature contracts |
 | `tests`, `default-tests` | Native nextest, isolated package tests, and supported Windows checks; `tests` also includes declared feature/hash variants |
 | `doctests`, `docs`, `docs-rs` | Cargo doctests, stable rustdoc, and nightly `docs.rs` / `document-features` doc builds (`docs` runs both doc checks) |

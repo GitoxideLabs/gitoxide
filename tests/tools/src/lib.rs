@@ -78,10 +78,8 @@ use std::sync::LazyLock;
 
 pub use tempfile;
 
-/// Shared setup for tests involving Git-compatible signatures.
 pub mod signature;
 
-/// Capture complete, stable repository state for integration-test assertions.
 pub mod repository;
 
 mod fixture_cache;

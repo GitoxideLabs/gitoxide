@@ -1,4 +1,4 @@
-//! Prepare the administrative files for a linked worktree.
+//! Add linked worktrees by preparing their administrative files.
 
 use std::{
     ffi::OsString,

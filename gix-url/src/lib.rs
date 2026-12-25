@@ -41,7 +41,6 @@ const HTTP_PATH_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::CON
     .add(b'{')
     .add(b'}');
 
-/// User-home expansion for repository paths.
 pub mod expand_path;
 
 pub mod matching;

@@ -204,7 +204,6 @@ pub mod tree_index;
 mod iter;
 pub use iter::types::{Item, Iter, Outcome};
 
-/// Synchronous status collection for [`Platform::into_vec()`], without background producer threads.
 #[cfg(feature = "status-monitor")]
 mod collect;
 

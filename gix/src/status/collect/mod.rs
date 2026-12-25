@@ -1,4 +1,6 @@
-//! Synchronous status collection that finishes all workers before returning.
+//! Synchronous status collection for [`Platform::into_vec()`](crate::status::Platform::into_vec).
+//!
+//! It uses no background producer threads and finishes all workers before returning.
 
 use gix_error::{ErrorExt, Exn, Result, ResultExt, message};
 use gix_parallel::OwnShared;

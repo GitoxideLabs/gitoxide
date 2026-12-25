@@ -1,4 +1,4 @@
-//! Futures backed by one control owner and the existing native watcher implementation.
+//! Runtime-independent asynchronous operations, backed by one control owner and the existing native watcher implementation.
 //!
 //! Initiating an operation is synchronous and nonblocking. Its [`crate::asynchronous::Operation`] supports both
 //! `.await` and [`crate::asynchronous::Operation::wait()`]; no runtime or timer is required. Native work runs on an

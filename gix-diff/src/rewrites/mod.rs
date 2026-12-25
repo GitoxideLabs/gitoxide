@@ -1,6 +1,5 @@
 use crate::Rewrites;
 
-/// Types related to the rename tracker for renames, rewrites and copies.
 pub mod tracker;
 
 pub(crate) mod similarity;

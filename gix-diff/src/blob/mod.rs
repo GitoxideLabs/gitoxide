@@ -5,7 +5,6 @@ use std::{collections::HashMap, path::PathBuf};
 use bstr::BString;
 pub use imara_diff::*;
 
-/// Facilities to render a computed [`Diff`] as unified diff output.
 pub mod unified_diff;
 pub use unified_diff::impls::UnifiedDiff;
 

@@ -1,4 +1,7 @@
-//! Shared blocking daemon control for Git's hook v2 and native Simple IPC protocols.
+//! Blocking control of foreground and detached filesystem monitor daemons from caller-resolved server contexts.
+//!
+//! This supports Git's hook v2 and native Simple IPC protocols. It is available with the `daemon` feature,
+//! which also enables `server`.
 //!
 //! [`server::endpoint()`](crate::server::endpoint) selects a native IPC endpoint from caller-resolved repository paths.
 //! [`execute()`](crate::daemon::execute) runs foreground serving, detached startup, and client commands from a server context.

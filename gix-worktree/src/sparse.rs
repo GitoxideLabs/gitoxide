@@ -1,4 +1,4 @@
-//! Sparse-checkout pattern loading and selection for initial checkout with a full index.
+//! Read sparse-checkout patterns and apply them to a full index for initial checkout.
 
 use std::{
     collections::{HashMap, HashSet},

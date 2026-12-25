@@ -578,7 +578,6 @@ mod blocking;
 use blocking::Monitor;
 
 #[cfg(feature = "async-tokio")]
-/// Tokio orchestration using the shared notification interpretation and token journal.
 pub mod asynchronous;
 mod state;
 

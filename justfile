@@ -241,6 +241,11 @@ find-yanked:
 check-mode:
     cargo run --profile qa --locked -p internal-tools --no-default-features --bin qa -- exec mode
 
+# Check that no module is documented both where it is declared and in its own file
+[group('Maintenance')]
+check-module-docs:
+    cargo run --profile qa --locked -p internal-tools --no-default-features --bin qa -- exec module-docs
+
 # Clean the `target` directory
 [group('Maintenance')]
 clear-target:

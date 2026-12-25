@@ -1,6 +1,7 @@
 //! Owned [status snapshots](crate::status::monitor::Snapshot) maintained by repository and submodule notifications.
 //!
 //! Subscribe with [`RepositoryMonitor::worktree_status()`](crate::notify::RepositoryMonitor::worktree_status).
+//!
 //! A [`RepositoryMonitor`] watches for changes to a repository
 //! and its worktrees. [`worktree_status()`](crate::notify::RepositoryMonitor::worktree_status)
 //! creates a [`WorktreeStatusHandle`] that caches Git status for one of those worktrees.

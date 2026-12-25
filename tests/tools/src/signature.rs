@@ -1,4 +1,4 @@
-//! Test support for Git signing without using the user's identities or configuration.
+//! Shared setup for tests involving Git-compatible signatures, without using the user's identities or configuration.
 //!
 //! The bundled, passwordless SSH, OpenPGP, and X.509 identities are copied or imported
 //! into disposable directories with suitably restrictive permissions. Callers are

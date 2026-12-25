@@ -50,7 +50,6 @@ use smallvec::SmallVec;
 ///
 pub mod commit;
 mod object;
-/// Cryptographic signature discovery and, with the `signature` feature, external signing and verification.
 pub mod signature;
 ///
 pub mod tag;

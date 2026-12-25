@@ -1,4 +1,4 @@
-//! Discover, sign, and verify Git object signatures.
+//! Discover Git object signatures and, with the `signature` feature, sign and verify objects using external programs.
 
 use std::ops::Range;
 
