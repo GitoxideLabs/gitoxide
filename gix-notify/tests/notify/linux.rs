@@ -124,8 +124,10 @@ fn immediate_writes_across_roots_are_covered_by_fences() -> TestResult {
         let events = synchronize(&mut watcher, &first)?;
         for path in paths {
             assert!(
-                contains(&events, &path),
-                "an immediate write precedes the fence: {path:?}"
+                events.iter().any(|event| event.kind == EventKind::Modify
+                    && event.path_kind == PathKind::File
+                    && event.paths.contains(&path)),
+                "an immediate write identifies the file before the fence: {path:?}"
             );
         }
     }
@@ -291,18 +293,18 @@ fn file_renames_and_removal_invalidate_paths() -> TestResult {
     let events = synchronize(&mut watcher, &root)?;
     for path in [&before, &after] {
         assert!(
-            events
-                .iter()
-                .any(|event| event.kind == EventKind::Rename && event.paths.contains(path)),
+            events.iter().any(|event| event.kind == EventKind::Rename
+                && event.path_kind == PathKind::File
+                && event.paths.contains(path)),
             "both rename endpoints must be invalidated, whether paired or separate: {path:?}"
         );
     }
     std::fs::remove_file(&after)?;
     let events = synchronize(&mut watcher, &root)?;
     assert!(
-        events
-            .iter()
-            .any(|event| event.kind == EventKind::Remove && event.paths.contains(&after)),
+        events.iter().any(|event| event.kind == EventKind::Remove
+            && event.path_kind == PathKind::File
+            && event.paths.contains(&after)),
         "removed names are delivered even though they cannot be resolved"
     );
     Ok(())
