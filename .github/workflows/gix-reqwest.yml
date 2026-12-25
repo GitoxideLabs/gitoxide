@@ -1,27 +1,18 @@
 # Retain reqwest's upstream CI coverage outside Gitoxide's deterministic QA cases.
+# `ci.yml` calls this for relevant pull requests, so that `Tests pass` depends on it.
 name: gix-reqwest
 
 on:
-  pull_request:
-    paths:
-      - "gix-reqwest/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".cargo/**"
-      - ".github/workflows/gix-reqwest.yml"
+  workflow_call:
   push:
     branches: [main, "run-ci/**", "**/run-ci/**"]
-    paths:
+    paths: # `ci.yml` also uses these for pull requests.
       - "gix-reqwest/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".cargo/**"
       - ".github/workflows/gix-reqwest.yml"
   workflow_dispatch:
-
-concurrency:
-  group: gix-reqwest-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

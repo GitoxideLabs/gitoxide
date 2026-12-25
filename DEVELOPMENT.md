@@ -364,6 +364,8 @@ All PRs request fast mode. Pushes to `main` or `run-ci/**`, and manual workflow 
 request exhaustive mode. Exhaustive checks on landed commits provide feedback for forward
 fixes when fast selection misses an undeclared dependency. CI cancels obsolete PR runs but
 keeps landed-commit runs. The `Tests pass` gate requires the planner and all required jobs.
+For PRs that change `gix-reqwest`, the root manifest or lockfile, Cargo configuration, or the
+`gix-reqwest` workflow itself, `ci` also calls that workflow, and the gate requires it to pass.
 PRs that only change the GitHub settings listed above still run QA policy and housekeeping. CodeQL
 skips those PRs. Within `.github/`, CIFuzz watches its own workflow file.
 Runs on `main` select only blocking QA jobs and the dependency advisory check. The advisory

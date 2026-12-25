@@ -32,12 +32,22 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       plan: ${{ steps.plan.outputs.plan }}
       downstream: ${{ steps.plan.outputs.downstream }}
+      gix-reqwest: ${{ steps.gix-reqwest.outputs.relevant }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           # PR merge commits include the comparison base as a parent.
           fetch-depth: ${{ github.event_name == 'pull_request' && '2' || '1' }}
+      - name: Detect pull request changes that need the `gix-reqwest` workflow
+        id: gix-reqwest
+        if: github.event_name == 'pull_request'
+        # The path patterns come from the workflow's `push` trigger. Git can match them as `glob` pathspecs.
+        run: |
+          patterns=$(yq '":(glob)" + .on.push.paths[]' .github/workflows/gix-reqwest.yml)
+          mapfile -t pathspecs <<< "$patterns"
+          changed=$(git diff --name-only HEAD^1 HEAD -- "${pathspecs[@]}")
+          echo "relevant=${changed:+true}" >> "$GITHUB_OUTPUT"
       - name: Install Rust
         run: rustup update stable && rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -240,6 +250,15 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  # Only for PRs. On `main`, this workflow publishes coverage data that later PRs use to skip tests,
+  # so npm packages and unlocked crates shouldn't run here.
+  gix-reqwest:
+    needs: plan
+    if: needs.plan.outputs.gix-reqwest == 'true'
+    permissions:
+      contents: read # Required to check out the repository.
+    uses: $/.github/workflows/gix-reqwest.yml
+
   downstream:
     name: Consumer / ${{ matrix.name }}
     needs: plan
@@ -293,12 +312,15 @@ jobs:
   tests-pass:
     name: Tests pass
     permissions: {}
-    needs: [plan, run]
+    needs: [plan, run, gix-reqwest]
     if: always()
     runs-on: ubuntu-slim
     steps:
       - name: Require the planner and all blocking checks to succeed
         if: needs.plan.result != 'success' || needs.run.result != 'success'
+        run: exit 1
+      - name: Require the `gix-reqwest` workflow to succeed, or to be skipped as irrelevant
+        if: needs.gix-reqwest.result != (needs.plan.outputs.gix-reqwest == 'true' && 'success' || 'skipped')
         run: exit 1
       - name: OK
         run: exit 0
