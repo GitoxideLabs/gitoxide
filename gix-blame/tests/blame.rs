@@ -343,9 +343,10 @@ mktest!(
 /// Context: https://github.com/Byron/gitoxide/pull/1453#issuecomment-2371013904
 #[test]
 fn diff_algorithm_parity() {
-    for (case, diff_algorithm) in [
-        ("empty-lines-myers", gix_diff::blob::Algorithm::Myers),
-        ("empty-lines-histogram", gix_diff::blob::Algorithm::Histogram),
+    for (case, diff_algorithm, number_of_entries) in [
+        ("empty-lines-myers", gix_diff::blob::Algorithm::Myers, 5),
+        ("empty-lines-histogram", gix_diff::blob::Algorithm::Histogram, 5),
+        ("myers-common-tail", gix_diff::blob::Algorithm::Myers, 3),
     ] {
         let Fixture {
             odb,
@@ -372,7 +373,7 @@ fn diff_algorithm_parity() {
         .unwrap()
         .entries;
 
-        assert_eq!(lines_blamed.len(), 5);
+        assert_eq!(lines_blamed.len(), number_of_entries, "{case}");
 
         let git_dir = fixture_path().unwrap().join(".git");
         let baseline = Baseline::collect(git_dir.join(format!("{case}.baseline")), source_file_name).unwrap();
