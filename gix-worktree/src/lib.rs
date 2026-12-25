@@ -69,7 +69,6 @@ pub use lock::set_lock;
 #[cfg(any(feature = "add", feature = "relocate"))]
 mod links;
 
-/// Add linked worktrees by preparing their administrative files.
 #[cfg(feature = "add")]
 pub mod add;
 
@@ -78,13 +77,11 @@ mod relocate;
 #[cfg(feature = "relocate")]
 pub use relocate::relocate;
 
-/// Remove linked worktrees and their administrative files.
 #[cfg(feature = "remove")]
 pub mod remove;
 #[cfg(feature = "remove")]
 pub use remove::_impl::remove;
 
-/// Read sparse-checkout patterns and apply them to a full index.
 pub mod sparse;
 
 ///

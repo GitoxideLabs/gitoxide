@@ -1,4 +1,4 @@
-//! Recursive removal of a linked worktree and its administrative directory.
+//! Recursively remove linked worktrees and their administrative directories.
 
 use std::{
     fmt, fs, io,
