@@ -152,6 +152,32 @@ struct Fixture {
     suspect: ObjectId,
 }
 
+#[test]
+fn ignored_commits_pass_similar_lines_to_parents() -> gix_testtools::TestResult {
+    let worktree = gix_testtools::scripted_fixture_read_only("make_blame_ignored_commits.sh")?;
+    let mut fixture = Fixture::for_worktree_path(worktree.clone())?;
+    let refs = gix_ref::file::Store::at(worktree.join(".git"), fixture_hash_kind());
+    let indent_commit_id = refs
+        .find("refs/tags/indent")?
+        .target
+        .try_id()
+        .expect("a lightweight tag")
+        .to_owned();
+    let outcome = fixture.blame_file(
+        "sample.txt".into(),
+        gix_blame::Options {
+            ignored_commits: [indent_commit_id, fixture.suspect].into(),
+            ..Default::default()
+        },
+    )?;
+    let expected = Baseline::collect(worktree.join(".git/sample.baseline"), "sample.txt".into())?;
+    assert_eq!(
+        outcome.entries, expected,
+        "only the inserted line stays on the ignored commit"
+    );
+    Ok(())
+}
+
 impl Fixture {
     fn new() -> gix_testtools::Result<Fixture> {
         Self::for_worktree_path(fixture_path()?)
@@ -276,7 +302,7 @@ macro_rules! mktest {
                     ranges: BlameRanges::default(),
                     since: None,
                     rewrites: Some(gix_diff::Rewrites::default()),
-                    debug_track_path: false,
+                    ..Default::default()
                 },
             )?
             .entries;
@@ -366,7 +392,7 @@ fn diff_algorithm_parity() {
                 ranges: BlameRanges::default(),
                 since: None,
                 rewrites: Some(gix_diff::Rewrites::default()),
-                debug_track_path: false,
+                ..Default::default()
             },
         )
         .unwrap()
@@ -433,7 +459,7 @@ fn since() -> gix_testtools::TestResult {
             ranges: BlameRanges::default(),
             since: Some(gix_date::parse("2025-01-31", None)?),
             rewrites: Some(gix_diff::Rewrites::default()),
-            debug_track_path: false,
+            ..Default::default()
         },
     )?
     .entries;
@@ -473,7 +499,7 @@ mod blame_ranges {
                 ranges: BlameRanges::from_one_based_inclusive_range(1..=2).unwrap(),
                 since: None,
                 rewrites: Some(gix_diff::Rewrites::default()),
-                debug_track_path: false,
+                ..Default::default()
             },
         )?
         .entries;
@@ -516,7 +542,7 @@ mod blame_ranges {
                 ranges,
                 since: None,
                 rewrites: None,
-                debug_track_path: false,
+                ..Default::default()
             },
         )?
         .entries;
@@ -557,7 +583,7 @@ mod blame_ranges {
                 ranges,
                 since: None,
                 rewrites: None,
-                debug_track_path: false,
+                ..Default::default()
             },
         )?
         .entries;
@@ -651,7 +677,7 @@ mod rename_tracking {
                 ranges: BlameRanges::default(),
                 since: None,
                 rewrites: Some(gix_diff::Rewrites::default()),
-                debug_track_path: false,
+                ..Default::default()
             },
         )?
         .entries;
@@ -681,7 +707,7 @@ mod rename_tracking {
                     ranges: BlameRanges::default(),
                     since: None,
                     rewrites: Some(gix_diff::Rewrites::default()),
-                    debug_track_path: false,
+                    ..Default::default()
                 },
             )?
             .entries;
@@ -719,7 +745,7 @@ mod untracked_changes {
                     ranges: BlameRanges::default(),
                     since: None,
                     rewrites: Some(gix_diff::Rewrites::default()),
-                    debug_track_path: false,
+                    ..Default::default()
                 },
             )?
             .entries;
@@ -751,7 +777,7 @@ mod untracked_changes {
                     ranges: BlameRanges::default(),
                     since: None,
                     rewrites: Some(gix_diff::Rewrites::default()),
-                    debug_track_path: false,
+                    ..Default::default()
                 },
             )?
             .entries;
@@ -783,7 +809,7 @@ mod untracked_changes {
                     ranges: BlameRanges::from_one_based_inclusive_range(3..=7).unwrap(),
                     since: None,
                     rewrites: Some(gix_diff::Rewrites::default()),
-                    debug_track_path: false,
+                    ..Default::default()
                 },
             )?
             .entries;
@@ -976,7 +1002,7 @@ mod symlinks {
                     ranges: BlameRanges::default(),
                     since: None,
                     rewrites: Some(gix_diff::Rewrites::default()),
-                    debug_track_path: false,
+                    ..Default::default()
                 },
             )?
             .entries;

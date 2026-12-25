@@ -194,5 +194,7 @@ pub mod blame_file {
         pub since: Option<gix_date::Time>,
         /// Determine if rename tracking should be performed, and how.
         pub rewrites: Option<gix_diff::Rewrites>,
+        /// Skip the default `.git-blame-ignore-revs` file and report raw attribution.
+        pub skip_ignore_revs_file: bool,
     }
 }

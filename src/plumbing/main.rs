@@ -1486,7 +1486,7 @@ pub fn main() -> Result<()> {
                     ranges: gix::blame::BlameRanges::from_one_based_inclusive_ranges(ranges)?,
                     since,
                     rewrites: Some(gix::diff::Rewrites::default()),
-                    debug_track_path: false,
+                    ..Default::default()
                 },
                 out,
                 statistics.then_some(err),
