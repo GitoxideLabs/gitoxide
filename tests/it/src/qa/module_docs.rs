@@ -61,7 +61,9 @@ fn check_target(root: &Path, doubled: &mut Doubled) -> Result<()> {
     check_items(&parse(root)?.items, root, parent(root), parent(root), 0, doubled)
 }
 
-/// Check modules in `items` of `file`. Their files are in `directory`, or at a `path` relative to `base`.
+/// Check modules in `items` of `file`, adding those documented twice to `doubled`.
+///
+/// Their files are in `directory`, or at a `path` relative to `base`. `depth` is how many modules they are nested in.
 fn check_items(
     items: &[Item],
     file: &Path,
@@ -110,7 +112,7 @@ fn parent(path: &Path) -> &Path {
     path.parent().expect("source files are in a directory")
 }
 
-/// Ignore empty documentation, which is used to satisfy `missing_docs`.
+/// Look for documentation in `attributes`. Ignore empty documentation, which is used to satisfy `missing_docs`.
 fn has_docs(attributes: &[Attribute]) -> bool {
     attributes
         .iter()
@@ -153,13 +155,45 @@ mod tests {
     #[test]
     fn only_documentation_in_both_places_is_reported() -> gix_error::TestResult {
         for (declaration, own, expected) in [
-            ("/// Outer.\n#[cfg(unix)]\npub mod a;", "// License\n\n//! Inner.", true),
-            ("/** Outer. */ mod a;", "#![allow(unused)]\n/*! Inner. */", true),
-            ("/// Outer.\nmod a;", "/// An item.\nfn f() {}", false),
-            ("///\nmod a;", "//! Inner.", false),
-            ("/// Outer.\nmod a;", "//!", false),
             (
-                "/// An item.\nfn f() {}\n// Outer.\n#[doc(hidden)] mod a;",
+                "/// Outer.
+                #[cfg(unix)]
+                pub mod a;",
+                "// License
+
+                //! Inner.",
+                true,
+            ),
+            (
+                "/** Outer. */ mod a;",
+                "#![allow(unused)]
+                /*! Inner. */",
+                true,
+            ),
+            (
+                "/// Outer.
+                mod a;",
+                "/// An item.
+                fn f() {}",
+                false,
+            ),
+            (
+                "///
+                mod a;",
+                "//! Inner.",
+                false,
+            ),
+            (
+                "/// Outer.
+                mod a;",
+                "//!",
+                false,
+            ),
+            (
+                "/// An item.
+                fn f() {}
+                // Outer.
+                #[doc(hidden)] mod a;",
                 "//! Inner.",
                 false,
             ),
@@ -177,7 +211,8 @@ mod tests {
 
     #[test]
     fn module_files_are_found_like_the_compiler_does() -> gix_error::TestResult {
-        let leaf = "/// Outer.\nmod leaf;";
+        let leaf = "/// Outer.
+            mod leaf;";
         for (declaration, file, leaf_file) in [
             ("mod a;", "a.rs", "a/leaf.rs"),
             ("mod a;", "a/mod.rs", "a/leaf.rs"),
