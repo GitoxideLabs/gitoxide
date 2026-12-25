@@ -175,10 +175,12 @@ impl Platform<'_, '_> {
     /// These aggregate [`crate::object::blob::diff::Platform::line_counts`]. A replacement that changes only
     /// a line terminator, such as CRLF to LF or adding a final newline, contributes one addition and one removal.
     ///
+    /// Rewrite tracking affects these statistics. A detected rename of a text file counts its edits.
+    /// With [`track_rewrites(None)`](crate::diff::Options::track_rewrites), that rename contributes a deletion
+    /// and an addition, including all lines on each side.
+    ///
     /// ### Performance Notes
     ///
-    /// Be sure to forcefully disable [`track_rewrites(None)`](crate::diff::Options::track_rewrites) to avoid
-    /// rename tracking, an operation that doesn't affect the statistics currently.
     /// As diffed resources aren't cached, if highly repetitive blobs are expected, performance
     /// may be diminished. In real-world scenarios where blobs are mostly unique, that's not an issue though.
     pub fn stats(&mut self, other: &Tree<'_>) -> Result<Stats> {
