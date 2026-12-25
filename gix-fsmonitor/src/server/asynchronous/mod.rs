@@ -1,4 +1,6 @@
-//! Tokio server orchestration. Blocking [`crate::server::spawn()`] remains available with both features.
+//! Tokio server orchestration using the shared notification interpretation and token journal.
+//!
+//! Blocking [`crate::server::spawn()`] remains available with both features.
 //!
 //! On Unix, the server task needs a live Tokio runtime with I/O and timers through shutdown.
 //! On Windows, a dedicated native thread serves the named pipe and reports startup and shutdown

@@ -25,8 +25,6 @@ mod windows_path;
 #[cfg(feature = "server")]
 pub mod server;
 
-/// Control foreground and detached filesystem monitor daemons from caller-resolved server contexts.
-/// Available with the `daemon` feature, which also enables `server`.
 #[cfg(feature = "daemon")]
 pub mod daemon;
 
