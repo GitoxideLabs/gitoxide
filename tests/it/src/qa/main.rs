@@ -8,6 +8,7 @@ mod catalog;
 mod coverage;
 mod downstream;
 mod features;
+mod module_docs;
 mod native_tests;
 mod ops;
 mod plan;

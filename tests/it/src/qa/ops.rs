@@ -18,6 +18,7 @@ pub fn execute(root: &Path, args: &[String]) -> Result<()> {
         "badge" if args.is_empty() => badge(root),
         "workflows" if args.is_empty() => workflows(root),
         "mode" if args.is_empty() => mode(root),
+        "module-docs" if args.is_empty() => super::module_docs::check(&super::plan::metadata(root)?),
         "msrv" if args.is_empty() => msrv(root),
         "msrv-version" if args.is_empty() => {
             println!("{}", version(&super::plan::metadata(root)?)?);

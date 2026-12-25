@@ -3624,6 +3624,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "syn 3.0.10",
  "toml_edit",
  "tracing-subscriber",
  "yaml_serde",

@@ -41,6 +41,7 @@ gix-error = { path = "../../gix-error" }
 regex = { version = "1.12.3", optional = true, default-features = false, features = ["std"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
+syn = { version = "3.0.10", default-features = false, features = ["full", "parsing"] }
 toml_edit = "0.25.13"
 yaml_serde = "0.10.7"
 tracing-subscriber = { version = "0.3.22", optional = true, default-features = false, features = ["fmt"] }
