@@ -26,7 +26,10 @@ pub(crate) mod function {
 
     use crate::{
         OutputFormat,
-        repository::attributes::{query::attributes_cache, validate_baseline::Options},
+        repository::{
+            attributes::{query::attributes_cache, validate_baseline::Options},
+            quote,
+        },
     };
 
     pub fn validate_baseline(
@@ -249,7 +252,7 @@ pub(crate) mod function {
             Ok(())
         } else {
             for (rela_path, mm) in &mismatches {
-                writeln!(err, "{rela_path}: {mm:#?}").ok();
+                writeln!(err, "{}: {mm:#?}", quote(rela_path)).ok();
             }
             bail!(
                 "{}: Validation failed with {} mismatches out of {}",

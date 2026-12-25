@@ -11,7 +11,7 @@ use gix::{
     },
 };
 
-use crate::OutputFormat;
+use crate::{OutputFormat, repository::quote_path};
 
 mod monitor;
 pub use monitor::monitor;
@@ -159,7 +159,7 @@ pub fn show(
             }
             Err(error) => return Err(error),
         };
-        print_item(&mut out, prefix, &item, None)?;
+        print_item(&mut out, prefix, &item)?;
     }
     if gix::interrupt::is_triggered() {
         bail!(gix::error::cancelled("interrupted by user"));
@@ -218,12 +218,7 @@ fn print_ahead_behind(repo: &gix::Repository, out: &mut dyn io::Write) -> Result
     .or_error()
 }
 
-fn print_item(
-    out: &mut dyn io::Write,
-    prefix: &Path,
-    item: &status::Item,
-    mut quote_buf: Option<&mut Vec<u8>>,
-) -> Result<()> {
+fn print_item(out: &mut dyn io::Write, prefix: &Path, item: &status::Item) -> Result<()> {
     use gix::diff::index::Change as Staged;
     use index_worktree::Item as Unstaged;
 
@@ -270,15 +265,10 @@ fn print_item(
             write!(out, "{code:>3} ").or_error()?;
         }
     }
-    let mut write_path = |out: &mut dyn io::Write, path: &BStr| -> Result<()> {
+    let write_path = |out: &mut dyn io::Write, path: &BStr| -> Result<()> {
         let path = gix::path::from_bstr(path)?;
         let path = gix::path::relativize_with_prefix(&path, prefix);
-        if let Some(buf) = quote_buf.as_deref_mut() {
-            let bytes = path.as_os_str().as_encoded_bytes().as_bstr();
-            write!(out, "{}", gix::quote::for_display(bytes, buf)).or_error()
-        } else {
-            write!(out, "{}", path.display()).or_error()
-        }
+        write!(out, "{}", quote_path(&path)).or_error()
     };
     if let Some(source) = source {
         write_path(out, source)?;

@@ -20,6 +20,9 @@ use gix::{
     },
 };
 
+use crate::repository::quote;
+pub(super) use crate::repository::quote_path as path;
+
 pub(super) struct Log<'a> {
     pub base: &'a Path,
     pub repository: Option<&'a Path>,
@@ -80,15 +83,6 @@ impl Log<'_> {
         )
         .or_error()
     }
-}
-
-pub(super) fn path(path: &Path) -> String {
-    let bytes = path.as_os_str().as_encoded_bytes().as_bstr();
-    quote(&gix::path::to_unix_separators_on_windows(bytes))
-}
-
-fn quote(name: &BStr) -> String {
-    gix::quote::for_display(name, &mut Vec::new()).to_string()
 }
 
 pub(super) fn head(repo: &Repository) -> Result<String> {

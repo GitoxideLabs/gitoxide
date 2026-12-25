@@ -23,7 +23,10 @@ pub(crate) mod function {
     };
 
     use super::Options;
-    use crate::{OutputFormat, repository::fetch::function::print_updates};
+    use crate::{
+        OutputFormat,
+        repository::{fetch::function::print_updates, quote},
+    };
 
     pub fn clone<P>(
         url: impl AsRef<OsStr>,
@@ -116,13 +119,13 @@ pub(crate) mod function {
                 if !errors.is_empty() {
                     messages.push(format!("kept going through {} errors(s)", errors.len()));
                     for record in errors {
-                        writeln!(err, "{}: {}", record.path, record.error).ok();
+                        writeln!(err, "{}: {}", quote(record.path), quote(record.error.to_string())).ok();
                     }
                 }
                 if !collisions.is_empty() {
                     messages.push(format!("encountered {} collision(s)", collisions.len()));
                     for col in collisions {
-                        writeln!(err, "{}: collision ({:?})", col.path, col.error_kind).ok();
+                        writeln!(err, "{}: collision ({:?})", quote(col.path), col.error_kind).ok();
                     }
                 }
                 bail!(

@@ -5,7 +5,7 @@ use gix::{
     prelude::ObjectIdExt,
 };
 
-use crate::OutputFormat;
+use crate::{OutputFormat, repository::quote};
 
 pub fn list(
     repo: Repository,
@@ -67,7 +67,7 @@ fn print_sm(sm: Submodule<'_>, dirty_suffix: Option<&str>, out: &mut impl std::i
                 "no worktree".into()
             }
         },
-        url = sm.url()?.to_bstring()
+        url = quote(sm.url()?.to_bstring())
     )
     .or_error()?;
     Ok(())

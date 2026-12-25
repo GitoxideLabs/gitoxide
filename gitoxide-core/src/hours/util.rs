@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gix::bstr::{BStr, ByteSlice};
 
-use crate::hours::core::HOURS_PER_WORKDAY;
+use crate::{hours::core::HOURS_PER_WORKDAY, repository::quote};
 
 #[derive(Debug)]
 pub struct WorkByPerson<'a> {
@@ -82,8 +82,8 @@ impl WorkByPerson<'_> {
         writeln!(
             out,
             "{names} <{mails}>",
-            names = join(self.name.iter(), ", "),
-            mails = join(self.email.iter(), ", ")
+            names = join(self.name.iter().map(quote), ", "),
+            mails = join(self.email.iter().map(quote), ", ")
         )?;
         writeln!(out, "{} commits found", self.num_commits)?;
         writeln!(

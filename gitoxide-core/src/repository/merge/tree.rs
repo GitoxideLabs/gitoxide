@@ -192,8 +192,9 @@ pub(super) mod function {
                 }
             }
         }
+        let mut quote_buf = Vec::new();
         for path in paths {
-            err.write_all(path.as_ref())?;
+            err.write_all(gix::quote::for_display(path, &mut quote_buf))?;
             err.write_all(b"\n")?;
         }
         Ok(())

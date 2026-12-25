@@ -53,7 +53,7 @@ mod refs_impl {
     };
 
     use super::by_name_or_url;
-    use crate::OutputFormat;
+    use crate::{OutputFormat, repository::quote};
 
     pub mod refs {
         use gix::bstr::BString;
@@ -199,7 +199,7 @@ mod refs_impl {
             };
             match &mapping.local {
                 Some(local) => {
-                    write!(out, " -> {local} ").or_error()?;
+                    write!(out, " -> {} ", quote(local)).or_error()?;
                     match repo.try_find_reference(local)? {
                         Some(tracking) => {
                             let msg = match tracking.try_id() {
@@ -242,7 +242,7 @@ mod refs_impl {
                             spec.to_ref().write_to(&mut err).or_error()?;
                             writeln!(err).or_error()?;
                         }
-                        writeln!(err, "\t{name}").or_error()?;
+                        writeln!(err, "\t{}", quote(name)).or_error()?;
                     }
                 }
             }
@@ -344,26 +344,42 @@ mod refs_impl {
             handshake::Ref::Direct {
                 full_ref_name: path,
                 object,
-            } => write!(&mut out, "{object} {path}").map(|_| object.as_ref()),
+            } => write!(&mut out, "{object} {}", quote(path)).map(|_| object.as_ref()),
             handshake::Ref::Peeled {
                 full_ref_name: path,
                 tag,
                 object,
-            } => write!(&mut out, "{tag} {path} object:{object}").map(|_| tag.as_ref()),
+            } => write!(&mut out, "{tag} {} object:{object}", quote(path)).map(|_| tag.as_ref()),
             handshake::Ref::Symbolic {
                 full_ref_name: path,
                 tag,
                 target,
                 object,
             } => match tag {
-                Some(tag) => {
-                    write!(&mut out, "{tag} {path} symref-target:{target} peeled:{object}").map(|_| tag.as_ref())
-                }
-                None => write!(&mut out, "{object} {path} symref-target:{target}").map(|_| object.as_ref()),
+                Some(tag) => write!(
+                    &mut out,
+                    "{tag} {path} symref-target:{target} peeled:{object}",
+                    path = quote(path),
+                    target = quote(target)
+                )
+                .map(|_| tag.as_ref()),
+                None => write!(
+                    &mut out,
+                    "{object} {path} symref-target:{target}",
+                    path = quote(path),
+                    target = quote(target)
+                )
+                .map(|_| object.as_ref()),
             },
             handshake::Ref::Unborn { full_ref_name, target } => {
                 static NULL: gix::hash::ObjectId = gix::hash::ObjectId::null(gix::hash::Kind::Sha1);
-                write!(&mut out, "unborn {full_ref_name} symref-target:{target}").map(|_| NULL.as_ref())
+                write!(
+                    &mut out,
+                    "unborn {full_ref_name} symref-target:{target}",
+                    full_ref_name = quote(full_ref_name),
+                    target = quote(target)
+                )
+                .map(|_| NULL.as_ref())
             }
         }
     }
@@ -374,6 +390,60 @@ mod refs_impl {
             writeln!(out)?;
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use gix::{ObjectId, bstr::BString, protocol::handshake::Ref};
+
+        #[test]
+        fn names_and_targets_sent_by_the_server_are_escaped() -> gix_testtools::TestResult {
+            let object = ObjectId::null(gix::hash::Kind::Sha1);
+            let full_ref_name = BString::from("refs/heads/name-\x1b[31m");
+            let target = BString::from("refs/heads/target-\x1b[31m");
+            let refs = [
+                Ref::Direct {
+                    full_ref_name: "refs/heads/ordinary".into(),
+                    object,
+                },
+                Ref::Direct {
+                    full_ref_name: full_ref_name.clone(),
+                    object,
+                },
+                Ref::Peeled {
+                    full_ref_name: full_ref_name.clone(),
+                    tag: object,
+                    object,
+                },
+                Ref::Symbolic {
+                    full_ref_name: full_ref_name.clone(),
+                    target: target.clone(),
+                    tag: None,
+                    object,
+                },
+                Ref::Symbolic {
+                    full_ref_name: full_ref_name.clone(),
+                    target: target.clone(),
+                    tag: Some(object),
+                    object,
+                },
+                Ref::Unborn { full_ref_name, target },
+            ];
+            let mut out = Vec::new();
+            super::print(&mut out, &refs)?;
+            assert_eq!(
+                String::from_utf8(out)?.replace(&object.to_string(), "<id>"),
+                r#"<id> refs/heads/ordinary
+<id> "refs/heads/name-\x1b[31m"
+<id> "refs/heads/name-\x1b[31m" object:<id>
+<id> "refs/heads/name-\x1b[31m" symref-target:"refs/heads/target-\x1b[31m"
+<id> "refs/heads/name-\x1b[31m" symref-target:"refs/heads/target-\x1b[31m" peeled:<id>
+unborn "refs/heads/name-\x1b[31m" symref-target:"refs/heads/target-\x1b[31m"
+"#,
+                "only names and targets with control characters are quoted"
+            );
+            Ok(())
+        }
     }
 }
 #[cfg(any(feature = "blocking-client", feature = "async-client"))]

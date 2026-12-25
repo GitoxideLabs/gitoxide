@@ -125,6 +125,7 @@ fn show_blame_entries(
         (largest_line_number.checked_ilog10().unwrap_or(0) + 1) as usize
     };
 
+    let mut quote_buf = Vec::new();
     for (entry, lines_in_hunk) in outcome.entries_with_lines() {
         for ((actual_lno, source_lno), line) in entry
             .range_in_blamed_file()
@@ -139,7 +140,7 @@ fn show_blame_entries(
             )?;
 
             let source_file_name = entry.source_file_name.as_ref().map_or(source_file_name, BStr::new);
-            write!(out, "{source_file_name} ")?;
+            write!(out, "{} ", gix::quote::for_display(source_file_name, &mut quote_buf))?;
 
             write!(
                 out,

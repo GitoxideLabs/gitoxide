@@ -191,7 +191,7 @@ fn render(repo: &Repository, snapshot: &Snapshot, header: &[u8]) -> Result<Strin
     let mut quote_buf = Vec::new();
     let prefix = repo.prefix()?.unwrap_or(Path::new(""));
     for item in snapshot.iter().flatten() {
-        print_item(&mut out, prefix, item, Some(&mut quote_buf))?;
+        print_item(&mut out, prefix, item)?;
     }
     for error in snapshot.entry_errors() {
         let warning = format!("{}: {}", error.error(), error.probable_cause());
