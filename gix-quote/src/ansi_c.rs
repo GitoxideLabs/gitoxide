@@ -96,7 +96,7 @@ pub fn undo(input: &BStr) -> Result<(Cow<'_, BStr>, usize)> {
                             b'f' => out.push(0xc),
                             b'"' => out.push(b'"'),
                             b'\\' => out.push(b'\\'),
-                            b'0' | b'1' | b'2' | b'3' => {
+                            b'0'..=b'3' => {
                                 let mut buf = [next; 3];
                                 input
                                     .get(..2)

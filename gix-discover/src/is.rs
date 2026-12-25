@@ -14,7 +14,7 @@ pub fn bare(git_dir_candidate: &Path) -> bool {
 }
 
 /// Returns true if `git_dir` is located within a `.git/modules` directory, indicating it's a submodule clone.
-#[deprecated = "use path::repository_kind() instead"]
+#[deprecated(since = "0.47.0", note = "use path::repository_kind() instead")]
 pub fn submodule_git_dir(git_dir: &Path) -> bool {
     crate::path::repository_kind(git_dir).is_some_and(|kind| matches!(kind, RepositoryKind::Submodule))
 }

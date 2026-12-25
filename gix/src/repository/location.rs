@@ -194,7 +194,7 @@ impl crate::Repository {
     /// Return the work tree containing all checked out files, if there is one.
     ///
     /// Join a relative result to the captured [`current_dir()`](Self::current_dir).
-    #[deprecated = "Use `workdir()` instead"]
+    #[deprecated(since = "0.71.0", note = "Use `workdir()` instead")]
     #[doc(alias = "workdir", alias = "git2")]
     pub fn work_dir(&self) -> Option<&std::path::Path> {
         self.work_tree.as_deref()

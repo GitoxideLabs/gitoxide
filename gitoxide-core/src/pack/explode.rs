@@ -159,16 +159,11 @@ pub fn pack_or_pack_index(
         .raise());
     }
 
-    let algorithm = object_path.as_ref().map_or_else(
-        || {
-            if sink_compress {
-                pack::index::traverse::Algorithm::Lookup
-            } else {
-                pack::index::traverse::Algorithm::DeltaTreeLookup
-            }
-        },
-        |_| pack::index::traverse::Algorithm::Lookup,
-    );
+    let algorithm = if object_path.is_some() || sink_compress {
+        pack::index::traverse::Algorithm::Lookup
+    } else {
+        pack::index::traverse::Algorithm::DeltaTreeLookup
+    };
 
     let pack::index::traverse::Outcome { .. } = bundle
         .index

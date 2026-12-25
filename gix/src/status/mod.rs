@@ -208,9 +208,6 @@ pub use iter::types::{Item, Iter, Outcome};
 #[cfg(feature = "status-monitor")]
 mod collect;
 
-/// Owned [status snapshots](crate::status::monitor::Snapshot) maintained by repository and submodule notifications.
-///
-/// Subscribe with [`RepositoryMonitor::worktree_status()`](crate::notify::RepositoryMonitor::worktree_status).
 #[cfg(feature = "status-monitor")]
 pub mod monitor;
 #[cfg(feature = "status-monitor")]

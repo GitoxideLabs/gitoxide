@@ -280,14 +280,10 @@ fn is_dot_git_ntfs(input: &BStr) -> bool {
 fn is_dot_ntfs(input: &BStr, search_case_insensitive: &str, ntfs_shortname_prefix: &str) -> bool {
     if input.first() == Some(&b'.') {
         let end_pos = 1 + search_case_insensitive.len();
-        if input
+        input
             .get(1..end_pos)
             .is_some_and(|input| input.eq_ignore_ascii_case(search_case_insensitive.as_bytes()))
-        {
-            is_done_ntfs(input.get(end_pos..))
-        } else {
-            false
-        }
+            && is_done_ntfs(input.get(end_pos..))
     } else {
         let search_case_insensitive: &[u8] = search_case_insensitive.as_bytes();
         if search_case_insensitive

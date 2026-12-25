@@ -102,7 +102,7 @@ mod directory_renames {
                     else {
                         return Err(err);
                     };
-                    if value.as_slice().eq_ignore_ascii_case(b"conflict") {
+                    if value.eq_ignore_ascii_case(b"conflict") {
                         Tracking::Conflict
                     } else {
                         bail!(err.and_raise(key::error(self, "Invalid configuration value")));

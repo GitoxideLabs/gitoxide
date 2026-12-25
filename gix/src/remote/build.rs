@@ -24,7 +24,7 @@ impl Remote<'_> {
     }
 
     /// Set the `url` to be used when pushing data to a remote.
-    #[deprecated = "Use `with_push_url()` instead"]
+    #[deprecated(since = "0.74.0", note = "Use `with_push_url()` instead")]
     pub fn push_url(self, url: impl AsBStr) -> Result<Self> {
         self.with_push_url(url)
     }
@@ -39,7 +39,7 @@ impl Remote<'_> {
 
     /// Set the `url` to be used when pushing data to a remote, without applying rewrite rules in case these could be faulty,
     /// eliminating one failure mode.
-    #[deprecated = "Use `with_push_url_without_rewrite()` instead"]
+    #[deprecated(since = "0.74.0", note = "Use `with_push_url_without_url_rewrite()` instead")]
     pub fn push_url_without_url_rewrite(self, url: impl AsBStr) -> Result<Self> {
         self.with_push_url_without_url_rewrite(url)
     }
