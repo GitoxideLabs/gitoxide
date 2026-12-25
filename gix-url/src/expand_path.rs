@@ -1,4 +1,4 @@
-//! Functions for expanding repository paths.
+//! Functions for expanding user home directories in repository paths.
 use gix_error::Result;
 use std::path::{Path, PathBuf};
 
