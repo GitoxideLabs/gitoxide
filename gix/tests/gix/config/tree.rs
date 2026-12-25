@@ -1125,16 +1125,17 @@ mod core {
             ("false", gix_filter::pipeline::CrlfRoundTripCheck::Skip),
             ("true", gix_filter::pipeline::CrlfRoundTripCheck::Fail),
             ("warn", gix_filter::pipeline::CrlfRoundTripCheck::Warn),
+            ("WaRn", gix_filter::pipeline::CrlfRoundTripCheck::Warn),
         ] {
-            assert_eq!(Core::SAFE_CRLF.try_into_safecrlf(value).unwrap(), expected);
+            assert_eq!(Core::SAFE_CRLF.try_into_safecrlf(value)?, expected);
             assert!(Core::SAFE_CRLF.validate(value.into()).is_ok());
         }
         crate::config::key::assert_config_error(
             &Core::SAFE_CRLF
-                .try_into_safecrlf("WARN")
+                .try_into_safecrlf("invalid")
                 .expect_err("invalid configuration"),
             "core.safecrlf",
-            Some("WARN".as_bytes().into()),
+            Some("invalid".as_bytes().into()),
             None,
         );
         Ok(())
@@ -1147,16 +1148,17 @@ mod core {
             ("false", gix_filter::eol::AutoCrlf::Disabled),
             ("true", gix_filter::eol::AutoCrlf::Enabled),
             ("input", gix_filter::eol::AutoCrlf::Input),
+            ("InPuT", gix_filter::eol::AutoCrlf::Input),
         ] {
-            assert_eq!(Core::AUTO_CRLF.try_into_autocrlf(value).unwrap(), expected);
+            assert_eq!(Core::AUTO_CRLF.try_into_autocrlf(value)?, expected);
             assert!(Core::AUTO_CRLF.validate(value.into()).is_ok());
         }
         crate::config::key::assert_config_error(
             &Core::AUTO_CRLF
-                .try_into_autocrlf("Input")
+                .try_into_autocrlf("invalid")
                 .expect_err("invalid configuration"),
             "core.autocrlf",
-            Some("Input".as_bytes().into()),
+            Some("invalid".as_bytes().into()),
             None,
         );
         Ok(())
@@ -1169,14 +1171,17 @@ mod core {
             ("lf", gix_filter::eol::Mode::Lf),
             ("crlf", gix_filter::eol::Mode::CrLf),
             ("native", gix_filter::eol::Mode::default()),
+            ("LF", gix_filter::eol::Mode::Lf),
+            ("CrLf", gix_filter::eol::Mode::CrLf),
+            ("NATIVE", gix_filter::eol::Mode::default()),
         ] {
-            assert_eq!(Core::EOL.try_into_eol(value).unwrap(), expected);
+            assert_eq!(Core::EOL.try_into_eol(value)?, expected);
             assert!(Core::EOL.validate(value.into()).is_ok());
         }
         crate::config::key::assert_config_error(
-            &Core::EOL.try_into_eol("LF").expect_err("invalid configuration"),
+            &Core::EOL.try_into_eol("unknown").expect_err("invalid configuration"),
             "core.eol",
-            Some("LF".as_bytes().into()),
+            Some("unknown".as_bytes().into()),
             None,
         );
         Ok(())

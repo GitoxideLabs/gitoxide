@@ -8,7 +8,7 @@ use std::{
 use bstr::BStr;
 use filetime::FileTime;
 use gix_error::{ErrorExt, ResultExt, message};
-use gix_filter::pipeline::convert::ToGitOutcome;
+use gix_filter::pipeline::{CrlfRoundTripCheck, convert::ToGitOutcome};
 use gix_fs::symlink::Junctions;
 use gix_object::FindExt;
 use gix_parallel::{Reduce, in_parallel_if};
@@ -663,13 +663,14 @@ where
             let file = std::fs::File::open(self.path).or_raise(|| message("Could not open worktree file"))?;
             let out = self
                 .filter
-                .convert_to_git(
+                .convert_to_git_with_crlf_check(
                     file,
                     gix_path::from_bstr(self.rela_path)?.as_ref(),
                     &mut |_path, attrs| {
                         platform.matching_attributes(attrs);
                     },
                     &mut |buf| self.objects.find_blob(self.id, buf).map(|_| Some(())),
+                    CrlfRoundTripCheck::Skip,
                 )
                 .or_raise(|| message("Could not convert worktree file to Git format"))?;
             let len = match out {

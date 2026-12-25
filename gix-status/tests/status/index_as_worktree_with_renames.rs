@@ -838,6 +838,84 @@ fn windows_device_names_stay_untracked_with_renames() -> gix_error::TestResult {
 }
 
 #[test]
+fn safecrlf_allows_hashing_and_scoring_rewrites() -> gix_error::TestResult {
+    use gix_filter::{eol::AutoCrlf, pipeline::CrlfRoundTripCheck};
+
+    with_sorted_fixture(
+        "status_safecrlf.sh",
+        "",
+        &["source", "renamed"],
+        Some(Default::default()),
+        Some(Default::default()),
+        Fixture::ReadOnly,
+        |index, worktree, objects, mut context, mut options| {
+            let rewrites = options.rewrites.take();
+            let filter_options = context.resource_cache.filter.worktree_filter.options_mut();
+            filter_options.eol_config.auto_crlf = AutoCrlf::Input;
+            filter_options.crlf_roundtrip_check = CrlfRoundTripCheck::Fail;
+            let mut cache = context.resource_cache.clone();
+            let mut raw = Recorder::default();
+            let sorting = options.sorting;
+            index_as_worktree_with_renames(
+                index,
+                worktree,
+                &mut raw,
+                FastEq,
+                crate::index_as_worktree::SubmoduleStatusMock { dirty: false },
+                objects.clone(),
+                &mut gix_utils::progress::Discard,
+                context,
+                || false,
+                options,
+            )?;
+            let entries = raw.records.into_iter().collect::<ExnResult<Vec<_>, _>>()?;
+            let mut recorder = Recorder::default();
+            let outcome = index_as_worktree_with_renames::track_rewrites(
+                index,
+                worktree,
+                entries,
+                &mut recorder,
+                &mut cache,
+                &objects,
+                || false,
+                rewrites,
+                sorting,
+            )?
+            .expect("rewrite tracking is enabled");
+            let records = recorder.records.into_iter().collect::<ExnResult<Vec<_>, _>>()?;
+            assert_eq!(
+                outcome.num_similarity_checks, 1,
+                "the modified rename needs similarity scoring"
+            );
+            let [
+                Entry::Rewrite {
+                    source,
+                    dirwalk_entry,
+                    copy: false,
+                    ..
+                },
+            ] = records.as_slice()
+            else {
+                panic!("expected one detected rename, got {records:?}");
+            };
+            let git_diff = std::fs::read_to_string(worktree.join(".git/rename.baseline"))?;
+            assert!(git_diff.starts_with('R'), "Git detects a rename");
+            assert_eq!(
+                [source.rela_path().to_str()?, dirwalk_entry.rela_path.to_str()?],
+                git_diff.split_whitespace().skip(1).collect::<Vec<_>>().as_slice(),
+                "rewrite detection agrees with Git on both paths"
+            );
+            assert_eq!(
+                cache.filter.worktree_filter.options_mut().crlf_roundtrip_check,
+                CrlfRoundTripCheck::Fail,
+                "rewrite detection restores the caller's round-trip policy"
+            );
+            Ok(())
+        },
+    )
+}
+
+#[test]
 fn untracked_file_removed_after_open() -> gix_testtools::TestResult {
     untracked_file_changed_after_open("bash .git/change-untracked.sh remove")
 }

@@ -492,6 +492,10 @@ pub(super) mod function {
         // The tracker invokes both callbacks on this thread, one at a time.
         let visitor = gix_parallel::Mutable::new(collector);
         let mut stopped = false;
+        let crlf_check = std::mem::replace(
+            &mut resource_cache.filter.worktree_filter.options_mut().crlf_roundtrip_check,
+            gix_filter::pipeline::CrlfRoundTripCheck::Skip,
+        );
         let outcome = tracker
             .emit(
                 |dest, src| {
@@ -563,7 +567,9 @@ pub(super) mod function {
                     visit_entry_error(*gix_parallel::lock(&visitor), err)
                 },
             )
-            .or_raise(|| message("Could not track worktree rewrites"))?;
+            .or_raise(|| message("Could not track worktree rewrites"));
+        resource_cache.filter.worktree_filter.options_mut().crlf_roundtrip_check = crlf_check;
+        let outcome = outcome?;
         if stopped {
             return Ok(ControlFlow::Break(()));
         }
@@ -909,13 +915,14 @@ pub(super) mod function {
                     let file_path = worktree_root.join(rela_path.as_ref());
                     let file = std::fs::File::open(&file_path).or_raise(|| message("Could not open worktree file"))?;
                     let out = filter
-                        .convert_to_git(
+                        .convert_to_git_with_crlf_check(
                             file,
                             rela_path.as_ref(),
                             &mut |_path, attrs| {
                                 platform.matching_attributes(attrs);
                             },
                             &mut |_buf| Ok(None),
+                            gix_filter::pipeline::CrlfRoundTripCheck::Skip,
                         )
                         .or_raise(|| message!("Could not convert worktree file {rela_path:?} to Git format"))?;
                     match out {

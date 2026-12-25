@@ -119,16 +119,16 @@ impl Core {
         .with_environment_override("GIT_NO_REPLACE_OBJECTS");
     /// The `core.commitGraph` key.
     pub const COMMIT_GRAPH: keys::Boolean = keys::Boolean::new_boolean("commitGraph", &config::Tree::CORE);
-    /// The `core.safecrlf` key.
+    /// The `core.safecrlf` key. A bare key rejects lossy round trips.
     #[cfg(feature = "attributes")]
     pub const SAFE_CRLF: SafeCrlf = SafeCrlf::new_with_validate("safecrlf", &config::Tree::CORE, validate::SafeCrlf);
-    /// The `core.autocrlf` key.
+    /// The `core.autocrlf` key. A bare key enables automatic line-ending conversion.
     #[cfg(feature = "attributes")]
     pub const AUTO_CRLF: AutoCrlf = AutoCrlf::new_with_validate("autocrlf", &config::Tree::CORE, validate::AutoCrlf);
-    /// The `core.eol` key.
+    /// The `core.eol` key. A bare or unrecognized value resets the mode to the native default.
     #[cfg(feature = "attributes")]
     pub const EOL: Eol = Eol::new_with_validate("eol", &config::Tree::CORE, validate::Eol);
-    /// The `core.checkRoundTripEncoding` key.
+    /// The `core.checkRoundTripEncoding` key. Use an explicit empty value to disable the encoding checks.
     #[cfg(feature = "attributes")]
     pub const CHECK_ROUND_TRIP_ENCODING: CheckRoundTripEncoding = CheckRoundTripEncoding::new_with_validate(
         "checkRoundTripEncoding",
@@ -257,17 +257,20 @@ mod filter {
         use crate::{Result, bstr::ByteSlice, config, config::tree::core::Eol};
 
         impl Eol {
-            /// Convert `value` into the default end-of-line mode.
-            ///
-            /// ### Deviation
-            ///
-            /// git will allow any value and silently leaves it unset, we will fail if the value is not known.
+            pub(crate) fn checkout_mode(&'static self, value: impl gix_utils::AsBStr) -> Option<gix_filter::eol::Mode> {
+                let value = value.as_bstr();
+                // Git's config callback sees a NUL-terminated string.
+                let end = value.find_byte(0).unwrap_or(value.len());
+                self.try_into_eol(&value[..end]).ok()
+            }
+
+            /// Validate and convert an explicit `value` into the default end-of-line mode, ignoring ASCII case.
             pub fn try_into_eol(&'static self, value: impl gix_utils::AsBStr) -> Result<gix_filter::eol::Mode> {
                 let value = value.as_bstr();
-                Ok(match value.as_bstr().to_str_lossy().as_ref() {
-                    "lf" => gix_filter::eol::Mode::Lf,
-                    "crlf" => gix_filter::eol::Mode::CrLf,
-                    "native" => gix_filter::eol::Mode::default(),
+                Ok(match value {
+                    value if value.eq_ignore_ascii_case(b"lf") => gix_filter::eol::Mode::Lf,
+                    value if value.eq_ignore_ascii_case(b"crlf") => gix_filter::eol::Mode::CrLf,
+                    value if value.eq_ignore_ascii_case(b"native") => gix_filter::eol::Mode::default(),
                     _ => {
                         bail!(config::key::error_with_value(
                             self,
@@ -284,16 +287,26 @@ mod filter {
         use gix_error::ResultExt;
         use gix_filter::pipeline::CrlfRoundTripCheck;
 
-        use crate::{Result, bstr::ByteSlice, config, config::tree::core::SafeCrlf};
+        use crate::{Result, config, config::tree::core::SafeCrlf};
 
         impl SafeCrlf {
-            /// Convert `value` into the safe-crlf enumeration, if possible.
+            /// Convert an explicit `value` into the safe-crlf enumeration, if possible.
             pub fn try_into_safecrlf(&'static self, value: impl gix_utils::AsBStr) -> Result<CrlfRoundTripCheck> {
+                self.try_into_safecrlf_implicit(Some(value))
+            }
+
+            pub(crate) fn try_into_safecrlf_implicit(
+                &'static self,
+                value: Option<impl gix_utils::AsBStr>,
+            ) -> Result<CrlfRoundTripCheck> {
+                let Some(value) = value else {
+                    return Ok(CrlfRoundTripCheck::Fail);
+                };
                 let value = value.as_bstr();
-                if value.as_bstr() == "warn" {
+                if value.eq_ignore_ascii_case(b"warn") {
                     return Ok(CrlfRoundTripCheck::Warn);
                 }
-                let value = gix_config::Boolean::try_from(value.as_bstr())
+                let value = gix_config::Boolean::try_from(value)
                     .or_raise(|| config::key::error(self, "Invalid configuration value"))?;
                 Ok(if value.into() {
                     CrlfRoundTripCheck::Fail
@@ -308,16 +321,26 @@ mod filter {
         use gix_error::ResultExt;
         use gix_filter::eol;
 
-        use crate::{Result, bstr::ByteSlice, config, config::tree::core::AutoCrlf};
+        use crate::{Result, config, config::tree::core::AutoCrlf};
 
         impl AutoCrlf {
-            /// Convert `value` into the safe-crlf enumeration, if possible.
+            /// Convert an explicit `value` into the auto-crlf enumeration, if possible.
             pub fn try_into_autocrlf(&'static self, value: impl gix_utils::AsBStr) -> Result<eol::AutoCrlf> {
+                self.try_into_autocrlf_implicit(Some(value))
+            }
+
+            pub(crate) fn try_into_autocrlf_implicit(
+                &'static self,
+                value: Option<impl gix_utils::AsBStr>,
+            ) -> Result<eol::AutoCrlf> {
+                let Some(value) = value else {
+                    return Ok(eol::AutoCrlf::Enabled);
+                };
                 let value = value.as_bstr();
-                if value.as_bstr() == "input" {
+                if value.eq_ignore_ascii_case(b"input") {
                     return Ok(eol::AutoCrlf::Input);
                 }
-                let value = gix_config::Boolean::try_from(value.as_bstr())
+                let value = gix_config::Boolean::try_from(value)
                     .or_raise(|| config::key::error(self, "Invalid configuration value"))?;
                 Ok(if value.into() {
                     eol::AutoCrlf::Enabled

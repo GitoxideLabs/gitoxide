@@ -3,6 +3,56 @@ use gix::merge::tree::DirectoryRenames;
 use gix_testtools::TestResult;
 
 #[test]
+fn safecrlf_does_not_prevent_merge_renormalization() -> TestResult {
+    use gix::merge::plumbing::blob::{
+        ResourceKind,
+        pipeline::{Mode, WorktreeRoots},
+    };
+
+    let Some(fixture) = gix_testtools::scripted_fixture_read_only_with_args_with_git_version(
+        "make_filter_config_repo.sh",
+        ["safecrlf-merge"],
+        |version| version >= (2, 38, 0),
+    )?
+    else {
+        return Ok(());
+    };
+    let repo = gix::open_opts(&fixture, crate::restricted())?.with_object_memory();
+    let mut outcome = repo.merge_commits(
+        repo.head_id()?,
+        repo.find_reference("refs/heads/ours")?.id(),
+        Default::default(),
+        repo.tree_merge_options()?.into(),
+    )?;
+    let git_tree = std::fs::read(fixture.join("git-tree"))?;
+    assert_eq!(
+        outcome.tree_merge.tree.write()?,
+        gix::ObjectId::from_hex(git_tree.trim_ascii())?,
+        "merge renormalizes existing CRLF blobs even with safecrlf enabled"
+    );
+    let mut cache = repo.merge_resource_cache(WorktreeRoots {
+        current_root: Some(fixture),
+        ..Default::default()
+    })?;
+    for mode in [Mode::ToGit, Mode::Renormalize, Mode::ToGit] {
+        cache.filter_mode = mode;
+        let result = cache.set_resource(
+            None,
+            gix::object::tree::EntryKind::Blob,
+            "file".into(),
+            ResourceKind::CurrentOrOurs,
+            &repo.objects,
+        );
+        assert_eq!(
+            result.is_ok(),
+            mode == Mode::Renormalize,
+            "CRLF checks follow the mode of each resource conversion"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn large_text_merges_ignore_the_diff_size_threshold() -> TestResult {
     use gix::merge::{plumbing::blob::builtin_driver::text::Labels, tree::TreatAsUnresolved};
 
