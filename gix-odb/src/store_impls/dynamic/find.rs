@@ -18,6 +18,12 @@ pub(crate) struct DeltaBaseRecursion<'a> {
     pub original_id: &'a gix_hash::oid,
 }
 
+struct PackedObject {
+    kind: gix_object::Kind,
+    object_hash: gix_hash::Kind,
+    location: gix_pack::data::entry::Location,
+}
+
 impl<'a> DeltaBaseRecursion<'a> {
     pub fn new(id: &'a gix_hash::oid) -> Self {
         Self {
@@ -113,35 +119,45 @@ where
 
     /// Delta resolution failures include [metadata](gix_error::Error::metadata()) `object_id` and `base_id` (hex text).
     /// Recursion limits include `object_id` (hex text) and `max_depth` (unsigned).
-    fn try_find_cached_inner<'a, 'b>(
+    #[expect(clippy::too_many_arguments)]
+    fn try_find_cached_inner<'a, 'b, const RETRY: bool>(
         &'b self,
         mut id: &'b gix_hash::oid,
         buffer: &'a mut Vec<u8>,
         inflate: &mut gix_zlib::Inflate,
         pack_cache: &mut dyn DecodeEntry,
         snapshot: &mut load_index::Snapshot,
-        recursion: Option<DeltaBaseRecursion<'_>>,
+        recursion: Option<&DeltaBaseRecursion<'_>>,
+        mut retry: Option<&mut Option<load_index::IndexCursor>>,
     ) -> Result<Option<(gix_object::Data<'a>, Option<gix_pack::data::entry::Location>)>> {
-        if let Some(r) = recursion {
-            if r.depth >= self.max_recursion_depth {
-                bail!(delta_base_recursion_limit_error(
-                    self.max_recursion_depth,
-                    r.original_id
-                ));
+        if !RETRY {
+            if let Some(r) = recursion {
+                if r.depth >= self.max_recursion_depth {
+                    bail!(delta_base_recursion_limit_error(
+                        self.max_recursion_depth,
+                        r.original_id
+                    ));
+                }
+            } else if !self.ignore_replacements
+                && let Ok(pos) = self
+                    .store
+                    .replacements
+                    .binary_search_by(|(map_this, _)| map_this.as_ref().cmp(id))
+            {
+                id = self.store.replacements[pos].1.as_ref();
             }
-        } else if !self.ignore_replacements
-            && let Ok(pos) = self
-                .store
-                .replacements
-                .binary_search_by(|(map_this, _)| map_this.as_ref().cmp(id))
-        {
-            id = self.store.replacements[pos].1.as_ref();
         }
 
         'outer: loop {
-            {
-                let marker = snapshot.marker;
-                'indices: for (mut idx, index) in snapshot.indices.iter_mut().enumerate() {
+            let mut cursor = if RETRY {
+                retry.as_deref_mut().and_then(Option::take)
+            } else {
+                None
+            };
+            let check_loose = cursor.is_none();
+            let marker = snapshot.marker;
+            load_index::scan_indices!(cursor, snapshot.indices, iter_mut,
+                'indices: for (mut idx, index) => {
                     if let Some(handle::index_lookup::Outcome {
                         object_index:
                             handle::IndexForObjectInPack {
@@ -208,135 +224,161 @@ where
                             let pack = Arc::clone(pack_arc);
                             self.retain_pack(index, pack_index, pack);
                         }
-                        let res = match res {
-                            Ok(r) => Ok((
-                                gix_object::Data {
-                                    kind: r.kind,
-                                    object_hash,
-                                    data: buffer.as_slice(),
-                                },
-                                Some(gix_pack::data::entry::Location {
+                        let object = match res {
+                            Ok(r) => PackedObject {
+                                kind: r.kind,
+                                object_hash,
+                                location: gix_pack::data::entry::Location {
                                     pack_id,
                                     pack_offset,
                                     entry_size: r.compressed_size + header_size,
-                                }),
-                            )),
+                                },
+                            },
                             Err(err) => {
-                                let Some(base_id) = err
-                                    .downcast_any_ref::<gix_pack::data::decode::DeltaBaseUnresolved>()
-                                    .map(|err| err.0)
-                                else {
-                                    return Err(err);
-                                };
-                                // Only with multi-pack indices it's allowed to jump to refer to other packs within this
-                                // multi-pack. Otherwise this would constitute a thin pack which is only allowed in transit.
-                                // However, if we somehow end up with that, we will resolve it safely, even though we could
-                                // avoid handling this case and error instead.
-
-                                // Since this is a special case, we just allocate here to make it work. It's an actual delta-ref object
-                                // which is sent by some servers that points to an object outside of the pack we are looking
-                                // at right now. With the complexities of loading packs, we go into recursion here. Git itself
-                                // doesn't do a cycle check, and we won't either but limit the recursive depth.
-                                // The whole ordeal isn't as efficient as it could be due to memory allocation and
-                                // later mem-copying when trying again.
-                                let mut buf = Vec::new();
-                                let context = || delta_base_lookup_error(&base_id, id);
-                                let obj_kind = self
-                                    .try_find_cached_inner(
-                                        &base_id,
-                                        &mut buf,
-                                        inflate,
-                                        pack_cache,
-                                        snapshot,
-                                        recursion
-                                            .map(DeltaBaseRecursion::inc_depth)
-                                            .or_else(|| DeltaBaseRecursion::new(id).into()),
-                                    )
-                                    .or_raise(context)?
-                                    .ok_or_raise(|| {
-                                        not_found("Could not resolve delta base object: delta base object is missing")
-                                            .with("base_id", base_id.to_string())
-                                            .with("object_id", id.to_string())
-                                    })?
-                                    .0
-                                    .kind;
-                                // A refreshed snapshot may reuse slots; retry through normal pack loading.
-                                if snapshot.store_state_changed_since(marker) {
-                                    continue 'outer;
-                                }
-                                // Base lookup can reorder indices; keep the original pack and delta representation.
-                                idx = match snapshot.indices.iter().position(|index| index.slot_id == slot_id) {
-                                    Some(idx) => idx,
-                                    None => continue 'outer,
-                                };
-                                let Some(handle::index_lookup::Outcome {
-                                    index_file,
-                                    pack: Some(pack),
-                                    ..
-                                }) = snapshot.indices[idx].lookup(id)?
-                                else {
-                                    continue 'outer;
-                                };
-                                let entry = pack.entry(pack_offset)?;
-                                let header_size = entry.header_size();
-                                pack.decode_entry(
-                                    entry,
+                                let Some((resolved_idx, object)) = self.resolve_packed_delta(
+                                    id,
                                     buffer,
-                                    inflate,
-                                    &|id, out| match index_file.pack_offset_by_id(id)? {
-                                        Some(pack_offset) => pack
-                                            .entry(pack_offset)
-                                            .map(gix_pack::data::decode::entry::ResolvedBase::InPack)
-                                            .map(Some),
-                                        None => Ok((id == base_id).then(|| {
-                                            out.resize(buf.len(), 0);
-                                            out.copy_from_slice(buf.as_slice());
-                                            gix_pack::data::decode::entry::ResolvedBase::OutOfPack {
-                                                kind: obj_kind,
-                                                end: out.len(),
-                                            }
-                                        })),
-                                    },
-                                    pack_cache,
-                                )
-                                .map(move |r| {
-                                    (
-                                        gix_object::Data {
-                                            kind: r.kind,
-                                            object_hash: pack.object_hash(),
-                                            data: buffer.as_slice(),
-                                        },
-                                        Some(gix_pack::data::entry::Location {
-                                            pack_id: pack.id,
-                                            pack_offset,
-                                            entry_size: r.compressed_size + header_size,
-                                        }),
-                                    )
-                                })
+                                    (inflate, pack_cache),
+                                    snapshot,
+                                    recursion,
+                                    ((marker, slot_id, pack_offset), err),
+                                )? else {
+                                    continue 'outer;
+                                };
+                                idx = resolved_idx;
+                                object
                             }
-                        }?;
+                        };
 
                         snapshot.move_to_front(idx);
-                        return Ok(Some(res));
+                        return Ok(Some((
+                            gix_object::Data {
+                                kind: object.kind,
+                                object_hash: object.object_hash,
+                                data: buffer.as_slice(),
+                            },
+                            Some(object.location),
+                        )));
                     }
                 }
-            }
+            );
 
-            for lodb in snapshot.loose_dbs.iter() {
+            if check_loose {
                 // TODO: remove this double-lookup once the borrow checker allows it.
-                if lodb.contains(id) {
+                if let Some(lodb) = snapshot.index.loose_dbs.iter().find(|lodb| lodb.contains(id)) {
                     return lodb.try_find(id, buffer).map(|obj| obj.map(|obj| (obj, None)));
                 }
             }
 
             match self.store.load_one_index(self.index_ctx(snapshot.marker))? {
                 Some(new_snapshot) => {
-                    *snapshot = new_snapshot;
+                    let mut cursor = snapshot.resume_after_miss(new_snapshot);
                     self.clear_cache();
+                    if RETRY && let Some(retry) = retry.as_deref_mut() {
+                        *retry = cursor;
+                    } else if cursor.is_some() {
+                        return self.try_find_cached_inner::<true>(
+                            id,
+                            buffer,
+                            inflate,
+                            pack_cache,
+                            snapshot,
+                            recursion,
+                            Some(&mut cursor),
+                        );
+                    }
                 }
                 None => return Ok(None),
             }
         }
+    }
+
+    #[cold]
+    fn resolve_packed_delta(
+        &self,
+        id: &gix_hash::oid,
+        buffer: &mut Vec<u8>,
+        (inflate, pack_cache): (&mut gix_zlib::Inflate, &mut dyn DecodeEntry),
+        snapshot: &mut load_index::Snapshot,
+        recursion: Option<&DeltaBaseRecursion<'_>>,
+        ((marker, slot_id, pack_offset), err): ((super::types::SlotIndexMarker, usize, u64), gix_error::Error),
+    ) -> Result<Option<(usize, PackedObject)>> {
+        let Some(base_id) = err
+            .downcast_any_ref::<gix_pack::data::decode::DeltaBaseUnresolved>()
+            .map(|err| err.0)
+        else {
+            return Err(err);
+        };
+        // Keep the out-of-pack base in a separate buffer while decoding the original delta.
+        let mut base = Vec::new();
+        let base_recursion = recursion
+            .copied()
+            .map_or_else(|| DeltaBaseRecursion::new(id), DeltaBaseRecursion::inc_depth);
+        let kind = self
+            .try_find_cached_inner::<false>(
+                &base_id,
+                &mut base,
+                inflate,
+                pack_cache,
+                snapshot,
+                Some(&base_recursion),
+                None,
+            )
+            .or_raise(|| delta_base_lookup_error(&base_id, id))?
+            .ok_or_raise(|| {
+                not_found("Could not resolve delta base object: delta base object is missing")
+                    .with("base_id", base_id.to_string())
+                    .with("object_id", id.to_string())
+            })?
+            .0
+            .kind;
+        // A refreshed snapshot may reuse slots; retry through normal pack loading.
+        if snapshot.store_state_changed_since(marker) {
+            return Ok(None);
+        }
+        // Base lookup can reorder indices; keep the original pack and delta representation.
+        let Some(idx) = snapshot.indices.iter().position(|index| index.slot_id == slot_id) else {
+            return Ok(None);
+        };
+        let Some(handle::index_lookup::Outcome {
+            index_file,
+            pack: Some(pack),
+            ..
+        }) = snapshot.indices[idx].lookup(id)?
+        else {
+            return Ok(None);
+        };
+        let entry = pack.entry(pack_offset)?;
+        let header_size = entry.header_size();
+        let decoded = pack.decode_entry(
+            entry,
+            buffer,
+            inflate,
+            &|id, out| match index_file.pack_offset_by_id(id)? {
+                Some(pack_offset) => pack
+                    .entry(pack_offset)
+                    .map(gix_pack::data::decode::entry::ResolvedBase::InPack)
+                    .map(Some),
+                None => Ok((id == base_id).then(|| {
+                    out.resize(base.len(), 0);
+                    out.copy_from_slice(base.as_slice());
+                    gix_pack::data::decode::entry::ResolvedBase::OutOfPack { kind, end: out.len() }
+                })),
+            },
+            pack_cache,
+        )?;
+        Ok(Some((
+            idx,
+            PackedObject {
+                kind: decoded.kind,
+                object_hash: pack.object_hash(),
+                location: gix_pack::data::entry::Location {
+                    pack_id: pack.id,
+                    pack_offset,
+                    entry_size: decoded.compressed_size + header_size,
+                },
+            },
+        )))
     }
 
     pub(crate) fn clear_cache(&self) {
@@ -358,23 +400,25 @@ where
         ignore_index_errors: bool,
     ) -> Result<bool> {
         let mut snapshot = self.snapshot.borrow_mut();
+        let mut cursor = None;
         loop {
-            for (idx, index) in snapshot.indices.iter().enumerate() {
-                let contains = match index.contains(id) {
-                    Ok(contains) => contains,
-                    Err(_) if ignore_index_errors => false,
-                    Err(err) => return Err(err),
-                };
-                if contains {
-                    snapshot.move_to_front(idx);
-                    return Ok(true);
+            let check_loose = cursor.is_none();
+            load_index::scan_indices!(cursor, snapshot.indices, iter,
+                for (idx, index) => {
+                    let contains = match index.contains(id) {
+                        Ok(contains) => contains,
+                        Err(_) if ignore_index_errors => false,
+                        Err(err) => return Err(err),
+                    };
+                    if contains {
+                        snapshot.move_to_front(idx);
+                        return Ok(true);
+                    }
                 }
-            }
+            );
 
-            for lodb in snapshot.loose_dbs.iter() {
-                if lodb.contains(id) {
-                    return Ok(true);
-                }
+            if check_loose && snapshot.index.loose_dbs.iter().any(|lodb| lodb.contains(id)) {
+                return Ok(true);
             }
 
             match self.store.load_one_index(super::IndexCtx {
@@ -382,7 +426,7 @@ where
                 ..self.index_ctx(snapshot.marker)
             }) {
                 Ok(Some(new_snapshot)) => {
-                    *snapshot = new_snapshot;
+                    cursor = snapshot.resume_after_miss(new_snapshot);
                     self.clear_cache();
                 }
                 Ok(None) => return Ok(false), // nothing more to load, or our refresh mode doesn't allow disk refreshes
@@ -409,7 +453,7 @@ where
     ) -> Result<Option<(gix_object::Data<'a>, Option<gix_pack::data::entry::Location>)>> {
         let mut snapshot = self.snapshot.borrow_mut();
         let mut inflate = self.inflate.borrow_mut();
-        self.try_find_cached_inner(id, buffer, &mut inflate, pack_cache, &mut snapshot, None)
+        self.try_find_cached_inner::<false>(id, buffer, &mut inflate, pack_cache, &mut snapshot, None, None)
     }
 
     fn location_by_oid(
@@ -429,10 +473,11 @@ where
 
         let mut snapshot = self.snapshot.borrow_mut();
         let mut inflate = self.inflate.borrow_mut();
+        let mut cursor = None;
         'outer: loop {
-            {
-                let marker = snapshot.marker;
-                'indices: for (idx, index) in snapshot.indices.iter_mut().enumerate() {
+            let marker = snapshot.marker;
+            load_index::scan_indices!(cursor, snapshot.indices, iter_mut,
+                'indices: for (idx, index) => {
                     if let Some(handle::index_lookup::Outcome {
                         object_index:
                             handle::IndexForObjectInPack {
@@ -492,13 +537,13 @@ where
                         return Ok(Some(location));
                     }
                 }
-            }
+            );
 
             {
                 let Some(new_snapshot) = self.store.load_one_index(self.index_ctx(snapshot.marker))? else {
                     return Ok(None);
                 };
-                *snapshot = new_snapshot;
+                cursor = snapshot.resume_after_miss(new_snapshot);
                 self.clear_cache();
             }
         }
@@ -595,7 +640,7 @@ where
     fn try_header(&self, id: &gix_hash::oid) -> Result<Option<gix_object::Header>> {
         let mut snapshot = self.snapshot.borrow_mut();
         let mut inflate = self.inflate.borrow_mut();
-        self.try_header_inner(id, &mut inflate, &mut snapshot, None)
+        self.try_header_inner::<false>(id, &mut inflate, &mut snapshot, None, None)
             .map(|maybe_header| {
                 maybe_header.map(|hdr| gix_object::Header {
                     kind: hdr.kind(),

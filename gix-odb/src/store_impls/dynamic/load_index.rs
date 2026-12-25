@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     ffi::OsStr,
-    ops::Deref,
+    ops::{Deref, Range},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -15,15 +15,80 @@ use gix_error::{ErrorExt, Message, Result};
 use crate::store::{IndexCtx, RefreshMode, handle, types};
 
 pub(crate) struct Snapshot {
-    /// Indices ready for object lookup or contains checks, ordered usually by modification data, recent ones first.
+    /// Loaded indices, initially largest first. A hit moves its index to the front.
     pub(crate) indices: Vec<handle::IndexLookup>,
-    /// A set of loose objects dbs to search once packed objects weren't found.
-    pub(crate) loose_dbs: Arc<Vec<crate::loose::Store>>,
+    /// The catalog index these pack lookups and loose databases belong to.
+    pub(crate) index: Arc<SlotMapIndex>,
     /// remember what this state represents and to compare to other states.
     pub(crate) marker: types::SlotIndexMarker,
 }
 
+pub(crate) struct IndexCursor {
+    first: Range<usize>,
+    remaining: Vec<Range<usize>>,
+}
+
+impl IndexCursor {
+    pub(crate) fn ranges(self) -> impl Iterator<Item = Range<usize>> {
+        std::iter::once(self.first).chain(self.remaining)
+    }
+}
+
+// Keep the first pass on the slice iterator. Only a retry needs to select unsearched ranges.
+macro_rules! scan_indices {
+    ($cursor:ident, $indices:expr, $iter:ident, $($label:lifetime:)? for $item:pat => $body:block) => {
+        let cursor: Option<$crate::store::load_index::IndexCursor> = $cursor.take();
+        if let Some(cursor) = cursor {
+            for range in cursor.ranges() {
+                $($label:)? for $item in (range.start..).zip(($indices)[range].$iter()) $body
+            }
+        } else {
+            $($label:)? for $item in ($indices).$iter().enumerate() $body
+        }
+    };
+}
+pub(crate) use scan_indices;
+
 impl Snapshot {
+    /// If the catalog still matches, scan only new indices and reuse the loose miss.
+    #[cold]
+    pub(crate) fn resume_after_miss(&mut self, next: Snapshot) -> Option<IndexCursor> {
+        let previous = std::mem::replace(self, next);
+        if !Arc::ptr_eq(&previous.index, &self.index) {
+            return None;
+        }
+        let start = previous
+            .indices
+            .iter()
+            .zip(&self.indices)
+            .take_while(|(a, b)| a.same_index(b))
+            .count();
+        let mut first = start..self.indices.len();
+        let mut remaining = Vec::<Range<usize>>::new();
+        if start < previous.indices.len() {
+            // A move-to-front, an eager multi-pack index or a repaired slot can break the common prefix.
+            let searched = previous.indices[start..]
+                .iter()
+                .map(|idx| (idx.slot_id, idx))
+                .collect::<BTreeMap<_, _>>();
+            first.end = start;
+            for (pos, idx) in (start..).zip(&self.indices[start..]) {
+                if searched.get(&idx.slot_id).is_some_and(|old| old.same_index(idx)) {
+                    continue;
+                }
+                let range = remaining.last_mut().unwrap_or(&mut first);
+                if range.end == pos {
+                    range.end += 1;
+                } else if range.start == range.end {
+                    *range = pos..pos + 1;
+                } else {
+                    remaining.push(pos..pos + 1);
+                }
+            }
+        }
+        Some(IndexCursor { first, remaining })
+    }
+
     /// Return whether this snapshot observes a different store state than `marker`.
     /// Loading or refreshing indices can change it; reordering indices within the snapshot does not.
     pub(crate) fn store_state_changed_since(&self, marker: types::SlotIndexMarker) -> bool {
@@ -34,7 +99,7 @@ impl Snapshot {
     ///
     /// Swapping it with the front index instead would move that one to where the answer came from, so lookups that
     /// alternate between a few indices, like the two sides of a tree diff, would keep probing everything in between.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn move_to_front(&mut self, idx: usize) {
         // For the first few slots, adjacent swaps are cheaper than the `memmove()` of `rotate_right()`.
         if idx < 8 {
@@ -893,7 +958,7 @@ impl super::Store {
 
             return Snapshot {
                 indices,
-                loose_dbs: Arc::clone(&index.loose_dbs),
+                index: Arc::clone(index),
                 marker,
             };
         }
@@ -973,6 +1038,64 @@ impl Ord for Either {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_skips_searched_indices_even_after_insertions_and_reordering() -> gix_error::TestResult {
+        let dir = gix_testtools::scripted_fixture_read_only("make_overlapping_packs.sh")?;
+        let handle = crate::at(dir.join(".git/objects"), gix_testtools::object_hash())?;
+        let store = handle.store_ref();
+        store.alternate_db_paths()?;
+        let mut snapshot = store.collect_snapshot();
+        for pos in 0..10 {
+            let next = store
+                .load_one_index(handle.index_ctx(snapshot.marker))?
+                .expect("ten indices to load");
+            let cursor = snapshot.resume_after_miss(next).expect("the catalog is unchanged");
+            assert!(
+                cursor.ranges().flatten().eq([pos]),
+                "each pass probes just the new index"
+            );
+        }
+        snapshot.indices.remove(4);
+        snapshot.indices.remove(1);
+        snapshot.move_to_front(3);
+        let mut cursor = snapshot.resume_after_miss(store.collect_snapshot());
+        let mut searched = Vec::new();
+        scan_indices!(cursor, snapshot.indices, iter, for (idx, _) => { searched.push(idx) });
+        assert!(
+            searched == [1, 4],
+            "concurrent loads can fill gaps before previously loaded indices"
+        );
+        searched.clear();
+        scan_indices!(cursor, snapshot.indices, iter, for (idx, _) => { searched.push(idx) });
+        assert!(
+            searched.into_iter().eq(0..10),
+            "restarting without a complete miss searches all indices"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn loose_misses_only_apply_to_one_lookup_and_catalog() -> gix_error::TestResult {
+        let dir = gix_testtools::scripted_fixture_read_only("make_overlapping_packs.sh")?;
+        let handle = crate::at(dir.join("primary/objects"), gix_testtools::object_hash())?;
+        let store = handle.store_ref();
+        let mut snapshot = store.collect_snapshot();
+        store.alternate_db_paths()?;
+        let retry = snapshot.resume_after_miss(store.collect_snapshot());
+        assert!(retry.is_none(), "a changed catalog requires a new loose probe");
+        assert_eq!(
+            snapshot.index.loose_dbs.len(),
+            2,
+            "a changed catalog makes both directories searchable"
+        );
+        let loaded = store.load_all_indices()?;
+        assert!(
+            snapshot.resume_after_miss(loaded).is_some(),
+            "loading more indices doesn't require another filesystem probe"
+        );
+        Ok(())
+    }
 
     #[test]
     fn shared_refresh_preserves_error_details() {
