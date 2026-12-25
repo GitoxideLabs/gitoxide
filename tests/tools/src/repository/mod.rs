@@ -1,4 +1,4 @@
-//! Stable snapshots of the Git and filesystem state of a test repository.
+//! Complete, stable snapshots of the Git and filesystem state of a test repository, for use in assertions.
 
 use std::{
     borrow::Cow,
