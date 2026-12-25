@@ -133,19 +133,20 @@ fn test_redirect_307_does_not_try_if_reader_cannot_reset() {
     let client = gix_reqwest::blocking::Client::new();
     let codes = [307u16, 308];
     for &code in &codes {
-        let redirect = server::http(move |mut req| async move {
+        let redirect = server::http(move |req| async move {
             assert_eq!(req.method(), "POST");
             assert_eq!(req.uri(), &*format!("/{code}"));
             assert_eq!(req.headers()["transfer-encoding"], "chunked");
 
+            // Read through the end of the chunked body. Responding sooner lets the server close
+            // the connection before the client finishes sending, and the resulting reset can make
+            // Windows discard the response before the client reads it.
             let data = req
-                .body_mut()
-                .frame()
+                .into_body()
+                .collect()
                 .await
-                .unwrap()
-                .unwrap()
-                .into_data()
-                .unwrap();
+                .expect("the client sends the whole body")
+                .to_bytes();
             assert_eq!(&*data, b"Hello");
 
             http::Response::builder()
