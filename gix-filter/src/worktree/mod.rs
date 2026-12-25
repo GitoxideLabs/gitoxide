@@ -1,5 +1,6 @@
-//! Convert worktree encodings using [`gix_encoding`], with Git's byte-order mark validation and optional round-trip checks.
+//! Convert encodings based on the `working-tree-encoding` attribute.
 //!
+//! This uses [`gix_encoding`], with Git's byte-order mark validation and optional round-trip checks.
 //! The buffer helpers retain allocations across calls. Streaming conversions are available through [`gix_encoding`].
 
 ///

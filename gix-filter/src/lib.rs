@@ -32,7 +32,6 @@ pub mod ident;
 /// convert line endings in buffers
 pub mod eol;
 
-/// change encodings based on the `working-tree-encoding` attribute.
 pub mod worktree;
 
 /// use filter programs to perform any kind of conversion.
