@@ -12,8 +12,9 @@
         "webpack-dev-server": "^6.2.1"
     },
     "overrides": {
-        "css-select@4": {
-            "css-what": "^8.1.0"
+        "renderkid@3": {
+            "css-select": "^7.0.0",
+            "htmlparser2": "^12.0.0"
         }
     }
 }
