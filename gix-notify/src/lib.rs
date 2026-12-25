@@ -156,7 +156,6 @@ mod tests;
 
 pub use shared::WatchPool;
 
-/// Runtime-independent asynchronous operations using the same native backends and bounded queue.
 #[cfg(feature = "async")]
 pub mod asynchronous;
 
