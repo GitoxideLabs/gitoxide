@@ -232,6 +232,11 @@ just qa-plan --all-platforms --blocking-only  # only CI jobs whose failure block
 just qa-plan --platform windows-x86_64 --mode exhaustive
 ```
 
+QA deliberately leaves out the browser test of the `wasm_github_fetch` example in `gix-reqwest`. That
+test runs code from npm packages, which people testing Rust changes may not expect. CI runs it in the
+`gix-reqwest` workflow. To run it yourself, see
+[`test-in-browser.sh`](gix-reqwest/examples/wasm_github_fetch/test-in-browser.sh).
+
 When `CODEX_THREAD_ID` is present, QA automatically enables agent output. Each task
 shows basic progress; failures name a retained log containing its commands, working
 directory, diagnostics, stdout, and stderr. The logs are in the printed temporary
