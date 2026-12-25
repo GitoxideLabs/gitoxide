@@ -276,8 +276,9 @@ pub enum EventKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PathKind {
     /// The backend did not identify the object reliably; it may be a directory.
+    /// Windows directory notifications lack an object type even for ordinary file writes.
     Any,
-    /// A file.
+    /// A file or other non-directory entry, such as a symlink on Linux.
     File,
     /// A directory, whose descendants may need reconciliation as well.
     Directory,

@@ -495,10 +495,12 @@ impl Stream {
                 events.push(Event {
                     paths: vec![path],
                     kind: translate(event.mask),
+                    // We only watch directories. Named children carry ISDIR for directories,
+                    // so no lookup is needed even after a rename or removal.
                     path_kind: if directory_event {
                         PathKind::Directory
                     } else {
-                        PathKind::Any
+                        PathKind::File
                     },
                 });
             }
