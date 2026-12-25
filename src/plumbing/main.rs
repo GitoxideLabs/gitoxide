@@ -1497,6 +1497,10 @@ pub fn main() -> Result<()> {
     Ok(())
 }
 
+#[expect(
+    clippy::bufreader_stdin,
+    reason = "some callers read the input on another thread, but `StdinLock` isn't `Send`"
+)]
 fn stdin_or_bail() -> Result<std::io::BufReader<std::io::Stdin>> {
     if std::io::stdin().is_terminal() {
         bail!("Refusing to read from standard input while a terminal is connected")

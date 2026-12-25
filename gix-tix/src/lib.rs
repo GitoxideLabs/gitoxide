@@ -5982,7 +5982,7 @@ fn push_branch(
             }
         };
         if let Some(pending_commit_id) = pending_push_commit(&repository, commit_id.detach(), hidden_tips, None)? {
-            let lease_for_retry = force_lease.is_none().then(&retry_lease);
+            let lease_for_retry = force_lease.is_none().then(retry_lease);
             let preview = run_git_push(repository_path, remote, refspec.as_bstr(), force_lease, true)?;
             if let Some(lease) = lease_for_retry
                 && retryable_push_rejection(false, &preview.stdout)
@@ -9949,6 +9949,10 @@ fn app_action(key: KeyEvent, app: &App) -> Option<Action> {
         }
     }
     if key.kind != KeyEventKind::Release {
+        #[expect(
+            clippy::manual_range_patterns,
+            reason = "these are separate keys that only happen to be consecutive letters"
+        )]
         let shifted = key.modifiers.contains(KeyModifiers::SHIFT) || matches!(key.code, KeyCode::Char('J' | 'K' | 'L'));
         if shifted {
             if app.changes_focus.is_none() {

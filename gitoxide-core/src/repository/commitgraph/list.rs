@@ -53,8 +53,8 @@ pub(crate) mod function {
                 commit.parent_ids.len(),
                 graph
                     .as_ref()
-                    .map_or(Cow::Borrowed(""), |graph| graph.commit_by_id(commit.id).map_or_else(
-                        || Cow::Borrowed("<NOT IN GRAPH-CACHE>"),
+                    .map_or(Cow::Borrowed(""), |graph| graph.commit_by_id(commit.id).map_or(
+                        Cow::Borrowed("<NOT IN GRAPH-CACHE>"),
                         |c| Cow::Owned(format!(
                             "{} {}",
                             HexId::new(c.root_tree_id().to_owned().attach(&repo), long_hashes),

@@ -465,6 +465,7 @@ pedantic = { level = "warn", priority = -1 }
 # Reviewed and allowed lints
 assert_is_empty = "allow"         # Keep emptiness assertions usable without requiring `Debug` and `PartialEq`.
 needless_continue = "allow"
+try_from_instead_of_from_str = "allow" # Implementing `FromStr` is an API decision, not a lint fix.
 enum_glob_use = "allow"           # x97
 missing_errors_doc = "allow"      # x1792
 missing_panics_doc = "allow"      # x447
