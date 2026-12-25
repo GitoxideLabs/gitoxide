@@ -1,4 +1,4 @@
-//! Facilities to produce the unified diff format.
+//! Facilities to render a computed [`Diff`](crate::blob::Diff) as unified diff output.
 //!
 //! Originally based on <https://github.com/pascalkuthe/imara-diff/pull/14>.
 
