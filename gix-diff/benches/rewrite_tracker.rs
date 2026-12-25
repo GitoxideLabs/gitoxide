@@ -496,7 +496,7 @@ fn run_directory_diff(scenario: &DirectoryScenario, rewrites_enabled: bool) -> O
             .objects
             .find_tree_iter(&scenario.destination_tree_id, &mut destination_buf)
             .expect("destination tree exists"),
-        &mut new_diff_platform(),
+        || Ok(new_diff_platform()),
         &mut Default::default(),
         &scenario.objects,
         |change| {

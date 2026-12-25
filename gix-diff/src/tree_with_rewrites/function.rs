@@ -1,24 +1,21 @@
+use std::borrow::BorrowMut;
+
 use bstr::BStr;
-use gix_error::ErrorExt;
-use gix_error::Result;
+use gix_error::{ErrorExt, Result};
 use gix_object::TreeRefIter;
 
 use super::{Action, ChangeRef, Options, directories::Directories};
 use crate::{rewrites, rewrites::tracker, tree::Error};
 
 /// Call `for_each` repeatedly with all changes that are needed to convert `lhs` to `rhs`.
-/// Provide a `resource_cache` to speed up obtaining blobs for similarity checks.
-/// `tree_diff_state` can be used to re-use tree-diff memory between calls.
-/// `objects` are used to lookup trees while performing the diff.
-/// Use `options` to further configure how the rename tracking is performed.
+/// `tree_diff_state` holds reusable traversal buffers, and `objects` looks up trees and blobs.
+/// Use `options` to configure path and rewrite tracking.
 ///
-/// Reusing `resource_cache` between multiple invocations saves a lot of IOps as it avoids the creation
-/// of a temporary `resource_cache` that triggers reading or checking for multiple gitattribute files.
-/// Note that it's recommended to call [`clear_resource_cache()`](`crate::blob::Platform::clear_resource_cache()`)
-/// between the calls to avoid runaway memory usage, as the cache isn't limited.
-///
-/// Note that to do rename tracking like `git` does, one has to configure the `resource_cache` with
-/// a conversion pipeline that uses [`crate::blob::pipeline::Mode::ToGit`].
+/// Only when rewrite tracking is enabled, `resource_cache` is called once before comparing the trees
+/// to obtain a blob cache for similarity checks. If it fails, `for_each` is never called.
+/// Return an owned cache or reuse one with `|| Ok(&mut cache)` to avoid repeated attribute lookups.
+/// Call [`crate::blob::Platform::clear_resource_cache()`] between diffs to limit memory usage.
+/// For Git-compatible rename tracking, configure the cache with [`crate::blob::pipeline::Mode::ToGit`].
 ///
 /// `rhs` or `lhs` can be empty to indicate deletion or addition of an entire tree.
 ///
@@ -28,10 +25,10 @@ use crate::{rewrites, rewrites::tracker, tree::Error};
 /// Directory inference does not affect file matching.
 ///
 /// Note that the rewrite outcome is only available if [rewrite-tracking was enabled](Options::rewrites).
-pub fn diff(
+pub fn diff<Cache: BorrowMut<crate::blob::Platform>>(
     lhs: TreeRefIter<'_>,
     rhs: TreeRefIter<'_>,
-    resource_cache: &mut crate::blob::Platform,
+    resource_cache: impl FnOnce() -> Result<Cache>,
     tree_diff_state: &mut crate::tree::State,
     objects: &impl gix_object::FindObjectOrHeader,
     for_each: impl FnMut(ChangeRef<'_>) -> Result<Action>,
@@ -41,6 +38,7 @@ pub fn diff(
         Error::Failure(err.and_raise(gix_error::message("The user-provided callback failed")))
     }
 
+    let mut cache = options.rewrites.is_some().then(resource_cache).transpose()?;
     let mut delegate = Delegate {
         src_tree: lhs,
         recorder: crate::tree::Recorder::default().track_location(if options.rewrites.is_some() {
@@ -57,7 +55,10 @@ pub fn diff(
     };
     match crate::tree(lhs, rhs, tree_diff_state, objects, &mut delegate) {
         Ok(()) => {
-            let outcome = delegate.process_tracked_changes(resource_cache)?;
+            let outcome = match &mut cache {
+                Some(cache) => delegate.process_tracked_changes(cache.borrow_mut())?,
+                None => None,
+            };
             match delegate.err {
                 Some(err) => Err(callback_error(err)),
                 None => Ok(outcome),

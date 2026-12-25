@@ -107,11 +107,11 @@ fn empty_to_new_tree_without_rename_tracking() -> TestResult {
     "#);
 
     {
-        let (lhs, rhs, mut cache, odb) = repo_with_trees(None, "c1 - initial")?;
+        let (lhs, rhs, cache, odb) = repo_with_trees(None, "c1 - initial")?;
         let err = gix_diff::tree_with_rewrites(
             TreeRefIter::from_bytes(&lhs, gix_testtools::object_hash()),
             TreeRefIter::from_bytes(&rhs, gix_testtools::object_hash()),
-            &mut cache,
+            || Ok(cache),
             &mut Default::default(),
             &odb,
             |_change| Err(gix_error::message("custom error").raise()),
@@ -130,6 +130,43 @@ fn empty_to_new_tree_without_rename_tracking() -> TestResult {
         ),
     ]
     ");
+    Ok(())
+}
+
+#[test]
+fn only_rewrite_tracking_requires_a_cache_before_visiting_changes() -> TestResult {
+    let (lhs, rhs, _, odb) = repo_with_trees("c2", "c3-modification")?;
+    let diff = |rewrites: Option<Rewrites>| {
+        let mut visits = 0;
+        let result = gix_diff::tree_with_rewrites(
+            TreeRefIter::from_bytes(&lhs, gix_testtools::object_hash()),
+            TreeRefIter::from_bytes(&rhs, gix_testtools::object_hash()),
+            || {
+                assert!(rewrites.is_some(), "disabled rewrite tracking must not request a cache");
+                Err::<gix_diff::blob::Platform, _>(gix_error::message("cache unavailable").raise())
+            },
+            &mut Default::default(),
+            &odb,
+            |_| {
+                visits += 1;
+                Ok(std::ops::ControlFlow::Continue(()))
+            },
+            Options {
+                rewrites,
+                ..Default::default()
+            },
+        );
+        (result, visits)
+    };
+
+    let (result, visits) = diff(None);
+    assert!(result?.is_none(), "disabled tracking produces no rewrite outcome");
+    assert_eq!(visits, 3, "the diff reports both files and the modified directory");
+
+    let (result, visits) = diff(Some(Rewrites::default()));
+    let err = result.expect_err("rewrite tracking requires the cache");
+    assert_eq!(err.to_string(), "cache unavailable", "the cache error is propagated");
+    assert_eq!(visits, 0, "cache setup fails before the first change is reported");
     Ok(())
 }
 
@@ -1854,13 +1891,13 @@ mod util {
         rhs: impl Into<Option<&'static str>>,
         options: gix_diff::tree_with_rewrites::Options,
     ) -> gix_testtools::Result<(Vec<gix_diff::tree_with_rewrites::Change>, Option<rewrites::Outcome>)> {
-        let (from, to, mut cache, odb) = repo_with_trees(lhs, rhs)?;
+        let (from, to, cache, odb) = repo_with_trees(lhs, rhs)?;
         let mut out = Vec::new();
         let hash_kind = fixture_hash_kind();
         let rewrites_info = gix_diff::tree_with_rewrites(
             TreeRefIter::from_bytes(&from, hash_kind),
             TreeRefIter::from_bytes(&to, hash_kind),
-            &mut cache,
+            || Ok(cache),
             &mut Default::default(),
             &odb,
             |change| -> gix_error::Result<_> {

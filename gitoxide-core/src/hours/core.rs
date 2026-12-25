@@ -101,12 +101,8 @@ pub fn spawn_tree_delta_threads<'scope>(
                     let mut out = Vec::new();
                     let (commits, changes, lines_count) = stats_counters;
                     let mut cache = line_stats
-                        .then(|| -> Result<_> {
-                            repo.diff_resource_cache(gix::diff::blob::pipeline::Mode::ToGit, Default::default())
-                        })
+                        .then(|| repo.diff_resource_cache_for_tree_diff())
                         .transpose()?;
-                    let mut tree_diff_cache =
-                        repo.diff_resource_cache(gix::diff::blob::pipeline::Mode::ToGit, Default::default())?;
                     for chunk in rx {
                         for (commit_idx, parent_commit, commit) in chunk {
                             if let Some(cache) = cache.as_mut() {
@@ -133,7 +129,7 @@ pub fn spawn_tree_delta_threads<'scope>(
                                 .options(|opts| {
                                     opts.track_filename().track_rewrites(None);
                                 })
-                                .for_each_to_obtain_tree_with_cache(&to, &mut tree_diff_cache, |change| {
+                                .for_each_to_obtain_tree(&to, |change| {
                                     use gix::object::tree::diff::Change::*;
                                     changes.fetch_add(1, Ordering::Relaxed);
                                     match change {

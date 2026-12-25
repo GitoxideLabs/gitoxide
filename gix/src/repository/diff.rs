@@ -42,6 +42,7 @@ impl Repository {
     /// [full paths being tracked](crate::diff::Options::track_path()) as well, which typically means that
     /// rewrite tracking might be disabled if done so explicitly by the user.
     /// If `options` are set, the user can take full control over the settings.
+    /// A blob-diff resource cache is prepared only when rewrite tracking is enabled.
     ///
     /// Note that this method exists to evoke similarity to `git2`, and makes it easier to fully control diff settings.
     /// A more fluent version is available through [`Tree::changes()`].
@@ -53,7 +54,6 @@ impl Repository {
         new_tree: impl Into<Option<&'a Tree<'new_repo>>>,
         options: impl Into<Option<crate::diff::Options>>,
     ) -> Result<Vec<crate::object::tree::diff::ChangeDetached>> {
-        let mut cache = self.diff_resource_cache(gix_diff::blob::pipeline::Mode::ToGit, Default::default())?;
         let opts = options
             .into()
             .map_or_else(|| crate::diff::Options::from_configuration(&self.config), Ok)?
@@ -66,7 +66,7 @@ impl Repository {
         gix_diff::tree_with_rewrites(
             TreeRefIter::from_bytes(&old_tree.data, old_tree.id.kind()),
             TreeRefIter::from_bytes(&new_tree.data, new_tree.id.kind()),
-            &mut cache,
+            || self.diff_resource_cache_for_tree_diff(),
             &mut Default::default(),
             &self.objects,
             |change| -> Result<_> {
