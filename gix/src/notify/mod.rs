@@ -479,8 +479,10 @@ pub struct PathChange {
     /// `Any` also represents mixed observations or an invalidation widened to an ancestor directory;
     /// it does not itself indicate native coverage loss.
     pub kind: plumbing::EventKind,
-    /// The watcher's object-type hint, which must not be used to infer whether the path still exists.
+    /// An object-type hint, which must not be used to infer whether the path still exists.
     ///
+    /// For creates, modifications and renames without a native type, the monitor can report
+    /// a file when it observes a non-directory at the exact path during classification.
     /// Widened ancestor-directory scopes use `Directory` rather than the triggering child's hint.
     pub path_kind: plumbing::PathKind,
 }
@@ -2374,10 +2376,17 @@ impl RepositoryMonitor {
                         _ => path,
                     }
                 };
-                let (kind, path_kind) = if same_path(scope, path, self.ignore_case) {
-                    (event.kind, event.path_kind)
-                } else {
+                let (kind, path_kind) = if !same_path(scope, path, self.ignore_case) {
                     (EventKind::Any, PathKind::Directory)
+                } else if event.path_kind == PathKind::Any
+                    && directory == Some(false)
+                    && matches!(event.kind, EventKind::Create | EventKind::Modify | EventKind::Rename)
+                {
+                    // Windows reports ordinary saves without a type. Reuse the directory check
+                    // above before coalescing, so conflicting hints still become unknown.
+                    (event.kind, PathKind::File)
+                } else {
+                    (event.kind, event.path_kind)
                 };
                 match strip_prefix(scope, root, self.ignore_case) {
                     Some(relative)

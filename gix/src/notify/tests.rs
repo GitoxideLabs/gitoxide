@@ -906,6 +906,37 @@ fn literal_scopes_preserve_native_hints_and_both_rename_endpoints() {
 }
 
 #[test]
+fn untyped_worktree_writes_identify_files_without_narrowing_missing_paths() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only("make_notify_repo.sh")?;
+    let mut project = monitor();
+    project.layout = Layout::from_repository(&open(&fixture.join("unignored"))?)?;
+    let root = project.layout.worktree.clone().expect("fixture has a worktree");
+    let now = Instant::now();
+    for kind in [EventKind::Create, EventKind::Modify, EventKind::Rename] {
+        for path in ["tracked/file", "missing"] {
+            project.observe(&event(root.join(path), kind, PathKind::Any), true, now);
+        }
+        assert_eq!(
+            project.take_changes(now).worktree,
+            Some(Scope::Paths(vec![
+                path_change("missing", kind, PathKind::Any),
+                path_change("tracked/file", kind, PathKind::File),
+            ])),
+            "an untyped {kind:?} only gets a file hint for an observed file"
+        );
+    }
+    for kind in [EventKind::Remove, EventKind::Any] {
+        project.observe(&event(root.join("tracked/file"), kind, PathKind::Any), true, now);
+        assert_eq!(
+            project.take_changes(now).worktree,
+            Some(Scope::Paths(vec![path_change("tracked/file", kind, PathKind::Any)])),
+            "a present file cannot identify a removed or unknown object"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn filesystem_directory_inference_preserves_native_hints() -> TestResult {
     let fixture = gix_testtools::scripted_fixture_read_only("make_notify_repo.sh")?;
     let layout = Layout::from_repository(&open(&fixture.join("unignored"))?)?;
