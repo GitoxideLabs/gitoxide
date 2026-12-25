@@ -144,17 +144,6 @@ impl std::fmt::Display for Generation {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::Generation;
-
-    #[test]
-    fn generation_just_above_the_on_disk_limit_is_unreliable() {
-        let generation = Generation::new(Generation::MAX.0 + 1);
-        assert!(!generation.is_reliable(), "only generations below the cap are reliable");
-    }
-}
-
 /// The maximum number of commits that can be stored in a commit graph.
 pub const MAX_COMMITS: u32 = (1 << 30) + (1 << 29) + (1 << 28) - 1;
 
@@ -165,5 +154,16 @@ pub struct Position(pub u32);
 impl std::fmt::Display for Position {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Generation;
+
+    #[test]
+    fn generation_just_above_the_on_disk_limit_is_unreliable() {
+        let generation = Generation::new(Generation::MAX.0 + 1);
+        assert!(!generation.is_reliable(), "only generations below the cap are reliable");
     }
 }

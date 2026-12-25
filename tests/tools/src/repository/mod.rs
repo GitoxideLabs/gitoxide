@@ -438,12 +438,11 @@ fn is_generated_config_key(section: &[u8], key: &[u8]) -> bool {
         ]
         .iter()
         .any(|name| key.eq_ignore_ascii_case(name))
-    } else if section.eq_ignore_ascii_case(b"extensions") {
-        [b"objectformat".as_slice(), b"compatobjectformat"]
-            .iter()
-            .any(|name| key.eq_ignore_ascii_case(name))
     } else {
-        false
+        section.eq_ignore_ascii_case(b"extensions")
+            && [b"objectformat".as_slice(), b"compatobjectformat"]
+                .iter()
+                .any(|name| key.eq_ignore_ascii_case(name))
     }
 }
 

@@ -37,7 +37,7 @@ impl<'repo> Head<'repo> {
     ///
     /// The final target is obtained by following symbolic references and peeling tags to their final destination, which
     /// typically is a commit, but can be any object.
-    #[deprecated = "Use `try_peel_to_id()` instead"]
+    #[deprecated(since = "0.74.0", note = "Use `try_peel_to_id()` instead")]
     pub fn try_peel_to_id_in_place(&mut self) -> Result<Option<crate::Id<'repo>>> {
         self.try_peel_to_id()
     }
@@ -80,7 +80,7 @@ impl<'repo> Head<'repo> {
     /// more object to follow, transform the id into a commit if possible and return that.
     ///
     /// Returns an error if the head is unborn or if it doesn't point to a commit.
-    #[deprecated = "Use `peel_to_object()` instead"]
+    #[deprecated(since = "0.74.0", note = "Use `peel_to_object()` instead")]
     pub fn peel_to_object_in_place(&mut self) -> Result<crate::Object<'repo>> {
         self.peel_to_object()
     }
@@ -105,7 +105,7 @@ impl<'repo> Head<'repo> {
     /// more object to follow, transform the id into a commit if possible and return that.
     ///
     /// Returns an error if the head is unborn or if it doesn't point to a commit.
-    #[deprecated = "Use `peel_to_commit()` instead"]
+    #[deprecated(since = "0.74.0", note = "Use `peel_to_commit()` instead")]
     pub fn peel_to_commit_in_place(&mut self) -> Result<crate::Commit<'repo>> {
         self.peel_to_commit()
     }

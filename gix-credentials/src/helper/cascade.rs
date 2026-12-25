@@ -97,10 +97,6 @@ impl Cascade {
         let mut url = action
             .context_mut()
             .map(|ctx| {
-                #[expect(
-                    clippy::manual_inspect,
-                    reason = "the suggested rewrite is a false positive for this mutation"
-                )] /* false positive */
                 ctx.destructure_url_in_place(self.use_http_path).map(|ctx| {
                     if self.query_user_only && ctx.password.is_none() {
                         ctx.password = Some("".into());

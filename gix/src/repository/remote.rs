@@ -318,18 +318,15 @@ impl crate::Repository {
                     None => Vec::new(),
                 };
                 let configured_name = remote::ConfiguredName::from_config(subsection);
-                let fetch_url_from_subsection = if urls.is_empty() {
-                    match self.configured_remote_url_fallback(&configured_name) {
+                let fetch_url_from_subsection = urls.is_empty()
+                    && match self.configured_remote_url_fallback(&configured_name) {
                         Ok(Some(url)) => {
                             urls.push(url);
                             true
                         }
                         Ok(None) => false,
                         Err(err) => return Some(Err(err)),
-                    }
-                } else {
-                    false
-                };
+                    };
 
                 Some(Remote::from_preparsed_config(
                     configured_name,

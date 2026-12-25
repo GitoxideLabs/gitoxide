@@ -28,7 +28,7 @@ pub trait ReferenceExt: Sealed {
     ///
     /// This is useful to learn where this reference is ultimately pointing to after following all symbolic
     /// refs and all annotated tags to the first non-tag object.
-    #[deprecated = "Use `peel_to_id()` instead"]
+    #[deprecated(since = "0.54.0", note = "Use `peel_to_id()` instead")]
     fn peel_to_id_in_place(&mut self, store: &file::Store, objects: &dyn gix_object::Find) -> Result<ObjectId>;
 
     /// Follow all symbolic targets this reference might point to and peel the underlying object
@@ -46,7 +46,7 @@ pub trait ReferenceExt: Sealed {
 
     /// Like [`ReferenceExt::peel_to_id_in_place()`], but with support for a known stable `packed` buffer
     /// to use for resolving symbolic links.
-    #[deprecated = "Use `peel_to_id_packed()` instead"]
+    #[deprecated(since = "0.54.0", note = "Use `peel_to_id_packed()` instead")]
     fn peel_to_id_in_place_packed(
         &mut self,
         store: &file::Store,
@@ -77,7 +77,7 @@ pub trait ReferenceExt: Sealed {
 
     /// Like [`ReferenceExt::follow()`], but follows all symbolic references while gracefully handling loops,
     /// altering this instance in place.
-    #[deprecated = "Use `follow_to_object_packed()` instead"]
+    #[deprecated(since = "0.54.0", note = "Use `follow_to_object_packed()` instead")]
     fn follow_to_object_in_place_packed(
         &mut self,
         store: &file::Store,

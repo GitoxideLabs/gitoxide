@@ -105,7 +105,7 @@ impl<'repo> Reference<'repo> {
     ///
     /// This is useful to learn where this reference is ultimately pointing to after following
     /// the chain of symbolic refs and annotated tags.
-    #[deprecated = "Use `peel_to_id()` instead"]
+    #[deprecated(since = "0.74.0", note = "Use `peel_to_id()` instead")]
     pub fn peel_to_id_in_place(&mut self) -> Result<Id<'repo>> {
         self.peel_to_id()
     }
@@ -144,7 +144,7 @@ impl<'repo> Reference<'repo> {
     ///
     /// This is useful to learn where this reference is ultimately pointing to after following
     /// the chain of symbolic refs and annotated tags.
-    #[deprecated = "Use `peel_to_id_packed()` instead"]
+    #[deprecated(since = "0.74.0", note = "Use `peel_to_id_packed()` instead")]
     pub fn peel_to_id_in_place_packed(&mut self, packed: Option<&gix_ref::packed::Buffer>) -> Result<Id<'repo>> {
         self.peel_to_id_packed(packed)
     }

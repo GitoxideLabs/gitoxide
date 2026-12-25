@@ -413,7 +413,7 @@ impl Registrations {
                 let key = OwnShared::as_ptr(state) as usize;
                 if subscribers
                     .get(&key)
-                    .map_or_else(|| paths.is_empty(), |existing| existing.paths == paths)
+                    .map_or(paths.is_empty(), |existing| existing.paths == paths)
                 {
                     continue;
                 }
