@@ -10,7 +10,9 @@ use crate::entry::Stat;
 impl Stat {
     /// Detect whether this stat entry is racy if stored in a file index with `timestamp`.
     ///
-    /// An index entry is considered racy if it's `mtime` is larger or equal to the index `timestamp`.
+    /// An index entry is considered racy if its `mtime` is at or after the index `timestamp`.
+    /// The racy window uses whole seconds when [`Options::check_stat`] is false so content
+    /// checks can catch edits whose subsecond timestamps are ignored by stat matching.
     /// The index `timestamp` marks the point in time before which we definitely resolved the racy git problem
     /// for all index entries so any index entries that changed afterwards will need to be examined for
     /// changes by actually reading the file from disk at least once.
@@ -176,16 +178,15 @@ pub struct Options {
     ///
     /// Default `true`.
     pub trust_ctime: bool,
-    /// If true, all stat fields will be used when checking for up-to-date'ness of the entry. Otherwise
-    /// nano-second parts of mtime and ctime,uid, gid, inode and device number _will not_ be used, leaving only
-    /// the whole-second part of ctime and mtime and the file size to be checked.
+    /// Use additional stat fields when matching an index entry's cached stat to the worktree.
+    /// If `false`, compare file size and the whole-second parts of the enabled timestamps.
     ///
     /// Default `true`.
     pub check_stat: bool,
-    /// Whether to compare nano secs when comparing timestamps. This currently
-    /// leads to many false positives on linux and is therefore disabled there.
+    /// Use nanosecond precision for stat matching and racy checks when [`Self::check_stat`] is enabled.
+    /// Some filesystems report inconsistent subsecond timestamps.
     ///
-    /// Default `false`
+    /// Default `false`.
     pub use_nsec: bool,
     /// Whether to compare network devices secs when comparing timestamps.
     /// Disabled by default because this can cause many false positives on network
