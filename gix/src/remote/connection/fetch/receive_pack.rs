@@ -36,6 +36,13 @@ where
     /// experimented with.
     /// Only alternates whose canonical path ends in `objects` can contribute refs from their parent repository.
     ///
+    /// ### Connectivity
+    ///
+    /// Verify all requested tips before updating references or shallow boundaries.
+    /// `transfer.connectivityCheck` selects `full` (default), `incremental` or `auto[=<cutoff>]`.
+    /// Automatic mode compares trees with their first parent for up to 1000 incoming commits
+    /// by default. Clones and deepening fetches always use full verification.
+    ///
     /// ### Pack `.keep` files
     ///
     /// That packs that are freshly written to the object database are vulnerable to garbage collection for the brief time that
@@ -79,9 +86,15 @@ where
         P: gix_utils::progress::NestedProgress,
         P::SubProgress: 'static,
     {
-        let Prepare { inner, repo } = self;
+        let Prepare { inner, repo, pool } = self;
         inner
-            .receive(repo, progress, should_interrupt, /* is_initial_clone */ false)
+            .receive(
+                repo,
+                progress,
+                should_interrupt,
+                pool.as_ref(),
+                /* is_initial_clone */ false,
+            )
             .await
     }
 }
@@ -94,8 +107,9 @@ where
     pub(crate) async fn receive<P>(
         mut self,
         repo: &crate::Repository,
-        progress: P,
+        mut progress: P,
         should_interrupt: &(dyn Fn() -> bool + Sync),
+        pool: Option<&gix_parallel::ThreadPool>,
         is_initial_clone: bool,
     ) -> Result<Outcome>
     where
@@ -206,6 +220,7 @@ where
         };
         let mut write_pack_bundle = None;
 
+        let connectivity = progress.add_child("Checking connectivity");
         let res = gix_protocol::fetch(
             &mut negotiate,
             |reader, progress, should_interrupt| -> Result<bool> {
@@ -232,12 +247,39 @@ where
                 };
                 Ok(may_read_to_end)
             },
+            |boundary| {
+                if matches!(self.dry_run, fetch::DryRun::Yes) {
+                    return Ok(false);
+                }
+                super::connectivity::check(
+                    repo,
+                    ref_map,
+                    con.remote.fetch_tags,
+                    boundary,
+                    is_initial_clone || !matches!(self.shallow, fetch::Shallow::NoChange),
+                    pool,
+                    connectivity,
+                    should_interrupt,
+                )
+                .or_raise(|| message("Failed to verify fetch connectivity"))?;
+                Ok(true)
+            },
             progress,
             should_interrupt,
             context,
             fetch_options,
         )
-        .await?;
+        .await;
+        let res = match res {
+            Err(err) => {
+                if let Some(path) = write_pack_bundle.and_then(|bundle| bundle.keep_path) {
+                    std::fs::remove_file(&path)
+                        .or_raise(|| message!("Failed to remove .keep file at {:?}", path.display()))?;
+                }
+                return Err(err);
+            }
+            Ok(res) => res,
+        };
         let negotiate = res.map(|v| outcome::Negotiate {
             graph: graph.detach(),
             rounds: v.negotiate.rounds,

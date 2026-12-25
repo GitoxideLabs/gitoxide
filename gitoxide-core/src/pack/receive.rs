@@ -133,6 +133,7 @@ where
             .or_raise(|| message("Failed to receive the pack"))
             .map(|_| true)
         },
+        |_| Ok(true),
         progress,
         ctx.should_interrupt,
         gix::protocol::fetch::Context {

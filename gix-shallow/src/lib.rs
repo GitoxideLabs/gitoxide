@@ -20,7 +20,7 @@
 //!     Default::default(),
 //! )
 //! ?;
-//! gix_shallow::write(lock, Some(shallow), &[gix_shallow::Update::Shallow(second)])
+//! gix_shallow::write(lock, &gix_shallow::apply(Some(shallow), &[gix_shallow::Update::Shallow(second)]))
 //!     ?;
 //!
 //! let ids = gix_shallow::read(&shallow_file, first.kind())
@@ -104,6 +104,24 @@ pub fn read_from(
     Ok(nonempty::NonEmpty::from_vec(commits))
 }
 
+/// Compute the sorted shallow boundary after applying the server's updates, without writing it.
+pub fn apply(
+    shallow_commits: Option<nonempty::NonEmpty<gix_hash::ObjectId>>,
+    updates: &[Update],
+) -> Vec<gix_hash::ObjectId> {
+    let mut shallow_commits = shallow_commits.map(Vec::from).unwrap_or_default();
+    for update in updates {
+        match update {
+            Update::Shallow(id) => {
+                shallow_commits.push(*id);
+            }
+            Update::Unshallow(id) => shallow_commits.retain(|oid| oid != id),
+        }
+    }
+    shallow_commits.sort_unstable();
+    shallow_commits
+}
+
 ///
 pub mod write {
     pub(crate) mod function {
@@ -112,30 +130,9 @@ pub mod write {
 
         use gix_error::{ErrorExt, ResultExt, bail, message};
 
-        use crate::Update;
-
-        /// Write the [previously obtained](crate::read()) (possibly non-existing) `shallow_commits` to the shallow `file`
-        /// after applying all `updates`.
-        ///
-        /// If this leaves the list of shallow commits empty, the file is removed.
-        ///
-        /// ### Deviation
-        ///
-        /// Git also prunes the set of shallow commits while writing, we don't until we support some sort of pruning.
-        pub fn write(
-            mut file: gix_lock::File,
-            shallow_commits: Option<nonempty::NonEmpty<gix_hash::ObjectId>>,
-            updates: &[Update],
-        ) -> Result {
-            let mut shallow_commits = shallow_commits.map(Vec::from).unwrap_or_default();
-            for update in updates {
-                match update {
-                    Update::Shallow(id) => {
-                        shallow_commits.push(*id);
-                    }
-                    Update::Unshallow(id) => shallow_commits.retain(|oid| oid != id),
-                }
-            }
+        /// Commit the sorted boundary returned by [`crate::apply()`], removing the file if empty.
+        /// Unlike Git, we don't prune unreachable shallow commits.
+        pub fn write(mut file: gix_lock::File, shallow_commits: &[gix_hash::ObjectId]) -> Result {
             if shallow_commits.is_empty() {
                 if let Err(err) = std::fs::remove_file(file.resource_path())
                     && err.kind() != std::io::ErrorKind::NotFound
@@ -145,7 +142,7 @@ pub mod write {
                 drop(file);
                 return Ok(());
             }
-            shallow_commits.sort();
+
             let mut buf = Vec::<u8>::new();
             for commit in shallow_commits {
                 commit

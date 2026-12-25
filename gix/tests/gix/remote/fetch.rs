@@ -123,6 +123,67 @@ mod blocking_and_async_io {
         try_repo_rw(name).unwrap()
     }
 
+    #[bisync::bisync]
+    #[cfg_attr(feature = "blocking-network-client", test)]
+    #[cfg_attr(feature = "async-network-client-async-std", async_std::test)]
+    async fn fetch_connectivity_failure_preserves_refs_and_shallow_boundary() -> TestResult {
+        #[cfg(feature = "blocking-network-client")]
+        if gix_testtools::run_in_isolated_process()? {
+            return Ok(());
+        }
+        let fixture = gix_testtools::scripted_fixture_writable("make_fetch_connectivity.sh")?;
+        let pool = gix::parallel::ThreadPool::new(2, None)?;
+        let daemon = spawn_git_daemon_if_async(fixture.path())?;
+        for (name, mode, source) in [
+            ("client", "full", "HEAD"),
+            ("client", "incremental", "HEAD"),
+            ("client", "auto=1", "HEAD"),
+            ("client", "full", "refs/tags/snapshot"),
+            ("orphan", "full", "HEAD"),
+            ("shallow", "incremental", "HEAD"),
+        ] {
+            let missing = std::fs::read_to_string(fixture.path().join(name).join("missing"))?;
+            let mut repo = gix::open_opts(fixture.path().join(name), crate::restricted())?;
+            repo.config_snapshot_mut()
+                .set_value(&gix::config::tree::Transfer::CONNECTIVITY_CHECK, mode)?;
+            let remote = into_daemon_remote_if_async(
+                repo.remote_at(gix::path::into_bstr(fixture.path().join("remote"))?)?
+                    .with_refspecs(Some(format!("{source}:refs/remotes/origin/main").as_str()), Fetch)?
+                    .with_fetch_tags(fetch::Tags::None),
+                daemon.as_ref(),
+                Some("remote"),
+            );
+            let mut fetch = remote
+                .connect(Fetch)
+                .await?
+                .prepare_fetch(progress::Discard, Default::default())
+                .await?;
+            let shallow = repo.shallow_file()?;
+            let before = std::fs::read(&shallow).ok();
+            if name == "shallow" {
+                assert!(before.is_some());
+                fetch = fetch.with_shallow(fetch::Shallow::Deepen(1));
+            }
+            let err = fetch
+                .with_thread_pool(&pool)
+                .receive(progress::Discard, &|| false)
+                .await
+                .expect_err("missing reachable object");
+            assert!(format!("{err:?}").contains(missing.trim()), "{mode} {name}: {err:?}");
+            assert!(repo.try_find_reference("refs/remotes/origin/main")?.is_none());
+            assert_eq!(std::fs::read(&shallow).ok(), before);
+            assert!(!shallow.with_extension("lock").exists());
+            let mut received_pack = false;
+            for entry in std::fs::read_dir(repo.git_dir().join("objects/pack"))? {
+                let path = entry?.path();
+                assert!(path.extension().is_none_or(|ext| ext != "keep"));
+                received_pack |= path.extension().is_some_and(|ext| ext == "pack");
+            }
+            assert_eq!(received_pack, name == "shallow", "only deepening transfers a pack");
+        }
+        Ok(())
+    }
+
     fn commit_empty(repo: &gix::Repository, message: &str) -> Result<gix::ObjectId> {
         Ok(repo
             .commit(
