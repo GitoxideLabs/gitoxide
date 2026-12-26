@@ -27,12 +27,22 @@
 //! to supply a trust level you have already determined. This skips the initial ownership check but still
 //! considers `safe.directory` and the ownership of the final worktree. Pass `None` to use the default.
 //!
+//! With `safe.bareRepository=explicit` in system, global or command configuration, upward discovery
+//! reduces trust for bare repositories even when owned by the current user or listed in `safe.directory`.
+//! Strict discovery rejects these candidates before loading repository configuration. A reduced-trust `gix` handle
+//! still supports inspecting references.
+//! Git directories named `.git` or below `.git/modules` or `.git/worktrees` are exempt. Direct [`open()`]
+//! and selection via `GIT_DIR` are explicit. The default, `all`, leaves ownership checks unchanged.
+//! The `safe.bareRepository` and `safe.directory` policies are resolved without repository configuration or
+//! repository context for conditional includes.
+//!
 //! Use [`open::Options::with_enforced_trust()`] only as an I/O optimization when you already know that
 //! the repository and its configured worktree are trustworthy. It sets the final trust level, skipping
-//! repository and worktree ownership checks as well as `safe.directory` approval.
+//! repository and worktree ownership checks, `safe.bareRepository` and `safe.directory` approval.
 //!
 //! Configuration sections carry their own trust level. Sensitive configuration reads, such as lookups
 //! of executable paths, can filter out untrusted sources without rejecting the repository outright.
+//! Related worktrees determine their own trust from the paths used to open them.
 //! To reject repositories whose final trust level is [`Reduced`](sec::Trust::Reduced), set
 //! [`open::Options::bail_if_untrusted()`] to `true`.
 //!
@@ -292,7 +302,7 @@ pub fn discover(directory: impl AsRef<std::path::Path>) -> Result<Repository> {
 /// Use [`discover::upwards::TrustPolicy::Assume`] to skip ownership checks during the search.
 /// Once a repository is found, its discovered trust is used as initial trust for opening unless overridden by
 /// [`open::Options::with_trust()`] or [`open::Options::with_enforced_trust()`]. Unless trust is enforced,
-/// opening still considers `safe.directory` and the ownership of the final worktree.
+/// opening still considers `safe.bareRepository`, `safe.directory` and the ownership of the final worktree.
 pub fn discover_opts(
     directory: impl AsRef<std::path::Path>,
     options: discover::upwards::Options<'_>,
@@ -301,7 +311,8 @@ pub fn discover_opts(
     discover::discover_with_open_options(directory.as_ref(), options, open_options, false)
 }
 
-/// Try to discover a git repository directly from the environment.
+/// Open the repository selected by `GIT_DIR`, or search upwards from `directory`.
+/// Like Git, ignore environment ceilings that are outside the ancestors of the starting directory.
 ///
 /// For details, see [`ThreadSafeRepository::discover_with_environment_overrides_opts()`].
 pub fn discover_with_environment_overrides(directory: impl AsRef<std::path::Path>) -> Result<Repository> {
@@ -425,6 +436,7 @@ pub fn open_opts(directory: impl Into<std::path::PathBuf>, options: open::Option
 ///
 /// `git_dir` supplies context for `includeIf.gitdir` conditions and does not have to exist. Without it, these
 /// conditions aren't matched. Repository-local and branch-dependent configuration isn't available at this stage.
+/// Relative source paths use the working directory captured in `options` when available.
 pub fn config(git_dir: Option<&std::path::Path>, options: &open::Options) -> Result<config::File> {
     use gix_error::{ResultExt, message};
 
@@ -467,7 +479,7 @@ pub fn config(git_dir: Option<&std::path::Path>, options: &open::Options) -> Res
 /// [`Git`](config::Source::Git) (the XDG Git configuration), and [`User`](config::Source::User).
 /// Path selection honors the configuration permissions, environment permissions and explicit paths in `options`,
 /// just like [`config()`]. Disabled sources and sources without an available path return an error.
-/// Relative paths are joined to the current directory when called.
+/// Relative paths use the current directory captured in `options` or the current directory when called.
 ///
 /// With a repository, use [`Repository::config_path()`] to also resolve local and worktree configuration paths.
 ///
@@ -491,12 +503,12 @@ pub fn config_path(source: config::Source, options: &open::Options) -> Result<st
         &mut config::Cache::make_source_env(options.permissions.env),
     )
     .ok_or_raise(|| message!("Configuration source {source:?} has no available path with these options"))?;
-    Ok(if path.is_absolute() {
-        path
-    } else {
-        std::env::current_dir()
+    Ok(match options.current_dir.as_deref() {
+        _ if path.is_absolute() => path,
+        Some(cwd) => cwd.join(path),
+        None => std::env::current_dir()
             .or_raise(|| message("Could not obtain the current directory for a relative configuration path"))?
-            .join(path)
+            .join(path),
     })
 }
 

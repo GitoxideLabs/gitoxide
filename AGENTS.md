@@ -296,6 +296,11 @@ even if only one caller needs the change today. Keep caller-specific policy with
 - Every commit must be self-contained and pass CI independently
    - Feel free to run `etc/scripts/ci-check-local.sh --thorough` until it passes as proxy, as running every commit against CI isn't feasible.
 - Put independently useful, testable prerequisite changes in their own commits before the changes that depend on them.
+  - Split by responsibility even within a crate. For example, introduce a discovery API and a configuration
+    key in separate commits before applying the key's policy when opening a repository.
+  - Include each part's tests and fixtures in the commit that introduces it. Test discovery results in
+    `gix-discover`, key validation and defaults in the `gix` configuration tree tests, and the resulting
+    trust decisions in the repository opening tests. Run each part's tests at that commit.
 - Keep breaking changes and all adaptations required to build and test the workspace in the same commit. Do not split them merely to route changelog entries.
 - Every Conventional Commit title must have a _scope_ naming the crate whose changelog should receive the entry, including when the commit touches multiple crates
 

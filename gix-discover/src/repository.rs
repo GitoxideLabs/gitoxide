@@ -16,7 +16,32 @@ pub fn trust(
     current_dir: &std::path::Path,
     candidate: (&std::path::Path, Option<Trust>),
 ) -> Result<Trust> {
-    trust_with(git_dir, work_dir, current_dir, candidate, Trust::from_path_ownership)
+    trust_with(
+        git_dir,
+        work_dir,
+        current_dir,
+        candidate,
+        None,
+        Trust::from_path_ownership,
+    )
+}
+
+/// Derive trust from `git_dir`, the supplied `common_dir`, and an existing `work_dir` when provided.
+/// Like [`trust()`], relative paths are accessed from `current_dir` and a missing `work_dir` is skipped.
+pub fn trust_with_common_dir(
+    git_dir: &std::path::Path,
+    common_dir: &std::path::Path,
+    work_dir: Option<&std::path::Path>,
+    current_dir: &std::path::Path,
+) -> Result<Trust> {
+    trust_with(
+        git_dir,
+        work_dir,
+        current_dir,
+        (git_dir, None),
+        Some(common_dir),
+        Trust::from_path_ownership,
+    )
 }
 
 pub(crate) fn trust_with(
@@ -24,14 +49,18 @@ pub(crate) fn trust_with(
     work_dir: Option<&std::path::Path>,
     current_dir: &std::path::Path,
     (candidate, candidate_trust): (&std::path::Path, Option<Trust>),
+    known_common_dir: Option<&std::path::Path>,
     mut trust_from_path: impl FnMut(&std::path::Path) -> std::io::Result<Trust>,
 ) -> Result<Trust> {
     let git_dir = current_dir.join(git_dir);
     let candidate = current_dir.join(candidate);
-    let common_dir = crate::path::from_plain_file(&git_dir.join("commondir"))
-        .transpose()
-        .or_raise(|| message("Could not resolve the common repository directory for trust check"))?
-        .map(|common_dir| git_dir.join(common_dir));
+    let common_dir = match known_common_dir {
+        Some(common_dir) => Some(current_dir.join(common_dir)),
+        None => crate::path::from_plain_file(&git_dir.join("commondir"))
+            .transpose()
+            .or_raise(|| message("Could not resolve the common repository directory for trust check"))?
+            .map(|common_dir| git_dir.join(common_dir)),
+    };
     let mut trust = match candidate_trust {
         Some(trust) => trust,
         None => trust_from_path(&candidate)
@@ -70,7 +99,7 @@ mod trust_tests {
             let git_dir = std::path::PathBuf::from(name);
             for candidate in [git_dir.clone(), cwd.join(&git_dir), git_dir.join(".")] {
                 let mut checked_paths = Vec::new();
-                let trust = trust_with(&git_dir, None, &cwd, (&candidate, Some(Trust::Reduced)), |path| {
+                let trust = trust_with(&git_dir, None, &cwd, (&candidate, Some(Trust::Reduced)), None, |path| {
                     checked_paths.push(path.to_path_buf());
                     Ok(Trust::Full)
                 })?;
@@ -104,6 +133,7 @@ mod trust_tests {
                 Some(&worktree),
                 &cwd,
                 (&candidate, Some(Trust::Full)),
+                None,
                 |path| {
                     Ok(if path.canonicalize()? == foreign_path {
                         Trust::Reduced
@@ -120,6 +150,7 @@ mod trust_tests {
                 Some(&worktree),
                 &cwd,
                 (&candidate, Some(Trust::Reduced)),
+                None,
                 |_| Ok(Trust::Full)
             )?,
             Trust::Reduced,
@@ -137,6 +168,7 @@ mod trust_tests {
                 Some(&missing_worktree),
                 &cwd,
                 (&candidate, Some(Trust::Full)),
+                None,
                 |path| {
                     if path.canonicalize()? == common_dir {
                         Err(std::io::ErrorKind::NotFound.into())
@@ -147,6 +179,18 @@ mod trust_tests {
             )
             .is_err(),
             "only a missing checkout may be skipped; repository paths remain mandatory"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_supplied_common_directory_takes_precedence() -> gix_testtools::TestResult {
+        let root = gix_testtools::scripted_fixture_read_only("make_linked_ownership_repo.sh")?;
+        let git_dir = root.join("main/.git/worktrees/linked");
+        super::trust(&git_dir, None, &root, (&git_dir, None))?;
+        assert!(
+            super::trust_with_common_dir(&git_dir, &root.join("missing"), None, &root).is_err(),
+            "ownership checks must use the supplied directory even when commondir points to a valid one"
         );
         Ok(())
     }

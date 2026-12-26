@@ -63,7 +63,13 @@ pub(crate) fn git_with_metadata(
 
     let dot_git = if git_dir_metadata.is_file() {
         let private_git_dir = crate::path::from_gitdir_file(git_dir)?;
-        Cow::Owned(private_git_dir)
+        // Probe and check ownership of the same Git directory that the gitfile resolves to.
+        let resolved = gix_path::realpath_opts(&private_git_dir, cwd, gix_path::realpath::MAX_SYMLINKS)?;
+        let original = gix_path::normalize(private_git_dir.into(), cwd);
+        Cow::Owned(match original {
+            Some(path) if cwd.join(&path) == resolved => path.into_owned(),
+            _ => resolved,
+        })
     } else {
         Cow::Borrowed(git_dir)
     };

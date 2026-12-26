@@ -113,23 +113,36 @@ fn environment_include_conditions_are_resolved_separately() -> TestResult {
         return Ok(());
     }
     let dir = tempdir()?;
-    std::fs::write(dir.path().join("config"), "[remote \"origin\"]\nurl = local\n")?;
+    std::fs::write(
+        dir.path().join("config"),
+        r#"
+        [remote "origin"]
+          url = local
+        [includeIf "hasconfig:remote.*.url:env"]
+          path = must-not-match-env
+        "#,
+    )?;
     let included = dir.path().join("environment-include");
-    let inactive = dir.path().join("must-not-include");
+    let matched = dir.path().join("environment-matched");
+    let inactive = dir.path().join("must-not-match-local");
     let _env = Env::new()
-        .set("GIT_CONFIG_COUNT", "2")
+        .set("GIT_CONFIG_COUNT", "4")
         .set("GIT_CONFIG_KEY_0", "include.path")
         .set("GIT_CONFIG_VALUE_0", included.to_str().expect("UTF-8 temporary path"))
         .set("GIT_CONFIG_KEY_1", "includeIf.hasconfig:remote.*.url:local.path")
-        .set("GIT_CONFIG_VALUE_1", inactive.to_str().expect("UTF-8 temporary path"));
+        .set("GIT_CONFIG_VALUE_1", inactive.to_str().expect("UTF-8 temporary path"))
+        .set("GIT_CONFIG_KEY_2", "includeIf.hasconfig:remote.*.url:env.path")
+        .set("GIT_CONFIG_VALUE_2", matched.to_str().expect("UTF-8 temporary path"))
+        .set("GIT_CONFIG_KEY_3", "remote.origin.url")
+        .set("GIT_CONFIG_VALUE_3", "env");
     let mut permissions = Permissions::isolated();
     permissions.config.env = true;
     permissions.config.includes = true;
     let cache = cache(dir.path(), permissions)?;
     assert_eq!(
         cache.source_paths,
-        [dir.path().join("config"), included],
-        "environment includes must not gain access to remote URLs from file configuration"
+        [dir.path().join("config"), included, matched],
+        "environment and file includes see the remote URLs within their own scope"
     );
     Ok(())
 }

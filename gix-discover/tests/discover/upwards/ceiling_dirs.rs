@@ -5,6 +5,30 @@ use gix_discover::upwards::Options;
 
 use crate::upwards::repo_path;
 
+#[test]
+fn repository_at_ceiling_is_not_probed() -> TestResult {
+    let outer = gix_testtools::scripted_fixture_read_only("make_nested_repos.sh")?;
+    let inner = outer.join("inner");
+    let git_status = std::fs::read_to_string(outer.join("ceiling-at-inner.exit"))?;
+    assert_eq!(git_status.trim(), "128", "Git stops before probing the ceiling");
+
+    let start = inner.join("some");
+    let err = gix_discover::upwards_opts(
+        &start,
+        Options {
+            ceiling_dirs: vec![inner],
+            ..Default::default()
+        },
+    )
+    .expect_err("discovery must stop before probing the repository at the ceiling");
+    assert!(
+        matches!(err.downcast_any_ref::<gix_discover::upwards::Error>(),
+            Some(gix_discover::upwards::Error::NoGitRepositoryWithinCeiling { path, ceiling_height: 1 }) if path == &start),
+        "the ceiling is one directory above the starting path"
+    );
+    Ok(())
+}
+
 fn assert_repo_is_current_workdir(path: gix_discover::repository::Path, work_dir: &Path) {
     assert_eq!(
         path.into_repository_and_work_tree_directories()
@@ -17,12 +41,13 @@ fn assert_repo_is_current_workdir(path: gix_discover::repository::Path, work_dir
 
 #[test]
 fn git_dir_candidate_within_ceiling_allows_discovery() -> TestResult {
-    let work_dir = repo_path()?;
+    let outer = gix_testtools::scripted_fixture_read_only("make_nested_repos.sh")?;
+    let work_dir = outer.join("inner");
     let dir = work_dir.join("some/very/deeply/nested/subdir");
     let (repo_path, _trust) = gix_discover::upwards_opts(
         &dir,
         Options {
-            ceiling_dirs: vec![work_dir.clone()],
+            ceiling_dirs: vec![outer],
             ..Default::default()
         },
     )?;
@@ -89,10 +114,10 @@ fn ceiling_dir_limits_are_respected_and_prevent_discovery() -> TestResult {
     assert!(err.is_not_found());
     assert!(
         matches!(err.downcast_any_ref::<gix_discover::upwards::Error>(),
-            Some(gix_discover::upwards::Error::NoGitRepositoryWithinCeiling { path, ceiling_height: 5 }) if path == &dir),
+            Some(gix_discover::upwards::Error::NoGitRepositoryWithinCeiling { path, ceiling_height: 4 }) if path == &dir),
         "the recovery error retains the starting path and ceiling height"
     );
-    insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&(err), &[(&(work_dir).to_string_lossy(), "<repo>")]), "ceiling dir limits are respected and prevent discovery", @"Could not find a git repository in \"<repo>/some/very/deeply/nested/subdir\" or in any of its parents within ceiling height of 5");
+    insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&(err), &[(&(work_dir).to_string_lossy(), "<repo>")]), "ceiling dir limits are respected and prevent discovery", @"Could not find a git repository in \"<repo>/some/very/deeply/nested/subdir\" or in any of its parents within ceiling height of 4");
     assert!(
         super::optional_repository_missing(&err),
         "a ceiling-limited search allows the fallback"
@@ -110,7 +135,6 @@ fn no_matching_ceiling_dir_error_can_be_suppressed() -> TestResult {
         Options {
             match_ceiling_dir_or_error: false,
             ceiling_dirs: vec![
-                work_dir.canonicalize()?,
                 work_dir.join("some/very/deeply/nested/subdir/too-deep"),
                 work_dir.join("some/very/deeply/nested/unrelated-dir"),
                 work_dir.join("a/completely/unrelated/dir"),
@@ -136,7 +160,7 @@ fn more_restrictive_ceiling_dirs_overrule_less_restrictive_ones() -> TestResult 
     )
     .expect_err("more restrictive ceiling dirs overrule less restrictive ones");
     assert!(err.is_not_found());
-    insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&(err), &[(&(work_dir).to_string_lossy(), "<repo>")]), "more restrictive ceiling dirs overrule less restrictive ones", @"Could not find a git repository in \"<repo>/some/very/deeply/nested/subdir\" or in any of its parents within ceiling height of 5");
+    insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&(err), &[(&(work_dir).to_string_lossy(), "<repo>")]), "more restrictive ceiling dirs overrule less restrictive ones", @"Could not find a git repository in \"<repo>/some/very/deeply/nested/subdir\" or in any of its parents within ceiling height of 4");
 
     Ok(())
 }
@@ -193,12 +217,13 @@ fn ceilings_are_adjusted_to_match_search_dir() -> TestResult {
     if gix_testtools::run_in_isolated_process()? {
         return Ok(());
     }
-    let work_dir = repo_path()?;
+    let outer = gix_testtools::scripted_fixture_read_only("make_nested_repos.sh")?;
+    let work_dir = outer.join("inner");
     let _cwd = gix_testtools::set_current_dir(&work_dir)?;
     let (repo_path, _trust) = gix_discover::upwards_opts(
         Path::new("some"),
         Options {
-            ceiling_dirs: vec![work_dir.clone()],
+            ceiling_dirs: vec![outer],
             ..Default::default()
         },
     )?;
@@ -211,7 +236,7 @@ fn ceilings_are_adjusted_to_match_search_dir() -> TestResult {
     let (repo_path, _trust) = gix_discover::upwards_opts(
         &work_dir.join("some"),
         Options {
-            ceiling_dirs: vec![Path::new(".").into()],
+            ceiling_dirs: vec![Path::new("..").into()],
             ..Default::default()
         },
     )?;
@@ -236,7 +261,7 @@ fn ceiling_dirs_limit_the_physical_symlink_target() -> TestResult {
         },
     )
     .expect_err("the physical ceiling prevents discovery of the repository above it");
-    insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&(err), &[(&(root).to_string_lossy(), "<fixture>")]), "the symlink target matches the ceiling before traversal reaches the repository", @"Could not find a git repository in \"<fixture>/lexical-parent/link/real-dir\" or in any of its parents within ceiling height of 2");
+    insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&(err), &[(&(root).to_string_lossy(), "<fixture>")]), "the symlink target matches the ceiling before traversal reaches the repository", @"Could not find a git repository in \"<fixture>/lexical-parent/link/real-dir\" or in any of its parents within ceiling height of 1");
 
     assert!(
         err.is_not_found(),

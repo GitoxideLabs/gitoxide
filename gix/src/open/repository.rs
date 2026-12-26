@@ -23,32 +23,6 @@ fn not_a_repository(source: Error, path: PathBuf) -> Error {
     source.and_raise(message!("\"{}\" does not appear to be a git repository", path.display()).not_found())
 }
 
-#[derive(Default, Clone)]
-pub(crate) struct EnvironmentOverrides {
-    /// An override of the worktree typically from the environment, and overrides even worktree dirs set as parameter.
-    ///
-    /// This emulates the way git handles this override.
-    worktree_dir: Option<PathBuf>,
-    /// An override for the .git directory, typically from the environment.
-    ///
-    /// If set, the passed in `git_dir` parameter will be ignored in favor of this one.
-    git_dir: Option<PathBuf>,
-}
-
-impl EnvironmentOverrides {
-    fn from_env() -> std::result::Result<Self, gix_sec::permission::Error<std::path::PathBuf>> {
-        let mut worktree_dir = None;
-        if let Some(path) = std::env::var_os(Core::WORKTREE.the_environment_override()) {
-            worktree_dir = PathBuf::from(path).into();
-        }
-        let mut git_dir = None;
-        if let Some(path) = std::env::var_os("GIT_DIR") {
-            git_dir = PathBuf::from(path).into();
-        }
-        Ok(EnvironmentOverrides { worktree_dir, git_dir })
-    }
-}
-
 impl ThreadSafeRepository {
     /// Open a git repository at the given `path`, possibly expanding it to `path/.git` if `path` is a work tree dir.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
@@ -149,8 +123,9 @@ impl ThreadSafeRepository {
     /// Call `open_options_by_trust` with the ownership-derived trust level and corresponding opening defaults,
     /// as in [`Self::discover_opts()`]. Initial trust comes from the candidate path (`GIT_DIR` if set, otherwise
     /// `fallback_directory`) before resolving a possible gitfile. Ownership checks of the resolved Git directory,
-    /// common directory, and existing worktree can only lower that level, so a trusted target cannot upgrade an
-    /// untrusted gitfile. An explicit trust setting returned by the callback is preserved.
+    /// common directory, and inferred worktree can only lower that level, so a trusted target cannot upgrade an
+    /// untrusted gitfile. An explicit trust setting returned by the callback is preserved. `GIT_WORK_TREE` is applied
+    /// subject to the returned options during worktree selection, before the final worktree ownership check.
     ///
     /// Note that this will read various `GIT_*` environment variables to check for overrides, and is probably most useful when implementing
     /// custom hooks.
@@ -175,8 +150,7 @@ impl ThreadSafeRepository {
         open_options: impl FnOnce(Trust) -> Options,
     ) -> Result<Self> {
         let _span = gix_trace::coarse!("ThreadSafeRepository::open_with_environment_overrides()");
-        let overrides = EnvironmentOverrides::from_env().or_error()?;
-        let (path, path_kind): (PathBuf, _) = match overrides.git_dir {
+        let (path, path_kind): (PathBuf, _) = match std::env::var_os("GIT_DIR").map(PathBuf::from) {
             Some(git_dir) => gix_discover::is_git(&git_dir)
                 .map_err(|err| not_a_repository(err, git_dir.clone()))
                 .map(|kind| (git_dir, kind))?,
@@ -198,21 +172,13 @@ impl ThreadSafeRepository {
         let (git_dir, worktree_dir) = gix_discover::repository::Path::from_dot_git_dir(path.clone(), path_kind, &cwd)
             .expect("we have sanitized path with is_git()")
             .into_repository_and_work_tree_directories();
-        let inferred_checkout = worktree_dir.is_some();
-        let worktree_dir = worktree_dir.or(overrides.worktree_dir);
-
         let git_dir_trust = match assumed_trust {
             Some(trust) => trust,
             None => gix_discover::repository::trust(&git_dir, worktree_dir.as_deref(), &cwd, (&path, candidate_trust))?,
         };
         let mut options = open_options(git_dir_trust);
         options.current_dir = Some(cwd);
-        let mut repo = ThreadSafeRepository::open_from_paths(git_dir, worktree_dir, options, None)?;
-        if !inferred_checkout {
-            // GIT_WORK_TREE must be read afresh on reload.
-            repo.linked_worktree_options.reload_worktree = None;
-        }
-        Ok(repo)
+        ThreadSafeRepository::open_from_paths(git_dir, worktree_dir, options, None)
     }
 
     /// Initialize a repository from already resolved repository paths, loading configuration and creating its stores.
@@ -246,7 +212,7 @@ impl ThreadSafeRepository {
         options.open_path_as_is = false;
         let retain_inferred_worktree_when_bare = std::mem::take(&mut options.retain_inferred_worktree_when_bare);
         let Options {
-            ref mut git_dir_trust,
+            git_dir_trust,
             configure_related_repository: _,
             ref config_overrides_by_trust,
             object_store_slots,
@@ -254,6 +220,7 @@ impl ThreadSafeRepository {
             lossy_config,
             lenient_config,
             bail_if_untrusted,
+            discovered_directly,
             open_path_as_is: _,
             retain_inferred_worktree_when_bare: _,
             permissions:
@@ -267,16 +234,41 @@ impl ThreadSafeRepository {
             ref git_installation_config_path,
             ref system_config_path,
             use_repository_local_environment,
-            ref mut current_dir,
+            current_dir: _,
             reload_worktree: _,
         } = options;
-        let git_dir_trust = git_dir_trust.as_mut().expect("trust must be determined by now");
+        let mut git_dir_trust = git_dir_trust.expect("trust must be determined by now");
         if bail_if_untrusted && matches!(git_dir_trust, RepositoryTrust::Enforced(Trust::Reduced)) {
             return Err(message!(
                 "Full trust is required to open \"{}\", but reduced trust was enforced",
                 git_dir.display()
             )
             .permission_denied_error());
+        }
+
+        let current_dir = options
+            .current_dir
+            .as_deref()
+            .expect("BUG: current_dir must be set by caller");
+        let load_protected_config = |options: &Options| {
+            crate::config(None, options).or_raise(|| message("Protected configuration could not be loaded"))
+        };
+        let mut protected_config = (discovered_directly && matches!(git_dir_trust, RepositoryTrust::Precomputed(_)))
+            .then(|| load_protected_config(&options))
+            .transpose()?;
+        let disallowed_bare = match &protected_config {
+            Some(config) => implicit_bare_disallowed(config, &git_dir, current_dir)?,
+            None => false,
+        };
+        if disallowed_bare {
+            if bail_if_untrusted {
+                return Err(message!(
+                    "Cannot use bare repository '{}' with safe.bareRepository=explicit",
+                    current_dir.join(&git_dir).display()
+                )
+                .permission_denied_error());
+            }
+            git_dir_trust = RepositoryTrust::Precomputed(Trust::Reduced);
         }
 
         let mut common_dir = match known_common_dir {
@@ -287,14 +279,7 @@ impl ThreadSafeRepository {
                 .map(|cd| git_dir.join(cd)),
         };
         if git_dir.is_absolute() {
-            common_dir = common_dir
-                .map(|path| {
-                    absolute_path(
-                        &path,
-                        current_dir.as_deref().expect("BUG: current_dir must be set by caller"),
-                    )
-                })
-                .transpose()?;
+            common_dir = common_dir.map(|path| absolute_path(&path, current_dir)).transpose()?;
         }
         let mut filter_config_section = filter_config_section.unwrap_or(config::section::is_trusted);
         let repo_config = config::cache::StageOne::new(
@@ -321,15 +306,16 @@ impl ThreadSafeRepository {
         }
         let common_dir_ref = common_dir.as_deref().unwrap_or(&git_dir);
 
-        let current_dir = {
-            let current_dir_ref = current_dir.as_mut().expect("BUG: current_dir must be set by caller");
-            if repo_config.precompose_unicode
-                && let Cow::Owned(precomposed) = gix_utils::str::precompose_path((&*current_dir_ref).into())
-            {
-                *current_dir_ref = precomposed;
-            }
-            current_dir_ref.as_path()
-        };
+        if repo_config.precompose_unicode
+            && let Some(current_dir) = options.current_dir.as_mut()
+            && let Cow::Owned(precomposed) = gix_utils::str::precompose_path((&*current_dir).into())
+        {
+            *current_dir = precomposed;
+        }
+        let current_dir = options
+            .current_dir
+            .as_deref()
+            .expect("BUG: current_dir must be set by caller");
 
         let (mut refs, is_linked_worktree) = {
             let reflog = repo_config.reflog.unwrap_or(gix_ref::store::WriteReflog::Disable);
@@ -381,10 +367,21 @@ impl ThreadSafeRepository {
                 use_repository_local_environment,
             )
             .or_raise(|| message("Repository configuration could not be loaded"))?;
+        // Protected policy has no repository context. Without protected conditional includes, both loads agree.
+        if protected_config.is_none()
+            && config.includes
+            && matches!(git_dir_trust, RepositoryTrust::Precomputed(_))
+            && resolved
+                .file
+                .sections_by_name_and_filter("includeIf", Safe::directory_filter)
+                .is_some_and(|mut sections| sections.next().is_some())
+        {
+            protected_config = Some(load_protected_config(&options)?);
+        }
+        let safety_config = protected_config.as_ref().unwrap_or(&resolved.file);
         let safe_dirs = match git_dir_trust {
             RepositoryTrust::Enforced(_) => Vec::new(),
-            RepositoryTrust::Precomputed(_) => resolved
-                .file
+            RepositoryTrust::Precomputed(_) => safety_config
                 .strings_filter(Safe::DIRECTORY, Safe::directory_filter)
                 .unwrap_or_default(),
         };
@@ -398,7 +395,8 @@ impl ThreadSafeRepository {
             )
         };
         let is_safe = |path: &Path| !safe_dirs.is_empty() && check_safe_directory(path).is_ok();
-        if let RepositoryTrust::Precomputed(trust @ Trust::Reduced) = git_dir_trust
+        if !disallowed_bare
+            && let RepositoryTrust::Precomputed(trust @ Trust::Reduced) = &mut git_dir_trust
             && (bail_if_untrusted || !safe_dirs.is_empty())
         {
             // Repository configuration can change the checkout after discovery.
@@ -417,7 +415,7 @@ impl ThreadSafeRepository {
             })
             .map(Into::into);
         let inferred_worktree_dir = worktree_dir;
-        let mut worktree_dir = loop {
+        let worktree_dir = loop {
             let mut worktree_dir = inferred_worktree_dir.clone();
             let mut is_bare = resolved.is_bare;
             // Git's precedence is: GIT_WORK_TREE, core.bare, core.worktree, inferred worktree.
@@ -469,7 +467,7 @@ impl ThreadSafeRepository {
                     *worktree = gix_path::relativize_with_prefix(worktree, current_dir).into_owned();
                 }
                 #[allow(unused_variables, reason = "Used when tracing is enabled at compile time.")]
-                if let Some(worktree_path) = worktree_dir.as_deref().filter(|wtd| !wtd.is_dir()) {
+                if let Some(worktree_path) = worktree_dir.as_deref().filter(|wtd| !current_dir.join(wtd).is_dir()) {
                     gix_trace::warn!(
                         "The configured worktree path \"{}\" is not a directory or doesn't exist - `core.worktree` may be misleading",
                         worktree_path.display()
@@ -504,17 +502,22 @@ impl ThreadSafeRepository {
                 if retain_inferred_worktree_when_bare {
                     // Preserve the submodule checkout before checking its ownership, not after initialization.
                     if let Some(worktree) = worktree_dir.as_ref() {
-                        _ = std::fs::read_dir(worktree).or_error()?;
+                        _ = std::fs::read_dir(current_dir.join(worktree)).or_error()?;
                     }
                 } else {
                     worktree_dir = None;
                 }
             }
 
+            if git_dir.is_absolute()
+                && let Some(worktree) = worktree_dir.as_mut().filter(|path| path.is_relative())
+            {
+                *worktree = absolute_path(worktree, current_dir)?;
+            }
             // A configured checkout can differ from the one used to determine initial trust.
-            if let RepositoryTrust::Precomputed(trust @ Trust::Full) = git_dir_trust
+            if let RepositoryTrust::Precomputed(trust @ Trust::Full) = &mut git_dir_trust
                 && let Some(worktree) = worktree_dir.as_deref()
-                && !gix_sec::identity::is_path_owned_by_current_user(worktree).unwrap_or(false)
+                && !gix_sec::identity::is_path_owned_by_current_user(&current_dir.join(worktree)).unwrap_or(false)
                 && let Err(err) = check_safe_directory(worktree)
             {
                 if bail_if_untrusted {
@@ -572,9 +575,6 @@ impl ThreadSafeRepository {
             None => git_dir.join("index"),
         };
         let index_path = absolute_path(&index_path, current_dir)?;
-        if git_dir.is_absolute() {
-            worktree_dir = worktree_dir.map(|path| absolute_path(&path, current_dir)).transpose()?;
-        }
 
         refs.write_reflog = config::cache::util::reflog_or_default(config.reflog, worktree_dir.is_some());
         refs.shared_repository_permissions = config.shared_repository_permissions;
@@ -606,6 +606,7 @@ impl ThreadSafeRepository {
         let replacements = replacements.unwrap_or_default();
         let decode_limits =
             gitoxide::Objects::decode_limits(&config.resolved, trust, filter_config_section, lenient_config)?;
+        options.git_dir_trust = Some(git_dir_trust);
 
         Ok(ThreadSafeRepository {
             #[allow(clippy::needless_update, reason = "test-support adds a feature-gated field")]
@@ -640,6 +641,31 @@ impl ThreadSafeRepository {
             modules: gix_fs::SharedFileSnapshotMut::new().into(),
         })
     }
+}
+
+fn implicit_bare_disallowed(config: &gix_config::File, git_dir: &Path, current_dir: &Path) -> Result<bool> {
+    let mut explicit = false;
+    for value in config
+        .strings_filter(Safe::BARE_REPOSITORY, Safe::directory_filter)
+        .unwrap_or_default()
+    {
+        Safe::BARE_REPOSITORY.validate(value.as_bstr())?;
+        explicit = value == "explicit";
+    }
+    if !explicit {
+        return Ok(false);
+    }
+    // Git exempts .git itself and private directories under .git/{modules,worktrees}.
+    let path = gix_path::realpath_opts(
+        &current_dir.join(git_dir),
+        current_dir,
+        gix_path::realpath::MAX_SYMLINKS,
+    )?;
+    Ok(!path.ends_with(gix_discover::DOT_GIT_DIR)
+        && !path
+            .ancestors()
+            .skip(1)
+            .any(|ancestor| ancestor.ends_with(".git/modules") || ancestor.ends_with(".git/worktrees")))
 }
 
 /// Apply the current repository `trust` to the resolved config's file metadata and repository-local sections.
@@ -813,7 +839,7 @@ fn check_safe_directories(
             .or_else(|_| gix_path::realpath_opts(path, current_dir, gix_path::realpath::MAX_SYMLINKS))
             .unwrap_or_else(|_| path.to_owned())
     };
-    let path_to_test = realpath_or_original(path_to_test);
+    let path_to_test = realpath_or_original(&current_dir.join(path_to_test));
     for safe_dir in safe_dirs {
         let safe_dir = safe_dir.as_bstr();
         if safe_dir == "*" {
@@ -839,7 +865,10 @@ fn check_safe_directories(
             }
             if safe_dir.ends_with("*") {
                 let safe_dir = safe_dir.parent().expect("* is last component");
-                if path_to_test.strip_prefix(realpath_or_original(safe_dir)).is_ok() {
+                if path_to_test
+                    .strip_prefix(realpath_or_original(safe_dir))
+                    .is_ok_and(|relative| !relative.as_os_str().is_empty())
+                {
                     is_safe = true;
                 }
             } else if realpath_or_original(&safe_dir) == path_to_test {

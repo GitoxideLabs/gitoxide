@@ -43,6 +43,102 @@ fn open_permissions_is_isolated() {
 }
 
 #[test]
+fn environment_discovery_defaults_to_ignoring_unrelated_ceilings() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = gix_testtools::scripted_fixture_read_only("make_basic_repo.sh")?;
+    let ceiling = gix_testtools::tempfile::tempdir()?;
+    let _environment = gix_testtools::Env::new().set("GIT_CEILING_DIRECTORIES", ceiling.path().display().to_string());
+
+    for repo in [
+        gix::discover_with_environment_overrides(&fixture)?,
+        gix::open::Options::isolated().discover_with_environment_overrides(&fixture)?,
+    ] {
+        assert_eq!(
+            repo.workdir(),
+            Some(fixture.as_path()),
+            "an unrelated ceiling allows discovery"
+        );
+    }
+
+    let result = gix::discover_with_environment_overrides_opts(
+        &fixture,
+        gix::discover::upwards::Options {
+            match_ceiling_dir_or_error: true,
+            ..Default::default()
+        },
+        gix::open::Options::isolated(),
+    );
+    let err = result.expect_err("an explicit strict policy requires a matching environment ceiling");
+    assert!(
+        err.is_validation(),
+        "a nonmatching ceiling violates the explicit policy"
+    );
+    Ok(())
+}
+
+#[test]
+fn discovery_opens_relative_paths_from_the_configured_current_dir() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = gix_testtools::scripted_fixture_read_only("make_basic_repo.sh")?;
+    let _cwd = gix_testtools::set_current_dir(fixture.join("repo.git"))?;
+    let git_dir = fixture.join(".git");
+    for (cwd, start) in [(&fixture, "some/very/deeply/nested/subdir"), (&git_dir, "objects")] {
+        let repo = gix::discover_opts(
+            start,
+            gix::discover::upwards::Options {
+                current_dir: Some(cwd),
+                ..Default::default()
+            },
+            gix::open::Options::isolated(),
+        )?;
+        assert_eq!(
+            repo.workdir().expect("the fixture has a worktree").canonicalize()?,
+            fixture.canonicalize()?,
+            "the fixture is opened from {start}"
+        );
+        assert_eq!(
+            repo.git_dir().canonicalize()?,
+            git_dir.canonicalize()?,
+            "the repository uses the fixture's Git directory from {start}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn discovery_checks_the_worktree_from_the_configured_current_dir() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = gix_testtools::scripted_fixture_read_only("make_repository_trust.sh")?;
+    let _cwd = gix_testtools::set_current_dir(fixture.join("bare.git"))?;
+    let _env = gix_testtools::Env::new().set("GIT_WORK_TREE", "checkout");
+    let repo = gix::discover_opts(
+        "promoted",
+        gix::discover::upwards::Options {
+            current_dir: Some(&fixture),
+            ..Default::default()
+        },
+        crate::restricted_and_git().bail_if_untrusted(true),
+    )?;
+    assert_eq!(
+        repo.workdir(),
+        Some(fixture.join("checkout").as_path()),
+        "strict discovery checks and opens the same checkout"
+    );
+    assert_eq!(
+        repo.git_dir_trust(),
+        gix::sec::Trust::Full,
+        "the configured checkout is owned by the current user"
+    );
+    Ok(())
+}
+
+#[test]
 #[serial_test::serial]
 fn git_dir_environment_override_supplies_initial_trust() -> TestResult {
     use gix::sec::Trust;
@@ -94,6 +190,43 @@ fn git_dir_environment_override_supplies_initial_trust() -> TestResult {
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn git_dir_environment_override_respects_worktree_permissions() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = gix_testtools::scripted_fixture_read_only("make_repository_trust.sh")?;
+    let git_dir = fixture.join("promoted/embedded");
+    let checkout = fixture.join("checkout");
+    let _environment = gix_testtools::Env::new()
+        .set("GIT_DIR", git_dir.display().to_string())
+        .set("GIT_WORK_TREE", checkout.display().to_string());
+
+    let repo = crate::restricted().discover_with_environment_overrides(&fixture)?;
+    assert_eq!(repo.git_dir(), git_dir, "explicit GIT_DIR still selects the repository");
+    assert_eq!(
+        repo.workdir()
+            .expect("the repository config supplies a checkout")
+            .canonicalize()?,
+        fixture.join("promoted").canonicalize()?,
+        "the denied environment override leaves the configured checkout in use"
+    );
+    let repo = crate::restricted_and_git().discover_with_environment_overrides(&fixture)?;
+    assert_eq!(
+        repo.workdir(),
+        Some(checkout.as_path()),
+        "permitted GIT_WORK_TREE takes precedence"
+    );
+    let repo = crate::restricted()
+        .with_trust(gix::sec::Trust::Reduced)
+        .discover_with_environment_overrides(&fixture)?;
+    assert!(
+        repo.workdir().is_none(),
+        "denied GIT_WORK_TREE cannot supply a fallback checkout"
+    );
     Ok(())
 }
 
@@ -448,47 +581,55 @@ fn size_limits_accept_only_trusted_configuration() -> TestResult {
 }
 
 #[test]
-fn enforced_trust_is_local_to_the_opened_worktree() -> TestResult {
+fn opening_trust_is_local_to_each_worktree() -> TestResult {
     use gix::{config::tree::Core, sec::Trust};
     let fixture = gix_testtools::scripted_fixture_read_only("make_worktree_repo.sh")?;
-    let options = || {
-        crate::restricted()
-            .with_enforced_trust(Trust::Reduced)
-            .config_overrides_by_trust(|trust, _| {
-                let abbrev = match trust {
-                    Trust::Reduced => "12",
-                    Trust::Full => "14",
-                };
-                Ok(vec![Core::ABBREV.validated_assignment(abbrev.into())?])
-            })
+    let options = |enforced| {
+        let options = crate::restricted().config_overrides_by_trust(|trust, _| {
+            let abbrev = match trust {
+                Trust::Reduced => "12",
+                Trust::Full => "14",
+            };
+            Ok(vec![Core::ABBREV.validated_assignment(abbrev.into())?])
+        });
+        if enforced {
+            options.with_enforced_trust(Trust::Reduced)
+        } else {
+            options.with_trust(Trust::Reduced)
+        }
     };
-    let mut main = gix::open_opts(fixture.join("repo"), options())?;
-    assert_eq!(
-        main.config_snapshot().integer("core.abbrev"),
-        Some(12),
-        "the main repository applies its own trust policy"
-    );
-    let linked = main
-        .worktree_proxy_by_id("wt-a")?
-        .expect("the fixture has a registered worktree")
-        .into_repo()?;
-    assert_eq!(
-        linked.git_dir_trust(),
-        Trust::Full,
-        "a linked checkout determines its own trust"
-    );
-    assert_eq!(
-        linked.config_snapshot().integer("core.abbrev"),
-        Some(14),
-        "the linked checkout reruns the same callback with its own trust"
-    );
-    let linked = gix::open_opts(fixture.join("wt-a"), options())?;
-    assert_eq!(
-        linked.main_repo()?.git_dir_trust(),
-        Trust::Full,
-        "the main checkout determines its own trust"
-    );
-    main.reload_with(|options| options.with_enforced_trust(Trust::Full).bail_if_untrusted(true))?;
+    for enforced in [true, false] {
+        let main = gix::open_opts(fixture.join("repo"), options(enforced))?;
+        assert_eq!(
+            main.config_snapshot().integer("core.abbrev"),
+            Some(12),
+            "the main repository applies its own trust policy"
+        );
+        let linked = main
+            .worktree_proxy_by_id("wt-a")?
+            .expect("the fixture has a registered worktree")
+            .into_repo()?;
+        assert_eq!(
+            linked.git_dir_trust(),
+            Trust::Full,
+            "a linked checkout determines its own trust"
+        );
+        assert_eq!(
+            linked.config_snapshot().integer("core.abbrev"),
+            Some(14),
+            "the linked checkout reruns the same callback with its own trust"
+        );
+        let linked = gix::open_opts(fixture.join("wt-a"), options(enforced))?;
+        assert_eq!(
+            linked.main_repo()?.git_dir_trust(),
+            Trust::Full,
+            "the main checkout determines its own trust"
+        );
+    }
+    let main = gix::open_opts(
+        fixture.join("repo"),
+        options(true).with_enforced_trust(Trust::Full).bail_if_untrusted(true),
+    )?;
     let err = main
         .worktree_proxy_by_id("wt-deleted")?
         .expect("the deleted checkout is still registered")
@@ -526,6 +667,500 @@ fn safe_directory_promotion_applies_to_worktree_and_namespace() -> TestResult {
         repo.namespace().map(gix_ref::Namespace::as_bstr),
         Some("refs/namespaces/local/".into()),
         "the reference store uses the promoted worktree configuration"
+    );
+    Ok(())
+}
+
+#[test]
+fn safe_bare_repository_in_global_config_respects_git_dir() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = gix_testtools::scripted_fixture_read_only("make_repository_trust.sh")?;
+    let bare = fixture.join("bare.git");
+    let env = gix_testtools::Env::new().set(
+        "GIT_CONFIG_GLOBAL",
+        fixture.join("explicit.config").display().to_string(),
+    );
+    assert_eq!(
+        gix::discover(&bare)?.git_dir_trust(),
+        gix::sec::Trust::Reduced,
+        "global policy applies to discovery"
+    );
+    let _env = env.set("GIT_DIR", bare.display().to_string());
+    let selected = gix::discover_with_environment_overrides(&fixture)?;
+    assert_eq!(selected.git_dir(), bare, "GIT_DIR selects a bare repository explicitly");
+    assert_eq!(
+        selected.git_dir_trust(),
+        gix::sec::Trust::Full,
+        "explicit selection retains ownership trust"
+    );
+    Ok(())
+}
+
+#[test]
+fn safe_bare_repository_resolves_relative_global_config_from_the_configured_cwd() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let Some(fixture) =
+        gix_testtools::scripted_fixture_read_only_with_git_version("make_repository_trust.sh", |version| {
+            version >= (2, 38, 0)
+        })?
+    else {
+        return Ok(());
+    };
+    let cwd = fixture.join("promoted/embedded");
+    let _cwd = gix_testtools::set_current_dir(cwd.join("deep"))?;
+    let _env = gix_testtools::Env::new().set("GIT_CONFIG_GLOBAL", "../../explicit.config");
+    let discover = |strict| {
+        let mut options = crate::restricted_and_git().bail_if_untrusted(strict);
+        options.permissions.config.user = true;
+        gix::discover_opts(
+            ".",
+            gix::discover::upwards::Options {
+                current_dir: Some(&cwd),
+                ..Default::default()
+            },
+            options,
+        )
+    };
+    let status = std::fs::read_to_string(fixture.join("discovery-baseline/relative-global/promoted/embedded/exit"))?;
+    assert_eq!(status.trim(), "128", "Git applies the global policy when run with -C");
+    let err = discover(true).expect_err("strict discovery honors the relative global policy");
+    assert!(
+        err.is_permission_denied() && err.to_string().contains("safe.bareRepository"),
+        "{err}"
+    );
+    let repo = discover(false)?;
+    assert_eq!(
+        repo.git_dir_trust(),
+        gix::sec::Trust::Reduced,
+        "the policy reduces trust"
+    );
+    assert_eq!(
+        repo.config_snapshot().string("safe.directory"),
+        Some("*".into()),
+        "the regular load reads the same file"
+    );
+    assert_eq!(
+        gix::config_path(gix::config::Source::User, repo.open_options())?.canonicalize()?,
+        fixture.join("explicit.config").canonicalize()?,
+        "path lookup with the captured options selects the loaded file"
+    );
+    Ok(())
+}
+
+#[test]
+fn safe_bare_repository_limits_discovery_before_using_local_configuration() -> TestResult {
+    use gix::{config::tree::Core, sec::Trust};
+
+    let fixture = gix_testtools::scripted_fixture_read_only("make_repository_trust.sh")?;
+    let options = || {
+        let mut opts = crate::restricted().system_config_path(fixture.join("explicit.config"));
+        opts.permissions.config.system = true;
+        opts
+    };
+    let embedded = fixture.join("promoted/embedded");
+    let mut repo = options().discover(embedded.join("objects"))?;
+    assert_eq!(
+        repo.git_dir_trust(),
+        Trust::Reduced,
+        "even safe.directory=* cannot approve discovery"
+    );
+    assert_eq!(
+        repo.config_snapshot().trusted_program(Core::SSH_COMMAND)?,
+        None,
+        "ignore local commands"
+    );
+    assert_eq!(repo.workdir(), None, "local core.worktree cannot supply a checkout");
+    repo.reload()?;
+    assert_eq!(
+        repo.git_dir_trust(),
+        Trust::Reduced,
+        "reload retains the discovery policy"
+    );
+    let err = options()
+        .bail_if_untrusted(true)
+        .discover(&embedded)
+        .expect_err("Git rejects implicit bare repositories");
+    assert!(
+        err.is_permission_denied() && err.to_string().contains("safe.bareRepository"),
+        "{err}"
+    );
+    for invalid in ["safe.bareRepository", "safe.bareRepository=unknown"] {
+        let err = options()
+            .cli_overrides([invalid, "safe.bareRepository=all"])
+            .discover(&embedded)
+            .expect_err("a later valid assignment cannot mask an invalid one");
+        assert!(err.is_validation(), "{invalid} must fail validation: {err}");
+    }
+    for repo in [
+        options().open(&embedded)?,
+        options()
+            .cli_overrides(["safe.bareRepository=all"])
+            .discover(&embedded)?,
+        options().with_enforced_trust(Trust::Full).discover(&embedded)?,
+    ] {
+        assert_eq!(
+            repo.git_dir_trust(),
+            Trust::Full,
+            "explicit selection or policy permits full trust"
+        );
+    }
+    for path in [
+        "declared-bare",
+        "promoted/.git/objects",
+        "promoted/.git/modules/nested/sub",
+        "promoted/.git/worktrees/secondary",
+    ] {
+        let repo = options().bail_if_untrusted(true).discover(fixture.join(path))?;
+        assert_eq!(repo.git_dir_trust(), Trust::Full, "Git permits {path}");
+    }
+    Ok(())
+}
+
+#[test]
+fn strict_safe_bare_repository_rejects_a_candidate_before_loading_local_config() -> TestResult {
+    let Some(fixture) =
+        gix_testtools::scripted_fixture_read_only_with_git_version("make_repository_trust.sh", |version| {
+            version >= (2, 38, 0)
+        })?
+    else {
+        return Ok(());
+    };
+    let git_dir = fixture.join("malformed.git");
+    let baseline = fixture.join("discovery-baseline/explicit/malformed.git");
+    assert_eq!(
+        std::fs::read_to_string(baseline.join("exit"))?.trim(),
+        "128",
+        "Git rejects discovery"
+    );
+    let git_error = std::fs::read_to_string(baseline.join("error"))?;
+    assert!(
+        git_error.contains("safe.bareRepository"),
+        "Git reports the protected policy: {git_error}"
+    );
+
+    let options = || {
+        crate::restricted()
+            .cli_overrides(["safe.bareRepository=explicit"])
+            .strict_config(true)
+    };
+    let err = options()
+        .bail_if_untrusted(true)
+        .discover(&git_dir)
+        .expect_err("strict discovery stops at the protected policy");
+    assert!(
+        err.is_permission_denied() && err.to_string().contains("safe.bareRepository"),
+        "{err}"
+    );
+    let err = options()
+        .discover(&git_dir)
+        .expect_err("inspection still parses the local config");
+    assert!(
+        err.to_string().contains("Repository configuration could not be loaded"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn safe_bare_repository_honors_an_outer_admin_ancestor_from_absolute_and_relative_paths() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = gix_testtools::scripted_fixture_read_only("make_repository_trust.sh")?;
+    let name = "promoted/.git/modules/sub/.git/archive";
+    let status = std::fs::read_to_string(
+        fixture
+            .join("discovery-baseline/explicit")
+            .join(name)
+            .join("objects/exit"),
+    )?;
+    assert_eq!(
+        status.trim(),
+        "0",
+        "Git allows discovery beneath the outer .git/modules"
+    );
+    let git_dir = fixture.join(name);
+    let options = || {
+        crate::restricted()
+            .cli_overrides(["safe.bareRepository=explicit"])
+            .bail_if_untrusted(true)
+    };
+    let direct = options().discover(&git_dir);
+    let _cwd = gix_testtools::set_current_dir(&git_dir)?;
+    let from_child = options().discover("objects");
+    assert!(
+        direct.is_ok() && from_child.is_ok(),
+        "both searches find the exempt repository: {direct:?}, {from_child:?}"
+    );
+    for repo in [direct?, from_child?] {
+        assert_eq!(
+            repo.current_dir().join(repo.git_dir()).canonicalize()?,
+            git_dir.canonicalize()?,
+            "both spellings designate the same Git directory"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn safe_bare_repository_discovery_matches_git_in_strict_mode() -> TestResult {
+    use gix::{bstr::ByteSlice, sec::Trust};
+
+    let Some(fixture) =
+        gix_testtools::scripted_fixture_read_only_with_git_version("make_repository_trust.sh", |version| {
+            version >= (2, 38, 0)
+        })?
+    else {
+        return Ok(());
+    };
+    let read_path = |path: &Path| -> TestResult<Option<std::path::PathBuf>> {
+        let bytes = std::fs::read(path)?;
+        let bytes = bytes.trim_end();
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(gix::path::from_bstr(bytes.as_bstr())?.canonicalize()?))
+    };
+    for (start, git_dir, checkout) in [
+        ("promoted/embedded", "promoted/embedded", Some("promoted")),
+        ("promoted/embedded/deep/nested", "promoted/embedded", Some("promoted")),
+        ("promoted/docs/meta", "promoted/docs/meta", Some("promoted/docs")),
+        ("promoted/local-include", "promoted/local-include", Some("promoted")),
+        ("promoted/no-checkout", "promoted/no-checkout", None),
+        ("bare.git", "bare.git", None),
+    ] {
+        let git_dir = fixture.join(git_dir).canonicalize()?;
+        let checkout = checkout.map(|path| fixture.join(path).canonicalize()).transpose()?;
+        for (policy, overrides, explicit) in [
+            ("unset", &[][..], false),
+            ("wildcard", &["safe.directory=*"], false),
+            ("all", &["safe.bareRepository=all"], false),
+            ("explicit", &["safe.bareRepository=explicit"], true),
+            (
+                "explicit-wildcard",
+                &["safe.bareRepository=explicit", "safe.directory=*"],
+                true,
+            ),
+        ] {
+            let options = || {
+                let mut options = gix::open::Options::isolated().cli_overrides(overrides.iter().copied());
+                options.permissions.config.includes = true;
+                options
+            };
+            let baseline = fixture.join("discovery-baseline").join(policy).join(start);
+            let git_exit = std::fs::read_to_string(baseline.join("exit"))?;
+            let git_error = std::fs::read_to_string(baseline.join("error"))?;
+            let strict = options().bail_if_untrusted(true).discover(fixture.join(start));
+            let repo = if explicit {
+                assert_eq!(git_exit.trim(), "128", "{start} with {policy}: Git refuses discovery");
+                assert!(
+                    git_error.contains("safe.bareRepository"),
+                    "{start} with {policy}: {git_error}"
+                );
+                let err = strict.expect_err("strict discovery rejects an implicitly selected Git directory");
+                assert!(
+                    err.is_permission_denied() && err.to_string().contains("safe.bareRepository"),
+                    "{start} with {policy}: {err}"
+                );
+                options().discover(fixture.join(start))?
+            } else {
+                assert_eq!(git_exit.trim(), "0", "{start} with {policy}: {git_error}");
+                assert_eq!(
+                    read_path(&baseline.join("git-dir"))?.as_deref(),
+                    Some(git_dir.as_path()),
+                    "{start} with {policy}: Git finds the expected metadata directory"
+                );
+                assert_eq!(
+                    read_path(&baseline.join("worktree"))?,
+                    checkout,
+                    "{start} with {policy}: Git finds a checkout only when configured"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(baseline.join("branch"))?.trim_end(),
+                    "main",
+                    "{start} with {policy}: Git reads the fixture's branch"
+                );
+                strict?
+            };
+            assert_eq!(repo.git_dir().canonicalize()?, git_dir, "{start} with {policy}");
+            assert_eq!(
+                repo.git_dir_trust(),
+                if explicit { Trust::Reduced } else { Trust::Full },
+                "{start} with {policy}"
+            );
+            assert_eq!(
+                repo.workdir().map(Path::canonicalize).transpose()?.as_deref(),
+                if explicit { None } else { checkout.as_deref() },
+                "{start} with {policy}: only full trust uses the configured checkout"
+            );
+            assert_eq!(
+                repo.is_bare(),
+                start == "bare.git",
+                "{start} with {policy}: core.bare still describes the repository layout"
+            );
+            let branch = repo.head_name()?.expect("the fixture initializes a symbolic HEAD");
+            assert_eq!(branch.shorten(), "main", "{start} with {policy}: HEAD remains readable");
+            if start == "promoted/local-include" {
+                assert_eq!(
+                    repo.config_snapshot().string("test.includeMarker"),
+                    Some(BString::from("loaded")),
+                    "{policy}: the local include is loaded without controlling protected policy"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn safe_bare_repository_distinguishes_gitfiles_from_direct_discovery() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only("make_worktree_repo.sh")?;
+    let options = || {
+        crate::restricted()
+            .config_overrides(["safe.bareRepository=explicit"])
+            .bail_if_untrusted(true)
+    };
+    let linked = options().discover(fixture.join("worktree-of-natively-bare-repo"))?;
+    let err = options()
+        .discover(linked.git_dir())
+        .expect_err("the private directory is outside .git/worktrees");
+    assert!(
+        err.is_permission_denied(),
+        "only the checkout selected this directory via a gitfile"
+    );
+    Ok(())
+}
+
+#[test]
+fn safe_bare_repository_honors_command_line_includes_in_order() -> TestResult {
+    let Some(fixture) =
+        gix_testtools::scripted_fixture_read_only_with_git_version("make_repository_trust.sh", |version| {
+            version >= (2, 38, 0)
+        })?
+    else {
+        return Ok(());
+    };
+    let start = "promoted/embedded";
+    let include = format!("include.path={}", fixture.join("explicit.config").display());
+    let options = |overrides, includes| {
+        let mut options = gix::open::Options::isolated()
+            .bail_if_untrusted(true)
+            .cli_overrides(overrides);
+        options.permissions.config.includes = includes;
+        options
+    };
+    let overrides = ["safe.bareRepository=all", include.as_str()];
+    let baseline = fixture.join("discovery-baseline");
+    let git_exit = |policy: &str| std::fs::read_to_string(baseline.join(policy).join(start).join("exit"));
+    assert_eq!(git_exit("cli-include")?.trim(), "128", "Git reads the included policy");
+    let err = options(overrides.to_vec(), true)
+        .discover(fixture.join(start))
+        .expect_err("the included policy denies implicit discovery");
+    assert!(
+        err.is_permission_denied() && err.to_string().contains("safe.bareRepository"),
+        "{err}"
+    );
+
+    assert_eq!(
+        git_exit("cli-after-include")?.trim(),
+        "0",
+        "Git applies the final assignment"
+    );
+    let repo =
+        options([overrides.as_slice(), &["safe.bareRepository=all"]].concat(), true).discover(fixture.join(start))?;
+    assert_eq!(repo.git_dir_trust(), gix::sec::Trust::Full, "the final assignment wins");
+    assert_eq!(
+        repo.config_snapshot().string("safe.directory"),
+        Some("*".into()),
+        "normal config loads the include too"
+    );
+    options(overrides.to_vec(), false).discover(fixture.join(start))?;
+    Ok(())
+}
+
+#[test]
+fn repository_dependent_includes_do_not_change_safety_policy() -> TestResult {
+    use gix::sec::Trust;
+
+    let fixture = gix_testtools::scripted_fixture_read_only("make_repository_trust.sh")?;
+    let git_dir = fixture.join("promoted/embedded");
+    let conditional = fixture.join("conditional.config");
+    let options = |from_cli| {
+        let mut options = crate::restricted();
+        if from_cli {
+            options = options.cli_overrides([format!("include.path={}", conditional.display())]);
+        } else {
+            options = options.system_config_path(&conditional);
+            options.permissions.config.system = true;
+        }
+        options.permissions.config.includes = true;
+        options
+    };
+    for repo in [
+        options(false).discover(&git_dir)?,
+        options(true).discover(&git_dir)?,
+        options(false).with_trust(Trust::Reduced).open(&git_dir)?,
+        options(true).with_trust(Trust::Reduced).open(&git_dir)?,
+    ] {
+        assert_eq!(
+            repo.git_dir_trust(),
+            Trust::Reduced,
+            "safety policy is resolved without repository data"
+        );
+        assert_eq!(
+            repo.config_snapshot().string("test.marker"),
+            Some(BString::from("matched")),
+            "normal configuration still resolves repository-dependent includes"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn safe_directory_accepts_command_scope() -> TestResult {
+    use gix::sec::Trust;
+
+    let fixture = gix_testtools::scripted_fixture_read_only("make_repository_trust.sh")?;
+    let git_dir = fixture.join("bare.git");
+    let repo = crate::restricted()
+        .with_trust(Trust::Reduced)
+        .cli_overrides([format!("safe.directory={}", git_dir.display())])
+        .open(&git_dir)?;
+    assert_eq!(
+        repo.git_dir_trust(),
+        Trust::Full,
+        "command scope can approve a repository"
+    );
+    Ok(())
+}
+
+#[test]
+fn safe_directory_wildcard_approves_only_descendants() -> TestResult {
+    use gix::sec::Trust;
+
+    let fixture = gix_testtools::scripted_fixture_read_only("make_repository_trust.sh")?;
+    let base = fixture.join("promoted");
+    let options = || {
+        let mut options = crate::restricted()
+            .with_trust(Trust::Reduced)
+            .system_config_path(fixture.join("wildcard.config"));
+        options.permissions.config.system = true;
+        options
+    };
+    assert_eq!(
+        options().open(&base)?.git_dir_trust(),
+        Trust::Reduced,
+        "the wildcard excludes the base"
+    );
+    assert_eq!(
+        options().open(base.join("embedded"))?.git_dir_trust(),
+        Trust::Full,
+        "the wildcard includes repositories below the base"
     );
     Ok(())
 }

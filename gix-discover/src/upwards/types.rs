@@ -15,7 +15,7 @@ pub enum Error {
     NoGitRepositoryWithinCeiling {
         /// The normalized starting path.
         path: PathBuf,
-        /// The number of parent directories reached when the ceiling stopped discovery.
+        /// The number of parent steps from the starting path to the unsearched ceiling directory.
         ceiling_height: usize,
     },
     /// No repository was found on the starting filesystem.
@@ -138,8 +138,8 @@ pub struct Options<'a> {
     /// Use this option if repos with worktrees are the only kind of repositories you are interested in for
     /// optimal discovery performance.
     pub dot_git_only: bool,
-    /// If set, the _current working directory_ (absolute path) to use when resolving relative paths. Note that
-    /// that this is merely an optimization for those who discover a lot of repositories in the same process.
+    /// If set, use this absolute directory as the base for accessing and resolving relative paths.
+    /// Relative paths returned by discovery are relative to this directory.
     ///
     /// If unset, the current working directory will be obtained automatically.
     /// Note that the path here might or might not contained decomposed unicode, which may end up in a path

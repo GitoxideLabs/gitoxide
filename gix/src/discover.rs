@@ -35,22 +35,37 @@ impl ThreadSafeRepository {
         open_options: impl FnOnce(Trust) -> crate::open::Options,
     ) -> Result<Self> {
         let _span = gix_trace::coarse!("ThreadSafeRepository::discover()");
-        let (path, trust) = upwards_opts(directory, options)?;
-        let (git_dir, worktree_dir) = path.into_repository_and_work_tree_directories();
+        let current_dir = options.current_dir;
+        let (path, trust, direct_probe) = upwards_opts_with_probe(directory, options)?;
+        let (mut git_dir, mut worktree_dir) = path.into_repository_and_work_tree_directories();
         let mut options = open_options(trust);
+        options.discovered_directly = direct_probe;
         // Note that we will adjust the `current_dir` later so it matches the value of `core.precomposeUnicode`.
-        options.current_dir =
-            Some(gix_fs::current_dir(false).or_raise(|| message("Could not obtain the current working directory"))?);
+        options.current_dir = Some(if let Some(cwd) = current_dir {
+            git_dir = cwd.join(git_dir);
+            worktree_dir = worktree_dir.map(|dir| cwd.join(dir));
+            cwd.to_owned()
+        } else {
+            gix_fs::current_dir(false).or_raise(|| message("Could not obtain the current working directory"))?
+        });
         Self::open_from_paths(git_dir, worktree_dir, options, None)
     }
 
     /// Try to open a git repository directly from the environment.
     /// If that fails, discover upwards from `directory` until one is found,
     /// while applying discovery options from the environment.
+    /// Like Git, ignore environment ceilings that are outside the ancestors of the starting directory.
     ///
     /// For more, see [`ThreadSafeRepository::discover_with_environment_overrides_opts()`].
     pub fn discover_with_environment_overrides(directory: impl AsRef<Path>) -> Result<Self> {
-        Self::discover_with_environment_overrides_opts(directory, Default::default(), |options, _| options)
+        Self::discover_with_environment_overrides_opts(
+            directory,
+            upwards::Options {
+                match_ceiling_dir_or_error: false,
+                ..Default::default()
+            },
+            |options, _| options,
+        )
     }
 
     /// Try to open a git repository directly from the environment, which reads `GIT_DIR`
@@ -66,7 +81,7 @@ impl ThreadSafeRepository {
     /// while applying `options` with discovery overrides from the environment which includes:
     ///
     /// - `GIT_DISCOVERY_ACROSS_FILESYSTEM`
-    /// - `GIT_CEILING_DIRECTORIES`
+    /// - `GIT_CEILING_DIRECTORIES`, whose entries are subject to [`upwards::Options::match_ceiling_dir_or_error`]
     ///
     /// This is particularly useful for hooks, as Git exports repository-local environment variables
     /// to them. Honoring these variables preserves the repository and worktree context established by
@@ -75,12 +90,6 @@ impl ThreadSafeRepository {
     /// Once a repository is found, call `open_options_by_trust` with the initial trust level and corresponding
     /// opening defaults, as in [`Self::discover_opts()`]. Initial trust is derived from ownership if `GIT_DIR` is
     /// set or supplied by upward discovery otherwise. An explicit trust setting returned by the callback is preserved.
-    ///
-    /// ### Note
-    ///
-    /// Consider to set [`match_ceiling_dir_or_error = false`](gix_discover::upwards::Options::match_ceiling_dir_or_error)
-    /// to allow discovery if an outside environment variable sets non-matching ceiling directories for greater
-    /// compatibility with Git.
     pub fn discover_with_environment_overrides_opts(
         directory: impl AsRef<Path>,
         options: upwards::Options<'_>,
@@ -128,10 +137,18 @@ impl crate::open::Options {
     }
 
     /// Open the repository selected by `GIT_DIR`, or discover one upwards from `directory`.
+    /// Like Git, ignore environment ceilings that are outside the ancestors of the starting directory.
     ///
     /// See [`crate::discover_with_environment_overrides_opts()`] for the supported overrides and trust policy.
     pub fn discover_with_environment_overrides(self, directory: impl AsRef<Path>) -> Result<Repository> {
-        crate::discover_with_environment_overrides_opts(directory, Default::default(), self)
+        crate::discover_with_environment_overrides_opts(
+            directory,
+            upwards::Options {
+                match_ceiling_dir_or_error: false,
+                ..Default::default()
+            },
+            self,
+        )
     }
 }
 

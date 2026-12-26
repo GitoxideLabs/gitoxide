@@ -105,17 +105,15 @@ fn resolve_includes_recursive(
             paths = Some(gather_paths(section, backing));
         } else if header_name.eq_ignore_ascii_case(b"includeIf")
             && let Some(condition) = &header.subsection_name
-        {
-            let target_config_path = section.meta.path.as_deref();
-            if include_condition_match(
+            && include_condition_match(
                 condition.value_in(backing),
-                target_config_path,
+                &section.meta,
                 search_config.unwrap_or(target_config),
                 options.includes,
                 &mut state.hostname,
-            )? {
-                paths = Some(gather_paths(section, backing));
-            }
+            )?
+        {
+            paths = Some(gather_paths(section, backing));
         }
         if let Some(paths) = paths {
             insert_includes_recursively(id, paths, target_config, depth, options, state)?;
@@ -190,7 +188,7 @@ fn gather_paths(section: &file::SectionData, backing: &[u8]) -> Vec<crate::Path>
 
 fn include_condition_match(
     condition: &BStr,
-    target_config_path: Option<&Path>,
+    include_meta: &Metadata,
     search_config: &File,
     options: Options<'_>,
     hostname: &mut Option<Result<BString>>,
@@ -204,13 +202,13 @@ fn include_condition_match(
     match prefix {
         b"gitdir" => gitdir_matches(
             condition,
-            target_config_path,
+            include_meta.path.as_deref(),
             options,
             gix_glob::wildmatch::Mode::empty(),
         ),
         b"gitdir/i" => gitdir_matches(
             condition,
-            target_config_path,
+            include_meta.path.as_deref(),
             options,
             gix_glob::wildmatch::Mode::IGNORE_CASE,
         ),
@@ -232,7 +230,11 @@ fn include_condition_match(
             if key_glob.as_bstr() != "remote.*.url" {
                 return Ok(false);
             }
-            let Some(sections) = search_config.sections_by_name("remote") else {
+            let Some(sections) = search_config.sections_by_name_and_filter("remote", |value_meta| {
+                options
+                    .hasconfig_source_filter
+                    .is_none_or(|filter| filter(include_meta.source, value_meta.source))
+            }) else {
                 return Ok(false);
             };
             for remote in sections {

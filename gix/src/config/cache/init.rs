@@ -344,6 +344,11 @@ pub(crate) fn load(
             gix_config::file::includes::Options {
                 // A repository-free load can match a destination path before `init` creates it.
                 allow_missing_git_dir_parents: git_dir_config.is_none(),
+                // Environment includes have their own `hasconfig` lookup scope.
+                hasconfig_source_filter: Some(|include, value| {
+                    use gix_config::Source::Env;
+                    (include == Env) == (value == Env)
+                }),
                 ..gix_config::file::includes::Options::follow(interpolate_context(git_install_dir, home), conditional)
             }
         } else {
@@ -369,6 +374,10 @@ pub(crate) fn load(
             &mut source_env,
         )
         .map(|path| {
+            let path = match conditional.current_dir {
+                Some(cwd) if path.is_relative() => cwd.join(path),
+                _ => path,
+            };
             observe(&path);
             gix_config::file::Metadata::from(source)
                 .at(path)
@@ -392,15 +401,12 @@ pub(crate) fn load(
     if let Some(git_dir_config) = git_dir_config {
         globals.append(git_dir_config)?;
     }
-    globals.resolve_includes_with_observer(options, &mut *observe)?;
     if use_env {
-        // Keep environment includes separate: their `hasconfig` conditions cannot see file configuration.
-        let mut environment = gix_config::File::from_env(gix_config::file::init::Options {
+        let environment = gix_config::File::from_env(gix_config::file::init::Options {
             includes: gix_config::file::includes::Options::no_follow(),
             ..options
         })?
         .unwrap_or_default();
-        environment.resolve_includes_with_observer(options, &mut *observe)?;
         globals.append(environment)?;
     }
     if !cli_config_overrides.is_empty() {
@@ -413,6 +419,7 @@ pub(crate) fn load(
             },
         )?;
     }
+    globals.resolve_includes_with_observer(options, &mut *observe)?;
     if !api_config_overrides.is_empty() {
         config::overrides::append(&mut globals, api_config_overrides, gix_config::Source::Api, |_| None).or_raise(
             || {

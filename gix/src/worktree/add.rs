@@ -270,7 +270,7 @@ impl crate::Repository {
             )?;
         }
 
-        let options = repo.options.clone_for_linked_worktree().open_path_as_is(true);
+        let options = repo.options.clone_without_trust().open_path_as_is(true);
         let mut repo = crate::ThreadSafeRepository::open_opts_inner(
             prepared.git_dir().to_owned(),
             options,

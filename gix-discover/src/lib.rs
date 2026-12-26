@@ -48,7 +48,9 @@ pub use is::{bare as is_bare, git as is_git};
 
 ///
 pub mod upwards;
-pub use upwards::function::{discover as upwards, discover_opts as upwards_opts};
+pub use upwards::function::{
+    discover as upwards, discover_opts as upwards_opts, discover_opts_with_probe as upwards_opts_with_probe,
+};
 
 ///
 pub mod path;
