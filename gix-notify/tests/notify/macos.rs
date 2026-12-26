@@ -1,4 +1,4 @@
-use gix_notify::{Budget, Loss, Options, SynchronizeError, Watch, Watcher};
+use gix_notify::{BackendMode, Budget, Loss, Options, SynchronizeError, Watch, WatchPool, Watcher};
 use std::time::{Duration, Instant};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -117,6 +117,52 @@ fn immediate_writes_across_roots_are_covered_by_native_fences() -> TestResult {
         Err(SynchronizeError::TimedOut),
         "an expired deadline rejects synchronization immediately"
     );
+    Ok(())
+}
+
+#[test]
+fn retiring_a_file_watch_cannot_silently_move_a_directory_to_another_stream() -> gix_error::TestResult {
+    for replace_parent in [false, true] {
+        let fixture = tempfile::tempdir()?;
+        let base = fixture.path().canonicalize()?;
+        let root = base.join("root");
+        let kept = root.join("kept");
+        let file = root.join("sibling");
+        std::fs::create_dir_all(&kept)?;
+        std::fs::write(&file, "baseline")?;
+        let pool = WatchPool::new(Options {
+            backend: BackendMode::Native,
+            root_check_interval: None,
+            ..Options::default()
+        })?;
+        // The file makes its parent the sole native root for both subscribers.
+        let mut watchers = pool.watchers([
+            [Watch {
+                path: kept.clone(),
+                recursive: true,
+            }],
+            [Watch {
+                path: file,
+                recursive: false,
+            }],
+        ])?;
+        let baseline = watchers[0].drain(Budget::default());
+        if replace_parent {
+            std::fs::rename(&root, base.join("old"))?;
+            std::fs::create_dir_all(&kept)?;
+        }
+        drop(watchers.pop());
+        let batch = watchers[0].drain(Budget::default());
+        assert_eq!(
+            batch.loss,
+            Some(Loss::PoolChanged),
+            "the old stream may have pending events"
+        );
+        assert_ne!(
+            batch.generation, baseline.generation,
+            "the directory needs a new baseline"
+        );
+    }
     Ok(())
 }
 

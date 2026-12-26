@@ -11,6 +11,8 @@
 //! needs built right into it.
 //! For now, it's most useful for its assorted set of `tools` which help to build automations or learn something about `git` repositories.
 //!
+//! Both binaries accept `-r` (`--repository`) to select a repository path from outside the current directory.
+//! In `ein`, a path supplied to the command takes precedence over this default.
 //! Both binaries accept repeatable `-c key=value` options to override Git configuration for an invocation.
 //! With the `tracing` feature, both also accept `-t` (`--trace`) up to four times and write traces to stderr
 //! when the command finishes. In these builds, use `ein --threads` to set the thread limit.

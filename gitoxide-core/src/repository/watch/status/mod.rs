@@ -9,8 +9,8 @@ use gix::{
     Repository, Result,
     error::ResultExt,
     notify::{
-        Changes, CoverageStatus, Layout, PrimaryChange, RepositoryMonitor, WorktreeChange, WorktreeCoverage,
-        plumbing::WatchPool,
+        Changes, CoverageStatus, Layout, Outcome, PrimaryChange, RepositoryMonitor, WorktreeChange, WorktreeCoverage,
+        plumbing::{RegistrationBatch, WatchPool},
     },
     status::{WorktreeStatusHandle, monitor},
 };
@@ -25,15 +25,29 @@ pub struct StatusOptions {
     pub poll_interval: Duration,
     pub retry_interval: Duration,
 
+    /// How repository monitors share filesystem watches.
+    pub pool: PoolMode,
+}
+
+/// Pooling policy for filesystem watches in the status log.
+#[derive(Clone, Copy, Default)]
+pub enum PoolMode {
     /// Use independent filesystem watchers.
-    pub no_pool: bool,
+    None,
+    /// Share watches within each repository, including its linked checkouts.
+    #[default]
+    PerRepository,
+    /// Share one pool across all repositories, including discovered nested repositories.
+    Shared,
 }
 
 /// Stream status transitions from every checkout of the selected repositories, including newly
 /// discovered nested repositories. `open` selects the primary repository and can rediscover it on reload.
-/// Additional paths are opened directly using the primary repository's options without inheriting its trust.
-/// Monitors share one watch pool by default. When discovery exceeds the polling interval,
+/// Paths in `additional_repos` are opened directly using the primary repository's options without inheriting its trust.
+/// Use `settings` to configure watch pooling and refresh scheduling. When discovery exceeds the polling interval,
 /// recheck the live repositories before opening more nested repositories.
+/// Write events to `out` and diagnostics to `err`, enable terminal styling with `color`, and stop when
+/// `should_interrupt` returns true.
 pub fn status(
     mut open: impl FnMut() -> Result<Repository>,
     additional_repos: &[PathBuf],
@@ -46,8 +60,15 @@ pub fn status(
     if should_interrupt() {
         return Ok(());
     }
-    let pool = (!settings.no_pool).then(WatchPool::default);
-    let mut roots = vec![Root::new(&open()?, None, settings, pool.as_ref())?];
+    let mut registrations =
+        matches!(settings.pool, PoolMode::Shared).then(|| WatchPool::default().defer_registrations());
+    let shared_pool = registrations.as_ref().map(RegistrationBatch::pool);
+    let pool_for_project = || match settings.pool {
+        PoolMode::None => None,
+        PoolMode::PerRepository => Some(WatchPool::default()),
+        PoolMode::Shared => shared_pool.clone(),
+    };
+    let mut roots = vec![Root::new(&open()?, None, settings, pool_for_project())?];
     let directory = checkout_path(roots[0].project.monitor.layout());
     let base = directory.parent().unwrap_or(directory).to_owned();
     for path in additional_repos {
@@ -55,7 +76,7 @@ pub fn status(
             return Ok(());
         }
         let repo = gix::open_opts(path, roots[0].options.clone_without_trust())?;
-        roots.push(Root::new(&repo, Some(path), settings, pool.as_ref())?);
+        roots.push(Root::new(&repo, Some(path), settings, pool_for_project())?);
     }
     for root in &roots {
         writeln!(
@@ -78,7 +99,7 @@ pub fn status(
     };
     loop {
         // Drop both maps within the batch even on interruption or an output error.
-        let removals = pool.as_ref().map(WatchPool::defer_removals);
+        let removals = shared_pool.as_ref().map(WatchPool::defer_removals);
         let mut previous = nested;
         if should_interrupt() {
             break;
@@ -90,15 +111,29 @@ pub fn status(
         let mut pending = BTreeMap::new();
         let mut covered = BTreeSet::new();
         let mut deadline = started + settings.poll_interval;
+        // The first service pass discovers each root's watches. Delay status snapshots until
+        // the shared watches are installed, as changes during discovery may not produce events.
+        let mut initial = Vec::new();
+        if let Some(batch) = registrations.take() {
+            for root in &mut roots {
+                initial.push(root.poll(&mut open));
+                if should_interrupt() {
+                    // Release pending subscriptions before the batch installs them on drop.
+                    drop(roots);
+                    return Ok(());
+                }
+            }
+            if let Err(error) = batch.finish() {
+                log.in_repository(None).error(&base, &error)?;
+            }
+        }
+        let mut initial = initial.into_iter();
         for (index, root) in roots.iter_mut().enumerate() {
             if index != 0 && should_interrupt() {
                 return Ok(());
             }
-            let reopen = || match root.path {
-                Some(path) => gix::open_opts(path, root.options.clone_without_trust()),
-                None => open(),
-            };
-            deadline = deadline.min(root.project.service(reopen, settings, index != 0, &mut log)?);
+            let outcome = initial.next().unwrap_or_else(|| root.poll(&mut open));
+            deadline = deadline.min(root.project.refresh(outcome, settings, index != 0, &mut log)?);
             root.project.discover(index, &mut pending, &mut covered);
         }
         let mut next = BTreeMap::new();
@@ -120,7 +155,7 @@ pub fn status(
                 }
                 _ => {
                     attempted_discovery = true;
-                    match open().and_then(|repo| Project::new(&repo, settings, pool.as_ref())) {
+                    match open().and_then(|repo| Project::new(&repo, settings, pool_for_project())) {
                         Ok(project) => project,
                         Err(error) => {
                             log.in_repository(multiple.then_some(directory.as_path()))
@@ -131,7 +166,8 @@ pub fn status(
                     }
                 }
             };
-            deadline = deadline.min(project.service(open, settings, multiple, &mut log)?);
+            let outcome = project.poll(open);
+            deadline = deadline.min(project.refresh(outcome, settings, multiple, &mut log)?);
             project.discover(index, &mut pending, &mut covered);
             next.insert(directory, (index, project));
         }
@@ -167,12 +203,19 @@ impl<'a> Root<'a> {
         repo: &Repository,
         path: Option<&'a Path>,
         settings: StatusOptions,
-        pool: Option<&WatchPool>,
+        pool: Option<WatchPool>,
     ) -> Result<Self> {
         Ok(Self {
             path,
             project: Project::new(repo, settings, pool)?,
             options: repo.open_options().clone_without_trust(),
+        })
+    }
+
+    fn poll(&mut self, open: &mut impl FnMut() -> Result<Repository>) -> Outcome {
+        self.project.poll(|| match self.path {
+            Some(path) => gix::open_opts(path, self.options.clone_without_trust()),
+            None => open(),
         })
     }
 }
@@ -188,10 +231,10 @@ struct Project {
 }
 
 impl Project {
-    fn new(repo: &Repository, settings: StatusOptions, pool: Option<&WatchPool>) -> Result<Self> {
+    fn new(repo: &Repository, settings: StatusOptions, pool: Option<WatchPool>) -> Result<Self> {
         Ok(Self {
             monitor: repo.monitor(gix::notify::Options {
-                watch_pool: pool.cloned(),
+                watch_pool: pool,
                 all_worktrees: true,
                 poll_interval: settings.poll_interval,
                 retry_interval: settings.retry_interval,
@@ -214,20 +257,23 @@ impl Project {
         }
     }
 
-    fn service(
-        &mut self,
-        opener: impl FnMut() -> Result<Repository>,
-        settings: StatusOptions,
-        identify_repository: bool,
-        log: &mut Log<'_>,
-    ) -> Result<Instant> {
-        let outcome = self.monitor.service_with_status(
+    fn poll(&mut self, opener: impl FnMut() -> Result<Repository>) -> Outcome {
+        self.monitor.service_with_status(
             Instant::now(),
             opener,
             self.checkouts
                 .values_mut()
                 .filter_map(|checkout| checkout.handle.as_mut()),
-        );
+        )
+    }
+
+    fn refresh(
+        &mut self,
+        outcome: Outcome,
+        settings: StatusOptions,
+        identify_repository: bool,
+        log: &mut Log<'_>,
+    ) -> Result<Instant> {
         let selected = self.monitor.layout();
         let root = checkout_path(selected);
         let mut log = log.in_repository(identify_repository.then_some(root));

@@ -1,4 +1,4 @@
-//! One control thread owns the FSEvents stream. A serial dispatch queue publishes complete
+//! One control thread owns the FSEvents streams. A serial dispatch queue publishes complete
 //! native callbacks and acknowledges observed markers.
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -29,6 +29,7 @@ const KNOWN_FLAGS: u32 = 0x007f_ffff;
 
 enum Command {
     Replace(Vec<Watch>, SyncSender<Result<WeakShared<Context>>>),
+    Roots(Vec<Watch>, SyncSender<bool>),
     Synchronize {
         directory: PathBuf,
         generation: u64,
@@ -44,7 +45,7 @@ pub(crate) struct Backend {
 }
 
 impl Backend {
-    pub(crate) fn new(watches: &[Watch], sender: queue::Sender, options: crate::Options) -> Result<Self> {
+    pub(crate) fn new(watches: &[Watch], sender: queue::Sender, options: crate::Options, pooled: bool) -> Result<Self> {
         let (commands, receive) = mpsc::sync_channel(1);
         let (ready, initialized) = mpsc::sync_channel(1);
         let watches = watches.to_vec();
@@ -52,7 +53,7 @@ impl Backend {
             .name("gix-notify FSEvents".into())
             .spawn(move || {
                 let sender = OwnShared::new(sender);
-                let mut stream = Some(match Stream::new(&watches, sender.clone()) {
+                let mut stream = Some(match Stream::new(&watches, sender.clone(), pooled) {
                     Ok(stream) => {
                         let _ = ready.send(Ok(OwnShared::downgrade(&stream.context)));
                         stream
@@ -78,11 +79,17 @@ impl Backend {
                         None => receive.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
                     };
                     match command {
+                        Ok(Command::Roots(watches, reply)) => {
+                            let updated = stream
+                                .as_mut()
+                                .is_some_and(|current| current.update_roots(&watches).is_ok());
+                            let _ = reply.send(updated);
+                        }
                         Ok(Command::Replace(watches, reply)) => {
                             // Outer Watcher already invalidated coverage. Fully tear down the old
                             // stream before reusing callback state for the new registration.
                             drop(stream.take());
-                            match Stream::new(&watches, sender.clone()) {
+                            match Stream::new(&watches, sender.clone(), pooled) {
                                 Ok(replacement) => {
                                     let _ = reply.send(Ok(OwnShared::downgrade(&replacement.context)));
                                     stream = Some(replacement);
@@ -144,21 +151,33 @@ impl Backend {
         Ok(())
     }
 
+    pub(crate) fn update_roots(&self, watches: &[Watch]) -> bool {
+        let (reply, receive) = mpsc::sync_channel(1);
+        self.commands
+            .as_ref()
+            .is_some_and(|commands| commands.send(Command::Roots(watches.to_vec(), reply)).is_ok())
+            && receive.recv() == Ok(true)
+    }
+
     /// Grow a canonical directory filter without changing the stream's roots.
     pub(crate) fn extend_filter(&self, current: &mut Vec<Watch>, additions: &[Watch]) -> bool {
         let Some(context) = self.context.upgrade() else {
             return false;
         };
-        if !context.canonical
-            || additions
+        let covered = {
+            let roots = get_ref(&context.roots);
+            additions
                 .iter()
-                .any(|watch| !context.roots.iter().any(|root| watch.path.starts_with(&root.path)))
-            || context.verify_roots().is_err()
-        {
+                .all(|watch| roots.iter().any(|root| watch.path.starts_with(&root.path)))
+        };
+        if !context.canonical || !covered || context.verify_roots().is_err() {
             return false;
         }
         let mut watches = get_mut(&context.watches);
-        if !context.roots.iter().all(|root| watches.contains_key(&root.path)) {
+        if !get_ref(&context.roots)
+            .iter()
+            .all(|root| watches.contains_key(&root.path))
+        {
             return false;
         }
         for watch in additions {
@@ -189,7 +208,7 @@ impl Backend {
         };
         // Both lists are sorted by path. Each retained root must precede all its descendants.
         let mut watches = requested.iter().peekable();
-        for root in &context.roots {
+        for root in get_ref(&context.roots).iter() {
             if watches.next().is_none_or(|watch| watch.path != root.path) {
                 return false;
             }
@@ -291,7 +310,7 @@ struct PendingFence {
 }
 
 struct Context {
-    roots: Vec<Root>,
+    roots: MutableOnDemand<Vec<Root>>,
     // Aliases can share a logical watch. Only one-to-one registrations can be edited
     // in place, and all such edits preserve canonical paths.
     canonical: bool,
@@ -330,22 +349,28 @@ fn subtree_intersects(watches: &BTreeMap<PathBuf, bool>, path: &Path) -> bool {
     })
 }
 
+#[derive(Clone)]
 struct Root {
     path: PathBuf,
     identity: (u64, u64),
 }
 
 struct Stream {
-    stream: fs::FSEventStreamRef,
+    sources: BTreeMap<PathBuf, Source>,
     callback_queue: DispatchRetained<DispatchQueue>,
     context: OwnShared<Context>,
     local: bool,
+}
+
+struct Source {
+    stream: fs::FSEventStreamRef,
+    callback_queue: DispatchRetained<DispatchQueue>,
     started: bool,
     _paths: CFRetained<CFMutableArray>,
 }
 
 impl Stream {
-    fn new(watches: &[Watch], sender: OwnShared<queue::Sender>) -> Result<Self> {
+    fn new(watches: &[Watch], sender: OwnShared<queue::Sender>, pooled: bool) -> Result<Self> {
         let mut logical = BTreeMap::new();
         let mut directories = BTreeSet::new();
         let mut local = true;
@@ -375,25 +400,15 @@ impl Stream {
             .filter(|path| !path.ancestors().skip(1).any(|parent| directories.contains(parent)))
             .cloned()
             .collect();
-        let paths = unsafe {
-            // SAFETY: callbacks describe ordinary retained CF objects; no borrowed data escapes.
-            CFMutableArray::new(None, 0, &kCFTypeArrayCallBacks)
-        }
-        .ok_or_else(|| message("could not create the Core Foundation watch path array").raise())?;
         let mut roots = Vec::new();
         for path in directories {
-            let string = path_string(&path)?;
-            unsafe {
-                // SAFETY: paths is a mutable CFArray and string is a live CFString. The array retains it.
-                CFMutableArray::append_value(Some(&paths), CFRetained::as_ptr(&string).as_ptr().cast());
-            }
             roots.push(Root {
                 identity: identity(&path)?,
                 path,
             });
         }
         let context = OwnShared::new(Context {
-            roots,
+            roots: MutableOnDemand::new(roots),
             canonical: logical
                 .iter()
                 .eq(watches.iter().map(|watch| (&watch.path, &watch.recursive))),
@@ -401,9 +416,92 @@ impl Stream {
             sender,
             watches: MutableOnDemand::new(logical),
         });
+        let callback_queue = DispatchQueue::new("org.gitoxide.notify", None);
+        let mut sources = BTreeMap::new();
+        {
+            // A standalone fence must span all roots on a single stream. Pooled watchers
+            // have no fences and can keep independent streams alive across root changes.
+            let roots = get_ref(&context.roots);
+            for group in roots.chunks(if pooled { 1 } else { usize::MAX }) {
+                sources.insert(
+                    group[0].path.clone(),
+                    Source::new(group, &context, callback_queue.clone())?,
+                );
+            }
+        }
+        Ok(Self {
+            sources,
+            callback_queue,
+            context,
+            local,
+        })
+    }
+
+    fn update_roots(&mut self, watches: &[Watch]) -> Result {
+        if !self.context.canonical {
+            return Err(conflict("cannot update aliased roots in place").raise());
+        }
+        let logical: BTreeMap<_, _> = watches.iter().map(|w| (w.path.clone(), w.recursive)).collect();
+        let previous = get_ref(&self.context.roots);
+        let mut roots = Vec::new();
+        let mut additions = BTreeMap::new();
+        for path in logical.keys() {
+            if path.ancestors().skip(1).any(|parent| logical.contains_key(parent)) {
+                continue;
+            }
+            if let Ok(index) = previous.binary_search_by(|root| root.path.cmp(path)) {
+                roots.push(previous[index].clone());
+                continue;
+            }
+            // A file watch can make its parent the native root for a sibling directory.
+            // Moving that directory to a new stream could strand events on the old one.
+            if get_ref(&self.context.watches).contains_key(path) {
+                return Err(conflict("cannot move a retained watch to another FSEvents stream in place").raise());
+            }
+            if !path.canonicalize().is_ok_and(|physical| physical == *path) {
+                return Err(conflict("expected canonical directory roots").raise());
+            }
+            let root = Root {
+                identity: identity(path)?,
+                path: path.clone(),
+            };
+            let source = Source::new(std::slice::from_ref(&root), &self.context, self.callback_queue.clone())?;
+            additions.insert(path.clone(), source);
+            roots.push(root);
+        }
+        drop(previous);
+        // Keep the original identities of retained roots. A replacement at the same path
+        // must still trigger recovery, even during an unrelated subscription change.
+        Root::verify(&roots)?;
+        self.sources.retain(|path, _| logical.contains_key(path));
+        *get_mut(&self.context.watches) = logical;
+        *get_mut(&self.context.roots) = roots;
+        self.sources.append(&mut additions);
+        Ok(())
+    }
+}
+
+impl Source {
+    fn new(
+        roots: &[Root],
+        context: &OwnShared<Context>,
+        callback_queue: DispatchRetained<DispatchQueue>,
+    ) -> Result<Self> {
+        let paths = unsafe {
+            // SAFETY: callbacks describe ordinary retained CF objects; no borrowed data escapes.
+            CFMutableArray::new(None, 0, &kCFTypeArrayCallBacks)
+        }
+        .ok_or_else(|| message("could not create the Core Foundation watch path array").raise())?;
+        for root in roots {
+            let string = path_string(&root.path)?;
+            unsafe {
+                // SAFETY: paths is a mutable CFArray and string is a live CFString. The array retains it.
+                CFMutableArray::append_value(Some(&paths), CFRetained::as_ptr(&string).as_ptr().cast());
+            }
+        }
         let mut native_context = fs::FSEventStreamContext {
             version: 0,
-            info: OwnShared::as_ptr(&context).cast_mut().cast(),
+            info: OwnShared::as_ptr(context).cast_mut().cast(),
             retain: Some(retain_context),
             release: Some(release_context),
             copyDescription: None,
@@ -423,7 +521,6 @@ impl Stream {
         if stream.is_null() {
             return Err(message("could not create an FSEvents stream").raise());
         }
-        let callback_queue = DispatchQueue::new("org.gitoxide.notify", None);
         unsafe {
             // SAFETY: the queue is serial, active, retained for the entire scheduled stream lifetime.
             fs::FSEventStreamSetDispatchQueue(stream, Some(&callback_queue));
@@ -431,8 +528,6 @@ impl Stream {
         let mut out = Self {
             stream,
             callback_queue,
-            context,
-            local,
             started: false,
             _paths: paths,
         };
@@ -445,7 +540,9 @@ impl Stream {
         }
         Ok(out)
     }
+}
 
+impl Stream {
     fn synchronize_at(
         &self,
         directory: &Path,
@@ -460,7 +557,10 @@ impl Stream {
         }
         self.context.sender.fence(generation)?;
         let directory = directory.canonicalize().map_err(|error| self.marker_error(error))?;
-        if !self.context.roots.iter().any(|root| directory.starts_with(&root.path)) {
+        if !get_ref(&self.context.roots)
+            .iter()
+            .any(|root| directory.starts_with(&root.path))
+        {
             return Err(SynchronizeError::Unsupported);
         }
         if !is_local(&directory).map_err(|error| {
@@ -519,7 +619,13 @@ impl Stream {
 
 impl Context {
     fn verify_roots(&self) -> Result {
-        for root in &self.roots {
+        Root::verify(&get_ref(&self.roots))
+    }
+}
+
+impl Root {
+    fn verify(roots: &[Self]) -> Result {
+        for root in roots {
             match identity(&root.path) {
                 Ok(identity) if identity == root.identity => {}
                 result => {
@@ -537,7 +643,7 @@ impl Context {
     }
 }
 
-impl Drop for Stream {
+impl Drop for Source {
     fn drop(&mut self) {
         unsafe {
             // SAFETY: only the control worker can tear down this live, scheduled stream.

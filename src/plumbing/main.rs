@@ -139,11 +139,9 @@ pub fn main() -> Result<()> {
         Subcommands::Watch(mut command) => {
             let subcommand = command.cmd.take();
             let options = command.into_options()?;
-            if let Some(watch::Subcommand::Status {
-                no_pool,
-                additional_repos,
-            }) = subcommand
-            {
+            if let Some(watch::Subcommand::Status { pool, additional_repos }) = subcommand {
+                use core::repository::watch::PoolMode;
+
                 let out = std::io::stdout().lock();
                 let color = out.is_terminal() && std::env::var_os("NO_COLOR").is_none();
                 return core::repository::watch::status(
@@ -153,7 +151,11 @@ pub fn main() -> Result<()> {
                         thread_limit,
                         poll_interval: options.poll_interval,
                         retry_interval: options.retry_interval,
-                        no_pool,
+                        pool: match pool {
+                            watch::Pool::None => PoolMode::None,
+                            watch::Pool::PerRepository => PoolMode::PerRepository,
+                            watch::Pool::Shared => PoolMode::Shared,
+                        },
                     },
                     out,
                     std::io::stderr().lock(),
@@ -1577,7 +1579,9 @@ mod tests {
             vec!["gix", "watch", "--worktree-coverage", "ignore-aware"],
             vec!["gix", "watch", "--retry-ms", "0"],
             vec!["gix", "watch", "--poll-ms", "0"],
-            vec!["gix", "watch", "--no-pool"],
+            vec!["gix", "watch", "--pool", "none"],
+            vec!["gix", "watch", "status", "--no-pool"],
+            vec!["gix", "watch", "status", "--pool", "unknown"],
             vec!["gix", "watch", "status", "--poll-ms", "0"],
             vec!["gix", "fsmonitor", "hook", "1", "token"],
             vec!["gix", "fsmonitor", "status", "--idle-timeout", "3"],
@@ -1675,30 +1679,40 @@ mod tests {
         };
         use watch::Subcommand::Status;
         assert!(
-            matches!(platform.cmd, Some(Status { no_pool: false, additional_repos }) if additional_repos.is_empty()),
-            "status watches the selected repository using the watch pool by default"
+            matches!(platform.cmd, Some(Status { pool: watch::Pool::PerRepository, additional_repos }) if additional_repos.is_empty()),
+            "status uses one pool per repository by default"
         );
         assert_eq!(platform.poll_ms, 250, "the default idle wait stays at 250 ms");
-        let Subcommands::Watch(custom) = Args::try_parse_from([
-            "gix",
-            "watch",
-            "status",
-            "../one",
-            "../two",
-            "--retry-ms",
-            "20",
-            "--no-pool",
-        ])?
-        .cmd
-        else {
-            panic!("status accepts retry options and independent watchers")
-        };
-        assert!(
-            matches!(custom.cmd, Some(Status { no_pool: true, additional_repos })
-                if additional_repos == [PathBuf::from("../one"), PathBuf::from("../two")]),
-            "status accepts multiple repository paths with independent watchers"
-        );
-        assert_eq!(custom.retry_ms, 20);
+        for (value, expected) in [
+            ("none", watch::Pool::None),
+            ("per-repository", watch::Pool::PerRepository),
+            ("shared", watch::Pool::Shared),
+        ] {
+            let Subcommands::Watch(custom) = Args::try_parse_from([
+                "gix",
+                "watch",
+                "status",
+                "../one",
+                "../two",
+                "--retry-ms",
+                "20",
+                "--pool",
+                value,
+            ])?
+            .cmd
+            else {
+                panic!("watch status selects the repository monitor")
+            };
+            assert!(
+                matches!(custom.cmd, Some(Status { pool, additional_repos })
+                    if pool == expected && additional_repos == [PathBuf::from("../one"), PathBuf::from("../two")]),
+                "status accepts multiple repository paths with --pool {value}"
+            );
+            assert_eq!(
+                custom.retry_ms, 20,
+                "pool selection leaves the retry interval available"
+            );
+        }
         for args in [
             vec!["gix", "watch", "status", "--poll-ms", "800"],
             vec!["gix", "watch", "--poll-ms", "800"],

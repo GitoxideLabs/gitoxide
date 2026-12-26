@@ -37,9 +37,9 @@
 //! coverage and filters and copies events into the relevant queues. Sharing saves backend work,
 //! not the work each subscriber does to reconcile its paths:
 //!
-//! - **macOS (FSEvents):** share one stream, dispatch queue, control worker, and set of root
-//!   identity checks. With separate watchers, a change on an overlapping path can reach each
-//!   stream's callback; a pool uses one stream for its subscribers. FSEvents already covers
+//! - **macOS (FSEvents):** share one dispatch queue, control worker, and set of root
+//!   identity checks. A pool uses one stream per outermost directory so unrelated roots
+//!   can be added or removed without interrupting delivery. FSEvents already covers
 //!   subtrees without a registration for each directory. Adding or removing subscriptions
 //!   beneath retained directory roots updates the stream's filter in place, even when the
 //!   parent subscribes only to direct children.
@@ -58,6 +58,17 @@
 //! On Linux, macOS and Windows, new directory subscribers beneath retained native roots can
 //! extend coverage without rebuilding the union. Existing subscribers keep their queued events
 //! and generation. Each new subscriber still needs a baseline after registration.
+//!
+//! On these platforms and with polling, adding or removing independent directory roots
+//! preserves existing baselines only when coverage remains continuous, including events
+//! still in flight. For example, on macOS a file and a sibling directory can share their
+//! parent's stream. If removing the file watch moves the directory to a new stream, the
+//! directory subscriber receives [`Loss::PoolChanged`] and must scan again.
+//!
+//! For a known set of initial subscriptions, [`WatchPool::watchers()`] installs them together.
+//! When separate consumers register their own paths, use [`WatchPool::defer_registrations()`]
+//! and call [`RegistrationBatch::finish()`] before any consumer starts its baseline scan.
+//! Dropping the batch also installs pending watches for subscribers that are still alive.
 //!
 //! A change in effective coverage can cause [`Loss::PoolChanged`] even if a subscriber's own watch set
 //! did not change, and loss in the underlying watcher can affect every subscriber. Prefer standalone
@@ -154,7 +165,7 @@ mod shared;
 #[cfg(test)]
 mod tests;
 
-pub use shared::WatchPool;
+pub use shared::{RegistrationBatch, WatchPool};
 
 #[cfg(feature = "async")]
 pub mod asynchronous;
@@ -640,6 +651,10 @@ impl Watcher {
     /// before any native registration changes. Success requires a new baseline scan; it does not
     /// promise gap-free replacement. Failed registration leaves no partial set installed.
     /// Relative paths return a [validation error](Error::is_validation) without changing coverage.
+    ///
+    /// For a watcher created through [`RegistrationBatch::pool()`], success during collection
+    /// only confirms validation. The last submitted set replaces any earlier pending set for
+    /// this watcher. Finish or drop the batch before scanning.
     pub fn replace(&mut self, watches: impl IntoIterator<Item = Watch>) -> Result {
         if let Some(subscription) = self.subscription.as_mut() {
             return subscription.replace(watches);
@@ -678,11 +693,32 @@ impl Watcher {
             })
     }
 
+    // Only change whole, independent trees. A change of depth or a newly exposed descendant
+    // can transfer responsibility for a retained subscriber between different native watches.
+    fn independent_roots(old: &[Watch], new: &[Watch]) -> bool {
+        fn compatible(watches: &[Watch], other: &[Watch]) -> bool {
+            watches.iter().all(|watch| {
+                let path = &watch.path;
+                match other.binary_search_by(|w| w.path.cmp(path)) {
+                    Ok(i) => other[i].recursive == watch.recursive,
+                    Err(i) => {
+                        !other.get(i).is_some_and(|next| next.path.starts_with(path))
+                            && !path
+                                .ancestors()
+                                .skip(1)
+                                .any(|ancestor| other[..i].binary_search_by(|w| w.path.as_path().cmp(ancestor)).is_ok())
+                    }
+                }
+            })
+        }
+        !old.is_empty() && !new.is_empty() && compatible(old, new) && compatible(new, old)
+    }
+
     fn replace_paths(
         &mut self,
         paths: &std::collections::BTreeMap<PathBuf, bool>,
         needs_polling: impl Fn(&Path) -> bool,
-        _pooled: bool,
+        pooled: bool,
     ) -> Result {
         let backend_mode = self.options.backend;
         // Recursive roots subsume their children. Select polling for the whole root
@@ -700,8 +736,34 @@ impl Watcher {
             .collect();
         let (polled, desired): (Vec<_>, Vec<_>) =
             Self::reduced_watches(paths).partition(|watch| polling_roots.contains(watch.path.as_path()));
+        if pooled && matches!(self.backend, WatcherBackend::Directory(_)) && !lock(&self.state).needs_restart {
+            // The worker may publish while updating roots. Never wait with the queue locked.
+            if desired == self.desired
+                && polled != self.polled
+                && let Some(backend) = &mut self.poll_backend
+                && Self::independent_roots(&self.polled, &polled)
+            {
+                // PollWatcher already retains the snapshots of unchanged paths.
+                if backend.replace(&polled).is_ok() {
+                    self.polled = polled;
+                    return Ok(());
+                }
+                // A failed diff may have partially changed PollWatcher's registrations.
+                lock(&self.state).needs_restart = true;
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            if polled == self.polled
+                && desired != self.desired
+                && let WatcherBackend::Directory(Some(backend)) = &mut self.backend
+                && Self::independent_roots(&self.desired, &desired)
+                && backend.update_roots(&desired)
+            {
+                self.desired = desired;
+                return Ok(());
+            }
+        }
         #[cfg(windows)]
-        if _pooled && polled.is_empty() && desired != self.desired && self.try_update_native(desired.clone()) {
+        if pooled && polled.is_empty() && desired != self.desired && self.try_update_native(desired.clone()) {
             return Ok(());
         }
         let (reuse_backend, registration) = {
@@ -715,7 +777,7 @@ impl Watcher {
                     return Ok(());
                 }
                 #[cfg(target_os = "macos")]
-                if _pooled
+                if pooled
                     && let WatcherBackend::Directory(Some(backend)) = &self.backend
                     && backend.update_filter(&desired)
                 {
@@ -743,7 +805,7 @@ impl Watcher {
         }
         queue::wake(&self.state);
         if !self.desired.is_empty() || !self.polled.is_empty() {
-            let result = self.install(registration);
+            let result = self.install(registration, pooled);
             if let Err(error) = result {
                 {
                     let mut state = lock(&self.state);
@@ -765,7 +827,7 @@ impl Watcher {
         self.poll_backend = None;
     }
 
-    fn install(&mut self, registration: u64) -> Result {
+    fn install(&mut self, registration: u64, _pooled: bool) -> Result {
         let sender = || queue::Sender::new(self.state.clone(), registration);
         let native = match &mut self.backend {
             WatcherBackend::Directory(native) => native,
@@ -785,7 +847,15 @@ impl Watcher {
         }
         match native {
             Some(backend) => backend.replace(&self.desired)?,
-            None => *native = Some(backend::Backend::new(&self.desired, sender(), self.options)?),
+            None => {
+                *native = Some(backend::Backend::new(
+                    &self.desired,
+                    sender(),
+                    self.options,
+                    #[cfg(target_os = "macos")]
+                    _pooled,
+                )?);
+            }
         }
         Ok(())
     }

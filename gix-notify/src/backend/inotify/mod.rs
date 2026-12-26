@@ -25,6 +25,7 @@ type Reply<T> = SyncSender<std::result::Result<T, SynchronizeError>>;
 enum Command {
     Replace(Vec<Watch>, SyncSender<Result>),
     Update(Option<PathBuf>, Vec<Watch>, SyncSender<bool>),
+    Roots(Vec<Watch>, SyncSender<bool>),
     VerifyCoverage {
         generation: u64,
         deadline: Instant,
@@ -118,8 +119,16 @@ impl Backend {
     }
 
     fn update(&self, remove: Option<&Path>, additions: &[Watch]) -> bool {
+        self.change(|reply| Command::Update(remove.map(Path::to_owned), additions.to_vec(), reply))
+    }
+
+    pub(crate) fn update_roots(&self, watches: &[Watch]) -> bool {
+        self.change(|reply| Command::Roots(watches.to_vec(), reply))
+    }
+
+    fn change(&self, command: impl FnOnce(SyncSender<bool>) -> Command) -> bool {
         let (reply, receive) = mpsc::sync_channel(1);
-        let command = Command::Update(remove.map(Path::to_owned), additions.to_vec(), reply);
+        let command = command(reply);
         self.commands
             .as_ref()
             .is_some_and(|commands| commands.send(command).is_ok())
@@ -279,6 +288,12 @@ impl Stream {
                 }
                 Ok(Command::Update(remove, paths, reply)) => {
                     let _ = reply.send(self.update(remove.as_deref(), &paths));
+                }
+                Ok(Command::Roots(watches, reply)) => {
+                    let updated = self.canonical && !self.failed && self.update_roots(watches).is_ok();
+                    // A failed update can have installed partial coverage. Only Replace may resume delivery.
+                    self.failed |= !updated;
+                    let _ = reply.send(updated);
                 }
                 Ok(Command::VerifyCoverage {
                     generation,

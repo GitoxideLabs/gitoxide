@@ -116,6 +116,36 @@ fn new_pooled_subscribers_preserve_queued_events_and_cover_new_directories() -> 
 }
 
 #[test]
+fn adding_an_independent_root_cannot_hide_a_replaced_directory() -> gix_error::TestResult {
+    let fixture = tempfile::tempdir()?;
+    let parent = fixture.path().canonicalize()?;
+    let watch = |name: &str| Watch {
+        path: parent.join(name),
+        recursive: true,
+    };
+    std::fs::create_dir(parent.join("first"))?;
+    std::fs::create_dir(parent.join("second"))?;
+    let pool = WatchPool::new(Options {
+        backend: gix_notify::BackendMode::Native,
+        root_check_interval: None,
+        ..Options::default()
+    })?;
+    let mut first = pool.watcher();
+    first.replace([watch("first")])?;
+    let initial = first.drain(Budget::default());
+    std::fs::rename(parent.join("first"), parent.join("old"))?;
+    std::fs::create_dir(parent.join("first"))?;
+    let mut second = pool.watcher();
+    second.replace([watch("second")])?;
+    let batch = first.drain(Budget::default());
+    assert!(
+        batch.generation != initial.generation && batch.loss.is_some(),
+        "the retained watch referred to the old directory: {batch:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_new_subscriber_must_reconcile_pending_root_removals() -> gix_error::TestResult {
     let fixture = tempfile::tempdir()?;
     let root = fixture.path().canonicalize()?;

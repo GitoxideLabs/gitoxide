@@ -16,8 +16,10 @@
 //! [`Repository::monitor()`] creates a monitor for the repository. The monitor retains paths and
 //! watches, but not the repository itself.
 //!
-//! The first call to [`service()`](crate::notify::RepositoryMonitor::service) installs the watches.
-//! Subsequent calls collect pending events and update the set of watches as needed. The `opener`
+//! The first call to [`service()`](crate::notify::RepositoryMonitor::service) discovers the paths
+//! to watch and registers them. A [shared pool](crate::notify::Options::watch_pool) can defer
+//! installation until all monitors have submitted their paths. Subsequent calls collect pending
+//! events, verify coverage and update the set of watches as needed. The `opener`
 //! callback supplies a freshly opened repository when an update requires one.
 //! [`next_timeout()`](crate::notify::RepositoryMonitor::next_timeout) determines how long an event
 //! loop can wait before the next call to `service()`.
@@ -323,8 +325,17 @@ pub struct Options {
     /// Share physical watches with other repository monitors and raw event consumers.
     ///
     /// The pool's backend policy and queue limits apply to shared registrations across this monitor,
-    /// linked checkouts and submodules. When another subscriber changes physical coverage,
-    /// the next service pass requests a fresh baseline without starting a loss cooldown.
+    /// linked checkouts and submodules. Independent roots can change without invalidating
+    /// this monitor's baseline. If another subscriber disrupts coverage, the next service
+    /// pass requests a fresh baseline without starting a loss cooldown.
+    ///
+    /// To start several monitors together, use [`plumbing::WatchPool::defer_registrations()`]
+    /// and give each monitor a [`plumbing::RegistrationBatch::pool()`] handle. Call
+    /// [`RepositoryMonitor::service()`] once per monitor to discover and submit its watches.
+    /// Keep those outcomes, but call [`plumbing::RegistrationBatch::finish()`] before reading
+    /// the initial repository state. Changes before installation may not generate events.
+    /// Dropping the batch also installs watches for live monitors. Continue servicing the
+    /// monitors to verify discovery and handle any registration failures.
     pub watch_pool: Option<plumbing::WatchPool>,
     /// Publish repository metadata invalidations, including the index when worktree coverage is enabled.
     ///

@@ -325,6 +325,17 @@ pub mod watch {
         None,
     }
 
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+    pub enum Pool {
+        /// Use independent filesystem watchers.
+        None,
+        /// Share filesystem watches within each repository, including its linked checkouts.
+        #[default]
+        PerRepository,
+        /// Share one pool across all repositories, including discovered nested repositories.
+        Shared,
+    }
+
     #[derive(Debug, clap::Subcommand)]
     pub enum Subcommand {
         /// Log status, refs and layout changes across all worktrees until interrupted.
@@ -339,9 +350,9 @@ pub mod watch {
         /// Failed checkout refreshes retry at the interval set by `--retry-ms` until they succeed.
         /// Rapid changes can coalesce between observations. Press Ctrl-C to stop.
         Status {
-            /// Disable the shared filesystem watch pool.
-            #[clap(long)]
-            no_pool: bool,
+            /// How to pool filesystem watches.
+            #[clap(long, value_enum, default_value_t = Pool::default())]
+            pool: Pool,
             /// Additional repository roots or Git directories to watch alongside the selected repository.
             #[clap(value_name = "ADDITIONAL_REPOS")]
             additional_repos: Vec<PathBuf>,

@@ -2254,6 +2254,43 @@ mod all_worktrees {
     }
 
     #[test]
+    fn deferred_registration_verifies_changes_between_discovery_and_installation() -> TestResult {
+        use gix::notify::plumbing;
+
+        let fixture = gix_testtools::scripted_fixture_writable(FIXTURE)?;
+        let root = fixture.path().canonicalize()?;
+        let repo = gix::open_opts(root.join("main"), crate::restricted())?;
+        let nested = root.join("linked-b/ignored/deep");
+        std::fs::write(nested.join(".git"), "gitdir: ../../../bare.git\n")?;
+        let pool = plumbing::WatchPool::new(plumbing::Options {
+            backend: plumbing::BackendMode::Poll,
+            poll_interval: Duration::from_secs(60),
+            ..Default::default()
+        })?;
+        let batch = pool.defer_registrations();
+        let mut monitor = repo.monitor(Options {
+            watch_pool: Some(batch.pool()),
+            ..options(WorktreeCoverage::ExcludeIgnoredFiles)
+        })?;
+        let initial = service(&mut monitor, &repo);
+        assert!(initial.errors.is_empty(), "{:?}", initial.errors);
+        assert_eq!(initial.other_worktrees.len(), 2, "discovery precedes installation");
+        assert!(
+            !monitor.nested_repositories().any(|path| path == nested),
+            "initially ignored"
+        );
+        std::fs::write(root.join("linked-b/.gitignore"), "")?;
+        batch.finish()?;
+        let verified = service(&mut monitor, &repo);
+        assert!(verified.errors.is_empty(), "{:?}", verified.errors);
+        assert!(
+            monitor.nested_repositories().any(|path| path == nested),
+            "verification discovers the newly visible checkout without a filesystem event"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn pooled_worktrees_verify_the_initial_inventory_without_invalidating_the_baseline() -> TestResult {
         // Keep the native event stream isolated from concurrent writable copies of the fixture.
         let (fixture, ()) = gix_testtools::scripted_fixture_read_only_with_post(FIXTURE, 4, |_| Ok(()))?;

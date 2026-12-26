@@ -27,6 +27,7 @@ const MAX_READY_COMPLETIONS: usize = 1024;
 enum Change {
     Replace,
     Update,
+    Roots,
     Extend,
 }
 
@@ -76,7 +77,8 @@ impl Backend {
                         Ok(command) => {
                             let result = match command.change {
                                 Change::Replace => streams.replace(&command.watches).map(|()| true),
-                                Change::Update => Ok(streams.update(&command.watches, &sender)),
+                                Change::Update => Ok(streams.update(&command.watches, &sender, false)),
+                                Change::Roots => Ok(streams.update(&command.watches, &sender, true)),
                                 Change::Extend => Ok(streams.extend(&command.watches, &sender)),
                             };
                             let _ = command.reply.send(result);
@@ -113,6 +115,10 @@ impl Backend {
 
     pub(crate) fn replace(&mut self, watches: &[Watch]) -> Result {
         self.configure(watches, Change::Replace).map(|_| ())
+    }
+
+    pub(crate) fn update_roots(&self, watches: &[Watch]) -> bool {
+        self.configure(watches, Change::Roots).unwrap_or(false)
     }
 
     pub(crate) fn update_filter(&self, watches: &[Watch]) -> bool {
@@ -388,7 +394,7 @@ impl Streams {
         self.apply(added, removed, invalidated, sender)
     }
 
-    fn update(&mut self, watches: &[Watch], sender: &queue::Sender) -> bool {
+    fn update(&mut self, watches: &[Watch], sender: &queue::Sender, independent: bool) -> bool {
         if !self.canonical || self.directories.is_empty() {
             return false;
         }
@@ -401,11 +407,18 @@ impl Streams {
         for (path, directory) in &self.directories {
             let retained = requested.get(path.as_path());
             if retained == Some(&directory.recursive) {
+                if independent && directory.key.is_some_and(|key| self.reads[&key].check_root().is_err()) {
+                    return false;
+                }
                 // An absent watch relies on its parent, even if a subscriber releases
                 // the only explicit registration for that parent.
                 if directory.key.is_none() && !path.parent().is_some_and(|parent| requested.contains_key(parent)) {
                     return false;
                 }
+                continue;
+            }
+            if independent {
+                removed.push(path.clone());
                 continue;
             }
             // Only change nested registrations. A retained ancestor must still name
@@ -440,6 +453,10 @@ impl Streams {
                 .get(path)
                 .is_some_and(|dir| dir.recursive == watch.recursive)
             {
+                continue;
+            }
+            if independent {
+                added.push(watch);
                 continue;
             }
             let Some(parent) = path.ancestors().skip(1).find_map(|p| self.directories.get(p)) else {

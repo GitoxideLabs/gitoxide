@@ -1,3 +1,6 @@
+#[cfg(feature = "gitoxide-core-tools")]
+use std::path::Path;
+
 use clap::{CommandFactory, Parser};
 use gitoxide_core as core;
 use gix::{
@@ -16,10 +19,13 @@ pub fn main() -> Result<()> {
     gix::interrupt::init_handler_default(1)?;
     let verbose = !args.quiet;
     let config = args.config;
+    let repository = args.repository;
     #[cfg(feature = "gitoxide-core-tools")]
     let threads = args.threads;
     #[cfg(feature = "gitoxide-core-tools")]
-    let discover = |directory: &std::path::Path| {
+    let tool_repository = repository.as_deref().unwrap_or_else(|| Path::new("."));
+    #[cfg(feature = "gitoxide-core-tools")]
+    let discover = |directory: &Path| {
         gix::ThreadSafeRepository::discover_opts(directory, Default::default(), |options, _| config.apply(options))
             .map(Into::into)
     };
@@ -33,6 +39,7 @@ pub fn main() -> Result<()> {
             move |_progress, _out, _err| panic!("something went very wrong"),
         ),
         Subcommands::Init { directory } => gix::trace::coarse!("run").into_scope(|| {
+            let directory = directory.or(repository);
             if config.values.is_empty() {
                 return core::repository::init(directory).map(|_| ());
             }
@@ -51,7 +58,6 @@ pub fn main() -> Result<()> {
             crate::porcelain::options::ToolCommands::Query(crate::porcelain::options::tools::Query {
                 object_cache_size_mb,
                 find_copies_harder,
-                repo_dir,
                 cmd,
             }) => {
                 use gitoxide_core::query;
@@ -61,7 +67,7 @@ pub fn main() -> Result<()> {
                     crate::shared::STANDARD_RANGE,
                     move |mut progress, out, err| {
                         let engine = query::prepare_with_repository(
-                            discover(&repo_dir)?,
+                            discover(tool_repository)?,
                             &mut progress,
                             &mut *err,
                             query::Options {
@@ -88,7 +94,6 @@ pub fn main() -> Result<()> {
             }
             crate::porcelain::options::ToolCommands::EstimateHours(
                 crate::porcelain::options::tools::EstimateHours {
-                    working_dir,
                     rev_spec,
                     no_bots,
                     file_stats,
@@ -104,7 +109,7 @@ pub fn main() -> Result<()> {
                     crate::shared::STANDARD_RANGE,
                     move |progress, out, _err| {
                         hours::estimate_with_repository(
-                            discover(&working_dir)?,
+                            discover(tool_repository)?,
                             rev_spec.as_ref(),
                             progress,
                             hours::Context {
@@ -126,15 +131,7 @@ pub fn main() -> Result<()> {
                     "find",
                     verbose,
                     crate::shared::STANDARD_RANGE,
-                    move |progress, out, _err| {
-                        organize::discover(
-                            root.unwrap_or_else(|| [std::path::Component::CurDir].iter().collect()),
-                            out,
-                            progress,
-                            debug,
-                            threads,
-                        )
-                    },
+                    move |progress, out, _err| organize::discover(root, out, progress, debug, threads),
                 )
             }
             crate::porcelain::options::ToolCommands::Organize {
@@ -160,7 +157,7 @@ pub fn main() -> Result<()> {
                             } else {
                                 organize::Mode::Simulate
                             },
-                            repository_source.unwrap_or_else(|| [std::path::Component::CurDir].iter().collect()),
+                            repository_source,
                             destination_directory.unwrap_or_else(|| [std::path::Component::CurDir].iter().collect()),
                             progress,
                             threads,

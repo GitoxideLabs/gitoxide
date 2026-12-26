@@ -2910,10 +2910,11 @@ fn pooled_worktrees_recheck_ignores_changed_during_registration() -> TestResult 
         poll_interval: Duration::from_secs(60),
         ..Default::default()
     })?;
-    // The existing subscriber wakes synchronously when the physical union changes, after discovery.
+    // Adding the checkouts below a shallow parent forces a synchronous pool replacement
+    // after discovery. An independent root would keep its baseline and never wake here.
     let mut subscriber = pool.watcher();
     subscriber.replace([plumbing::Watch {
-        path: root.join("bare.git"),
+        path: root.clone(),
         recursive: false,
     }])?;
     assert_eq!(
