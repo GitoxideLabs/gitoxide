@@ -160,7 +160,6 @@ pub mod filter;
 pub mod freelist;
 #[cfg(feature = "fsmonitor-server")]
 mod fsmonitor;
-/// Repack and expire local objects.
 #[cfg(feature = "object-maintenance")]
 pub mod gc;
 mod graph;
@@ -187,12 +186,10 @@ mod object;
 /// Generate packs from repository objects.
 #[cfg(feature = "pack-generate")]
 pub mod pack;
-/// Reference packing.
 pub mod pack_refs;
 #[cfg(feature = "attributes")]
 mod pathspec;
 mod reference;
-/// Reflog expiration across worktrees.
 pub mod reflog;
 mod remote;
 #[cfg(feature = "worktree-mutation")]

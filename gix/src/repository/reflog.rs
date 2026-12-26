@@ -1,4 +1,4 @@
-//! Expire reflog entries according to age and commit reachability.
+//! Expire reflog entries across worktrees according to age and commit reachability.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
