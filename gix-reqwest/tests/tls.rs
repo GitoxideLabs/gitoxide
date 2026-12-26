@@ -4,17 +4,10 @@
     any(feature = "__rustls-aws-lc-rs", feature = "__native-tls")
 ))]
 
-#[cfg(feature = "__rustls")]
-mod support;
-
 use std::{convert::Infallible, io, sync::Arc, time::Duration};
 
-#[cfg(feature = "__rustls")]
-use gix_reqwest::Body;
-use gix_reqwest::{Certificate, Client, ClientBuilder};
+use gix_reqwest::{Body, Certificate, Client, ClientBuilder};
 use hyper_util::rt::TokioIo;
-#[cfg(feature = "__rustls")]
-use support::server;
 use tokio::net::TcpListener;
 use tokio_rustls::{rustls, TlsAcceptor};
 
@@ -85,46 +78,51 @@ async fn accepting_invalid_hostnames_still_checks_certificate_trust() {
     );
 }
 
-#[cfg(feature = "__rustls")]
+// Upstream has this test in `redirect.rs`, but ignores it because the server it uses lacks TLS.
 #[tokio::test]
-#[ignore = "Needs TLS support in the test server"]
 async fn test_redirect_https_only_enforced_gh1312() {
-    let server = server::http(move |_req| async move {
+    // `get_response` resolves this to its loopback address, even if the client wrongly follows it.
+    const INSECURE: &str = "http://localhost/insecure";
+    let client = Client::builder()
+        .tls_certs_only([test_ca()])
+        .https_only(true);
+    let err = get_response("localhost", client, || {
         http::Response::builder()
             .status(302)
-            .header("location", "http://insecure")
+            .header("location", INSECURE)
             .body(Body::default())
-            .unwrap()
-    });
-
-    let url = format!("https://{}/yikes", server.addr());
-
-    let res = gix_reqwest::Client::builder()
-        .tls_danger_accept_invalid_certs(true)
-        .tls_backend_rustls()
-        .https_only(true)
-        .build()
-        .expect("client builder")
-        .get(&url)
-        .send()
-        .await;
-
-    let err = res.unwrap_err();
-    assert!(err.is_redirect());
+            .expect("valid redirect response")
+    })
+    .await
+    .expect_err("an HTTPS-only client refuses a redirect to HTTP");
+    assert!(err.is_redirect(), "expected a redirect error, got {err:?}");
+    assert_eq!(
+        err.url().map(|url| url.as_str()),
+        Some(INSECURE),
+        "the error names the refused redirect target"
+    );
 }
 
 async fn get(host: &str, client: ClientBuilder) -> Result<String, gix_reqwest::Error> {
+    get_response(host, client, || http::Response::new(Body::from(RESPONSE))).await
+}
+
+/// Serve `response` once over loopback TLS, and request it from `host` using `client`.
+async fn get_response(
+    host: &str,
+    client: ClientBuilder,
+    response: fn() -> http::Response<Body>,
+) -> Result<String, gix_reqwest::Error> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind loopback TLS server");
     let addr = listener.local_addr().expect("bound loopback address");
     let timeout = Duration::from_secs(30);
-    let serve = async {
+    let serve = async move {
         let (tcp, _) = listener.accept().await?;
         let tls = tls_acceptor().accept(tcp).await.map_err(io::Error::other)?;
-        let service = hyper::service::service_fn(|_| async {
-            Ok::<_, Infallible>(http::Response::new(gix_reqwest::Body::from(RESPONSE)))
-        });
+        let service =
+            hyper::service::service_fn(|_| async move { Ok::<_, Infallible>(response()) });
         hyper::server::conn::http1::Builder::new()
             .keep_alive(false)
             .serve_connection(TokioIo::new(tls), service)
