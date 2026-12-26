@@ -11,7 +11,7 @@ use gix::{
 };
 
 mod status;
-pub use status::{StatusOptions, status};
+pub use status::{PoolMode, StatusOptions, status};
 
 /// Print repository invalidations until interrupted, reopening only when the monitor needs maintenance.
 /// The caller creates the detached monitor and controls repository discovery through `opener`.
