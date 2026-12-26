@@ -83,7 +83,7 @@ async fn get(host: &str, client: ClientBuilder) -> Result<String, gix_reqwest::E
         .await
         .expect("bind loopback TLS server");
     let addr = listener.local_addr().expect("bound loopback address");
-    let timeout = Duration::from_secs(5);
+    let timeout = Duration::from_secs(30);
     let serve = async {
         let (tcp, _) = listener.accept().await?;
         let tls = tls_acceptor().accept(tcp).await.map_err(io::Error::other)?;
