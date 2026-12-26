@@ -31,11 +31,18 @@ impl delegate::Navigate for Delegate<'_> {
             }
         };
         let repo = self.repo;
+        let objects = crate::revision::walk::Objects {
+            repo,
+            shallow: match kind {
+                Traversal::NthParent(_) => repo.shallow_commits()?,
+                Traversal::NthAncestor(_) => None,
+            },
+        };
 
         for obj in objs.iter() {
             match kind {
                 Traversal::NthParent(num) => match self.repo.find_object(*obj).and_then(Object::peel_to_commit) {
-                    Ok(commit) => match commit.parent_ids().nth(num.saturating_sub(1)) {
+                    Ok(commit) => match objects.parent_ids(&commit).nth(num.saturating_sub(1)) {
                         Some(id) => replacements.push((*obj, id.detach())),
                         None => errors.push((
                             *obj,
@@ -43,7 +50,7 @@ impl delegate::Navigate for Delegate<'_> {
                                 "Commit {oid} has {available} parents and parent number {desired} is out of range",
                                 oid = commit.id().shorten_or_id(),
                                 desired = num,
-                                available = commit.parent_ids().count(),
+                                available = objects.parent_ids(&commit).count(),
                             )
                             .raise_erased(),
                         )),

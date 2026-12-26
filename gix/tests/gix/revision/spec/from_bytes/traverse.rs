@@ -85,6 +85,34 @@ fn parent() {
 }
 
 #[test]
+fn shallow_commits_have_no_traversable_parents() -> TestResult {
+    for (name, boundary) in [("shallow", "HEAD"), ("shallow-with-objects", "merge^")] {
+        let repo = crate::util::named_subrepo_opts("make_revision_walk.sh", name, crate::util::restricted())?;
+        let id = repo.rev_parse_single(boundary)?;
+        assert_eq!(
+            repo.rev_parse_single(format!("{boundary}^0").as_str())?,
+            id,
+            "{boundary}^0 in {name} is the commit itself"
+        );
+        for suffix in ["^", "^1"] {
+            let spec = format!("{boundary}{suffix}");
+            let err = repo
+                .rev_parse_single(spec.as_str())
+                .expect_err("a shallow commit is a root");
+            assert_eq!(
+                err.probable_cause().to_string(),
+                format!(
+                    "Commit {} has 0 parents and parent number 1 is out of range",
+                    id.shorten_or_id()
+                ),
+                "{spec} in {name}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn tags_navigate_from_their_commit() -> TestResult {
     let repo = repo("complex_graph")?;
     for (spec, expected) in [
