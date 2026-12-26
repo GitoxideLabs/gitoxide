@@ -4,11 +4,14 @@
     any(feature = "__rustls-aws-lc-rs", feature = "__native-tls")
 ))]
 
-use std::{convert::Infallible, io, sync::Arc, time::Duration};
+use std::{convert::Infallible, future::Future, io, sync::Arc, time::Duration};
 
 use gix_reqwest::{Body, Certificate, Client, ClientBuilder};
 use hyper_util::rt::TokioIo;
-use tokio::net::TcpListener;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpListener,
+};
 use tokio_rustls::{rustls, TlsAcceptor};
 
 // Test-only identity for localhost, signed by a CA that clients must trust explicitly.
@@ -117,10 +120,31 @@ async fn get_response(
         .await
         .expect("bind loopback TLS server");
     let addr = listener.local_addr().expect("bound loopback address");
+    exchange(
+        &format!("https://{host}:{}", addr.port()),
+        client.resolve(host, addr),
+        async move { Ok(listener.accept().await?.0) },
+        response,
+    )
+    .await
+}
+
+/// Serve `response` once over TLS on the connection from `accept`, and request `url` using `client`.
+async fn exchange<S>(
+    url: &str,
+    client: ClientBuilder,
+    accept: impl Future<Output = io::Result<S>>,
+    response: fn() -> http::Response<Body>,
+) -> Result<String, gix_reqwest::Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let timeout = Duration::from_secs(30);
     let serve = async move {
-        let (tcp, _) = listener.accept().await?;
-        let tls = tls_acceptor().accept(tcp).await.map_err(io::Error::other)?;
+        let tls = tls_acceptor()
+            .accept(accept.await?)
+            .await
+            .map_err(io::Error::other)?;
         let service =
             hyper::service::service_fn(|_| async move { Ok::<_, Infallible>(response()) });
         hyper::server::conn::http1::Builder::new()
@@ -132,18 +156,17 @@ async fn get_response(
     let read = async {
         client
             .no_proxy()
-            .resolve(host, addr)
             .timeout(timeout)
             .build()
             .expect("build TLS client")
-            .get(format!("https://{host}:{}", addr.port()))
+            .get(url)
             .send()
             .await?
             .text()
             .await
     };
     let (text, served) = tokio::join!(read, tokio::time::timeout(timeout, serve));
-    let served = served.expect("the client reaches the loopback TLS server");
+    let served = served.expect("the client reaches the TLS server");
     if text.is_ok() {
         served.expect("the TLS server responds successfully");
     }
