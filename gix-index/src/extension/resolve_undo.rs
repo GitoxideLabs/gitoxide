@@ -1,3 +1,5 @@
+//! The resolve-undo extension for recording merge stages of resolved conflicts, allowing the conflicts to be restored.
+
 use std::io::{self, Write};
 
 use bstr::BString;
@@ -12,17 +14,19 @@ pub type Paths = Vec<ResolvePath>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvePath {
     /// relative to the root of the repository, or what would be stored in the index
-    name: BString,
+    pub name: BString,
 
     /// 0 = ancestor/common, 1 = ours, 2 = theirs
-    stages: [Option<Stage>; 3],
+    pub stages: [Option<Stage>; 3],
 }
 
 /// The file mode and object ID of a recorded merge stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stage {
-    mode: u32,
-    id: ObjectId,
+    /// The original Git entry mode, or type and permission bits.
+    pub mode: u32,
+    /// The object previously recorded at this stage.
+    pub id: ObjectId,
 }
 
 /// The signature of the resolve-undo extension.

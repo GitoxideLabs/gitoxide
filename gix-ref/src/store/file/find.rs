@@ -244,6 +244,14 @@ impl file::Store {
         let content_buf = match self.ref_contents(full_name) {
             Ok(content_buf) => content_buf,
             Err(err) if err.kind() == io::ErrorKind::NotADirectory => return Ok(None),
+            Err(err)
+                if cfg!(windows)
+                    && err.kind() == io::ErrorKind::InvalidInput
+                    && std::str::from_utf8(full_name.as_bstr()).is_err() =>
+            {
+                // The byte name can exist in packed-refs even when it cannot name a loose file.
+                None
+            }
             Err(err) => {
                 return Err(err.and_raise(read_reference_error(self.reference_path(full_name)?)));
             }
@@ -396,6 +404,9 @@ impl file::Store {
             .reference_path_with_base(name)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
         let ref_path = base.join(&relative_path);
+        if let Some(contents) = symbolic_link_ref_contents(&ref_path) {
+            return Ok(Some(contents));
+        }
         match std::fs::File::open(&ref_path) {
             Ok(mut file) => {
                 let mut buf = Vec::with_capacity(128);
@@ -422,6 +433,18 @@ impl file::Store {
             Err(err) => Err(err),
         }
     }
+}
+
+/// Normalized ref-name links encode symbolic refs; other links expose their file contents.
+pub(super) fn symbolic_link_ref_contents(path: &Path) -> Option<Vec<u8>> {
+    let target = std::fs::read_link(path).ok()?;
+    let target = gix_path::into_bstr(&target).ok()?;
+    if !target.starts_with(b"refs/") || gix_validate::reference::name(target.as_ref()).is_err() {
+        return None;
+    }
+    let mut contents = b"ref: ".to_vec();
+    contents.extend_from_slice(target.as_ref());
+    Some(contents)
 }
 
 #[cfg(windows)]

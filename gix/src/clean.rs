@@ -26,6 +26,7 @@ struct Options {
     repositories: bool,
     whole_ignored_directories: bool,
     pathspec_matches_result: bool,
+    protect_indexed_paths: bool,
 }
 
 /// Configure a worktree cleanup. By default, select only untracked files and symlinks in tracked directories.
@@ -126,6 +127,12 @@ impl<'repo> Platform<'repo> {
     #[cfg(feature = "worktree-mutation")]
     pub(crate) fn literal_paths(mut self) -> Self {
         self.literal_paths = true;
+        self
+    }
+
+    #[cfg(feature = "worktree-mutation")]
+    pub(crate) fn protect_indexed_paths(mut self) -> Self {
+        self.options.protect_indexed_paths = true;
         self
     }
 
@@ -294,6 +301,7 @@ impl Platform<'_> {
             repositories,
             whole_ignored_directories,
             pathspec_matches_result,
+            protect_indexed_paths,
         } = self.options;
         let patterns: Vec<_> = patterns.into_iter().collect();
         let directories = directories || !pathspec_matches_result && !patterns.is_empty();
@@ -304,6 +312,7 @@ impl Platform<'_> {
         let mut collect = Collect {
             inner: Default::default(),
             skip_untracked_directories: !directories && !has_pathspec_filter,
+            protect_indexed_paths,
             skipped_directories: Default::default(),
             should_interrupt: self.should_interrupt,
             result_pathspec: None,
@@ -440,7 +449,10 @@ fn skip_reason(entry: &Entry, status: Status, directories: bool, options: Option
     {
         return Some(Skip::Pathspec);
     }
-    if entry.rela_path.is_empty() || matches!(status, Status::Pruned | Status::Tracked) {
+    if entry.rela_path.is_empty()
+        || matches!(status, Status::Pruned | Status::Tracked)
+        || options.protect_indexed_paths && entry.index_kind.is_some()
+    {
         return Some(Skip::Pruned);
     }
     let Some(kind) = entry.disk_kind else {
@@ -519,6 +531,7 @@ fn remove(workdir: &Path, entry: &Entry) -> Result<()> {
 struct Collect<'a> {
     inner: walk::delegate::Collect,
     skip_untracked_directories: bool,
+    protect_indexed_paths: bool,
     skipped_directories: BTreeMap<BString, Status>,
     should_interrupt: &'a dyn Fn() -> bool,
     result_pathspec: Option<Pathspec<'a>>,
@@ -527,6 +540,9 @@ struct Collect<'a> {
 
 impl walk::Delegate for Collect<'_> {
     fn can_recurse(&mut self, entry: EntryRef<'_>, default: bool) -> bool {
+        if self.protect_indexed_paths && entry.index_kind.is_some_and(|kind| !kind.is_dir()) {
+            return false;
+        }
         // Without directory removal or a pathspec, Git cleans only in tracked directories and the worktree root.
         if default && self.skip_untracked_directories && !entry.rela_path.is_empty() && entry.status != Status::Tracked
         {

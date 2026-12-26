@@ -31,6 +31,8 @@ impl Default for Options {
             retain_inferred_worktree_when_bare: false,
             current_dir: None,
             reload_worktree: None,
+            #[cfg(all(unix, feature = "credentials"))]
+            credential_cache_daemon: None,
         }
     }
 }
@@ -64,6 +66,8 @@ impl Options {
             retain_inferred_worktree_when_bare: self.retain_inferred_worktree_when_bare,
             current_dir: self.current_dir.clone(),
             reload_worktree: self.reload_worktree.clone(),
+            #[cfg(all(unix, feature = "credentials"))]
+            credential_cache_daemon: self.credential_cache_daemon.clone(),
         }
     }
 
@@ -81,6 +85,16 @@ impl Options {
             ..self.clone_with_trust()
         }
         .without_repository_environment_overrides()
+    }
+
+    /// Reuse these options to open a subrepository at a known path.
+    ///
+    /// Permissions, explicit configuration overrides, and configuration-source paths are retained.
+    /// Repository-local environment overrides, such as `GIT_WORK_TREE`, `GIT_INDEX_FILE`, and
+    /// `GIT_NAMESPACE`, are ignored, and trust is determined from the new repository's ownership.
+    /// Path interpretation and inferred-worktree settings are reset for the new repository.
+    pub fn for_subrepository(&self) -> Self {
+        self.clone_without_trust()
     }
 }
 
@@ -108,6 +122,21 @@ impl Options {
         configure: impl Fn(RelatedRepository<'_>, Self) -> Result<ControlFlow<(), Self>> + Send + Sync + 'static,
     ) -> Self {
         self.configure_related_repository = Some(Arc::new(configure));
+        self
+    }
+
+    /// Use `command` to start native credential-cache daemons when a configured `cache` helper stores credentials.
+    ///
+    /// The executable must implement the daemon readiness protocol described by
+    /// [`gix_credentials::program::cache::DaemonCommand`]. No executable is inferred by default.
+    /// This choice applies to repository, remote and HTTP-proxy credential helpers, and is retained
+    /// when these options are reused to open linked worktrees or submodules.
+    #[cfg(all(unix, feature = "credentials"))]
+    pub fn credential_cache_daemon(
+        mut self,
+        command: impl Into<Option<gix_credentials::program::cache::DaemonCommand>>,
+    ) -> Self {
+        self.credential_cache_daemon = command.into().map(Box::new);
         self
     }
 
@@ -143,7 +172,7 @@ impl Options {
         self
     }
 
-    /// Set configuration values of the form `core.abbrev=5` or `remote.origin.url = foo` or `core.bool-implicit-true` for application
+    /// Set configuration values of the form `core.abbrev=5` or `remote.origin.url=foo` or `core.bool-implicit-true` for application
     /// as CLI overrides to the repository configuration, marked with [source CLI][gix_config::Source::Cli].
     /// These are equivalent to CLI overrides passed with `-c` in `git`, for example.
     pub fn cli_overrides(mut self, values: impl IntoIterator<Item = impl Into<BString>>) -> Self {
@@ -416,6 +445,8 @@ impl Options {
                 use_repository_local_environment: true,
                 current_dir: None,
                 reload_worktree: None,
+                #[cfg(all(unix, feature = "credentials"))]
+                credential_cache_daemon: None,
             },
             gix_sec::Trust::Reduced => Options {
                 object_store_slots: gix_odb::store::init::Slots::Limit(32), // limit resource usage
@@ -436,6 +467,8 @@ impl Options {
                 use_repository_local_environment: true,
                 current_dir: None,
                 reload_worktree: None,
+                #[cfg(all(unix, feature = "credentials"))]
+                credential_cache_daemon: None,
             },
         }
     }
