@@ -183,7 +183,7 @@ mod set {
 
         assert_eq!(
             config.to_string(),
-            "\n        [a]\n            a = \n            b = \" a\"\n            c=\"b\\t\"\n            d\"; comment\"\n            e =a\\n\\tc  d\\\\ \\\"x\\\"\n"
+            "\n        [a]\n            a = \n            b = \" a\"\n            c=\"b\\t\"\n            d = \"; comment\"\n            e =a\\n\\tc  d\\\\ \\\"x\\\"\n"
         );
         assert_eq!(
             config.section_mut("a", None)?.set("new-one", "value")?,
