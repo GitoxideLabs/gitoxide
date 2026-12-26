@@ -1097,14 +1097,28 @@ fn pooled_worktree_subscription_changes_refresh_status_without_recovery_backoff(
         }
         assert!(refresh(&mut status, &root)?.snapshot().is_clean());
     }
-    // A project sharing the pool can change coverage without updating our subscriptions.
-    // Edits across either transition need a fresh snapshot even without a file event.
     let mut other = pool.watcher();
-    let watch = plumbing::Watch {
+    let independent = plumbing::Watch {
         path: fixture.path().join("bare.git"),
         recursive: false,
     };
-    for (subscription, contents, clean) in [(Some(watch), "changed\n", false), (None, "tracked\n", true)] {
+    for subscription in [Some(independent), None] {
+        other.replace(subscription)?;
+        let out = project.service_with_status(Instant::now(), || open(&root), [&mut status]);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert_eq!(out.changes.worktree, None, "independent roots preserve coverage");
+        assert!(
+            !status.refresh_due(Instant::now()),
+            "the cached status is still current"
+        );
+    }
+    // A recursive ancestor takes over the checkout watches. Both transitions need a
+    // fresh snapshot even if no file event arrives across the registration gap.
+    let ancestor = plumbing::Watch {
+        path: fixture.path().to_owned(),
+        recursive: true,
+    };
+    for (subscription, contents, clean) in [(Some(ancestor), "changed\n", false), (None, "tracked\n", true)] {
         other.replace(subscription)?;
         std::fs::write(root.join("tracked/file"), contents)?;
         let out = project.service_with_status(Instant::now(), || open(&root), [&mut status]);

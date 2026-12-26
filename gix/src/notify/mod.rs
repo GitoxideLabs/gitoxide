@@ -325,8 +325,9 @@ pub struct Options {
     /// Share physical watches with other repository monitors and raw event consumers.
     ///
     /// The pool's backend policy and queue limits apply to shared registrations across this monitor,
-    /// linked checkouts and submodules. When another subscriber changes physical coverage,
-    /// the next service pass requests a fresh baseline without starting a loss cooldown.
+    /// linked checkouts and submodules. Independent roots can change without invalidating
+    /// this monitor's baseline. If another subscriber disrupts coverage, the next service
+    /// pass requests a fresh baseline without starting a loss cooldown.
     ///
     /// To start several monitors together, use [`plumbing::WatchPool::defer_registrations()`]
     /// and give each monitor a [`plumbing::RegistrationBatch::pool()`] handle. Call

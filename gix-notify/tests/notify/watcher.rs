@@ -108,6 +108,14 @@ fn shared_watches_route_events_without_replacing_overlapping_coverage() -> TestR
             "dropping the redundant subscription retains the shared coverage"
         );
 
+        let preserves_coverage =
+            backend == BackendMode::Poll || cfg!(any(target_os = "macos", target_os = "linux", windows));
+        let before_add = root.join(format!("{backend:?}-{recursive}-before-add"));
+        let before_drop = root.join(format!("{backend:?}-{recursive}-before-drop"));
+        // On kqueue a file creation can supersede the new subscriber's baseline with a rescan.
+        if preserves_coverage {
+            fs::write(&before_add, "in flight")?;
+        }
         let mut other = pool.watcher();
         other.replace([Watch {
             path: disjoint.path().canonicalize()?,
@@ -118,17 +126,27 @@ fn shared_watches_route_events_without_replacing_overlapping_coverage() -> TestR
             Some(Loss::WatchSetChanged),
             "a subscriber sees its own replacement even when it changes physical coverage"
         );
-        assert_eq!(
-            broad.drain(Budget::default()).loss,
-            Some(Loss::PoolChanged),
-            "adding a disjoint root invalidates the existing subscriber's baseline"
-        );
-        drop(other);
-        assert_eq!(
-            broad.drain(Budget::default()).loss,
-            Some(Loss::PoolChanged),
-            "dropping a disjoint root also invalidates the existing subscriber's baseline"
-        );
+        if preserves_coverage {
+            fs::write(&before_drop, "in flight")?;
+            drop(other);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut seen = Vec::new();
+            loop {
+                let batch = broad.drain(Budget::default());
+                assert_eq!(batch.loss, None, "unrelated roots preserve coverage");
+                assert_eq!(batch.generation, baseline.generation);
+                seen.extend(batch.events.into_iter().flat_map(|event| event.paths));
+                if seen.contains(&before_add) && seen.contains(&before_drop) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "missing in-flight changes: {seen:?}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        } else {
+            assert_eq!(broad.drain(Budget::default()).loss, Some(Loss::PoolChanged));
+            drop(other);
+            assert_eq!(broad.drain(Budget::default()).loss, Some(Loss::PoolChanged));
+        }
     }
     Ok(())
 }
@@ -155,16 +173,14 @@ fn batched_subscriptions_install_one_union_and_keep_independent_baselines() -> T
     assert!(pool.watchers([[watch("one")], [watch("missing")]]).is_err());
     assert!(!existing.is_ready(), "invalid input leaves the pool unchanged");
     let mut watchers = pool.watchers([[watch("one")], [watch("two")]])?;
-    // Leave the original subscriber's coverage change queued while another root changes.
+    // Leave the second subscriber's initial baseline queued while another root changes.
     let (send, recv) = mpsc::channel();
-    existing.set_waker(move || {
+    watchers[1].set_waker(move || {
         let _ = send.send(());
     });
     recv.recv_timeout(Duration::from_secs(5))?;
     assert_eq!(watchers.len(), 2);
-    for watcher in &mut watchers {
-        assert_eq!(watcher.drain(Budget::default()).loss, Some(Loss::WatchSetChanged));
-    }
+    assert_eq!(watchers[0].drain(Budget::default()).loss, Some(Loss::WatchSetChanged));
     let file = root.join("one/file");
     fs::write(&file, "change")?;
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -179,14 +195,16 @@ fn batched_subscriptions_install_one_union_and_keep_independent_baselines() -> T
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(!watchers[1].is_ready(), "the second subscription is independent");
+    let second = watchers[1].drain(Budget::default());
+    assert_eq!(second.loss, Some(Loss::WatchSetChanged));
+    assert!(second.events.is_empty(), "the second subscription is independent");
     assert!(
         recv.try_recv().is_err(),
         "an unrelated edit must not wake a pending subscriber again"
     );
     let batch = existing.drain(Budget::default());
-    assert_eq!(batch.loss, Some(Loss::PoolChanged));
-    assert_eq!(batch.generation, baseline.generation + 1, "one physical change");
+    assert_eq!(batch.loss, None);
+    assert_eq!(batch.generation, baseline.generation);
     let removals = pool.defer_removals();
     drop(watchers.pop());
     {
@@ -196,8 +214,8 @@ fn batched_subscriptions_install_one_union_and_keep_independent_baselines() -> T
     assert!(!existing.is_ready(), "the outer batch still retains physical coverage");
     drop(removals);
     let removed = existing.drain(Budget::default());
-    assert_eq!(removed.loss, Some(Loss::PoolChanged));
-    assert_eq!(removed.generation, batch.generation + 1, "one physical removal");
+    assert_eq!(removed.loss, None);
+    assert_eq!(removed.generation, batch.generation);
     Ok(())
 }
 
@@ -245,11 +263,10 @@ fn deferred_registrations_cover_only_live_subscriptions_in_one_update() -> TestR
     );
     batch.finish()?;
     let changed = existing.drain(Budget::default());
-    assert_eq!(changed.loss, Some(Loss::PoolChanged));
+    assert_eq!(changed.loss, None);
     assert_eq!(
-        changed.generation,
-        baseline.generation + 1,
-        "only one physical directory update"
+        changed.generation, baseline.generation,
+        "existing coverage is continuous"
     );
     for watcher in [&mut first, &mut others[0], &mut files] {
         assert_eq!(watcher.drain(Budget::default()).loss, Some(Loss::WatchSetChanged));
@@ -337,11 +354,10 @@ fn dropping_a_registration_batch_installs_live_watches_and_wakes_subscribers() -
     drop(batch);
     recv.recv_timeout(Duration::from_secs(5))?;
     let changed = existing.drain(Budget::default());
-    assert_eq!(changed.loss, Some(Loss::PoolChanged));
+    assert_eq!(changed.loss, None);
     assert_eq!(
-        changed.generation,
-        baseline.generation + 1,
-        "one physical update on drop"
+        changed.generation, baseline.generation,
+        "existing coverage is continuous"
     );
     for subscriber in [&mut watcher, &mut files] {
         let installed = subscriber.drain(Budget::default());

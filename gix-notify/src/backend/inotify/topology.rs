@@ -30,6 +30,30 @@ impl Watcher {
 }
 
 impl Stream {
+    pub(super) fn update_roots(&mut self, watches: Vec<Watch>) -> Result {
+        let roots: BTreeMap<_, _> = watches.into_iter().map(|w| (w.path, w.recursive)).collect();
+        let mounts = mounts::snapshot(&roots)?;
+        self.verify_mounts()?;
+        for (path, &recursive) in &roots {
+            if !self.roots.contains_key(path) {
+                if !path.canonicalize().is_ok_and(|physical| physical == *path) {
+                    return Err(conflict("expected canonical inotify roots").raise());
+                }
+                self.add_tree(path, recursive)?;
+            }
+        }
+        // Only independent trees change. Retained descriptors keep their queued events.
+        let previous = std::mem::replace(&mut self.roots, roots);
+        for path in previous.keys() {
+            if !self.roots.contains_key(path) {
+                self.retire_below(path)?;
+            }
+        }
+        self.logical.clone_from(&self.roots);
+        self.mounts = mounts;
+        self.verify()
+    }
+
     fn retire(&mut self, path: &Path) -> Result {
         let descriptor = self.paths.remove(path).expect("retiring an installed watch");
         self.directories.remove(&descriptor);
