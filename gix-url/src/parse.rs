@@ -303,11 +303,14 @@ pub(crate) fn file_url(input: &BStr, protocol_colon: usize) -> Result<crate::Url
 
     // default behavior on Unix platforms and if no Windows special case was triggered
     let path = windows_special_path.unwrap_or(&input_after_protocol[first_slash..]);
+    // Unlike local paths, Git decodes the path of `file://` URLs. It may be any byte sequence once decoded.
+    let decoded_path: Vec<u8> = crate::simple_url::percent_decode_bytes(path.as_bytes(), false).collect();
 
     Ok(crate::Url {
         serialize_alternative_form: false,
         host: host.map(Into::into),
-        ..local(path.into())?
+        path_with_percent_escapes: path.contains('%').then(|| path.into()),
+        ..local(decoded_path.as_bstr())?
     })
 }
 
