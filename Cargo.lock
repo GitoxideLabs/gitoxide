@@ -2106,6 +2106,7 @@ dependencies = [
  "gix-packetline",
  "gix-parallel",
  "gix-path",
+ "gix-sec",
  "gix-testtools",
  "gix-trace",
  "gix-utils",
@@ -2493,6 +2494,7 @@ name = "gix-parallel"
 version = "0.50.2"
 dependencies = [
  "crossbeam-channel",
+ "crossbeam-deque",
  "document-features",
  "gix-testtools",
  "gix-trace",
@@ -2794,6 +2796,7 @@ dependencies = [
  "insta",
  "portable-atomic",
  "pretty_assertions",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -12,6 +12,49 @@ use pretty_assertions::assert_eq;
 
 use crate::fixture_path;
 
+#[cfg(target_os = "macos")]
+#[test]
+fn dirwalk_can_reuse_the_tracked_parent_stat() -> gix_error::TestResult {
+    with_sorted_fixture(
+        "status_many.sh",
+        "changed-and-untracked",
+        &[],
+        None,
+        Some(Default::default()),
+        Fixture::ReadOnly,
+        |index, worktree, objects, context, mut options| -> gix_error::TestResult {
+            let expected =
+                gix_index::entry::Stat::from_fs(&gix_index::fs::Metadata::from_path_no_follow(&worktree.join("dir"))?)?;
+            options.fscache = true;
+            let mut called = false;
+            index_as_worktree_with_renames::index_as_worktree_with_dirwalk_preparation(
+                index,
+                worktree,
+                &mut Recorder::default(),
+                FastEq,
+                crate::index_as_worktree::SubmoduleStatusMock { dirty: false },
+                objects,
+                &mut gix_utils::progress::Discard,
+                context,
+                || false,
+                options,
+                Some(&mut |stats| {
+                    called = true;
+                    assert_eq!(
+                        stats.get("dir".into()),
+                        Some(expected),
+                        "retain Git's inode change time"
+                    );
+                    assert_eq!(stats.get("".into()), None, "the root was never checked");
+                    Ok(None)
+                }),
+            )?;
+            assert!(called, "the tracked scan supplies stats before walking");
+            Ok(())
+        },
+    )
+}
+
 #[test]
 fn gitlink_type_changes_are_not_also_untracked() -> gix_testtools::TestResult {
     for (name, worktree_mode) in [
@@ -229,6 +272,7 @@ fn changed_and_untracked() {
         gix_dir::walk::Outcome {
             read_dir_calls: 3,
             read_dir_errors: 0,
+            cached_dir_listings: 0,
             returned_entries: 2,
             seen_entries: 8,
         }
@@ -510,7 +554,7 @@ fn comparison_errors_are_local_unless_cancelled() -> gix_testtools::TestResult {
             |index, worktree, objects, context, mut options| {
                 let interrupt = AtomicBool::new(false);
                 // Panic in the status worker itself rather than in one of its chunk workers.
-                options.tracked_file_modifications.thread_limit = Some(1);
+                options.tracked_file_modifications.thread_pool = None;
                 index_as_worktree_with_renames(
                     index,
                     worktree,
@@ -644,7 +688,7 @@ fn entry_errors_reach_the_visitor_with_or_without_rewrites() -> gix_error::TestR
                     if !mode_zero_blocks_reads(worktree)? {
                         return Ok(());
                     }
-                    options.tracked_file_modifications.thread_limit = Some(1);
+                    options.tracked_file_modifications.thread_pool = None;
                     options.sorting = sorting;
 
                     let mut visitor = EntryErrorRecorder {
@@ -948,7 +992,11 @@ fn fixture_filtered_detailed(
                     Context {
                         pathspec: context.pathspec.clone(),
                         resource_cache: context.resource_cache.clone(),
-                        dirwalk: DirwalkContext { ..context.dirwalk },
+                        fsmonitor: context.fsmonitor,
+                        dirwalk: DirwalkContext {
+                            observer: None,
+                            ..context.dirwalk
+                        },
                     },
                     || false,
                     Options {
@@ -1167,22 +1215,27 @@ fn with_sorted_fixture<T>(
     let context = Context {
         pathspec: search,
         resource_cache,
+        fsmonitor: None,
         dirwalk: DirwalkContext {
             git_dir_realpath: &git_dir_real,
             current_dir: &cwd,
             ignore_case_index_lookup: None,
+            cached_listing: None,
+            observer: None,
         },
     };
     let options = Options {
         tracked_file_modifications: gix_status::index_as_worktree::Options {
             fs: capabilities,
             stat: crate::index_as_worktree::TEST_OPTIONS,
+            thread_pool: Some(gix_parallel::ThreadPool::new(2, None).expect("start tracked and directory workers")),
             ..Default::default()
         },
         fscache: false,
         dirwalk,
         sorting: Some(Sorting::ByPathCaseSensitive),
         rewrites,
+        rewrites_tracked_only: false,
     };
 
     run(

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use bstr::{BStr, BString};
 use gix_error::Result;
@@ -42,6 +42,14 @@ pub mod delegate {
 
         fn can_recurse(&mut self, _entry: EntryRef<'_>, default: bool) -> bool {
             default
+        }
+
+        fn can_omit_ignored_directories(&self) -> bool {
+            true
+        }
+
+        fn can_omit_tracked_directories(&self) -> bool {
+            true
         }
 
         fn emit(&mut self, entry: EntryRef<'_>, dir_status: Option<entry::Status>) -> Action {
@@ -129,6 +137,25 @@ pub trait Delegate {
     /// `collapsed_directory_status` is that directory's status. Otherwise it is `None`.
     fn emit(&mut self, entry: EntryRef<'_>, collapsed_directory_status: Option<entry::Status>) -> Action;
 
+    /// Return `true` to allow partial [`CachedListing`] data to omit ignored or pruned directories.
+    ///
+    /// Their [`can_recurse`](Self::can_recurse) callbacks may be skipped. Only opt in when these
+    /// directories would neither be traversed nor observed by this delegate. Complete listings do
+    /// not require this permission, and incompatible walk options still disable partial listings.
+    fn can_omit_ignored_directories(&self) -> bool {
+        false
+    }
+
+    /// Permit skipping callbacks for tracked-only subtrees when tracked entries are hidden.
+    fn can_omit_tracked_directories(&self) -> bool {
+        false
+    }
+
+    /// Observe a directory before reading its entries from the filesystem, including
+    /// a [prefetched listing](DirectoryCache::filesystem_directory). Reused
+    /// [listings](DirectoryCache::directory) and abbreviated content checks skip this method.
+    fn will_read_directory(&mut self, _entry: EntryRef<'_>) {}
+
     /// Return whether to descend into a physical directory. `default` is the walker's decision
     /// based on the entry and walk options. `entry` carries its actual pathspec match.
     ///
@@ -136,7 +163,9 @@ pub trait Delegate {
     /// ancestor collapse. This also applies to ancestors of the traversal root.
     /// For other walks, a delegate can also request descent within the ignored-directory policy.
     /// A directory skipped in the main walk remains eligible for emission. Content checks only
-    /// call this at the directory being checked.
+    /// call this at the directory being checked. Partial listings can omit callbacks where
+    /// [`can_omit_ignored_directories`](Self::can_omit_ignored_directories) or
+    /// [`can_omit_tracked_directories`](Self::can_omit_tracked_directories) permits it.
     fn can_recurse(&mut self, entry: EntryRef<'_>, default: bool) -> bool;
 }
 
@@ -326,6 +355,9 @@ pub struct Options<'a> {
     pub emit_tracked: bool,
     /// Controls the way untracked files are emitted. By default, this is happening immediately and without any simplification.
     pub emit_untracked: EmissionMode,
+    /// Permit cached untracked files and symlinks to be emitted with an unknown exact
+    /// [disk kind](crate::EntryRef::disk_kind). Deletion and symlink-sensitive walks still obtain their types.
+    pub allow_untyped_untracked: bool,
     /// If `true`, also emit directories marked [`EmptyDirectory`](entry::Property::EmptyDirectory).
     /// In non-deletion walks, this includes collapsed untracked directories whose only untracked
     /// contents are empty directories. Those trees can also contain ignored files or directories.
@@ -358,6 +390,113 @@ pub struct Options<'a> {
     /// emitted as opaque or collapsed deletion candidates.
     /// Use resolved slash-separated paths without a trailing slash, with the composition set by [`Self::precompose_unicode`].
     pub protected_paths: Option<&'a BTreeSet<BString>>,
+}
+
+/// Provide directory listings on demand. The walk uses the filesystem on a miss.
+///
+/// Implementations must uphold the validity and name requirements of [`CachedListing`].
+pub trait DirectoryCache {
+    /// Return the immediate entries of a worktree-relative directory, or `None` to read it from disk.
+    /// `path` uses repository spelling and is empty for the root. `disk_path` uses the
+    /// spelling of the directory being visited. Borrow entries or validate them on demand.
+    fn directory(&self, path: &BStr, disk_path: &std::path::Path) -> Option<std::borrow::Cow<'_, CachedDirectory>>;
+
+    /// Supply a complete filesystem read from this traversal when [Self::directory()] couldn't be used.
+    /// Called after [Delegate::will_read_directory()] for ordinary reads so observers can record
+    /// the same information as for a live read. Include every name in its on-disk spelling
+    /// with its exact file type, including ignored and tracked entries. Return `None`
+    /// on errors or if the directory has changed since enumeration. Deletion walks bypass this method.
+    fn filesystem_directory(&self, _path: &BStr, _disk_path: &std::path::Path) -> Option<&CachedDirectory> {
+        None
+    }
+
+    /// Whether all listings include ignored and pruned entries. See [`CachedListing::includes_ignored`].
+    fn includes_ignored(&self) -> bool {
+        false
+    }
+}
+
+impl DirectoryCache for CachedListing {
+    fn directory(&self, path: &BStr, _disk_path: &std::path::Path) -> Option<std::borrow::Cow<'_, CachedDirectory>> {
+        self.directories.get(path).map(std::borrow::Cow::Borrowed)
+    }
+
+    fn includes_ignored(&self) -> bool {
+        self.includes_ignored
+    }
+}
+
+/// Directory listings whose names and known file types are unchanged.
+///
+/// Include every immediate tracked and untracked entry, except those covered by
+/// [`CachedDirectory::omitted_tracked`]. Names must be single
+/// path components and use the Unicode composition selected by [`Options::precompose_unicode`].
+/// The caller is responsible for invalidating listings after filesystem, index, or ignore-rule changes,
+/// including configuration changes that alter which ignored entries may be omitted.
+#[derive(Debug, Default, Clone)]
+pub struct CachedListing {
+    /// Maps worktree-relative directory paths (empty for the root, `/` separated) to their entries.
+    pub directories: HashMap<BString, CachedDirectory>,
+    /// Whether the listings also include ignored and otherwise pruned entries, making them complete.
+    ///
+    /// If `false`, ignored and pruned entries may be omitted. Such listings require the delegate's
+    /// [`can_omit_ignored_directories`](Delegate::can_omit_ignored_directories) permission and are only used with an
+    /// excludes stack, without pathspecs, and with options that cannot expose or depend on omissions:
+    /// no ignored, pruned, empty-directory, or collapsed-child output, and no deletion mode.
+    /// Empty partial listings without known tracked contents are read from disk so omitted names cannot make a repository appear empty.
+    /// When collapsing untracked directories, partial listings containing subdirectories are also read
+    /// from disk, unless the worktree root or a tracked file prevents collapsing. This preserves the distinction
+    /// between empty descendants and descendants accompanied by omitted ignored files.
+    pub includes_ignored: bool,
+}
+
+/// The reusable entries of one directory.
+#[derive(Debug, Default, Clone)]
+pub struct CachedDirectory {
+    /// Immediate entries the walk must classify.
+    pub entries: Vec<(BString, CachedEntryKind)>,
+    /// At least one tracked file is known to exist beneath this directory, preventing collapse.
+    /// A partial listing may then omit tracked files and entire tracked-only subtrees.
+    /// Only set this when their existence and the absence of reportable entries have been verified.
+    /// Walks that need tracked entries or directory callbacks read these directories from disk.
+    pub omitted_tracked: bool,
+}
+
+impl From<Vec<(BString, entry::Kind)>> for CachedDirectory {
+    fn from(entries: Vec<(BString, entry::Kind)>) -> Self {
+        Self {
+            entries: entries.into_iter().map(|(name, kind)| (name, kind.into())).collect(),
+            omitted_tracked: false,
+        }
+    }
+}
+
+/// Type information available for a cached directory entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CachedEntryKind {
+    /// The exact type is known.
+    Known(entry::Kind),
+    /// An untracked regular file or symlink, including a symlink pointing to a directory.
+    FileOrSymlink,
+}
+
+impl From<entry::Kind> for CachedEntryKind {
+    fn from(kind: entry::Kind) -> Self {
+        Self::Known(kind)
+    }
+}
+
+impl CachedEntryKind {
+    fn is_dir(self) -> bool {
+        matches!(self, Self::Known(kind) if kind.is_dir())
+    }
+
+    fn known(self) -> Option<entry::Kind> {
+        match self {
+            Self::Known(kind) => Some(kind),
+            Self::FileOrSymlink => None,
+        }
+    }
 }
 
 /// All information that is required to perform a dirwalk, and classify paths properly.
@@ -420,17 +559,21 @@ pub struct Context<'a> {
     ///
     /// If the `traversal_root` is not in the `worktree_root` passed to [walk()](crate::walk()).
     pub explicit_traversal_root: Option<&'a std::path::Path>,
+    /// Directory listings known to be unchanged, used instead of reading those directories.
+    pub cached_listing: Option<&'a dyn DirectoryCache>,
 }
 
 /// Additional information collected as outcome of [`walk()`](function::walk()).
 #[derive(Default, Debug, Clone, Ord, PartialOrd, Eq, PartialEq)]
 pub struct Outcome {
-    /// The amount of calls to read the directory contents.
+    /// Filesystem directory reads consumed by this walk, including prefetched reads.
     pub read_dir_calls: u32,
     /// The number of directory-read or entry failures skipped by [`Delegate::visit_error`].
     /// A nonzero value means the listing is incomplete; path and error details are available through tracing.
     /// Always zero for successful deletion walks.
     pub read_dir_errors: u32,
+    /// The number of directories read from [`CachedListing`] instead of the filesystem.
+    pub cached_dir_listings: u32,
     /// The amount of returned entries provided to the callback. This number can be lower than `seen_entries`.
     pub returned_entries: usize,
     /// The amount of entries, prior to pathspecs filtering them out or otherwise excluding them.

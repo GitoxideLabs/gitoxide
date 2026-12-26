@@ -26,13 +26,7 @@ fn open(root: &Path) -> Result<Repository> {
 fn monitor(root: &Path) -> TestResult<(RepositoryMonitor, WorktreeStatusHandle)> {
     let repo = open(root)?;
     let project = repo.monitor(Default::default())?;
-    let status = project.worktree_status(
-        &repo,
-        Options {
-            thread_limit: Some(1),
-            ..Default::default()
-        },
-    )?;
+    let status = project.worktree_status(&repo, Default::default())?;
     Ok((project, status))
 }
 
@@ -245,7 +239,7 @@ fn captured_head_tree_is_stable_after_reference_moves() -> TestResult {
         "the captured commit determines the comparison tree"
     );
     let items = repo
-        .status(gix_utils::progress::Discard)?
+        .status(gix_utils::progress::Discard, None)?
         .head_tree(pinned_tree_id)
         .collect_internal(Vec::new(), true, false, &|| false, None, Default::default())?;
     assert!(
@@ -263,7 +257,7 @@ fn captured_head_tree_is_stable_after_reference_moves() -> TestResult {
     git(root, &["symbolic-ref", "HEAD", "refs/heads/main"])?;
     let repo = open(root)?;
     let items = repo
-        .status(gix_utils::progress::Discard)?
+        .status(gix_utils::progress::Discard, None)?
         .head_tree(unborn.tree_id(&repo)?)
         .collect_internal(Vec::new(), true, false, &|| false, None, Default::default())?;
     assert!(

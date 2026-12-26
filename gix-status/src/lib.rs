@@ -53,6 +53,7 @@ pub struct SymlinkCheck {
     /// Supports querying additional information, like the stack root.
     pub inner: gix_fs::Stack,
     junctions: gix_fs::symlink::Junctions,
+    directory_stats: Option<Vec<(bstr::BString, gix_index::entry::Stat)>>,
 }
 
 mod stack;
@@ -104,3 +105,15 @@ impl std::fmt::Display for EntryError {
 }
 
 impl std::error::Error for EntryError {}
+
+/// Live metadata observed for leading worktree directories during one status scan.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct DirectoryStats(std::collections::HashMap<bstr::BString, Option<gix_index::entry::Stat>>);
+
+impl DirectoryStats {
+    /// Return the stat for an exact worktree-relative path if all observations agreed.
+    pub fn get(&self, path: &bstr::BStr) -> Option<gix_index::entry::Stat> {
+        self.0.get(path).copied().flatten()
+    }
+}

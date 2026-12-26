@@ -2,12 +2,15 @@ use std::{cmp::Ordering, ops::Range};
 
 use bstr::{BStr, ByteSlice, ByteVec};
 use filetime::FileTime;
+use hashbrown::HashTable;
 
 use crate::{
-    AccelerateLookup, Entry, PathStorage, PathStorageRef, State, Version, entry,
+    AccelerateLookup, DirectoryLookup, Entry, PathStorage, PathStorageRef, State, Version, entry,
     entry::{Stage, StageRaw},
     extension,
 };
+
+mod carry_over;
 
 // TODO: integrate this somehow, somewhere, depending on later usage.
 #[expect(dead_code, reason = "to be used for when we handle checkouts/resets better")]
@@ -65,6 +68,9 @@ impl State {
         &'state mut self,
         backing: &'backing PathStorageRef,
     ) -> impl Iterator<Item = (&'state mut Entry, &'backing BStr)> {
+        self.tree = None;
+        self.fs_monitor = None;
+        self.untracked = None;
         self.entries.iter_mut().map(move |e| {
             let path = backing[e.path.clone()].as_bstr();
             (e, path)
@@ -142,56 +148,79 @@ impl State {
 
     /// Return a data structure to help with case-insensitive lookups.
     ///
-    /// It's required perform any case-insensitive lookup.
-    /// TODO: needs multi-threaded insertion, raw-table to have multiple locks depending on bucket.
+    /// The directory table also indexes root entries. Lookups inside directories build the full
+    /// entry table on first use.
     pub fn prepare_icase_backing(&self) -> AccelerateLookup<'_> {
-        let _span = gix_trace::detail!("prepare_icase_backing", entries = self.entries.len());
-        let mut out = AccelerateLookup::with_capacity(self.entries.len());
-        for entry in &self.entries {
-            let entry_path = entry.path(self);
-            let hash = AccelerateLookup::icase_hash(entry_path);
-            out.icase_entries
-                .insert_unique(hash, entry, |e| AccelerateLookup::icase_hash(e.path(self)));
+        AccelerateLookup {
+            index: self,
+            icase_entries: Default::default(),
+            icase_dirs: Default::default(),
+        }
+    }
+
+    fn prepare_icase_entries(&self, positions: impl ExactSizeIterator<Item = usize>) -> HashTable<usize> {
+        let hash_path = |position: usize| AccelerateLookup::icase_hash(self.entries[position].path(self));
+        let mut out = HashTable::with_capacity(positions.len());
+        for position in positions {
+            out.insert_unique(hash_path(position), position, |&position| hash_path(position));
+        }
+        out
+    }
+
+    fn prepare_icase_directories(&self) -> DirectoryLookup {
+        let _span = gix_trace::detail!("prepare_icase_directories", entries = self.entries.len());
+        let typical_entries_per_directory = 20; // WebKit has about 400k entries and 20k directories.
+        let mut dirs = HashTable::<crate::DirEntry>::with_capacity(self.entries.len() / typical_entries_per_directory);
+        let mut root_entries = Vec::new();
+        let mut previous_parent = None;
+        for (position, entry) in self.entries.iter().enumerate() {
+            let path = entry.path(self);
             if entry_is_dir(entry) {
-                out.icase_dirs.insert_unique(
-                    hash,
+                dirs.insert_unique(
+                    AccelerateLookup::icase_hash(path),
                     crate::DirEntry {
-                        entry,
+                        entry: position,
                         dir_end: entry.path.end,
                     },
                     |dir| AccelerateLookup::icase_hash(dir.path(self)),
                 );
             }
 
-            let mut last_pos = entry_path.len();
-            while let Some(slash_idx) = entry_path[..last_pos].rfind_byte(b'/') {
-                let dir = entry_path[..slash_idx].as_bstr();
-                last_pos = slash_idx;
-                let dir_range = entry.path.start..(entry.path.start + dir.len());
+            let Some(mut end) = path.rfind_byte(b'/') else {
+                root_entries.push(position);
+                continue;
+            };
+            let parent = path[..end].as_bstr();
+            if previous_parent == Some(parent) {
+                continue;
+            }
+            previous_parent = Some(parent);
 
+            loop {
+                let dir = path[..end].as_bstr();
                 let hash = AccelerateLookup::icase_hash(dir);
-                if out
-                    .icase_dirs
-                    .find(hash, |dir| {
-                        dir.path(self) == self.path_backing[dir_range.clone()].as_bstr()
-                    })
-                    .is_none()
-                {
-                    out.icase_dirs.insert_unique(
-                        hash,
-                        crate::DirEntry {
-                            entry,
-                            dir_end: dir_range.end,
-                        },
-                        |dir| AccelerateLookup::icase_hash(dir.path(self)),
-                    );
-                } else {
+                if dirs.find(hash, |candidate| candidate.path(self) == dir).is_some() {
                     break;
                 }
+                dirs.insert_unique(
+                    hash,
+                    crate::DirEntry {
+                        entry: position,
+                        dir_end: entry.path.start + end,
+                    },
+                    |dir| AccelerateLookup::icase_hash(dir.path(self)),
+                );
+                let Some(parent_end) = dir.rfind_byte(b'/') else {
+                    break;
+                };
+                end = parent_end;
             }
         }
-        gix_trace::debug!(directories = out.icase_dirs.len(), "stored directories");
-        out
+        gix_trace::debug!(directories = dirs.len(), "stored directories");
+        DirectoryLookup {
+            root_entries: self.prepare_icase_entries(root_entries.into_iter()),
+            dirs,
+        }
     }
 
     /// Return the entry at `path` that is at the lowest available stage, using `lookup` for acceleration.
@@ -206,10 +235,23 @@ impl State {
         ignore_case: bool,
         lookup: &AccelerateLookup<'a>,
     ) -> Option<&'a Entry> {
-        lookup
-            .icase_entries
-            .find(AccelerateLookup::icase_hash(path), |e| {
-                let entry_path = e.path(self);
+        let entries = if let Some(entries) = lookup.icase_entries.get() {
+            entries
+        } else if path.find_byte(b'/').is_none() {
+            &lookup
+                .icase_dirs
+                .get_or_init(|| lookup.index.prepare_icase_directories())
+                .root_entries
+        } else {
+            lookup.icase_entries.get_or_init(|| {
+                let index = lookup.index;
+                let _span = gix_trace::detail!("prepare_icase_entries", entries = index.entries.len());
+                index.prepare_icase_entries(0..index.entries.len())
+            })
+        };
+        entries
+            .find(AccelerateLookup::icase_hash(path), |&position| {
+                let entry_path = self.entries[position].path(self);
                 if entry_path == path {
                     return true;
                 }
@@ -218,7 +260,7 @@ impl State {
                 }
                 entry_path.eq_ignore_ascii_case(path)
             })
-            .copied()
+            .map(|&position| &self.entries[position])
     }
 
     /// Return the entry (at any stage) that is inside `directory`, or `None`,
@@ -235,6 +277,8 @@ impl State {
     ) -> Option<&'a Entry> {
         lookup
             .icase_dirs
+            .get_or_init(|| lookup.index.prepare_icase_directories())
+            .dirs
             .find(AccelerateLookup::icase_hash(directory), |dir| {
                 let dir_path = dir.path(self);
                 if dir_path == directory {
@@ -245,7 +289,7 @@ impl State {
                 }
                 dir_path.eq_ignore_ascii_case(directory)
             })
-            .map(|dir| dir.entry)
+            .map(|dir| &self.entries[dir.entry])
     }
 
     /// Return the entry (at any stage) that is inside `directory`, or `None`,
@@ -494,13 +538,6 @@ impl State {
 }
 
 impl AccelerateLookup<'_> {
-    fn with_capacity(cap: usize) -> Self {
-        let ratio_of_entries_to_dirs_in_webkit = 20; // 400k entries and 20k dirs
-        Self {
-            icase_entries: hashbrown::HashTable::with_capacity(cap),
-            icase_dirs: hashbrown::HashTable::with_capacity(cap / ratio_of_entries_to_dirs_in_webkit),
-        }
-    }
     fn icase_hash(data: &BStr) -> u64 {
         use std::hash::Hasher;
         let mut hasher = fnv::FnvHasher::default();
@@ -520,21 +557,33 @@ impl State {
             self.path_backing.is_empty(),
             "BUG: return path backing only after taking it, once"
         );
+        self.tree = None;
+        self.fs_monitor = None;
+        self.untracked = None;
         self.path_backing = backing;
     }
 
     /// Return mutable entries in a slice.
     pub fn entries_mut(&mut self) -> &mut [Entry] {
+        self.tree = None;
+        self.fs_monitor = None;
+        self.untracked = None;
         &mut self.entries
     }
 
     /// Return a writable slice to entries and read-access to their path storage at the same time.
     pub fn entries_mut_and_pathbacking(&mut self) -> (&mut [Entry], &PathStorageRef) {
+        self.tree = None;
+        self.fs_monitor = None;
+        self.untracked = None;
         (&mut self.entries, &self.path_backing)
     }
 
     /// Return mutable entries along with their paths in an iterator.
     pub fn entries_mut_with_paths(&mut self) -> impl Iterator<Item = (&mut Entry, &BStr)> {
+        self.tree = None;
+        self.fs_monitor = None;
+        self.untracked = None;
         let paths = &self.path_backing;
         self.entries.iter_mut().map(move |e| {
             let path = paths[e.path.clone()].as_bstr();
@@ -557,6 +606,9 @@ impl State {
             self.path_backing.is_empty(),
             "BUG: cannot take out backing multiple times"
         );
+        self.tree = None;
+        self.fs_monitor = None;
+        self.untracked = None;
         std::mem::take(&mut self.path_backing)
     }
 
@@ -565,6 +617,9 @@ impl State {
     ///
     /// The `path` must use the repository-relative, slash-separated [`State`] path format.
     pub fn entry_mut_by_path_and_stage(&mut self, path: &BStr, stage: entry::Stage) -> Option<&mut Entry> {
+        self.tree = None;
+        self.fs_monitor = None;
+        self.untracked = None;
         self.entry_index_by_path_and_stage(path, stage)
             .map(|idx| &mut self.entries[idx])
     }
@@ -589,6 +644,9 @@ impl State {
         mode: entry::Mode,
         path: &BStr,
     ) {
+        self.tree = None;
+        self.fs_monitor = None;
+        self.untracked = None;
         let path = {
             let path_start = self.path_backing.len();
             self.path_backing.push_str(path);
@@ -606,6 +664,9 @@ impl State {
 
     /// Unconditionally sort entries as needed to perform lookups quickly.
     pub fn sort_entries(&mut self) {
+        self.tree = None;
+        self.fs_monitor = None;
+        self.untracked = None;
         let path_backing = &self.path_backing;
         self.entries.sort_by(|a, b| {
             Entry::cmp_filepaths(a.path_in(path_backing), b.path_in(path_backing))
@@ -616,6 +677,9 @@ impl State {
     /// Similar to [`sort_entries()`][State::sort_entries()], but applies `compare` after comparing
     /// by path and stage as a third criteria.
     pub fn sort_entries_by(&mut self, mut compare: impl FnMut(&Entry, &Entry) -> Ordering) {
+        self.tree = None;
+        self.fs_monitor = None;
+        self.untracked = None;
         let path_backing = &self.path_backing;
         self.entries.sort_by(|a, b| {
             Entry::cmp_filepaths(a.path_in(path_backing), b.path_in(path_backing))
@@ -634,6 +698,9 @@ impl State {
     /// To implement this operation typically, one would rather add [entry::Flags::REMOVE] to each entry to remove
     /// them when [writing the index](Self::write_to()).
     pub fn remove_entries(&mut self, mut should_remove: impl FnMut(usize, &BStr, &mut Entry) -> bool) {
+        self.tree = None;
+        self.fs_monitor = None;
+        self.untracked = None;
         let mut index = 0;
         let paths = &self.path_backing;
         self.entries.retain_mut(|e| {
@@ -651,23 +718,34 @@ impl State {
     /// Note that the memory used for the removed entries paths is not freed, as it's append-only, and
     /// that some extensions might refer to paths which are now deleted.
     pub fn remove_entry_at_index(&mut self, index: usize) -> Entry {
+        self.tree = None;
+        self.fs_monitor = None;
+        self.untracked = None;
         self.entries.remove(index)
     }
 }
 
 /// Extensions
 impl State {
-    /// Access the `tree` extension.
+    /// Access the `tree` extension, which is removed by mutable entry or path access.
     pub fn tree(&self) -> Option<&extension::Tree> {
         self.tree.as_ref()
     }
-    /// Mutably access the `tree` extension.
+    /// Mutably access the `tree` extension. Cached tree IDs and counts must continue to describe the entries.
     pub fn tree_mut(&mut self) -> Option<&mut extension::Tree> {
         self.tree.as_mut()
     }
     /// Remove the `tree` extension.
     pub fn remove_tree(&mut self) -> Option<extension::Tree> {
         self.tree.take()
+    }
+    /// Replace the tree cache and return the previous one.
+    ///
+    /// Callers must ensure cached tree IDs and entry counts describe the current entries.
+    /// Mutable entry or path access discards this cache; restoring it is safe after changes
+    /// limited to stat information or flags that do not affect staged content.
+    pub fn set_tree(&mut self, tree: Option<extension::Tree>) -> Option<extension::Tree> {
+        std::mem::replace(&mut self.tree, tree)
     }
     /// Access the `link` extension.
     pub fn link(&self) -> Option<&extension::Link> {
@@ -681,13 +759,31 @@ impl State {
     pub fn remove_resolve_undo(&mut self) -> Option<extension::resolve_undo::Paths> {
         self.resolve_undo.take()
     }
-    /// Obtain the untracked extension.
+    /// Obtain the untracked extension, which is removed by mutable entry or path access and monitor checkpoint changes.
     pub fn untracked(&self) -> Option<&extension::UntrackedCache> {
         self.untracked.as_ref()
     }
-    /// Obtain the fsmonitor extension.
+    /// Replace the untracked cache and return the previous one.
+    ///
+    /// Entry and path mutations, and changes to the filesystem monitor checkpoint, discard this cache.
+    /// Callers restoring it afterwards must invalidate listings affected by those changes first.
+    pub fn set_untracked(&mut self, cache: Option<extension::UntrackedCache>) -> Option<extension::UntrackedCache> {
+        std::mem::replace(&mut self.untracked, cache)
+    }
+    /// Obtain the fsmonitor extension, which is removed by mutable entry or path access.
     pub fn fs_monitor(&self) -> Option<&extension::FsMonitor> {
         self.fs_monitor.as_ref()
+    }
+    /// Set the filesystem monitor checkpoint, recording validity from current entry flags.
+    ///
+    /// Set [`entry::Flags::FSMONITOR_VALID`] only for files confirmed unchanged after querying
+    /// the monitor. The bitmap is rebuilt from these flags when writing, so removed or reordered
+    /// entries cannot leave stale bitmap positions behind. Passing `None` removes the extension.
+    pub fn set_fs_monitor_token(&mut self, token: Option<extension::fs_monitor::Token>) {
+        if token.as_ref() != self.fs_monitor.as_ref().map(extension::FsMonitor::token) {
+            self.untracked = None;
+        }
+        self.fs_monitor = token.map(|token| extension::FsMonitor::from_entries(token, &self.entries));
     }
     /// Return `true` if the end-of-index extension was present when decoding this index.
     pub fn had_end_of_index_marker(&self) -> bool {
@@ -706,6 +802,50 @@ fn entry_is_dir(entry: &Entry) -> bool {
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
+
+    use bstr::ByteSlice;
+
+    use super::{State, entry};
+
+    #[test]
+    fn case_insensitive_tables_are_built_on_demand() {
+        let hash = gix_testtools::object_hash();
+        let mut index = State::new(hash);
+        for (path, mode) in [
+            ("Root", entry::Mode::FILE),
+            ("dir/Sub/entry", entry::Mode::FILE),
+            ("dir/item", entry::Mode::FILE),
+        ] {
+            index.dangerously_push_entry(
+                Default::default(),
+                hash.null(),
+                entry::Flags::empty(),
+                mode,
+                path.into(),
+            );
+        }
+        index.sort_entries();
+
+        let lookup = index.prepare_icase_backing();
+        assert!(lookup.icase_dirs.get().is_none());
+        assert!(lookup.icase_entries.get().is_none());
+
+        let dir = index
+            .entry_closest_to_directory_or_directory_icase("DIR".into(), true, &lookup)
+            .expect("the directory has indexed entries");
+        assert!(dir.path(&index).starts_with(b"dir/"));
+        let root = index
+            .entry_by_path_icase("root".into(), true, &lookup)
+            .expect("root entries are available with the directory table");
+        assert_eq!(root.path(&index), b"Root".as_bstr());
+        assert!(lookup.icase_entries.get().is_none());
+
+        let nested = index
+            .entry_by_path_icase("DIR/ITEM".into(), true, &lookup)
+            .expect("a nested lookup builds the full table");
+        assert_eq!(nested.path(&index), b"dir/item".as_bstr());
+        assert!(lookup.icase_entries.get().is_some());
+    }
 
     #[test]
     fn entry_by_path_with_conflicting_file() {

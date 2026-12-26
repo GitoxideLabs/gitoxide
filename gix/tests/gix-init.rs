@@ -881,6 +881,7 @@ mod with_overrides {
             .set("GIT_PROTOCOL_FROM_USER", "false")
             .set("GIT_REPLACE_REF_BASE", "refs/replace-mine")
             .set("GIT_NO_REPLACE_OBJECTS", "no-replace")
+            .set("GIT_OPTIONAL_LOCKS", "0")
             .set("GIT_COMMITTER_NAME", "committer name")
             .set("GIT_COMMITTER_EMAIL", "committer email")
             .set("GIT_COMMITTER_DATE", default_date)
@@ -1051,6 +1052,7 @@ mod with_overrides {
             ("gitoxide.allow.protocol", "file:ssh"),
             ("gitoxide.allow.protocolFromUser", "false"),
             ("core.useReplaceRefs", "false"),
+            ("gitoxide.core.optionalLocks", "0"),
             #[cfg(feature = "blob-diff")]
             ("diff.external", "external-diff-env"),
             ("gitoxide.objects.replaceRefBase", "refs/replace-mine"),
@@ -1154,7 +1156,7 @@ fn git_worktree_overrides_core_worktree_and_bare() -> gix_testtools::TestResult 
     {
         std::fs::write(worktree.path().join("untracked"), b"content")?;
         assert_eq!(
-            repo.status(gix::progress::Discard)?
+            repo.status(gix::progress::Discard, None)?
                 .into_index_worktree_iter(None)?
                 .count(),
             1,
@@ -1235,7 +1237,7 @@ fn git_worktree_over_root_overrides_bare() -> gix_testtools::TestResult {
     {
         std::fs::write(worktree.path().join("untracked"), b"content")?;
         assert_eq!(
-            repo.status(gix::progress::Discard)?
+            repo.status(gix::progress::Discard, None)?
                 .into_index_worktree_iter(None)?
                 .count(),
             1,
