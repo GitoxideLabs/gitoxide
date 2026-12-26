@@ -2,16 +2,10 @@
 name: gix-reqwest
 
 on:
-  pull_request:
-    paths:
-      - "gix-reqwest/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".cargo/**"
-      - ".github/workflows/gix-reqwest.yml"
+  pull_request: # Run for every PR, so that `gix-reqwest tests pass` can be a required check.
   push:
     branches: [main, "run-ci/**", "**/run-ci/**"]
-    paths:
+    paths: # The `relevance` job also uses these for pull requests.
       - "gix-reqwest/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -42,14 +36,45 @@ jobs:
     name: gix-reqwest tests pass
     runs-on: ubuntu-latest
     if: always()
-    needs: [style, test, features, unstable, nightly, msrv, android, wasm, wasm-example, docs]
+    needs: [relevance, style, test, features, unstable, nightly, msrv, android, wasm, wasm-example, docs]
     steps:
-      - name: Require every upstream check to pass
+      - name: Require every upstream check to pass, or to be skipped as irrelevant
         env:
           RESULTS: ${{ toJSON(needs) }}
-        run: jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"
+        run: |
+          jq -e '
+            .relevance.result == "success" and
+            ({"true": "success", "false": "skipped"}[.relevance.outputs.relevant] as $expected |
+              del(.relevance) | all(.[]; .result == $expected))
+          ' <<< "$RESULTS"
 
+  relevance:
+    name: Select gix-reqwest work
+    runs-on: ubuntu-latest
+    outputs:
+      relevant: ${{ steps.detect.outputs.relevant }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2 # PR merge commits include the comparison base as a parent.
+      - name: Detect pull requests that change nothing relevant
+        id: detect
+        run: |
+          relevant=true
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # The path patterns come from the `push` trigger. Git can match them as `glob` pathspecs.
+            patterns=$(yq '":(glob)" + .on.push.paths[]' .github/workflows/gix-reqwest.yml)
+            mapfile -t pathspecs <<< "$patterns"
+            changed=$(git diff --name-only HEAD^1 HEAD -- "${pathspecs[@]}")
+            [[ -n "$changed" ]] || relevant=false
+          fi
+          echo "relevant=$relevant" >> "$GITHUB_OUTPUT"
+
+  # Every job below needs this one, so skipping it skips them all.
   style:
+    needs: relevance
+    if: needs.relevance.outputs.relevant == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
