@@ -45,9 +45,12 @@ impl<'driver> Configuration<'driver> {
             ignore_unknown: bool,
         ) -> Result<Option<gix_encoding::Encoding>> {
             match attr.assignment.state {
-                StateRef::Set | StateRef::Unset => {
+                StateRef::Set => {
                     Err(gix_error::validation("Encodings must be names, like UTF-16, and cannot be booleans.").raise())
                 }
+                // Git treats both like a missing attribute, which allows excluding paths from a more general pattern.
+                StateRef::Unset => Ok(None),
+                StateRef::Value(name) if name.as_bstr().is_empty() => Ok(None),
                 StateRef::Value(name) => match gix_encoding::Encoding::for_label(name.as_bstr()) {
                     Some(encoding) => Ok({
                         // The working-tree-encoding is the encoding we have to expect in the working tree.
@@ -103,7 +106,8 @@ impl<'driver> Configuration<'driver> {
 
         attributes(rela_path, attrs);
         let attrs: SmallVec<[_; crate::pipeline::ATTRS.len()]> = attrs.iter_selected().collect();
-        let apply_ident_filter = attrs[1].assignment.state.is_set();
+        // Git ignores `ident` if it has a value.
+        let apply_ident_filter = matches!(attrs[1].assignment.state, StateRef::Set);
         let driver = if let Some(name) = filter_name(attrs[FILTER_ATTR].assignment.state) {
             let driver = options.drivers.iter().find(|driver| driver.name == name);
             if fail_on_clean_filter_error && driver.is_none() {

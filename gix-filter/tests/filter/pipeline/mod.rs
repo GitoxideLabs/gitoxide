@@ -67,6 +67,57 @@ fn encoding_attributes_preserve_utf8_bytes_and_latin1_controls() -> TestResult {
 }
 
 #[test]
+fn attribute_values_without_effect_are_ignored() -> TestResult {
+    use std::{io::Read, path::Path};
+
+    let (mut cache, mut pipe) = pipeline("ignored-attribute-values", || {
+        (Vec::new(), Vec::new(), Default::default(), Default::default())
+    })?;
+    let mut attributes = |path: &bstr::BStr, attrs: &mut gix_attributes::search::Outcome| {
+        cache
+            .at_entry(path, None, &gix_object::find::Never)
+            .expect("fixture attributes can be read")
+            .matching_attributes(attrs);
+    };
+    let options = to_worktree::Options {
+        can_delay: gix_filter::driver::apply::Delay::Forbid,
+        unknown_encoding: to_worktree::UnknownEncoding::Fail,
+    };
+    let baseline = gix_testtools::scripted_fixture_read_only("pipeline_repos.sh")?.join("ignored-attribute-values");
+    let input = std::fs::read(baseline.join("input"))?;
+    let input = input.as_slice();
+    for path in ["unset", "empty", "ident-with-value"] {
+        let mut actual = Vec::new();
+        pipe.convert_to_git(input, Path::new(path), &mut attributes, &mut |_| Ok(None))?
+            .read_to_end(&mut actual)?;
+        assert_eq!(
+            actual.as_bstr(),
+            std::fs::read(baseline.join(format!("{path}.clean")))?.as_bstr(),
+            "{path}: Git stores the same"
+        );
+        actual.clear();
+        pipe.convert_to_worktree(input, path.into(), &mut attributes, options)?
+            .read_to_end(&mut actual)?;
+        assert_eq!(
+            actual.as_bstr(),
+            std::fs::read(baseline.join(format!("{path}.smudge")))?.as_bstr(),
+            "{path}: Git checks out the same"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(baseline.join("set.exit-code"))?.trim(),
+        "128",
+        "Git fails if the attribute has no value"
+    );
+    let err = pipe
+        .convert_to_worktree(input, "set".into(), &mut attributes, options)
+        .map(|_| ())
+        .expect_err("an attribute without a value isn't an encoding");
+    assert!(err.is_validation(), "the attribute is invalid");
+    Ok(())
+}
+
+#[test]
 fn roundtrip_selection_matches_attribute_spelling_not_encoding_identity() -> TestResult {
     use gix_encoding::Encoding;
     use std::path::Path;
