@@ -4,7 +4,7 @@ use gix::{
     error::{ResultExt, bail},
 };
 
-use crate::OutputFormat;
+use crate::{OutputFormat, repository::quote};
 
 #[derive(Eq, PartialEq, PartialOrd, Ord)]
 enum VersionPart {
@@ -72,7 +72,11 @@ pub fn list(repo: gix::Repository, out: &mut dyn std::io::Write, format: OutputF
                     // It is only present for annotated tags.
                     fields.push(format!(
                         "tag name: {}",
-                        if name == tag_ref.name { "*".into() } else { tag_ref.name }
+                        if name == tag_ref.name {
+                            "*".into()
+                        } else {
+                            quote(tag_ref.name)
+                        }
                     ));
                     if tag_ref.signature.is_some() {
                         fields.push("signed".into());

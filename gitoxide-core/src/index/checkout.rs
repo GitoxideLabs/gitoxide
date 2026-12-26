@@ -9,6 +9,7 @@ use gix::{
 use crate::{
     index,
     index::{Options, parse_file},
+    repository::quote,
 };
 
 pub fn checkout_exclusive(
@@ -138,13 +139,13 @@ pub fn checkout_exclusive(
     if !errors.is_empty() {
         messages.push(format!("kept going through {} errors(s)", errors.len()));
         for record in errors {
-            writeln!(err, "{}: {}", record.path, record.error).ok();
+            writeln!(err, "{}: {}", quote(record.path), quote(record.error.to_string())).ok();
         }
     }
     if !collisions.is_empty() {
         messages.push(format!("encountered {} collision(s)", collisions.len()));
         for col in collisions {
-            writeln!(err, "{}: collision ({:?})", col.path, col.error_kind).ok();
+            writeln!(err, "{}: collision ({:?})", quote(col.path), col.error_kind).ok();
         }
     }
     if !delayed_paths_unknown.is_empty() {
@@ -153,7 +154,7 @@ pub fn checkout_exclusive(
             delayed_paths_unknown.len()
         ));
         for unknown in delayed_paths_unknown {
-            writeln!(err, "{unknown}: unknown").ok();
+            writeln!(err, "{}: unknown", quote(unknown)).ok();
         }
     }
     if !delayed_paths_unprocessed.is_empty() {
@@ -162,7 +163,7 @@ pub fn checkout_exclusive(
             delayed_paths_unprocessed.len()
         ));
         for unprocessed in delayed_paths_unprocessed {
-            writeln!(err, "{unprocessed}: unprocessed and forgotten").ok();
+            writeln!(err, "{}: unprocessed and forgotten", quote(unprocessed)).ok();
         }
     }
     if !messages.is_empty() {

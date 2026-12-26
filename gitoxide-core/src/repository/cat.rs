@@ -6,7 +6,10 @@ use gix::{
     revision::Spec,
 };
 
-use crate::repository::revision::resolve::{BlobFormat, TreeMode};
+use crate::repository::{
+    quote,
+    revision::resolve::{BlobFormat, TreeMode},
+};
 
 pub fn display_object(
     repo: &gix::Repository,
@@ -22,7 +25,16 @@ pub fn display_object(
     match header.kind() {
         gix::object::Kind::Tree if matches!(tree_mode, TreeMode::Pretty) => {
             for entry in id.object()?.into_tree().iter() {
-                writeln!(out, "{}", entry?).or_error()?;
+                let entry = entry?;
+                writeln!(
+                    out,
+                    "{:>6o} {:>6} {}\t{}",
+                    entry.mode().normalized(),
+                    entry.mode().as_str(),
+                    entry.id().shorten_or_id(),
+                    quote(entry.filename())
+                )
+                .or_error()?;
             }
         }
         gix::object::Kind::Blob if cache.is_some() && spec.path_and_mode().is_some() => {

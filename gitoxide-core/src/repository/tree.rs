@@ -39,6 +39,7 @@ mod entries {
         out: Option<&'a mut dyn std::io::Write>,
         path: BString,
         path_deque: VecDeque<BString>,
+        quote_buf: Vec<u8>,
     }
 
     impl<'repo, 'a> Traverse<'repo, 'a> {
@@ -49,6 +50,7 @@ mod entries {
                 out,
                 path: BString::default(),
                 path_deque: VecDeque::new(),
+                quote_buf: Vec::new(),
             }
         }
 
@@ -107,7 +109,7 @@ mod entries {
                 .repo
                 .and_then(|repo| repo.find_header(entry.oid).map(|h| h.size()).ok());
             if let Some(out) = &mut self.out {
-                format_entry(out, entry, self.path.as_bstr(), size).ok();
+                format_entry(out, entry, self.path.as_bstr(), size, &mut self.quote_buf).ok();
             }
             if let Some(size) = size {
                 self.stats.num_bytes += size;
@@ -172,6 +174,7 @@ pub fn entries(
         let mut delegate = entries::Traverse::new(extended.then_some(&repo), Some(&mut write));
         tree.traverse().depthfirst(&mut delegate)?;
     } else {
+        let mut quote_buf = Vec::new();
         for entry in tree.iter() {
             let entry = entry?;
             format_entry(
@@ -179,6 +182,7 @@ pub fn entries(
                 &entry.inner,
                 entry.inner.filename,
                 extended.then(|| entry.id().header().map(|o| o.size())).transpose()?,
+                &mut quote_buf,
             )
             .or_error()?;
         }
@@ -197,6 +201,7 @@ fn format_entry(
     entry: &gix::objs::tree::EntryRef<'_>,
     filename: &gix::bstr::BStr,
     size: Option<u64>,
+    quote_buf: &mut Vec<u8>,
 ) -> std::io::Result<()> {
     use gix::objs::tree::EntryKind::*;
     write!(
@@ -212,6 +217,6 @@ fn format_entry(
         entry.oid,
         size.map_or_else(|| "".into(), |s| Cow::Owned(format!(" {s}")))
     )?;
-    out.write_all(filename)?;
+    out.write_all(gix::quote::for_display(filename, quote_buf))?;
     out.write_all(b"\n")
 }
