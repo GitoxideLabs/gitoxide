@@ -108,23 +108,37 @@ async fn test_redirect_https_only_enforced_gh1312() {
     );
 }
 
-// TODO: enable when test server supports TLS
-#[ignore]
+// Upstream has this test in `not_tcp.rs`, but ignores it because the server it uses lacks TLS.
 #[cfg(unix)]
 #[tokio::test]
 async fn unix_socket_uses_tls() {
-    let server = support::not_tcp::uds(move |_| async move { http::Response::default() });
-
-    let res = gix_reqwest::Client::builder()
-        .unix_socket(server.path())
-        .build()
-        .unwrap()
-        .get("https://yolo.local/foo")
-        .send()
+    let body = get_over_unix_socket(Client::builder().tls_certs_only([test_ca()]))
         .await
-        .expect("send request");
+        .expect("the supplied CA verifies the server certificate");
+    assert_eq!(body, RESPONSE, "the server responds to TLS on its socket");
 
-    assert_eq!(res.status(), 200);
+    let err = get_over_unix_socket(Client::builder().tls_certs_only([]))
+        .await
+        .expect_err("an empty trust store rejects the server certificate");
+    assert!(
+        err.is_connect(),
+        "expected a TLS handshake error, got {err:?}"
+    );
+}
+
+#[cfg(unix)]
+async fn get_over_unix_socket(client: ClientBuilder) -> Result<String, gix_reqwest::Error> {
+    let path = support::not_tcp::random_tmp_path();
+    let listener = tokio::net::UnixListener::bind(&path).expect("bind Unix socket TLS server");
+    let result = exchange(
+        "https://localhost",
+        client.unix_socket(path.as_path()),
+        async move { Ok(listener.accept().await?.0) },
+        || http::Response::new(Body::from(RESPONSE)),
+    )
+    .await;
+    std::fs::remove_file(path).expect("remove Unix socket");
+    result
 }
 
 async fn get(host: &str, client: ClientBuilder) -> Result<String, gix_reqwest::Error> {

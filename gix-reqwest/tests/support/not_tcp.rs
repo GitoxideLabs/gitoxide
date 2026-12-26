@@ -134,7 +134,7 @@ where
     .unwrap()
 }
 
-fn random_tmp_path() -> std::path::PathBuf {
+pub fn random_tmp_path() -> std::path::PathBuf {
     use std::hash::BuildHasher;
 
     let mut buf = std::env::temp_dir();
