@@ -196,20 +196,19 @@ fn validate_workflow(document: &Value, ci: bool) -> Result<()> {
     }
     if ci {
         if jobs.keys().map(String::as_str).collect::<BTreeSet<_>>()
-            != BTreeSet::from(["plan", "run", "gix-reqwest", "downstream", "tests-pass"])
+            != BTreeSet::from(["plan", "run", "downstream", "tests-pass"])
         {
-            bail!("CI checks must use the planned QA, gix-reqwest and downstream jobs");
+            bail!("CI checks must use the planned QA and downstream jobs");
         }
         if dependencies(&jobs["downstream"])? != ["plan"] || jobs["downstream"]["continue-on-error"] != true {
             bail!("Downstream checks must be planned and nonblocking");
         }
-        if dependencies(&jobs["tests-pass"])?.into_iter().collect::<BTreeSet<_>>()
-            != BTreeSet::from(["plan", "run", "gix-reqwest"])
+        if dependencies(&jobs["tests-pass"])?.into_iter().collect::<BTreeSet<_>>() != BTreeSet::from(["plan", "run"])
             || !jobs["tests-pass"]["if"]
                 .as_str()
                 .is_some_and(|condition| condition.contains("always()"))
         {
-            bail!("The Tests pass gate must always inspect plan, run and gix-reqwest");
+            bail!("The Tests pass gate must always inspect both plan and run");
         }
     }
     Ok(())
@@ -980,13 +979,11 @@ jobs:
           persist-credentials: false
   run:
     needs: plan
-  gix-reqwest:
-    needs: plan
   downstream:
     needs: plan
     continue-on-error: true
   tests-pass:
-    needs: [plan, run, gix-reqwest]
+    needs: [plan, run]
     if: always()
 ",
         )?;
@@ -1008,13 +1005,11 @@ jobs:
             "checkout credentials must not be retained"
         );
         workflow["jobs"]["plan"]["steps"][0]["with"]["persist-credentials"] = false.into();
-        for (needs, description) in [
-            (json!(["run", "gix-reqwest"]), "the planner must remain blocking"),
-            (json!(["plan", "run"]), "the gix-reqwest workflow must remain blocking"),
-        ] {
-            workflow["jobs"]["tests-pass"]["needs"] = needs;
-            assert!(validate_workflow(&workflow, true).is_err(), "{description}");
-        }
+        workflow["jobs"]["tests-pass"]["needs"] = json!(["run"]);
+        assert!(
+            validate_workflow(&workflow, true).is_err(),
+            "the planner must remain blocking"
+        );
         workflow["jobs"]["run"]["needs"] = "missing".into();
         assert!(
             validate_workflow(&workflow, false).is_err(),
