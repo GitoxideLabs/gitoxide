@@ -131,5 +131,4 @@ where
     Ok(())
 }
 
-/// Raw object structure checks and Git-compatible diagnostic policy.
 pub mod objects;
