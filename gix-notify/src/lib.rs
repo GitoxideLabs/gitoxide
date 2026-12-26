@@ -59,6 +59,11 @@
 //! extend coverage without rebuilding the union. Existing subscribers keep their queued events
 //! and generation. Each new subscriber still needs a baseline after registration.
 //!
+//! For a known set of initial subscriptions, [`WatchPool::watchers()`] installs them together.
+//! When separate consumers register their own paths, use [`WatchPool::defer_registrations()`]
+//! and call [`RegistrationBatch::finish()`] before any consumer starts its baseline scan.
+//! Dropping the batch also installs pending watches for subscribers that are still alive.
+//!
 //! A change in effective coverage can cause [`Loss::PoolChanged`] even if a subscriber's own watch set
 //! did not change, and loss in the underlying watcher can affect every subscriber. Prefer standalone
 //! watchers when coverage changes need to be isolated or when you need a delivery fence on a
@@ -154,7 +159,7 @@ mod shared;
 #[cfg(test)]
 mod tests;
 
-pub use shared::WatchPool;
+pub use shared::{RegistrationBatch, WatchPool};
 
 #[cfg(feature = "async")]
 pub mod asynchronous;
@@ -640,6 +645,10 @@ impl Watcher {
     /// before any native registration changes. Success requires a new baseline scan; it does not
     /// promise gap-free replacement. Failed registration leaves no partial set installed.
     /// Relative paths return a [validation error](Error::is_validation) without changing coverage.
+    ///
+    /// For a watcher created through [`RegistrationBatch::pool()`], success during collection
+    /// only confirms validation. The last submitted set replaces any earlier pending set for
+    /// this watcher. Finish or drop the batch before scanning.
     pub fn replace(&mut self, watches: impl IntoIterator<Item = Watch>) -> Result {
         if let Some(subscription) = self.subscription.as_mut() {
             return subscription.replace(watches);

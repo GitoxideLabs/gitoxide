@@ -10,6 +10,7 @@ use gix_parallel::{Mutable, OwnShared, lock};
 use crate::{Budget, EventKind, Loss, Options, PathKind, Watch, Watcher, WatcherBackend, queue};
 
 type Queue = OwnShared<Mutable<queue::State>>;
+type Pending = BTreeMap<usize, (Queue, BTreeMap<PathBuf, bool>)>;
 type Subscribers = OwnShared<Mutable<BTreeMap<usize, Subscriber>>>;
 
 /// A physical watch set shared by independent filesystem notification consumers.
@@ -31,12 +32,63 @@ struct Registrations {
     physical: OwnShared<Mutable<Physical>>,
     subscribers: Subscribers,
     files_only: bool,
+    batch: Option<OwnShared<Mutable<BatchState>>>,
+}
+
+enum BatchState {
+    Collecting(Pending),
+    /// Once the batch closes, all handles register immediately.
+    Closed,
+}
+
+impl BatchState {
+    fn close(&mut self) -> Pending {
+        match std::mem::replace(self, Self::Closed) {
+            Self::Collecting(pending) => pending,
+            Self::Closed => Pending::new(),
+        }
+    }
 }
 
 struct Physical {
     watcher: Watcher,
     removal_batches: usize,
     pending_removals: bool,
+}
+
+/// Registrations collected through [`Self::pool()`] until [`Self::finish()`] or drop.
+///
+/// Dropping the batch installs pending watches for surviving subscribers. Dropping a
+/// watcher first removes its pending registration. Use [`Self::finish()`] to receive
+/// installation errors directly instead of relying on subscriber diagnostics.
+#[must_use]
+pub struct RegistrationBatch(WatchPool);
+
+impl RegistrationBatch {
+    /// Return a handle that collects registrations for this batch.
+    /// The handle, its clones and their watchers register immediately once the batch closes.
+    pub fn pool(&self) -> WatchPool {
+        self.0.clone()
+    }
+
+    /// Install the pending directory and file watches, once per backend, before reading any baselines.
+    ///
+    /// Both backends are attempted even if one fails. Failed registrations queue
+    /// [`Loss::BackendError`] and a diagnostic on affected subscriptions, including when
+    /// the backend could still install the remaining watches and this method returns `Ok(())`.
+    pub fn finish(self) -> Result {
+        self.flush()
+    }
+
+    fn flush(&self) -> Result {
+        self.0.directories.flush().and(self.0.files.flush())
+    }
+}
+
+impl Drop for RegistrationBatch {
+    fn drop(&mut self) {
+        let _ = self.flush();
+    }
 }
 
 struct RemovalBatch<'a>(&'a WatchPool);
@@ -92,6 +144,23 @@ impl WatchPool {
         self.directories.subscribe(self.options)
     }
 
+    /// Collect registrations from independent consumers for one physical update.
+    ///
+    /// Give each consumer a [`RegistrationBatch::pool()`] handle and let it discover and
+    /// submit its paths. The original pool and existing subscriptions stay live. Paths are
+    /// validated on submission, but success does not mean that coverage is in place.
+    ///
+    /// Call [`RegistrationBatch::finish()`] or drop the batch before consumers read their
+    /// initial state. Changes during discovery may not generate events, so recheck any
+    /// watch sets derived from that state after installation.
+    pub fn defer_registrations(&self) -> RegistrationBatch {
+        let mut pool = self.clone();
+        for registrations in [&mut pool.directories, &mut pool.files] {
+            registrations.batch = Some(OwnShared::new(Mutable::new(BatchState::Collecting(Pending::new()))));
+        }
+        RegistrationBatch(pool)
+    }
+
     /// Batch the physical removal of subscriptions, for example while dropping many watcher owners.
     ///
     /// Dropped watchers stop receiving events immediately. The pool updates physical coverage
@@ -111,8 +180,10 @@ impl WatchPool {
 
     /// Create one subscriber per watch set, in input order, installing their union in one update.
     ///
-    /// Each nonempty set starts with [`Loss::WatchSetChanged`]. Existing subscribers can receive
-    /// [`Loss::PoolChanged`] if physical coverage changes. Paths follow the rules of [`Self::watcher()`].
+    /// Each nonempty set starts with [`Loss::WatchSetChanged`] on installation. A handle from
+    /// [`RegistrationBatch::pool()`] defers installation until [`RegistrationBatch::finish()`] or drop.
+    /// Existing subscribers can receive [`Loss::PoolChanged`] if physical coverage changes.
+    /// Paths follow the rules of [`Self::watcher()`].
     pub fn watchers(&self, sets: impl IntoIterator<Item = impl IntoIterator<Item = Watch>>) -> Result<Vec<Watcher>> {
         let paths = sets
             .into_iter()
@@ -166,6 +237,7 @@ impl Registrations {
             })),
             subscribers,
             files_only,
+            batch: None,
         }
     }
 
@@ -373,7 +445,9 @@ impl Subscription {
 
     pub(crate) fn replace(&mut self, watches: impl IntoIterator<Item = Watch>) -> Result {
         self.pool.replace([(&self.state, self.pool.paths(watches)?)])?;
-        queue::wake(&self.state);
+        if lock(&self.state).is_ready() {
+            queue::wake(&self.state);
+        }
         Ok(())
     }
 }
@@ -405,6 +479,42 @@ impl Registrations {
     }
 
     fn replace<'a>(&self, updates: impl IntoIterator<Item = (&'a Queue, BTreeMap<PathBuf, bool>)>) -> Result {
+        if let Some(batch) = &self.batch
+            && let BatchState::Collecting(registrations) = &mut *lock(batch)
+        {
+            for (state, paths) in updates {
+                let key = OwnShared::as_ptr(state) as usize;
+                if paths.is_empty() {
+                    registrations.remove(&key);
+                } else {
+                    registrations.insert(key, (state.clone(), paths));
+                }
+            }
+            return Ok(());
+        }
+        self.install(updates)
+    }
+
+    fn flush(&self) -> Result {
+        // Serialize installation with concurrent replace and drop on these handles.
+        let mut batch = lock(self.batch.as_ref().expect("only registration batches flush"));
+        let registrations = batch.close();
+        if registrations.is_empty() {
+            return Ok(());
+        }
+        let (states, paths): (Vec<_>, Vec<_>) = registrations.into_values().unzip();
+        let result = self.install(states.iter().zip(paths));
+        drop(batch);
+        for state in states {
+            match &result {
+                Ok(()) => queue::wake(&state),
+                Err(error) => report_loss(&state, error),
+            }
+        }
+        result
+    }
+
+    fn install<'a>(&self, updates: impl IntoIterator<Item = (&'a Queue, BTreeMap<PathBuf, bool>)>) -> Result {
         let mut physical = lock(&self.physical);
         let mut previous = Vec::new();
         {
@@ -483,6 +593,12 @@ impl Registrations {
 
 impl Drop for Subscription {
     fn drop(&mut self) {
+        if let Some(batch) = &self.pool.batch
+            && let BatchState::Collecting(registrations) = &mut *lock(batch)
+        {
+            registrations.remove(&self.key());
+            return;
+        }
         let mut physical = lock(&self.pool.physical);
         if lock(&self.pool.subscribers).remove(&self.key()).is_some() {
             if physical.removal_batches == 0 {
@@ -512,6 +628,30 @@ fn distribute(source: &Queue, subscribers: &Subscribers, files_only: bool) {
         });
         let mut queues = Vec::new();
         for subscriber in subscribers.values().filter(|subscriber| !subscriber.paths.is_empty()) {
+            let events: Vec<_> = batch
+                .events
+                .iter()
+                .filter(|event| {
+                    if files_only {
+                        return event.paths.iter().any(|path| subscriber.paths.contains_key(path));
+                    }
+                    // Windows may widen an unresolved name to a parent modification.
+                    let may_affect_descendants = cfg!(windows) && event.path_kind == PathKind::Directory
+                        || event.path_kind != PathKind::File
+                            && matches!(
+                                event.kind,
+                                EventKind::Create | EventKind::Remove | EventKind::Rename | EventKind::Any
+                            );
+                    event
+                        .paths
+                        .iter()
+                        .any(|path| subscriber.matches(path, may_affect_descendants))
+                })
+                .cloned()
+                .collect();
+            if events.is_empty() && batch.loss.is_none() && batch.error.is_none() {
+                continue;
+            }
             let mut state = lock(&subscriber.state);
             if let Some(loss) = batch.loss {
                 state.invalidate(match loss {
@@ -522,32 +662,8 @@ fn distribute(source: &Queue, subscribers: &Subscribers, files_only: bool) {
             if let Some(error) = &batch.error {
                 state.error = Some(message!("shared filesystem watcher failed: {error:#}").conflict_error());
             }
-            state.publish(
-                batch
-                    .events
-                    .iter()
-                    .filter(|event| {
-                        if files_only {
-                            return event.paths.iter().any(|path| subscriber.paths.contains_key(path));
-                        }
-                        // Windows may widen an unresolved name to a parent modification.
-                        let may_affect_descendants = cfg!(windows) && event.path_kind == PathKind::Directory
-                            || event.path_kind != PathKind::File
-                                && matches!(
-                                    event.kind,
-                                    EventKind::Create | EventKind::Remove | EventKind::Rename | EventKind::Any
-                                );
-                        event
-                            .paths
-                            .iter()
-                            .any(|path| subscriber.matches(path, may_affect_descendants))
-                    })
-                    .cloned()
-                    .collect(),
-            );
-            if state.is_ready() {
-                queues.push(subscriber.state.clone());
-            }
+            state.publish(events);
+            queues.push(subscriber.state.clone());
         }
         queues
     };
