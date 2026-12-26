@@ -92,7 +92,6 @@ pub(crate) mod index_entry_offset_table;
 ///
 pub mod link;
 
-/// The resolve-undo extension for recording merge stages of resolved conflicts.
 pub mod resolve_undo;
 
 ///

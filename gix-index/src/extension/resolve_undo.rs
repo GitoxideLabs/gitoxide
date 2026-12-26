@@ -1,4 +1,4 @@
-//! Conflict stages retained after a path is resolved, allowing the conflict to be restored.
+//! The resolve-undo extension for recording merge stages of resolved conflicts, allowing the conflicts to be restored.
 
 use std::io::{self, Write};
 

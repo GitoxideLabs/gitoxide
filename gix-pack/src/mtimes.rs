@@ -1,4 +1,4 @@
-//! Read and write Git's version-1 `.mtimes` sidecar files.
+//! Read and write Git's version-1 `.mtimes` sidecar files, which hold per-object modification times for cruft packs.
 //!
 //! Entries store epoch seconds in pack-index order. They preserve individual unreachable
 //! objects' ages when those objects are repacked, so repacking does not restart their grace period.
