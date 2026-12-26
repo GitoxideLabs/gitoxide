@@ -8,7 +8,6 @@
 
 use std::{ops::Range, path::PathBuf};
 
-use bstr::{BStr, ByteSlice};
 use filetime::FileTime;
 /// `gix_hash` is made available as it's part of the public API in various places.
 pub use gix_hash as hash;
@@ -44,6 +43,20 @@ pub struct PathList {
 }
 
 mod access;
+
+/// Configuration for [`State::prepare_icase_backing()`].
+pub mod accelerate {
+    /// How to build the tables for case-insensitive index lookups.
+    #[derive(Default, Debug, Copy, Clone, Eq, PartialEq)]
+    pub enum Mode {
+        /// For incremental updates, restricted walks or unknown workloads, probe the sorted
+        /// index first. Build file and directory tables independently as queries accumulate.
+        #[default]
+        Lazy,
+        /// For exhaustive walks, build both tables immediately in a single pass.
+        Eager,
+    }
+}
 
 ///
 pub mod init;
@@ -103,27 +116,18 @@ pub type PathStorage = Vec<u8>;
 /// The type to use and store paths to all entries, as reference
 pub type PathStorageRef = [u8];
 
-struct DirEntry<'a> {
-    /// The first entry in the directory
-    entry: &'a Entry,
-    /// One past the last byte of the directory in the path-backing
-    dir_end: usize,
-}
-
-impl DirEntry<'_> {
-    fn path<'a>(&self, state: &'a State) -> &'a BStr {
-        let range = self.entry.path.start..self.dir_end;
-        state.path_backing[range].as_bstr()
-    }
-}
-
 /// A backing store for accelerating lookups of entries in a case-sensitive and case-insensitive manner.
+///
+/// Reuse it across operations on the same borrowed index. With `gix-parallel/parallel`
+/// enabled, workers can share it and initialize each table at most once.
 pub struct AccelerateLookup<'a> {
-    /// The entries themselves, hashed by their full icase path.
-    /// Icase-clashes are handled in order of occurrence and are all available for iteration.
-    icase_entries: hashbrown::HashTable<&'a Entry>,
-    /// Each hash in this table corresponds to a directory containing one or more entries.
-    icase_dirs: hashbrown::HashTable<DirEntry<'a>>,
+    /// The index that owns the entries and paths used by both lookups.
+    index: &'a State,
+    /// Tracks full-path probes and lazily maps entry paths to positions in `index`.
+    files: access::Lookup<usize>,
+    /// Tracks directory probes separately and lazily maps each directory to an entry position
+    /// and the length of the directory prefix in that entry's path.
+    dirs: access::Lookup<access::DirEntry>,
 }
 
 /// An in-memory cache of a fully parsed git index file.

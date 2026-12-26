@@ -13,7 +13,10 @@ use crate::{
 #[expect(dead_code, reason = "to be used for when we handle checkouts/resets better")]
 mod sparse;
 
+mod icase;
 mod metadata;
+
+pub(crate) use icase::{DirEntry, Lookup};
 
 /// General information and entries
 impl State {
@@ -142,56 +145,18 @@ impl State {
 
     /// Return a data structure to help with case-insensitive lookups.
     ///
-    /// It's required perform any case-insensitive lookup.
-    /// TODO: needs multi-threaded insertion, raw-table to have multiple locks depending on bucket.
-    pub fn prepare_icase_backing(&self) -> AccelerateLookup<'_> {
-        let _span = gix_trace::detail!("prepare_icase_backing", entries = self.entries.len());
-        let mut out = AccelerateLookup::with_capacity(self.entries.len());
-        for entry in &self.entries {
-            let entry_path = entry.path(self);
-            let hash = AccelerateLookup::icase_hash(entry_path);
-            out.icase_entries
-                .insert_unique(hash, entry, |e| AccelerateLookup::icase_hash(e.path(self)));
-            if entry_is_dir(entry) {
-                out.icase_dirs.insert_unique(
-                    hash,
-                    crate::DirEntry {
-                        entry,
-                        dir_end: entry.path.end,
-                    },
-                    |dir| AccelerateLookup::icase_hash(dir.path(self)),
-                );
-            }
-
-            let mut last_pos = entry_path.len();
-            while let Some(slash_idx) = entry_path[..last_pos].rfind_byte(b'/') {
-                let dir = entry_path[..slash_idx].as_bstr();
-                last_pos = slash_idx;
-                let dir_range = entry.path.start..(entry.path.start + dir.len());
-
-                let hash = AccelerateLookup::icase_hash(dir);
-                if out
-                    .icase_dirs
-                    .find(hash, |dir| {
-                        dir.path(self) == self.path_backing[dir_range.clone()].as_bstr()
-                    })
-                    .is_none()
-                {
-                    out.icase_dirs.insert_unique(
-                        hash,
-                        crate::DirEntry {
-                            entry,
-                            dir_end: dir_range.end,
-                        },
-                        |dir| AccelerateLookup::icase_hash(dir.path(self)),
-                    );
-                } else {
-                    break;
-                }
-            }
+    /// The index must be sorted. Use [`AccelerateLookup::prepare_all()`] to switch from
+    /// lazy probing to exhaustive access without discarding previously built tables.
+    pub fn prepare_icase_backing(&self, mode: crate::accelerate::Mode) -> AccelerateLookup<'_> {
+        let lookup = AccelerateLookup {
+            index: self,
+            files: Lookup::new(),
+            dirs: Lookup::new(),
+        };
+        if mode == crate::accelerate::Mode::Eager {
+            lookup.prepare_all();
         }
-        gix_trace::debug!(directories = out.icase_dirs.len(), "stored directories");
-        out
+        lookup
     }
 
     /// Return the entry at `path` that is at the lowest available stage, using `lookup` for acceleration.
@@ -206,19 +171,7 @@ impl State {
         ignore_case: bool,
         lookup: &AccelerateLookup<'a>,
     ) -> Option<&'a Entry> {
-        lookup
-            .icase_entries
-            .find(AccelerateLookup::icase_hash(path), |e| {
-                let entry_path = e.path(self);
-                if entry_path == path {
-                    return true;
-                }
-                if !ignore_case {
-                    return false;
-                }
-                entry_path.eq_ignore_ascii_case(path)
-            })
-            .copied()
+        lookup.file(path, ignore_case)
     }
 
     /// Return the entry (at any stage) that is inside `directory`, or `None`,
@@ -233,19 +186,7 @@ impl State {
         ignore_case: bool,
         lookup: &AccelerateLookup<'a>,
     ) -> Option<&'a Entry> {
-        lookup
-            .icase_dirs
-            .find(AccelerateLookup::icase_hash(directory), |dir| {
-                let dir_path = dir.path(self);
-                if dir_path == directory {
-                    return true;
-                }
-                if !ignore_case {
-                    return false;
-                }
-                dir_path.eq_ignore_ascii_case(directory)
-            })
-            .map(|dir| dir.entry)
+        lookup.directory(directory, ignore_case)
     }
 
     /// Return the entry (at any stage) that is inside `directory`, or `None`,
@@ -490,24 +431,6 @@ impl State {
             self.walk_entry_stages(path, idx, Ordering::Greater).unwrap_or(idx) + 1,
         );
         Some(start..end)
-    }
-}
-
-impl AccelerateLookup<'_> {
-    fn with_capacity(cap: usize) -> Self {
-        let ratio_of_entries_to_dirs_in_webkit = 20; // 400k entries and 20k dirs
-        Self {
-            icase_entries: hashbrown::HashTable::with_capacity(cap),
-            icase_dirs: hashbrown::HashTable::with_capacity(cap / ratio_of_entries_to_dirs_in_webkit),
-        }
-    }
-    fn icase_hash(data: &BStr) -> u64 {
-        use std::hash::Hasher;
-        let mut hasher = fnv::FnvHasher::default();
-        for b in data.as_bytes() {
-            hasher.write_u8(b.to_ascii_lowercase());
-        }
-        hasher.finish()
     }
 }
 

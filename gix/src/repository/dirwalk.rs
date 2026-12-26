@@ -111,7 +111,9 @@ impl Repository {
         let git_dir_realpath =
             crate::path::realpath_opts(self.git_dir(), self.current_dir(), crate::path::realpath::MAX_SYMLINKS)?;
         let fs_caps = self.config.fs_capabilities(None)?;
-        let accelerate_lookup = fs_caps.ignore_case.then(|| index.prepare_icase_backing());
+        let accelerate_lookup = fs_caps
+            .ignore_case
+            .then(|| index.prepare_icase_backing(gix_index::accelerate::Mode::Lazy));
         let mut opts = gix_dir::walk::Options::from(options);
         opts.preserve_pathspec_exclusions = pathspec.search.matches_exclusions_as_results();
         let mut protected_worktrees = BTreeSet::new();
