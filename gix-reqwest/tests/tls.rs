@@ -4,6 +4,8 @@
     any(feature = "__rustls-aws-lc-rs", feature = "__native-tls")
 ))]
 
+mod support;
+
 use std::{convert::Infallible, future::Future, io, sync::Arc, time::Duration};
 
 use gix_reqwest::{Body, Certificate, Client, ClientBuilder};
@@ -104,6 +106,25 @@ async fn test_redirect_https_only_enforced_gh1312() {
         Some(INSECURE),
         "the error names the refused redirect target"
     );
+}
+
+// TODO: enable when test server supports TLS
+#[ignore]
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_uses_tls() {
+    let server = support::not_tcp::uds(move |_| async move { http::Response::default() });
+
+    let res = gix_reqwest::Client::builder()
+        .unix_socket(server.path())
+        .build()
+        .unwrap()
+        .get("https://yolo.local/foo")
+        .send()
+        .await
+        .expect("send request");
+
+    assert_eq!(res.status(), 200);
 }
 
 async fn get(host: &str, client: ClientBuilder) -> Result<String, gix_reqwest::Error> {
