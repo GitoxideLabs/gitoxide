@@ -22,10 +22,15 @@ pub fn verify(path: impl AsRef<Path>, format: OutputFormat, mut out: impl Write)
 
     let mut seen = HashSet::<(_, _)>::default();
     for entry in gix::mailmap::parse(&buf).filter_map(std::result::Result::ok) {
-        if !seen.insert((entry.old_email(), entry.old_name())) {
+        // Match the lookup keys used by `gix::mailmap::Snapshot`, keeping the original spelling for diagnostics.
+        let key = (
+            entry.old_email().to_ascii_lowercase(),
+            entry.old_name().map(|name| name.to_ascii_lowercase()),
+        );
+        if !seen.insert(key) {
             writeln!(
                 out,
-                "NOTE: entry ({:?}, {:?}) -> ({:?}, {:?}) is being overwritten",
+                "NOTE: entry ({:?}, {:?}) -> ({:?}, {:?}) shares a key with an earlier entry",
                 entry.old_email(),
                 entry.old_name(),
                 entry.new_email(),

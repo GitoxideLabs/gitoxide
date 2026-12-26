@@ -546,6 +546,26 @@ title "gix commit-graph"
 
 (with "gix free"
   snapshot="$snapshot/no-repo"
+  title "gix free mailmap verify"
+  (sandbox
+    cat >.mailmap <<'EOF'
+First <shared@example.com>
+Second <SHARED@example.com>
+Pat <first@example.com> Pat <shared@example.com>
+Other <other@example.com> Sam <shared@example.com>
+Last <last@example.com> PAT <shared@example.com>
+EOF
+    it "reports repeated mailmap keys ignoring ASCII case, keeping name-specific mappings separate" && {
+      "$exe_plumbing" --no-verbose free mailmap verify >actual
+      cat >expected <<'EOF'
+NOTE: entry ("SHARED@example.com", None) -> (None, Some("Second")) shares a key with an earlier entry
+NOTE: entry ("shared@example.com", Some("PAT")) -> (Some("last@example.com"), Some("Last")) shares a key with an earlier entry
+5 lines OK
+EOF
+      expect_run $SUCCESSFULLY diff -u expected actual
+    }
+  )
+
   title "gix free commit-graph verify"
   (when "verifying standalone commit-graphs"
     for object_format in sha1 sha256; do
