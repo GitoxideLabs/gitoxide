@@ -408,12 +408,7 @@ impl File {
     }
 
     /// Like [`Self::append`], but insert sections after `insert_after` when given.
-    /// Return the insertion cursor, advancing it past any inserted sections.
-    pub(crate) fn append_or_insert(
-        &mut self,
-        mut other: Self,
-        mut insert_after: Option<SectionId>,
-    ) -> Result<Option<SectionId>> {
+    pub(crate) fn append_or_insert(&mut self, mut other: Self, mut insert_after: Option<SectionId>) -> Result {
         let postmatter_section = if other
             .frontmatter_events
             .iter()
@@ -473,7 +468,7 @@ impl File {
         }
 
         if other.frontmatter_events.is_empty() {
-            return Ok(insert_after);
+            return Ok(());
         }
 
         match postmatter_section {
@@ -484,7 +479,7 @@ impl File {
             ),
             None => extend_with_separator(&mut self.frontmatter_events, separator, other.frontmatter_events),
         }
-        Ok(insert_after)
+        Ok(())
     }
 
     fn rebase_events(&mut self, offset: usize) -> Result {

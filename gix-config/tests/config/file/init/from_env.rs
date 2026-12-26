@@ -152,3 +152,30 @@ fn follow_include_paths() -> TestResult {
     assert_eq!(config.num_values(), 5);
     Ok(())
 }
+
+#[test]
+#[serial]
+fn includes_follow_environment_counter_order() -> TestResult {
+    let fixture = crate::scripted_fixture_read_only("include-remote-urls.sh")?;
+    let included = fixture.join("selected");
+    let _environment = gix_testtools::isolate_git_environment()?
+        .set("GIT_CONFIG_COUNT", "3")
+        .set("GIT_CONFIG_KEY_0", "include.path")
+        .set("GIT_CONFIG_VALUE_0", included.to_string_lossy())
+        .set("GIT_CONFIG_KEY_1", "test.marker")
+        .set("GIT_CONFIG_VALUE_1", "from-environment")
+        .set("GIT_CONFIG_KEY_2", "INCLUDE.PATH")
+        .set("GIT_CONFIG_VALUE_2", included.to_string_lossy());
+    let config = File::from_env(init::Options {
+        includes: includes::Options::follow(Default::default(), Default::default()),
+        ..Default::default()
+    })?
+    .expect("configuration was supplied through the environment");
+    let expected = fs::read_to_string(fixture.join("expected-env"))?;
+    assert_eq!(
+        config.raw_values("test.marker")?,
+        expected.lines().collect::<Vec<_>>(),
+        "the later include takes effect after the intervening environment setting"
+    );
+    Ok(())
+}

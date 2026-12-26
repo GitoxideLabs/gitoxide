@@ -1,23 +1,27 @@
-use std::path::{Path, PathBuf};
+use std::{
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 use bstr::{BStr, BString, ByteSlice, ByteVec};
-use gix_error::{OptionExt, Result, ResultExt, message, not_found};
-use gix_parallel::OwnShared;
+use gix_error::{OptionExt, Result, ResultExt, message, not_found, validation};
 use gix_ref::Category;
 
-use crate::{
-    File, file,
-    file::{Metadata, SectionId, includes, init},
-};
+use crate::{File, file::init, parse::Event};
+
+mod resolve;
 
 impl File {
     /// Traverse all `include` and `includeIf` directives found in this instance and follow them, loading the
     /// referenced files from their location and adding their content right past the value that included them.
+    /// A section is split when inserted sections are followed by more values in the including section.
     /// `gitdir` and `gitdir/i` conditions match the strictly resolved Git directory first, then its absolute spelling
-    /// without resolving symlinks. A relative Git directory requires a working directory in
+    /// without resolving symlinks. Patterns starting with `./` use the real parent of the including config file as a
+    /// literal prefix. A relative Git directory requires a working directory in
     /// [`conditional::Context`]. On Windows, drive-less rooted include paths use the current drive.
     /// `hostname:<glob>` matches the hostname provided by [`conditional::Context::hostname`] case-sensitively,
     /// even outside a repository.
+    /// `hasconfig:remote.*.url` conditions look ahead through the sources and includes for remote URLs.
     ///
     /// # Limitations
     ///
@@ -25,16 +29,6 @@ impl File {
     ///   times. It's recommended use is as part of a multi-step bootstrapping which needs fine-grained control,
     ///   and unless that's given one should prefer one of the other ways of initialization that resolve includes
     ///   at the right time.
-    ///
-    /// # Deviation
-    ///
-    /// - included values are added after the _section_ that included them, not directly after the value. This is
-    ///   a deviation from how git does it, as it technically adds new value right after the include path itself,
-    ///   technically 'splitting' the section. This can only make a difference if the `include` section also has values
-    ///   which later overwrite portions of the included file, which seems unusual as these would be related to `includes`.
-    ///   We can fix this by 'splitting' the include section if needed so the included sections are put into the right place.
-    /// - `hasconfig:remote.*.url` will not prevent itself to include files with `[remote "name"]\nurl = x` values, but it also
-    ///   won't match them, i.e. one cannot include something that will cause the condition to match or to always be true.
     pub fn resolve_includes(&mut self, options: init::Options<'_>) -> Result {
         self.resolve_includes_with_observer(options, |_| {})
     }
@@ -50,148 +44,49 @@ impl File {
         options: init::Options<'_>,
         mut observe: impl FnMut(&Path),
     ) -> Result {
-        if options.includes.max_depth == 0 {
-            return Ok(());
-        }
-        resolve_includes_recursive(None, self, 0, options, &mut State::new(&mut Vec::new(), &mut observe))
+        let mut buf = Vec::new();
+        resolve_with_observer(self, &mut buf, options, &mut observe)
     }
 }
 
 pub(crate) fn resolve(config: &mut File, buf: &mut Vec<u8>, options: init::Options<'_>) -> Result {
-    resolve_includes_recursive(None, config, 0, options, &mut State::new(buf, &mut |_| {}))
+    resolve_with_observer(config, buf, options, &mut |_| {})
 }
 
-struct State<'a> {
-    buf: &'a mut Vec<u8>,
-    observe: &'a mut dyn FnMut(&Path),
-    hostname: Option<Result<BString>>,
-}
-
-impl<'a> State<'a> {
-    fn new(buf: &'a mut Vec<u8>, observe: &'a mut dyn FnMut(&Path)) -> Self {
-        State {
-            buf,
-            observe,
-            hostname: None,
-        }
-    }
-}
-
-fn resolve_includes_recursive(
-    search_config: Option<&File>,
-    target_config: &mut File,
-    depth: u8,
+fn resolve_with_observer(
+    config: &mut File,
+    buf: &mut Vec<u8>,
     options: init::Options<'_>,
-    state: &mut State<'_>,
+    observe: &mut dyn FnMut(&Path),
 ) -> Result {
-    if depth == options.includes.max_depth {
-        return if options.includes.err_on_max_depth_exceeded {
-            Err(message!(
-                "The maximum allowed length {} of the file include chain built by following nested resolve_includes is exceeded",
-                options.includes.max_depth
-            ).validation_error())
-        } else {
-            Ok(())
-        };
+    resolve::Resolver {
+        options,
+        buf,
+        observe,
+        remote_urls: None,
+        hostname: None,
     }
-
-    for id in target_config.section_order.clone().into_iter() {
-        let section = &target_config.sections[&id];
-        let header = &section.header;
-        let backing = &target_config.backing;
-        let header_name = header.name.as_bstr_in(backing);
-        let mut paths = None;
-        if header_name.eq_ignore_ascii_case(b"include") && header.subsection_name.is_none() {
-            paths = Some(gather_paths(section, backing));
-        } else if header_name.eq_ignore_ascii_case(b"includeIf")
-            && let Some(condition) = &header.subsection_name
-        {
-            let target_config_path = section.meta.path.as_deref();
-            if include_condition_match(
-                condition.value_in(backing),
-                target_config_path,
-                search_config.unwrap_or(target_config),
-                options.includes,
-                &mut state.hostname,
-            )? {
-                paths = Some(gather_paths(section, backing));
-            }
-        }
-        if let Some(paths) = paths {
-            insert_includes_recursively(id, paths, target_config, depth, options, state)?;
-        }
-    }
-    Ok(())
+    .resolve(config, None, 0)
 }
 
-fn insert_includes_recursively(
-    section_id: SectionId,
-    include_paths: Vec<crate::Path>,
-    target_config: &mut File,
-    depth: u8,
-    options: init::Options<'_>,
-    state: &mut State<'_>,
-) -> Result {
-    let meta = OwnShared::clone(&target_config.sections[&section_id].meta);
-    let mut insert_after = Some(section_id);
-    for config_path in include_paths {
-        let target_config_path = meta.path.as_deref();
-        let config_path = match resolve_path(config_path, target_config_path, options.includes)? {
-            Some(p) => p,
-            None => continue,
-        };
-        (state.observe)(&config_path);
-        if !config_path.is_file() {
-            continue;
-        }
-
-        let buf = &mut *state.buf;
-        buf.clear();
-        std::io::copy(
-            &mut std::fs::File::open(&config_path).or_raise(|| {
-                message!(
-                    "Could not read included configuration file at \"{}\"",
-                    config_path.display()
-                )
-            })?,
-            buf,
-        )
-        .or_raise(|| message("Failed to copy configuration file into buffer"))?;
-        let config_meta = Metadata {
-            path: Some(config_path),
-            trust: meta.trust,
-            level: meta.level + 1,
-            source: meta.source,
-        };
-        let no_follow_options = init::Options {
-            includes: includes::Options::no_follow(),
-            ..options
-        };
-
-        let mut include_config = File::from_bytes_owned(buf, config_meta, no_follow_options)
-            .or_raise(|| message("Could not parse included configuration file"))?;
-        resolve_includes_recursive(Some(target_config), &mut include_config, depth + 1, options, state)?;
-
-        insert_after = target_config
-            .append_or_insert(include_config, insert_after)
-            .or_raise(|| message("Could not append included configuration"))?;
-    }
-    Ok(())
-}
-
-fn gather_paths(section: &file::SectionData, backing: &[u8]) -> Vec<crate::Path> {
-    section
-        .body
-        .values_in(backing, "path")
-        .into_iter()
-        .map(crate::Path::from)
-        .collect()
+fn split_after_directive(events: &[Event], value_end: usize) -> Option<usize> {
+    let rest = &events[value_end..];
+    let next_key = rest
+        .iter()
+        .position(|event| matches!(event, Event::SectionValueName(_)))?;
+    // Keep the inline comment with its directive and the next newline with the continuation header.
+    Some(
+        value_end
+            + rest[..next_key]
+                .iter()
+                .position(|event| matches!(event, Event::Newline(_)))
+                .unwrap_or(next_key),
+    )
 }
 
 fn include_condition_match(
     condition: &BStr,
     target_config_path: Option<&Path>,
-    search_config: &File,
     options: Options<'_>,
     hostname: &mut Option<Result<BString>>,
 ) -> Result<bool> {
@@ -222,32 +117,6 @@ fn include_condition_match(
             Ok(hostname.get_or_insert_with(lookup).as_ref().is_ok_and(|hostname| {
                 gix_glob::wildmatch(condition, hostname.as_bstr(), gix_glob::wildmatch::Mode::empty())
             }))
-        }
-        b"hasconfig" => {
-            let mut tokens = condition.splitn(2, |b| *b == b':');
-            let (key_glob, value_glob) = match (tokens.next(), tokens.next()) {
-                (Some(a), Some(b)) => (a, b),
-                _ => return Ok(false),
-            };
-            if key_glob.as_bstr() != "remote.*.url" {
-                return Ok(false);
-            }
-            let Some(sections) = search_config.sections_by_name("remote") else {
-                return Ok(false);
-            };
-            for remote in sections {
-                for url in remote.values("url") {
-                    let glob_matches = gix_glob::wildmatch(
-                        value_glob.as_bstr(),
-                        url.as_ref(),
-                        gix_glob::wildmatch::Mode::NO_MATCH_SLASH_LITERAL,
-                    );
-                    if glob_matches {
-                        return Ok(true);
-                    }
-                }
-            }
-            Ok(false)
         }
         _ => Ok(false),
     }
@@ -374,35 +243,57 @@ fn gitdir_matches(
         pattern_path = gix_path::to_unix_separators_on_windows(pattern_path).into_owned();
     }
 
+    let match_descendants = pattern_path.ends_with(b"/");
+    let mut literal_prefix = BString::default();
     if let Some(relative_pattern_path) = pattern_path.strip_prefix(b"./") {
         if !err_on_missing_config_path && target_config_path.is_none() {
             return Ok(false);
         }
-        let parent_dir = target_config_path
-            .ok_or_raise(|| {
-                not_found("Include paths from environment variables must not be relative as no config file path exists as root")
-            })?
+        let target_config_path = target_config_path.ok_or_raise(|| {
+            not_found(
+                "Include paths from environment variables must not be relative as no config file path exists as root",
+            )
+        })?;
+        let real_config_path = if cfg!(unix) {
+            match target_config_path.canonicalize() {
+                Err(err) if err.kind() == ErrorKind::NotFound => gix_path::realpath(target_config_path),
+                path => path.or_error(),
+            }
+        } else {
+            gix_path::realpath(target_config_path)
+        }
+        .or_raise(|| message("Could not resolve the including configuration file to its real path"))?;
+        let parent_dir = real_config_path
             .parent()
-            .expect("config path can never be /");
-        let mut joined_path = gix_path::to_unix_separators_on_windows(gix_path::into_bstr(parent_dir)?).into_owned();
-        joined_path.push(b'/');
-        joined_path.extend_from_slice(relative_pattern_path);
-        pattern_path = joined_path;
-    }
-
-    // NOTE: this special handling of leading backslash is needed to do it like git does
-    if pattern_path.iter().next() != Some(&(std::path::MAIN_SEPARATOR as u8))
+            .ok_or_raise(|| validation("The including configuration path must have a parent directory"))?;
+        literal_prefix = gix_path::to_unix_separators_on_windows(gix_path::into_bstr(parent_dir)?).into_owned();
+        if !literal_prefix.ends_with(b"/") {
+            literal_prefix.push(b'/');
+        }
+        pattern_path = relative_pattern_path.into();
+    } else if pattern_path.iter().next() != Some(&(std::path::MAIN_SEPARATOR as u8))
         && !gix_path::from_bstr(pattern_path.clone())?.is_absolute()
     {
+        // A leading backslash anchors a pattern on Windows.
         pattern_path.insert_str(0, "**/");
     }
-    if pattern_path.ends_with(b"/") {
+    if match_descendants {
         pattern_path.push_str("**");
     }
 
     let match_mode = gix_glob::wildmatch::Mode::NO_MATCH_SLASH_LITERAL | wildmatch_mode;
-    if gix_glob::wildmatch(pattern_path.as_bstr(), expanded_git_dir.as_ref(), match_mode) {
-        return Ok(true);
+    let matches = |path: &BStr| {
+        let (prefix, path) = path.split_at_checked(literal_prefix.len())?;
+        let prefix_matches = if match_mode.contains(gix_glob::wildmatch::Mode::IGNORE_CASE) {
+            prefix.eq_ignore_ascii_case(&literal_prefix)
+        } else {
+            prefix == literal_prefix.as_slice()
+        };
+        prefix_matches.then(|| gix_glob::wildmatch(pattern_path.as_bstr(), path.as_bstr(), match_mode))
+    };
+    match matches(expanded_git_dir.as_ref()) {
+        Some(false) => {}
+        result => return Ok(result.unwrap_or(false)),
     }
 
     let git_dir_spelling = gix_path::into_bstr(git_dir)?;
@@ -414,11 +305,7 @@ fn gitdir_matches(
             gix_path::into_bstr(cwd.join(git_dir))?
         },
     );
-    Ok(gix_glob::wildmatch(
-        pattern_path.as_bstr(),
-        absolute_git_dir.as_ref(),
-        match_mode,
-    ))
+    Ok(matches(absolute_git_dir.as_ref()).unwrap_or(false))
 }
 
 fn check_interpolation_result(disable: bool, res: Result<impl Into<PathBuf>>) -> Result<Option<PathBuf>> {
@@ -435,12 +322,12 @@ fn check_interpolation_result(disable: bool, res: Result<impl Into<PathBuf>>) ->
 fn resolve_path(
     path: crate::Path,
     target_config_path: Option<&Path>,
-    includes::Options {
+    Options {
         interpolate: context,
         err_on_interpolation_failure,
         err_on_missing_config_path,
         ..
-    }: includes::Options<'_>,
+    }: Options<'_>,
 ) -> Result<Option<PathBuf>> {
     let path = match check_interpolation_result(err_on_interpolation_failure, path.interpolate(context))
         .or_raise(|| message("Could not interpolate include path"))?

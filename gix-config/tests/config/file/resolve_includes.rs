@@ -102,6 +102,8 @@ fn hostname_lookup_is_lazy_and_shared_with_nested_includes() -> TestResult {
         assert_eq!(calls.load(Ordering::Relaxed), 0, "unrelated sections need no hostname");
 
         let mut config: gix_config::File = r#"
+            [includeIf "hasconfig:remote.*.url:https://example.org/repo"]
+                path = ~/inactive.config
             [includeIf "hostname:other"]
                 path = ~/inactive.config
             [include]
@@ -112,7 +114,7 @@ fn hostname_lookup_is_lazy_and_shared_with_nested_includes() -> TestResult {
         assert_eq!(
             calls.load(Ordering::Relaxed),
             1,
-            "nested conditions reuse the first lookup, including errors"
+            "URL scanning and nested includes share one hostname lookup, including errors"
         );
         let mut expected = vec!["shared", "unconditional"];
         if available {

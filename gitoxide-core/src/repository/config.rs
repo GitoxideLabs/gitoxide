@@ -55,37 +55,28 @@ pub fn show(
     }
     repo.reload_with(|options| options.cli_overrides(overrides))?;
     let config = repo.config_snapshot();
-    if let Some(frontmatter) = config.frontmatter() {
-        for event in frontmatter {
-            event.write_to(&mut out).or_error()?;
-        }
-    }
     let filters: Vec<_> = filters.into_iter().map(Filter::new).collect();
     let mut last_meta = None;
-    let mut it = config.sections_and_postmatter().peekable();
-    while let Some((section, matter)) = it.next() {
-        if !filters.is_empty() && !filters.iter().any(|filter| filter.matches_section(&section)) {
-            continue;
-        }
-
-        let meta = section.meta();
-        if last_meta != Some(meta) {
-            write_meta(meta, &mut out).or_error()?;
-        }
-        last_meta = Some(meta);
-
-        section.write_to(&mut out).or_error()?;
-        for event in matter {
-            event.write_to(&mut out).or_error()?;
-        }
-        if it
-            .peek()
-            .is_some_and(|(next_section, _)| next_section.header().name() != section.header().name())
-        {
-            writeln!(&mut out).or_error()?;
-        }
-    }
-    Ok(())
+    let mut last_name = None;
+    config
+        .write_to_filter_with(
+            &mut out,
+            |section| filters.is_empty() || filters.iter().any(|filter| filter.matches_section(section)),
+            |section, out| {
+                let name = section.header().name();
+                if last_name.is_some_and(|previous| previous != name) {
+                    writeln!(out)?;
+                }
+                last_name = Some(name);
+                let meta = section.meta();
+                if last_meta != Some(meta) {
+                    write_meta(meta, out)?;
+                }
+                last_meta = Some(meta);
+                Ok(())
+            },
+        )
+        .or_error()
 }
 
 /// Format the git configuration file at `in_file`, or the repository-local configuration if `in_file`
@@ -178,7 +169,7 @@ impl Filter {
     }
 }
 
-fn write_meta(meta: &gix::config::file::Metadata, out: &mut impl std::io::Write) -> std::io::Result<()> {
+fn write_meta(meta: &gix::config::file::Metadata, out: &mut dyn std::io::Write) -> std::io::Result<()> {
     writeln!(
         out,
         "# From \"{}\" ({:?}{}{})",

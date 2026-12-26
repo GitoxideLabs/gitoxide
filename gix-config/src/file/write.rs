@@ -19,8 +19,19 @@ impl File {
     /// Insert line endings as needed to preserve section boundaries.
     pub fn write_to_filter(
         &self,
+        out: &mut dyn std::io::Write,
+        filter: impl FnMut(&SectionRef<'_>) -> bool,
+    ) -> std::io::Result<()> {
+        self.write_to_filter_with(out, filter, |_, _| Ok(()))
+    }
+
+    /// Like [`Self::write_to_filter`], calling `before_section` at the start of the line preceding each emitted header.
+    /// Any text the callback writes must end with a newline.
+    pub fn write_to_filter_with<'a>(
+        &'a self,
         mut out: &mut dyn std::io::Write,
-        mut filter: impl FnMut(&SectionRef<'_>) -> bool,
+        mut filter: impl FnMut(&SectionRef<'a>) -> bool,
+        mut before_section: impl FnMut(&SectionRef<'a>, &mut dyn std::io::Write) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
         let nl = self.detect_newline_style();
 
@@ -39,6 +50,7 @@ impl File {
             for _ in 0..separator_newlines {
                 out.write_all(nl)?;
             }
+            before_section(&section, &mut *out)?;
             section.write_to(&mut *out)?;
 
             let body = section_data.body.0.as_ref();

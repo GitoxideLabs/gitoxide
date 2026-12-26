@@ -108,28 +108,31 @@ fn configuration_sources_obey_permissions_and_include_conditions() -> TestResult
 }
 
 #[test]
-fn environment_include_conditions_are_resolved_separately() -> TestResult {
+fn environment_and_file_include_conditions_share_remote_urls() -> TestResult {
     if gix_testtools::run_in_isolated_process()? {
         return Ok(());
     }
     let dir = tempdir()?;
     std::fs::write(dir.path().join("config"), "[remote \"origin\"]\nurl = local\n")?;
     let included = dir.path().join("environment-include");
-    let inactive = dir.path().join("must-not-include");
+    let conditional = dir.path().join("conditional");
     let _env = Env::new()
         .set("GIT_CONFIG_COUNT", "2")
         .set("GIT_CONFIG_KEY_0", "include.path")
         .set("GIT_CONFIG_VALUE_0", included.to_str().expect("UTF-8 temporary path"))
         .set("GIT_CONFIG_KEY_1", "includeIf.hasconfig:remote.*.url:local.path")
-        .set("GIT_CONFIG_VALUE_1", inactive.to_str().expect("UTF-8 temporary path"));
+        .set(
+            "GIT_CONFIG_VALUE_1",
+            conditional.to_str().expect("UTF-8 temporary path"),
+        );
     let mut permissions = Permissions::isolated();
     permissions.config.env = true;
     permissions.config.includes = true;
     let cache = cache(dir.path(), permissions)?;
     assert_eq!(
         cache.source_paths,
-        [dir.path().join("config"), included],
-        "environment includes must not gain access to remote URLs from file configuration"
+        [conditional, dir.path().join("config"), included],
+        "environment includes can match URLs from file configuration"
     );
     Ok(())
 }

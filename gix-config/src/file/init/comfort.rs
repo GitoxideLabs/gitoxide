@@ -13,7 +13,8 @@ use std::{
 ///
 /// ### Limitations
 ///
-/// `hostname` conditions work without a repository, but `gitdir` and `onbranch` lack repository context.
+/// `hostname` conditions work without a repository. Conditions that require a repository are skipped
+/// when loading global configuration on its own.
 ///
 /// Also note that relevant information to interpolate paths will be obtained from the environment or other
 /// source on unix.
@@ -29,10 +30,13 @@ impl File {
     /// Note that the file might [be empty][File::is_void()] in case no configuration file was found.
     pub fn from_globals() -> Result<File> {
         let home = gix_path::env::home_dir();
-        Self::from_globals_with_includes(init::includes::Options::follow_without_conditional(home.as_deref()))
+        Self::from_globals_with_options(init::Options {
+            includes: init::includes::Options::follow_without_conditional(home.as_deref()),
+            ..Default::default()
+        })
     }
 
-    fn from_globals_with_includes(includes: init::includes::Options<'_>) -> Result<File> {
+    fn from_globals_with_options(options: init::Options<'_>) -> Result<File> {
         let metas = [
             source::Kind::GitInstallation,
             source::Kind::System,
@@ -54,10 +58,6 @@ impl File {
             .into()
         });
 
-        let options = init::Options {
-            includes,
-            ..Default::default()
-        };
         File::from_paths_metadata(metas, options).map(Option::unwrap_or_default)
     }
 
@@ -115,7 +115,7 @@ impl File {
                 .storage_location(&mut gix_path::env::var)
                 .expect("location available for local"),
         );
-        let mut local = Self::from_path_no_includes(path, source)
+        let local = Self::from_path_no_includes(path, source)
             .or_raise(|| message("Could not read repository-local configuration"))?;
 
         let worktree = match local.boolean("extensions.worktreeConfig") {
@@ -150,26 +150,20 @@ impl File {
             ..Default::default()
         };
 
-        let mut globals = Self::from_globals_with_includes(init::includes::Options::no_follow())
+        let mut globals = Self::from_globals_with_options(Default::default())
             .or_raise(|| message("Could not read global configuration"))?;
-        globals
-            .resolve_includes(options)
-            .or_raise(|| message("Could not resolve includes in global configuration"))?;
-        local
-            .resolve_includes(options)
-            .or_raise(|| message("Could not resolve includes in repository-local configuration"))?;
-
         globals.append(local)?;
-        if let Some(mut worktree) = worktree {
-            worktree
-                .resolve_includes(options)
-                .or_raise(|| message("Could not resolve includes in worktree configuration"))?;
+        if let Some(worktree) = worktree {
             globals.append(worktree)?;
         }
-        let environment =
-            Self::from_environment_overrides().or_raise(|| message("Could not read environment configuration"))?;
-        globals.append(environment)?;
-
+        if let Some(environment) =
+            Self::from_env(Default::default()).or_raise(|| message("Could not read environment configuration"))?
+        {
+            globals.append(environment)?;
+        }
+        globals
+            .resolve_includes(options)
+            .or_raise(|| message("Could not resolve includes in repository configuration"))?;
         Ok(globals)
     }
 }

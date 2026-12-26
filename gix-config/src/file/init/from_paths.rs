@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 
 use crate::{
     File,
-    file::{Metadata, init::Options},
+    file::{Metadata, includes, init::Options},
 };
 
 /// Instantiation from one or more paths
@@ -37,6 +37,7 @@ impl File {
     /// Constructs a `git-config` file from the provided metadata, which must include a path to read from or be ignored.
     /// Returns `Ok(None)` if there was not a single input path provided, which is a possibility due to
     /// [`Metadata::path`] being an `Option`.
+    /// Remote URL conditions can look ahead across all loaded files.
     /// If an input path doesn't exist, the entire operation will abort. See [`from_paths_metadata_buf()`][Self::from_paths_metadata_buf()]
     /// for a more powerful version of this method.
     pub fn from_paths_metadata(
@@ -107,7 +108,7 @@ impl File {
             }
             meta.path = Some(path);
 
-            let config = Self::from_bytes_owned(buf, meta, options)
+            let config = Self::from_bytes_no_includes(buf, meta, options)
                 .or_raise(|| message("Could not initialize configuration from a path"))?;
             match &mut target {
                 None => {
@@ -117,6 +118,11 @@ impl File {
                     target.append(config)?;
                 }
             }
+        }
+        if let Some(config) = target.as_mut() {
+            includes::resolve(config, buf, options)
+                .or_raise(|| message("Could not resolve configuration includes"))
+                .or_raise(|| message("Could not initialize configuration from a path"))?;
         }
         Ok(target)
     }

@@ -102,6 +102,11 @@ fn from_git_dir() -> TestResult {
         "globals resolve their includes"
     );
     assert_eq!(
+        config.raw_values("a.system-override")?,
+        ["base", "from-b.config"],
+        "the global include is expanded only once"
+    );
+    assert_eq!(
         config.string_by("a", None, "user").expect("present"),
         "from-user.config",
         "per-user configuration"

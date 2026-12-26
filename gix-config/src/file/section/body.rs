@@ -119,12 +119,21 @@ impl BodyData {
         backing: &'a [u8],
         value_name: &'a str,
     ) -> impl Iterator<Item = Option<BString>> + 'a {
+        self.values_with_end_in(backing, value_name).map(|(_, value)| value)
+    }
+
+    /// Yield each value and the index immediately after its last event.
+    pub(crate) fn values_with_end_in<'a>(
+        &'a self,
+        backing: &'a [u8],
+        value_name: &'a str,
+    ) -> impl Iterator<Item = (usize, Option<BString>)> + 'a {
         let key = ValueName::from_str_unchecked(value_name);
         let mut expect_value = false;
         let mut has_separator = false;
         let mut concatenated_value = BString::default();
 
-        self.0.iter().filter_map(move |event| {
+        self.0.iter().enumerate().filter_map(move |(index, event)| {
             match event {
                 Event::SectionValueName(event_key) => {
                     expect_value = event_key.as_bstr_in(backing).eq_ignore_ascii_case(key.0.as_slice());
@@ -134,7 +143,10 @@ impl BodyData {
                 Event::Value(v) if expect_value => {
                     expect_value = false;
                     // The parser emits an empty value event even when the `=` is absent.
-                    return Some(has_separator.then(|| normalize(v.as_slice_in(backing)).into_owned()));
+                    return Some((
+                        index + 1,
+                        has_separator.then(|| normalize(v.as_slice_in(backing)).into_owned()),
+                    ));
                 }
                 Event::ValueNotDone(v) if expect_value => {
                     concatenated_value.push_str(v.as_slice_in(backing));
@@ -143,7 +155,7 @@ impl BodyData {
                     expect_value = false;
                     concatenated_value.push_str(v.as_slice_in(backing));
                     let concatenated_value = std::mem::take(&mut concatenated_value);
-                    return Some(Some(normalize(&concatenated_value).into_owned()));
+                    return Some((index + 1, Some(normalize(&concatenated_value).into_owned())));
                 }
                 _ => (),
             }
