@@ -46,7 +46,7 @@ title "Porcelain ${kind}"
 
             it "traces the path with its full commit ID" && {
               WITH_SNAPSHOT="$PWD/expected" \
-              expect_run $SUCCESSFULLY "$exe" -q -c core.abbrev=no tool query . trace-path file
+              expect_run $SUCCESSFULLY "$exe" -q -r . -c core.abbrev=no tool query trace-path file
             }
           )
         )
@@ -129,7 +129,7 @@ title "Porcelain ${kind}"
           (with "a branch name that doesn't exist"
             it "fails and shows a decent enough error message" && {
               WITH_SNAPSHOT="$snapshot/invalid-branch-name-failure" \
-              expect_run_sh $WITH_FAILURE "$exe -q t estimate-hours . foobar"
+              expect_run_sh $WITH_FAILURE "$exe -q -r . t estimate-hours foobar"
             }
           )
         )

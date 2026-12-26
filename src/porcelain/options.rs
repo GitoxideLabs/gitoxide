@@ -8,6 +8,10 @@ use crate::shared::{ConfigOverrides, TraceOptions};
 #[clap(name = "ein", about = "The rusty git", version = option_env!("GIX_VERSION"))]
 #[clap(subcommand_required = true)]
 pub struct Args {
+    /// The repository to access. Defaults to the current working directory.
+    #[clap(short = 'r', long)]
+    pub repository: Option<PathBuf>,
+
     #[command(flatten)]
     pub config: ConfigOverrides,
 
@@ -29,12 +33,12 @@ pub struct Args {
 
 #[derive(Debug, clap::Subcommand)]
 pub enum Subcommands {
-    /// Initialize the repository in the current directory.
+    /// Initialize a Git repository.
     #[clap(visible_alias = "initialize")]
     Init {
         /// The directory in which to initialize a new git repository.
         ///
-        /// Defaults to the current working directory.
+        /// Defaults to the top-level `--repository` path.
         directory: Option<PathBuf>,
     },
     /// A selection of useful tools.
@@ -69,9 +73,8 @@ pub enum ToolCommands {
         #[clap(long, short = 'd')]
         debug: bool,
         /// The directory in which to find all git repositories.
-        ///
-        /// Defaults to the current working directory.
-        root: Option<PathBuf>,
+        #[clap(default_value = ".")]
+        root: PathBuf,
     },
     /// Move all repositories found in a directory into a structure matching their clone URLs.
     ///
@@ -87,11 +90,9 @@ pub enum ToolCommands {
         /// The operation will be in dry-run mode unless this flag is set.
         execute: bool,
 
-        #[clap(long, short = 'f')]
         /// The directory to use when finding input repositories to move into position.
-        ///
-        /// Defaults to the current working directory.
-        repository_source: Option<PathBuf>,
+        #[clap(long, short = 'f', default_value = ".")]
+        repository_source: PathBuf,
 
         #[clap(long, short = 't')]
         /// The directory to which to move repositories found in the repository-source.
@@ -106,8 +107,6 @@ pub enum ToolCommands {
 
 #[cfg(feature = "gitoxide-core-tools")]
 pub mod tools {
-    use std::path::PathBuf;
-
     use gix::bstr::BString;
 
     #[cfg(feature = "gitoxide-core-tools-query")]
@@ -127,9 +126,7 @@ pub mod tools {
         /// This is an expensive option, and typically cuts speed in half.
         #[arg(long, short = 'C')]
         pub find_copies_harder: bool,
-        /// Path to the Git repository to generate the database for.
-        #[arg(default_value = ".")]
-        pub repo_dir: std::path::PathBuf,
+
         #[clap(subcommand)]
         pub cmd: Option<query::Command>,
     }
@@ -159,10 +156,6 @@ pub mod tools {
         visible_alias = "hours"
     )]
     pub struct EstimateHours {
-        /// The directory containing a '.git/' folder.
-        #[clap(value_parser = validator::IsRepo)]
-        #[clap(default_value = ".")]
-        pub working_dir: PathBuf,
         /// The name of the revision as spec, like 'HEAD' or 'main' at which to start iterating the commit graph.
         #[clap(default_value("HEAD"), value_parser = crate::shared::AsBString)]
         pub rev_spec: BString,
@@ -184,52 +177,5 @@ pub mod tools {
         /// due to using different names or email addresses.
         #[clap(short = 'i', long)]
         pub omit_unify_identities: bool,
-    }
-
-    mod validator {
-        use std::{ffi::OsStr, path::PathBuf};
-
-        use gix::{
-            Result,
-            error::{ErrorExt, ResultExt, message},
-        };
-
-        #[derive(Clone)]
-        pub struct IsRepo;
-
-        impl clap::builder::TypedValueParser for IsRepo {
-            type Value = PathBuf;
-
-            fn parse_ref(
-                &self,
-                cmd: &clap::Command,
-                _arg: Option<&clap::Arg>,
-                value: &OsStr,
-            ) -> std::result::Result<Self::Value, clap::Error> {
-                assure_is_repo(value).map_err(|e| {
-                    let mut err = clap::Error::new(clap::error::ErrorKind::InvalidValue).with_cmd(cmd);
-                    err.insert(
-                        clap::error::ContextKind::InvalidValue,
-                        clap::error::ContextValue::String(e.to_string()),
-                    );
-                    err
-                })?;
-                Ok(value.into())
-            }
-        }
-
-        fn assure_is_repo(dir: &OsStr) -> Result<()> {
-            let git_dir = PathBuf::from(dir).join(".git");
-            let p = gix::path::realpath(&git_dir)
-                .or_raise(|| message!("Could not canonicalize git repository at \"{}\"", git_dir.display()))?;
-            if p.extension().unwrap_or_default() == "git"
-                || p.file_name().unwrap_or_default() == ".git"
-                || p.join("HEAD").is_file()
-            {
-                Ok(())
-            } else {
-                Err(message!("Path \"{}\" needs to be a directory containing \".git/\"", p.display()).raise())
-            }
-        }
     }
 }
