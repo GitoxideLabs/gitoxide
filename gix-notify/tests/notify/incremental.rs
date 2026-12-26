@@ -74,10 +74,24 @@ fn new_pooled_subscribers_preserve_queued_events_and_cover_new_directories() -> 
     let pool = WatchPool::default();
     let mut parent = pool.watcher();
     parent.replace([watch(&root, false), watch(&nested, false)])?;
+    let mut probe = pool.watcher();
+    probe.replace([watch(&nested, false)])?;
     let generation = parent.drain(Budget::default()).generation;
+    let probe_generation = probe.drain(Budget::default()).generation;
     let queued = nested.join("queued");
     std::fs::write(&queued, "before registration")?;
-    wait_until_ready(&parent, Instant::now() + Duration::from_secs(5));
+    // The event for `queued` must be in `parent`'s queue before more subscribers are added. Otherwise,
+    // this test could pass even if adding them discarded queued events.
+    //
+    // Calling `parent.drain()` to check would remove the event from that queue. Instead, call
+    // `probe.drain()` until it returns the event: `probe` also watches `nested`, but has its own queue.
+    // The pool delivers an event to all current subscribers before adding any others, so `parent` will
+    // have it too.
+    //
+    // `parent.is_ready()` wouldn't be enough. It is true after any event, and on macOS, events from
+    // creating the directories above can still arrive at this point.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    wait_for_paths(&mut probe, &queued, probe_generation, deadline)?;
 
     let mut subscribers = pool.watchers([[watch(&child, true)], [watch(&sibling, false)], [watch(&nested, true)]])?;
     let baseline = |watcher: &mut Watcher| {
