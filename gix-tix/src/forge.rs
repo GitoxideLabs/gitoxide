@@ -24,8 +24,10 @@ enum Repository {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Target {
     repository: Repository,
+    upstream: Option<String>,
     git_dir: PathBuf,
     notes_ref: FullName,
+    fallback_notes_ref: Option<FullName>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -43,6 +45,8 @@ pub(crate) enum Status {
 pub(crate) struct Ci {
     pub status: Status,
     pub pull_request: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
 }
 
 impl Ci {
@@ -75,10 +79,10 @@ pub(crate) struct Run {
     pub ci: Ci,
 }
 
-pub(crate) type Runs = BTreeMap<u64, Run>;
+pub(crate) type Runs = BTreeMap<String, Run>;
 
 impl Run {
-    pub(crate) fn remember(self, runs: &mut Runs, workflow: u64) {
+    pub(crate) fn remember(self, runs: &mut Runs, workflow: String) {
         let version = |run: &Run| (run.number, run.attempt);
         if runs
             .get(&workflow)
@@ -91,7 +95,7 @@ impl Run {
 
 pub(crate) fn summarize(runs: &Runs) -> Option<&Ci> {
     runs.values()
-        .max_by_key(|run| (!run.skipped, run.ci.status, &run.updated_at))
+        .max_by_key(|run| (!run.skipped, run.ci.upstream.is_some(), run.ci.status, &run.updated_at))
         .map(|run| &run.ci)
 }
 
@@ -151,29 +155,54 @@ impl Target {
             return Ok(None);
         };
         let name = github.full_name.to_ascii_lowercase();
-        let mut hasher = gix::hash::hasher(repo.object_hash());
-        hasher.update(name.as_bytes());
-        let key = hasher.try_finalize()?;
+        let upstream = crate::github::ci_upstream(repo, branch, &name).map(|name| name.to_ascii_lowercase());
+        let notes_ref = |upstream: Option<&str>| -> Result<FullName> {
+            let mut hasher = gix::hash::hasher(repo.object_hash());
+            hasher.update(name.as_bytes());
+            if let Some(upstream) = upstream {
+                hasher.update(b"\n");
+                hasher.update(upstream.as_bytes());
+            }
+            let key = hasher.try_finalize()?;
+            FullName::try_from(format!("refs/worktree/tix/enrich-tree-ci/github/{key}")).or_error()
+        };
+        let fallback_notes_ref = upstream.as_ref().map(|_| notes_ref(None)).transpose()?;
+        let notes_ref = notes_ref(upstream.as_deref())?;
         Ok(Some((
             Target {
                 repository: Repository::GitHub(name),
+                upstream,
                 git_dir: gix::path::realpath(repo.git_dir())
                     .or_raise(|| message("could not resolve the worktree Git directory"))?,
-                notes_ref: FullName::try_from(format!("refs/worktree/tix/enrich-tree-ci/github/{key}")).or_error()?,
+                notes_ref,
+                fallback_notes_ref,
             },
             github.remote,
         )))
     }
 
     pub(crate) fn load(&self, repo: &gix::Repository) -> Result<Snapshot> {
-        let Some(mut reference) = repo.try_find_reference(self.notes_ref.as_ref())? else {
-            return Ok(Snapshot::default());
+        let (mut reference, fallback) = match repo.try_find_reference(self.notes_ref.as_ref())? {
+            Some(reference) => (reference, false),
+            None => {
+                let Some(reference) = self.fallback_notes_ref.as_ref() else {
+                    return Ok(Snapshot::default());
+                };
+                let Some(reference) = repo.try_find_reference(reference.as_ref())? else {
+                    return Ok(Snapshot::default());
+                };
+                (reference, true)
+            }
         };
         let commit = reference.peel_to_commit()?;
         let tree_id = commit.tree_id()?.detach();
         let mut snapshot: Snapshot = serde_json::from_slice(commit.message_raw()?)
             .or_raise(|| message("could not read Forge CI sync metadata"))?;
-        snapshot.notes_commit_id = Some(commit.id);
+        if fallback {
+            snapshot.observed_at = 0;
+        } else {
+            snapshot.notes_commit_id = Some(commit.id);
+        }
         snapshot.notes_tree_id = (!tree_id.is_empty_tree()).then_some(tree_id);
         Ok(snapshot)
     }
@@ -220,7 +249,7 @@ impl Target {
             return Ok((snapshot, None));
         }
         let fetched = match &self.repository {
-            Repository::GitHub(name) => crate::github::fetch_ci(repo, name, authorization)?,
+            Repository::GitHub(name) => crate::github::fetch_ci(repo, name, self.upstream.as_deref(), authorization)?,
         };
         self.apply_fetch(repo, snapshot, fetched, authenticated)
     }
@@ -548,6 +577,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn upstream_pr_runs_win_without_losing_the_fork_cache() -> gix::error::TestResult {
+        let fixture = gix_testtools::scripted_fixture_writable("history.sh")?;
+        let fork = "branch.main.remote=https://github.com/contributor/repo.git";
+        let local = crate::test_repository::open_with(fixture.path(), [fork])?;
+        let fork_target = Target::discover(&local)?.expect("the branch tracks a GitHub fork by URL");
+        let other = local.rev_parse_single("HEAD~1^{tree}")?.detach();
+        let head = local.rev_parse_single("HEAD^{tree}")?.detach();
+        let updates = |upstream: Option<&str>, status, trees: &[ObjectId]| Fetch::Updated {
+            records: trees
+                .iter()
+                .map(|&tree_id| {
+                    let workflow = upstream.map_or_else(|| "1".into(), |name| format!("{name}/1"));
+                    let run = Run {
+                        number: if upstream.is_some() { 1 } else { 10 },
+                        attempt: 1,
+                        updated_at: String::new(),
+                        skipped: false,
+                        ci: Ci {
+                            status,
+                            pull_request: upstream.is_some(),
+                            upstream: upstream.map(str::to_owned),
+                        },
+                    };
+                    (tree_id, BTreeMap::from([(workflow, run)]))
+                })
+                .collect(),
+            retry_at: 0,
+        };
+        fork_target.apply_fetch(
+            &local,
+            Snapshot::default(),
+            updates(None, Status::Failed, &[head, other]),
+            false,
+        )?;
+
+        let local = crate::test_repository::open_with(
+            fixture.path(),
+            [fork, "remote.origin.url=https://github.com/project/repo"],
+        )?;
+        let target = Target::discover(&local)?.expect("the fork can use the origin's PR CI");
+        assert_eq!(
+            target.upstream.as_deref(),
+            Some("project/repo"),
+            "the default remote supplies PR runs"
+        );
+        let snapshot = target.load(&local)?;
+        assert_eq!(
+            snapshot.observed_at, 0,
+            "the existing fork cache allows an immediate PR sync"
+        );
+        let (snapshot, _) = target.apply_fetch(
+            &local,
+            snapshot,
+            updates(target.upstream.as_deref(), Status::Passed, &[head]),
+            false,
+        )?;
+        target.apply_fetch(&local, snapshot, updates(None, Status::Running, &[head]), false)?;
+        let mut notes = target
+            .load(&local)?
+            .notes(&local)?
+            .expect("the CI observations are cached together");
+        assert_eq!(
+            load_ci(&local, &mut notes, head)?,
+            Some(Ci {
+                status: Status::Passed,
+                pull_request: true,
+                upstream: Some("project/repo".into())
+            }),
+            "upstream PR CI wins over an active fork run on the same tree"
+        );
+        assert_eq!(
+            load_ci(&local, &mut notes, other)?.map(|ci| ci.status),
+            Some(Status::Failed),
+            "the prior fork result remains available for a tree with no PR CI"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn notes_and_timer_are_private_to_the_worktree() -> gix::error::TestResult {
         let fixture = gix_testtools::scripted_fixture_writable("history.sh")?;
         let linked_path = fixture.path().join("linked");
@@ -568,7 +676,7 @@ mod tests {
             records: BTreeMap::from([(
                 tree_id,
                 BTreeMap::from([(
-                    1,
+                    "1".into(),
                     Run {
                         number,
                         attempt: 1,
@@ -577,6 +685,7 @@ mod tests {
                         ci: Ci {
                             status,
                             pull_request: true,
+                            upstream: None,
                         },
                     },
                 )]),

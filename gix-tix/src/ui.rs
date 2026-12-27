@@ -1721,6 +1721,9 @@ fn draw_history(
         let scope = if ci.pull_request { "PR CI" } else { "CI" };
         let stale = if app.forge_ci.stale { " (stale)" } else { "" };
         footer_spans.push(Span::raw(format!(" · {scope} {}{stale}", ci.label())));
+        if let Some(upstream) = &ci.upstream {
+            footer_spans.push(Span::raw(format!(" from {upstream}")));
+        }
     }
     let mut actions_prefix_spans = Vec::new();
     if app.actions_visible() {
@@ -5355,7 +5358,7 @@ mod tests {
             },
         );
         app.set_patch_enrichment(id, crate::app::PatchEnrichmentState::Fresh { refackiewed: true });
-        let mut terminal = Terminal::new(TestBackend::new(80, 2))?;
+        let mut terminal = Terminal::new(TestBackend::new(100, 2))?;
         terminal.draw(|frame| draw(frame, &mut app, &Decorations::new()))?;
 
         let row = terminal.backend().buffer();
@@ -5532,6 +5535,7 @@ Native tests: 2s"
                     forge_ci: Some(Ci {
                         status,
                         pull_request: true,
+                        upstream: Some("project/repo".into()),
                     }),
                 },
             );
@@ -5550,8 +5554,8 @@ Native tests: 2s"
             assert_eq!(row[(10, 0)].symbol(), ">", "CI updates preserve the selection offset");
         }
         assert!(
-            rendered_line(&terminal, 1).contains("PR CI failed"),
-            "CI appears in the footer"
+            rendered_line(&terminal, 1).contains("PR CI failed from project/repo"),
+            "the CI footer identifies the upstream repository"
         );
         for (visible, selection_column) in [(false, 8), (true, 10)] {
             app.update(Action::ToggleForgeCi);
