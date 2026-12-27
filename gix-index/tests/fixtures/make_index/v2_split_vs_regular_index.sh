@@ -13,6 +13,7 @@ function initialize() {
     echo "a" > a
     echo "b" > b
     echo "c" > c
+    echo "w" > w
     echo "x" > x
     echo "y" > y
     echo "z" > z
@@ -29,6 +30,11 @@ function finish() {
 
     git add .
     git commit -m second
+
+    # Replace a shared entry's mode without changing its blob or relying on filesystem permissions.
+    git update-index --chmod=+x y
+    # Change only the flags on w, leaving z untouched.
+    git update-index --assume-unchanged w
 }
 
 (cd split
