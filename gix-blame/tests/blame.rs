@@ -293,6 +293,28 @@ macro_rules! mktest {
     };
 }
 
+#[test]
+fn historical_blob_comparisons_do_not_accumulate_in_resource_cache() -> gix_error::TestResult {
+    let mut fixture = Fixture::new()?;
+    let outcome = fixture.blame_file("simple.txt".into(), Default::default())?;
+    let baseline = Baseline::collect(fixture_path()?.join(".git/simple.baseline"), "simple.txt".into())?;
+    assert_eq!(outcome.entries, baseline);
+    assert!(
+        outcome.statistics.blobs_diffed >= 3,
+        "walk through several distinct file versions"
+    );
+    assert!(
+        fixture.resource_cache.resources().is_some(),
+        "the last compared pair remains available"
+    );
+    assert_eq!(
+        fixture.resource_cache.clear_resource_cache_keep_allocation(),
+        2,
+        "only the last two compared resources should remain cached"
+    );
+    Ok(())
+}
+
 mktest!(simple_case, "simple", 4);
 mktest!(multiline_hunks, "multiline-hunks", 3);
 mktest!(deleted_lines, "deleted-lines", 1);
