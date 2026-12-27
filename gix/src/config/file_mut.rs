@@ -61,6 +61,10 @@ impl FileTransaction {
         self.config
             .write_to(&mut self.lock)
             .or_raise(|| message!("Could not write the configuration file at {path:?}"))?;
+        // Filesystems that journal only metadata, like NTFS, can persist the rename before the content. After a crash,
+        // the file then has its full size but is all NUL bytes. Some network filesystems can't sync, which isn't a
+        // reason to refuse the edit.
+        self.lock.with_mut(|file| file.sync_all()).ok();
         self.lock
             .commit()
             .or_raise(|| message("Could not commit the configuration file lock"))?;
