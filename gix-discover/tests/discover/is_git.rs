@@ -7,17 +7,19 @@ fn verify_on_exfat() -> TestResult {
     use gix_discover::repository::Kind;
 
     let fixtures = gix_testtools::scripted_fixture_read_only("make_exfat_repo_darwin.sh")?;
-    let mount_point = tempfile::tempdir()?;
+    // A detach retry could eject another run's mount if both attached the same cached image.
+    let root = tempfile::tempdir()?;
+    let image = root.path().join("exfat_repo.dmg");
+    std::fs::copy(fixtures.join("exfat_repo.dmg"), &image)?;
 
-    let _cleanup = crate::disk_image::attach(&fixtures.join("exfat_repo.dmg"), mount_point.path())?;
-
-    let is_git = gix_discover::is_git(&mount_point.path().join(".git"));
-
-    assert!(
-        matches!(is_git, Ok(Kind::WorkTree { linked_git_dir: None })),
-        "repo on exFAT is recognized as a valid worktree repo"
-    );
-    Ok(())
+    crate::disk_image::with_mount(root, &image, |mount, _| {
+        let is_git = gix_discover::is_git(&mount.join(".git"));
+        assert!(
+            matches!(is_git, Ok(Kind::WorkTree { linked_git_dir: None })),
+            "repo on exFAT is recognized as a valid worktree repo"
+        );
+        Ok(())
+    })
 }
 
 #[test]

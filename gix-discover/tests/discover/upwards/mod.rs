@@ -622,16 +622,11 @@ fn cross_fs() -> TestResult {
 
     let top_level_repo = gix_testtools::scripted_fixture_writable("make_basic_repo.sh")?;
 
+    let image = top_level_repo.path().join("temp.dmg");
+    crate::disk_image::create(&image)?;
+
     // Mount inside the repository so physical parent traversal can reach it.
-    let mount_point = top_level_repo.path().join("remote");
-    let _cleanup = {
-        let dmg_location = tempfile::tempdir()?;
-        let image = dmg_location.path().join("temp.dmg");
-        crate::disk_image::create(&image)?;
-        std::fs::create_dir(&mount_point)?;
-        crate::disk_image::attach(&image, &mount_point)?
-    };
-    check_cross_fs(&mount_point, top_level_repo.path())
+    crate::disk_image::with_mount(top_level_repo, &image, check_cross_fs)
 }
 
 #[cfg(target_os = "macos")]
