@@ -19,7 +19,7 @@ serde = ["dep:serde"]
 
 [dependencies]
 gix-error = { version = "^0.5.3", path = "../gix-error" }
-sirocco = "0.4.2"
+sirocco = "0.4.3"
 serde = { version = "1.0.114", optional = true, default-features = false, features = ["derive"] }
 
 [dev-dependencies]
