@@ -282,6 +282,34 @@ fn missing_resources_keep_their_own_attributes() -> TestResult {
 }
 
 #[test]
+fn retaining_current_resources_discards_earlier_comparisons() -> TestResult {
+    let mut platform = new_platform(None, pipeline::Mode::default());
+    platform.filter.roots.old_root = None;
+    let objects = object_db();
+    let (first, second, third) = (
+        insert(&objects, "first")?,
+        insert(&objects, "second")?,
+        insert(&objects, "third")?,
+    );
+    for (id, kind) in [
+        (first, ResourceKind::OldOrSource),
+        (second, ResourceKind::NewOrDestination),
+        (second, ResourceKind::OldOrSource),
+        (third, ResourceKind::NewOrDestination),
+    ] {
+        platform.set_resource(Some(id), EntryKind::Blob, "a".into(), kind, &objects)?;
+    }
+    platform.retain_current_resources();
+    let (old, new) = platform.resources().expect("the selected pair remains available");
+    assert_eq!(old.id, Some(second.as_ref()));
+    assert_eq!(new.id, Some(third.as_ref()));
+    assert_eq!(old.data.as_slice(), Some(b"second".as_slice()));
+    assert_eq!(new.data.as_slice(), Some(b"third".as_slice()));
+    assert_eq!(platform.clear_resource_cache_keep_allocation(), 2);
+    Ok(())
+}
+
+#[test]
 fn cached_resources_preserve_the_supplied_mode() -> TestResult {
     let mut platform = new_platform(None, pipeline::Mode::default());
     platform.filter.roots.old_root = None;
