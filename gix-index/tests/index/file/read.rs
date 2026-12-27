@@ -828,7 +828,9 @@ fn split_index_and_regular_index_of_same_content_are_indeed_the_same() {
     );
     split.entries().iter().zip(regular.entries()).for_each(|(s, r)| {
         assert_eq!(s.id, r.id);
-        assert_eq!(s.flags, r.flags);
+        assert_eq!(s.flags, r.flags, "entry flags for {:?}", r.path(&regular));
+        assert_eq!(s.mode, r.mode, "entry mode for {:?}", r.path(&regular));
+        assert_eq!(s.stat.size, r.stat.size, "entry size for {:?}", r.path(&regular));
         assert_eq!(s.path_in(split.path_backing()), r.path_in(regular.path_backing()));
     });
 }
