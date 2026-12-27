@@ -1,8 +1,6 @@
 // Modified for gitoxide from the upstream imara-diff crate.
 // Upstream source: git cat-file -p 32d1e45d3df061e6ccba6db7fdce92db29e345d8:src/myers.rs
 
-use std::ptr::NonNull;
-
 use crate::intern::Token;
 use crate::myers::middle_snake::{MiddleSnakeSearch, SearchResult};
 use crate::myers::slice::FileSlice;
@@ -70,36 +68,20 @@ const MAX_COST_MIN: u32 = 256;
 /// This structure maintains the internal state needed to compute diffs using
 /// Myers' algorithm with forward and backward search.
 pub struct Myers {
-    /// The backing memory for k-vectors.
-    kvec: NonNull<[i32]>,
-    /// Pointer to the forward search k-vector.
-    kforward: NonNull<i32>,
-    /// Pointer to the backward search k-vector.
-    kbackward: NonNull<i32>,
+    /// The k-vectors of the forward and the backward search, in that order and of equal length.
+    kvecs: Box<[i32]>,
+    /// The position of diagonal 0 in each k-vector.
+    origin: usize,
     /// Maximum edit cost before applying heuristics.
     max_cost: u32,
-}
-
-impl Drop for Myers {
-    fn drop(&mut self) {
-        unsafe { drop(Box::from_raw(self.kvec.as_ptr())) }
-    }
 }
 
 impl Myers {
     fn new(len1: usize, len2: usize) -> Self {
         let ndiags = len1 + len2 + 3;
-        let kvec: *mut [i32] = Box::into_raw(vec![0; 2 * ndiags + 2].into_boxed_slice());
-        let (kforward, kbackward) = unsafe {
-            (
-                NonNull::new_unchecked(kvec.cast::<i32>().add(len2 + 1)),
-                NonNull::new_unchecked(kvec.cast::<i32>().add(ndiags + len2 + 1)),
-            )
-        };
         Self {
-            kvec: unsafe { NonNull::new_unchecked(kvec) },
-            kforward,
-            kbackward,
+            kvecs: vec![0; 2 * ndiags].into_boxed_slice(),
+            origin: len2 + 1,
             max_cost: sqrt(ndiags).max(MAX_COST_MIN),
         }
     }
@@ -137,8 +119,9 @@ impl Myers {
     /// using this algorithm, so a little bit of heuristic is needed to cut the
     /// search and to return a suboptimal point.
     fn split(&mut self, file1: &FileSlice, file2: &FileSlice, need_min: bool) -> Split {
-        let mut forward_search = unsafe { MiddleSnakeSearch::<false>::new(self.kforward, file1, file2) };
-        let mut backwards_search = unsafe { MiddleSnakeSearch::<true>::new(self.kbackward, file1, file2) };
+        let (kforward, kbackward) = self.kvecs.split_at_mut(self.kvecs.len() / 2);
+        let mut forward_search = MiddleSnakeSearch::<false>::new(kforward, self.origin, file1, file2);
+        let mut backwards_search = MiddleSnakeSearch::<true>::new(kbackward, self.origin, file1, file2);
         let is_odd = file2.len().wrapping_sub(file1.len()) & 1 != 0;
 
         // Number the edit cost like git's `for (ec = 1;; ec++)` in `xdl_split()`: the heuristics below

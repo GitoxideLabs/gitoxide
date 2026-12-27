@@ -1,8 +1,6 @@
 // Modified for gitoxide from the upstream imara-diff crate.
 // Upstream source: git cat-file -p 32d1e45d3df061e6ccba6db7fdce92db29e345d8:src/myers/middle_snake.rs
 
-use std::ptr::NonNull;
-
 use crate::myers::slice::FileSlice;
 use crate::util::{common_postfix, common_prefix};
 
@@ -16,9 +14,9 @@ const K_HEUR: u32 = 4;
 /// The `BACK` const generic parameter determines the search direction:
 /// `false` for forward search, `true` for backward search.
 #[derive(Debug)]
-pub struct MiddleSnakeSearch<const BACK: bool> {
-    /// Pointer to the k-vector storage for this search direction.
-    kvec: NonNull<i32>,
+pub struct MiddleSnakeSearch<'a, const BACK: bool> {
+    /// The furthest positions reached on the diagonals from `dmin - 1` to `dmax + 1`, in that order.
+    kvec: &'a mut [i32],
     /// Minimum k-diagonal currently being searched.
     kmin: i32,
     /// Maximum k-diagonal currently being searched.
@@ -29,15 +27,15 @@ pub struct MiddleSnakeSearch<const BACK: bool> {
     dmax: i32,
 }
 
-impl<const BACK: bool> MiddleSnakeSearch<BACK> {
-    /// # Safety
-    /// `data` must be valid for reads and writes between `-file2.len() - 1` and `file1.len() + 1`
-    pub unsafe fn new(data: NonNull<i32>, file1: &FileSlice, file2: &FileSlice) -> Self {
+impl<'a, const BACK: bool> MiddleSnakeSearch<'a, BACK> {
+    /// Search `file1` and `file2` using the part of `kvec` which holds the diagonals from `-file2.len() - 1`
+    /// to `file1.len() + 1`, with `origin` being the position of diagonal 0 in `kvec`.
+    pub fn new(kvec: &'a mut [i32], origin: usize, file1: &FileSlice, file2: &FileSlice) -> Self {
         let dmin = -(file2.len() as i32);
         let dmax = file1.len() as i32;
         let kmid = if BACK { dmin + dmax } else { 0 };
         let mut res = Self {
-            kvec: data,
+            kvec: &mut kvec[origin - file2.len() as usize - 1..origin + file1.len() as usize + 2],
             kmin: kmid,
             kmax: kmid,
             dmin,
@@ -52,23 +50,21 @@ impl<const BACK: bool> MiddleSnakeSearch<BACK> {
         (self.kmin..=self.kmax).contains(&k)
     }
 
-    pub fn bounds_check(&self, k: i32) {
-        debug_assert!((self.dmin - 1..=self.dmax + 1).contains(&k));
+    /// Return the position of `diagonal` in the k-vector.
+    fn index(&self, diagonal: i32) -> usize {
+        (diagonal - self.dmin + 1) as usize
     }
 
     fn write_xpos_at_diagonal(&mut self, k: i32, token_idx1: i32) {
-        self.bounds_check(k);
-        unsafe { self.kvec.as_ptr().offset(k as isize).write(token_idx1) }
+        self.kvec[self.index(k)] = token_idx1;
     }
 
     pub fn x_pos_at_diagonal(&self, diagonal: i32) -> i32 {
-        self.bounds_check(diagonal);
-        unsafe { self.kvec.as_ptr().offset(diagonal as isize).read() }
+        self.kvec[self.index(diagonal)]
     }
 
     pub fn pos_at_diagonal(&self, diagonal: i32) -> (i32, i32) {
-        self.bounds_check(diagonal);
-        let token_idx1 = unsafe { self.kvec.as_ptr().offset(diagonal as isize).read() };
+        let token_idx1 = self.x_pos_at_diagonal(diagonal);
         let token_idx2 = token_idx1 - diagonal;
         (token_idx1, token_idx2)
     }
@@ -112,20 +108,24 @@ impl<const BACK: bool> MiddleSnakeSearch<BACK> {
     ) -> Option<SearchResult> {
         let mut res = None;
         let mut k = self.kmax;
-        while k >= self.kmin {
+        let row = self.index(self.kmin - 1)..=self.index(self.kmax + 1);
+        // Split off the diagonal above `kmax` to be left with one pair of `k - 1` and `k` per iteration.
+        let (above, pairs) = self.kvec[row]
+            .split_last_mut()
+            .expect("the diagonals next to `kmin` and `kmax` are always included");
+        let mut above = *above;
+        for pair in pairs.rchunks_exact_mut(2) {
             #[cfg(test)]
             cov_mark::hit!(SPLIT_SEARCH_ITER);
+            let below = pair[0];
             let mut token_idx1 = if BACK {
-                if self.x_pos_at_diagonal(k - 1) < self.x_pos_at_diagonal(k + 1) {
-                    self.x_pos_at_diagonal(k - 1)
-                } else {
-                    self.x_pos_at_diagonal(k + 1) - 1
-                }
-            } else if self.x_pos_at_diagonal(k - 1) >= self.x_pos_at_diagonal(k + 1) {
-                self.x_pos_at_diagonal(k - 1) + 1
+                if below < above { below } else { above - 1 }
+            } else if below >= above {
+                below + 1
             } else {
-                self.x_pos_at_diagonal(k + 1)
+                above
             };
+            above = below;
 
             let mut token_idx2 = token_idx1 - k;
             let off = if BACK {
@@ -155,7 +155,7 @@ impl<const BACK: bool> MiddleSnakeSearch<BACK> {
                 token_idx1 += off as i32;
                 token_idx2 += off as i32;
             }
-            self.write_xpos_at_diagonal(k, token_idx1);
+            pair[1] = token_idx1;
 
             if f(k, token_idx1) {
                 return Some(SearchResult::Found { token_idx1, token_idx2 });

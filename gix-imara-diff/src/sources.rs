@@ -6,8 +6,6 @@
 //! This module provides implementations of [`TokenSource`] for
 //! strings and byte slices, splitting them into lines by default.
 
-use std::str::from_utf8_unchecked;
-
 use bstr::ByteSlice;
 
 use crate::TokenSource;
@@ -17,7 +15,7 @@ use crate::TokenSource;
 /// the newline separator from `\r\n` to `\n` (or omitting it fully on the last line) is
 /// detected by [`Diff`](crate::Diff).
 pub fn lines(data: &str) -> Lines<'_> {
-    Lines(ByteLines(data.as_bytes()))
+    Lines(data)
 }
 
 /// Returns a [`TokenSource`] that uses the words in `data` as Tokens. A word is
@@ -90,15 +88,19 @@ impl<'a> TokenSource for &'a [u8] {
 /// A [`TokenSource`] that returns the lines of a `str` as tokens. See [`lines`] for
 /// details.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Lines<'a>(ByteLines<'a>);
+pub struct Lines<'a>(&'a str);
 
 impl<'a> Iterator for Lines<'a> {
     type Item = &'a str;
 
     fn next(&mut self) -> Option<Self::Item> {
-        // safety invariant: this struct may only contain valid utf8
-        // dividing valid utf8 bytes by ascii characters always produces valid utf-8
-        self.0.next().map(|it| unsafe { from_utf8_unchecked(it) })
+        if self.0.is_empty() {
+            return None;
+        }
+        let line_len = self.0.as_bytes().find_byte(b'\n').map_or(self.0.len(), |len| len + 1);
+        let (line, rem) = self.0.split_at(line_len);
+        self.0 = rem;
+        Some(line)
     }
 }
 
@@ -113,7 +115,7 @@ impl<'a> TokenSource for Lines<'a> {
     }
 
     fn estimate_tokens(&self) -> u32 {
-        self.0.estimate_tokens()
+        byte_lines(self.0.as_bytes()).estimate_tokens()
     }
 }
 
