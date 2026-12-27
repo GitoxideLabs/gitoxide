@@ -618,12 +618,10 @@ fn pack_lookup() -> gix_testtools::TestResult {
                 entry.pack_offset,
                 "index entry offset and computed pack offset must match"
             );
-            pack.decompress_entry(&pack_entry, &mut Default::default(), &mut buf)?;
-
+            let consumed = pack.decompress_entry(&pack_entry, &mut Default::default(), &mut buf)?;
             assert_eq!(
-                buf.len() as u64,
-                entry.decompressed_size,
-                "the decompressed length are the same no matter what decompressed them"
+                consumed as u64, entry.compressed_size,
+                "random access and streaming must consume the same number of compressed bytes"
             );
 
             let next_offset_index = sorted_offsets
