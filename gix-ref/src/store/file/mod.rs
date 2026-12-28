@@ -25,6 +25,8 @@ pub struct Store {
     /// The parsed `core.sharedRepository` policy for reference files, reflogs, and newly created directories.
     /// Defaults to [`gix_fs::SharedPermissions::Umask`].
     pub shared_repository_permissions: gix_fs::SharedPermissions,
+    /// How to sync newly written loose and packed references before publication, or `None` to skip syncing.
+    pub sync_method: Option<gix_fs::FsyncMethod>,
     /// The namespace to use for edits and reads
     pub namespace: Option<Namespace>,
     /// This is only needed on Windows, where some device names are reserved at any level of a path, so that
@@ -116,7 +118,7 @@ mod access {
 /// A transaction on a file store
 pub struct Transaction<'s, 'p> {
     store: &'s Store,
-    packed_transaction: Option<crate::store_impl::packed::Transaction>,
+    packed_transaction: Option<crate::store_impl::packed::transaction::Prepared>,
     updates: Option<Vec<transaction::Edit>>,
     packed_refs: transaction::PackedRefs<'p>,
 }

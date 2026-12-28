@@ -572,32 +572,86 @@ fn a_loose_ref_with_old_value_check_and_outdated_packed_refs_value_deletes_both_
 }
 
 #[test]
-fn all_contained_references_deletes_the_packed_ref_file_too() -> TestResult {
+fn rolling_back_a_packed_deletion_and_loose_creation_preserves_refs_and_reflogs() -> TestResult {
+    let (_keep, mut store) = store_writable("make_packed_ref_repository.sh")?;
+    store.sync_method = Some(gix_fs::FsyncMethod::default());
+    let main = store.find("refs/heads/main")?;
+    let packed = std::fs::read(store.packed_refs_path())?;
+    let log = store.git_dir().join("logs/refs/heads/main");
+    let reflog = std::fs::read(&log)?;
+    let lock = store.git_dir().join("packed-refs.lock");
+    let transaction = store.transaction().prepare(
+        [
+            RefEdit::update(
+                "refs/heads/new".try_into()?,
+                main.target,
+                PreviousValue::MustNotExist,
+                "create",
+            ),
+            RefEdit::delete(main.name, PreviousValue::MustExist),
+        ],
+        Fail::Immediately,
+        Fail::Immediately,
+    )?;
+    let staged = std::fs::read(&lock)?;
+    assert!(
+        staged.len() < packed.len() && !staged.is_empty(),
+        "the deletion is staged alongside the loose update"
+    );
+    transaction.rollback();
+    assert!(!lock.try_exists()?, "rollback discards the staged packed file");
+    assert_eq!(
+        std::fs::read(store.packed_refs_path())?,
+        packed,
+        "the packed ref survives"
+    );
+    assert_eq!(std::fs::read(log)?, reflog, "the deleted ref's log survives");
+    assert!(
+        store.try_find("refs/heads/new")?.is_none(),
+        "the loose update is not published"
+    );
+    Ok(())
+}
+
+#[test]
+fn deleting_all_packed_references_stages_and_installs_only_the_header() -> TestResult {
     for mode in ["must-exist", "may-exist"] {
-        let (_keep, store) = store_writable("make_packed_ref_repository.sh")?;
-        let edits = store
-            .transaction()
-            .prepare(
-                store.open_packed_buffer()?.expect("packed-refs").iter()?.map(|r| {
-                    let r = r.expect("valid ref");
-                    RefEdit::delete(
-                        r.name.into(),
-                        match mode {
-                            "must-exist" => PreviousValue::MustExistAndMatch(Target::Object(r.target())),
-                            "may-exist" => PreviousValue::ExistingMustMatch(Target::Object(r.target())),
-                            _ => unimplemented!("unknown mode: {}", mode),
-                        },
-                    )
-                }),
-                Fail::Immediately,
-                Fail::Immediately,
-            )?
-            .commit(committer().to_ref(&mut TimeBuf::default()))?;
+        let (_keep, mut store) = store_writable("make_packed_ref_repository.sh")?;
+        store.sync_method = Some(gix_fs::FsyncMethod::default());
+        let before = std::fs::read(store.packed_refs_path())?;
+        let transaction = store.transaction().prepare(
+            store.open_packed_buffer()?.expect("packed-refs").iter()?.map(|r| {
+                let r = r.expect("valid ref");
+                RefEdit::delete(
+                    r.name.into(),
+                    match mode {
+                        "must-exist" => PreviousValue::MustExistAndMatch(Target::Object(r.target())),
+                        "may-exist" => PreviousValue::ExistingMustMatch(Target::Object(r.target())),
+                        _ => unimplemented!("unknown mode: {}", mode),
+                    },
+                )
+            }),
+            Fail::Immediately,
+            Fail::Immediately,
+        )?;
+        let header = b"# pack-refs with: peeled fully-peeled sorted \n";
+        assert_eq!(
+            std::fs::read(store.git_dir().join("packed-refs.lock"))?,
+            header,
+            "prepare stages the complete replacement even without remaining records"
+        );
+        assert_eq!(
+            std::fs::read(store.packed_refs_path())?,
+            before,
+            "prepare does not publish"
+        );
 
-        assert!(!store.packed_refs_path().is_file(), "packed-refs was entirely removed");
-
-        let packed = store.open_packed_buffer()?;
-        assert!(packed.is_none(), "it won't make up packed refs");
+        let edits = transaction.commit(committer().to_ref(&mut TimeBuf::default()))?;
+        assert_eq!(
+            std::fs::read(store.packed_refs_path())?,
+            header,
+            "commit installs the header"
+        );
         for edit in edits {
             assert!(store.try_find(&edit.name)?.is_none(), "delete ref cannot be found");
         }

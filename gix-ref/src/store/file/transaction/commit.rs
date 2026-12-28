@@ -22,7 +22,7 @@ impl Transaction<'_, '_> {
     /// * update the ref log
     /// * move updated refs into place
     /// * delete reflogs and empty parent directories
-    /// * delete packed refs
+    /// * publish the prepared `packed-refs` file if it changed
     /// * delete their corresponding reference (if applicable)
     ///   along with empty parent directories
     ///

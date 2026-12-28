@@ -103,7 +103,7 @@ impl Transaction<'_, '_> {
 
                 Some(lock)
             }
-            Change::Update { expected, new, .. } => {
+            Change::Update { expected, new, log } => {
                 let obtain_lock = || {
                     gix_lock::File::acquire_to_update_resource(
                         &reference_path,
@@ -181,6 +181,12 @@ impl Transaction<'_, '_> {
                         }
                     })
                     .or_raise(|| message("Could not write loose reference"))?;
+                    if log.mode == RefLog::AndReference
+                        && let Some(method) = store.sync_method
+                    {
+                        lock.with_mut(|file| gix_fs::sync(file, method))
+                            .or_raise(|| message("Could not sync loose reference"))?;
+                    }
                     Some(lock.close().or_raise(|| message("Could not close reference lock"))?)
                 } else if keep_lock_for_loose_source_delete {
                     Some(lock.close().or_raise(|| message("Could not close reference lock"))?)
@@ -195,11 +201,11 @@ impl Transaction<'_, '_> {
 }
 
 impl Transaction<'_, '_> {
-    /// Prepare for calling [`commit(…)`][Transaction::commit()] in a way that can be rolled back perfectly.
+    /// Stage `edits` for [`commit(…)`][Transaction::commit()], using `ref_files_lock_fail_mode` for loose
+    /// reference locks and `packed_refs_lock_fail_mode` for the `packed-refs` lock.
     ///
-    /// If the operation succeeds, the transaction can be committed or dropped to cause a rollback automatically.
-    /// Rollbacks happen automatically on failure and they tend to be perfect.
-    /// This method is idempotent.
+    /// New reference files are written, synced as configured by the store, and closed before publication.
+    /// Failure or dropping the prepared transaction rolls back the staged changes.
     ///
     /// Failed edits identify the requested name in [metadata](gix_error::Error::metadata()) `reference` (bytes).
     /// `referent` records the resolved name only when it differs from the requested name.
@@ -333,14 +339,16 @@ impl Transaction<'_, '_> {
                             .transpose()?
                     };
                 if let Some(transaction) = packed_transaction {
-                    self.packed_transaction = Some(match &mut self.packed_refs {
+                    let objects: &dyn gix_object::Find = match &self.packed_refs {
                         PackedRefs::DeletionsAndNonSymbolicUpdatesRemoveLooseSourceReference(f)
-                        | PackedRefs::DeletionsAndNonSymbolicUpdates(f) => {
-                            transaction.prepare(&mut edits_for_packed_transaction.into_iter(), &**f)?
-                        }
-                        PackedRefs::DeletionsOnly => transaction
-                            .prepare(&mut edits_for_packed_transaction.into_iter(), &gix_object::find::Never)?,
-                    });
+                        | PackedRefs::DeletionsAndNonSymbolicUpdates(f) => &**f,
+                        PackedRefs::DeletionsOnly => &gix_object::find::Never,
+                    };
+                    self.packed_transaction = Some(transaction.prepare(
+                        &mut edits_for_packed_transaction.into_iter(),
+                        objects,
+                        self.store.sync_method,
+                    )?);
                 }
             }
         }
@@ -350,7 +358,9 @@ impl Transaction<'_, '_> {
             if let Err(err) = Self::lock_ref_and_apply_change(
                 self.store,
                 ref_files_lock_fail_mode,
-                self.packed_transaction.as_ref().and_then(packed::Transaction::buffer),
+                self.packed_transaction
+                    .as_ref()
+                    .and_then(packed::transaction::Prepared::buffer),
                 change,
                 matches!(
                     self.packed_refs,

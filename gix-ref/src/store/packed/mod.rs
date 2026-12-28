@@ -39,10 +39,7 @@ struct Edit {
 /// A transaction for editing packed references
 pub(crate) struct Transaction {
     buffer: Option<file::packed::SharedBufferSnapshot>,
-    edits: Option<Vec<Edit>>,
-    lock: Option<gix_lock::File>,
-    // It just has to be kept alive, hence no reads
-    closed_lock: Option<gix_lock::Marker>,
+    lock: gix_lock::File,
     precompose_unicode: bool,
     /// The namespace to use when preparing or writing refs
     namespace: Option<Namespace>,
