@@ -1,3 +1,24 @@
+#[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
+#[test]
+fn close_releases_the_files_lock() -> gix_testtools::TestResult {
+    use std::fs::{File, TryLockError};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("file");
+    let file = File::create(&path)?;
+    let other = File::options().write(true).open(&path)?;
+    file.try_lock()?;
+    assert!(
+        matches!(other.try_lock(), Err(TryLockError::WouldBlock)),
+        "the file holds the lock while open"
+    );
+
+    gix_fs::close(file)?;
+
+    assert!(other.try_lock().is_ok(), "closing the file releases its lock");
+    Ok(())
+}
+
 mod clear_readonly_attribute {
     use gix_fs::clear_readonly_attribute;
     use gix_testtools::TestResult;

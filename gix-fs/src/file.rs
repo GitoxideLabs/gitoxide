@@ -1,6 +1,34 @@
 #[cfg(windows)]
 pub(crate) const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
+/// Close the owned `file`, returning any error reported by the operating system on Unix or Windows.
+/// On other platforms, drop the file and return success.
+pub fn close(file: std::fs::File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::IntoRawFd;
+
+        // SAFETY: We own the descriptor and close it once, since even a failed close may release it.
+        #[expect(unsafe_code)]
+        if unsafe { libc::close(file.into_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::IntoRawHandle;
+
+        // SAFETY: We own the handle and relinquish ownership to close it once.
+        #[expect(unsafe_code)]
+        if unsafe { windows_sys::Win32::Foundation::CloseHandle(file.into_raw_handle()) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    drop(file);
+    Ok(())
+}
+
 /// Clear the Windows read-only attribute at `path`, following symbolic links to their targets.
 ///
 /// On Windows, read metadata and clear the attribute only if it is set, propagating I/O errors.
