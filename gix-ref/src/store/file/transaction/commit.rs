@@ -149,13 +149,18 @@ impl Transaction<'_, '_> {
             }
         }
 
-        if let Some(t) = self.packed_transaction {
-            t.commit()
+        // A concurrent packer must not re-pack a loose reference between publication and deletion.
+        let _packed_refs_lock = if let Some(t) = self.packed_transaction {
+            let lock = t
+                .commit()
                 .or_raise(|| message("Could not commit packed-ref transaction"))?;
             // Always refresh ourselves right away to avoid races. We ignore errors as there may be many reasons this fails, and it's not
             // critical to be done here. In other words, the pack may be refreshed at a later time and then it might work.
             self.store.force_refresh_packed_buffer().ok();
-        }
+            Some(lock)
+        } else {
+            None
+        };
 
         for change in &mut updates {
             let take_lock_and_delete = match &change.update.change {

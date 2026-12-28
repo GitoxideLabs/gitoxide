@@ -4,7 +4,6 @@ use gix_error::{ClassificationMarker, ErrorExt, Message, Result, ResultExt, bail
 
 use crate::{
     FullName, FullNameRef, Reference, Target, packed,
-    packed::transaction::buffer_into_transaction,
     store_impl::{
         file,
         file::{
@@ -259,15 +258,8 @@ impl Transaction<'_, '_> {
             )
             .or_raise(|| message("Could not preprocess reference edits"))?;
 
-        let mut maybe_updates_for_packed_refs = match self.packed_refs {
-            PackedRefs::DeletionsAndNonSymbolicUpdates(_)
-            | PackedRefs::DeletionsAndNonSymbolicUpdatesRemoveLooseSourceReference(_) => Some(0_usize),
-            PackedRefs::DeletionsOnly => None,
-        };
-        if maybe_updates_for_packed_refs.is_some()
-            || self.store.packed_refs_path().is_file()
-            || self.store.packed_refs_lock_path().is_file()
         {
+            let pack_updates = !matches!(self.packed_refs, PackedRefs::DeletionsOnly);
             let mut edits_for_packed_transaction = Vec::<RefEdit>::new();
             let mut needs_packed_refs_lookups = false;
             for edit in &updates {
@@ -285,71 +277,35 @@ impl Transaction<'_, '_> {
                     Some(n) => n,
                     None => continue,
                 };
-                if let Some(ref mut num_updates) = maybe_updates_for_packed_refs
-                    && let Change::Update {
-                        new: Target::Object(_), ..
-                    } = edit.update.change
-                {
-                    edits_for_packed_transaction.push(RefEdit {
-                        name,
-                        ..edit.update.clone()
-                    });
-                    *num_updates += 1;
-                    continue;
-                }
                 match edit.update.change {
+                    Change::Delete { .. } => {}
                     Change::Update {
-                        expected: PreviousValue::ExistingMustMatch(_) | PreviousValue::MustExistAndMatch(_),
-                        ..
-                    } => needs_packed_refs_lookups = true,
-                    Change::Delete { .. } => {
-                        edits_for_packed_transaction.push(RefEdit {
-                            name,
-                            ..edit.update.clone()
-                        });
-                    }
-                    _ => {
+                        new: Target::Object(_), ..
+                    } if pack_updates => {}
+                    Change::Update { .. } => {
                         needs_packed_refs_lookups = true;
+                        continue;
                     }
                 }
+                edits_for_packed_transaction.push(RefEdit {
+                    name,
+                    ..edit.update.clone()
+                });
             }
 
-            if !edits_for_packed_transaction.is_empty() || needs_packed_refs_lookups {
-                // What follows means that we will only create a transaction if we have to access packed refs for looking
-                // up current ref values, or that we definitely have a transaction if we need to make updates. Otherwise
-                // we may have no transaction at all which isn't required if we had none and would only try making deletions.
-                let packed_transaction: Option<_> =
-                    if maybe_updates_for_packed_refs.unwrap_or(0) > 0 || self.store.packed_refs_lock_path().is_file() {
-                        // We have to create a packed-ref even if it doesn't exist
-                        self.store.packed_transaction(packed_refs_lock_fail_mode)?.into()
-                    } else {
-                        // A packed transaction is optional - we only have deletions that can't be made if
-                        // no packed-ref file exists anyway
-                        self.store
-                            .assure_packed_refs_uptodate()?
-                            .map(|p| {
-                                buffer_into_transaction(
-                                    p,
-                                    packed_refs_lock_fail_mode,
-                                    self.store.precompose_unicode,
-                                    self.store.namespace.clone(),
-                                    self.store.shared_repository_permissions,
-                                )
-                            })
-                            .transpose()?
-                    };
-                if let Some(transaction) = packed_transaction {
-                    let objects: &dyn gix_object::Find = match &self.packed_refs {
-                        PackedRefs::DeletionsAndNonSymbolicUpdatesRemoveLooseSourceReference(f)
-                        | PackedRefs::DeletionsAndNonSymbolicUpdates(f) => &**f,
-                        PackedRefs::DeletionsOnly => &gix_object::find::Never,
-                    };
-                    self.packed_transaction = Some(transaction.prepare(
-                        &mut edits_for_packed_transaction.into_iter(),
-                        objects,
-                        self.store.sync_method,
-                    )?);
-                }
+            // Even if packed-refs is absent, keep packers out until loose deletions finish.
+            if !edits_for_packed_transaction.is_empty()
+                || (needs_packed_refs_lookups
+                    && (store.packed_refs_path().is_file() || store.packed_refs_lock_path().is_file()))
+            {
+                let transaction = store.packed_transaction(packed_refs_lock_fail_mode)?;
+                let objects: &dyn gix_object::Find = match &self.packed_refs {
+                    PackedRefs::DeletionsAndNonSymbolicUpdatesRemoveLooseSourceReference(f)
+                    | PackedRefs::DeletionsAndNonSymbolicUpdates(f) => &**f,
+                    PackedRefs::DeletionsOnly => &gix_object::find::Never,
+                };
+                self.packed_transaction =
+                    Some(transaction.prepare(&mut edits_for_packed_transaction.into_iter(), objects)?);
             }
         }
 

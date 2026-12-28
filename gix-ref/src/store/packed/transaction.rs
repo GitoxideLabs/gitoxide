@@ -1,27 +1,25 @@
 use std::{borrow::Cow, io::Write, path::Path};
 
 use gix_error::{Message, Result, ResultExt, bail, message, not_found};
+use gix_lock::tempfile::{
+    self, AutoRemove, ContainingDirectory, Handle,
+    handle::{Closed, Writable},
+};
 
 use crate::{
-    FullNameRef, Namespace, Target, file,
+    FullNameRef, Target, file,
     store_impl::packed::{self, Edit, decode::Peeled},
     transaction::{Change, RefEdit},
 };
 
 /// Access and instantiation
-impl packed::Transaction {
+impl<'s> packed::Transaction<'s> {
     pub(crate) fn new_from_pack_and_lock(
+        store: &'s file::Store,
         buffer: Option<file::packed::SharedBufferSnapshot>,
-        lock: gix_lock::File,
-        precompose_unicode: bool,
-        namespace: Option<Namespace>,
+        lock: gix_lock::Marker,
     ) -> Self {
-        packed::Transaction {
-            buffer,
-            lock,
-            precompose_unicode,
-            namespace,
-        }
+        packed::Transaction { store, buffer, lock }
     }
 }
 
@@ -29,8 +27,9 @@ impl packed::Transaction {
 #[derive(Debug)]
 pub(crate) struct Prepared {
     buffer: Option<file::packed::SharedBufferSnapshot>,
+    // On rollback remove the staged file before releasing the lock to the next writer.
+    staged: Option<Handle<Closed>>,
     lock: gix_lock::Marker,
-    publish: bool,
 }
 
 impl Prepared {
@@ -39,35 +38,41 @@ impl Prepared {
         self.buffer.as_ref().map(|b| &***b)
     }
 
-    /// Publish the staged replacement, or just release the lock for a lookup-only transaction.
-    pub fn commit(self) -> Result {
-        if self.publish {
-            self.lock
-                .commit()
+    /// Publish any staged replacement and return the lock to hold until loose deletions finish.
+    pub fn commit(self) -> Result<gix_lock::Marker> {
+        if let Some(staged) = self.staged {
+            staged
+                .persist(self.lock.resource_path())
+                // Drop the recoverable staging handle before unlocking, not when the caller drops the error.
+                .map_err(|err| err.error)
                 .or_raise(|| message("Could not commit packed refs"))?;
         }
-        Ok(())
+        Ok(self.lock)
     }
 }
 
 /// Lifecycle
-impl packed::Transaction {
-    /// Stage applicable `edits`, using `objects` to peel new targets and `sync_method` to sync the
-    /// replacement before closing it, if configured.
+impl packed::Transaction<'_> {
+    /// Stage applicable `edits`, using `objects` to peel new targets and the store's sync policy
+    /// to synchronize the replacement before closing it.
     /// Object lookup failures include [metadata](gix_error::Error::metadata()) `object_id` (hex text) and `reference`
     /// (name bytes).
     /// Missing objects are classified as not found; lookup errors retain their own classifications.
-    pub fn prepare(
-        mut self,
+    pub fn prepare(self, edits: &mut dyn Iterator<Item = RefEdit>, objects: &dyn gix_object::Find) -> Result<Prepared> {
+        self.prepare_with(edits, objects, Self::create_staging_file)
+    }
+
+    fn prepare_with(
+        self,
         edits: &mut dyn Iterator<Item = RefEdit>,
         objects: &dyn gix_object::Find,
-        sync_method: Option<gix_fs::FsyncMethod>,
+        create_staging_file: impl FnOnce(&Self) -> Result<Handle<Writable>>,
     ) -> Result<Prepared> {
         let buffer = &self.buffer;
         let mut prepared_edits = Vec::new();
         for mut edit in edits {
             use gix_object::bstr::ByteSlice;
-            if self.precompose_unicode {
+            if self.store.precompose_unicode {
                 let precomposed = edit
                     .name
                     .0
@@ -78,7 +83,7 @@ impl packed::Transaction {
                     edit.name.0 = gix_path::into_bstr(precomposed)?.into_owned();
                 }
             }
-            if let Some(namespace) = &self.namespace {
+            if let Some(namespace) = &self.store.namespace {
                 edit.name = namespace.clone().into_namespaced_name(edit.name.as_ref());
             }
             if matches!(edit.change, Change::Delete { .. })
@@ -132,28 +137,53 @@ impl packed::Transaction {
         }
 
         // Deleting the last packed ref still publishes a header-only file. Only a no-op skips the write.
-        let publish = !edits.is_empty();
-        if publish {
-            self.write(&mut edits)?;
-            if let Some(method) = sync_method {
-                self.lock
-                    .with_mut(|file| gix_fs::sync(file, method))
+        let staged = if edits.is_empty() {
+            None
+        } else {
+            let mut staged = create_staging_file(&self)?;
+            self.write(&mut staged, &mut edits)?;
+            if let Some(method) = self.store.sync_method {
+                staged
+                    .with_mut(|file| gix_fs::sync(file.as_file(), method))
+                    .flatten()
                     .or_raise(|| message("Could not sync packed refs"))?;
             }
-        }
+            Some(
+                staged
+                    .close()
+                    .or_raise(|| message("Could not close staged packed refs"))?,
+            )
+        };
         Ok(Prepared {
             buffer: self.buffer,
-            lock: self
-                .lock
-                .close()
-                .or_raise(|| message("Could not close packed reference lock"))?,
-            publish,
+            staged,
+            lock: self.lock,
         })
     }
 
-    fn write(&mut self, edits: &mut [Edit]) -> Result {
+    fn create_staging_file(&self) -> Result<Handle<Writable>> {
+        let path = self.lock.resource_path().with_added_extension("new");
+        #[cfg(unix)]
+        let staged = {
+            use std::os::unix::fs::PermissionsExt;
+            tempfile::writable_at_with_permissions(
+                &path,
+                ContainingDirectory::Exists,
+                AutoRemove::Tempfile,
+                std::fs::Permissions::from_mode(0o666),
+            )
+        };
+        #[cfg(not(unix))]
+        let staged = tempfile::writable_at(&path, ContainingDirectory::Exists, AutoRemove::Tempfile);
+        let staged = staged.or_raise(|| Message::new("Could not stage packed refs").with("path", path.as_path()))?;
+        gix_fs::set_shared_repository_permissions(&path, self.store.shared_repository_permissions)
+            .or_raise(|| Message::new("Could not set staged packed refs permissions").with("path", path.as_path()))?;
+        Ok(staged)
+    }
+
+    fn write(&self, staged: &mut Handle<Writable>, edits: &mut [Edit]) -> Result {
         // Buffer writes to avoid a syscall (and tempfile registry round-trip) per record.
-        let mut out = std::io::BufWriter::with_capacity(64 * 1024, &mut self.lock);
+        let mut out = std::io::BufWriter::with_capacity(64 * 1024, staged);
         let mut packed_iter = self.buffer.as_ref().map(|buffer| buffer.iter()).transpose()?;
         // Unchanged LF records are copied verbatim, which avoids re-encoding them.
         let mut refs_sorted = std::iter::from_fn(|| packed_iter.as_mut()?.next_with_record()).peekable();
@@ -258,23 +288,6 @@ fn write_edit(out: &mut dyn std::io::Write, edit: &Edit) -> std::io::Result<()> 
     Ok(())
 }
 
-/// Convert this buffer to be used as the basis for a transaction.
-pub(crate) fn buffer_into_transaction(
-    buffer: file::packed::SharedBufferSnapshot,
-    lock_mode: gix_lock::acquire::Fail,
-    precompose_unicode: bool,
-    namespace: Option<Namespace>,
-    shared_repository_permissions: gix_fs::SharedPermissions,
-) -> Result<packed::Transaction> {
-    let lock = gix_lock::File::acquire(&buffer.path, lock_mode, None, shared_repository_permissions, None)?;
-    Ok(packed::Transaction::new_from_pack_and_lock(
-        Some(buffer),
-        lock,
-        precompose_unicode,
-        namespace,
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use gix_lock::acquire::Fail;
@@ -294,16 +307,19 @@ mod tests {
         store.sync_method = Some(gix_fs::FsyncMethod::Fsync { best_effort: false });
         let original = "1111111111111111111111111111111111111111 refs/heads/topic\n";
         std::fs::write(store.packed_refs_path(), original)?;
-        let mut transaction = store.packed_transaction(Fail::Immediately)?;
+        let transaction = store.packed_transaction(Fail::Immediately)?;
         // A socket accepts the staged contents but rejects fsync.
         let (socket, _peer) = UnixStream::pair()?;
-        transaction.lock.with_mut(|file| {
-            *file = File::from(OwnedFd::from(socket));
-            Ok(())
-        })?;
         let mut edits = std::iter::once(RefEdit::delete("refs/heads/topic".try_into()?, PreviousValue::Any));
         let err = transaction
-            .prepare(&mut edits, &gix_object::find::Never, store.sync_method)
+            .prepare_with(&mut edits, &gix_object::find::Never, |transaction| {
+                use gix_error::ResultExt;
+                let mut staged = transaction.create_staging_file()?;
+                staged
+                    .with_mut(|file| *file.as_file_mut() = File::from(OwnedFd::from(socket)))
+                    .or_error()?;
+                Ok(staged)
+            })
             .expect_err("a failed sync must not leave a committable transaction");
         assert_eq!(
             err.to_string(),
@@ -319,6 +335,44 @@ mod tests {
             !store.packed_refs_lock_path().try_exists()?,
             "the failed preparation releases its lock"
         );
+        assert!(
+            !dir.path().join("packed-refs.new").try_exists()?,
+            "a failed sync discards the staging file"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn publication_keeps_the_packed_lock_until_loose_deletions_are_done() -> gix_error::TestResult {
+        let dir = gix_testtools::tempfile::tempdir()?;
+        let store = file::Store::at(dir.path().to_owned(), gix_hash::Kind::Sha1);
+        std::fs::write(
+            store.packed_refs_path(),
+            "1111111111111111111111111111111111111111 refs/heads/topic\n",
+        )?;
+        let cached = store.cached_packed_buffer()?.expect("packed file exists");
+        let mut edits = std::iter::once(RefEdit::delete("refs/heads/topic".try_into()?, PreviousValue::Any));
+        let transaction = store
+            .packed_transaction(Fail::Immediately)?
+            .prepare(&mut edits, &gix_object::find::Never)?;
+        assert!(
+            !std::ptr::eq(transaction.buffer().expect("locked snapshot"), &**cached),
+            "locking reloads even a matching cached snapshot"
+        );
+        let lock = transaction.commit()?;
+        assert!(
+            store.try_find("refs/heads/topic")?.is_none(),
+            "the packed deletion is published"
+        );
+        assert!(
+            store.packed_transaction(Fail::Immediately).is_err(),
+            "another packer cannot restore the loose copy before it is deleted"
+        );
+        drop(lock);
+        assert!(
+            !store.packed_refs_lock_path().try_exists()?,
+            "finishing the outer transaction releases the lock"
+        );
         Ok(())
     }
 
@@ -328,16 +382,19 @@ mod tests {
         let store = file::Store::at(dir.path().to_owned(), gix_hash::Kind::Sha1);
         let mut edits = std::iter::once(RefEdit::delete("refs/heads/topic".try_into()?, PreviousValue::Any));
 
-        let transaction = store.packed_transaction(Fail::Immediately)?.prepare(
-            &mut edits,
-            &gix_object::find::Never,
-            store.sync_method,
-        )?;
+        let transaction = store
+            .packed_transaction(Fail::Immediately)?
+            .prepare(&mut edits, &gix_object::find::Never)?;
         assert!(
             store.packed_refs_lock_path().is_file(),
             "the transaction keeps the lock after preparing the deletion"
         );
-        transaction.commit()?;
+        let lock = transaction.commit()?;
+        assert!(
+            store.packed_refs_lock_path().is_file(),
+            "a no-op publication still excludes packers"
+        );
+        drop(lock);
         assert!(
             !store.packed_refs_path().try_exists()?,
             "the deletion leaves packed-refs absent"

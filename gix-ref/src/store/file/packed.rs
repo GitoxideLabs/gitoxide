@@ -5,25 +5,21 @@ use std::path::PathBuf;
 use crate::store_impl::{file, packed};
 
 impl file::Store {
-    /// Return a packed transaction ready to receive updates. Use this to create or update `packed-refs`.
-    /// Note that if you already have a [`packed::Buffer`] then use its [`packed::Buffer::into_transaction()`] method instead.
-    pub(crate) fn packed_transaction(&self, lock_mode: gix_lock::acquire::Fail) -> Result<packed::Transaction> {
-        let lock = gix_lock::File::acquire(
+    /// Acquire the packed lock according to `lock_mode` before reading the snapshot to edit.
+    pub(crate) fn packed_transaction(&self, lock_mode: gix_lock::acquire::Fail) -> Result<packed::Transaction<'_>> {
+        let lock = gix_lock::Marker::acquire_to_hold_resource(
             self.packed_refs_path(),
             lock_mode,
             None,
             self.shared_repository_permissions,
-            None,
         )
         .or_raise(|| message("Could not lock packed refs"))?;
-        // We 'steal' the possibly existing packed buffer which may safe time if it's already there and fresh.
-        // If nothing else is happening, nobody will get to see the soon stale buffer either, but if so, they will pay
-        // for reloading it. That seems preferred over always loading up a new one.
+        // A concurrent packer may have replaced the file with one having the same file stamp.
+        self.force_refresh_packed_buffer()?;
         Ok(packed::Transaction::new_from_pack_and_lock(
+            self,
             self.assure_packed_refs_uptodate()?,
             lock,
-            self.precompose_unicode,
-            self.namespace.clone(),
         ))
     }
 
