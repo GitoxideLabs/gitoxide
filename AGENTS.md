@@ -306,6 +306,10 @@ even if only one caller needs the change today. Keep caller-specific policy with
 
 ## CI and Releases
 
+- For end-to-end tests of `.github/workflows/release.yml` or changes affecting release builds, follow
+  [Testing the release workflow](DEVELOPMENT.md#testing-the-release-workflow) and the
+  [test-release-workflow skill](.agents/skills/test-release-workflow/SKILL.md).
+  Never trigger a test upstream or by manual dispatch.
 - Ubuntu-latest git version is the compatibility target, while maintaining backwards compatibility
 - Every commit must be self-contained and pass CI independently
    - Feel free to run `etc/scripts/ci-check-local.sh --thorough` until it passes as proxy, as running every commit against CI isn't feasible.

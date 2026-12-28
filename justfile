@@ -263,7 +263,7 @@ release *args:
 unique-v-tag:
     etc/scripts/unique-v-tag.sh
 
-# Trigger the `release.yml` workflow on the current `v*` tag
+# Trigger production `release.yml` on the current `v*` tag. For testing, see DEVELOPMENT.md instead.
 [group('Releases')]
 run-release-workflow repo='':
     optional_repo_arg={{ quote(repo) }} && \
@@ -272,7 +272,7 @@ run-release-workflow repo='':
         printf 'Running release.yml in %s repo for %s tag.\n' "$GH_REPO" "$tag_name" && \
         gh workflow run release.yml --ref "refs/tags/$tag_name"
 
-# Run `cargo smart-release` and then trigger `release.yml` for the `v*` tag
+# Run `cargo smart-release` and then trigger production `release.yml` for the `v*` tag. Never use for tests.
 [group('Releases')]
 roll-release *csr-args:
     cargo smart-release {{ csr-args }}
