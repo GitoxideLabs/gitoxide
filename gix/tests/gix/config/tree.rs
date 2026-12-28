@@ -64,6 +64,24 @@ mod keys {
     }
 
     #[test]
+    fn fsync_method() -> TestResult {
+        use gix::{config::tree::Core, fs::FsyncMethod};
+
+        for (value, expected) in [
+            ("fsync", FsyncMethod::Fsync),
+            ("writeout-only", FsyncMethod::WriteoutOnly),
+            ("batch", FsyncMethod::Batch),
+        ] {
+            assert_eq!(Core::FSYNC_METHOD.try_into_method(value)?, expected, "parse {value:?}");
+        }
+        let err = Core::FSYNC_METHOD
+            .try_into_method("unknown")
+            .expect_err("only Git's method names are valid");
+        crate::config::key::assert_config_error(&err, "core.fsyncMethod", Some(b"unknown".as_slice().into()), None);
+        Ok(())
+    }
+
+    #[test]
     fn string() -> TestResult {
         assert_eq!(gix::config::tree::Http::USER_AGENT.try_into_string("agent")?, "agent");
         assert!(gix::config::tree::Http::USER_AGENT.validate("agent".into()).is_ok());

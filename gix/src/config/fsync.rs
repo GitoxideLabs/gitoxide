@@ -1,4 +1,4 @@
-//! Repository components selected for synchronization by `core.fsync`.
+//! Repository components and methods selected by `core.fsync` and `core.fsyncMethod`.
 
 use gix_error::bail;
 
@@ -34,6 +34,19 @@ bitflags::bitflags! {
         const COMMITTED = Self::OBJECTS.bits() | Self::REFERENCE.bits();
         /// Committed data and the index.
         const ADDED = Self::COMMITTED.bits() | Self::INDEX.bits();
+    }
+}
+
+impl config::tree::core::FsyncMethod {
+    /// Parse the `value` of `core.fsyncMethod` as a filesystem synchronization method.
+    pub fn try_into_method(&'static self, value: impl gix_utils::AsBStr) -> Result<gix_fs::FsyncMethod> {
+        let value = value.as_bstr();
+        Ok(match value.as_bytes() {
+            b"fsync" => gix_fs::FsyncMethod::Fsync,
+            b"writeout-only" => gix_fs::FsyncMethod::WriteoutOnly,
+            b"batch" => gix_fs::FsyncMethod::Batch,
+            _ => bail!(config::key::error_with_value(self, "Unknown fsync method", value)),
+        })
     }
 }
 

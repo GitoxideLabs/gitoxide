@@ -45,6 +45,10 @@ impl Core {
     pub const FSYNC: Fsync = Fsync::new_with_validate("fsync", &config::Tree::CORE, validate::Fsync)
         .with_default(b"")
         .with_deviation("Gitoxide adds `config` (exact name only) and a leading `+` to extend the previous selection.");
+    /// The `core.fsyncMethod` key.
+    pub const FSYNC_METHOD: FsyncMethod =
+        FsyncMethod::new_with_validate("fsyncMethod", &config::Tree::CORE, validate::FsyncMethod)
+            .with_note("Defaults to `writeout-only` on Apple platforms, `batch` on Windows, and `fsync` elsewhere.");
     /// The `core.ignoreCase` key.
     pub const IGNORE_CASE: keys::Boolean = keys::Boolean::new_boolean("ignoreCase", &config::Tree::CORE);
     /// The `core.configLockTimeout` key.
@@ -167,6 +171,7 @@ impl Section for Core {
             &Self::FILE_MODE,
             &Self::FS_CACHE,
             &Self::FSYNC,
+            &Self::FSYNC_METHOD,
             &Self::IGNORE_CASE,
             &Self::CONFIG_LOCK_TIMEOUT,
             &Self::FILES_REF_LOCK_TIMEOUT,
@@ -226,6 +231,9 @@ pub type SharedRepository = keys::Any<validate::SharedRepository>;
 
 /// The `core.fsync` key.
 pub type Fsync = keys::Any<validate::Fsync>;
+
+/// The `core.fsyncMethod` key.
+pub type FsyncMethod = keys::Any<validate::FsyncMethod>;
 
 #[cfg(feature = "attributes")]
 mod filter {
@@ -630,6 +638,16 @@ pub mod validate {
     impl keys::Validate for Fsync {
         fn validate(&self, value: &BStr) -> Result {
             super::Core::FSYNC.try_into_components(value)?;
+            Ok(())
+        }
+    }
+
+    /// Validate values for [`super::FsyncMethod`].
+    #[derive(Clone, Copy)]
+    pub struct FsyncMethod;
+    impl keys::Validate for FsyncMethod {
+        fn validate(&self, value: &BStr) -> Result {
+            super::Core::FSYNC_METHOD.try_into_method(value)?;
             Ok(())
         }
     }
