@@ -110,7 +110,11 @@ mod write_to {
 
             let mut buf = TimeBuf::default();
             assert_eq!(time.to_str(&mut buf), expected);
-            assert_eq!(time.to_string(), expected);
+            assert_eq!(
+                time.to_string(),
+                expected,
+                "Display uses the raw timestamp representation"
+            );
 
             let actual = output.as_bstr().to_string().parse::<Time>()?;
             assert_eq!(time, actual);
@@ -130,7 +134,11 @@ mod write_to {
 
         let mut buf = TimeBuf::default();
         assert_eq!(Time::MAX.to_str(&mut buf), expected);
-        assert_eq!(Time::MAX.to_string(), expected);
+        assert_eq!(
+            Time::MAX.to_string(),
+            expected,
+            "Display preserves the largest timestamp"
+        );
         Ok(())
     }
 
@@ -150,7 +158,11 @@ mod write_to {
 
         let mut buf = TimeBuf::default();
         assert_eq!(Time::MIN.to_str(&mut buf), expected);
-        assert_eq!(Time::MIN.to_string(), expected);
+        assert_eq!(
+            Time::MIN.to_string(),
+            expected,
+            "Display preserves the longest timestamp representation"
+        );
         Ok(())
     }
 }
