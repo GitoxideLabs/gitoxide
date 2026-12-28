@@ -1,6 +1,5 @@
 use std::{
     io::Write,
-    os::unix::fs::MetadataExt,
     path::Path,
     process::{Command, Stdio},
     thread,
@@ -25,10 +24,9 @@ pub fn with_mount(mut root: TempDir, image: &Path, test: impl FnOnce(&Path, &Pat
     let parent = root.path().to_owned();
     let mount = parent.join("remote");
     std::fs::create_dir(&mount)?;
-    let original_device = mount.metadata()?.dev();
 
     // Even a failed attach may have mounted the volume. Only allow recursive
-    // cleanup once we can see the original filesystem again.
+    // cleanup once we have removed the mount point nonrecursively.
     root.disable_cleanup(true);
     let attached = Command::new("hdiutil")
         .args(["attach", "-readonly", "-nobrowse", "-mountpoint"])
@@ -40,29 +38,14 @@ pub fn with_mount(mut root: TempDir, image: &Path, test: impl FnOnce(&Path, &Pat
     let mut cleanup = Ok(());
     let result = {
         let _cleanup = defer::defer(|| {
-            if let Some(device) = attached.as_ref().ok().and_then(|out| whole_disk(&out.stdout)) {
-                cleanup = detach(device);
-            } else if mount.metadata().is_ok_and(|meta| meta.dev() != original_device) {
-                // A partial attach may leave a mount but no device listing.
-                cleanup = detach(&mount);
-            }
-            if mount.metadata().is_ok_and(|meta| meta.dev() == original_device) {
-                root.disable_cleanup(false);
-            } else {
-                let reason = format!(
-                    "Leaving {} intact because {} may still be mounted",
-                    parent.display(),
-                    mount.display()
-                );
-                if cleanup.is_ok() {
-                    cleanup = Err(reason.into());
-                } else {
-                    let _ = writeln!(std::io::stderr(), "{reason}");
+            let device = attached.as_ref().ok().and_then(|out| whole_disk(&out.stdout));
+            cleanup = unmount(device, &mount);
+            match &cleanup {
+                Ok(()) => root.disable_cleanup(false),
+                // Preserve the original error or panic if cleanup also fails.
+                Err(err) => {
+                    let _ = writeln!(std::io::stderr(), "Leaving {} intact: {err:?}", parent.display());
                 }
-            }
-            // Preserve the original error or panic if cleanup also fails.
-            if let Err(err) = &cleanup {
-                let _ = writeln!(std::io::stderr(), "Cleaning up {} failed: {err:?}", mount.display());
             }
         });
 
@@ -85,6 +68,22 @@ fn whole_disk(stdout: &[u8]) -> Option<&Path> {
     let device = std::str::from_utf8(first).ok()?;
     device.strip_prefix("/dev/disk")?.parse::<u32>().ok()?;
     Some(Path::new(device))
+}
+
+fn unmount(device: Option<&Path>, mount: &Path) -> TestResult {
+    if let Some(device) = device {
+        detach(device)?;
+    }
+    // Like the fixture script, remove the mount point. This fails if still mounted.
+    let removed = match std::fs::remove_dir(mount) {
+        // A partial attach may leave a mount but no device listing.
+        Err(err) if device.is_none() && err.kind() == std::io::ErrorKind::ResourceBusy => {
+            detach(mount)?;
+            std::fs::remove_dir(mount)
+        }
+        result => result,
+    };
+    removed.map_err(|err| format!("remove mount point {}: {err}", mount.display()).into())
 }
 
 fn detach(device: &Path) -> TestResult {
