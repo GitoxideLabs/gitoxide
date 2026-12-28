@@ -578,6 +578,7 @@ impl ThreadSafeRepository {
 
         refs.write_reflog = config::cache::util::reflog_or_default(config.reflog, worktree_dir.is_some());
         refs.shared_repository_permissions = config.shared_repository_permissions;
+        refs.sync_method = config.fsync.method_for(config::fsync::Components::REFERENCE);
         refs.namespace.clone_from(&config.refs_namespace);
         let prefix = replacement_objects_refs_prefix(&config.resolved, lenient_config, filter_config_section)?;
 
@@ -606,6 +607,7 @@ impl ThreadSafeRepository {
         let replacements = replacements.unwrap_or_default();
         let decode_limits =
             gitoxide::Objects::decode_limits(&config.resolved, trust, filter_config_section, lenient_config)?;
+        let sync_method = config.fsync.method_for(config::fsync::Components::LOOSE_OBJECT);
 
         Ok(ThreadSafeRepository {
             #[allow(clippy::needless_update, reason = "test-support adds a feature-gated field")]
@@ -619,6 +621,7 @@ impl ThreadSafeRepository {
                         use_multi_pack_index: config.use_multi_pack_index,
                         loose_compression: config.loose_compression,
                         shared_repository_permissions: config.shared_repository_permissions,
+                        sync_method,
                         decode_limits,
                         current_dir: current_dir.to_owned().into(),
                         ..Default::default()

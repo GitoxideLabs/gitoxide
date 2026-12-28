@@ -214,6 +214,8 @@ pub(crate) struct Cache {
     pub reflog: Option<gix_ref::store::WriteReflog>,
     /// The parsed `core.sharedRepository` policy for repository metadata.
     pub shared_repository_permissions: gix_fs::SharedPermissions,
+    /// Which repository components to sync on write (`core.fsync`) and how (`core.fsyncMethod`).
+    pub fsync: fsync::Settings,
     /// The representation of `gitoxide.core.refsNamespace`, or `None` if the variable wasn't set.
     pub refs_namespace: Option<gix_ref::Namespace>,
     /// The configured user agent for presentation to servers.

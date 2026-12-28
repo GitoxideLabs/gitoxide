@@ -8,6 +8,7 @@ use crate::error::{ErrorExt, ResultExt, bail, message, validation};
 use gix_discover::DOT_GIT_DIR;
 use gix_fs::SharedPermissions;
 
+use crate::config::fsync::{Components, Settings};
 use crate::{Error, Result};
 
 fn io_error(source: std::io::Error, action: &str, path: &Path) -> Error {
@@ -72,7 +73,12 @@ impl Drop for PathCursor<'_> {
     }
 }
 
-fn write_file(data: &[u8], path: &Path, shared_repository_permissions: SharedPermissions) -> Result<()> {
+fn write_file(
+    data: &[u8],
+    path: &Path,
+    shared_repository_permissions: SharedPermissions,
+    sync_method: Option<gix_fs::FsyncMethod>,
+) -> Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
         .create(true)
@@ -83,7 +89,11 @@ fn write_file(data: &[u8], path: &Path, shared_repository_permissions: SharedPer
     file.write_all(data)
         .map_err(|err| io_error(err, "Could not write data", path))?;
     gix_fs::set_shared_repository_permissions(path, shared_repository_permissions)
-        .map_err(|err| io_error(err, "Could not write data", path))
+        .map_err(|err| io_error(err, "Could not write data", path))?;
+    if let Some(method) = sync_method {
+        gix_fs::sync(&file, method).map_err(|err| io_error(err, "Could not sync data", path))?;
+    }
+    Ok(())
 }
 
 fn create_dir(p: &Path, shared_repository_permissions: SharedPermissions) -> Result<()> {
@@ -148,7 +158,8 @@ fn default_object_hash() -> Option<gix_hash::Kind> {
 /// in
 /// [metadata](gix_error::Error::metadata()).
 pub fn into(directory: impl Into<PathBuf>, kind: Kind, options: Options) -> Result<gix_discover::repository::Path> {
-    into_with_capabilities(directory, kind, options, SharedPermissions::Umask).map(|(path, _)| path)
+    into_with_capabilities(directory, kind, options, SharedPermissions::Umask, Settings::default())
+        .map(|(path, _)| path)
 }
 
 pub(crate) fn into_with_capabilities(
@@ -160,6 +171,7 @@ pub(crate) fn into_with_capabilities(
         object_hash,
     }: Options,
     shared_repository_permissions: SharedPermissions,
+    fsync: Settings,
 ) -> Result<(gix_discover::repository::Path, gix_fs::Capabilities)> {
     let mut dot_git = directory.into();
     let bare = matches!(kind, Kind::Bare);
@@ -205,6 +217,7 @@ pub(crate) fn into_with_capabilities(
             TPL_INFO_EXCLUDE,
             PathCursor(cursor.as_mut()).at("exclude"),
             shared_repository_permissions,
+            None,
         )?;
     }
 
@@ -227,6 +240,7 @@ pub(crate) fn into_with_capabilities(
                 tpl,
                 PathCursor(cursor.as_mut()).at(filename),
                 shared_repository_permissions,
+                None,
             )?;
         }
     }
@@ -243,11 +257,15 @@ pub(crate) fn into_with_capabilities(
         create_dir(PathCursor(cursor.as_mut()).at("tags"), shared_repository_permissions)?;
     }
 
-    for (tpl, filename) in &[(TPL_HEAD, "HEAD"), (TPL_DESCRIPTION, "description")] {
+    for (tpl, filename, sync_method) in [
+        (TPL_HEAD, "HEAD", fsync.method_for(Components::REFERENCE)),
+        (TPL_DESCRIPTION, "description", None),
+    ] {
         write_file(
             tpl,
             PathCursor(&mut dot_git).at(filename),
             shared_repository_permissions,
+            sync_method,
         )?;
     }
 
@@ -303,6 +321,9 @@ pub(crate) fn into_with_capabilities(
             .map_err(|err| io_error(err, "Could not write data", &config_path))?;
         gix_fs::set_shared_repository_permissions(&config_path, shared_repository_permissions)
             .map_err(|err| io_error(err, "Could not write data", &config_path))?;
+        if let Some(method) = fsync.method_for(Components::CONFIG) {
+            gix_fs::sync(&config_file, method).map_err(|err| io_error(err, "Could not sync data", &config_path))?;
+        }
         caps
     };
 

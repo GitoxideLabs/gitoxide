@@ -128,7 +128,11 @@ pub mod main_worktree {
             files.show_throughput(start);
             bytes.show_throughput(start);
 
-            index.write(Default::default(), repo.config.shared_repository_permissions, None)?;
+            index.write(
+                Default::default(),
+                repo.config.shared_repository_permissions,
+                repo.config.fsync.method_for(crate::config::fsync::Components::INDEX),
+            )?;
             Ok((self.repo.take().expect("still present").clone(), outcome))
         }
     }

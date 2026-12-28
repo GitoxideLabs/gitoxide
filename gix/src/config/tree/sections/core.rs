@@ -42,10 +42,12 @@ impl Core {
     /// Gitoxide also accepts a leading `+` to start from the previous selection instead. For example,
     /// `+config,index` adds both components to an inherited policy. Unlike Git's component names, the
     /// Gitoxide extension `config` must be spelled out in full.
+    /// The setting applies when writing loose objects, packs, pack indexes, multi-pack indexes,
+    /// the worktree index, loose and packed references, and configuration files.
     pub const FSYNC: Fsync = Fsync::new_with_validate("fsync", &config::Tree::CORE, validate::Fsync)
         .with_default(b"")
         .with_deviation("Gitoxide adds `config` (exact name only) and a leading `+` to extend the previous selection.");
-    /// The `core.fsyncMethod` key.
+    /// The `core.fsyncMethod` key. Gitoxide performs a full sync for individual writes in `batch` mode.
     ///
     /// An additional `best-effort` value traces sync errors and allows the write to continue. A later
     /// `-best-effort` value restores error propagation, which is the default. The modifier and the

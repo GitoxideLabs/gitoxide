@@ -813,6 +813,45 @@ mod add {
     }
 
     #[test]
+    fn head_is_initialized_with_source_settings_before_opening_the_worktree() -> gix_testtools::TestResult {
+        let (source, _fixture) = crate::basic_rw_repo()?;
+        let commit_id = source.head_id()?.detach();
+        let source = crate::restricted()
+            .config_overrides([
+                "core.logAllRefUpdates=true",
+                "user.name=source",
+                "user.email=source@example.com",
+            ])
+            .configure_related_repository(|_, options| {
+                Ok(std::ops::ControlFlow::Continue(
+                    options.config_overrides(["core.logAllRefUpdates=false"]),
+                ))
+            })
+            .open(source.git_dir())?;
+        let destinations = gix_testtools::tempfile::TempDir::new()?;
+        let prepared = source.prepare_add_worktree(
+            destinations.path().join("linked"),
+            gix::worktree::add::Head::Detached(commit_id),
+            &|| false,
+        )?;
+        let linked = prepared.repo();
+        assert_eq!(
+            linked.config_snapshot().boolean("core.logAllRefUpdates"),
+            Some(false),
+            "the linked worktree disables logging for subsequent updates"
+        );
+        let log = std::fs::read(linked.git_dir().join("logs/HEAD"))?;
+        let initial = gix_ref::file::log::LineRef::from_bytes(&log)?;
+        assert_eq!(
+            initial.new_oid(),
+            commit_id,
+            "the initial update used the source policy"
+        );
+        assert_eq!(initial.signature.name, "source", "the source supplies the committer");
+        Ok(())
+    }
+
+    #[test]
     fn initial_head_reflog_respects_configuration_like_git() -> gix_testtools::TestResult {
         for (log_all_ref_updates, worktree_config) in [
             (None, false),

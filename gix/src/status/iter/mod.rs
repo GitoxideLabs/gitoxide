@@ -172,6 +172,10 @@ where
                                 changes: None,
                                 skip_hash,
                                 shared_repository_permissions: repo.config.shared_repository_permissions,
+                                index_sync_method: repo
+                                    .config
+                                    .fsync
+                                    .method_for(crate::config::fsync::Components::INDEX),
                             })
                         });
                         // Publish the result and drop the sender before user-provided progress cleanup.
@@ -257,6 +261,11 @@ where
                 changes: None,
                 skip_hash,
                 shared_repository_permissions: self.repo.config.shared_repository_permissions,
+                index_sync_method: self
+                    .repo
+                    .config
+                    .fsync
+                    .method_for(crate::config::fsync::Components::INDEX),
             };
             items.extend(
                 collect

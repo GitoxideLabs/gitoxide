@@ -155,16 +155,52 @@ impl config::tree::core::Fsync {
     }
 }
 
-/// Select a method for syncing configuration files from resolved `config` using sections accepted by `filter`.
-/// In `lenient` mode, ignore invalid values and keep the earlier choices.
+/// The resolved policy for syncing file writes.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Settings {
+    components: Components,
+    method: gix_fs::FsyncMethod,
+}
+
+impl Settings {
+    /// Resolve the policy from `config`, considering only sections accepted by `filter`.
+    /// In `lenient` mode, ignore invalid values and keep the earlier choices.
+    pub fn from_config(
+        config: &gix_config::File,
+        lenient: bool,
+        filter: fn(&gix_config::file::Metadata) -> bool,
+    ) -> Result<Self> {
+        let components = components(config, lenient, filter)?;
+        let method = if components.is_empty() {
+            gix_fs::FsyncMethod::default()
+        } else {
+            method(config, lenient, filter)?
+        };
+        Ok(Self { components, method })
+    }
+
+    /// Return the method if any of `components` are selected by `core.fsync`.
+    pub fn method_for(self, components: Components) -> Option<gix_fs::FsyncMethod> {
+        self.components.intersects(components).then_some(self.method)
+    }
+}
+
+fn components(
+    config: &gix_config::File,
+    lenient: bool,
+    filter: fn(&gix_config::file::Metadata) -> bool,
+) -> Result<Components> {
+    let values = config.strings_implicit_filter(Core::FSYNC, filter);
+    Core::FSYNC.parse_components(values.into_iter().flatten(), lenient)
+}
+
+/// Select a method for syncing a standalone configuration file.
 pub(crate) fn config_file_method(
     config: &gix_config::File,
     lenient: bool,
     filter: fn(&gix_config::file::Metadata) -> bool,
 ) -> Result<Option<gix_fs::FsyncMethod>> {
-    let values = config.strings_implicit_filter(Core::FSYNC, filter);
-    let components = Core::FSYNC.parse_components(values.into_iter().flatten(), lenient)?;
-    if !components.contains(Components::CONFIG) {
+    if !components(config, lenient, filter)?.contains(Components::CONFIG) {
         return Ok(None);
     }
 
@@ -174,7 +210,7 @@ pub(crate) fn config_file_method(
 /// Resolve `core.fsyncMethod` from sections of `config` accepted by `filter`, defaulting to the platform method.
 /// The last assignment of a method and of a best-effort modifier apply independently.
 /// In `lenient` mode, skip invalid method overrides.
-pub(crate) fn method(
+fn method(
     config: &gix_config::File,
     lenient: bool,
     filter: fn(&gix_config::file::Metadata) -> bool,
@@ -264,8 +300,16 @@ mod tests {
             "lenient lookup keeps the last valid assignment"
         );
         assert!(
-            super::method(&config, false, |_| true).is_err(),
-            "strict lookup rejects the invalid override"
+            super::Settings::from_config(&config, false, |_| true).is_err(),
+            "strict lookup rejects the invalid override when a component is selected"
+        );
+        let mut config = config;
+        config.set_raw_value(Core::FSYNC, "none")?;
+        let fsync = super::Settings::from_config(&config, false, |_| true)?;
+        assert_eq!(
+            fsync.method_for(Components::all()),
+            None,
+            "an empty selection needs no method"
         );
         Ok(())
     }

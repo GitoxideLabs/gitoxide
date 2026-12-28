@@ -90,6 +90,7 @@ pub struct Outcome {
     pub worktree_index: IndexPersistedOrInMemory,
     pub(super) skip_hash: bool,
     pub(super) shared_repository_permissions: gix_fs::SharedPermissions,
+    pub(super) index_sync_method: Option<gix_fs::FsyncMethod>,
     pub(super) changes: Option<Vec<(usize, ApplyChange)>>,
 }
 
@@ -131,7 +132,7 @@ impl Outcome {
                 skip_hash: self.skip_hash,
             },
             self.shared_repository_permissions,
-            None,
+            self.index_sync_method,
         ))
     }
 }

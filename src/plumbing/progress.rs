@@ -64,14 +64,11 @@ struct Record {
     usage: Usage,
 }
 
+/// Only keys not yet reported by `gix::config::Tree` belong here.
 static GIT_CONFIG: &[Record] = &[
     Record {
         config: "attr.tree",
         usage: Planned("Decides where to read git attributes from - this will affect APIs"),
-    },
-    Record {
-        config: "core.symlinks",
-        usage: Planned("Needed to handle checkouts faithfully"),
     },
     Record {
         config: "core.hideDotFiles",
@@ -94,22 +91,6 @@ static GIT_CONFIG: &[Record] = &[
     Record {
         config: "core.alternateRefsPrefixes",
         usage: NotPlanned("Seems like a niche feature, but can be implemented if there is demand"),
-    },
-    Record {
-        config: "core.compression",
-        usage: Planned("Allow to remove similar hardcoded value - passing it through will be some effort"),
-    },
-    Record {
-        config: "core.looseCompression",
-        usage: Planned(""),
-    },
-    Record {
-        config: "core.sparseCheckout",
-        usage: Planned("We want to support huge repos and be the fastest in doing so"),
-    },
-    Record {
-        config: "core.sparseCheckoutCone",
-        usage: Planned("This is a nice improvement over 'sparseCheckout' alone and should one day be available too"),
     },
     Record {
         config: "core.gitProxy",
@@ -200,18 +181,6 @@ static GIT_CONFIG: &[Record] = &[
         usage: NotPlanned("No plan to implement 'format-patch' or 'request-pull' summary"),
     },
     Record {
-        config: "core.fsync",
-        usage: Planned("More safety for disk write operations is a good thing, definitely on the server"),
-    },
-    Record {
-        config: "core.fsyncMethod",
-        usage: Planned("Needed to support 'core.fsync'"),
-    },
-    Record {
-        config: "core.sharedRepository",
-        usage: NotPlanned("On demand"),
-    },
-    Record {
         config: "core.createObject",
         usage: NotPlanned(
             "It's valuable not to do writes unless needed on the lowest level, but we hope to avoid issues by not writing duplicate objects in the first place",
@@ -224,18 +193,10 @@ static GIT_CONFIG: &[Record] = &[
         ),
     },
     Record {
-        config: "clone.rejectShallow",
-        usage: Planned("Probably trivial to implement once there is protocol support for shallow clones"),
-    },
-    Record {
         config: "receive.shallowUpdate",
         usage: NotPlanned(
             "It looks like a server-only setting that allows boundaries to change if refs are pushed that are outside of the boundary.",
         ),
-    },
-    Record {
-        config: "fetch.recurseSubmodules",
-        usage: Planned("Seems useful for 'cargo' as well"),
     },
     Record {
         config: "fetch.fsckObjects",
@@ -286,16 +247,6 @@ static GIT_CONFIG: &[Record] = &[
     Record {
         config: "advice.updateSparsePath",
         usage: NotApplicable("gitoxide does not yet have an 'advice' system"),
-    },
-    Record {
-        config: "core.sparseCheckout",
-        usage: Planned(
-            "Together with 'index.sparse' and 'core.sparseCheckoutCone', configures if the index should be written sparse or not",
-        ),
-    },
-    Record {
-        config: "core.sparseCheckoutCone",
-        usage: Planned("Non-cone mode is deprecated but should still fail gracefully if encountered"),
     },
     Record {
         config: "core.splitIndex",
@@ -446,22 +397,8 @@ static GIT_CONFIG: &[Record] = &[
         usage: Planned("Required for big monorepos, and typically used in conjunction with sparse indices"),
     },
     Record {
-        config: "merge.directoryRenames",
-        usage: NotPlanned("On demand"),
-    },
-    Record {
         config: "merge.verbosity",
         usage: NotApplicable("Only useful for Git CLI"),
-    },
-    Record {
-        config: "status.renameLimit",
-        usage: Planned(
-            "Definitely needed to do status properly, even though it doesn't have to be there for day one. The same as 'diff.renameLimit'",
-        ),
-    },
-    Record {
-        config: "status.renames",
-        usage: Planned("The same as 'diff.renames'"),
     },
     Record {
         config: "transfer.credentialsInUrl",
@@ -477,12 +414,31 @@ static GIT_CONFIG: &[Record] = &[
     },
 ];
 
+fn tree_keys() -> impl Iterator<Item = &'static dyn gix::config::tree::Key> {
+    gix::config::Tree.sections().iter().flat_map(|section| {
+        section
+            .sub_sections()
+            .iter()
+            .flat_map(|sub_section| sub_section.keys())
+            .chain(section.keys())
+            .copied()
+    })
+}
+
+#[test]
+fn manual_records_do_not_shadow_tree_keys() {
+    let duplicates: Vec<_> = tree_keys()
+        .map(gix::config::tree::Key::logical_name)
+        .filter(|name| GIT_CONFIG.iter().any(|record| record.config.eq_ignore_ascii_case(name)))
+        .collect();
+    assert!(duplicates.is_empty(), "the config tree already reports {duplicates:?}");
+}
+
 /// A programmatic way to record and display progress.
 pub fn show_progress() -> Result<()> {
     let sorted = {
-        let mut v: Vec<_> = GIT_CONFIG.into();
-        v.extend(gix::config::Tree.sections().iter().flat_map(|section| {
-            fn to_record(key: &dyn gix::config::tree::Key) -> Record {
+        let mut v: Vec<_> = tree_keys()
+            .map(|key| {
                 let config = key.logical_name();
                 let note = key.note().map(|note| match note {
                     gix::config::tree::Note::Deviation(n) | gix::config::tree::Note::Informative(n) => n.to_string(),
@@ -505,13 +461,9 @@ pub fn show_progress() -> Result<()> {
                     config: Box::leak(config.into_boxed_str()),
                     usage: InUse(deviation),
                 }
-            }
-            section
-                .sub_sections()
-                .iter()
-                .flat_map(|sub_section| sub_section.keys().iter().map(|key| to_record(*key)))
-                .chain(section.keys().iter().map(|key| to_record(*key)))
-        }));
+            })
+            .collect();
+        v.extend_from_slice(GIT_CONFIG);
         v.sort_by_key(|r| r.config);
         v.dedup_by_key(|r| r.config);
         v

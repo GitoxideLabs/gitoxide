@@ -61,6 +61,7 @@ impl crate::Repository {
             };
             refs.namespace.clone_from(&self.refs.namespace);
             refs.shared_repository_permissions = self.refs.shared_repository_permissions;
+            refs.sync_method = self.refs.sync_method;
             let threshold = self.refs.clone().set_packed_buffer_mmap_threshold(0);
             refs.set_packed_buffer_mmap_threshold(threshold);
             Some(refs)
@@ -80,6 +81,7 @@ impl crate::Repository {
                     current_dir: Some(current_dir.to_owned()),
                     loose_compression: self.objects.loose_compression,
                     shared_repository_permissions: self.objects.shared_repository_permissions,
+                    sync_method: self.objects.sync_method,
                     decode_limits: store.decode_limits(),
                     ..Default::default()
                 },

@@ -199,6 +199,10 @@ impl Repository {
                     },
                 )
                 .or_raise(|| message("Could not write the index after discard"))?;
+            if let Some(method) = repo.config.fsync.method_for(crate::config::fsync::Components::INDEX) {
+                lock.with_mut(|file| gix_fs::sync(file, method))
+                    .or_raise(|| message("Could not sync the index after discard"))?;
+            }
         }
         if let Some((workdir, outcome)) = cleanup {
             // Restoring tracked files can change the ignore rules for the selected untracked paths.

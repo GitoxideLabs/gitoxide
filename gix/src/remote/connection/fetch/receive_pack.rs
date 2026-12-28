@@ -203,8 +203,11 @@ where
             iteration_mode: gix_pack::data::input::Mode::Verify,
             compression: repo.config.loose_compression,
             shared_repository_permissions: repo.config.shared_repository_permissions,
-            pack_sync_method: None,
-            index_sync_method: None,
+            pack_sync_method: repo.config.fsync.method_for(crate::config::fsync::Components::PACK),
+            index_sync_method: repo
+                .config
+                .fsync
+                .method_for(crate::config::fsync::Components::PACK_METADATA),
         };
         let mut write_pack_bundle = None;
 
