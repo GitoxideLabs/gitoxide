@@ -39,7 +39,7 @@ pub fn create(
         should_interrupt,
         gix::odb::pack::multi_index::write::Options { object_hash },
     )?;
-    out.into_inner().or_error()?.commit().or_error()?;
+    out.into_inner().or_error()?.commit_closed().or_error()?;
     Ok(())
 }
 

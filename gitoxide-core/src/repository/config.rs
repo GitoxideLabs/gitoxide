@@ -129,7 +129,7 @@ pub fn fmt(
                     source.display()
                 )
             })?;
-            lock.commit()
+            lock.commit_closed()
                 .map_err(|err| err.error)
                 .or_raise(|| message!("Could not commit formatted configuration to \"{}\"", source.display()))?;
         }

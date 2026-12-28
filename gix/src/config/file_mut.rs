@@ -56,6 +56,7 @@ impl FileTransaction {
     }
 
     /// Write this physical file atomically without changing any repository instance.
+    /// Report errors closing the lock file before replacing the configuration file.
     pub fn commit(mut self) -> Result<()> {
         let path = self.lock.resource_path();
         self.config
@@ -66,7 +67,7 @@ impl FileTransaction {
         // reason to refuse the edit.
         self.lock.with_mut(|file| file.sync_all()).ok();
         self.lock
-            .commit()
+            .commit_closed()
             .or_raise(|| message("Could not commit the configuration file lock"))?;
         Ok(())
     }

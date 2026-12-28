@@ -42,7 +42,7 @@ gix-bitmap = { version = "^0.6.2", path = "../gix-bitmap" }
 gix-object = { version = "^0.67.0", path = "../gix-object" }
 gix-validate = { version = "^0.13.2", path = "../gix-validate" }
 gix-traverse = { version = "^0.65.0", path = "../gix-traverse" }
-gix-lock = { version = "^27.0.0", path = "../gix-lock" }
+gix-lock = { version = "^27.1.0", path = "../gix-lock" }
 gix-fs = { version = "^1.0.0", path = "../gix-fs", features = ["unstable"] }
 gix-utils = { version = "^0.5.3", path = "../gix-utils", features = [
     "progress",

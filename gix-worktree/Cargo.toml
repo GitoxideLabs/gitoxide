@@ -37,7 +37,7 @@ remove = ["dep:dua-core", "dep:gix-trace", "gix-utils/progress"]
 
 [dependencies]
 gix-discover = { version = "^0.58.0", path = "../gix-discover", optional = true }
-gix-lock = { version = "^27.0.0", path = "../gix-lock", optional = true }
+gix-lock = { version = "^27.1.0", path = "../gix-lock", optional = true }
 gix-trace = { version = "^0.3.2", path = "../gix-trace", optional = true }
 gix-utils = { version = "^0.5.3", path = "../gix-utils", optional = true }
 gix-error = { version = "^0.5.3", path = "../gix-error" }

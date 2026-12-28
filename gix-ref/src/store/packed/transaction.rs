@@ -219,7 +219,7 @@ impl packed::Transaction {
             out.into_inner()
                 .map_err(std::io::IntoInnerError::into_error)
                 .or_raise(|| message("Could not flush packed refs"))?
-                .commit()
+                .commit_closed()
                 .or_raise(|| message("Could not commit packed refs"))?;
         }
         drop(refs_sorted);
