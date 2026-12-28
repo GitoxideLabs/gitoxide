@@ -39,6 +39,8 @@ where
     ///
     /// Changes take effect on the next write, including already-open loose databases, without affecting other handles.
     pub shared_repository_permissions: gix_fs::SharedPermissions,
+    /// How to sync newly written loose objects before publication, or `None` to skip syncing.
+    pub sync_method: Option<gix_fs::FsyncMethod>,
 
     pub(crate) token: Option<handle::Mode>,
     snapshot: RefCell<load_index::Snapshot>,

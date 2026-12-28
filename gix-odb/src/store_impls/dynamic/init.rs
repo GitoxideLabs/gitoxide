@@ -25,6 +25,8 @@ pub struct Options {
     /// The parsed `core.sharedRepository` policy for loose objects written by new handles.
     /// Defaults to [`gix_fs::SharedPermissions::Umask`].
     pub shared_repository_permissions: gix_fs::SharedPermissions,
+    /// How new handles sync loose objects before publication, or `None` to skip syncing.
+    pub sync_method: Option<gix_fs::FsyncMethod>,
     /// Decode limits for inflated pack entries and for the decode workspace.
     /// The workspace limit also applies to inflated loose object bodies. Both limits are unset by default.
     pub decode_limits: gix_pack::data::DecodeLimits,
@@ -41,6 +43,7 @@ impl Default for Options {
             current_dir: None,
             loose_compression: gix_zlib::Compression::BEST_SPEED,
             shared_repository_permissions: gix_fs::SharedPermissions::Umask,
+            sync_method: None,
             decode_limits: Default::default(),
             #[cfg(feature = "test-support")]
             debug: None,
@@ -244,6 +247,7 @@ impl Store {
             current_dir,
             loose_compression,
             shared_repository_permissions,
+            sync_method,
             decode_limits,
             #[cfg(feature = "test-support")]
             debug,
@@ -299,6 +303,7 @@ impl Store {
             object_hash,
             loose_compression,
             shared_repository_permissions,
+            sync_method,
             decode_limits,
             #[cfg(feature = "test-support")]
             debug,
