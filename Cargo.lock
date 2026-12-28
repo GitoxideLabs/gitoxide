@@ -1645,6 +1645,7 @@ name = "gix"
 version = "0.91.1"
 dependencies = [
  "async-std",
+ "bitflags 2.13.2",
  "document-features",
  "gix",
  "gix-actor",

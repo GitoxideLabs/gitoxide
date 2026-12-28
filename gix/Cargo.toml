@@ -451,6 +451,7 @@ progress-tree = ["prodash/progress-tree"]
 cache-efficiency-debug = ["gix-utils/cache-efficiency-debug"]
 
 [dependencies]
+bitflags = "2"
 gix-parallel = { version = "^0.50.2", path = "../gix-parallel", features = [
     "once_cell",
 ] }

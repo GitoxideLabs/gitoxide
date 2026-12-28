@@ -5,6 +5,7 @@ use crate::{Repository, repository::identity};
 
 pub(crate) mod cache;
 pub mod file_mut;
+pub mod fsync;
 
 mod snapshot;
 #[cfg(feature = "credentials")]
