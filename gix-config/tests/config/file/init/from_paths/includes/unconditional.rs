@@ -302,6 +302,11 @@ fn simple() -> TestResult {
 
     let config = File::from_paths_metadata(into_meta(vec![a_path]), follow_options())?.expect("non-empty");
     assert_eq!(config.boolean_by("core", None, "b")?, Some(false));
+    assert_eq!(
+        config.raw_values("core.b")?,
+        ["true", "false", "true", "false"],
+        "both the middle and trailing include preserve lookup order"
+    );
     Ok(())
 }
 

@@ -2,7 +2,6 @@ use std::path::{Path, PathBuf};
 
 use bstr::{BStr, BString, ByteSlice, ByteVec};
 use gix_error::{OptionExt, Result, ResultExt, message, not_found};
-use gix_parallel::OwnShared;
 use gix_ref::Category;
 
 use crate::{
@@ -16,6 +15,8 @@ impl File {
     /// `gitdir` and `gitdir/i` conditions match the strictly resolved Git directory first, then its absolute spelling
     /// without resolving symlinks. A relative Git directory requires a working directory in
     /// [`conditional::Context`]. On Windows, drive-less rooted include paths use the current drive.
+    /// `hasconfig:remote.*.url` sees URLs from all active includes regardless of order, except for
+    /// files included directly or indirectly by another `hasconfig` condition.
     /// `hostname:<glob>` matches the hostname provided by [`conditional::Context::hostname`] case-sensitively,
     /// even outside a repository.
     ///
@@ -53,18 +54,19 @@ impl File {
         if options.includes.max_depth == 0 {
             return Ok(());
         }
-        resolve_includes_recursive(None, self, 0, options, &mut State::new(&mut Vec::new(), &mut observe))
+        resolve_includes(self, options, &mut State::new(&mut Vec::new(), &mut observe))
     }
 }
 
 pub(crate) fn resolve(config: &mut File, buf: &mut Vec<u8>, options: init::Options<'_>) -> Result {
-    resolve_includes_recursive(None, config, 0, options, &mut State::new(buf, &mut |_| {}))
+    resolve_includes(config, options, &mut State::new(buf, &mut |_| {}))
 }
 
 struct State<'a> {
     buf: &'a mut Vec<u8>,
     observe: &'a mut dyn FnMut(&Path),
     hostname: Option<Result<BString>>,
+    needs_remote_urls: bool,
 }
 
 impl<'a> State<'a> {
@@ -73,17 +75,49 @@ impl<'a> State<'a> {
             buf,
             observe,
             hostname: None,
+            needs_remote_urls: false,
         }
     }
 }
 
-fn resolve_includes_recursive(
-    search_config: Option<&File>,
-    target_config: &mut File,
+enum Include {
+    Files(SectionId, Vec<(File, Vec<Include>)>),
+    HasConfig(SectionId, BString),
+}
+
+fn resolve_includes(config: &mut File, options: init::Options<'_>, state: &mut State<'_>) -> Result {
+    // Keep files separate until URLs are known so each include retains its position and trailing comments.
+    let includes = collect_includes(config, 0, options, state)?;
+    let mut urls = Vec::new();
+    if state.needs_remote_urls {
+        collect_remote_urls(config, &includes, &mut urls);
+    }
+    insert_includes(config, includes, 0, &urls, options, state)
+}
+
+fn collect_remote_urls(config: &File, includes: &[Include], urls: &mut Vec<BString>) {
+    let name = crate::parse::section::Name::from_str_unchecked("remote");
+    if let Some(remotes) = config.section_lookup_tree.get(&name) {
+        for id in remotes.by_subsection.values().flatten() {
+            let remote = &config.sections[id];
+            urls.extend(remote.body.values_implicit_in(&config.backing, "url").flatten());
+        }
+    }
+    for include in includes {
+        if let Include::Files(_, files) = include {
+            for (file, children) in files {
+                collect_remote_urls(file, children, urls);
+            }
+        }
+    }
+}
+
+fn collect_includes(
+    config: &File,
     depth: u8,
     options: init::Options<'_>,
     state: &mut State<'_>,
-) -> Result {
+) -> Result<Vec<Include>> {
     if depth == options.includes.max_depth {
         return if options.includes.err_on_max_depth_exceeded {
             Err(message!(
@@ -91,50 +125,51 @@ fn resolve_includes_recursive(
                 options.includes.max_depth
             ).validation_error())
         } else {
-            Ok(())
+            Ok(Vec::new())
         };
     }
 
-    for id in target_config.section_order.clone().into_iter() {
-        let section = &target_config.sections[&id];
+    let mut includes = Vec::new();
+    for &id in &config.section_order {
+        let section = &config.sections[&id];
         let header = &section.header;
-        let backing = &target_config.backing;
-        let header_name = header.name.as_bstr_in(backing);
-        let mut paths = None;
-        if header_name.eq_ignore_ascii_case(b"include") && header.subsection_name.is_none() {
-            paths = Some(gather_paths(section, backing));
-        } else if header_name.eq_ignore_ascii_case(b"includeIf")
+        let name = header.name.as_bstr_in(&config.backing);
+        if name.eq_ignore_ascii_case(b"includeIf")
             && let Some(condition) = &header.subsection_name
         {
-            let target_config_path = section.meta.path.as_deref();
-            if include_condition_match(
-                condition.value_in(backing),
-                target_config_path,
-                search_config.unwrap_or(target_config),
+            let condition = condition.value_in(&config.backing);
+            if let Some(pattern) = condition.strip_prefix(b"hasconfig:remote.*.url:") {
+                state.needs_remote_urls = true;
+                includes.push(Include::HasConfig(id, pattern.into()));
+                continue;
+            }
+            if !include_condition_match(
+                condition,
+                section.meta.path.as_deref(),
                 options.includes,
                 &mut state.hostname,
             )? {
-                paths = Some(gather_paths(section, backing));
+                continue;
             }
+        } else if !name.eq_ignore_ascii_case(b"include") || header.subsection_name.is_some() {
+            continue;
         }
-        if let Some(paths) = paths {
-            insert_includes_recursively(id, paths, target_config, depth, options, state)?;
-        }
+        includes.push(Include::Files(id, load_files(config, id, depth, options, state)?));
     }
-    Ok(())
+    Ok(includes)
 }
 
-fn insert_includes_recursively(
-    section_id: SectionId,
-    include_paths: Vec<crate::Path>,
-    target_config: &mut File,
+fn load_files(
+    config: &File,
+    id: SectionId,
     depth: u8,
     options: init::Options<'_>,
     state: &mut State<'_>,
-) -> Result {
-    let meta = OwnShared::clone(&target_config.sections[&section_id].meta);
-    let mut insert_after = Some(section_id);
-    for config_path in include_paths {
+) -> Result<Vec<(File, Vec<Include>)>> {
+    let section = &config.sections[&id];
+    let meta = &section.meta;
+    let mut files = Vec::new();
+    for config_path in gather_paths(section, &config.backing) {
         let target_config_path = meta.path.as_deref();
         let config_path = match resolve_path(config_path, target_config_path, options.includes)? {
             Some(p) => p,
@@ -168,13 +203,45 @@ fn insert_includes_recursively(
             ..options
         };
 
-        let mut include_config = File::from_bytes_owned(buf, config_meta, no_follow_options)
+        let file = File::from_bytes_owned(buf, config_meta, no_follow_options)
             .or_raise(|| message("Could not parse included configuration file"))?;
-        resolve_includes_recursive(Some(target_config), &mut include_config, depth + 1, options, state)?;
+        let children = collect_includes(&file, depth + 1, options, state)?;
+        files.push((file, children));
+    }
+    Ok(files)
+}
 
-        insert_after = target_config
-            .append_or_insert(include_config, insert_after)
-            .or_raise(|| message("Could not append included configuration"))?;
+fn insert_includes(
+    config: &mut File,
+    includes: Vec<Include>,
+    depth: u8,
+    urls: &[BString],
+    options: init::Options<'_>,
+    state: &mut State<'_>,
+) -> Result {
+    for include in includes {
+        let (id, files) = match include {
+            Include::Files(id, files) => (id, files),
+            Include::HasConfig(id, pattern) => {
+                if !urls.iter().any(|url| {
+                    gix_glob::wildmatch(
+                        pattern.as_bstr(),
+                        url.as_ref(),
+                        gix_glob::wildmatch::Mode::NO_MATCH_SLASH_LITERAL,
+                    )
+                }) {
+                    continue;
+                }
+                (id, load_files(config, id, depth, options, state)?)
+            }
+        };
+        let mut insert_after = Some(id);
+        for (mut file, children) in files {
+            insert_includes(&mut file, children, depth + 1, urls, options, state)?;
+            insert_after = config
+                .append_or_insert(file, insert_after)
+                .or_raise(|| message("Could not append included configuration"))?;
+        }
     }
     Ok(())
 }
@@ -191,7 +258,6 @@ fn gather_paths(section: &file::SectionData, backing: &[u8]) -> Vec<crate::Path>
 fn include_condition_match(
     condition: &BStr,
     target_config_path: Option<&Path>,
-    search_config: &File,
     options: Options<'_>,
     hostname: &mut Option<Result<BString>>,
 ) -> Result<bool> {
@@ -222,32 +288,6 @@ fn include_condition_match(
             Ok(hostname.get_or_insert_with(lookup).as_ref().is_ok_and(|hostname| {
                 gix_glob::wildmatch(condition, hostname.as_bstr(), gix_glob::wildmatch::Mode::empty())
             }))
-        }
-        b"hasconfig" => {
-            let mut tokens = condition.splitn(2, |b| *b == b':');
-            let (key_glob, value_glob) = match (tokens.next(), tokens.next()) {
-                (Some(a), Some(b)) => (a, b),
-                _ => return Ok(false),
-            };
-            if key_glob.as_bstr() != "remote.*.url" {
-                return Ok(false);
-            }
-            let Some(sections) = search_config.sections_by_name("remote") else {
-                return Ok(false);
-            };
-            for remote in sections {
-                for url in remote.values("url") {
-                    let glob_matches = gix_glob::wildmatch(
-                        value_glob.as_bstr(),
-                        url.as_ref(),
-                        gix_glob::wildmatch::Mode::NO_MATCH_SLASH_LITERAL,
-                    );
-                    if glob_matches {
-                        return Ok(true);
-                    }
-                }
-            }
-            Ok(false)
         }
         _ => Ok(false),
     }

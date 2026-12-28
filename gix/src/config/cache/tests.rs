@@ -108,28 +108,44 @@ fn configuration_sources_obey_permissions_and_include_conditions() -> TestResult
 }
 
 #[test]
-fn environment_include_conditions_are_resolved_separately() -> TestResult {
+fn hasconfig_matches_remote_urls_across_file_and_environment_sources() -> TestResult {
     if gix_testtools::run_in_isolated_process()? {
         return Ok(());
     }
-    let dir = tempdir()?;
-    std::fs::write(dir.path().join("config"), "[remote \"origin\"]\nurl = local\n")?;
-    let included = dir.path().join("environment-include");
-    let inactive = dir.path().join("must-not-include");
+    let Some(dir) =
+        gix_testtools::scripted_fixture_read_only_with_git_version("make_hasconfig_sources.sh", |version| {
+            version >= (2, 36, 0)
+        })?
+    else {
+        return Ok(());
+    };
+    let included = dir.join("environment-include");
+    let local = dir.join("environment-local");
+    let matched = dir.join("environment-env");
     let _env = Env::new()
-        .set("GIT_CONFIG_COUNT", "2")
+        .set("GIT_CONFIG_COUNT", "4")
         .set("GIT_CONFIG_KEY_0", "include.path")
         .set("GIT_CONFIG_VALUE_0", included.to_str().expect("UTF-8 temporary path"))
         .set("GIT_CONFIG_KEY_1", "includeIf.hasconfig:remote.*.url:local.path")
-        .set("GIT_CONFIG_VALUE_1", inactive.to_str().expect("UTF-8 temporary path"));
+        .set("GIT_CONFIG_VALUE_1", local.to_str().expect("UTF-8 temporary path"))
+        .set("GIT_CONFIG_KEY_2", "includeIf.hasconfig:remote.*.url:env.path")
+        .set("GIT_CONFIG_VALUE_2", matched.to_str().expect("UTF-8 temporary path"))
+        .set("GIT_CONFIG_KEY_3", "remote.origin.url")
+        .set("GIT_CONFIG_VALUE_3", "env");
     let mut permissions = Permissions::isolated();
     permissions.config.env = true;
     permissions.config.includes = true;
-    let cache = cache(dir.path(), permissions)?;
+    let cache = cache(&dir, permissions)?;
+    let baseline = std::fs::read_to_string(dir.join("expected"))?;
+    assert_eq!(
+        cache.resolved.strings("test.marker").expect("Git followed includes"),
+        baseline.lines().collect::<Vec<_>>(),
+        "Git evaluates both directions of cross-source matches in configuration order"
+    );
     assert_eq!(
         cache.source_paths,
-        [dir.path().join("config"), included],
-        "environment includes must not gain access to remote URLs from file configuration"
+        [dir.join("config"), matched, included, local, dir.join("file-match")],
+        "watch every matched file"
     );
     Ok(())
 }

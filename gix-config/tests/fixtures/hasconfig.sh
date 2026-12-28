@@ -152,13 +152,21 @@ EOF
   [remote "bar"]
     url = barurl
 EOF
-  cat >>config <<-EOF
-  [include]
-    path = "remote"
+  # Both the root and an included condition see a URL in a later ordinary include.
+  cat >conditional <<-EOF
   [includeIf "hasconfig:remote.*.url:barurl"]
     path = "include-with-url"
-  [include]
-    path = "remote"
 EOF
-  git config --get user.name > expected
+  cat >>config <<-EOF
+  [includeIf "hasconfig:remote.*.url:barurl"]
+    path = "include-with-url"
+  [user]
+    name = middle
+  [include]
+    path = "conditional"
+    path = "remote"
+  [user]
+    name = last
+EOF
+  git config --get-all user.name > expected
 )

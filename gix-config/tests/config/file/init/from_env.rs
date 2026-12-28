@@ -128,7 +128,7 @@ fn follow_include_paths() -> TestResult {
     fs::write(&b_path, "[core]\nkey = invalid").unwrap();
 
     let _environment = _environment
-        .set("GIT_CONFIG_COUNT", "4")
+        .set("GIT_CONFIG_COUNT", "5")
         .set("GIT_CONFIG_KEY_0", "core.key")
         .set("GIT_CONFIG_VALUE_0", "value")
         .set("GIT_CONFIG_KEY_1", "INCLUDE.PATH")
@@ -136,7 +136,9 @@ fn follow_include_paths() -> TestResult {
         .set("GIT_CONFIG_KEY_2", "other.path")
         .set("GIT_CONFIG_VALUE_2", escape_backslashes(&b_path))
         .set("GIT_CONFIG_KEY_3", "include.origin.path")
-        .set("GIT_CONFIG_VALUE_3", escape_backslashes(b_path));
+        .set("GIT_CONFIG_VALUE_3", escape_backslashes(b_path))
+        .set("GIT_CONFIG_KEY_4", "core.key")
+        .set("GIT_CONFIG_VALUE_4", "last");
 
     let config = File::from_env(init::Options {
         includes: includes::Options {
@@ -144,11 +146,14 @@ fn follow_include_paths() -> TestResult {
             ..Default::default()
         },
         ..Default::default()
-    })
-    .unwrap()
-    .unwrap();
+    })?
+    .expect("five environment assignments");
 
-    assert_eq!(config.raw_value("core.key").unwrap(), "changed");
-    assert_eq!(config.num_values(), 5);
+    assert_eq!(
+        config.raw_values("core.key")?,
+        ["value", "changed", "last"],
+        "the include takes effect between the surrounding assignments"
+    );
+    assert_eq!(config.num_values(), 6);
     Ok(())
 }

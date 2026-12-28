@@ -5,7 +5,7 @@ use crate::{File, KeyRef, file, file::init};
 
 /// Instantiation from environment variables
 impl File {
-    /// Generates a config from `GIT_CONFIG_*` environment variables.
+    /// Generates a config from `GIT_CONFIG_*` environment variables in assignment order.
     /// Returns `Ok(None)` if `GIT_CONFIG_COUNT` is unset, empty, or zero.
     /// See [`git-config`'s documentation] for more information on the environment variables in question.
     ///
@@ -49,7 +49,7 @@ impl File {
             })?;
 
             config
-                .section_mut_or_create_new_inner(key.section_name, key.subsection_name)?
+                .new_section(key.section_name, key.subsection_name.map(bstr::BString::from))?
                 .push(
                     key.value_name,
                     Some(
