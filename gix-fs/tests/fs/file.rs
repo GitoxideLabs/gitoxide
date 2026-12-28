@@ -26,8 +26,35 @@ fn sync_methods_accept_a_written_file() -> gix_testtools::TestResult {
     use gix_fs::FsyncMethod;
 
     let mut file = tempfile::tempfile()?;
-    for method in [FsyncMethod::Fsync, FsyncMethod::WriteoutOnly, FsyncMethod::Batch] {
+    for method in [
+        FsyncMethod::Fsync { best_effort: false },
+        FsyncMethod::WriteoutOnly { best_effort: false },
+        FsyncMethod::Batch { best_effort: false },
+    ] {
         file.write_all(b"contents")?;
+        gix_fs::sync(&file, method)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn best_effort_ignores_sync_errors() -> gix_testtools::TestResult {
+    use std::{fs::File, os::fd::OwnedFd, os::unix::net::UnixStream};
+
+    use gix_fs::FsyncMethod;
+
+    let (socket, _peer) = UnixStream::pair()?;
+    let file = File::from(OwnedFd::from(socket));
+    for method in [
+        FsyncMethod::Fsync { best_effort: true },
+        FsyncMethod::WriteoutOnly { best_effort: true },
+        FsyncMethod::Batch { best_effort: true },
+    ] {
+        assert!(
+            gix_fs::sync(&file, method.with_best_effort(false)).is_err(),
+            "{method:?} must propagate the unsupported sync when best-effort is disabled"
+        );
         gix_fs::sync(&file, method)?;
     }
     Ok(())

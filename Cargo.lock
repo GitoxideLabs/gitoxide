@@ -2070,6 +2070,7 @@ dependencies = [
  "gix-parallel",
  "gix-path",
  "gix-testtools",
+ "gix-trace",
  "gix-utils",
  "insta",
  "is_ci",
