@@ -1,10 +1,7 @@
 use std::{fs::File, io};
 
-#[cfg(reexport_stable_types)]
-pub use smart_release_stable::FsyncMethod;
-
 /// Strategy for writing a file's buffered data to storage.
-#[cfg(not(reexport_stable_types))]
+#[gix_macros::unstable(since = "2026-12-28")]
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum FsyncMethod {
     /// Write data and metadata and flush the storage cache where supported.
@@ -22,7 +19,6 @@ pub enum FsyncMethod {
     Batch,
 }
 
-#[cfg(not(reexport_stable_types))]
 impl Default for FsyncMethod {
     /// Match Git's defaults, using writeout on Apple platforms and batch on Windows.
     fn default() -> Self {
@@ -39,6 +35,7 @@ impl Default for FsyncMethod {
 /// Synchronize `file` using `method`.
 /// Like Git, [`FsyncMethod::WriteoutOnly`] falls back to a full sync if writeout is unavailable or fails
 /// for any reason. In that case, only the result of the full sync is returned.
+#[gix_macros::unstable(since = "2026-12-28")]
 pub fn sync(file: &File, method: FsyncMethod) -> io::Result<()> {
     match method {
         #[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
