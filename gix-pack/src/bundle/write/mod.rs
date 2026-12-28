@@ -334,6 +334,8 @@ impl crate::Bundle {
             index_version: index_kind,
             compression: _,
             shared_repository_permissions,
+            pack_sync_method,
+            index_sync_method,
             decode_limits,
         }: Options,
         data_file: SharedTempFile,
@@ -377,6 +379,8 @@ impl crate::Bundle {
                     .or_error()?,
                 index_file,
                 shared_repository_permissions,
+                pack_sync_method,
+                index_sync_method,
             }),
             _ => None,
         };

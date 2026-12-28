@@ -24,6 +24,10 @@ pub struct Options {
     /// Defaults to [`gix_fs::SharedPermissions::Umask`]. Pack and index files remain read-only;
     /// `.keep` markers retain Git's private permissions independently of this policy.
     pub shared_repository_permissions: gix_fs::SharedPermissions,
+    /// How to sync the pack file before publication, or `None` to skip syncing.
+    pub pack_sync_method: Option<gix_fs::FsyncMethod>,
+    /// How to sync the pack index before publication, or `None` to skip syncing.
+    pub index_sync_method: Option<gix_fs::FsyncMethod>,
     /// The limits enforced when reading and indexing the incoming pack.
     pub decode_limits: crate::data::DecodeLimits,
 }
@@ -37,6 +41,8 @@ impl Default for Options {
             index_version: Default::default(),
             compression: gix_zlib::Compression::BEST_SPEED,
             shared_repository_permissions: gix_fs::SharedPermissions::Umask,
+            pack_sync_method: None,
+            index_sync_method: None,
             decode_limits: Default::default(),
         }
     }
