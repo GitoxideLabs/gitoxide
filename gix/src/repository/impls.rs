@@ -115,7 +115,7 @@ impl From<crate::Repository> for crate::ThreadSafeRepository {
     fn from(r: crate::Repository) -> Self {
         crate::ThreadSafeRepository {
             refs: r.refs,
-            objects: r.objects.into_inner().store(),
+            objects: r.objects.store_with_handle_defaults(),
             work_tree: r.work_tree,
             index_path: r.index_path,
             common_dir: r.common_dir,

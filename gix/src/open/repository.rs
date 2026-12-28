@@ -624,7 +624,8 @@ impl ThreadSafeRepository {
                         ..Default::default()
                     },
                 )
-                .or_error()?,
+                .or_error()?
+                .with_refresh(config.object_refresh_mode),
             ),
             common_dir,
             refs,
