@@ -54,8 +54,8 @@ impl Store {
     /// It performs no I/O and preserves successfully loaded mappings.
     /// Ongoing loads of current resources and refreshes finish first so they cannot overwrite this invalidation.
     pub fn mark_disk_state_stale(&self) {
-        let _write = self.write.lock();
-        let catalog = self.catalog.load();
+        let _write = self.state.write.lock();
+        let catalog = self.state.catalog.load();
         for &slot_id in &catalog.index.slot_indices {
             let slot = &catalog.slots[slot_id];
             let _slot_write = slot.write.lock();
@@ -65,8 +65,9 @@ impl Store {
             }
             slot.files.store(files);
         }
-        *self.last_successful_disk_state_consolidation.lock() = None;
-        self.num_disk_state_stale_marks
+        *self.state.last_successful_disk_state_consolidation.lock() = None;
+        self.state
+            .num_disk_state_stale_marks
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
@@ -78,11 +79,11 @@ impl Store {
     /// changing on disk and somebody reading at the same time.
     pub fn structure(&self) -> Result<Vec<Record>> {
         let _span = gix_trace::detail!("gix_odb::Store::structure()");
-        let catalog = self.catalog.load();
+        let catalog = self.state.catalog.load();
         if !catalog.index.is_initialized() {
             self.consolidate_with_disk_state(true, false /*load one new index*/, self.loose_compression, None)?;
         }
-        let catalog = self.catalog.load();
+        let catalog = self.state.catalog.load();
         let index = &catalog.index;
         let slots = &catalog.slots;
         let mut res: Vec<_> = index
@@ -126,11 +127,11 @@ impl Store {
     ///
     /// Read more about alternates in the documentation of the [`resolve`][crate::alternate::resolve()] function.
     pub fn alternate_db_paths(&self) -> Result<Vec<PathBuf>> {
-        let catalog = self.catalog.load();
+        let catalog = self.state.catalog.load();
         if !catalog.index.is_initialized() {
             self.consolidate_with_disk_state(true, false /*load one new index*/, self.loose_compression, None)?;
         }
-        let catalog = self.catalog.load();
+        let catalog = self.state.catalog.load();
         Ok(catalog
             .index
             .loose_dbs

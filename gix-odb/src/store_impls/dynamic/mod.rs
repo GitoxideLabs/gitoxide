@@ -116,13 +116,14 @@ pub use types::Metrics;
 #[cfg(feature = "test-support")]
 impl Store {
     pub(crate) fn debug(&self, point: init::debug::Point) {
-        if let Some(debug) = &self.debug {
+        if let Some(debug) = &self.state.debug {
             debug.at(point);
         }
     }
 
     pub(crate) fn now(&self) -> std::time::Instant {
-        self.debug
+        self.state
+            .debug
             .as_ref()
             .map_or_else(std::time::Instant::now, init::debug::Options::now)
     }

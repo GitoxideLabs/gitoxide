@@ -3,7 +3,7 @@ use std::{path::PathBuf, sync::Arc};
 use arc_swap::ArcSwap;
 
 use crate::{
-    Store,
+    Store, StoreState,
     store::types::{Catalog, MutableIndexAndPack, SlotMapIndex},
 };
 
@@ -289,30 +289,33 @@ impl Store {
         slots.resize_with(slot_count, || Arc::new(MutableIndexAndPack::default()));
 
         Ok(Store {
-            current_dir,
-            write: Default::default(),
-            replacements,
-            path: objects_dir,
-            catalog: ArcSwap::from_pointee(Catalog {
-                index: Arc::new(SlotMapIndex::default()),
-                slots: Arc::new(slots),
+            state: Arc::new(StoreState {
+                current_dir,
+                write: Default::default(),
+                replacements,
+                path: objects_dir,
+                catalog: ArcSwap::from_pointee(Catalog {
+                    index: Arc::new(SlotMapIndex::default()),
+                    slots: Arc::new(slots),
+                }),
+                slot_limit,
+                next_pack_id: Default::default(),
+                use_multi_pack_index,
+                object_hash,
+                decode_limits,
+                #[cfg(feature = "test-support")]
+                debug,
+                num_handles: Default::default(),
+                num_disk_state_consolidation: Default::default(),
+                num_disk_state_consolidations_completed: Default::default(),
+                num_disk_state_stale_marks: Default::default(),
+                last_disk_state_consolidation_error: Default::default(),
+                last_successful_disk_state_consolidation: Default::default(),
             }),
-            slot_limit,
-            next_pack_id: Default::default(),
-            use_multi_pack_index,
-            object_hash,
+            refresh: Default::default(),
             loose_compression,
             shared_repository_permissions,
             sync_method,
-            decode_limits,
-            #[cfg(feature = "test-support")]
-            debug,
-            num_handles: Default::default(),
-            num_disk_state_consolidation: Default::default(),
-            num_disk_state_consolidations_completed: Default::default(),
-            num_disk_state_stale_marks: Default::default(),
-            last_disk_state_consolidation_error: Default::default(),
-            last_successful_disk_state_consolidation: Default::default(),
         })
     }
 }

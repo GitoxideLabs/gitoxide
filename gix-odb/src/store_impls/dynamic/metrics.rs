@@ -13,7 +13,7 @@ impl super::Store {
         let mut known_indices = 0;
         let mut unused_slots = 0;
 
-        let catalog = self.catalog.load();
+        let catalog = self.state.catalog.load();
         let index = &catalog.index;
         let slots = &catalog.slots;
         for f in index.slot_indices.iter().map(|idx| &slots[*idx]) {
@@ -51,8 +51,8 @@ impl super::Store {
         }
 
         types::Metrics {
-            num_handles: self.num_handles.load(Ordering::Relaxed),
-            num_refreshes: self.num_disk_state_consolidation.load(Ordering::Relaxed),
+            num_handles: self.state.num_handles.load(Ordering::Relaxed),
+            num_refreshes: self.state.num_disk_state_consolidation.load(Ordering::Relaxed),
             open_reachable_packs: open_packs,
             open_reachable_indices: open_indices,
             known_reachable_indices: known_indices,
