@@ -733,105 +733,27 @@ For tests, use the [fork procedure](#testing-the-release-workflow) below instead
 
 ## Testing the release workflow
 
-Use a **fork** to test changes to [release.yml](.github/workflows/release.yml) or the code it runs
-before relying on them for a release. A tag push runs the workflow from the tagged commit
-in the repository that receives the tag. It builds the binary matrix, uploads assets to a GitHub
-release and posts a discussion comment. It does not publish crates.
-A test tag alone **does not prevent publication**.
+Test [release.yml](.github/workflows/release.yml) in your own fork. **Test tags do not prevent
+publication.** Before testing, enable Actions and Discussions in the fork and set these repository
+Actions variables:
 
-### Prepare the fork
+- `DRY_RUN_RELEASE` to `true` so the release remains a draft.
+- `RELEASE_ANNOUNCEMENTS_URL` to the URL of a dedicated discussion in the fork with a title
+  such as `Test release announcements`. Start the title with the word `Test`. Even draft releases
+  generate announcement comments.
 
-Enable Actions and Discussions in the fork. Use a dedicated discussion for test announcements, with a
-title such as `Test release announcements`. The workflow checks for an initial word `test`
-(case insensitive, optionally preceded by `[` or `(`). Even a draft run posts a comment saying
-the version has been released. Subscribers can receive notifications.
+Tag the commit to test with `vX.Y.Z-alpha.N-DO-NOT-USE`, using the anticipated next gitoxide
+version and a fresh number. Verify that the only push destination is your fork, then push the tag.
 
-Set two repository Actions variables in the fork. Set `DRY_RUN_RELEASE` to `true` to skip the
-publication step and `RELEASE_ANNOUNCEMENTS_URL` to the discussion's exact URL. A bad discussion
-URL can fail the workflow **after** the publication step, so it provides no protection.
-
-Before each test, set `fork` to the fork's `OWNER/REPO`, `remote` to its Git remote name and
-`number` to the dedicated discussion number. Check the live settings with an authenticated GitHub CLI.
-
-```bash
-git remote get-url --push --all "$remote"
-gh api "repos/$fork" --jq '{full_name, fork, parent: .parent.full_name, source: .source.full_name, has_discussions}'
-gh variable get DRY_RUN_RELEASE --repo "$fork"
-gh variable get RELEASE_ANNOUNCEMENTS_URL --repo "$fork"
-gh api graphql -F owner="${fork%/*}" -F name="${fork#*/}" -F number="$number" -f query='
-  query($owner: String!, $name: String!, $number: Int!) {
-    repository(owner: $owner, name: $name) {
-      discussion(number: $number) { url title closed locked }
-    }
-  }' --jq .data.repository.discussion
+```sh
+git remote get-url --push --all <remote>
+git push --no-follow-tags <remote> tag <tag>
 ```
 
-Proceed only if the sole push URL points to the intended fork, GitHub identifies it as a fork of
-`GitoxideLabs/gitoxide` (check `source` for indirect forks), and both variables are correct.
-It also accepts `yes` and `1` for `DRY_RUN_RELEASE`. Confirm that the returned discussion is
-the intended test thread in this fork, its URL matches the variable and its title passes the check.
-Keep the settings in place throughout the run.
+The push triggers the workflow. Do not use manual dispatch or the release recipes for testing.
 
-### Push one test tag
-
-Use `vX.Y.Z-alpha.N-DO-NOT-USE` with the anticipated next gitoxide version and a new number.
-Check the fork's tags, releases (including drafts) and release runs for previous numbers.
-
-```bash
-git ls-remote --tags --refs "$(git remote get-url --push "$remote")" 'refs/tags/v*-DO-NOT-USE'
-gh api --paginate "repos/$fork/releases?per_page=100" --jq '.[] | [.tag_name, .id, .draft] | @tsv'
-gh run list --repo "$fork" --workflow release.yml --limit 100
-```
-
-Continue above the highest known number for that version, even after cleanup. Never move or
-reuse an existing tag. If GitHub rejects a name, investigate before trying another.
-
-Set `commit` to the full commit ID to test and `tag` to the chosen name. Review the workflow at
-that commit, especially the trigger, publication condition and announcement destination. Check the
-actual push destination for the tag. The last command must succeed with empty output.
-
-```bash
-git show "$commit:.github/workflows/release.yml"
-git ls-remote --refs "$(git remote get-url --push "$remote")" "refs/tags/$tag"
-```
-
-Recheck the destination, name and commit. Push just that tag to the fork. This starts the test
-immediately, without needing a local tag. `--no-follow-tags` keeps Git from also pushing unrelated
-annotated tags when `push.followTags` is enabled.
-
-```bash
-git push --no-follow-tags "${remote:?}" "${commit:?}:refs/tags/${tag:?}"
-```
-
-Never use manual dispatch for testing. For a baseline comparison, use another fresh test tag at the
-corresponding unmodified commit.
-
-### Check the result
-
-Find the fork's `push` run by tag and commit. Set `run_id` to its `databaseId`, then inspect the jobs
-and logs, including any skipped steps.
-
-```bash
-gh run list --repo "$fork" --workflow release.yml --event push --commit "$commit" \
-  --json databaseId,headBranch,headSha,status,conclusion,url
-gh run watch "$run_id" --repo "$fork"
-gh run view "$run_id" --repo "$fork" --log
-gh release view "$tag" --repo "$fork" --json tagName,isDraft,assets
-```
-
-Repeat the release listing above. Confirm that publication was skipped, there is exactly one
-matching release and it remains a draft.
-Check for the expected comment in the fork's test discussion. Verify that the test tag, run,
-release and announcement did not appear upstream. An unrelated release can happen at any time.
-Compare the archives with the expected targets and features, including universal macOS builds.
-Check `hashes.sha256` against the downloaded archives and inspect the contents affected by the change.
-For example, for a packaging change compare the bundled files across platforms and feature sets.
-Report what was tested and include the run URL.
-
-A failed run may leave a draft, partial uploads or a comment. Inspect these before retrying.
-A rerun can create another draft or collide with existing assets. Prefer a fresh tag for a new test.
-When cleaning up, identify each test draft by its numeric release ID and each tag by its exact
-ref and commit. Leave unrelated releases and tags alone.
+Check the workflow run, draft release, uploaded assets and announcement in your fork. Use a fresh
+tag for subsequent tests to avoid duplicate drafts and conflicting uploads.
 
 ## Git compatibility checks
 
