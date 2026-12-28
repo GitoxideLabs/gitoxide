@@ -226,18 +226,12 @@ fn persist_noclobber(file: Handle<Writable>, path: &Path) -> Result<()> {
 }
 
 fn acquire_keep_file(path: &Path) -> io::Result<Handle<Closed>> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        gix_tempfile::mark_at_with_permissions(
-            path,
-            ContainingDirectory::Exists,
-            AutoRemove::Tempfile,
-            std::fs::Permissions::from_mode(0o600),
-        )
-    }
-    #[cfg(not(unix))]
-    gix_tempfile::mark_at(path, ContainingDirectory::Exists, AutoRemove::Tempfile)
+    gix_tempfile::mark_at_with_optional_permissions(
+        path,
+        ContainingDirectory::Exists,
+        AutoRemove::Tempfile,
+        gix_fs::permissions_from_mode(0o600),
+    )
 }
 
 fn create_keep_file(data_path: &Path) -> Result<Option<PathBuf>> {

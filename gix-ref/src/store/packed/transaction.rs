@@ -163,19 +163,13 @@ impl packed::Transaction<'_> {
 
     fn create_staging_file(&self) -> Result<Handle<Writable>> {
         let path = self.lock.resource_path().with_added_extension("new");
-        #[cfg(unix)]
-        let staged = {
-            use std::os::unix::fs::PermissionsExt;
-            tempfile::writable_at_with_permissions(
-                &path,
-                ContainingDirectory::Exists,
-                AutoRemove::Tempfile,
-                std::fs::Permissions::from_mode(0o666),
-            )
-        };
-        #[cfg(not(unix))]
-        let staged = tempfile::writable_at(&path, ContainingDirectory::Exists, AutoRemove::Tempfile);
-        let staged = staged.or_raise(|| Message::new("Could not stage packed refs").with("path", path.as_path()))?;
+        let staged = tempfile::writable_at_with_optional_permissions(
+            &path,
+            ContainingDirectory::Exists,
+            AutoRemove::Tempfile,
+            gix_fs::permissions_from_mode(0o666),
+        )
+        .or_raise(|| Message::new("Could not stage packed refs").with("path", path.as_path()))?;
         gix_fs::set_shared_repository_permissions(&path, self.store.shared_repository_permissions)
             .or_raise(|| Message::new("Could not set staged packed refs permissions").with("path", path.as_path()))?;
         Ok(staged)

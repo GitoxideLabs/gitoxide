@@ -156,13 +156,9 @@ impl Store {
     /// Creation failures include [metadata](gix_error::Error::metadata()) `path` (native path), the temporary object
     /// directory.
     fn compressed_tempfile(&self) -> Result<CompressedTempfile> {
-        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = tempfile::Builder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o444);
-            builder.permissions(perms);
+        if let Some(permissions) = gix_fs::permissions_from_mode(0o444) {
+            builder.permissions(permissions);
         }
         Ok(deflate::Write::new(
             builder.tempfile_in(&self.path).or_raise(|| {
