@@ -51,8 +51,10 @@ impl<'a, const BACK: bool> MiddleSnakeSearch<'a, BACK> {
     }
 
     /// Return the position of `diagonal` in the k-vector.
+    ///
+    /// Both files may have nearly `i32::MAX` tokens, so the distance between two diagonals may not fit into an `i32`.
     fn index(&self, diagonal: i32) -> usize {
-        (diagonal - self.dmin + 1) as usize
+        (i64::from(diagonal) - i64::from(self.dmin) + 1) as usize
     }
 
     fn write_xpos_at_diagonal(&mut self, k: i32, token_idx1: i32) {
@@ -275,4 +277,27 @@ pub enum SearchResult {
         /// Token index in the second sequence.
         token_idx2: i32,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MiddleSnakeSearch;
+
+    #[test]
+    fn index_of_diagonals_further_apart_than_i32_max() {
+        let (dmin, dmax) = (-(i32::MAX - 1), i32::MAX - 1);
+        let search = MiddleSnakeSearch::<true> {
+            kvec: &mut [],
+            kmin: 0,
+            kmax: 0,
+            dmin,
+            dmax,
+        };
+        assert_eq!(search.index(dmin - 1), 0, "the first diagonal is the one below `dmin`");
+        assert_eq!(
+            search.index(dmax + 1) as u64,
+            2 * (i32::MAX as u64),
+            "the last diagonal is the one above `dmax`, for the longest files which can be compared"
+        );
+    }
 }
