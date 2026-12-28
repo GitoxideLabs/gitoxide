@@ -131,6 +131,7 @@ impl Outcome {
                 skip_hash: self.skip_hash,
             },
             self.shared_repository_permissions,
+            None,
         ))
     }
 }

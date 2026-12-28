@@ -55,6 +55,7 @@ impl File {
     ///
     /// The checksum is updated after a successful write, or cleared if [`write::Options::skip_hash`] is set.
     /// The sharing policy `shared_repository_permissions` applies to the newly written index.
+    /// If `sync_method` is `Some`, sync the lock file with that method before publishing it.
     ///
     /// ### Cache extensions
     ///
@@ -69,7 +70,12 @@ impl File {
     /// A newly constructed index can use [`State::copy_metadata_from()`](crate::State::copy_metadata_from())
     /// with its original state to retain and selectively invalidate both caches before writing with
     /// [`write::Extensions::AllUnconditionally`].
-    pub fn write(&mut self, options: write::Options, shared_repository_permissions: SharedPermissions) -> Result {
+    pub fn write(
+        &mut self,
+        options: write::Options,
+        shared_repository_permissions: SharedPermissions,
+        sync_method: Option<gix_fs::FsyncMethod>,
+    ) -> Result {
         use gix_error::{ResultExt, message};
 
         let _span = gix_trace::detail!("gix_index::File::write()", path = ?self.path);
@@ -84,6 +90,10 @@ impl File {
         let (version, digest) = self
             .write_to(&mut lock, options)
             .or_raise(|| message("Could not write index"))?;
+        if let Some(method) = sync_method {
+            lock.with_mut(|file| gix_fs::sync(file, method))
+                .or_raise(|| message("Could not sync index lock file"))?;
+        }
         lock.commit_closed()
             .or_raise(|| message("Could not commit lock for index file"))?;
         self.state.version = version;

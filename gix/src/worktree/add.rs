@@ -442,7 +442,7 @@ where
     bytes.show_throughput(started);
     ensure!(!should_interrupt(), Error::Interrupted);
     index
-        .write(Default::default(), repo.config.shared_repository_permissions)
+        .write(Default::default(), repo.config.shared_repository_permissions, None)
         .or_raise(|| message("Could not write the linked worktree index"))?;
     Ok(outcome)
 }

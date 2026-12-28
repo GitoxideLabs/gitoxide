@@ -13,7 +13,7 @@ fn shared_permissions_apply_to_new_and_replaced_indexes() -> crate::Result {
     let path = dir.path().join("index");
     let mut index = gix_index::File::from_state(State::new(gix_testtools::object_hash()), path.clone());
     for mode in [0o640, 0o660] {
-        index.write(Default::default(), gix_fs::SharedPermissions::Explicit(mode))?;
+        index.write(Default::default(), gix_fs::SharedPermissions::Explicit(mode), None)?;
         assert_eq!(
             fs::metadata(&path)?.permissions().mode() & 0o777,
             mode,
@@ -232,7 +232,7 @@ fn default_write_invalidates_the_untracked_cache_after_an_index_edit() -> TestRe
     index.remove_entries(|_, path, _| path == "tracked-dir-with-ignore/tracked-file");
     let temporary = gix_testtools::tempfile::TempDir::new()?;
     index.set_path(temporary.path().join("index"));
-    index.write(Options::default(), Default::default())?;
+    index.write(Options::default(), Default::default(), None)?;
     assert_eq!(
         format!("{:#?}", index.untracked()),
         original_cache,
@@ -290,7 +290,7 @@ fn default_write_invalidates_all_tree_nodes_after_index_edits() -> TestResult {
 
     let temporary = gix_testtools::tempfile::TempDir::new()?;
     index.set_path(temporary.path().join("cached-index"));
-    index.write(Options::default(), Default::default())?;
+    index.write(Options::default(), Default::default(), None)?;
     assert_eq!(
         index.tree(),
         Some(&original_tree),
@@ -387,13 +387,18 @@ fn skip_hash() -> TestResult {
     assert!(expected.checksum().is_some(), "the fixture starts with a checksum");
 
     expected.set_path(&path);
-    for skip_hash in [false, true, false] {
+    for (skip_hash, sync_method) in [
+        (false, None),
+        (true, Some(gix_fs::FsyncMethod::default())),
+        (false, None),
+    ] {
         expected.write(
             Options {
                 extensions: Default::default(),
                 skip_hash,
             },
             Default::default(),
+            sync_method,
         )?;
         assert_eq!(
             expected.checksum().is_none(),
@@ -600,6 +605,7 @@ fn indices_larger_than_the_write_buffer_roundtrip() -> TestResult {
                     ..Default::default()
                 },
                 Default::default(),
+                None,
             )?;
             assert!(
                 std::fs::metadata(expected.path())?.len() > 2 * 64 * 1024,

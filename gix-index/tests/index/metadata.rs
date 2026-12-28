@@ -297,6 +297,7 @@ fn adapted_untracked_caches_match_gits_uncached_listing_after_tracking_changes()
             ..Default::default()
         },
         Default::default(),
+        None,
     )?;
     let uncached_path = temporary.path().join("uncached-index");
     let mut uncached_bytes = Vec::new();

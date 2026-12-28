@@ -843,7 +843,7 @@ fn conflict_stage_changes_preserve_current_entries() -> TestResult {
         );
     }
     index.sort_entries();
-    index.write(Default::default(), repo.refs.shared_repository_permissions)?;
+    index.write(Default::default(), repo.refs.shared_repository_permissions, None)?;
     invalidate_index(&mut monitor);
     assert_eq!(
         refresh(&mut monitor, root)?.coverage().unstaged().cloned(),
@@ -857,7 +857,7 @@ fn conflict_stage_changes_preserve_current_entries() -> TestResult {
         .entry_mut_by_path_and_stage("tracked".into(), Stage::Ours)
         .expect("the fixture has an ours stage")
         .flags |= Flags::EXTENDED;
-    index.write(Default::default(), repo.refs.shared_repository_permissions)?;
+    index.write(Default::default(), repo.refs.shared_repository_permissions, None)?;
     invalidate_index(&mut monitor);
     let update = refresh(&mut monitor, root)?;
     assert!(
@@ -872,7 +872,7 @@ fn conflict_stage_changes_preserve_current_entries() -> TestResult {
 
     let mut index = repo.open_index()?;
     index.remove_entries(|_, path, entry| path == "tracked" && entry.stage() == Stage::Base);
-    index.write(Default::default(), repo.refs.shared_repository_permissions)?;
+    index.write(Default::default(), repo.refs.shared_repository_permissions, None)?;
     invalidate_index(&mut monitor);
     assert_eq!(
         refresh(&mut monitor, root)?.coverage().unstaged().cloned(),
@@ -898,7 +898,7 @@ fn stat_only_index_changes_do_not_recompute_staged_status() -> TestResult {
         .stat
         .ctime
         .secs ^= 1;
-    index.write(Default::default(), repo.refs.shared_repository_permissions)?;
+    index.write(Default::default(), repo.refs.shared_repository_permissions, None)?;
     invalidate_index(&mut monitor);
     let update = refresh(&mut monitor, root)?;
     assert!(!update.coverage().staged(), "stat caches do not change staged contents");

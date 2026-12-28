@@ -533,6 +533,7 @@ fn materialize_conflict(
         .write(
             gix::index::write::Options::default(),
             repo.refs.shared_repository_permissions,
+            None,
         )
         .or_raise(|| message("could not write the conflicting index"))
     {
@@ -2777,6 +2778,7 @@ impl Prepared {
                     self.repo.index_from_tree(&merged_tree)?.write(
                         gix::index::write::Options::default(),
                         self.repo.refs.shared_repository_permissions,
+                        None,
                     )?;
                     super::delete::apply_tree_transition(
                         self.repo
@@ -3111,6 +3113,7 @@ fn reset_index_paths(repo: &gix::Repository, id: ObjectId, paths: &[BString]) ->
                 ..Default::default()
             },
             repo.refs.shared_repository_permissions,
+            None,
         )
         .or_raise(|| message("could not update selected index paths"))
 }

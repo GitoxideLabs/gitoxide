@@ -327,7 +327,7 @@ fn stat_metadata_changes_report_exact_previous_and_current_items() -> TestResult
         .stat
         .ctime
         .secs ^= 1;
-    index.write(Default::default(), repo.refs.shared_repository_permissions)?;
+    index.write(Default::default(), repo.refs.shared_repository_permissions, None)?;
     monitor.invalidate_changes(&Changes {
         index: true,
         ..Default::default()
