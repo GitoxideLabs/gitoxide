@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{io, path::Path};
 
 use tempfile::{NamedTempFile, TempPath};
 
@@ -119,15 +119,15 @@ pub(crate) struct ForksafeTempfile {
 }
 
 impl ForksafeTempfile {
-    pub fn new(tempfile: NamedTempFile, cleanup: AutoRemove, mode: handle::Mode) -> Self {
-        use handle::Mode::*;
-        ForksafeTempfile {
-            inner: match mode {
-                Closed => TempfileOrTemppath::Temppath(tempfile.into_temp_path()),
-                Writable => TempfileOrTemppath::Tempfile(tempfile),
-            },
+    pub fn new(tempfile: NamedTempFile, cleanup: AutoRemove, mode: handle::Mode) -> io::Result<Self> {
+        let tempfile = ForksafeTempfile {
+            inner: TempfileOrTemppath::Tempfile(tempfile),
             cleanup,
             owning_process_id: std::process::id(),
+        };
+        match mode {
+            handle::Mode::Closed => tempfile.close(),
+            handle::Mode::Writable => Ok(tempfile),
         }
     }
 }
@@ -139,16 +139,19 @@ impl ForksafeTempfile {
             TempfileOrTemppath::Temppath(_) => None,
         }
     }
-    pub fn close(self) -> Self {
+    pub fn close(self) -> io::Result<Self> {
+        self.close_with(gix_fs::close)
+    }
+    fn close_with(mut self, close: impl FnOnce(std::fs::File) -> io::Result<()>) -> io::Result<Self> {
         if let TempfileOrTemppath::Tempfile(file) = self.inner {
-            ForksafeTempfile {
-                inner: TempfileOrTemppath::Temppath(file.into_temp_path()),
-                cleanup: self.cleanup,
-                owning_process_id: self.owning_process_id,
+            let (file, path) = file.into_parts();
+            self.inner = TempfileOrTemppath::Temppath(path);
+            if let Err(err) = close(file) {
+                self.drop_impl();
+                return Err(err);
             }
-        } else {
-            self
         }
+        Ok(self)
     }
     pub fn persist(self, path: impl AsRef<Path>) -> Result<Option<std::fs::File>, (std::io::Error, Self)> {
         self.persist_inner(path.as_ref())
@@ -245,5 +248,37 @@ impl ForksafeTempfile {
                 .execute_best_effort(temppath.parent().expect("every file has a directory")),
         );
         std::mem::forget(temppath); // leak memory to prevent deallocation
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AutoRemove, ForksafeTempfile, NamedTempFile, handle, io};
+
+    #[test]
+    fn failed_close_discards_the_tempfile_and_cleans_up_empty_directories() -> gix_testtools::TestResult {
+        let dir = tempfile::tempdir()?;
+        let parent = dir.path().join("nested");
+        std::fs::create_dir(&parent)?;
+        let file = ForksafeTempfile::new(
+            NamedTempFile::new_in(&parent)?,
+            AutoRemove::TempfileAndEmptyParentDirectoriesUntil {
+                boundary_directory: dir.path().into(),
+            },
+            handle::Mode::Writable,
+        )?;
+
+        let result = file.close_with(|file| {
+            // A delayed write error can be reported after the descriptor has been released.
+            gix_fs::close(file)?;
+            Err(io::ErrorKind::StorageFull.into())
+        });
+        assert!(
+            matches!(result, Err(err) if err.kind() == io::ErrorKind::StorageFull),
+            "the close error is propagated instead of returning a persistable tempfile"
+        );
+        assert!(!parent.try_exists()?, "the tempfile and its empty parent are removed");
+        assert!(dir.path().is_dir(), "cleanup stops at the configured boundary");
+        Ok(())
     }
 }
