@@ -36,7 +36,7 @@ pub fn with_mount(mut root: TempDir, image: &Path, test: impl FnOnce(&Path, &Pat
         .output();
 
     let mut cleanup = Ok(());
-    let result = {
+    {
         let _cleanup = defer::defer(|| {
             let device = attached.as_ref().ok().and_then(|out| whole_disk(&out.stdout));
             cleanup = unmount(device, &mount);
@@ -56,9 +56,9 @@ pub fn with_mount(mut root: TempDir, image: &Path, test: impl FnOnce(&Path, &Pat
         if !status.success() {
             return Err(format!("hdiutil attach {} failed with {status}", image.display()).into());
         }
-        test(&mount, &parent)
-    };
-    result.and(cleanup)
+        test(&mount, &parent)?;
+    }
+    cleanup
 }
 
 // Like make_exfat_repo_darwin.sh, take the first device (the whole disk).
