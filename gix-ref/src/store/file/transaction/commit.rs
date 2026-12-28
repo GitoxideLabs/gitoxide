@@ -2,7 +2,10 @@ use gix_error::{ErrorExt, Message, Result, ResultExt, message};
 
 use crate::{
     Target,
-    store_impl::file::{Transaction, transaction::PackedRefs},
+    store_impl::file::{
+        Store, Transaction,
+        transaction::{Edit, PackedRefs},
+    },
     transaction::{Change, LogChange, RefEdit, RefLog},
 };
 
@@ -19,7 +22,7 @@ impl Transaction<'_, '_> {
     ///
     /// In this stage, we perform the following operations:
     ///
-    /// * update the ref log
+    /// * update the reflog, resolving symbolic targets just before publication and skipping dangling targets
     /// * move updated refs into place
     /// * delete reflogs and empty parent directories
     /// * publish the prepared `packed-refs` file if it changed
@@ -46,63 +49,15 @@ impl Transaction<'_, '_> {
             assert!(!change.update.deref, "Deref mode is turned into splits and turned off");
             match &change.update.change {
                 // reflog first, then reference
-                Change::Update { log, new, expected } => {
-                    let lock = change.lock.take();
-                    let (update_ref, update_reflog) = match log.mode {
-                        RefLog::Only => (false, true),
-                        RefLog::AndReference => (true, true),
-                    };
-                    if update_reflog {
-                        let log_update = match new {
-                            Target::Symbolic(_) => {
-                                // Special HACK: no reflog for symref changes as there is no OID involved which the reflog needs.
-                                // Unless, the ref is new and we can obtain a peeled id
-                                // identified by the expectation of what could be there, as is the case when cloning.
-                                match expected {
-                                    PreviousValue::ExistingMustMatch(Target::Object(oid)) => {
-                                        Some((Some(gix_hash::ObjectId::null(oid.kind())), oid))
-                                    }
-                                    _ => None,
-                                }
-                            }
-                            Target::Object(new_oid) => {
-                                let previous = match expected {
-                                    // Here, this means that the ref already existed, and that it will receive (even transitively)
-                                    // the given value
-                                    PreviousValue::MustExistAndMatch(Target::Object(oid)) => Some(oid.to_owned()),
-                                    _ => None,
-                                }
-                                .or(change.leaf_referent_previous_oid);
-                                Some((previous, new_oid))
-                            }
-                        };
-                        if let Some((previous, new_oid)) = log_update {
-                            let do_update = previous.as_ref() != Some(new_oid);
-                            if do_update {
-                                self.store
-                                    .reflog_create_or_append(
-                                        change.update.name.as_ref(),
-                                        previous,
-                                        new_oid,
-                                        committer,
-                                        log.message.as_ref(),
-                                        log.force_create_reflog,
-                                    )
-                                    .or_raise(|| {
-                                        Message::new("Could not update reflog")
-                                            .with("reference", change.update.name.as_bstr())
-                                    })?;
-                            }
-                        }
+                Change::Update { log, new, .. } => {
+                    if change.needs_reflog {
+                        self.store.write_reflog_entry(change, new, log, committer)?;
                     }
-                    // Don't do anything else while keeping the lock after potentially updating the reflog.
-                    // We delay deletion of the reference and dropping the lock to after the packed-refs were
-                    // safely written.
-                    if delete_loose_refs && matches!(new, Target::Object(_)) {
-                        change.lock = lock;
+                    // Keep the lock until packed refs are published and the loose source can be deleted.
+                    if log.mode == RefLog::Only || (delete_loose_refs && matches!(new, Target::Object(_))) {
                         continue;
                     }
-                    if update_ref && let Some(Err(err)) = lock.map(gix_lock::Marker::commit) {
+                    if let Some(Err(err)) = change.lock.take().map(gix_lock::Marker::commit) {
                         // TODO: when Kind::IsADirectory becomes stable, use that.
                         let err = if err.instance.resource_path().is_dir() {
                             gix_fs::dir::remove::empty_depth_first(err.instance.resource_path())
@@ -188,4 +143,25 @@ impl Transaction<'_, '_> {
     }
 }
 
-use crate::transaction::PreviousValue;
+impl Store {
+    fn write_reflog_entry(
+        &self,
+        edit: &Edit,
+        new: &Target,
+        log: &LogChange,
+        committer: Option<gix_actor::SignatureRef<'_>>,
+    ) -> Result {
+        let Some(new_oid) = self.reflog_oid(new) else {
+            return Ok(());
+        };
+        self.reflog_create_or_append(
+            edit.update.name.as_ref(),
+            edit.previous_oid,
+            &new_oid,
+            committer,
+            log.message.as_ref(),
+            log.force_create_reflog,
+        )
+        .or_raise(|| Message::new("Could not update reflog").with("reference", edit.update.name.as_bstr()))
+    }
+}

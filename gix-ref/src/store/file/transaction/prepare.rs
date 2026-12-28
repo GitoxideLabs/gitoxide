@@ -4,6 +4,7 @@ use gix_error::{ClassificationMarker, ErrorExt, Message, Result, ResultExt, bail
 
 use crate::{
     FullName, FullNameRef, Reference, Target, packed,
+    store::WriteReflog,
     store_impl::{
         file,
         file::{
@@ -152,25 +153,24 @@ impl Transaction<'_, '_> {
                     }
                 }
 
-                fn new_would_change_existing(new: &Target, existing: &Target) -> (bool, bool) {
-                    match (new, existing) {
-                        (Target::Object(new), Target::Object(old)) => (old != new, false),
-                        (Target::Symbolic(new), Target::Symbolic(old)) => (old != new, true),
-                        (Target::Object(_), _) => (true, false),
-                        (Target::Symbolic(_), _) => (true, true),
+                let is_symbolic = matches!(new, Target::Symbolic(_));
+                let needs_update = if let Some(existing) = existing_ref {
+                    // Git stages symbolic updates even at the same tip. Repeating a creation is a no-op.
+                    let changed =
+                        existing.target != *new || (is_symbolic && !matches!(expected, PreviousValue::MustNotExist));
+                    if store.write_reflog != WriteReflog::Disable {
+                        change.previous_oid = store.reflog_oid(&existing.target);
                     }
-                }
-
-                let (is_effective, is_symbolic) = if let Some(existing) = existing_ref {
-                    let (effective, is_symbolic) = new_would_change_existing(new, &existing.target);
                     *expected = PreviousValue::MustExistAndMatch(existing.target);
-                    (effective, is_symbolic)
+                    changed
                 } else {
-                    (true, matches!(new, Target::Symbolic(_)))
+                    true
                 };
+                let log_only = log.mode == RefLog::Only;
+                change.needs_reflog = store.write_reflog != WriteReflog::Disable && (needs_update || log_only);
 
-                let keep_lock_for_loose_source_delete = direct_to_packed_refs && matches!(new, Target::Object(_));
-                if (is_effective && !direct_to_packed_refs) || is_symbolic {
+                let prune_loose = direct_to_packed_refs && !is_symbolic;
+                if needs_update && !prune_loose && !log_only {
                     lock.with_mut(|file| match new {
                         Target::Object(oid) => writeln!(file, "{oid}"),
                         Target::Symbolic(name) => {
@@ -180,14 +180,12 @@ impl Transaction<'_, '_> {
                         }
                     })
                     .or_raise(|| message("Could not write loose reference"))?;
-                    if log.mode == RefLog::AndReference
-                        && let Some(method) = store.sync_method
-                    {
+                    if let Some(method) = store.sync_method {
                         lock.with_mut(|file| gix_fs::sync(file, method))
                             .or_raise(|| message("Could not sync loose reference"))?;
                     }
                     Some(lock.close().or_raise(|| message("Could not close reference lock"))?)
-                } else if keep_lock_for_loose_source_delete {
+                } else if prune_loose || log_only {
                     Some(lock.close().or_raise(|| message("Could not close reference lock"))?)
                 } else {
                     None
@@ -203,6 +201,7 @@ impl Transaction<'_, '_> {
     /// Stage `edits` for [`commit(…)`][Transaction::commit()], using `ref_files_lock_fail_mode` for loose
     /// reference locks and `packed_refs_lock_fail_mode` for the `packed-refs` lock.
     ///
+    /// The old target is resolved for the reflog while the reference is locked.
     /// New reference files are written, synced as configured by the store, and closed before publication.
     /// Failure or dropping the prepared transaction rolls back the staged changes.
     ///
@@ -232,14 +231,7 @@ impl Transaction<'_, '_> {
     ) -> Result<Self> {
         assert!(self.updates.is_none(), "BUG: Must not call prepare(…) multiple times");
         let store = self.store;
-        let mut updates: Vec<_> = edits
-            .map(|update| Edit {
-                update,
-                lock: None,
-                parent_index: None,
-                leaf_referent_previous_oid: None,
-            })
-            .collect();
+        let mut updates: Vec<_> = edits.map(|update| Edit::new(update, None)).collect();
         updates
             .pre_process(
                 &mut |name| {
@@ -249,12 +241,7 @@ impl Transaction<'_, '_> {
                         .map(|r| r.target)
                         .ok()
                 },
-                &mut |idx, update| Edit {
-                    update,
-                    lock: None,
-                    parent_index: Some(idx),
-                    leaf_referent_previous_oid: None,
-                },
+                &mut |idx, update| Edit::new(update, Some(idx)),
             )
             .or_raise(|| message("Could not preprocess reference edits"))?;
 
@@ -339,17 +326,12 @@ impl Transaction<'_, '_> {
                 return Err(err.and_raise(context));
             }
 
-            // traverse parent chain from leaf/peeled ref and set the leaf previous oid accordingly
-            // to help with their reflog entries
-            if let (Some(crate::TargetRef::Object(oid)), Some(parent_idx)) =
-                (change.update.change.previous_value(), change.parent_index)
-            {
-                let oid = oid.to_owned();
-                let mut parent_idx_cursor = Some(parent_idx);
-                while let Some(parent) = parent_idx_cursor.take().map(|idx| &mut updates[idx]) {
-                    parent_idx_cursor = parent.parent_index;
-                    parent.leaf_referent_previous_oid = Some(oid);
-                }
+            // For split edits the leaf's locked value supersedes any earlier observation.
+            let previous_oid = change.previous_oid;
+            let mut parent = change.parent_index;
+            while let Some(idx) = parent {
+                updates[idx].previous_oid = previous_oid;
+                parent = updates[idx].parent_index;
             }
         }
         self.updates = Some(updates);

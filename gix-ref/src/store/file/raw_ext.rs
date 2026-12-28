@@ -246,7 +246,7 @@ impl ReferenceExt for Reference {
     fn follow_packed(&self, store: &file::Store, packed: Option<&packed::Buffer>) -> Option<Result<Reference>> {
         match &self.target {
             Target::Object(_) => None,
-            Target::Symbolic(full_name) => match store.try_find_packed(full_name.as_ref(), packed) {
+            Target::Symbolic(full_name) => match store.try_find_full_name(full_name.as_ref(), packed) {
                 Ok(Some(next)) => Some(Ok(next)),
                 Ok(None) => Some(Err(file::find::NotFound {
                     name: full_name.as_bstr().to_owned(),

@@ -70,6 +70,18 @@ mod init {
             }
         }
 
+        /// Return a store for a linked worktree with private references in `git_dir`.
+        /// Share the common references and inherit this store's settings, but start without a namespace
+        /// so that `HEAD` belongs to the worktree itself.
+        pub fn to_linked_worktree(&self, git_dir: PathBuf) -> Self {
+            Self {
+                git_dir,
+                common_dir: Some(self.common_dir_resolved().to_owned()),
+                namespace: None,
+                ..self.clone()
+            }
+        }
+
         /// Like [`at()`][file::Store::at()], but for _linked_ work-trees which use `git_dir` as private ref store and `common_dir` for
         /// shared references.
         /// Use [`for_linked_worktree_opts()`](Self::for_linked_worktree_opts) to adjust options.
