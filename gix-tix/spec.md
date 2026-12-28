@@ -2563,6 +2563,8 @@ views.
   while awaiting an explicit `<enter>` or `Esc` choice. Dropping it writes nothing;
   accepting it consumes the repository immediately after persisting the commit at
   the ours tree and materializing the retained merge result in the worktree and index.
+  Index writes for conflict materialization, rollback, and selected-path resets
+  honor the writing repository's `core.fsync` and `core.fsyncMethod`.
   The retained index plan owns paths and object IDs without holding a repository handle.
   Delete, reword, commit insertion, review finishing, and other shared-rebase
   callers propagate this same suspended result instead of completing their ref
