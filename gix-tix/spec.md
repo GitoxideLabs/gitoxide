@@ -1000,10 +1000,11 @@ without trading responsiveness for metadata that is not visible.
   Errors retain the last successful overlay with a stale indicator.
 - PR metadata is a versioned JSON snapshot at
   `<common-git-dir>/tix/github/<owner>/<repo>/pulls.json`, shared across worktrees
-  and replaced through a file lock. It records PR number, title, URL, draft
-  state, head and base repository/branch/commit IDs, modification permission,
-  and fetch time. Repository plus PR number supplies identity; titles never
-  determine ref or branch names. Detached display data is retained while idle.
+  and atomically replaced after successfully closing its lockfile. It records PR
+  number, title, URL, draft state, head and base repository/branch/commit IDs,
+  modification permission, and fetch time. Repository plus PR number supplies
+  identity. Titles never determine ref or branch names. Detached display data is
+  retained while idle.
   Cached heads live under `refs/tix/github/<owner>/<repo>/pull/<number>/head`
   and remain outside ordinary history, command-line ref-tree output, branch
   deletion, and push actions. The interactive overlay anchors these heads with

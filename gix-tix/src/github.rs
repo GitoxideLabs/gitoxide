@@ -244,7 +244,8 @@ impl Snapshot {
         .or_raise(|| message("could not lock PR cache"))?;
         serde_json::to_writer_pretty(&mut lock, self).or_raise(|| message("could not write PR cache"))?;
         lock.write_all(b"\n").or_error()?;
-        lock.commit().or_raise(|| message("could not publish PR cache"))?;
+        lock.commit_closed()
+            .or_raise(|| message("could not publish PR cache"))?;
         Ok(())
     }
 
@@ -873,9 +874,14 @@ mod tests {
             remote: "origin".into(),
             ssh: false,
         };
+        let cache_path = Snapshot::path(&local, &selected.full_name)?;
         assert_eq!(
             Snapshot::load(&local, &selected)?.expect("the successful fetch persists metadata"),
             snapshot
+        );
+        assert!(
+            !gix::lock::acquire::lock_path(&cache_path).exists(),
+            "publishing the cache consumes its lockfile"
         );
         assert_eq!(
             local.head_id()?,
@@ -933,7 +939,7 @@ mod tests {
         );
         let linked = crate::test_repository::open(linked)?;
         assert_eq!(
-            Snapshot::path(&local, &selected.full_name)?.canonicalize()?,
+            cache_path.canonicalize()?,
             Snapshot::path(&linked, &selected.full_name)?.canonicalize()?,
             "PR metadata belongs to the common repository"
         );
