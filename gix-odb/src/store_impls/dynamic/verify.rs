@@ -100,10 +100,10 @@ impl super::Store {
     {
         let changed = || gix_error::message("The object database changed during verification").retryable_error();
         let _span = gix_trace::coarse!("gix_odb:Store::verify_integrity()");
-        let mut catalog = self.catalog.load_full();
+        let mut catalog = self.state.catalog.load_full();
         if !catalog.index.is_initialized() {
             self.consolidate_with_disk_state(true, false, self.loose_compression, None)?;
-            catalog = self.catalog.load_full();
+            catalog = self.state.catalog.load_full();
             assert!(
                 catalog.index.is_initialized(),
                 "BUG: after consolidating successfully, we have an initialized index"
@@ -141,11 +141,12 @@ impl super::Store {
                         let index = match bundle.index.loaded() {
                             Some(index) => index.deref(),
                             None => {
-                                index =
-                                    pack::index::File::at(bundle.index.path(), self.object_hash).or_raise(|| {
+                                index = pack::index::File::at(bundle.index.path(), self.state.object_hash).or_raise(
+                                    || {
                                         Message::new("Could not open pack index for verification")
                                             .with("path", bundle.index.path())
-                                    })?;
+                                    },
+                                )?;
                                 &index
                             }
                         };
@@ -153,12 +154,12 @@ impl super::Store {
                         let data = match bundle.data.loaded() {
                             Some(pack) => pack.deref(),
                             None => {
-                                pack = pack::data::File::at(bundle.data.path(), self.object_hash)
+                                pack = pack::data::File::at(bundle.data.path(), self.state.object_hash)
                                     .or_raise(|| {
                                         Message::new("Could not open pack for verification")
                                             .with("path", bundle.data.path())
                                     })?
-                                    .with_decode_limits(self.decode_limits);
+                                    .with_decode_limits(self.state.decode_limits);
                                 &pack
                             }
                         };
@@ -208,7 +209,7 @@ impl super::Store {
                                 should_interrupt,
                                 pack::multi_index::verify::integrity::Options {
                                     pack: options.clone(),
-                                    decode_limits: self.decode_limits,
+                                    decode_limits: self.state.decode_limits,
                                 },
                             )
                             .or_raise(|| {

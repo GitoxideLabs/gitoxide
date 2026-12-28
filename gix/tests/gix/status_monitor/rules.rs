@@ -76,7 +76,7 @@ fn change_indexed_rule(root: &Path, path: &str, rules: &str) -> TestResult {
         .entry_mut_by_path_and_stage(path.into(), gix::index::entry::Stage::Unconflicted)
         .expect("the rules fixture contains this indexed file")
         .id = blob_id.detach();
-    index.write(Default::default(), repo.refs.shared_repository_permissions)?;
+    index.write(Default::default(), repo.refs.shared_repository_permissions, None)?;
     Ok(())
 }
 

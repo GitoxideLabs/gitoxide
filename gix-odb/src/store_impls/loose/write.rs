@@ -22,7 +22,7 @@ impl gix_object::Write for Store {
             .or_raise(|| write_header_error(&self.path))?;
         object.write_to(&mut to).or_raise(|| stream_data_error(&self.path))?;
         to.flush().or_error()?;
-        self.finalize_object(to, self.shared_repository_permissions)
+        self.finalize_object(to, self.shared_repository_permissions, self.sync_method)
     }
 
     /// Write the given buffer in `from` to disk in one syscall at best.
@@ -37,7 +37,7 @@ impl gix_object::Write for Store {
 
         to.write_all(from).or_raise(|| stream_data_error(&self.path))?;
         to.flush().or_error()?;
-        self.finalize_object(to, self.shared_repository_permissions)
+        self.finalize_object(to, self.shared_repository_permissions, self.sync_method)
     }
 
     /// Write failures include [metadata](gix_error::Error::metadata()) `path` (native path), the temporary object
@@ -48,11 +48,11 @@ impl gix_object::Write for Store {
         from: &[u8],
         id: gix_hash::ObjectId,
     ) -> Result<gix_hash::ObjectId> {
-        self.write_buf_with_known_id_and_permissions(kind, from, id, self.shared_repository_permissions)
+        self.write_buf_with_known_id_and_options(kind, from, id, self.shared_repository_permissions, self.sync_method)
     }
 
     fn write_stream(&self, kind: gix_object::Kind, size: u64, from: &mut dyn io::Read) -> Result<gix_hash::ObjectId> {
-        self.write_stream_with_permissions(kind, size, from, self.shared_repository_permissions)
+        self.write_stream_with_options(kind, size, from, self.shared_repository_permissions, self.sync_method)
     }
 
     fn write_stream_with_known_id(
@@ -62,17 +62,25 @@ impl gix_object::Write for Store {
         from: &mut dyn io::Read,
         id: gix_hash::ObjectId,
     ) -> Result<gix_hash::ObjectId> {
-        self.write_stream_with_known_id_and_permissions(kind, size, from, id, self.shared_repository_permissions)
+        self.write_stream_with_known_id_and_options(
+            kind,
+            size,
+            from,
+            id,
+            self.shared_repository_permissions,
+            self.sync_method,
+        )
     }
 }
 
 impl Store {
-    pub(crate) fn write_buf_with_known_id_and_permissions(
+    pub(crate) fn write_buf_with_known_id_and_options(
         &self,
         kind: gix_object::Kind,
         from: &[u8],
         id: gix_hash::ObjectId,
         shared_repository_permissions: gix_fs::SharedPermissions,
+        sync_method: Option<gix_fs::FsyncMethod>,
     ) -> Result<gix_hash::ObjectId> {
         let mut to = self.compressed_tempfile()?;
         to.write_all(&gix_object::encode::loose_header(kind, from.len() as u64))
@@ -80,7 +88,7 @@ impl Store {
 
         to.write_all(from).or_raise(|| stream_data_error(&self.path))?;
         to.flush().or_error()?;
-        self.finalize_object_at(id, to, shared_repository_permissions)
+        self.finalize_object_at(id, to, shared_repository_permissions, sync_method)
     }
 
     /// Write the given stream in `from` to disk with at least one syscall.
@@ -88,12 +96,13 @@ impl Store {
     /// This will cost at least 4 IO operations.
     /// Write failures include [metadata](gix_error::Error::metadata()) `path` (native path), the temporary object
     /// directory.
-    pub(crate) fn write_stream_with_permissions(
+    pub(crate) fn write_stream_with_options(
         &self,
         kind: gix_object::Kind,
         size: u64,
         mut from: &mut dyn io::Read,
         shared_repository_permissions: gix_fs::SharedPermissions,
+        sync_method: Option<gix_fs::FsyncMethod>,
     ) -> Result<gix_hash::ObjectId> {
         let mut to = self.dest()?;
         to.write_all(&gix_object::encode::loose_header(kind, size))
@@ -101,18 +110,19 @@ impl Store {
 
         io::copy(&mut from, &mut to).or_raise(|| stream_data_error(&self.path))?;
         to.flush().or_error()?;
-        self.finalize_object(to, shared_repository_permissions)
+        self.finalize_object(to, shared_repository_permissions, sync_method)
     }
 
     /// Write failures include [metadata](gix_error::Error::metadata()) `path` (native path), the temporary object
     /// directory.
-    pub(crate) fn write_stream_with_known_id_and_permissions(
+    pub(crate) fn write_stream_with_known_id_and_options(
         &self,
         kind: gix_object::Kind,
         size: u64,
         mut from: &mut dyn io::Read,
         id: gix_hash::ObjectId,
         shared_repository_permissions: gix_fs::SharedPermissions,
+        sync_method: Option<gix_fs::FsyncMethod>,
     ) -> Result<gix_hash::ObjectId> {
         let mut to = self.compressed_tempfile()?;
         to.write_all(&gix_object::encode::loose_header(kind, size))
@@ -120,7 +130,7 @@ impl Store {
 
         io::copy(&mut from, &mut to).or_raise(|| stream_data_error(&self.path))?;
         to.flush().or_error()?;
-        self.finalize_object_at(id, to, shared_repository_permissions)
+        self.finalize_object_at(id, to, shared_repository_permissions, sync_method)
     }
 }
 
@@ -146,13 +156,9 @@ impl Store {
     /// Creation failures include [metadata](gix_error::Error::metadata()) `path` (native path), the temporary object
     /// directory.
     fn compressed_tempfile(&self) -> Result<CompressedTempfile> {
-        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = tempfile::Builder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o444);
-            builder.permissions(perms);
+        if let Some(permissions) = gix_fs::permissions_from_mode(0o444) {
+            builder.permissions(permissions);
         }
         Ok(deflate::Write::new(
             builder.tempfile_in(&self.path).or_raise(|| {
@@ -168,11 +174,12 @@ impl Store {
         &self,
         gix_hash::io::Write { hash, inner: file }: gix_hash::io::Write<CompressedTempfile>,
         shared_repository_permissions: gix_fs::SharedPermissions,
+        sync_method: Option<gix_fs::FsyncMethod>,
     ) -> Result<gix_hash::ObjectId> {
         let id = hash
             .try_finalize()
             .or_raise(|| Message::new("Could not hash temporary object file").with("path", self.path.as_path()))?;
-        self.finalize_object_at(id, file, shared_repository_permissions)
+        self.finalize_object_at(id, file, shared_repository_permissions, sync_method)
     }
 
     /// Publication failures include [metadata](gix_error::Error::metadata()) `path` (native path), the object directory
@@ -182,6 +189,7 @@ impl Store {
         id: gix_hash::ObjectId,
         file: CompressedTempfile,
         shared_repository_permissions: gix_fs::SharedPermissions,
+        sync_method: Option<gix_fs::FsyncMethod>,
     ) -> Result<gix_hash::ObjectId> {
         let object_path = self.object_path(&id);
         let object_dir = object_path
@@ -198,6 +206,10 @@ impl Store {
         let file = file.into_inner();
         gix_fs::set_shared_repository_permissions(file.path(), shared_repository_permissions)
             .or_raise(|| Message::new("Could not set loose object permissions").with("path", file.path()))?;
+        if let Some(method) = sync_method {
+            gix_fs::sync(file.as_file(), method)
+                .or_raise(|| Message::new("Could not sync loose object").with("path", file.path()))?;
+        }
         let res = file.persist(&object_path);
         // On windows, we assume that such errors are due to its special filesystem semantics,
         // on any other platform that would be a legitimate error though.

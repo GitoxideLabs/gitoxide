@@ -2070,6 +2070,7 @@ dependencies = [
  "gix-parallel",
  "gix-path",
  "gix-testtools",
+ "gix-trace",
  "gix-utils",
  "insta",
  "is_ci",
@@ -2815,7 +2816,7 @@ dependencies = [
 
 [[package]]
 name = "gix-tempfile"
-version = "27.0.1"
+version = "27.1.0"
 dependencies = [
  "dashmap",
  "document-features",

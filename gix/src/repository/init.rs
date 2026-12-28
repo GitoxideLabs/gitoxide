@@ -35,7 +35,10 @@ impl crate::Repository {
         }
     }
 
-    /// Convert this instance into a [`ThreadSafeRepository`][crate::ThreadSafeRepository] by dropping all thread-local data.
+    /// Convert this instance into a [`ThreadSafeRepository`][crate::ThreadSafeRepository].
+    ///
+    /// The conversion preserves in-memory configuration and the current object-handle defaults
+    /// while dropping thread-local caches, buffers, and object memory.
     pub fn into_sync(self) -> crate::ThreadSafeRepository {
         self.into()
     }

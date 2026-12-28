@@ -18,7 +18,7 @@ impl super::Store {
         expected_index: &super::handle::IntraPackLookup<'_>,
         marker: types::SlotIndexMarker,
     ) -> std::io::Result<Option<Arc<gix_pack::data::File>>> {
-        let catalog = self.catalog.load();
+        let catalog = self.state.catalog.load();
         let index = &catalog.index;
         if index.generation != marker.generation
             || !catalog
@@ -29,10 +29,11 @@ impl super::Store {
             return Ok(None);
         }
         let load_pack = |path: &Path| -> std::io::Result<Arc<gix_pack::data::File>> {
-            let mut pack = gix_pack::data::File::at(path, self.object_hash)
+            let mut pack = gix_pack::data::File::at(path, self.state.object_hash)
                 .map_err(super::error_to_io)?
-                .with_decode_limits(self.decode_limits);
+                .with_decode_limits(self.state.decode_limits);
             pack.id = self
+                .state
                 .next_pack_id
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
                 .map_err(|_| std::io::Error::other("The object database exhausted its unique pack IDs"))?;
@@ -159,6 +160,7 @@ impl super::Store {
                                     slot.files.store(files);
                                     if pack.is_err()
                                         && !self
+                                            .state
                                             .catalog
                                             .load()
                                             .slots
@@ -196,7 +198,7 @@ mod tests {
             &mut std::iter::empty(),
             Default::default(),
         )?);
-        store.next_pack_id.store(u32::MAX, Ordering::Relaxed);
+        store.state.next_pack_id.store(u32::MAX, Ordering::Relaxed);
         let handle = store.to_handle_arc();
         let blob_id = gix_hash::ObjectId::from_hex(b"dd25c539efbb0ab018caa4cda2d133285634e9b5")?;
         for _ in 0..2 {
@@ -204,7 +206,7 @@ mod tests {
                 .try_header(&blob_id)
                 .expect_err("exhausted IDs prevent pack loading");
             assert_eq!(
-                store.next_pack_id.load(Ordering::Relaxed),
+                store.state.next_pack_id.load(Ordering::Relaxed),
                 u32::MAX,
                 "an exhausted counter never wraps and reuses an ID"
             );

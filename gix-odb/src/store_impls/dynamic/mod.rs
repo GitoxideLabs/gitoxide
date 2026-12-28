@@ -39,6 +39,8 @@ where
     ///
     /// Changes take effect on the next write, including already-open loose databases, without affecting other handles.
     pub shared_repository_permissions: gix_fs::SharedPermissions,
+    /// How to sync newly written loose objects before publication, or `None` to skip syncing.
+    pub sync_method: Option<gix_fs::FsyncMethod>,
 
     pub(crate) token: Option<handle::Mode>,
     snapshot: RefCell<load_index::Snapshot>,
@@ -114,13 +116,14 @@ pub use types::Metrics;
 #[cfg(feature = "test-support")]
 impl Store {
     pub(crate) fn debug(&self, point: init::debug::Point) {
-        if let Some(debug) = &self.debug {
+        if let Some(debug) = &self.state.debug {
             debug.at(point);
         }
     }
 
     pub(crate) fn now(&self) -> std::time::Instant {
-        self.debug
+        self.state
+            .debug
             .as_ref()
             .map_or_else(std::time::Instant::now, init::debug::Options::now)
     }

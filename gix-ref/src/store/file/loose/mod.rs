@@ -61,11 +61,24 @@ mod init {
                 common_dir: None,
                 write_reflog,
                 shared_repository_permissions: gix_fs::SharedPermissions::Umask,
+                sync_method: None,
                 namespace: None,
                 prohibit_windows_device_names,
                 packed: Default::default(),
                 object_hash,
                 precompose_unicode,
+            }
+        }
+
+        /// Return a store for a linked worktree with private references in `git_dir`.
+        /// Share the common references and inherit this store's settings, but start without a namespace
+        /// so that `HEAD` belongs to the worktree itself.
+        pub fn to_linked_worktree(&self, git_dir: PathBuf) -> Self {
+            Self {
+                git_dir,
+                common_dir: Some(self.common_dir_resolved().to_owned()),
+                namespace: None,
+                ..self.clone()
             }
         }
 
@@ -100,6 +113,7 @@ mod init {
                 common_dir: Some(common_dir),
                 write_reflog,
                 shared_repository_permissions: gix_fs::SharedPermissions::Umask,
+                sync_method: None,
                 namespace: None,
                 prohibit_windows_device_names,
                 packed: Default::default(),

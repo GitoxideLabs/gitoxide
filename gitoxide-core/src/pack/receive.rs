@@ -299,6 +299,8 @@ fn receive_pack_blocking(
     let options = pack::bundle::write::Options {
         thread_limit,
         shared_repository_permissions: gix::fs::SharedPermissions::Umask,
+        pack_sync_method: None,
+        index_sync_method: None,
         index_version: pack::index::Version::V2,
         iteration_mode: pack::data::input::Mode::Verify,
         compression: gix::zlib::Compression::BEST_SPEED,

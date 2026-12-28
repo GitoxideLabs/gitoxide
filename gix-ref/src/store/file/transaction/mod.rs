@@ -4,6 +4,8 @@ use gix_hash::ObjectId;
 use gix_object::bstr::BString;
 
 use crate::{
+    Target,
+    file::ReferenceExt,
     store_impl::{file, file::Transaction},
     transaction::RefEdit,
 };
@@ -36,12 +38,23 @@ pub(in crate::store_impl::file) struct Edit {
     /// Set if this update is coming from a symbolic reference and used to make it appear like it is the one that is handled,
     /// instead of the referent reference.
     parent_index: Option<usize>,
-    /// For symbolic refs, this is the previous OID to put into the reflog instead of our own previous value. It's the
-    /// peeled value of the leaf referent.
-    leaf_referent_previous_oid: Option<ObjectId>,
+    /// A lock alone doesn't imply an update: pruning an unchanged loose ref also needs one.
+    needs_reflog: bool,
+    /// The object ID observed under lock, following symbolic references without peeling tags.
+    previous_oid: Option<ObjectId>,
 }
 
 impl Edit {
+    fn new(update: RefEdit, parent_index: Option<usize>) -> Self {
+        Edit {
+            update,
+            lock: None,
+            parent_index,
+            needs_reflog: false,
+            previous_oid: None,
+        }
+    }
+
     fn name(&self) -> BString {
         self.update.name.0.clone()
     }
@@ -56,6 +69,24 @@ impl std::borrow::Borrow<RefEdit> for Edit {
 impl std::borrow::BorrowMut<RefEdit> for Edit {
     fn borrow_mut(&mut self) -> &mut RefEdit {
         &mut self.update
+    }
+}
+
+impl file::Store {
+    fn reflog_oid(&self, target: &Target) -> Option<ObjectId> {
+        match target {
+            Target::Object(id) => Some(*id),
+            Target::Symbolic(name) => {
+                // Git skips the reflog when the new target cannot be resolved, and uses a
+                // null ID for an unborn old target. A missing pack need not prevent loose lookup.
+                let packed = self.assure_packed_refs_uptodate().ok().flatten();
+                let packed = packed.as_ref().map(|buf| &***buf);
+                self.try_find_full_name(name.as_ref(), packed)
+                    .ok()??
+                    .follow_to_object_packed(self, packed)
+                    .ok()
+            }
+        }
     }
 }
 

@@ -75,6 +75,9 @@ fn relative_paths_retain_runtime_state_and_the_selected_index_after_changing_cwd
     repo.config_snapshot_mut()
         .set_raw_value("core.sharedRepository", "0640")?;
     repo.config_snapshot_mut()
+        .set_raw_value("core.fsync", "reference,loose-object,none")?;
+    repo.config_snapshot_mut().set_raw_value("core.fsyncMethod", "fsync")?;
+    repo.config_snapshot_mut()
         .set_raw_value("gitoxide.core.indexFile", "different-index")?;
     repo.set_namespace("location")?;
     repo.reference(
@@ -105,6 +108,16 @@ fn relative_paths_retain_runtime_state_and_the_selected_index_after_changing_cwd
         repo.objects.shared_repository_permissions,
         gix::fs::SharedPermissions::Explicit(0o640),
         "anchoring retains the object handle's sharing policy"
+    );
+    assert_eq!(
+        repo.refs.sync_method,
+        Some(gix::fs::FsyncMethod::Fsync { best_effort: false }),
+        "anchoring retains the reference store's sync method"
+    );
+    assert_eq!(
+        repo.objects.sync_method,
+        Some(gix::fs::FsyncMethod::Fsync { best_effort: false }),
+        "anchoring retains the object handle's sync method"
     );
     assert_eq!(
         repo.config_snapshot().to_bstring(),

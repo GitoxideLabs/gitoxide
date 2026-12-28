@@ -1,3 +1,50 @@
+#[test]
+fn optional_permissions_preserve_tempfile_defaults() -> crate::TestResult {
+    use gix_tempfile::{AutoRemove::Tempfile, ContainingDirectory::Exists};
+
+    let dir = tempfile::tempdir()?;
+    let default = tempfile::NamedTempFile::new_in(dir.path())?;
+    let file = gix_tempfile::new_with_optional_permissions(dir.path(), Exists, Tempfile, None)?;
+    assert_eq!(
+        file.take()
+            .expect("registered tempfile")
+            .as_file()
+            .metadata()?
+            .permissions(),
+        default.as_file().metadata()?.permissions(),
+        "None leaves permissions up to the tempfile builder"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn concrete_and_optional_permissions_respect_the_umask() -> crate::TestResult {
+    use gix_tempfile::{AutoRemove::Tempfile, ContainingDirectory::Exists};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let dir = tempfile::tempdir()?;
+    let reference = fs::File::create(dir.path().join("reference"))?;
+    let expected = reference.metadata()?.permissions().mode() & 0o444;
+    let file = dir.path().join("file");
+    let marker = dir.path().join("marker");
+    let _file = gix_tempfile::writable_at_with_optional_permissions(
+        &file,
+        Exists,
+        Tempfile,
+        gix_fs::permissions_from_mode(0o444),
+    )?;
+    let _marker = gix_tempfile::mark_at_with_permissions(&marker, Exists, Tempfile, fs::Permissions::from_mode(0o444))?;
+    for path in [file, marker] {
+        assert_eq!(
+            fs::metadata(path)?.permissions().mode() & 0o777,
+            expected,
+            "only unmasked read bits are set"
+        );
+    }
+    Ok(())
+}
+
 mod mark_path {
     use crate::TestResult;
     use gix_tempfile::{AutoRemove, ContainingDirectory};

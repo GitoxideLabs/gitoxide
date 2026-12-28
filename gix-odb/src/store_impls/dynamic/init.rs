@@ -3,7 +3,7 @@ use std::{path::PathBuf, sync::Arc};
 use arc_swap::ArcSwap;
 
 use crate::{
-    Store,
+    Store, StoreState,
     store::types::{Catalog, MutableIndexAndPack, SlotMapIndex},
 };
 
@@ -25,6 +25,8 @@ pub struct Options {
     /// The parsed `core.sharedRepository` policy for loose objects written by new handles.
     /// Defaults to [`gix_fs::SharedPermissions::Umask`].
     pub shared_repository_permissions: gix_fs::SharedPermissions,
+    /// How new handles sync loose objects before publication, or `None` to skip syncing.
+    pub sync_method: Option<gix_fs::FsyncMethod>,
     /// Decode limits for inflated pack entries and for the decode workspace.
     /// The workspace limit also applies to inflated loose object bodies. Both limits are unset by default.
     pub decode_limits: gix_pack::data::DecodeLimits,
@@ -41,6 +43,7 @@ impl Default for Options {
             current_dir: None,
             loose_compression: gix_zlib::Compression::BEST_SPEED,
             shared_repository_permissions: gix_fs::SharedPermissions::Umask,
+            sync_method: None,
             decode_limits: Default::default(),
             #[cfg(feature = "test-support")]
             debug: None,
@@ -244,6 +247,7 @@ impl Store {
             current_dir,
             loose_compression,
             shared_repository_permissions,
+            sync_method,
             decode_limits,
             #[cfg(feature = "test-support")]
             debug,
@@ -285,29 +289,33 @@ impl Store {
         slots.resize_with(slot_count, || Arc::new(MutableIndexAndPack::default()));
 
         Ok(Store {
-            current_dir,
-            write: Default::default(),
-            replacements,
-            path: objects_dir,
-            catalog: ArcSwap::from_pointee(Catalog {
-                index: Arc::new(SlotMapIndex::default()),
-                slots: Arc::new(slots),
+            state: Arc::new(StoreState {
+                current_dir,
+                write: Default::default(),
+                replacements,
+                path: objects_dir,
+                catalog: ArcSwap::from_pointee(Catalog {
+                    index: Arc::new(SlotMapIndex::default()),
+                    slots: Arc::new(slots),
+                }),
+                slot_limit,
+                next_pack_id: Default::default(),
+                use_multi_pack_index,
+                object_hash,
+                decode_limits,
+                #[cfg(feature = "test-support")]
+                debug,
+                num_handles: Default::default(),
+                num_disk_state_consolidation: Default::default(),
+                num_disk_state_consolidations_completed: Default::default(),
+                num_disk_state_stale_marks: Default::default(),
+                last_disk_state_consolidation_error: Default::default(),
+                last_successful_disk_state_consolidation: Default::default(),
             }),
-            slot_limit,
-            next_pack_id: Default::default(),
-            use_multi_pack_index,
-            object_hash,
+            refresh: Default::default(),
             loose_compression,
             shared_repository_permissions,
-            decode_limits,
-            #[cfg(feature = "test-support")]
-            debug,
-            num_handles: Default::default(),
-            num_disk_state_consolidation: Default::default(),
-            num_disk_state_consolidations_completed: Default::default(),
-            num_disk_state_stale_marks: Default::default(),
-            last_disk_state_consolidation_error: Default::default(),
-            last_successful_disk_state_consolidation: Default::default(),
+            sync_method,
         })
     }
 }

@@ -334,6 +334,8 @@ impl crate::Bundle {
             index_version: index_kind,
             compression: _,
             shared_repository_permissions,
+            pack_sync_method,
+            index_sync_method,
             decode_limits,
         }: Options,
         data_file: SharedTempFile,
@@ -377,6 +379,8 @@ impl crate::Bundle {
                     .or_error()?,
                 index_file,
                 shared_repository_permissions,
+                pack_sync_method,
+                index_sync_method,
             }),
             _ => None,
         };
@@ -393,18 +397,12 @@ fn new_pack_file(
     shared_repository_permissions: gix_fs::SharedPermissions,
 ) -> io::Result<gix_tempfile::Handle<gix_tempfile::handle::Writable>> {
     gix_fs::dir::create::all(directory, Default::default(), shared_repository_permissions)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        gix_tempfile::new_with_permissions(
-            directory,
-            ContainingDirectory::Exists,
-            AutoRemove::Tempfile,
-            std::fs::Permissions::from_mode(0o444),
-        )
-    }
-    #[cfg(not(unix))]
-    gix_tempfile::new(directory, ContainingDirectory::Exists, AutoRemove::Tempfile)
+    gix_tempfile::new_with_optional_permissions(
+        directory,
+        ContainingDirectory::Exists,
+        AutoRemove::Tempfile,
+        gix_fs::permissions_from_mode(0o444),
+    )
 }
 
 fn resolve_entry(range: data::EntryRange, mapped_file: &memmap2::Mmap) -> Option<&[u8]> {

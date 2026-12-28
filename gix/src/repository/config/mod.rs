@@ -17,6 +17,11 @@ impl crate::Repository {
         )
     }
 
+    /// Return the resolved `core.fsync` and `core.fsyncMethod` settings.
+    pub fn fsync_settings(&self) -> config::fsync::Settings {
+        self.config.fsync
+    }
+
     /// Return a snapshot of the configuration as seen upon opening the repository.
     ///
     /// Use [`reload()`](Self::reload()) to refresh it from disk.
@@ -89,16 +94,13 @@ impl crate::Repository {
             self.current_dir().join(path)
         };
         let lock_mode = self.config.config_lock_timeout()?;
-        let filter = self.filter_config_section();
-        let shared_repository_permissions =
-            config::file_mut::shared_repository_permissions(&self.config.resolved, filter)?;
-        let sync_method = config::fsync::config_file_method(&self.config.resolved, self.config.lenient_config, filter)?;
+        let sync_method = self.config.fsync.method_for(config::fsync::Components::CONFIG);
         config::FileTransaction::open(
             path,
             config::Source::Local,
             self.git_dir_trust(),
             lock_mode,
-            shared_repository_permissions,
+            self.config.shared_repository_permissions,
             sync_method,
         )
     }

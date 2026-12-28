@@ -74,8 +74,14 @@ impl ThreadSafeRepository {
         let shared_repository_permissions = crate::config::file_mut::shared_repository_permissions(&config, filter)
             .with_lenient_default(open_options.lenient_config)
             .or_raise(|| gix_error::message("Could not load configuration before initializing the repository"))?;
-        let (path, capabilities) =
-            crate::create::into_with_capabilities(directory, kind, create_options, shared_repository_permissions)?;
+        let fsync = crate::config::fsync::Settings::from_config(&config, open_options.lenient_config, filter)?;
+        let (path, capabilities) = crate::create::into_with_capabilities(
+            directory,
+            kind,
+            create_options,
+            shared_repository_permissions,
+            fsync,
+        )?;
         if !capabilities.symlink {
             open_options.api_config_overrides.push("core.symlinks=false".into());
         }

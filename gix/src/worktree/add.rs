@@ -4,10 +4,11 @@ use gix_error::{ClassificationMarker, ErrorExt, OptionExt, ResultExt, bail, ensu
 use gix_utils::progress::{NestedProgress, Progress};
 
 use crate::{Result, repository::FormatVersion};
-use gix_ref::transaction::{LogChange, PreviousValue, RefEdit, RefLog};
+use gix_ref::transaction::{PreviousValue, RefEdit};
 
 use crate::config::{
     cache::util::ApplyLeniency,
+    fsync::Components,
     tree::{Core, Extensions, Worktree},
 };
 
@@ -89,7 +90,8 @@ impl crate::Repository {
     /// Active `info/sparse-checkout` patterns are copied from the source worktree's private Git directory.
     /// Checkout applies the destination's patterns and records excluded paths with `SKIP_WORKTREE` in a full index.
     /// Cone patterns are supported, but a sparse index is not produced yet, left as an optimisation.
-    /// The new `HEAD` reflog records its initial commit when `core.logAllRefUpdates` permits it.
+    /// The source repository's reference settings apply when initializing `HEAD` and its reflog,
+    /// which records the initial commit when `core.logAllRefUpdates` permits it.
     ///
     /// Before checking out files, this may create and remove a temporary symlink in the new worktree to probe
     /// symlink support; see [`Self::filesystem_options()`] for when this happens.
@@ -140,7 +142,7 @@ impl crate::Repository {
             .enrich_error(repo.config.resolved.boolean(Worktree::USE_RELATIVE_PATHS))
             .with_leniency(repo.config.lenient_config)?
             .unwrap_or_default();
-        let (head_target, commit_id, root_tree_id) = match head {
+        let (head_target, root_tree_id) = match head {
             Head::Attached(name) => {
                 if name.category() != Some(gix_ref::Category::LocalBranch) {
                     bail!(Error::NotLocalBranch { name });
@@ -159,7 +161,7 @@ impl crate::Repository {
                     .or_raise(|| message("The local branch could not be found"))?;
                 let commit = reference.peel_to_commit()?;
                 let root_tree_id = commit.tree_id()?.detach();
-                (gix_ref::Target::Symbolic(name), commit.id, root_tree_id)
+                (gix_ref::Target::Symbolic(name), root_tree_id)
             }
             Head::Detached(commit_id) => {
                 let root_tree_id = repo
@@ -167,7 +169,7 @@ impl crate::Repository {
                     .or_raise(|| message("The detached target is not an existing commit"))?
                     .tree_id()?
                     .detach();
-                (gix_ref::Target::Object(commit_id), commit_id, root_tree_id)
+                (gix_ref::Target::Object(commit_id), root_tree_id)
             }
         };
         ensure!(!should_interrupt(), Error::Interrupted);
@@ -237,28 +239,22 @@ impl crate::Repository {
                     .or_raise(|| message("Could not enable relative worktrees in the shared configuration"))?;
             }
         }
-        // Opening the repository requires HEAD. Preserve symbolic targets so conditional configuration
-        // can see the branch; detached HEADs start at null so their first update records initialization.
-        let mut head_contents = Vec::new();
-        let reflog_mode = match &head_target {
-            gix_ref::Target::Object(_) => {
-                repo.object_hash()
-                    .null()
-                    .write_hex_to(&mut head_contents)
-                    .or_raise(|| message("Could not write the linked worktree HEAD"))?;
-                RefLog::AndReference
-            }
-            gix_ref::Target::Symbolic(name) => {
-                head_contents.extend_from_slice(b"ref: ");
-                head_contents.extend_from_slice(name.as_bstr());
-                RefLog::Only
-            }
-        };
-        head_contents.push(b'\n');
-        std::fs::write(prepared.git_dir().join("HEAD"), head_contents)
-            .or_raise(|| message("Could not write the linked worktree HEAD"))?;
+        // Discovery needs HEAD, and conditional includes must see the selected branch when opening the worktree.
+        let (files, packed) = repo.config.lock_timeout()?;
+        let edit = RefEdit::update(
+            "HEAD".try_into().expect("valid reference name"),
+            head_target,
+            PreviousValue::MustNotExist,
+            "",
+        );
+        repo.refs
+            .to_linked_worktree(prepared.git_dir().to_owned())
+            .transaction()
+            .prepare([edit], files, packed)?
+            .commit(repo.committer().transpose()?)
+            .or_raise(|| message("Could not initialize the linked worktree HEAD and its reflog"))?;
 
-        if Extensions::WORKTREE_CONFIG
+        let worktree_config = if Extensions::WORKTREE_CONFIG
             .enrich_error(repo.config.resolved.boolean(Extensions::WORKTREE_CONFIG))
             .with_leniency(repo.config.lenient_config)?
             .unwrap_or_default()
@@ -267,8 +263,10 @@ impl crate::Repository {
                 &repo.git_dir().join("config.worktree"),
                 &prepared.git_dir().join("config.worktree"),
                 repo.config.shared_repository_permissions,
-            )?;
-        }
+            )?
+        } else {
+            None
+        };
 
         let options = repo.options.clone_for_linked_worktree().open_path_as_is(true);
         let mut repo = crate::ThreadSafeRepository::open_opts_inner(
@@ -279,22 +277,14 @@ impl crate::Repository {
         .or_raise(|| message("Could not open a worktree repository"))?
         .to_thread_local();
         repo.clear_namespace();
-        gix_fs::set_shared_repository_permissions(
-            &repo.git_dir().join("HEAD"),
-            repo.config.shared_repository_permissions,
-        )
-        .or_raise(|| message("Could not write the linked worktree HEAD"))?;
-        // Like clone, initialize a symbolic HEAD's log without dereferencing or updating its branch.
-        repo.edit_reference(RefEdit::update_with_log(
-            "HEAD".try_into().expect("valid reference name"),
-            commit_id,
-            PreviousValue::Any,
-            LogChange {
-                mode: reflog_mode,
-                ..Default::default()
-            },
-        ))
-        .or_raise(|| message("Could not initialize the linked worktree HEAD and its reflog"))?;
+
+        if let Some(file) = worktree_config {
+            if let Some(method) = repo.config.fsync.method_for(Components::CONFIG) {
+                gix_fs::sync(&file, method).or_raise(|| message("Could not sync the new worktree configuration"))?;
+            }
+            gix_fs::close(file).or_raise(|| message("Could not close the new worktree configuration"))?;
+        }
+
         Ok(PrepareCheckout {
             repo,
             prepared,
@@ -442,7 +432,11 @@ where
     bytes.show_throughput(started);
     ensure!(!should_interrupt(), Error::Interrupted);
     index
-        .write(Default::default(), repo.config.shared_repository_permissions)
+        .write(
+            Default::default(),
+            repo.config.shared_repository_permissions,
+            repo.config.fsync.method_for(Components::INDEX),
+        )
         .or_raise(|| message("Could not write the linked worktree index"))?;
     Ok(outcome)
 }
@@ -461,10 +455,10 @@ fn copy_worktree_config(
     source: &Path,
     destination: &Path,
     shared_repository_permissions: gix_fs::SharedPermissions,
-) -> Result<()> {
+) -> Result<Option<std::fs::File>> {
     let mut config = match gix_config::File::from_path_no_includes(source.to_owned(), gix_config::Source::Worktree) {
         Ok(config) => config,
-        Err(err) if err.is_not_found() => return Ok(()),
+        Err(err) if err.is_not_found() => return Ok(None),
         Err(err) => {
             bail!(err.and_raise(message("Could not read the source worktree configuration")));
         }
@@ -484,5 +478,5 @@ fn copy_worktree_config(
         .or_raise(|| message("Could not write the new worktree configuration"))?;
     gix_fs::set_shared_repository_permissions(destination, shared_repository_permissions)
         .or_raise(|| message("Could not write the new worktree configuration"))?;
-    Ok(())
+    Ok(Some(destination_file))
 }

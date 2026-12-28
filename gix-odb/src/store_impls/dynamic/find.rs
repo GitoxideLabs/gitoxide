@@ -59,7 +59,7 @@ impl super::Store {
         pack_id: gix_pack::data::Id,
         use_pack: impl FnOnce(IntraPackLookup<'_>, &Arc<gix_pack::data::File>) -> T,
     ) -> Option<T> {
-        let catalog = self.catalog.load();
+        let catalog = self.state.catalog.load();
         for &slot_id in &catalog.index.slot_indices {
             let slot = &catalog.slots[slot_id];
             // Pin the bundle before checking whether the slot was reused.
@@ -132,10 +132,11 @@ where
         } else if !self.ignore_replacements
             && let Ok(pos) = self
                 .store
+                .state
                 .replacements
                 .binary_search_by(|(map_this, _)| map_this.as_ref().cmp(id))
         {
-            id = self.store.replacements[pos].1.as_ref();
+            id = self.store.state.replacements[pos].1.as_ref();
         }
 
         'outer: loop {
@@ -423,7 +424,7 @@ where
         );
 
         assert!(
-            self.store_ref().replacements.is_empty() || self.ignore_replacements,
+            self.store_ref().state.replacements.is_empty() || self.ignore_replacements,
             "Everything related to packing must not use replacements. These are not used here, but it should be turned off for good measure."
         );
 

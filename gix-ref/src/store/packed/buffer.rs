@@ -21,7 +21,7 @@ impl AsRef<[u8]> for packed::Backing {
 
 /// Initialization
 impl packed::Buffer {
-    fn open_with_backing(mut backing: packed::Backing, path: PathBuf, object_hash: gix_hash::Kind) -> Result<Self> {
+    fn open_with_backing(mut backing: packed::Backing, object_hash: gix_hash::Kind) -> Result<Self> {
         let mut input = backing.as_ref();
         let header = if input.starts_with(b"#") {
             packed::decode::header(&mut input).map_err(|()| {
@@ -40,7 +40,6 @@ impl packed::Buffer {
         Ok(packed::Buffer {
             offset,
             data: backing,
-            path,
             object_hash,
             peeled: header.peeled,
         })
@@ -83,7 +82,7 @@ impl packed::Buffer {
             })
         })()
         .or_raise(|| Message::new("Could not read packed refs").with("path", path.as_path()))?;
-        Self::open_with_backing(backing, path, object_hash)
+        Self::open_with_backing(backing, object_hash)
     }
 
     /// Open a buffer from `bytes`, which is the content of a typical `packed-refs` file, parsing object ids as
@@ -93,7 +92,7 @@ impl packed::Buffer {
     /// If the header doesn't declare them sorted, their order is checked and they are sorted only if needed.
     pub fn from_bytes(bytes: &[u8], object_hash: gix_hash::Kind) -> Result<Self> {
         let backing = packed::Backing::InMemory(bytes.into());
-        Self::open_with_backing(backing, PathBuf::from("<memory>"), object_hash)
+        Self::open_with_backing(backing, object_hash)
     }
 }
 

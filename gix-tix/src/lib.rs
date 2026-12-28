@@ -14532,7 +14532,7 @@ added
             entry.stat.mtime.nsecs = 0;
         }
         index.remove_tree();
-        index.write(Default::default(), repository.refs.shared_repository_permissions)?;
+        index.write(Default::default(), repository.refs.shared_repository_permissions, None)?;
         let mut pool = LineDiffPool::new(root, false, 2);
         let project = repository.monitor(Default::default())?;
         let mut monitor = project.worktree_status(&repository, Default::default())?;

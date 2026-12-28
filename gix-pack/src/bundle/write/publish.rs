@@ -44,7 +44,8 @@ impl Prepared {
         inspect(&crate::Bundle { pack, index })
     }
 
-    /// Exclusively acquire the destination `.keep`, then install the pack and its index.
+    /// Sync the staged files according to the write options, then acquire the destination `.keep`
+    /// exclusively and install the pack and its index.
     ///
     /// An existing marker causes an [`io::ErrorKind::AlreadyExists`] in the error chain and discards
     /// the staged files before either destination file is installed. This also applies to packs
@@ -52,7 +53,8 @@ impl Prepared {
     ///
     /// On success, keep the returned guard alive until refs protect the objects. If installing the
     /// index fails after installing the pack file, the pack can be reused by a subsequent attempt.
-    pub fn publish(self) -> Result<Published> {
+    pub fn publish(mut self) -> Result<Published> {
+        self.files.prepare_for_install()?;
         let keep_path = self.files.data_path.with_extension("keep");
         let keep = acquire_keep_file(&keep_path)
             .or_raise(|| message!("Could not acquire pack keep file at {}", keep_path.display()))?;
@@ -117,7 +119,8 @@ impl WriteOutcome {
 
     pub(super) fn publish_immediately(self) -> Result<Outcome> {
         let (data_path, index_path, keep_path) = match self.files {
-            Some(files) => {
+            Some(mut files) => {
+                files.prepare_for_install()?;
                 let mut keep_path = None;
                 let data_path = files.install(
                     |file, path| {
@@ -148,25 +151,38 @@ pub(super) struct StagedFiles {
     pub data_file: Handle<Writable>,
     pub index_file: Handle<Writable>,
     pub shared_repository_permissions: gix_fs::SharedPermissions,
+    pub pack_sync_method: Option<gix_fs::FsyncMethod>,
+    pub index_sync_method: Option<gix_fs::FsyncMethod>,
 }
 
 impl StagedFiles {
+    fn prepare_for_install(&mut self) -> Result<()> {
+        let permissions = self.shared_repository_permissions;
+        let prepare = |file: &mut Handle<Writable>, sync_method| {
+            file.with_mut(|file| {
+                gix_fs::set_shared_repository_permissions(file.path(), permissions)?;
+                if let Some(method) = sync_method {
+                    gix_fs::sync(file.as_file(), method)?;
+                }
+                Ok(())
+            })
+            .and_then(|res| res)
+        };
+        prepare(&mut self.data_file, self.pack_sync_method)
+            .or_raise(|| message("Could not finalize temporary pack file"))?;
+        prepare(&mut self.index_file, self.index_sync_method)
+            .or_raise(|| message("Could not finalize temporary pack index"))
+    }
+
     fn install(
-        mut self,
+        self,
         persist_pack: impl FnOnce(Handle<Writable>, &Path) -> Result<()>,
         persist_index: impl FnOnce(Handle<Writable>, &Path) -> Result<()>,
     ) -> Result<PathBuf> {
         let index_path = self.data_path.with_extension("idx");
         let permissions = self.shared_repository_permissions;
-        set_staged_permissions(&mut self.index_file, permissions)
-            .or_raise(|| message("Could not set temporary pack index permissions"))?;
-
-        install_file(self.data_file, &self.data_path, permissions, |mut file, path| {
-            set_staged_permissions(&mut file, permissions)
-                .or_raise(|| message("Could not set temporary pack file permissions"))?;
-            persist_pack(file, path)
-        })
-        .or_raise(|| message!("Could not install pack file at {}", self.data_path.display()))?;
+        install_file(self.data_file, &self.data_path, permissions, persist_pack)
+            .or_raise(|| message!("Could not install pack file at {}", self.data_path.display()))?;
 
         install_file(self.index_file, &index_path, permissions, persist_index)
             .inspect_err(|_err| {
@@ -178,12 +194,6 @@ impl StagedFiles {
             .or_raise(|| message!("Could not install pack index at {}", index_path.display()))?;
         Ok(self.data_path)
     }
-}
-
-fn set_staged_permissions(file: &mut Handle<Writable>, permissions: gix_fs::SharedPermissions) -> Result<()> {
-    file.with_mut(|file| gix_fs::set_shared_repository_permissions(file.path(), permissions))
-        .and_then(|res| res)
-        .or_error()
 }
 
 fn install_file(
@@ -216,18 +226,12 @@ fn persist_noclobber(file: Handle<Writable>, path: &Path) -> Result<()> {
 }
 
 fn acquire_keep_file(path: &Path) -> io::Result<Handle<Closed>> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        gix_tempfile::mark_at_with_permissions(
-            path,
-            ContainingDirectory::Exists,
-            AutoRemove::Tempfile,
-            std::fs::Permissions::from_mode(0o600),
-        )
-    }
-    #[cfg(not(unix))]
-    gix_tempfile::mark_at(path, ContainingDirectory::Exists, AutoRemove::Tempfile)
+    gix_tempfile::mark_at_with_optional_permissions(
+        path,
+        ContainingDirectory::Exists,
+        AutoRemove::Tempfile,
+        gix_fs::permissions_from_mode(0o600),
+    )
 }
 
 fn create_keep_file(data_path: &Path) -> Result<Option<PathBuf>> {

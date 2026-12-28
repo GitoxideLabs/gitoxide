@@ -90,10 +90,7 @@ impl Handle<Closed> {
     /// Without signal handlers installed through the `signals` feature, tempfiles will remain once a termination
     /// signal is encountered as destructors won't run. See [the top-level documentation](crate) for more.
     pub fn at(path: impl AsRef<Path>, directory: ContainingDirectory, cleanup: AutoRemove) -> io::Result<Self> {
-        Ok(Handle {
-            id: Handle::<()>::at_path(path.as_ref(), directory, cleanup, Mode::Closed, None)?,
-            _marker: Default::default(),
-        })
+        Self::at_with_optional_permissions(path, directory, cleanup, None)
     }
 
     /// Like [`at`](Self::at()), but with support for filesystem `permissions`.
@@ -103,8 +100,17 @@ impl Handle<Closed> {
         cleanup: AutoRemove,
         permissions: std::fs::Permissions,
     ) -> io::Result<Self> {
+        Self::at_with_optional_permissions(path, directory, cleanup, Some(permissions))
+    }
+
+    pub(super) fn at_with_optional_permissions(
+        path: impl AsRef<Path>,
+        directory: ContainingDirectory,
+        cleanup: AutoRemove,
+        permissions: Option<std::fs::Permissions>,
+    ) -> io::Result<Self> {
         Ok(Handle {
-            id: Handle::<()>::at_path(path.as_ref(), directory, cleanup, Mode::Closed, Some(permissions))?,
+            id: Handle::<()>::at_path(path.as_ref(), directory, cleanup, Mode::Closed, permissions)?,
             _marker: Default::default(),
         })
     }
@@ -131,10 +137,7 @@ impl Handle<Writable> {
     /// Without signal handlers installed through the `signals` feature, tempfiles will remain once a termination
     /// signal is encountered as destructors won't run. See [the top-level documentation](crate) for more.
     pub fn at(path: impl AsRef<Path>, directory: ContainingDirectory, cleanup: AutoRemove) -> io::Result<Self> {
-        Ok(Handle {
-            id: Handle::<()>::at_path(path.as_ref(), directory, cleanup, Mode::Writable, None)?,
-            _marker: Default::default(),
-        })
+        Self::at_with_optional_permissions(path, directory, cleanup, None)
     }
 
     /// Like [`at`](Self::at()), but with support for filesystem `permissions`.
@@ -144,8 +147,17 @@ impl Handle<Writable> {
         cleanup: AutoRemove,
         permissions: std::fs::Permissions,
     ) -> io::Result<Self> {
+        Self::at_with_optional_permissions(path, directory, cleanup, Some(permissions))
+    }
+
+    pub(super) fn at_with_optional_permissions(
+        path: impl AsRef<Path>,
+        directory: ContainingDirectory,
+        cleanup: AutoRemove,
+        permissions: Option<std::fs::Permissions>,
+    ) -> io::Result<Self> {
         Ok(Handle {
-            id: Handle::<()>::at_path(path.as_ref(), directory, cleanup, Mode::Writable, Some(permissions))?,
+            id: Handle::<()>::at_path(path.as_ref(), directory, cleanup, Mode::Writable, permissions)?,
             _marker: Default::default(),
         })
     }
@@ -163,16 +175,7 @@ impl Handle<Writable> {
         directory: ContainingDirectory,
         cleanup: AutoRemove,
     ) -> io::Result<Self> {
-        Ok(Handle {
-            id: Handle::<()>::new_writable_inner(
-                containing_directory.as_ref(),
-                directory,
-                cleanup,
-                Mode::Writable,
-                None,
-            )?,
-            _marker: Default::default(),
-        })
+        Self::new_with_optional_permissions(containing_directory, directory, cleanup, None)
     }
 
     /// Like [`new`](Self::new()), but request `permissions` when creating the file.
@@ -184,13 +187,22 @@ impl Handle<Writable> {
         cleanup: AutoRemove,
         permissions: std::fs::Permissions,
     ) -> io::Result<Self> {
+        Self::new_with_optional_permissions(containing_directory, directory, cleanup, Some(permissions))
+    }
+
+    pub(super) fn new_with_optional_permissions(
+        containing_directory: impl AsRef<Path>,
+        directory: ContainingDirectory,
+        cleanup: AutoRemove,
+        permissions: Option<std::fs::Permissions>,
+    ) -> io::Result<Self> {
         Ok(Handle {
             id: Handle::<()>::new_writable_inner(
                 containing_directory.as_ref(),
                 directory,
                 cleanup,
                 Mode::Writable,
-                Some(permissions),
+                permissions,
             )?,
             _marker: Default::default(),
         })

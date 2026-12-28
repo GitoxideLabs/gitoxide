@@ -507,6 +507,18 @@ impl Conflict {
     }
 }
 
+fn write_index(
+    repo: &gix::Repository,
+    index: &mut gix::index::File,
+    options: gix::index::write::Options,
+) -> Result<()> {
+    index.write(
+        options,
+        repo.refs.shared_repository_permissions,
+        repo.fsync_settings().method_for(gix::config::fsync::Components::INDEX),
+    )
+}
+
 fn materialize_conflict(
     repo: &gix::Repository,
     commit_id: ObjectId,
@@ -529,12 +541,8 @@ fn materialize_conflict(
         .ok_or_raise(|| message("materializing a conflict requires a worktree"))?;
     super::delete::apply_tree_transition(workdir, ours_tree, merged_tree)
         .or_raise(|| message("could not check out the conflicting merge result"))?;
-    if let Err(err) = index
-        .write(
-            gix::index::write::Options::default(),
-            repo.refs.shared_repository_permissions,
-        )
-        .or_raise(|| message("could not write the conflicting index"))
+    if let Err(err) =
+        write_index(repo, &mut index, Default::default()).or_raise(|| message("could not write the conflicting index"))
     {
         return match super::delete::apply_tree_transition(workdir, merged_tree, ours_tree) {
             Ok(()) => Err(err),
@@ -2774,9 +2782,10 @@ impl Prepared {
         if let Err(mut err) = completed {
             if let Some(merged_tree) = materialized_tree {
                 let restored = (|| -> Result<()> {
-                    self.repo.index_from_tree(&merged_tree)?.write(
-                        gix::index::write::Options::default(),
-                        self.repo.refs.shared_repository_permissions,
+                    write_index(
+                        &self.repo,
+                        &mut self.repo.index_from_tree(&merged_tree)?,
+                        Default::default(),
                     )?;
                     super::delete::apply_tree_transition(
                         self.repo
@@ -3104,15 +3113,15 @@ fn reset_index_paths(repo: &gix::Repository, id: ObjectId, paths: &[BString]) ->
     }
     index.sort_entries();
     index.remove_tree();
-    index
-        .write(
-            gix::index::write::Options {
-                extensions: gix::index::write::Extensions::None,
-                ..Default::default()
-            },
-            repo.refs.shared_repository_permissions,
-        )
-        .or_raise(|| message("could not update selected index paths"))
+    write_index(
+        repo,
+        &mut index,
+        gix::index::write::Options {
+            extensions: gix::index::write::Extensions::None,
+            ..Default::default()
+        },
+    )
+    .or_raise(|| message("could not update selected index paths"))
 }
 
 fn validate(
@@ -4310,7 +4319,7 @@ mod tests {
     #[test]
     fn unsigned_conflict_patch_ids_stay_unavailable_until_explicit_resolution() -> gix_testtools::Result {
         let fixture = gix_testtools::scripted_fixture_writable("rebase_conflict.sh")?;
-        let repo = open(fixture.path())?;
+        let repo = crate::test_repository::open_with(fixture.path(), ["core.fsync=index", "core.fsyncMethod=fsync"])?;
         let graph = super::super::loaded_graph(&repo)?;
         let approved_commit_id =
             super::super::enrich::refackiewed(&repo, Some(&graph), repo.head_id()?.detach(), Some(true), |_| {})?
@@ -4363,7 +4372,17 @@ mod tests {
             crate::patch_id::for_commit(conflict.repository(), placeholder_commit_id)?,
             None
         );
-        conflict.into_conflict().persist(CheckoutOptions::default())?;
+        let conflict = conflict.into_conflict();
+        assert_eq!(
+            conflict
+                .prepared
+                .repo
+                .fsync_settings()
+                .method_for(gix::config::fsync::Components::INDEX),
+            Some(gix::config::tree::Core::FSYNC_METHOD.try_into_method("fsync")?),
+            "the repository retained for conflict publication keeps its index write policy"
+        );
+        conflict.persist(CheckoutOptions::default())?;
         assert_eq!(
             crate::patch_id::for_commit(&repo, placeholder_commit_id)?,
             None,

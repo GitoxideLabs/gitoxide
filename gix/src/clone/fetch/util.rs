@@ -3,7 +3,7 @@ use std::io::Write;
 use gix_error::{ResultExt, message};
 use gix_ref::{
     Category, FullNameRef, PartialName,
-    transaction::{LogChange, RefLog},
+    transaction::{PreviousValue, RefEdit},
 };
 
 use crate::{
@@ -11,10 +11,6 @@ use crate::{
     bstr::{BStr, ByteSlice},
 };
 
-enum WriteMode {
-    Overwrite,
-    Append,
-}
 pub fn append_remote_to_local_config_file(
     remote: &mut crate::Remote<'_>,
     remote_name: crate::remote::Name,
@@ -24,7 +20,10 @@ pub fn append_remote_to_local_config_file(
         .save_as_validated(remote_name, &mut config)
         .or_raise(|| message("Failed to store configured remote in memory"))?;
 
-    write_to_local_config(&config, WriteMode::Append)
+    let mut local = remote.repo.config_file_mut(remote.repo.common_dir().join("config"))?;
+    local.append(config.clone())?;
+    local
+        .commit()
         .or_raise(|| message("Failed to write repository configuration to disk"))?;
     Ok(config)
 }
@@ -88,19 +87,21 @@ fn local_config_meta(repo: &Repository) -> gix_config::file::Metadata {
     meta
 }
 
-fn write_to_local_config(config: &gix_config::File, mode: WriteMode) -> std::io::Result<()> {
+fn write_to_local_config(config: &gix_config::File, fsync: crate::config::fsync::Settings) -> std::io::Result<()> {
     assert_eq!(
         config.meta().source,
         gix_config::Source::Local,
-        "made for appending to local configuration file"
+        "made for writing to the local configuration file"
     );
     let mut local_config = std::fs::OpenOptions::new()
-        .create(false)
-        .write(matches!(mode, WriteMode::Overwrite))
-        .append(matches!(mode, WriteMode::Append))
+        .write(true)
         .open(config.meta().path.as_deref().expect("local config with path set"))?;
     local_config.write_all(config.detect_newline_style())?;
-    config.write_to_filter(&mut local_config, |s| s.meta().source == gix_config::Source::Local)
+    config.write_to_filter(&mut local_config, |s| s.meta().source == gix_config::Source::Local)?;
+    if let Some(method) = fsync.method_for(crate::config::fsync::Components::CONFIG) {
+        gix_fs::sync(&local_config, method)?;
+    }
+    gix_fs::close(local_config)
 }
 
 /// Append `config` to `repo`'s in-memory resolved configuration.
@@ -190,38 +191,13 @@ pub(super) fn update_remote_head(
         return Ok(());
     };
     let head_name = gix_ref::FullName::try_from(crate::remote::remote_tracking_ref(remote_name, b"HEAD")).or_error()?;
-    repo.edit_reference(gix_ref::transaction::RefEdit::update_with_log(
-        head_name.clone(),
+    repo.edit_reference(RefEdit::update(
+        head_name,
         gix_ref::FullName::try_from(tracking_branch.clone()).or_error()?,
-        gix_ref::transaction::PreviousValue::Any,
-        LogChange {
-            mode: RefLog::AndReference,
-            force_create_reflog: false,
-            message: reflog_message.to_owned(),
-        },
+        PreviousValue::Any,
+        reflog_message,
     ))
     .or_raise(|| message("Failed to record the remote default branch"))?;
-    if repo
-        .find_reference(head_name.as_ref())?
-        .log_iter()
-        .all()
-        .or_error()?
-        .is_none()
-        && let Some(commit_id) = mapping.remote.as_id()
-    {
-        // shortcut: symref reflogs lose the previous OID on HEAD-name collisions; fix in gix-ref when it supports symbolic logging.
-        repo.edit_reference(gix_ref::transaction::RefEdit::update_with_log(
-            head_name,
-            commit_id.to_owned(),
-            gix_ref::transaction::PreviousValue::Any,
-            LogChange {
-                mode: RefLog::Only,
-                force_create_reflog: false,
-                message: reflog_message.to_owned(),
-            },
-        ))
-        .or_raise(|| message("Failed to record the remote default branch's reflog"))?;
-    }
     Ok(())
 }
 
@@ -236,7 +212,6 @@ pub fn update_head(
     ref_name: Option<&PartialName>,
     revision: Option<&gix_refspec::RefSpec>,
 ) -> Result<()> {
-    use gix_ref::transaction::{PreviousValue, RefEdit};
     let revision_head_id = revision
         .map(|revision| -> Result<gix_hash::ObjectId> {
             let mapping = find_revision(ref_map, revision)?;
@@ -303,58 +278,32 @@ pub fn update_head(
     };
 
     let head: gix_ref::FullName = "HEAD".try_into().expect("valid");
-    let reflog_message = || LogChange {
-        mode: RefLog::AndReference,
-        force_create_reflog: false,
-        message: reflog_message.to_owned(),
-    };
+
     match head_ref {
         Some(referent) => {
             let referent: gix_ref::FullName = gix_ref::FullName::try_from(referent).or_raise(|| {
                 message!("The remote HEAD points to a reference named {referent:?} which is invalid.").validation()
             })?;
-            repo.edit_reference(RefEdit::update_with_log(
-                head.clone(),
-                referent.clone(),
-                PreviousValue::Any,
-                reflog_message(),
-            ))
-            .or_raise(|| message("Failed to update HEAD with values from remote"))?;
+            // Git links HEAD without a message, then records the clone when updating through HEAD.
+            repo.edit_reference(RefEdit::update(head.clone(), referent.clone(), PreviousValue::Any, ""))
+                .or_raise(|| message("Failed to update HEAD with values from remote"))?;
             if !repo.is_bare() {
-                // Git logs the existing peer when linking HEAD, then the update through HEAD.
-                if let Some(mut reference) = repo.try_find_reference(referent.as_ref())? {
-                    let commit_id = reference.follow_to_object()?;
-                    let mut log = reflog_message();
-                    log.mode = RefLog::Only;
-                    repo.edit_reference(RefEdit::update_with_log(
-                        head.clone(),
-                        commit_id.detach(),
-                        PreviousValue::Any,
-                        log,
-                    ))?;
-                }
                 if let Some(head_peeled_id) = head_peeled_id {
-                    let mut edit = RefEdit::update_with_log(
-                        head.clone(),
-                        head_peeled_id.to_owned(),
-                        PreviousValue::Any,
-                        reflog_message(),
-                    );
-                    edit.deref = true;
-                    repo.edit_reference(edit)
+                    let edit = RefEdit::update(head, head_peeled_id.to_owned(), PreviousValue::Any, reflog_message);
+                    repo.edit_reference(edit.with_deref(true))
                         .or_raise(|| message("Failed to update HEAD with values from remote"))?;
                 }
                 setup_branch_config(repo, referent.as_ref(), head_peeled_id, remote_name)?;
             }
         }
         None => {
-            repo.edit_reference(RefEdit::update_with_log(
+            repo.edit_reference(RefEdit::update(
                 head,
                 head_peeled_id
                     .expect("detached heads always point to something")
                     .to_owned(),
                 PreviousValue::Any,
-                reflog_message(),
+                reflog_message,
             ))
             .or_raise(|| message("Failed to update HEAD with values from remote"))?;
         }
@@ -507,13 +456,14 @@ fn setup_branch_config(
         .into_iter(),
     );
     if branch_id.is_none() || !res.mappings.is_empty() {
+        let fsync = repo.config.fsync;
         let mut config = repo.config_snapshot_mut();
         let mut section = config
             .new_section("branch", short_name)
             .expect("section header name is always valid per naming rules, our input branch name is valid");
         section.push("remote", remote_name)?;
         section.push("merge", branch.as_bstr())?;
-        write_to_local_config(&config, WriteMode::Overwrite).or_error()?;
+        write_to_local_config(&config, fsync).or_error()?;
         config.commit().expect("configuration we set is valid");
     }
     Ok(())

@@ -783,50 +783,139 @@ fn symbolic_reference_preserves_target_bytes() -> TestResult {
 }
 
 #[test]
-fn symbolic_reference_writes_reflog_if_previous_value_is_set() -> TestResult {
-    let (_keep, store) = empty_store()?;
-    let referent = "refs/heads/alt-main";
-    assert!(
-        store.try_find_loose(referent)?.is_none(),
-        "the reference does not exist"
+fn new_symbolic_head_logs_the_packed_branch_without_updating_it() -> TestResult {
+    let (_keep, mut store) = store_writable("make_packed_ref_repository.sh")?;
+    let branch = "refs/heads/main";
+    let commit_id = store.find(branch)?.target.try_id().expect("direct branch").to_owned();
+    let git_dir = store.git_dir().join("worktrees/linked");
+    std::fs::create_dir_all(&git_dir)?;
+    store.namespace = Some(gix_ref::namespace::expand("other")?);
+    store.sync_method = Some(gix_fs::FsyncMethod::default());
+    let linked = store.to_linked_worktree(git_dir);
+    assert!(linked.namespace.is_none(), "worktree HEAD is never namespaced");
+    assert_eq!(
+        linked.sync_method, store.sync_method,
+        "reference writes inherit the sync policy"
     );
-    let log = LogChange {
-        mode: RefLog::AndReference,
-        force_create_reflog: false,
-        message: "message".into(),
-    };
-    let new_head_value = Target::Symbolic(referent.try_into().unwrap());
-    let new_oid = hex_to_id("28ce6a8b26aa170e1de65536fe8abe1832bd3242");
-    let edits = store
+    linked
         .transaction()
         .prepare(
-            Some(RefEdit::new(
-                "refs/heads/symbolic".try_into()?,
-                Change::Update {
-                    log,
-                    new: new_head_value,
-                    expected: PreviousValue::ExistingMustMatch(Target::Object(new_oid)),
-                },
-            )),
+            [create_symbolic_at("HEAD", branch)],
             Fail::Immediately,
             Fail::Immediately,
         )?
         .commit(committer().to_ref(&mut TimeBuf::default()))?;
-    assert_eq!(edits.len(), 1, "no split was performed");
-    let head = store.find_loose(&edits[0].name)?;
-    assert_eq!(head, "refs/heads/symbolic");
-    assert_eq!(head.kind(), gix_ref::Kind::Symbolic);
-    assert_eq!(
-        head.target.to_ref().try_name().map(gix_ref::FullNameRef::as_bstr),
-        Some(referent.as_bytes().as_bstr())
-    );
-    assert!(
-        head.log_exists(&store)?,
-        "reflog is written for new symbolic ref with information about the peeled target id, \
-         as special accommodation for the state during clone to allow us to get a peeled id into the log"
-    );
-    assert!(store.try_find_loose(referent)?.is_none(), "referent wasn't created");
 
+    assert_eq!(
+        reflog_lines(&linked, "HEAD")?,
+        [log_line(commit_id.kind().null(), commit_id, "")],
+        "only the private HEAD is initialized, from null to the shared branch tip"
+    );
+    assert!(linked.try_find_loose(branch)?.is_none(), "the branch stays packed");
+    Ok(())
+}
+
+#[test]
+fn symbolic_head_transitions_match_git() -> TestResult {
+    let (dir, store) = store_writable("make_symref_reflog.sh")?;
+    let old = store.find("refs/heads/old")?.target;
+    for (message, target) in [
+        ("switch", Target::Symbolic("refs/heads/alias".try_into()?)),
+        ("detach", old),
+        ("attach", Target::Symbolic("refs/heads/old".try_into()?)),
+        ("advance", Target::Symbolic("refs/heads/peer".try_into()?)),
+        ("same-tip", Target::Symbolic("refs/heads/main".try_into()?)),
+        ("unborn", Target::Symbolic("refs/heads/missing".try_into()?)),
+        ("restore", Target::Symbolic("refs/heads/main".try_into()?)),
+    ] {
+        let edit = RefEdit::update("HEAD".try_into()?, target, PreviousValue::Any, message);
+        store
+            .transaction()
+            .prepare([edit], Fail::Immediately, Fail::Immediately)?
+            .commit(committer().to_ref(&mut TimeBuf::default()))?;
+    }
+    let expected = std::fs::read(dir.path().join("expected-head-log"))?;
+    let expected = expected
+        .lines()
+        .map(|bytes| {
+            let line = gix_ref::file::log::LineRef::from_bytes(bytes)?;
+            Ok(log_line(line.previous_oid(), line.new_oid(), line.message))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(
+        reflog_lines(&store, "HEAD")?,
+        expected,
+        "old and new IDs and messages match Git"
+    );
+    Ok(())
+}
+
+#[test]
+fn symbolic_head_observes_the_old_target_at_prepare_and_the_new_one_at_commit() -> TestResult {
+    let (_keep, store) = store_writable("make_symref_reflog.sh")?;
+    let main = store.find("refs/heads/main")?;
+    let old = store.find("refs/heads/old")?;
+    let main_id = main.target.try_id().expect("direct branch").to_owned();
+    let switch = RefEdit::update("HEAD".try_into()?, old.name.clone(), PreviousValue::Any, "switch");
+    let prepared = store
+        .transaction()
+        .prepare([switch], Fail::Immediately, Fail::Immediately)?;
+
+    // The HEAD lock doesn't prevent independent updates to either branch.
+    store
+        .transaction()
+        .prepare(
+            [
+                RefEdit::update(main.name, old.target, PreviousValue::MustExist, "move"),
+                RefEdit::update(old.name, main.target, PreviousValue::MustExist, "move"),
+            ],
+            Fail::Immediately,
+            Fail::Immediately,
+        )?
+        .commit(committer().to_ref(&mut TimeBuf::default()))?;
+    prepared.commit(committer().to_ref(&mut TimeBuf::default()))?;
+    assert_eq!(
+        reflog_lines(&store, "HEAD")?,
+        [log_line(main_id, main_id, "switch")],
+        "the original main tip and the updated old tip are the same commit"
+    );
+    Ok(())
+}
+
+#[test]
+fn symbolic_reflogs_neither_expand_target_names_nor_substitute_the_expected_value() -> TestResult {
+    let (_keep, store) = empty_store()?;
+    store
+        .transaction()
+        .prepare(
+            [create_at("refs/heads/ORIG_HEAD")],
+            Fail::Immediately,
+            Fail::Immediately,
+        )?
+        .commit(committer().to_ref(&mut TimeBuf::default()))?;
+    assert_eq!(
+        store.find("ORIG_HEAD")?.name.as_bstr(),
+        "refs/heads/ORIG_HEAD",
+        "partial lookup finds the branch"
+    );
+
+    let alias = "refs/heads/alias";
+    let edit = RefEdit::update(
+        alias.try_into()?,
+        Target::Symbolic("ORIG_HEAD".try_into()?),
+        PreviousValue::ExistingMustMatch(Target::Object(ObjectId::empty_tree(crate::fixture_hash_kind()))),
+        "dangling",
+    );
+    for edit in [edit, create_symbolic_at("HEAD", alias)] {
+        let name = edit.name.clone();
+        store
+            .transaction()
+            .prepare([edit], Fail::Immediately, Fail::Immediately)?
+            .commit(None)?;
+        let reference = store.find_loose(&name)?;
+        assert_eq!(reference.kind(), gix_ref::Kind::Symbolic);
+        assert!(!reference.log_exists(&store)?, "neither hop resolves to an object");
+    }
     Ok(())
 }
 
@@ -1039,7 +1128,7 @@ fn symbolic_head_missing_referent_then_update_referent() -> TestResult {
             head.target.to_ref().try_name().map(gix_ref::FullNameRef::as_bstr),
             Some(referent.as_bytes().as_bstr())
         );
-        assert!(!head.log_exists(&store)?, "no reflog is written for symbolic ref");
+        assert!(!head.log_exists(&store)?, "an unborn symbolic ref has no object to log");
         assert!(store.try_find_loose(referent)?.is_none(), "referent wasn't created");
 
         let new_oid = hex_to_id("28ce6a8b26aa170e1de65536fe8abe1832bd3242");
@@ -1277,6 +1366,7 @@ fn packed_refs_creation_with_packed_refs_mode_prune_removes_original_loose_refs(
         store.open_packed_buffer()?.is_none(),
         "there should be no packed refs to start out with"
     );
+    let main_log = reflog_lines(&store, "refs/heads/main")?;
     let odb = crate::file::odb_at(store.git_dir().join("objects"))?;
     let edits = store
         .transaction()
@@ -1293,6 +1383,11 @@ fn packed_refs_creation_with_packed_refs_mode_prune_removes_original_loose_refs(
         )?
         .commit(committer().to_ref(&mut TimeBuf::default()))?;
 
+    assert_eq!(
+        reflog_lines(&store, "refs/heads/main")?,
+        main_log,
+        "pruning an unchanged loose ref does not log an update"
+    );
     assert_eq!(
         edits.len(),
         11,

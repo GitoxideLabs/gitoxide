@@ -79,11 +79,7 @@ impl File {
             shared_repository_permissions,
             resolve_resource,
             &|p, d, c| {
-                if let Some(permissions) = default_permissions() {
-                    gix_tempfile::writable_at_with_permissions(p, d, c, permissions)
-                } else {
-                    gix_tempfile::writable_at(p, d, c)
-                }
+                gix_tempfile::writable_at_with_optional_permissions(p, d, c, gix_fs::permissions_from_mode(0o666))
             },
         )?;
         Ok(File {
@@ -130,13 +126,7 @@ impl Marker {
             boundary_directory,
             shared_repository_permissions,
             &keep_resource,
-            &|p, d, c| {
-                if let Some(permissions) = default_permissions() {
-                    gix_tempfile::mark_at_with_permissions(p, d, c, permissions)
-                } else {
-                    gix_tempfile::mark_at(p, d, c)
-                }
-            },
+            &|p, d, c| gix_tempfile::mark_at_with_optional_permissions(p, d, c, gix_fs::permissions_from_mode(0o666)),
         )?;
         Ok(Marker {
             created_from_file: false,
@@ -248,18 +238,6 @@ pub fn lock_path(resource_path: &Path) -> PathBuf {
     let mut lock_path = resource_path.as_os_str().to_owned();
     lock_path.push(DOT_LOCK_SUFFIX);
     lock_path.into()
-}
-
-fn default_permissions() -> Option<std::fs::Permissions> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        Some(std::fs::Permissions::from_mode(0o666))
-    }
-    #[cfg(not(unix))]
-    {
-        None
-    }
 }
 
 #[cfg(test)]

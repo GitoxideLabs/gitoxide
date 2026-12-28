@@ -12,6 +12,22 @@ mod symlink;
 mod walkdir;
 
 #[test]
+fn permissions_from_mode() {
+    let permissions = gix_fs::permissions_from_mode(0o644);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            permissions.map(|p| p.mode()),
+            Some(0o644),
+            "the mode is not masked until creation"
+        );
+    }
+    #[cfg(not(unix))]
+    assert!(permissions.is_none(), "use platform defaults without Unix modes");
+}
+
+#[test]
 fn default_sharing_policy_does_not_access_the_path() -> TestResult {
     let dir = tempfile::tempdir()?;
     let missing = dir.path().join("missing/file");

@@ -75,7 +75,7 @@ impl Proxy<Cache<crate::store::Handle<Rc<crate::Store>>>> {
 
 impl From<crate::Handle> for Proxy<crate::Handle> {
     fn from(odb: crate::Handle) -> Self {
-        let object_hash = odb.store.object_hash;
+        let object_hash = odb.store.object_hash();
         Proxy::new(odb, object_hash)
     }
 }

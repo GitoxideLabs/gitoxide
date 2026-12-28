@@ -151,6 +151,19 @@ use store::types;
 /// - sync with the state on disk if objects aren't found to catch up with changes if an object seems to be missing.
 ///    - turn off the behaviour above for all handles if objects are expected to be missing due to spare checkouts.
 pub struct Store {
+    state: Arc<StoreState>,
+    /// The initial refresh mode for newly created handles.
+    refresh: store::RefreshMode,
+    /// The compression level to use when writing loose objects.
+    loose_compression: gix_zlib::Compression,
+    /// The initial sharing policy for newly created handles.
+    shared_repository_permissions: gix_fs::SharedPermissions,
+    /// The initial sync method for newly created handles.
+    sync_method: Option<gix_fs::FsyncMethod>,
+}
+
+/// Object storage and synchronization state shared by stores with different handle defaults.
+struct StoreState {
     /// The central write lock without which the catalog can't be changed.
     write: parking_lot::Mutex<()>,
 
@@ -202,10 +215,6 @@ pub struct Store {
     use_multi_pack_index: bool,
     /// The hash kind to use for some operations
     object_hash: gix_hash::Kind,
-    /// The compression level to use when writing loose objects.
-    loose_compression: gix_zlib::Compression,
-    /// The initial sharing policy for newly created handles.
-    shared_repository_permissions: gix_fs::SharedPermissions,
     /// Limits for decoding packed and loose objects.
     decode_limits: gix_pack::data::DecodeLimits,
     #[cfg(feature = "test-support")]

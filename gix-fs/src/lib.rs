@@ -2,7 +2,8 @@
 //!
 //! The stable API covers directory creation and cleanup, permission handling, and file operations:
 //! [`dir::create::Retries`], [`dir::create::all()`], [`dir::remove::empty_upward_until_boundary()`],
-//! [`SharedPermissions`], [`set_shared_repository_permissions()`], [`clear_readonly_attribute()`], [`close()`], and [`sync()`].
+//! [`permissions_from_mode()`], [`SharedPermissions`], [`set_shared_repository_permissions()`],
+//! [`clear_readonly_attribute()`], and [`close()`].
 //!
 //! The parallel `0.x` releases include experimental APIs and may break in minor releases.
 //! The `serde` and `walkdir` features are available in those releases.
@@ -117,7 +118,9 @@ pub use file::{FileOrSymlink, open_options_no_follow, open_read_only_no_follow};
 #[allow(unused_imports)]
 pub(crate) use file::{FileOrSymlink, open_options_no_follow, open_read_only_no_follow};
 
+#[cfg(feature = "unstable")]
 mod sync;
+#[cfg(feature = "unstable")]
 pub use sync::{FsyncMethod, sync};
 
 #[cfg_attr(not(feature = "unstable"), allow(dead_code))]
@@ -177,6 +180,21 @@ pub fn current_dir(precompose_unicode: bool) -> std::io::Result<PathBuf> {
     } else {
         cwd
     })
+}
+
+/// Convert `mode` to Unix permissions, or return `None` on other platforms to allow creation with default permissions.
+/// The process umask applies when creating a file, not during this conversion.
+pub fn permissions_from_mode(mode: u32) -> Option<std::fs::Permissions> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(std::fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+        None
+    }
 }
 
 // Keep permission types interchangeable across both published versions.

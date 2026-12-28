@@ -16,7 +16,7 @@ doctest = true
 
 [features]
 # Workspace switch used by cargo smart-release.
-unstable = []
+unstable = ["dep:gix-trace"]
 
 ## The experimental `Capabilities` type implements `serde::Serialize` and `serde::Deserialize`.
 serde = ["unstable", "dep:serde"]
@@ -36,6 +36,7 @@ allowed-unstable-crates = ["gix_error"]
 [dependencies]
 gix-macros = { version = "^0.2.2", path = "../gix-macros" }
 gix-parallel = { version = "^0.50.2", path = "../gix-parallel" }
+gix-trace = { version = "^0.3.2", path = "../gix-trace", optional = true }
 bstr = "1.12.0"
 gix-path = { version = "^0.14.2", path = "../gix-path" }
 gix-utils = { version = "^0.5.3", path = "../gix-utils" }

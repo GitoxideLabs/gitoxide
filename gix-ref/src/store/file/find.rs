@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::{
-    BStr, BString, FullNameRef, PartialName, PartialNameRef, Reference, file,
+    BStr, BString, FullNameRef, PartialNameRef, Reference, file,
     file::ReferenceExt,
     name::is_pseudo_ref,
     store_impl::{file::loose, packed},
@@ -149,37 +149,21 @@ impl file::Store {
         packed: Option<&packed::Buffer>,
         mut accept: impl FnMut(&Reference) -> bool,
     ) -> Result<Option<Reference>> {
-        let mut buf = BString::default();
-        let mut precomposed_partial_name_storage = packed
-            .filter(|_| self.precompose_unicode)
-            .and_then(|_| {
-                use gix_object::bstr::ByteSlice;
-                let precomposed = partial_name.0.to_str().ok()?;
-                let precomposed = gix_utils::str::precompose_path(Path::new(precomposed).into());
-                match precomposed {
-                    Cow::Owned(precomposed) => {
-                        Some(gix_path::into_bstr(precomposed).map(|name| PartialName(name.into_owned())))
-                    }
-                    Cow::Borrowed(_) => None,
-                }
-            })
-            .transpose()?;
-        let precomposed_partial_name = precomposed_partial_name_storage
+        let precomposed = self.precompose_for_lookup(partial_name.as_bstr(), packed)?;
+        let precomposed = precomposed
             .as_ref()
-            .map(std::convert::AsRef::as_ref);
+            .map(|name| PartialNameRef::new_unchecked(name.as_ref()));
+        let mut buf = BString::default();
+        let mut precomposed_buf = BString::default();
         for consider_pseudo_ref in [true, false] {
             if !consider_pseudo_ref && !is_pseudo_ref(partial_name.as_bstr()) {
                 break;
             }
             'try_directories: for inbetween in &["", "tags", "heads", "remotes"] {
-                match self.find_inner(
-                    inbetween,
-                    partial_name,
-                    precomposed_partial_name,
-                    packed,
-                    &mut buf,
-                    consider_pseudo_ref,
-                ) {
+                let name = partial_name.construct_full_name_ref(inbetween, &mut buf, consider_pseudo_ref);
+                let candidate = precomposed
+                    .map(|n| n.construct_full_name_ref(inbetween, &mut precomposed_buf, consider_pseudo_ref));
+                match self.find_inner(name, candidate, packed) {
                     Ok(Some(r)) if accept(&r) => return Ok(Some(r)),
                     Ok(Some(_)) => continue,
                     Ok(None) => {
@@ -193,46 +177,59 @@ impl file::Store {
             }
         }
         if partial_name.as_bstr() != "HEAD" {
-            if let Some(mut precomposed) = precomposed_partial_name_storage {
-                precomposed = precomposed.join("HEAD".into()).expect("HEAD is valid name");
-                precomposed_partial_name_storage = Some(precomposed);
-            }
-            self.find_inner(
-                "remotes",
-                partial_name
-                    .to_owned()
+            let remote_head = partial_name.to_owned().join("HEAD".into()).expect("HEAD is valid name");
+            let name = remote_head.as_ref().construct_full_name_ref("remotes", &mut buf, true);
+            let candidate = precomposed.map(|n| {
+                n.to_owned()
                     .join("HEAD".into())
                     .expect("HEAD is valid name")
-                    .as_ref(),
-                precomposed_partial_name_storage
                     .as_ref()
-                    .map(std::convert::AsRef::as_ref),
-                None,
-                &mut buf,
-                true, /* consider-pseudo-ref */
-            )
-            .map(|r| r.filter(|r| accept(r)))
+                    .construct_full_name_ref("remotes", &mut precomposed_buf, true)
+            });
+            self.find_inner(name, candidate, None).map(|r| r.filter(|r| accept(r)))
         } else {
             Ok(None)
         }
     }
 
-    /// Resolve and read a candidate. Read failures include [metadata](gix_error::Error::metadata()) `path` (native path),
-    /// the file that failed.
+    /// Look up exactly `name` in loose references and then in `packed`, without expanding partial names.
+    pub(super) fn try_find_full_name(
+        &self,
+        name: &FullNameRef,
+        packed: Option<&packed::Buffer>,
+    ) -> Result<Option<Reference>> {
+        let precomposed = self.precompose_for_lookup(name.as_bstr(), packed)?;
+        self.find_inner(
+            name,
+            precomposed
+                .as_ref()
+                .map(|name| FullNameRef::new_unchecked(name.as_ref())),
+            packed,
+        )
+    }
+
+    fn precompose_for_lookup(&self, name: &BStr, packed: Option<&packed::Buffer>) -> Result<Option<BString>> {
+        use gix_object::bstr::ByteSlice;
+        if self.precompose_unicode
+            && packed.is_some()
+            && let Ok(path) = name.to_str()
+            && let Cow::Owned(path) = gix_utils::str::precompose_path(Path::new(path).into())
+        {
+            Ok(Some(gix_path::into_bstr(path)?.into_owned()))
+        } else {
+            Ok(None)
+        }
+    }
+
     fn find_inner(
         &self,
-        inbetween: &str,
-        partial_name: &PartialNameRef,
-        precomposed_partial_name: Option<&PartialNameRef>,
+        name: &FullNameRef,
+        precomposed: Option<&FullNameRef>,
         packed: Option<&packed::Buffer>,
-        path_buf: &mut BString,
-        consider_pseudo_ref: bool,
     ) -> Result<Option<Reference>> {
-        let full_name = precomposed_partial_name
-            .unwrap_or(partial_name)
-            .construct_full_name_ref(inbetween, path_buf, consider_pseudo_ref);
+        let full_name = precomposed.unwrap_or(name);
         // Canonicalization can turn a Kelvin sign into the ASCII name of a pseudo-ref.
-        let restore_spelling = precomposed_partial_name.is_some()
+        let restore_spelling = precomposed.is_some()
             && !matches!(
                 full_name.category(),
                 Some(
@@ -268,9 +265,7 @@ impl file::Store {
                             res.strip_namespace(namespace);
                         }
                         if restore_spelling {
-                            let original =
-                                partial_name.construct_full_name_ref(inbetween, path_buf, consider_pseudo_ref);
-                            res.name = packed::find::transform_full_name_for_lookup(original)
+                            res.name = packed::find::transform_full_name_for_lookup(name)
                                 .expect("precomposition does not change the reference category")
                                 .to_owned();
                         }
@@ -280,11 +275,7 @@ impl file::Store {
                 Ok(None)
             }
             Some(content) => {
-                let full_name = if restore_spelling {
-                    partial_name.construct_full_name_ref(inbetween, path_buf, consider_pseudo_ref)
-                } else {
-                    full_name
-                };
+                let full_name = if restore_spelling { name } else { full_name };
                 let relative_path = full_name.to_path()?;
                 Ok(Some(
                     loose::Reference::try_from_path(full_name.to_owned(), &content, self.object_hash)

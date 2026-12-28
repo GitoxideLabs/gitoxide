@@ -1,11 +1,9 @@
-use std::path::PathBuf;
-
 use gix_hash::ObjectId;
 use gix_object::bstr::{BStr, BString};
 
 use memmap2::Mmap;
 
-use crate::{FullNameRef, Namespace, file, transaction::RefEdit};
+use crate::{FullNameRef, file, transaction::RefEdit};
 
 #[derive(Debug)]
 enum Backing {
@@ -27,8 +25,6 @@ pub struct Buffer {
     offset: usize,
     /// The peel coverage advertised by the original file.
     peeled: decode::Peeled,
-    /// The path from which we were loaded
-    path: PathBuf,
 }
 
 struct Edit {
@@ -37,15 +33,10 @@ struct Edit {
 }
 
 /// A transaction for editing packed references
-pub(crate) struct Transaction {
+pub(crate) struct Transaction<'s> {
+    store: &'s file::Store,
     buffer: Option<file::packed::SharedBufferSnapshot>,
-    edits: Option<Vec<Edit>>,
-    lock: Option<gix_lock::File>,
-    // It just has to be kept alive, hence no reads
-    closed_lock: Option<gix_lock::Marker>,
-    precompose_unicode: bool,
-    /// The namespace to use when preparing or writing refs
-    namespace: Option<Namespace>,
+    lock: gix_lock::Marker,
 }
 
 /// A reference as parsed from the `packed-refs` file

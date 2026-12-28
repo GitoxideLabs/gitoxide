@@ -237,6 +237,17 @@ pub fn new_with_permissions(
     Handle::<Writable>::new_with_permissions(containing_directory, directory, cleanup, permissions)
 }
 
+/// Like [`new()`] in `containing_directory` with the same `directory` and `cleanup` policies,
+/// but request `permissions` subject to the process umask. Pass `None` for the default permissions.
+pub fn new_with_optional_permissions(
+    containing_directory: impl AsRef<Path>,
+    directory: ContainingDirectory,
+    cleanup: AutoRemove,
+    permissions: Option<std::fs::Permissions>,
+) -> io::Result<Handle<Writable>> {
+    Handle::<Writable>::new_with_optional_permissions(containing_directory, directory, cleanup, permissions)
+}
+
 /// A shortcut to [`Handle::<Writable>::at()`] providing a writable temporary file at the given path.
 pub fn writable_at(
     path: impl AsRef<Path>,
@@ -256,6 +267,17 @@ pub fn writable_at_with_permissions(
     Handle::<Writable>::at_with_permissions(path, directory, cleanup, permissions)
 }
 
+/// Like [`writable_at()`] at `path` with the same `directory` and `cleanup` policies,
+/// but request `permissions` at creation. Pass `None` for the default permissions.
+pub fn writable_at_with_optional_permissions(
+    path: impl AsRef<Path>,
+    directory: ContainingDirectory,
+    cleanup: AutoRemove,
+    permissions: Option<std::fs::Permissions>,
+) -> io::Result<Handle<Writable>> {
+    Handle::<Writable>::at_with_optional_permissions(path, directory, cleanup, permissions)
+}
+
 /// A shortcut to [`Handle::<Closed>::at()`] providing a closed temporary file to mark the presence of something.
 pub fn mark_at(
     path: impl AsRef<Path>,
@@ -273,4 +295,15 @@ pub fn mark_at_with_permissions(
     permissions: std::fs::Permissions,
 ) -> io::Result<Handle<Closed>> {
     Handle::<Closed>::at_with_permissions(path, directory, cleanup, permissions)
+}
+
+/// Like [`mark_at()`] at `path` with the same `directory` and `cleanup` policies,
+/// but request `permissions` at creation. Pass `None` for the default permissions.
+pub fn mark_at_with_optional_permissions(
+    path: impl AsRef<Path>,
+    directory: ContainingDirectory,
+    cleanup: AutoRemove,
+    permissions: Option<std::fs::Permissions>,
+) -> io::Result<Handle<Closed>> {
+    Handle::<Closed>::at_with_optional_permissions(path, directory, cleanup, permissions)
 }

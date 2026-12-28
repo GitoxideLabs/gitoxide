@@ -39,14 +39,26 @@ bitflags::bitflags! {
 
 impl config::tree::core::FsyncMethod {
     /// Parse the `value` of `core.fsyncMethod` as a filesystem synchronization method.
+    /// A lone `best-effort` or `-best-effort` modifier applies to the platform default method.
     pub fn try_into_method(&'static self, value: impl gix_utils::AsBStr) -> Result<gix_fs::FsyncMethod> {
         let value = value.as_bstr();
+        if let Some(best_effort) = best_effort_modifier(value) {
+            return Ok(gix_fs::FsyncMethod::default().with_best_effort(best_effort));
+        }
         Ok(match value.as_bytes() {
-            b"fsync" => gix_fs::FsyncMethod::Fsync,
-            b"writeout-only" => gix_fs::FsyncMethod::WriteoutOnly,
-            b"batch" => gix_fs::FsyncMethod::Batch,
+            b"fsync" => gix_fs::FsyncMethod::Fsync { best_effort: false },
+            b"writeout-only" => gix_fs::FsyncMethod::WriteoutOnly { best_effort: false },
+            b"batch" => gix_fs::FsyncMethod::Batch { best_effort: false },
             _ => bail!(config::key::error_with_value(self, "Unknown fsync method", value)),
         })
+    }
+}
+
+fn best_effort_modifier(value: &BStr) -> Option<bool> {
+    match value.as_bytes() {
+        b"best-effort" => Some(true),
+        b"-best-effort" => Some(false),
+        _ => None,
     }
 }
 
@@ -143,16 +155,52 @@ impl config::tree::core::Fsync {
     }
 }
 
-/// Select a method for syncing configuration files from resolved `config` using sections accepted by `filter`.
-/// In `lenient` mode, ignore invalid values and keep the earlier choices.
+/// The resolved policy for syncing file writes.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Settings {
+    components: Components,
+    method: gix_fs::FsyncMethod,
+}
+
+impl Settings {
+    /// Resolve the policy from `config`, considering only sections accepted by `filter`.
+    /// In `lenient` mode, ignore invalid values and keep the earlier choices.
+    pub fn from_config(
+        config: &gix_config::File,
+        lenient: bool,
+        filter: fn(&gix_config::file::Metadata) -> bool,
+    ) -> Result<Self> {
+        let components = components(config, lenient, filter)?;
+        let method = if components.is_empty() {
+            gix_fs::FsyncMethod::default()
+        } else {
+            method(config, lenient, filter)?
+        };
+        Ok(Self { components, method })
+    }
+
+    /// Return the method if any of `components` are selected by `core.fsync`.
+    pub fn method_for(self, components: Components) -> Option<gix_fs::FsyncMethod> {
+        self.components.intersects(components).then_some(self.method)
+    }
+}
+
+fn components(
+    config: &gix_config::File,
+    lenient: bool,
+    filter: fn(&gix_config::file::Metadata) -> bool,
+) -> Result<Components> {
+    let values = config.strings_implicit_filter(Core::FSYNC, filter);
+    Core::FSYNC.parse_components(values.into_iter().flatten(), lenient)
+}
+
+/// Select a method for syncing a standalone configuration file.
 pub(crate) fn config_file_method(
     config: &gix_config::File,
     lenient: bool,
     filter: fn(&gix_config::file::Metadata) -> bool,
 ) -> Result<Option<gix_fs::FsyncMethod>> {
-    let values = config.strings_implicit_filter(Core::FSYNC, filter);
-    let components = Core::FSYNC.parse_components(values.into_iter().flatten(), lenient)?;
-    if !components.contains(Components::CONFIG) {
+    if !components(config, lenient, filter)?.contains(Components::CONFIG) {
         return Ok(None);
     }
 
@@ -160,29 +208,83 @@ pub(crate) fn config_file_method(
 }
 
 /// Resolve `core.fsyncMethod` from sections of `config` accepted by `filter`, defaulting to the platform method.
-/// In `lenient` mode, skip invalid overrides so the last valid assignment still applies, as in Git.
-pub(crate) fn method(
+/// The last assignment of a method and of a best-effort modifier apply independently.
+/// In `lenient` mode, skip invalid method overrides.
+fn method(
     config: &gix_config::File,
     lenient: bool,
     filter: fn(&gix_config::file::Metadata) -> bool,
 ) -> Result<gix_fs::FsyncMethod> {
     let methods = config.strings_implicit_filter(Core::FSYNC_METHOD, filter);
+    let mut selected = None;
+    let mut best_effort = None;
     for value in methods.into_iter().flatten().rev() {
-        let method = value
-            .ok_or_raise(|| config::key::error(&Core::FSYNC_METHOD, "Expected a value for core.fsyncMethod"))
-            .and_then(|value| Core::FSYNC_METHOD.try_into_method(value));
-        match method {
-            Ok(method) => return Ok(method),
-            Err(_err) if lenient => gix_trace::warn!("Ignoring {_err:#?}"),
-            Err(err) => return Err(err),
+        if let Some(enabled) = value.as_ref().and_then(|value| best_effort_modifier(value.as_bstr())) {
+            best_effort.get_or_insert(enabled);
+        } else if selected.is_none() {
+            let method = value
+                .ok_or_raise(|| config::key::error(&Core::FSYNC_METHOD, "Expected a value for core.fsyncMethod"))
+                .and_then(|value| Core::FSYNC_METHOD.try_into_method(value));
+            match method {
+                Ok(method) => selected = Some(method),
+                Err(_err) if lenient => gix_trace::warn!("Ignoring {_err:#?}"),
+                Err(err) => return Err(err),
+            }
+        }
+        if selected.is_some() && best_effort.is_some() {
+            break;
         }
     }
-    Ok(gix_fs::FsyncMethod::default())
+    Ok(selected
+        .unwrap_or_default()
+        .with_best_effort(best_effort.unwrap_or_default()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Components, Core};
+
+    #[test]
+    fn best_effort_is_an_independent_fsync_method_setting() -> gix_testtools::TestResult {
+        use gix_fs::FsyncMethod;
+        for (input, expected) in [
+            (
+                "[core]
+                    fsyncMethod = batch
+                    fsyncMethod = best-effort",
+                FsyncMethod::Batch { best_effort: true },
+            ),
+            (
+                "[core]
+                    fsyncMethod = best-effort
+                    fsyncMethod = fsync
+                    fsyncMethod = -best-effort
+                    fsyncMethod = writeout-only",
+                FsyncMethod::WriteoutOnly { best_effort: false },
+            ),
+            (
+                "[core]
+                    fsyncMethod = best-effort
+                    fsyncMethod = invalid
+                    fsyncMethod = fsync",
+                FsyncMethod::Fsync { best_effort: true },
+            ),
+            (
+                "[core]
+                    fsyncMethod = -best-effort
+                    fsyncMethod = best-effort",
+                FsyncMethod::default().with_best_effort(true),
+            ),
+        ] {
+            let config = gix_config::File::try_from(input)?;
+            assert_eq!(
+                super::method(&config, false, |_| true)?,
+                expected,
+                "method and modifier resolve independently for {input:?}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn invalid_fsync_method_override() -> gix_testtools::TestResult {
@@ -194,12 +296,20 @@ mod tests {
         )?;
         assert_eq!(
             super::method(&config, true, |_| true)?,
-            gix_fs::FsyncMethod::Batch,
+            gix_fs::FsyncMethod::Batch { best_effort: false },
             "lenient lookup keeps the last valid assignment"
         );
         assert!(
-            super::method(&config, false, |_| true).is_err(),
-            "strict lookup rejects the invalid override"
+            super::Settings::from_config(&config, false, |_| true).is_err(),
+            "strict lookup rejects the invalid override when a component is selected"
+        );
+        let mut config = config;
+        config.set_raw_value(Core::FSYNC, "none")?;
+        let fsync = super::Settings::from_config(&config, false, |_| true)?;
+        assert_eq!(
+            fsync.method_for(Components::all()),
+            None,
+            "an empty selection needs no method"
         );
         Ok(())
     }

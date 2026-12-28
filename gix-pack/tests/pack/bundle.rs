@@ -217,6 +217,8 @@ mod write_to_directory {
                     let options = pack::bundle::write::Options {
                         thread_limit: Some(1),
                         shared_repository_permissions: permissions,
+                        pack_sync_method: Some(gix_fs::FsyncMethod::Fsync { best_effort: false }),
+                        index_sync_method: Some(gix_fs::FsyncMethod::WriteoutOnly { best_effort: false }),
                         ..Default::default()
                     };
                     let input = fs::read(fixture_path(SMALL_PACK))?;
@@ -491,7 +493,11 @@ mod write_to_directory {
             &|| false,
             None::<gix_object::find::Never>,
             gix_hash::Kind::Sha1,
-            Default::default(),
+            pack::bundle::write::Options {
+                pack_sync_method: Some(gix_fs::FsyncMethod::Fsync { best_effort: false }),
+                index_sync_method: Some(gix_fs::FsyncMethod::WriteoutOnly { best_effort: false }),
+                ..Default::default()
+            },
         )
     }
 
@@ -526,6 +532,7 @@ mod write_to_directory {
                             compression: gix_zlib::Compression::BEST_SPEED,
                             shared_repository_permissions: gix_fs::SharedPermissions::Umask,
                             decode_limits: Default::default(),
+                            ..Default::default()
                         },
                     )?;
                     assert_eq!(
@@ -660,6 +667,7 @@ mod write_to_directory {
                 compression: gix_zlib::Compression::BEST_SPEED,
                 shared_repository_permissions: gix_fs::SharedPermissions::Umask,
                 decode_limits: Default::default(),
+                ..Default::default()
             },
         )
         .expect_err("a ref-delta without an in-pack or external base cannot be indexed");
@@ -791,6 +799,7 @@ mod write_to_directory {
                 compression: gix_zlib::Compression::BEST_SPEED,
                 shared_repository_permissions: gix_fs::SharedPermissions::Umask,
                 decode_limits: Default::default(),
+                ..Default::default()
             },
         )?)
     }

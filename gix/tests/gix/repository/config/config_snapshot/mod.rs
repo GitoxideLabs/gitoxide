@@ -678,6 +678,61 @@ fn reload_keeps_opening_overrides_and_discards_runtime_edits() -> TestResult {
 }
 
 #[test]
+fn thread_safe_object_store_retains_configuration_overrides() -> TestResult {
+    use std::time::Duration;
+
+    use gix::{fs::SharedPermissions, odb::store::RefreshMode, zlib::Compression};
+
+    let mut repo = named_repo("make_packed_and_loose.sh")?;
+    let packed_commit_id = repo
+        .head_commit()?
+        .parent_ids()
+        .next()
+        .expect("the head has a packed parent");
+    repo.find_commit(packed_commit_id)?;
+    let original = repo.objects.store();
+    assert!(
+        original.metrics().open_reachable_packs > 0,
+        "the store has a loaded pack"
+    );
+
+    let mut config = repo.config_snapshot_mut();
+    config.set_raw_value(Core::LOOSE_COMPRESSION, "4")?;
+    config.set_raw_value(Core::SHARED_REPOSITORY, "group")?;
+    config.set_raw_value(gitoxide::Objects::REFRESH_AFTER, "42")?;
+    config.commit()?;
+
+    let thread_safe = repo.into_sync();
+    let handle = thread_safe.objects.to_handle();
+    assert_eq!(
+        handle.loose_compression,
+        Compression::new(4).expect("valid compression level"),
+        "new handles use the overridden loose compression"
+    );
+    assert_eq!(
+        handle.shared_repository_permissions,
+        SharedPermissions::Group,
+        "new handles use the overridden sharing policy"
+    );
+    assert_eq!(
+        handle.refresh,
+        RefreshMode::AfterDuration(Duration::from_millis(42)),
+        "new handles use the overridden refresh interval"
+    );
+    assert_eq!(
+        thread_safe.objects.metrics(),
+        original.metrics(),
+        "both stores share the loaded packs and count the same live handles"
+    );
+    assert_eq!(
+        original.to_handle().shared_repository_permissions,
+        SharedPermissions::Umask,
+        "the original store keeps its own defaults"
+    );
+    Ok(())
+}
+
+#[test]
 #[cfg(unix)]
 fn shared_object_permissions_follow_configuration_and_repository_handles() -> crate::Result {
     use std::os::unix::fs::PermissionsExt;

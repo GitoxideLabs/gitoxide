@@ -91,7 +91,7 @@ impl super::Store {
             loose_compression,
         }: IndexCtx,
     ) -> Result<Option<Snapshot>> {
-        let catalog = self.catalog.load_full();
+        let catalog = self.state.catalog.load_full();
         let index = &catalog.index;
         if !index.is_initialized() {
             let snapshot = self.consolidate_with_disk_state(
@@ -123,7 +123,7 @@ impl super::Store {
                     _ if cooldown.is_some_and(|max_age| {
                         Self::last_refresh_is_younger_than(
                             self.now(),
-                            &self.last_successful_disk_state_consolidation.lock(),
+                            &self.state.last_successful_disk_state_consolidation.lock(),
                             max_age,
                         )
                     }) =>
@@ -157,7 +157,7 @@ impl super::Store {
     }
 
     fn collect_snapshot_if_marker_changed(&self, marker: types::SlotIndexMarker) -> Option<Snapshot> {
-        let catalog = self.catalog.load();
+        let catalog = self.state.catalog.load();
         let index = &catalog.index;
         (marker.generation != index.generation || marker.state_id != index.state_id()).then(|| self.collect_snapshot())
     }
@@ -218,7 +218,7 @@ impl super::Store {
                         if let Some(files) = bundle_mut.as_mut() {
                             // these are always expected to be set, unless somebody raced us. We handle this later by retrying.
                             let res = {
-                                let res = files.load_index(self.object_hash);
+                                let res = files.load_index(self.state.object_hash);
                                 slot.files.store(bundle);
                                 index.loaded_indices.fetch_add(1, Ordering::SeqCst);
                                 #[cfg(feature = "test-support")]
@@ -262,7 +262,7 @@ impl super::Store {
                 Ok(true)
             };
             if previous_state_id == index.state_id() {
-                let potentially_new_catalog = self.catalog.load_full();
+                let potentially_new_catalog = self.state.catalog.load_full();
                 if Arc::ptr_eq(&potentially_new_catalog, &catalog) {
                     // No newly usable index remains; report any deferred load failure.
                     return retry;
@@ -306,7 +306,7 @@ impl super::Store {
             if !files.index_is_failed() {
                 continue;
             }
-            let res = files.load_index(self.object_hash);
+            let res = files.load_index(self.state.object_hash);
             slot.files.store(bundle);
             if res.is_ok() {
                 index.loaded_indices.fetch_add(1, Ordering::SeqCst);
@@ -345,27 +345,33 @@ impl super::Store {
         loose_compression: gix_zlib::Compression,
         cooldown: Option<std::time::Duration>,
     ) -> Result<Option<Snapshot>> {
-        let stale_marks = self.num_disk_state_stale_marks.load(Ordering::Acquire);
-        let completed_refreshes = self.num_disk_state_consolidations_completed.load(Ordering::Acquire);
+        let stale_marks = self.state.num_disk_state_stale_marks.load(Ordering::Acquire);
+        let completed_refreshes = self
+            .state
+            .num_disk_state_consolidations_completed
+            .load(Ordering::Acquire);
         #[cfg(feature = "test-support")]
         self.debug(crate::store::init::debug::Point::RefreshCompletionObserved);
-        let previous_catalog = self.catalog.load_full();
+        let previous_catalog = self.state.catalog.load_full();
 
         // IMPORTANT: get a lock after we recorded the previous state.
         #[cfg(feature = "test-support")]
         self.debug(crate::store::init::debug::Point::RefreshLocking);
-        let write = self.write.lock();
+        let write = self.state.write.lock();
         #[cfg(feature = "test-support")]
         self.debug(crate::store::init::debug::Point::RefreshLockAcquired);
-        let objects_directory = &self.path;
+        let objects_directory = self.path();
 
         // Now we know the catalog isn't going to change anymore, even though threads might still load indices in the meantime.
-        let catalog = self.catalog.load_full();
+        let catalog = self.state.catalog.load_full();
         let index = Arc::clone(&catalog.index);
-        let current_completed_refreshes = self.num_disk_state_consolidations_completed.load(Ordering::Acquire);
-        let stale_marks_unchanged = stale_marks == self.num_disk_state_stale_marks.load(Ordering::Acquire);
+        let current_completed_refreshes = self
+            .state
+            .num_disk_state_consolidations_completed
+            .load(Ordering::Acquire);
+        let stale_marks_unchanged = stale_marks == self.state.num_disk_state_stale_marks.load(Ordering::Acquire);
         if completed_refreshes != current_completed_refreshes && stale_marks_unchanged {
-            let last_error = self.last_disk_state_consolidation_error.lock();
+            let last_error = self.state.last_disk_state_consolidation_error.lock();
             if let Some((generation, error)) = last_error.as_ref()
                 && *generation == current_completed_refreshes
             {
@@ -392,17 +398,17 @@ impl super::Store {
         if cooldown.is_some_and(|max_age| {
             Self::last_refresh_is_younger_than(
                 self.now(),
-                &self.last_successful_disk_state_consolidation.lock(),
+                &self.state.last_successful_disk_state_consolidation.lock(),
                 max_age,
             )
         }) {
             return Ok(None);
         }
-        self.num_disk_state_consolidation.fetch_add(1, Ordering::Relaxed);
+        self.state.num_disk_state_consolidation.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "test-support")]
         self.debug(crate::store::init::debug::Point::RefreshScanStarted);
 
-        let alternates = match crate::alternate::resolve(objects_directory.clone(), &self.current_dir) {
+        let alternates = match crate::alternate::resolve(objects_directory.to_owned(), &self.state.current_dir) {
             Ok(alternates) => alternates,
             Err(err) => return self.finish_refresh(current_completed_refreshes, Err(err)),
         };
@@ -424,11 +430,12 @@ impl super::Store {
                     .map(|path| {
                         crate::loose::Store::at_opts(
                             path,
-                            self.object_hash,
+                            self.state.object_hash,
                             crate::loose::Options {
                                 compression: loose_compression,
                                 shared_repository_permissions: self.shared_repository_permissions,
-                                max_decode_workspace_bytes: self.decode_limits.max_decode_workspace_bytes,
+                                sync_method: self.sync_method,
+                                max_decode_workspace_bytes: self.state.decode_limits.max_decode_workspace_bytes,
                             },
                         )
                     })
@@ -441,7 +448,7 @@ impl super::Store {
         let indices_by_size = match Self::collect_indices_sorted_by_size(
             db_paths,
             index.slot_indices.len().into(),
-            self.use_multi_pack_index.then_some(self.object_hash),
+            self.state.use_multi_pack_index.then_some(self.state.object_hash),
         ) {
             Ok(indices) => indices,
             Err(err) => return self.finish_refresh(current_completed_refreshes, Err(err)),
@@ -504,7 +511,7 @@ impl super::Store {
             }
         }
         let num_indices_needed = new_slot_map_indices.len() + index_paths_to_add.len();
-        let slot_limit = self.slot_limit.unwrap_or(usize::MAX);
+        let slot_limit = self.state.slot_limit.unwrap_or(usize::MAX);
         if num_indices_needed > slot_limit {
             return self.finish_refresh(
                 current_completed_refreshes,
@@ -607,7 +614,7 @@ impl super::Store {
             Arc::clone(&index)
         };
         if !Arc::ptr_eq(&new_index, &index) || !Arc::ptr_eq(&slots, &catalog.slots) {
-            self.catalog.store(Arc::new(Catalog {
+            self.state.catalog.store(Arc::new(Catalog {
                 index: Arc::clone(&new_index),
                 slots: Arc::clone(&slots),
             }));
@@ -626,7 +633,7 @@ impl super::Store {
             slot.files.store(files);
         }
 
-        let new_catalog = self.catalog.load_full();
+        let new_catalog = self.state.catalog.load_full();
         let new_index = &new_catalog.index;
         let snapshot = if index.state_id() == new_index.state_id() {
             // there was no change, and nothing was loaded in the meantime, reflect that in the return value to not get into loops.
@@ -639,7 +646,7 @@ impl super::Store {
             Some(self.collect_snapshot())
         };
         if !was_uninitialized {
-            *self.last_successful_disk_state_consolidation.lock() = Some(self.now());
+            *self.state.last_successful_disk_state_consolidation.lock() = Some(self.now());
         }
         self.finish_refresh(current_completed_refreshes, Ok(snapshot))
     }
@@ -648,8 +655,9 @@ impl super::Store {
         let completion = previous_completion + 1;
         match result {
             Ok(value) => {
-                *self.last_disk_state_consolidation_error.lock() = None;
-                self.num_disk_state_consolidations_completed
+                *self.state.last_disk_state_consolidation_error.lock() = None;
+                self.state
+                    .num_disk_state_consolidations_completed
                     .store(completion, Ordering::Release);
                 #[cfg(feature = "test-support")]
                 self.debug(crate::store::init::debug::Point::RefreshScanCompleted {
@@ -659,8 +667,9 @@ impl super::Store {
             }
             Err(err) => {
                 let err = Arc::new(err);
-                *self.last_disk_state_consolidation_error.lock() = Some((completion, Arc::clone(&err)));
-                self.num_disk_state_consolidations_completed
+                *self.state.last_disk_state_consolidation_error.lock() = Some((completion, Arc::clone(&err)));
+                self.state
+                    .num_disk_state_consolidations_completed
                     .store(completion, Ordering::Release);
                 #[cfg(feature = "test-support")]
                 self.debug(crate::store::init::debug::Point::RefreshScanCompleted {
@@ -836,7 +845,7 @@ impl super::Store {
         // We don't observe changes-on-disk in our 'wait-for-load' loop.
         // That loop is meant to help assure the marker (which includes the amount of loaded indices) matches
         // the actual amount of indices we collect.
-        let catalog = self.catalog.load();
+        let catalog = self.state.catalog.load();
         let index = &catalog.index;
         let slots = &catalog.slots;
         #[cfg(feature = "test-support")]

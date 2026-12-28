@@ -4,7 +4,105 @@ use gix_testtools::TestResult;
 use std::io::Write;
 
 #[test]
+fn fsync_policy_follows_repository_config_overrides() -> TestResult {
+    use gix::{config::fsync::Components, fs::FsyncMethod};
+
+    let (mut repo, _tmp) = repo_rw_opts("make_config_repo.sh", gix::open::Options::isolated())?;
+    let thread_safe = gix::ThreadSafeRepository::open_opts(
+        repo.git_dir(),
+        gix::open::Options::isolated().config_overrides(["core.fsync=loose-object,none", "core.fsyncMethod=fsync"]),
+    )?;
+    assert_eq!(
+        thread_safe.objects.to_handle().sync_method,
+        Some(FsyncMethod::Fsync { best_effort: false }),
+        "handles acquired directly from the repository object store inherit its selected method"
+    );
+    let other = repo.clone();
+    #[cfg(feature = "index")]
+    let cached = repo.index()?;
+    let mut config = repo.config_snapshot_mut();
+    config.set_raw_value("core.fsync", "loose-object,reference,pack-metadata,index,none")?;
+    config.set_raw_value("core.fsyncMethod", "fsync")?;
+    let repo = config.commit()?;
+
+    assert_eq!(
+        repo.objects.sync_method,
+        Some(FsyncMethod::Fsync { best_effort: false }),
+        "loose object writes sync"
+    );
+    let sync_repo = repo.clone().into_sync();
+    assert_eq!(
+        sync_repo.objects.to_handle().sync_method,
+        Some(FsyncMethod::Fsync { best_effort: false }),
+        "handles from a converted repository retain its in-memory method"
+    );
+    assert_eq!(
+        sync_repo.to_thread_local().objects.sync_method,
+        repo.objects.sync_method,
+        "the thread-safe round trip retains the active method"
+    );
+    assert_eq!(
+        other.clone().into_sync().objects.to_handle().sync_method,
+        other.objects.sync_method,
+        "the other repository retains its own method when creating handles"
+    );
+    assert_eq!(
+        repo.refs.sync_method,
+        Some(FsyncMethod::Fsync { best_effort: false }),
+        "reference transactions sync"
+    );
+    assert_eq!(
+        repo.fsync_settings().method_for(Components::PACK_METADATA),
+        Some(FsyncMethod::Fsync { best_effort: false }),
+        "pack metadata writers share the same policy"
+    );
+    assert_eq!(
+        repo.fsync_settings().method_for(Components::PACK),
+        None,
+        "pack data is independently selected"
+    );
+    let blob_id = repo.write_blob(b"write this loose object through a synchronized handle")?;
+    repo.reference(
+        "refs/tags/fsync-test",
+        blob_id,
+        gix::refs::transaction::PreviousValue::Any,
+        "test",
+    )?;
+    #[cfg(feature = "index")]
+    {
+        assert!(
+            std::ptr::eq(&*cached, &*repo.index()?),
+            "changing write policy does not invalidate the cached index"
+        );
+        let sync_method = repo.fsync_settings().method_for(Components::INDEX);
+        assert_eq!(
+            sync_method,
+            Some(FsyncMethod::Fsync { best_effort: false }),
+            "the writing handle selects the index sync method"
+        );
+        let mut index = gix::index::File::clone(&cached);
+        index.write(Default::default(), repo.refs.shared_repository_permissions, sync_method)?;
+        assert_eq!(
+            other.fsync_settings().method_for(Components::INDEX),
+            None,
+            "another handle keeps its original index policy"
+        );
+    }
+    assert_eq!(other.refs.sync_method, None, "overrides are local to the handle");
+    repo.reload()?;
+    assert_eq!(repo.refs.sync_method, None, "reloading restores the on-disk selection");
+    assert_eq!(
+        repo.fsync_settings().method_for(Components::PACK),
+        Some(FsyncMethod::default()),
+        "packs are synced by default"
+    );
+    Ok(())
+}
+
+#[test]
 fn repeated_fsync_values_control_config_sync() -> TestResult {
+    use gix::{config::fsync::Components, fs::FsyncMethod};
+
     let options = gix::open::Options::isolated().strict_config(true);
     let (mut repo, _tmp) = repo_rw_opts("make_config_repo.sh", options)?;
     let config_path = repo.git_dir().join("config");
@@ -22,20 +120,19 @@ fn repeated_fsync_values_control_config_sync() -> TestResult {
         let directives = format!(
             "
             [core]
-                fsyncMethod = invalid
+                fsyncMethod = fsync
                 fsync = {first}
                 fsync = {second}
             "
         );
         std::fs::write(&config_path, [original.as_slice(), directives.as_bytes()].concat())?;
         repo.reload()?;
-        let transaction = repo.config_file_mut(&target_path);
-        if syncs_config {
-            let err = transaction.err().expect("syncing config requires a valid fsync method");
-            crate::config::key::assert_config_error(&err, "core.fsyncMethod", Some(b"invalid".as_slice().into()), None);
-        } else {
-            transaction?.commit()?;
-        }
+        assert_eq!(
+            repo.fsync_settings().method_for(Components::CONFIG),
+            syncs_config.then_some(FsyncMethod::Fsync { best_effort: false }),
+            "apply {second:?} after {first:?}"
+        );
+        repo.config_file_mut(&target_path)?.commit()?;
     }
     Ok(())
 }

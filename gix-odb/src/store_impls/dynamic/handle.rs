@@ -316,11 +316,11 @@ pub(crate) enum Mode {
 /// Handle registration
 impl super::Store {
     pub(crate) fn register_handle(&self) -> Mode {
-        self.num_handles.fetch_add(1, Ordering::Relaxed);
+        self.state.num_handles.fetch_add(1, Ordering::Relaxed);
         Mode::DeletedPacksAreInaccessible
     }
     pub(crate) fn remove_handle(&self, _mode: Mode) {
-        self.num_handles.fetch_sub(1, Ordering::Relaxed);
+        self.state.num_handles.fetch_sub(1, Ordering::Relaxed);
     }
     pub(crate) fn upgrade_handle(&self, _mode: Mode) -> Mode {
         Mode::KeepDeletedPacksAvailable
@@ -331,6 +331,12 @@ impl super::Store {
 impl super::Store {
     /// The amount of times a ref-delta base can be followed when multi-indices are involved.
     pub const INITIAL_MAX_RECURSION_DEPTH: usize = 32;
+
+    /// Use `refresh` as the refresh mode for future handles.
+    pub fn with_refresh(mut self, refresh: RefreshMode) -> Self {
+        self.refresh = refresh;
+        self
+    }
 
     /// Create a new cache filled with a handle to this store, if this store is supporting shared ownership.
     ///
@@ -351,10 +357,11 @@ impl super::Store {
         let token = self.register_handle();
         super::Handle {
             store: self.clone(),
-            refresh: RefreshMode::default(),
+            refresh: self.refresh,
             ignore_replacements: false,
             loose_compression: self.loose_compression,
             shared_repository_permissions: self.shared_repository_permissions,
+            sync_method: self.sync_method,
             token: Some(token),
             inflate: RefCell::new(Default::default()),
             snapshot: RefCell::new(self.collect_snapshot()),
@@ -371,10 +378,11 @@ impl super::Store {
         let token = self.register_handle();
         super::Handle {
             store: self.clone(),
-            refresh: Default::default(),
+            refresh: self.refresh,
             ignore_replacements: false,
             loose_compression: self.loose_compression,
             shared_repository_permissions: self.shared_repository_permissions,
+            sync_method: self.sync_method,
             token: Some(token),
             inflate: RefCell::new(Default::default()),
             snapshot: RefCell::new(self.collect_snapshot()),
@@ -462,13 +470,13 @@ impl TryFrom<&super::Store> for super::Store {
     type Error = std::io::Error;
 
     fn try_from(s: &super::Store) -> std::io::Result<Self> {
-        let catalog = s.catalog.load();
+        let catalog = s.state.catalog.load();
         super::Store::at_opts(
             s.path().into(),
-            s.object_hash,
+            s.state.object_hash,
             &mut s.replacements(),
             crate::store::init::Options {
-                slots: match s.slot_limit {
+                slots: match s.state.slot_limit {
                     Some(limit) => {
                         crate::store::init::Slots::Limit(limit.try_into().expect("explicit slot limits fit in u16"))
                     }
@@ -477,14 +485,38 @@ impl TryFrom<&super::Store> for super::Store {
                     },
                 },
                 use_multi_pack_index: false,
-                current_dir: s.current_dir.clone().into(),
+                current_dir: s.state.current_dir.clone().into(),
                 loose_compression: s.loose_compression,
                 shared_repository_permissions: s.shared_repository_permissions,
-                decode_limits: s.decode_limits,
+                sync_method: s.sync_method,
+                decode_limits: s.state.decode_limits,
                 #[cfg(feature = "test-support")]
-                debug: s.debug.clone(),
+                debug: s.state.debug.clone(),
             },
         )
+        .map(|store| store.with_refresh(s.refresh))
+    }
+}
+
+impl super::Handle<OwnShared<super::Store>> {
+    /// Share the loaded packs and indices while using this handle's refresh mode, loose compression,
+    /// sharing permissions and sync method as the defaults for new handles.
+    pub fn store_with_handle_defaults(&self) -> OwnShared<super::Store> {
+        let store = &self.store;
+        if self.refresh == store.refresh
+            && self.loose_compression == store.loose_compression
+            && self.shared_repository_permissions == store.shared_repository_permissions
+            && self.sync_method == store.sync_method
+        {
+            return store.clone();
+        }
+        OwnShared::new(super::Store {
+            state: Arc::clone(&store.state),
+            refresh: self.refresh,
+            loose_compression: self.loose_compression,
+            shared_repository_permissions: self.shared_repository_permissions,
+            sync_method: self.sync_method,
+        })
     }
 }
 
@@ -498,6 +530,7 @@ impl super::Handle<Rc<super::Store>> {
             ignore_replacements,
             loose_compression,
             shared_repository_permissions,
+            sync_method,
             token,
             snapshot: _,
             retained_indices: _,
@@ -511,6 +544,7 @@ impl super::Handle<Rc<super::Store>> {
         cache.max_recursion_depth = *max_recursion_depth;
         cache.loose_compression = *loose_compression;
         cache.shared_repository_permissions = *shared_repository_permissions;
+        cache.sync_method = *sync_method;
         if matches!(token.as_ref(), Some(Mode::KeepDeletedPacksAvailable)) {
             cache.prevent_pack_unload();
         }
@@ -536,6 +570,7 @@ where
             ignore_replacements: self.ignore_replacements,
             loose_compression: self.loose_compression,
             shared_repository_permissions: self.shared_repository_permissions,
+            sync_method: self.sync_method,
             token: {
                 let token = self.store.register_handle();
                 match self.token.as_ref().expect("token is always set here ") {

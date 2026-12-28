@@ -1,16 +1,19 @@
 use std::{fs::File, io};
 
-#[cfg(reexport_stable_types)]
-pub use smart_release_stable::FsyncMethod;
-
 /// Strategy for writing a file's buffered data to storage.
-#[cfg(not(reexport_stable_types))]
+#[gix_macros::unstable(since = "2026-12-28")]
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum FsyncMethod {
     /// Write data and metadata and flush the storage cache where supported.
-    Fsync,
+    Fsync {
+        /// Trace synchronization failures and let the write continue.
+        best_effort: bool,
+    },
     /// Try writing cached data without a hardware cache flush, falling back to [`Self::Fsync`] on failure.
-    WriteoutOnly,
+    WriteoutOnly {
+        /// Trace synchronization failures and let the write continue.
+        best_effort: bool,
+    },
     /// Share one hardware cache flush across a batch of loose objects.
     ///
     /// Git requests [`Self::WriteoutOnly`] for each loose object in the batch, then fully syncs
@@ -19,31 +22,59 @@ pub enum FsyncMethod {
     ///
     /// [`sync()`] operates on one file at a time and never batches calls. It treats
     /// this mode as [`Self::Fsync`], just as Git does outside a loose-object batch.
-    Batch,
+    Batch {
+        /// Trace synchronization failures and let the write continue.
+        best_effort: bool,
+    },
 }
 
-#[cfg(not(reexport_stable_types))]
 impl Default for FsyncMethod {
     /// Match Git's defaults, using writeout on Apple platforms and batch on Windows.
     fn default() -> Self {
         if cfg!(target_vendor = "apple") {
-            Self::WriteoutOnly
+            Self::WriteoutOnly { best_effort: false }
         } else if cfg!(windows) {
-            Self::Batch
+            Self::Batch { best_effort: false }
         } else {
-            Self::Fsync
+            Self::Fsync { best_effort: false }
+        }
+    }
+}
+
+impl FsyncMethod {
+    /// Set whether to trace and ignore synchronization failures using `best_effort`.
+    pub fn with_best_effort(self, best_effort: bool) -> Self {
+        match self {
+            Self::Fsync { .. } => Self::Fsync { best_effort },
+            Self::WriteoutOnly { .. } => Self::WriteoutOnly { best_effort },
+            Self::Batch { .. } => Self::Batch { best_effort },
         }
     }
 }
 
 /// Synchronize `file` using `method`.
 /// Like Git, [`FsyncMethod::WriteoutOnly`] falls back to a full sync if writeout is unavailable or fails
-/// for any reason. In that case, only the result of the full sync is returned.
+/// for any reason. When the selected method enables `best_effort`, trace any final sync error and return success.
+#[gix_macros::unstable(since = "2026-12-28")]
 pub fn sync(file: &File, method: FsyncMethod) -> io::Result<()> {
-    match method {
+    let result = match method {
         #[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
-        FsyncMethod::WriteoutOnly => writeout_or_sync(writeout(file), || file.sync_all()),
+        FsyncMethod::WriteoutOnly { .. } => writeout_or_sync(writeout(file), || file.sync_all()),
         _ => file.sync_all(),
+    };
+    match result {
+        Err(_err)
+            if matches!(
+                method,
+                FsyncMethod::Fsync { best_effort: true }
+                    | FsyncMethod::WriteoutOnly { best_effort: true }
+                    | FsyncMethod::Batch { best_effort: true }
+            ) =>
+        {
+            gix_trace::warn!("File synchronization using {method:?} failed with {_err}");
+            Ok(())
+        }
+        result => result,
     }
 }
 
