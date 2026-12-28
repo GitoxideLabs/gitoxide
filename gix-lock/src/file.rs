@@ -9,6 +9,7 @@ impl File {
     }
     /// Close the lock file to prevent further writes and to save system resources.
     /// A call to [`Marker::commit()`] is allowed on the [`Marker`] to write changes back to the resource.
+    /// If closing the file fails, discard the lock file and return the I/O error.
     pub fn close(self) -> std::io::Result<Marker> {
         Ok(Marker {
             inner: self.inner.close()?,

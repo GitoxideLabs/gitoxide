@@ -85,6 +85,25 @@ mod commit {
         );
         Ok(())
     }
+
+    #[test]
+    fn commit_closed_retains_a_marker_on_rename_failure() -> gix_testtools::TestResult {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir()?;
+        let resource = dir.path().join("resource-existing.ext");
+        std::fs::create_dir(&resource)?;
+        let mut file =
+            gix_lock::File::acquire_to_update_resource(&resource, Fail::Immediately, None, Default::default())?;
+        file.write_all(b"hello")?;
+        let err = file.commit_closed().expect_err("a file cannot replace a directory");
+        let mark = err.instance.expect("the failed rename returns a closed lock for retry");
+
+        std::fs::remove_dir(&resource)?;
+        assert_eq!(mark.commit()?, resource, "retry returns the resource path");
+        assert_eq!(std::fs::read(resource)?, b"hello", "retry publishes the written data");
+        Ok(())
+    }
 }
 
 mod acquire {
@@ -121,7 +140,7 @@ mod acquire {
             );
         }
         file.with_mut(|out| out.write_all(b"hello world"))?;
-        assert_eq!(file.commit()?.0, resource, "returned and computed resource path match");
+        assert_eq!(file.commit_closed()?, resource, "commit returns the resource path");
         assert_eq!(
             std::fs::read(resource)?,
             &b"hello world"[..],
@@ -218,7 +237,7 @@ mod acquire {
         )?;
         assert_eq!(file.resource_path(), target);
         file.write_all(b"new state")?;
-        file.commit()?;
+        file.commit_closed()?;
 
         assert!(resource.symlink_metadata()?.file_type().is_symlink());
         assert!(intermediate.symlink_metadata()?.file_type().is_symlink());
@@ -245,7 +264,7 @@ mod acquire {
             0o640,
             "the sharing policy replaces the mode left by the umask"
         );
-        file.commit()?;
+        file.commit_closed()?;
         assert_eq!(
             resource.metadata()?.permissions().mode() & 0o777,
             0o640,
@@ -265,8 +284,9 @@ mod acquire {
 
         let file = gix_lock::File::acquire_to_update_resource(&resource, fail_immediately(), None, Default::default())?;
         assert_eq!(file.resource_path(), resource);
-        let err = file.commit().expect_err("a file cannot replace a directory");
-        assert_eq!(err.instance.resource_path(), resource);
+        let err = file.commit_closed().expect_err("a file cannot replace a directory");
+        let mark = err.instance.expect("the failed rename returns a closed lock");
+        assert_eq!(mark.resource_path(), resource, "the marker retains the resource path");
         Ok(())
     }
 

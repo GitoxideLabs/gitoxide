@@ -31,7 +31,7 @@
 //!     Default::default(),
 //! )?;
 //! lock.write_all(b"new = value\n")?;
-//! let (resource_path, _) = lock.commit()?;
+//! let resource_path = lock.commit_closed()?;
 //!
 //! assert_eq!(resource_path, resource);
 //! assert_eq!(std::fs::read_to_string(&resource)?, "new = value\n");
@@ -58,7 +58,7 @@ pub mod commit;
 
 /// Locks a resource to eventually be overwritten with the content of this file.
 ///
-/// Dropping the file without [committing][File::commit] will delete it, leaving the underlying resource unchanged.
+/// Dropping the file without [committing][File::commit_closed] will delete it, leaving the underlying resource unchanged.
 #[must_use = "A File that is immediately dropped doesn't allow resource updates"]
 #[derive(Debug)]
 pub struct File {
@@ -69,8 +69,7 @@ pub struct File {
 
 /// Locks a resource to allow related resources to be updated using [files][File].
 ///
-/// As opposed to the [File] type this one won't keep the tempfile open for writing and thus consumes no
-/// system resources, nor can it be persisted.
+/// The lock file is closed. Only a marker created by [`File::close()`] can be committed.
 #[must_use = "A Marker that is immediately dropped doesn't lock a resource meaningfully"]
 #[derive(Debug)]
 pub struct Marker {
