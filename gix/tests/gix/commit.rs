@@ -177,6 +177,52 @@ mod signature {
     }
 
     #[test]
+    fn a_relative_ssh_revocation_file_revokes_the_signing_key() -> TestResult {
+        if !signature::program_available("ssh-keygen") {
+            return Ok(());
+        }
+        let (_key_home, key) = signature::ssh_private_key()?;
+        let fixture = gix_testtools::scripted_fixture_writable("make_basic_repo.sh")?;
+        // Git resolves a relative `gpg.ssh.revocationFile` against the worktree it moved into, so keep
+        // the key revocation list there and name it relatively, as the test process runs elsewhere.
+        let revocation_file = fixture.path().join("krl");
+        let output = std::process::Command::new("ssh-keygen")
+            .arg("-k")
+            .arg("-f")
+            .arg(signature::path_for_command(&revocation_file))
+            .arg(signature::path_for_command(key.with_extension("pub")))
+            .output()?;
+        assert!(
+            output.status.success(),
+            "`ssh-keygen` revokes the signing key: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let options = gix::open::Options::isolated().config_overrides([
+            User::NAME.validated_assignment_fmt(&"Gitoxide Signing Fixture")?,
+            User::EMAIL.validated_assignment_fmt(&signature::IDENTITY)?,
+            Gpg::FORMAT.validated_assignment_fmt(&"ssh")?,
+            User::SIGNING_KEY.validated_assignment_fmt(&key.display())?,
+            gpg::Ssh::ALLOWED_SIGNERS_FILE
+                .validated_assignment_fmt(&signature::fixture("ssh-allowed-signers").display())?,
+            gpg::Ssh::REVOCATION_FILE.validated_assignment_fmt(&"krl")?,
+        ]);
+        let repo = gix::open_opts(fixture.path(), options)?.with_object_memory();
+        let signing_options = repo.commit_signing_options()?;
+        let signed = repo.head_commit()?.decode()?.sign(signing_options)?;
+        let commit_id = repo.write_object(&signed)?;
+        let outcome = repo
+            .find_commit(commit_id)?
+            .verify_signature()?
+            .expect("the written commit has a signature");
+        assert!(
+            !outcome.is_valid(),
+            "a revoked signing key is rejected even though the revocation list is named relative to the worktree"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn sign_write_and_verify_an_ssh_commit() -> TestResult {
         let (_key_home, key) = signature::ssh_private_key()?;
         let options = gix::open::Options::isolated().config_overrides([
