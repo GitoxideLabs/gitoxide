@@ -17,6 +17,7 @@ impl FileTransaction {
         trust: gix_sec::Trust,
         lock_mode: gix_lock::acquire::Fail,
         shared_repository_permissions: gix_fs::SharedPermissions,
+        sync_method: Option<gix_fs::FsyncMethod>,
     ) -> Result<Self> {
         let mut lock = gix_lock::File::acquire(
             &path,
@@ -52,17 +53,28 @@ impl FileTransaction {
                 bail!(err.and_raise(message!("Could not read the configuration file at {path:?}")));
             }
         };
-        Ok(FileTransaction { lock, config })
+        Ok(FileTransaction {
+            lock,
+            config,
+            sync_method,
+        })
     }
 
     /// Write this physical file atomically without changing any repository instance.
+    /// Sync the lock file using `core.fsyncMethod` when `core.fsync` selects `config`.
+    /// A sync or close error leaves the original file in place.
     pub fn commit(mut self) -> Result<()> {
         let path = self.lock.resource_path();
         self.config
             .write_to(&mut self.lock)
             .or_raise(|| message!("Could not write the configuration file at {path:?}"))?;
+        if let Some(method) = self.sync_method {
+            self.lock.with_mut(|file| gix_fs::sync(file, method)).or_raise(|| {
+                message!("Could not sync the configuration file at {path:?}").with("path", path.as_path())
+            })?;
+        }
         self.lock
-            .commit()
+            .commit_closed()
             .or_raise(|| message("Could not commit the configuration file lock"))?;
         Ok(())
     }

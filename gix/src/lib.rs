@@ -529,12 +529,14 @@ pub fn config_mut(source: config::Source, options: &open::Options) -> Result<con
     let filter = options.filter_config_section.unwrap_or(config::section::is_trusted);
     let lock_mode = config::cache::access::config_lock_timeout(&resolved, options.lenient_config, filter)?;
     let shared_repository_permissions = config::file_mut::shared_repository_permissions(&resolved, filter)?;
+    let sync_method = config::fsync::config_file_method(&resolved, options.lenient_config, filter)?;
     config::FileTransaction::open(
         path,
         source,
         gix_sec::Trust::Full,
         lock_mode,
         shared_repository_permissions,
+        sync_method,
     )
 }
 

@@ -4,6 +4,43 @@ use gix_testtools::TestResult;
 use std::io::Write;
 
 #[test]
+fn repeated_fsync_values_control_config_sync() -> TestResult {
+    let options = gix::open::Options::isolated().strict_config(true);
+    let (mut repo, _tmp) = repo_rw_opts("make_config_repo.sh", options)?;
+    let config_path = repo.git_dir().join("config");
+    let target_path = repo.git_dir().join("secondary.config");
+    let original = std::fs::read(&config_path)?;
+    for (first, second, syncs_config) in [
+        ("", "", false),
+        ("config", "pack,index", false),
+        ("config", "+pack,index", true),
+        ("index", "pack,config", true),
+        ("config", "+-config,pack", false),
+        ("config", "none", false),
+        ("config", "", false),
+    ] {
+        let directives = format!(
+            "
+            [core]
+                fsyncMethod = invalid
+                fsync = {first}
+                fsync = {second}
+            "
+        );
+        std::fs::write(&config_path, [original.as_slice(), directives.as_bytes()].concat())?;
+        repo.reload()?;
+        let transaction = repo.config_file_mut(&target_path);
+        if syncs_config {
+            let err = transaction.err().expect("syncing config requires a valid fsync method");
+            crate::config::key::assert_config_error(&err, "core.fsyncMethod", Some(b"invalid".as_slice().into()), None);
+        } else {
+            transaction?.commit()?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn locks_and_edits_one_physical_file_until_explicit_reload() -> TestResult {
     let (mut repo, _tmp) = repo_rw_opts("make_config_repo.sh", options_with_includes())?;
     let git_config_path = repo.git_dir().join("config");

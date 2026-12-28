@@ -282,7 +282,7 @@ impl Original {
         lock.write_all(&self.contents).or_error()?;
         lock.with_mut(|file| file.set_permissions(self.permissions))
             .or_error()?;
-        lock.close().or_error()?.commit().or_error()?;
+        lock.commit_closed().or_error()?;
         Ok(())
     }
 }

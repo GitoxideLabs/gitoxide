@@ -5,6 +5,7 @@ use crate::{Repository, repository::identity};
 
 pub(crate) mod cache;
 pub mod file_mut;
+pub mod fsync;
 
 mod snapshot;
 #[cfg(feature = "credentials")]
@@ -21,9 +22,11 @@ pub use tree::root::Tree;
 /// Create one with [`crate::config_mut()`] or [`Repository::config_file_mut()`].
 /// Includes are not expanded. Dropping this value releases the lock and discards all changes;
 /// [`commit()`](Self::commit()) writes them atomically. Existing repository instances are not updated.
+/// The resolved `core.fsync` and `core.fsyncMethod` settings at open time control file synchronization.
 pub struct FileTransaction {
     pub(crate) lock: gix_lock::File,
     pub(crate) config: gix_config::File,
+    pub(crate) sync_method: Option<gix_fs::FsyncMethod>,
 }
 
 /// A platform to access configuration values as read from disk.

@@ -84,7 +84,7 @@ impl File {
         let (version, digest) = self
             .write_to(&mut lock, options)
             .or_raise(|| message("Could not write index"))?;
-        lock.commit()
+        lock.commit_closed()
             .or_raise(|| message("Could not commit lock for index file"))?;
         self.state.version = version;
         self.checksum = (!digest.is_null()).then_some(digest);

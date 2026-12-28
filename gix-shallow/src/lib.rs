@@ -157,7 +157,8 @@ pub mod write {
                 .or_raise(|| message("Failed to write object id to shallow file"))?;
             file.flush()
                 .or_raise(|| message("Failed to write object id to shallow file"))?;
-            file.commit().or_raise(|| message("Could not commit shallow file"))?;
+            file.commit_closed()
+                .or_raise(|| message("Could not commit shallow file"))?;
             Ok(())
         }
     }

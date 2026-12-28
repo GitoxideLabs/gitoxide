@@ -226,7 +226,7 @@ impl Repository {
             clean.remove_items(&workdir, &outcome, |_| Ok(()))?;
         }
         if updated_worktree {
-            lock.commit()
+            lock.commit_closed()
                 .or_raise(|| message("Could not commit the index after discard"))?;
         }
         Ok(())

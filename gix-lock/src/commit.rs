@@ -8,13 +8,13 @@ mod error {
         fmt::{Debug, Display},
     };
 
-    /// The error returned by various [`commit(…)`][super::Marker::commit()] methods
+    /// The error returned when committing a lock file or marker.
     #[derive(Debug)]
     #[non_exhaustive]
     pub struct Error<T: Debug> {
         /// The io error that prevented the attempt to succeed
         pub error: std::io::Error,
-        /// The marker or file which was used in the attempt to persist it
+        /// The file or marker retained on error, if any.
         pub instance: T,
     }
 
@@ -61,6 +61,11 @@ impl Marker {
 impl File {
     /// Commit the changes written to this lock file and overwrite the original file atomically, returning the resource path
     /// and an open file handle on success.
+    ///
+    /// Filesystems that require a closed file for renaming can reject this operation. Dropping the returned handle
+    /// discards close errors, including delayed write failures that can surface after the original has been replaced.
+    /// Prefer [`Self::commit_closed()`] when the caller has finished writing or explicitly close the returned
+    /// [`std::fs::File`] yourself.
     pub fn commit(mut self) -> Result<(PathBuf, Option<std::fs::File>), Error<Self>> {
         let resource_path = self.resource_path();
         match self.inner.persist(&resource_path) {
@@ -73,5 +78,18 @@ impl File {
                 },
             }),
         }
+    }
+
+    /// Close this lock file and atomically replace the resource, returning its path on success.
+    /// If closing fails, discard the lock file. If renaming fails, return the closed lock in [`Error::instance`]
+    /// so the caller can retry the rename.
+    pub fn commit_closed(self) -> Result<PathBuf, Error<Option<Marker>>> {
+        self.close()
+            .map_err(|error| Error { error, instance: None })?
+            .commit()
+            .map_err(|err| Error {
+                error: err.error,
+                instance: Some(err.instance),
+            })
     }
 }

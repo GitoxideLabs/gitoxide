@@ -9,6 +9,79 @@ mod keys {
     use gix_testtools::TestResult;
 
     #[test]
+    fn fsync_components() -> TestResult {
+        use gix::config::{fsync::Components, tree::Core};
+
+        for (value, expected) in [
+            ("", Components::default()),
+            ("none", Components::empty()),
+            ("objects,none", Components::OBJECTS),
+            ("derived-metadata,none", Components::DERIVED_METADATA),
+            ("committed,none", Components::COMMITTED),
+            ("added,none", Components::ADDED),
+            ("config,none", Components::CONFIG),
+            ("co,none", Components::COMMIT_GRAPH | Components::COMMITTED),
+            ("+config", Components::default() | Components::CONFIG),
+            ("all", Components::all()),
+            ("pa,none", Components::PACK | Components::PACK_METADATA),
+        ] {
+            assert_eq!(Core::FSYNC.try_into_components(value)?, expected, "resolve {value:?}");
+        }
+
+        let platform = Components::default();
+        assert!(platform.contains(Components::PACK), "packfiles are synced by default");
+        assert_eq!(
+            platform.contains(Components::LOOSE_OBJECT),
+            cfg!(windows),
+            "Windows also syncs loose objects by default"
+        );
+        assert!(!platform.contains(Components::CONFIG), "config sync is opt-in");
+
+        let components = Core::FSYNC.try_into_components(" , -pack, config, ")?;
+        assert!(
+            !components.intersects(Components::PACK | Components::PACK_METADATA),
+            "Git's prefix matching removes packfiles and pack metadata"
+        );
+        assert!(
+            components.contains(Components::CONFIG),
+            "add config to the remaining defaults"
+        );
+        assert!(
+            Core::FSYNC
+                .try_into_components("-pack,pack")?
+                .contains(Components::PACK),
+            "explicit additions apply after removals from the defaults"
+        );
+        assert!(
+            Core::FSYNC.try_into_components("conf").is_err(),
+            "the config extension cannot be abbreviated"
+        );
+        let err = Core::FSYNC
+            .try_into_components("config,unknown")
+            .expect_err("strict validation reports unknown components");
+        crate::config::key::assert_config_error(&err, "core.fsync", Some(b"config,unknown".as_slice().into()), None);
+        Ok(())
+    }
+
+    #[test]
+    fn fsync_method() -> TestResult {
+        use gix::{config::tree::Core, fs::FsyncMethod};
+
+        for (value, expected) in [
+            ("fsync", FsyncMethod::Fsync),
+            ("writeout-only", FsyncMethod::WriteoutOnly),
+            ("batch", FsyncMethod::Batch),
+        ] {
+            assert_eq!(Core::FSYNC_METHOD.try_into_method(value)?, expected, "parse {value:?}");
+        }
+        let err = Core::FSYNC_METHOD
+            .try_into_method("unknown")
+            .expect_err("only Git's method names are valid");
+        crate::config::key::assert_config_error(&err, "core.fsyncMethod", Some(b"unknown".as_slice().into()), None);
+        Ok(())
+    }
+
+    #[test]
     fn string() -> TestResult {
         assert_eq!(gix::config::tree::Http::USER_AGENT.try_into_string("agent")?, "agent");
         assert!(gix::config::tree::Http::USER_AGENT.validate("agent".into()).is_ok());

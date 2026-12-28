@@ -46,7 +46,7 @@ impl Handle<()> {
             }
             let parent_dir = path.parent().expect("parent directory is present");
             let parent_dir = directory.resolve(parent_dir)?;
-            ForksafeTempfile::new(builder.rand_bytes(0).tempfile_in(parent_dir)?, cleanup, mode)
+            ForksafeTempfile::new(builder.rand_bytes(0).tempfile_in(parent_dir)?, cleanup, mode)?
         };
         let id = NEXT_MAP_INDEX.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         expect_none(REGISTRY.insert(id, Some(tempfile)));
@@ -72,7 +72,7 @@ impl Handle<()> {
                 builder.tempfile_in(containing_directory)?,
                 cleanup,
                 mode,
-            )),
+            )?),
         ));
         Ok(id)
     }
@@ -206,6 +206,7 @@ impl Handle<Writable> {
     }
 
     /// Close the underlying file handle but keep track of the temporary file as before for automatic cleanup.
+    /// If closing the file fails, discard the temporary file and return the I/O error.
     ///
     /// This saves system resources in situations where one opens a tempfile file at a time, writes a new value, and closes
     /// it right after to perform more updates of this kind in other tempfiles. When all succeed, they can be renamed one after
@@ -213,8 +214,9 @@ impl Handle<Writable> {
     pub fn close(self) -> std::io::Result<Handle<Closed>> {
         match REGISTRY.remove(&self.id) {
             Some((id, Some(t))) => {
+                let tempfile = t.close()?;
                 std::mem::forget(self);
-                expect_none(REGISTRY.insert(id, Some(t.close())));
+                expect_none(REGISTRY.insert(id, Some(tempfile)));
                 Ok(Handle::<Closed> {
                     id,
                     _marker: Default::default(),

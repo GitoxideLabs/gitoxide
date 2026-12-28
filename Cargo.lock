@@ -1642,9 +1642,10 @@ dependencies = [
 
 [[package]]
 name = "gix"
-version = "0.91.0"
+version = "0.91.1"
 dependencies = [
  "async-std",
+ "bitflags 2.13.2",
  "document-features",
  "gix",
  "gix-actor",
@@ -2058,7 +2059,7 @@ dependencies = [
 
 [[package]]
 name = "gix-fs"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "bstr",
  "crossbeam-channel",
@@ -2241,7 +2242,7 @@ version = "0.0.0"
 
 [[package]]
 name = "gix-lock"
-version = "27.0.0"
+version = "27.1.0"
 dependencies = [
  "gix-error",
  "gix-fs",
@@ -2814,7 +2815,7 @@ dependencies = [
 
 [[package]]
 name = "gix-tempfile"
-version = "27.0.0"
+version = "27.0.1"
 dependencies = [
  "dashmap",
  "document-features",

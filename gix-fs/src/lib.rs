@@ -1,8 +1,8 @@
 //! A crate with file-system specific utilities.
 //!
-//! The stable API covers directory creation and cleanup, permission handling, and clearing Windows read-only attributes:
+//! The stable API covers directory creation and cleanup, permission handling, and file operations:
 //! [`dir::create::Retries`], [`dir::create::all()`], [`dir::remove::empty_upward_until_boundary()`],
-//! [`SharedPermissions`], [`set_shared_repository_permissions()`], and [`clear_readonly_attribute()`].
+//! [`SharedPermissions`], [`set_shared_repository_permissions()`], [`clear_readonly_attribute()`], [`close()`], and [`sync()`].
 //!
 //! The parallel `0.x` releases include experimental APIs and may break in minor releases.
 //! The `serde` and `walkdir` features are available in those releases.
@@ -109,13 +109,16 @@ mod capabilities;
 
 #[cfg_attr(not(feature = "unstable"), allow(dead_code))]
 mod file;
-pub use file::clear_readonly_attribute;
+pub use file::{clear_readonly_attribute, close};
 // Rustdoc duplicates notes on grouped re-exports, so document instability on the definitions.
 #[cfg(feature = "unstable")]
 pub use file::{FileOrSymlink, open_options_no_follow, open_read_only_no_follow};
 #[cfg(not(feature = "unstable"))]
 #[allow(unused_imports)]
 pub(crate) use file::{FileOrSymlink, open_options_no_follow, open_read_only_no_follow};
+
+mod sync;
+pub use sync::{FsyncMethod, sync};
 
 #[cfg_attr(not(feature = "unstable"), allow(dead_code))]
 mod snapshot;
