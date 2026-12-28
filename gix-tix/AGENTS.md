@@ -8,9 +8,11 @@
 
 ## Behavioral specification
 
-- Keep `spec.md` synchronized with every user-visible, lifecycle, performance,
-  or resource-ownership change to tix. Update the specification and its
-  regression coverage in the same semantic patch as the implementation.
+- Update `spec.md` only when a change revises a first principle, the way users
+  work with history, or a lasting guarantee. Keep command details and shortcuts
+  in help and the README, and cover specific behavior in regression tests.
+  If the implementation contradicts a principle, flag the discrepancy for
+  review before weakening the guarantee.
 
 ## Command output
 
