@@ -294,6 +294,26 @@ macro_rules! mktest {
 }
 
 mktest!(simple_case, "simple", 4);
+
+#[test]
+fn same_path_modifications_do_not_require_tree_diffs() -> gix_testtools::TestResult {
+    let mut fixture = Fixture::new()?;
+    let source_file_name = "simple.txt";
+    let outcome = fixture.blame_file(
+        source_file_name.into(),
+        gix_blame::Options {
+            diff_algorithm: gix_diff::blob::Algorithm::Histogram,
+            rewrites: Some(gix_diff::Rewrites::default()),
+            ..Default::default()
+        },
+    )?;
+    let baseline = Baseline::collect(fixture_path()?.join(".git/simple.baseline"), source_file_name.into())?;
+    pretty_assertions::assert_eq!(outcome.entries, baseline);
+    assert!(outcome.statistics.blobs_diffed > 0);
+    assert_eq!(outcome.statistics.trees_diffed, 0);
+    assert_eq!(outcome.statistics.trees_diffed_with_rewrites, 0);
+    Ok(())
+}
 mktest!(multiline_hunks, "multiline-hunks", 3);
 mktest!(deleted_lines, "deleted-lines", 1);
 mktest!(deleted_lines_multiple_hunks, "deleted-lines-multiple-hunks", 2);
