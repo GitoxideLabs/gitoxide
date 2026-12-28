@@ -53,6 +53,7 @@ impl crate::Repository {
     ///
     /// # Notes on relative paths
     ///
+    /// Relative environment overrides keep using the captured [`current_dir()`](Self::current_dir).
     /// When the [`git_dir`](Self::git_dir()) is relative and the current working dir changed,
     /// then a reload will be performed on the joined path of both to make it succeed, which makes
     /// the reloaded repository git-dir absolute.
@@ -81,6 +82,7 @@ impl crate::Repository {
     ) -> Result<&mut Self> {
         let mut git_dir = self.git_dir().to_owned();
         let mut options = self.options.clone_with_trust();
+        let current_dir = options.current_dir.take();
         let mut worktree = options.reload_worktree.take();
         if git_dir.is_relative() && std::env::current_dir().is_ok_and(|cwd| self.current_dir() != cwd) {
             git_dir = self.current_dir().join(git_dir);
@@ -92,6 +94,7 @@ impl crate::Repository {
         }
         let mut options = configure(options).open_path_as_is(true);
         options.reload_worktree = worktree;
+        options.current_dir = current_dir;
         *self = crate::ThreadSafeRepository::open_opts(git_dir, options)?.to_thread_local();
         Ok(self)
     }

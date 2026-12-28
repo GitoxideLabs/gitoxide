@@ -35,12 +35,19 @@ impl ThreadSafeRepository {
         open_options: impl FnOnce(Trust) -> crate::open::Options,
     ) -> Result<Self> {
         let _span = gix_trace::coarse!("ThreadSafeRepository::discover()");
+        let current_dir = options.current_dir;
         let (path, trust) = upwards_opts(directory, options)?;
-        let (git_dir, worktree_dir) = path.into_repository_and_work_tree_directories();
+        let (mut git_dir, mut worktree_dir) = path.into_repository_and_work_tree_directories();
         let mut options = open_options(trust);
         // Note that we will adjust the `current_dir` later so it matches the value of `core.precomposeUnicode`.
-        options.current_dir =
-            Some(gix_fs::current_dir(false).or_raise(|| message("Could not obtain the current working directory"))?);
+        options.current_dir = Some(if let Some(cwd) = current_dir {
+            let cwd = gix_path::realpath_opts(cwd, cwd, gix_path::realpath::MAX_SYMLINKS)?;
+            git_dir = cwd.join(git_dir);
+            worktree_dir = worktree_dir.map(|dir| cwd.join(dir));
+            cwd
+        } else {
+            gix_fs::current_dir(false).or_raise(|| message("Could not obtain the current working directory"))?
+        });
         Self::open_from_paths(git_dir, worktree_dir, options, None)
     }
 

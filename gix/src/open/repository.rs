@@ -110,7 +110,10 @@ impl ThreadSafeRepository {
         };
 
         // To be altered later based on `core.precomposeUnicode`.
-        let cwd = gix_fs::current_dir(false).or_error()?;
+        let cwd = match options.current_dir.take() {
+            Some(cwd) => cwd,
+            None => gix_fs::current_dir(false).or_error()?,
+        };
         let candidate_trust = options
             .git_dir_trust
             .is_none()

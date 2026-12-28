@@ -78,6 +78,68 @@ fn environment_discovery_defaults_to_ignoring_unrelated_ceilings() -> TestResult
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn discovery_uses_the_physical_current_dir_for_the_worktree_prefix() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only("make_basic_repo.sh")?;
+    let dir = gix_testtools::tempfile::tempdir()?;
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(fixture.join("some/very"), &link)?;
+    let repo = gix::discover_opts(
+        ".",
+        gix::discover::upwards::Options {
+            current_dir: Some(&link),
+            ..Default::default()
+        },
+        gix::open::Options::isolated(),
+    )?;
+    assert_eq!(
+        repo.prefix()?,
+        Some(Path::new("some/very")),
+        "relative revisions use the physical prefix"
+    );
+    Ok(())
+}
+
+#[test]
+fn discovery_opens_relative_paths_from_the_configured_current_dir() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = gix_testtools::scripted_fixture_read_only("make_basic_repo.sh")?;
+    let _cwd = gix_testtools::set_current_dir(fixture.join("repo.git"))?;
+    let _env = gix_testtools::Env::new().set("GIT_INDEX_FILE", "custom-index");
+    let git_dir = fixture.join(".git");
+    for (cwd, start) in [(&fixture, "some/very/deeply/nested/subdir"), (&git_dir, "objects")] {
+        let mut repo = gix::discover_opts(
+            start,
+            gix::discover::upwards::Options {
+                current_dir: Some(cwd),
+                ..Default::default()
+            },
+            crate::restricted_and_git(),
+        )?;
+        assert_eq!(repo.index_path(), cwd.join("custom-index"));
+        repo.reload()?;
+        assert_eq!(
+            repo.index_path(),
+            cwd.join("custom-index"),
+            "reload keeps the index base"
+        );
+        assert_eq!(
+            repo.workdir().expect("the fixture has a worktree").canonicalize()?,
+            fixture.canonicalize()?,
+            "the fixture is opened from {start}"
+        );
+        assert_eq!(
+            repo.git_dir().canonicalize()?,
+            git_dir.canonicalize()?,
+            "the repository uses the fixture's Git directory from {start}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 #[serial_test::serial]
 fn git_dir_environment_override_supplies_initial_trust() -> TestResult {
