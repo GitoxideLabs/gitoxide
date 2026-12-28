@@ -89,14 +89,17 @@ impl crate::Repository {
             self.current_dir().join(path)
         };
         let lock_mode = self.config.config_lock_timeout()?;
+        let filter = self.filter_config_section();
         let shared_repository_permissions =
-            config::file_mut::shared_repository_permissions(&self.config.resolved, self.filter_config_section())?;
+            config::file_mut::shared_repository_permissions(&self.config.resolved, filter)?;
+        let sync_method = config::fsync::config_file_method(&self.config.resolved, self.config.lenient_config, filter)?;
         config::FileTransaction::open(
             path,
             config::Source::Local,
             self.git_dir_trust(),
             lock_mode,
             shared_repository_permissions,
+            sync_method,
         )
     }
 

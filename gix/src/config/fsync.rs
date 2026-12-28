@@ -1,11 +1,11 @@
 //! Repository components and methods selected by `core.fsync` and `core.fsyncMethod`.
 
-use gix_error::bail;
+use gix_error::{OptionExt, bail};
 
 use crate::{
     Result,
     bstr::{BStr, ByteSlice},
-    config,
+    config::{self, tree::Core},
 };
 
 bitflags::bitflags! {
@@ -143,9 +143,66 @@ impl config::tree::core::Fsync {
     }
 }
 
+/// Select a method for syncing configuration files from resolved `config` using sections accepted by `filter`.
+/// In `lenient` mode, ignore invalid values and keep the earlier choices.
+pub(crate) fn config_file_method(
+    config: &gix_config::File,
+    lenient: bool,
+    filter: fn(&gix_config::file::Metadata) -> bool,
+) -> Result<Option<gix_fs::FsyncMethod>> {
+    let values = config.strings_implicit_filter(Core::FSYNC, filter);
+    let components = Core::FSYNC.parse_components(values.into_iter().flatten(), lenient)?;
+    if !components.contains(Components::CONFIG) {
+        return Ok(None);
+    }
+
+    method(config, lenient, filter).map(Some)
+}
+
+/// Resolve `core.fsyncMethod` from sections of `config` accepted by `filter`, defaulting to the platform method.
+/// In `lenient` mode, skip invalid overrides so the last valid assignment still applies, as in Git.
+pub(crate) fn method(
+    config: &gix_config::File,
+    lenient: bool,
+    filter: fn(&gix_config::file::Metadata) -> bool,
+) -> Result<gix_fs::FsyncMethod> {
+    let methods = config.strings_implicit_filter(Core::FSYNC_METHOD, filter);
+    for value in methods.into_iter().flatten().rev() {
+        let method = value
+            .ok_or_raise(|| config::key::error(&Core::FSYNC_METHOD, "Expected a value for core.fsyncMethod"))
+            .and_then(|value| Core::FSYNC_METHOD.try_into_method(value));
+        match method {
+            Ok(method) => return Ok(method),
+            Err(_err) if lenient => gix_trace::warn!("Ignoring {_err:#?}"),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(gix_fs::FsyncMethod::default())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Components, config::tree::Core};
+    use super::{Components, Core};
+
+    #[test]
+    fn invalid_fsync_method_override() -> gix_testtools::TestResult {
+        let config = gix_config::File::try_from(
+            "[core]
+                fsyncMethod = fsync
+                fsyncMethod = batch
+                fsyncMethod = invalid",
+        )?;
+        assert_eq!(
+            super::method(&config, true, |_| true)?,
+            gix_fs::FsyncMethod::Batch,
+            "lenient lookup keeps the last valid assignment"
+        );
+        assert!(
+            super::method(&config, false, |_| true).is_err(),
+            "strict lookup rejects the invalid override"
+        );
+        Ok(())
+    }
 
     #[test]
     fn repeated_fsync_values_replace_the_selection_unless_prefixed_with_plus() -> gix_testtools::TestResult {
