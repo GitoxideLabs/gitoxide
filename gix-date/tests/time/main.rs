@@ -110,6 +110,7 @@ mod write_to {
 
             let mut buf = TimeBuf::default();
             assert_eq!(time.to_str(&mut buf), expected);
+            assert_eq!(time.to_string(), expected);
 
             let actual = output.as_bstr().to_string().parse::<Time>()?;
             assert_eq!(time, actual);
@@ -129,6 +130,7 @@ mod write_to {
 
         let mut buf = TimeBuf::default();
         assert_eq!(Time::MAX.to_str(&mut buf), expected);
+        assert_eq!(Time::MAX.to_string(), expected);
         Ok(())
     }
 
@@ -148,6 +150,7 @@ mod write_to {
 
         let mut buf = TimeBuf::default();
         assert_eq!(Time::MIN.to_str(&mut buf), expected);
+        assert_eq!(Time::MIN.to_string(), expected);
         Ok(())
     }
 }
