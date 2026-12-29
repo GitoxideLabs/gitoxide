@@ -27,17 +27,18 @@ pub(crate) mod function {
         dir: &Path,
         metadata: Option<&Metadata>,
         cwd: &Path,
+        resolved_base: Option<&Path>,
         dot_git_only: bool,
     ) -> Option<(Kind, Probe)> {
-        if let Ok(kind) = git_with_cwd(&dir.join(DOT_GIT_DIR), cwd) {
+        if let Ok(kind) = git_with_cwd(&dir.join(DOT_GIT_DIR), cwd, resolved_base) {
             return Some((kind, Probe::DotGit));
         }
         if dot_git_only && !dir.ends_with(DOT_GIT_DIR) {
             return None;
         }
         let kind = match metadata {
-            Some(metadata) => git_with_metadata(dir, metadata, cwd),
-            None => git_with_cwd(dir, cwd),
+            Some(metadata) => git_with_metadata(dir, metadata, cwd, None),
+            None => git_with_cwd(dir, cwd, None),
         };
         kind.ok().map(|kind| (kind, Probe::Directory))
     }
@@ -90,8 +91,8 @@ pub(crate) mod function {
             .as_path()
             .symlink_metadata()
             .or_raise(inaccessible)?;
-        let is_symlink = dir_metadata.is_symlink();
-        let dir_metadata = if is_symlink {
+        let link_len = dir_metadata.is_symlink().then_some(dir_metadata.len());
+        let dir_metadata = if link_len.is_some() {
             absolute.metadata().or_raise(inaccessible)?
         } else {
             dir_metadata
@@ -121,7 +122,7 @@ pub(crate) mod function {
         };
         // A final symlink can hide the name `.git` or change its inferred checkout.
         let resolve_first =
-            is_symlink || !ceiling_dirs.is_empty() || absolute.components().any(|c| c == Component::ParentDir);
+            link_len.is_some() || !ceiling_dirs.is_empty() || absolute.components().any(|c| c == Component::ParentDir);
         let (mut current, mut base) = if resolve_first {
             resolve_start()?
         } else {
@@ -139,7 +140,12 @@ pub(crate) mod function {
         let mut metadata = Some(dir_metadata);
         let mut height = 0;
         let (kind, probe) = loop {
-            if let Some(found) = probe_repository(&current, metadata.as_ref(), &cwd, dot_git_only) {
+            let resolved_base = if resolve_first || height > 0 {
+                Some(current.as_path())
+            } else {
+                current_dir.is_none().then_some(cwd.as_ref())
+            };
+            if let Some(found) = probe_repository(&current, metadata.as_ref(), &cwd, resolved_base, dot_git_only) {
                 break found;
             }
             if height == 0 && !resolve_first {
@@ -205,9 +211,13 @@ pub(crate) mod function {
                 trust
             }
         };
-        let candidate = candidate_path(current, directory, height, probe, &base, &cwd);
+        let candidate = candidate_path(current, directory, height, probe, &base, &cwd, link_len);
         Ok(Outcome {
             candidate,
+            resolved_current_dir: match base {
+                Cow::Owned(path) => Some(path),
+                Cow::Borrowed(_) => None,
+            },
             kind,
             probe,
             trust,
@@ -242,6 +252,40 @@ pub(crate) mod function {
     #[cfg(test)]
     mod tests {
         use super::{Options, Trust, TrustPolicy, discover_opts_with_trust};
+
+        #[cfg(unix)]
+        #[test]
+        fn a_retargeted_symlink_cannot_replace_the_checked_repository() -> gix_testtools::TestResult {
+            use std::os::unix::fs::symlink;
+
+            let root = gix_testtools::scripted_fixture_read_only("make_ownership_repos.sh")?;
+            let dir = tempfile::tempdir()?;
+            for (name, other) in [("worktree", "bare"), ("bare", "worktree")] {
+                let target = root.join(name).canonicalize()?;
+                let link = dir.path().join(name);
+                symlink(&target, &link)?;
+                let unchanged = discover_opts_with_trust(&link, Options::default(), |_| Ok(Trust::Full))?;
+                assert_eq!(
+                    unchanged.into_path().as_ref(),
+                    link,
+                    "retain a link to the checked target"
+                );
+                let outcome = discover_opts_with_trust(&link, Options::default(), |path| {
+                    assert!(path.starts_with(&target), "ownership is checked on the target");
+                    if path == target {
+                        std::fs::remove_file(&link)?;
+                        symlink(root.join(other), &link)?;
+                    }
+                    Ok(Trust::Full)
+                })?;
+                assert_eq!(
+                    outcome.into_path().as_ref(),
+                    target,
+                    "the returned path still names the checked repository"
+                );
+            }
+            Ok(())
+        }
 
         #[test]
         fn ownership_checks_skip_identical_candidate_and_git_directory() -> gix_testtools::TestResult {

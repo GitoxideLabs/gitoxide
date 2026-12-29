@@ -29,6 +29,9 @@ pub struct Outcome {
     /// the process working directory at discovery time. A direct match on `.git` retains that
     /// component so its parent identifies the checkout.
     pub candidate: PathBuf,
+    /// The physical path of a supplied [`Options::current_dir`] if discovery resolved it.
+    /// `None` if discovery used the process working directory or didn't need to resolve the supplied base.
+    pub resolved_current_dir: Option<PathBuf>,
     /// The kind detected at `candidate`, including the target of a gitfile, if any.
     pub kind: crate::repository::Kind,
     /// How the search reached `candidate`.

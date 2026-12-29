@@ -85,14 +85,18 @@ fn discovery_uses_the_physical_current_dir_for_the_worktree_prefix() -> TestResu
     let dir = gix_testtools::tempfile::tempdir()?;
     let link = dir.path().join("link");
     std::os::unix::fs::symlink(fixture.join("some/very"), &link)?;
-    let repo = gix::discover_opts(
+    let repo = gix::ThreadSafeRepository::discover_opts(
         ".",
         gix::discover::upwards::Options {
             current_dir: Some(&link),
             ..Default::default()
         },
-        gix::open::Options::isolated(),
-    )?;
+        |_, _| {
+            std::fs::remove_file(&link).expect("opening must not resolve the link again after discovery");
+            gix::open::Options::isolated()
+        },
+    )?
+    .to_thread_local();
     assert_eq!(
         repo.prefix()?,
         Some(Path::new("some/very")),

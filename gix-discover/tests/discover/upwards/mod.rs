@@ -395,7 +395,7 @@ fn an_invalid_dot_git_directory_does_not_skip_ancestors() -> TestResult {
 #[cfg(unix)]
 fn from_symlinked_nested_dir_follows_target_ancestors() -> TestResult {
     let root = gix_testtools::scripted_fixture_read_only("make_symlinked_nested_repo.sh")?;
-    for link in ["lexical-parent/link", "same-admin/link"] {
+    for link in ["lexical-parent/link", "same-admin/link", "root-parent-link"] {
         let outcome = gix_discover::upwards(&root.join(link))?;
         assert_eq!(outcome.trust, expected_trust());
         let path = outcome.into_path();
@@ -459,6 +459,31 @@ fn relative_candidates_remain_usable_from_the_configured_current_dir() -> TestRe
         assert!(cwd.join(git_dir).join("HEAD").is_file(), "the Git directory is usable");
         assert_eq!(work_dir.as_deref(), worktree.map(Path::new), "checkout from {base}");
     }
+    Ok(())
+}
+
+#[test]
+fn discovery_returns_the_configured_current_dir_only_when_resolved() -> TestResult {
+    let root = repo_path()?;
+    let discover = |start: &str| {
+        gix_discover::upwards_opts(
+            start.as_ref(),
+            gix_discover::upwards::Options {
+                current_dir: Some(&root),
+                ..Default::default()
+            },
+        )
+    };
+    assert_eq!(
+        discover(".")?.resolved_current_dir,
+        None,
+        "a direct hit avoids resolving the base"
+    );
+    assert_eq!(
+        discover("subdir")?.resolved_current_dir,
+        Some(gix_path::realpath(&root)?),
+        "ascending from a relative start makes the physical base available to the caller"
+    );
     Ok(())
 }
 
@@ -537,6 +562,37 @@ fn relative_symlinks_use_the_configured_current_dir() -> TestResult {
             "{input} is resolved and returned relative to the configured current directory"
         );
     }
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn discovery_preserves_the_git_directory_case_for_conditional_includes() -> TestResult {
+    let root = gix_testtools::scripted_fixture_read_only("make_symlinked_nested_repo.sh")?;
+    if !root.join("real-parent/REPO").is_dir() {
+        return Ok(());
+    }
+    let expected = std::fs::read_to_string(root.join("case-baseline"))?;
+    let outcome = gix_discover::upwards(&root.join("real-parent/REPO/link"))?;
+    assert_eq!(
+        outcome.candidate,
+        std::path::Path::new(expected.trim_end()),
+        "gitdir conditions compare the spelling found through the link"
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn a_checkout_alias_must_also_allow_access_to_dot_git() -> TestResult {
+    let root = gix_testtools::scripted_fixture_read_only("make_symlinked_nested_repo.sh")?;
+    let expected = std::fs::read_to_string(root.join("checkout/expected"))?;
+    let outcome = gix_discover::upwards(&root.join("alias-23"))?;
+    assert_eq!(
+        outcome.candidate.canonicalize()?,
+        std::path::Path::new(expected.trim_end()).canonicalize()?,
+        "the complete candidate must be usable within the filesystem symlink limit"
+    );
     Ok(())
 }
 
@@ -1012,6 +1068,17 @@ mod submodules {
         let expected_git_dir = gix_path::realpath(root.join("real-parent/repo/.git"))?;
         for checkout in [root.join("gitfile-checkout"), root.join("gitfile-symlink-checkout")] {
             let outcome = gix_discover::upwards(&checkout)?;
+            let with_ceiling = gix_discover::upwards_opts(
+                &checkout,
+                gix_discover::upwards::Options {
+                    ceiling_dirs: vec![root.clone()],
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(
+                with_ceiling, outcome,
+                "resolving the checkout first must preserve the gitfile target"
+            );
             let (git_dir, worktree) = outcome.into_repository_and_work_tree_directories();
             assert_eq!(
                 git_dir, expected_git_dir,

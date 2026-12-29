@@ -175,3 +175,31 @@ fn repo_with_detached_head_is_discovered_as_worktree() -> TestResult {
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn gitfile_targets_must_be_traversable_as_written() -> TestResult {
+    let root = gix_testtools::scripted_fixture_read_only("make_symlinked_nested_repo.sh")?;
+    for component in ["missing", "regular-file"] {
+        assert!(
+            gix_discover::is_git(&root.join(format!("gitfile-{component}"))).is_err(),
+            "the filesystem cannot traverse {component}/.."
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn gitfile_targets_can_ascend_at_the_filesystem_root() -> TestResult {
+    let checkout = gix_testtools::scripted_fixture_read_only("make_symlinked_nested_repo.sh")?.join("root-parent");
+    let expected = std::fs::read_to_string(checkout.join("expected"))?;
+    let (git_dir, worktree) = gix_discover::upwards(&checkout)?.into_repository_and_work_tree_directories();
+    assert_eq!(worktree.as_ref(), Some(&checkout), "discovery stops at the gitfile");
+    assert_eq!(
+        git_dir,
+        std::path::Path::new(expected.trim_end()),
+        "Git stays at the root"
+    );
+    Ok(())
+}
