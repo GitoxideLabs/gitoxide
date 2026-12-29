@@ -81,6 +81,7 @@ pub(crate) fn base_url(redirect_url: &str, base_url: &str, url: String) -> Resul
         .map(ToOwned::to_owned)
 }
 
+#[cfg(any(feature = "http-client-reqwest", test))]
 pub(crate) fn swap_tails(effective_base_url: Option<&str>, base_url: &str, mut url: String) -> String {
     match effective_base_url {
         Some(effective_base) => {

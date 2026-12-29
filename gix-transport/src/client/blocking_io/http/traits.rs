@@ -64,7 +64,7 @@ pub trait Http {
 
     /// Initiate a `GET` request to `url` provided the given `headers`, where `base_url` is so that `base_url + tail == url`.
     ///
-    /// The `base_url` helps to validate redirects and to swap it with the effective base after a redirect.
+    /// The `base_url` helps to validate redirects. Use [`Http::redirected_base_url()`] to update subsequent requests.
     ///
     /// The `headers` are provided verbatim and include both the key as well as the value.
     fn get(
@@ -76,7 +76,7 @@ pub trait Http {
 
     /// Initiate a `POST` request to `url` providing with the given `headers`, where `base_url` is so that `base_url + tail == url`.
     ///
-    /// The `base_url` helps to validate redirects and to swap it with the effective base after a redirect.
+    /// The `base_url` helps to validate redirects. Use [`Http::redirected_base_url()`] to update subsequent requests.
     ///
     /// The `headers` are provided verbatim and include both the key as well as the value.
     /// Note that the [`PostResponse`] contains the [`post_body`][PostResponse::post_body] field which implements [`std::io::Write`]

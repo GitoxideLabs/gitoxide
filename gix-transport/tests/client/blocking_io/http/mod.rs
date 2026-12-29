@@ -551,8 +551,11 @@ fn authentication_challenges_are_preserved_per_response() -> TestResult {
         b"HTTP/1.1 401 Unauthorized\r\n\
           WWW-Authenticate: Basic realm=\"GitHub\" domain_hint=\"example\"\r\n\
           wWw-AuThEnTiCaTe:\tBearer realm=\"example\" \t\r\n\
-          Content-Length: 0\r\n\
-          Connection: close\r\n\r\n"
+          Transfer-Encoding: chunked\r\n\
+          Trailer: X-Request-Id\r\n\
+          Connection: close\r\n\r\n\
+          0\r\n\
+          X-Request-Id: abc\r\n\r\n"
             .to_vec(),
     );
     let mut client = http::connect::<Remote>(format!("http://{}/repo", server.addr).try_into()?, Protocol::V1, false);
@@ -793,6 +796,77 @@ fn redirected_post_does_not_forward_basic_auth_to_the_new_host() -> TestResult {
 }
 
 #[test]
+fn redirected_post_updates_credentials_before_retry() -> TestResult {
+    use client::{MessageKind, WriteMode};
+
+    let (origin, mut client) = mock::serve_and_connect("v2/http-handshake.response", "repo", Protocol::V2)?;
+    client.configure(&http::Options {
+        follow_redirects: http::options::FollowRedirects::All,
+        ..Default::default()
+    })?;
+    let credentials = |token: &str| gix_sec::identity::Credentials::Encoded {
+        authtype: "Bearer".into(),
+        credential: token.into(),
+        oauth_refresh_token: None,
+    };
+    client.set_credentials(credentials("original"))?;
+    client.handshake(Service::UploadPack, &[])?;
+    origin.received();
+
+    // The 401's plain-text body must not count as unread Git packets on retry.
+    let target = mock::serve_once("http-401.response");
+    let base = format!("http://{}/moved", target.addr);
+    origin.next_read_and_respond_with(
+        format!(
+            "HTTP/1.1 303 See Other
+Location: {base}/git-upload-pack
+Content-Length: 0
+
+"
+        )
+        .into_bytes(),
+    );
+    let err = client
+        .request(WriteMode::OneLfTerminatedLinePerWriteCall, MessageKind::Flush, false)?
+        .into_read()?
+        .fill_buf()
+        .expect_err("the redirected POST requires authentication");
+    assert!(
+        gix_error::classify(&err).is_unauthenticated(),
+        "the target returned a 401: {err}"
+    );
+    assert_eq!(
+        client.to_url().as_ref(),
+        base,
+        "the caller selects credentials for the new URL"
+    );
+    assert!(
+        client.credentials().is_none(),
+        "the old authority's credentials are gone"
+    );
+    assert!(
+        origin.received_as_string().starts_with("POST /repo/git-upload-pack "),
+        "the POST, not the handshake, was redirected"
+    );
+    target.received();
+
+    client.set_credentials(credentials("replacement"))?;
+    target.next_read_and_respond_with(fixture_bytes("v2/http-lsrefs.response"));
+    let mut response = client
+        .request(WriteMode::OneLfTerminatedLinePerWriteCall, MessageKind::Flush, false)?
+        .into_read()?;
+    io::copy(&mut response, &mut io::sink())?;
+    assert!(
+        target
+            .received_as_string()
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("Authorization: Bearer replacement")),
+        "the retry retains credentials supplied for the new authority"
+    );
+    Ok(())
+}
+
+#[test]
 fn redirected_unauthorized_handshake_updates_url_before_returning() -> TestResult {
     let redirected_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let redirected_addr = redirected_listener.local_addr()?;
@@ -947,6 +1021,90 @@ fn relative_redirected_handshake_updates_url_before_returning() -> TestResult {
         format!("http://127.0.0.1:{port}/redirected/repo"),
         "relative redirects should resolve and remove ../../../ path components before updating the public transport URL"
     );
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "http-client-curl")]
+fn redirected_base_is_final_before_the_body_is_consumed() -> TestResult {
+    use http::Http;
+
+    for (status, body_len) in [
+        ("200 OK", 2),
+        ("200 OK", 0),
+        ("200 OK", 1),
+        ("401 Unauthorized", 2),
+        ("401 Unauthorized", 0),
+        ("401 Unauthorized", 1),
+    ] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        let (finish, wait) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || -> TestResult {
+            for location in ["/moved/repo/info/refs", "../final/info/refs"] {
+                let (mut stream, _) = listener.accept()?;
+                read_request_lines(&mut io::BufReader::new(&stream));
+                write!(
+                    stream,
+                    "HTTP/1.1 302 Found\r\n\
+                     Location: {location}\r\n\
+                     Connection: close\r\n\r\n"
+                )?;
+            }
+            let (mut stream, _) = listener.accept()?;
+            let request = read_request_lines(&mut io::BufReader::new(&stream));
+            assert_eq!(
+                request[0], "GET /moved/repo/final/info/refs HTTP/1.1",
+                "curl resolves each hop"
+            );
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\n\
+                 Content-Length: 2\r\n\
+                 Connection: close\r\n\r\n"
+            )?;
+            if body_len != 0 {
+                stream.write_all(b"a")?;
+            }
+            if body_len == 2 {
+                wait.recv_timeout(std::time::Duration::from_secs(5))?;
+                stream.write_all(b"b")?;
+            }
+            Ok(())
+        });
+
+        let mut remote = Remote::default();
+        let base = format!("{origin}/repo");
+        let mut response = remote.get(&format!("{base}/info/refs"), &base, ["Accept: */*"])?;
+        let headers = response.headers.read_to_end(&mut Vec::new());
+        let redirected = remote.redirected_base_url();
+        if body_len == 2 {
+            finish.send(())?;
+        }
+        server.join().expect("server completed")?;
+        if status == "200 OK" {
+            headers?;
+        } else {
+            assert_eq!(
+                headers.expect_err("401 requires authentication").kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        assert_eq!(
+            redirected,
+            Some(format!("{origin}/moved/repo/final")),
+            "the {status} headers must identify the repository curl reached while the body is still streaming"
+        );
+        let mut body = vec![0; body_len];
+        response.body.read_exact(&mut body)?;
+        assert_eq!(body, &b"ab"[..body_len], "each chunk is delivered exactly once");
+        let result = response.body.fill_buf();
+        if body_len < 2 {
+            result.expect_err("an incomplete body fails independently of the completed headers");
+        } else {
+            assert!(result?.is_empty(), "a complete response ends cleanly");
+        }
+    }
     Ok(())
 }
 
