@@ -47,6 +47,10 @@ fn windows_ownership_of_long_paths() -> gix_error::TestResult {
         gix_sec::identity::is_path_owned_by_current_user(&file)?,
         "long file paths use the same ownership checks as directories"
     );
+    assert!(
+        gix_sec::identity::is_path_owned_by_current_user(&file.canonicalize()?)?,
+        "a canonical local path retains its ownership with a verbatim drive prefix"
+    );
     assert_eq!(
         gix_sec::identity::is_path_owned_by_current_user(&long.join("missing"))
             .expect_err("a nonexistent path has no owner")

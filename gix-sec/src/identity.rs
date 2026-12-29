@@ -31,6 +31,10 @@ pub enum Credentials {
 ///
 /// On Unix, when `root` checks a `path` owned by another user, it treats the path as owned if
 /// `SUDO_UID` matches that user's ID.
+///
+/// On Windows, ownership requires a verified local volume. UNC paths are rejected before
+/// accessing the file system. The home directory exception applies only on a local volume.
+///
 /// Note that this method is very specific to avoid having to deal with any operating system types.
 pub fn is_path_owned_by_current_user(path: &Path) -> std::io::Result<bool> {
     impl_::is_path_owned_by_current_user(path)
@@ -137,7 +141,7 @@ mod impl_ {
             fs::OpenOptionsExt as _,
             io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle},
         },
-        path::Path,
+        path::{Component, Path, Prefix},
         ptr,
     };
 
@@ -225,7 +229,30 @@ mod impl_ {
         }
     }
 
+    fn is_unc_path(path: &Path) -> bool {
+        let Some(Component::Prefix(prefix)) = path.components().next() else {
+            return false;
+        };
+        match prefix.kind() {
+            Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
+            // Win32 accepts the UNC namespace marker without regard to case.
+            Prefix::Verbatim(name) => name.as_encoded_bytes().eq_ignore_ascii_case(b"UNC"),
+            _ => false,
+        }
+    }
+
     pub fn is_path_owned_by_current_user(path: &Path) -> io::Result<bool> {
+        use windows_sys::Win32::{
+            Foundation::ERROR_INVALID_FUNCTION,
+            Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_OPENED, GetFinalPathNameByHandleW,
+                READ_CONTROL, VOLUME_NAME_GUID,
+            },
+        };
+
+        if is_unc_path(path) {
+            return Ok(false);
+        }
         if !path.exists() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -233,7 +260,38 @@ mod impl_ {
             ));
         }
 
-        let ownership = is_path_owned_by_current_token(path);
+        // Let Rust normalize the path, including extended-length paths, and inspect the final link itself.
+        let file = match std::fs::OpenOptions::new()
+            .access_mode(READ_CONTROL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(err) if err.raw_os_error() == Some(ERROR_INVALID_FUNCTION as _) => return Ok(false),
+            Err(err) => error!(
+                err,
+                format!("Couldn't open path \"{}\" to check ownership", path.display())
+            ),
+        };
+        // Windows provides volume GUID paths only for mounted local volumes. Check the same handle
+        // used for ownership so that mapped drives and aliases cannot hide a remote volume.
+        // The required buffer size is enough to establish that a volume GUID path exists.
+        let mut buffer = [0u16; 1];
+        #[expect(unsafe_code)]
+        // SAFETY: `file` owns the live handle, and the buffer holds one writable UTF-16 code unit.
+        let has_local_volume = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buffer.as_mut_ptr(),
+                1,
+                FILE_NAME_OPENED | VOLUME_NAME_GUID,
+            ) != 0
+        };
+        if !has_local_volume {
+            return Ok(false);
+        }
+
+        let ownership = is_path_owned_by_current_token(path, &file);
         if matches!(ownership, Ok(true)) {
             return ownership;
         }
@@ -249,7 +307,7 @@ mod impl_ {
         ownership
     }
 
-    fn is_path_owned_by_current_token(path: &Path) -> io::Result<bool> {
+    fn is_path_owned_by_current_token(path: &Path, file: &std::fs::File) -> io::Result<bool> {
         use windows_sys::Win32::{
             Foundation::{ERROR_INVALID_FUNCTION, ERROR_SUCCESS, LocalFree},
             Security::{
@@ -258,23 +316,7 @@ mod impl_ {
                 TOKEN_ELEVATION_TYPE, TOKEN_LINKED_TOKEN, TOKEN_QUERY, TOKEN_USER, TokenElevationType,
                 TokenElevationTypeLimited, TokenLinkedToken, TokenUser, WinBuiltinAdministratorsSid,
             },
-            Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, READ_CONTROL},
             System::Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken},
-        };
-
-        // Let Rust handle Windows path normalization and extended-length prefixes. Inspect the
-        // final symlink itself, like GetNamedSecurityInfoW, and allow opening directories too.
-        let file = match std::fs::OpenOptions::new()
-            .access_mode(READ_CONTROL)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-        {
-            Ok(file) => file,
-            Err(err) if err.raw_os_error() == Some(ERROR_INVALID_FUNCTION as _) => return Ok(false),
-            Err(err) => error!(
-                err,
-                format!("Couldn't open path \"{}\" to check ownership", path.display())
-            ),
         };
 
         #[expect(unsafe_code)]
@@ -395,6 +437,28 @@ mod impl_ {
             }
 
             Ok(is_member != 0)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::path::Path;
+
+        use super::is_unc_path;
+
+        #[test]
+        fn unc_paths_are_recognized_without_accessing_the_filesystem() {
+            for path in [
+                r"\\server\share\repo",
+                "//server/share/repo",
+                r"\\?\UNC\server\share\repo",
+                r"\\?\unc\server\share\repo",
+            ] {
+                assert!(is_unc_path(Path::new(path)), "recognize UNC path {path:?}");
+            }
+            for path in [r"C:\repo", r"\\?\C:\repo", r"relative\repo"] {
+                assert!(!is_unc_path(Path::new(path)), "preserve local path spelling {path:?}");
+            }
         }
     }
 }
