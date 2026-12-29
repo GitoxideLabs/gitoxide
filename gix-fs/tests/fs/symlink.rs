@@ -167,6 +167,55 @@ mod junctions {
     }
 }
 
+#[cfg(any(unix, windows))]
+mod remove {
+    #[cfg(unix)]
+    use std::os::unix::fs::{symlink as symlink_dir, symlink as symlink_file};
+    #[cfg(windows)]
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+    use std::{fs, io::ErrorKind};
+
+    use gix_testtools::TestResult;
+
+    #[test]
+    fn uses_the_link_type_even_when_the_target_is_missing_or_of_a_different_type() -> TestResult {
+        let dir = gix_testtools::tempfile::tempdir()?;
+        let root = dir.path();
+        fs::write(root.join("file"), "preserved")?;
+        fs::create_dir(root.join("dir"))?;
+
+        for target in ["file", "dir", "missing"] {
+            let file_link = root.join("file-link");
+            let dir_link = root.join("dir-link");
+            symlink_file(target, &file_link)?;
+            symlink_dir(target, &dir_link)?;
+            for link in [file_link, dir_link] {
+                gix_fs::symlink::remove(&link)?;
+                assert_eq!(
+                    link.symlink_metadata().expect_err("the link was removed").kind(),
+                    ErrorKind::NotFound,
+                    "even a dangling link must be gone: {link:?} -> {target}"
+                );
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(root.join("file"))?,
+            "preserved",
+            "the file is untouched"
+        );
+        assert!(root.join("dir").is_dir(), "the directory is untouched");
+        Ok(())
+    }
+
+    #[test]
+    fn does_not_remove_an_ordinary_directory() -> TestResult {
+        let dir = gix_testtools::tempfile::tempdir()?;
+        gix_fs::symlink::remove(dir.path()).expect_err("only directory links can be unlinked as directories");
+        assert!(dir.path().is_dir(), "the empty directory is still present");
+        Ok(())
+    }
+}
+
 #[cfg(windows)]
 mod create {
     use std::{
