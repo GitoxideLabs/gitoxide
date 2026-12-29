@@ -23,6 +23,30 @@ fn complex() -> TestResult {
 }
 
 #[test]
+fn chained_parent_ranges_match_git() -> TestResult {
+    let repo = repo("complex_graph")?;
+    let work_dir = repo.workdir().expect("the fixture has a working directory");
+    for shorthand in ["a~1^-", "a~1^-2", "a^2^-", "b-tag^{commit}^-"] {
+        let baseline = gix_testtools::git(work_dir, &format!("rev-parse '{shorthand}'"))?;
+        let mut lines = baseline.lines();
+        let to = lines.next().expect("Git prints the included commit").parse()?;
+        let from = lines
+            .next()
+            .expect("Git prints the excluded parent")
+            .strip_prefix('^')
+            .expect("excluded commits have a caret prefix")
+            .parse()?;
+        assert!(lines.next().is_none(), "Git prints exactly two range endpoints");
+        assert_eq!(
+            repo.rev_parse(shorthand)?.detach(),
+            gix_revision::Spec::Range { from, to },
+            "{shorthand} matches Git's range endpoints"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn freestanding_negation_yields_descriptive_error() -> TestResult {
     let mut error_snapshots = Vec::new();
     let repo = repo("complex_graph")?;
