@@ -178,6 +178,14 @@ mod signature {
 
     #[test]
     fn sign_write_and_verify_an_ssh_commit() -> TestResult {
+        const REVOKED_KEYS: &str = "relative-ssh-revoked-keys";
+        let (fixture, ()) = gix_testtools::scripted_fixture_read_only_with_post("make_basic_repo.sh", 2, |state| {
+            if let gix_testtools::FixtureState::Uninitialized(path) = state {
+                // OpenSSH accepts a plain list of public keys as a revocation file.
+                std::fs::copy(signature::fixture("ssh-private.pub"), path.join(REVOKED_KEYS))?;
+            }
+            Ok(())
+        })?;
         let (_key_home, key) = signature::ssh_private_key()?;
         let options = gix::open::Options::isolated().config_overrides([
             User::NAME.validated_assignment_fmt(&"Gitoxide Signing Fixture")?,
@@ -187,9 +195,7 @@ mod signature {
             gpg::Ssh::ALLOWED_SIGNERS_FILE
                 .validated_assignment_fmt(&signature::fixture("ssh-allowed-signers").display())?,
         ]);
-        let mut repo = crate::util::repo_opts("make_basic_repo.sh", options)?
-            .to_thread_local()
-            .with_object_memory();
+        let mut repo = gix::open_opts(fixture, options)?.with_object_memory();
         let mut signing_options = repo.commit_signing_options()?;
         assert_eq!(signing_options.format, gix::commit::sign::Format::Ssh);
         let expected_program = if cfg!(windows) {
@@ -220,6 +226,24 @@ mod signature {
         assert_eq!(outcome.format, gix::commit::verify::Format::Ssh);
         let commit_id = signed.id;
         drop(signed);
+
+        for (path, expected_valid) in [("missing-ssh-revoked-keys", true), (REVOKED_KEYS, false)] {
+            let mut config = repo.config_snapshot_mut();
+            config.append_config(
+                [gpg::Ssh::REVOCATION_FILE.validated_assignment_fmt(&path)?],
+                gix_config::Source::Api,
+            )?;
+            let configured_repo = config.commit_auto_rollback()?;
+            let outcome = configured_repo
+                .find_commit(commit_id)?
+                .verify_signature()?
+                .expect("the written commit has a signature");
+            assert_eq!(
+                outcome.is_valid(),
+                expected_valid,
+                "verification honors the repository-relative revocation file {path:?} when present"
+            );
+        }
 
         repo.config_snapshot_mut()
             .append_config(["gpg.minTrustLevel=ultimate"], gix_config::Source::Api)?;
