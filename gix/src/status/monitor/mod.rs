@@ -1099,16 +1099,29 @@ impl WorktreeStatusHandle {
                 for path in rules {
                     check_interrupted(should_interrupt)?;
                     if let Some(root) = repo.workdir() {
+                        use std::io::ErrorKind;
+
                         let file = root.join(gix_path::from_bstr(path.as_bstr())?);
-                        // Windows rule loading can fall back to the index on read-denied files despite valid metadata.
+                        let attributes = file
+                            .file_name()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(".gitattributes"));
+                        // Windows can skip either rule on permission denial. Attributes do so everywhere,
+                        // even when metadata is available but reading the file is denied.
                         let from_index = cfg!(windows)
                             || match std::fs::symlink_metadata(&file) {
-                                Ok(metadata) => !metadata.is_file(),
+                                Ok(metadata) if !metadata.is_file() => true,
+                                Ok(_) if attributes => gix_attributes::search::Attributes::from_file(
+                                    &file,
+                                    Some(root),
+                                    false,
+                                    &mut Vec::new(),
+                                )
+                                .or_raise(|| message!("could not read status rule file {}", file.display()))?
+                                .is_none(),
+                                Ok(_) => false,
+                                Err(error) if attributes && error.kind() == ErrorKind::PermissionDenied => true,
                                 Err(error)
-                                    if matches!(
-                                        error.kind(),
-                                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                                    ) =>
+                                    if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
                                 {
                                     true
                                 }
