@@ -262,6 +262,21 @@ mod range {
     }
 
     #[test]
+    fn minus_range_preserves_the_intermediate_revision() {
+        for (shorthand, expanded) in [
+            ("r1~1^-", "r1~1^1..r1~1"),
+            ("abcd^2^-3", "abcd^2^3..abcd^2"),
+            ("r1^{commit}^-", "r1^{commit}^1..r1^{commit}"),
+        ] {
+            assert_eq!(
+                parse(shorthand),
+                parse(expanded),
+                "{shorthand} is shorthand for {expanded}"
+            );
+        }
+    }
+
+    #[test]
     fn minus_with_n_omitted_has_to_end_there() {
         let err = try_parse("r1^-^").unwrap_err();
         let err = err
