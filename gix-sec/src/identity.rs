@@ -29,6 +29,8 @@ pub enum Credentials {
 
 /// Returns true if the given `path` is owned by the user who is executing the current process.
 ///
+/// On Unix, when `root` checks a `path` owned by another user, it treats the path as owned if
+/// `SUDO_UID` matches that user's ID.
 /// Note that this method is very specific to avoid having to deal with any operating system types.
 pub fn is_path_owned_by_current_user(path: &Path) -> std::io::Result<bool> {
     impl_::is_path_owned_by_current_user(path)
@@ -46,6 +48,9 @@ mod impl_ {
 mod impl_ {
     use std::path::Path;
 
+    /// The user id of `root`, the only effective user id for which `SUDO_UID` is consulted.
+    const ROOT_UID: u32 = 0;
+
     pub fn is_path_owned_by_current_user(path: &Path) -> std::io::Result<bool> {
         fn owner_from_path(path: &Path) -> std::io::Result<u32> {
             use std::os::unix::fs::MetadataExt;
@@ -59,18 +64,66 @@ mod impl_ {
             let uid = unsafe { libc::geteuid() };
             Ok(uid)
         }
-        use std::str::FromStr;
 
         let owner_of_path = owner_from_path(path)?;
         let owner_of_process = owner_of_current_process()?;
-        if owner_of_path == owner_of_process {
-            Ok(true)
-        } else if let Some(sudo_uid) =
-            std::env::var_os("SUDO_UID").and_then(|val| val.to_str().and_then(|val_str| u32::from_str(val_str).ok()))
-        {
-            Ok(owner_of_path == sudo_uid)
-        } else {
-            Ok(false)
+        Ok(is_owned_by(owner_of_path, owner_of_process, sudo_uid_from_env))
+    }
+
+    /// Return the user id in `SUDO_UID`, or `None` if it is unset, empty, or not a user id.
+    fn sudo_uid_from_env() -> Option<u32> {
+        std::env::var_os("SUDO_UID").and_then(|value| value.to_str().and_then(|value| value.parse().ok()))
+    }
+
+    /// Return whether the owner of a path, `owner_of_path`, may be considered the current user, where
+    /// `euid` is the effective user id of this process and `sudo_uid` reads the user id from `SUDO_UID`.
+    ///
+    /// Like Git, this reads `SUDO_UID` only when root checks a path owned by another user, so root keeps
+    /// access to the repository of the user who invoked `sudo`. `SUDO_UID` is an ordinary environment variable
+    /// that any process can set, and for every other `euid` honoring it would let the environment alone turn a
+    /// path owned by somebody else into an owned one.
+    fn is_owned_by(owner_of_path: u32, euid: u32, sudo_uid: impl FnOnce() -> Option<u32>) -> bool {
+        if euid != ROOT_UID {
+            return owner_of_path == euid;
+        }
+        owner_of_path == ROOT_UID || sudo_uid() == Some(owner_of_path)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{ROOT_UID, is_owned_by};
+
+        const USER: u32 = 1000;
+        const OTHER_USER: u32 = 1001;
+
+        #[test]
+        fn sudo_uid_is_read_only_for_root_checking_another_users_path() {
+            let unexpected_lookup = || panic!("`SUDO_UID` is only needed when `root` checks another user's path");
+            assert!(
+                is_owned_by(USER, USER, unexpected_lookup),
+                "a path owned by the effective user is owned by the current user"
+            );
+            assert!(
+                !is_owned_by(OTHER_USER, USER, unexpected_lookup),
+                "a path owned by another user is not owned by the current user"
+            );
+            assert!(
+                is_owned_by(ROOT_UID, ROOT_UID, unexpected_lookup),
+                "`root` owns the paths it owns itself"
+            );
+
+            assert!(
+                is_owned_by(USER, ROOT_UID, || Some(USER)),
+                "`root` also owns the path of the user who invoked `sudo`"
+            );
+            assert!(
+                !is_owned_by(OTHER_USER, ROOT_UID, || Some(USER)),
+                "`root` does not own a path of a user who did not invoke `sudo`"
+            );
+            assert!(
+                !is_owned_by(USER, ROOT_UID, || None),
+                "without `SUDO_UID` there is no user whose paths `root` could adopt"
+            );
         }
     }
 }
