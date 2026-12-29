@@ -3299,6 +3299,20 @@ mod tests {
     }
 
     #[test]
+    fn show_prints_offsets_even_when_they_match_the_configured_git_author() -> gix_error::TestResult {
+        let fixture = gix_testtools::scripted_fixture_read_only("history.sh")?;
+        let repository = crate::test_repository::open(fixture)?;
+        let mut output = Vec::new();
+        write_history(&repository, &[], &[OsString::from("v1")], &mut output)?;
+        let output = String::from_utf8(output)?;
+        assert!(
+            output.contains("2000-01-03 +0 author main"),
+            "UTC is explicit even when the configured author uses UTC\n{output}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn show_prints_the_complete_plain_history_view() -> gix_testtools::Result {
         let fixture = gix_testtools::scripted_fixture_writable("history.sh")?;
         let repository = crate::test_repository::open(fixture.path())?;

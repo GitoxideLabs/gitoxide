@@ -31,6 +31,12 @@ line to preview its route. Alt/Option-click the line to select its nearest commi
 Both gestures are listed in `?` help. Shift independently previews routes from
 the selected row.
 
+History starts with author dates and their UTC offsets in lighter blue.
+Press `v d` to cycle through author dates with offsets, author dates alone,
+committer dates with offsets, committer dates alone, and hidden dates.
+Offsets appear as `+2`, `-8`, or `+5.75`. Historical offsets that need more
+precision display minutes and, when present, seconds.
+
 ## Undo and redo
 
 `tix op` (or `tix op log`) shows this worktree's operation history, newest first,

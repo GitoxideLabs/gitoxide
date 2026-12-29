@@ -378,7 +378,9 @@ pub(crate) enum NameMode {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum DateMode {
     #[default]
+    AuthorWithOffset,
     Author,
+    CommitterWithOffset,
     Committer,
     None,
 }
@@ -2580,9 +2582,11 @@ impl App {
             }
             Action::ToggleDate => {
                 self.date_mode = match self.date_mode {
-                    DateMode::Author => DateMode::Committer,
+                    DateMode::AuthorWithOffset => DateMode::Author,
+                    DateMode::Author => DateMode::CommitterWithOffset,
+                    DateMode::CommitterWithOffset => DateMode::Committer,
                     DateMode::Committer => DateMode::None,
-                    DateMode::None => DateMode::Author,
+                    DateMode::None => DateMode::AuthorWithOffset,
                 };
             }
             Action::CycleIds => {
@@ -11294,11 +11298,11 @@ mod tests {
         app.update(Action::CycleChangesParent);
         app.update(Action::ToggleChanges);
 
-        assert_eq!(app.date_mode, DateMode::Committer);
-        app.update(Action::ToggleDate);
-        assert_eq!(app.date_mode, DateMode::None);
-        app.update(Action::ToggleDate);
-        assert_eq!(app.date_mode, DateMode::Author);
+        assert_eq!(
+            app.date_mode,
+            DateMode::Author,
+            "the first date cycle hides only the offset"
+        );
         assert_eq!(app.id_mode, IdMode::Off);
         app.update(Action::CycleIds);
         assert_eq!(app.id_mode, IdMode::Commit);

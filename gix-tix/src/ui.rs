@@ -3377,15 +3377,21 @@ fn metadata_columns<'a>(
     }
     let mut date_spans = Vec::new();
     let date = match date_mode {
-        DateMode::Author => Some(row.author_time),
-        DateMode::Committer => Some(row.committer_time),
+        DateMode::AuthorWithOffset => Some((row.author_time, true)),
+        DateMode::Author => Some((row.author_time, false)),
+        DateMode::CommitterWithOffset => Some((row.committer_time, true)),
+        DateMode::Committer => Some((row.committer_time, false)),
         DateMode::None => None,
     };
-    if let Some(date) = date {
+    if let Some((date, show_offset)) = date {
         date_spans.push(Span::styled(
             date.format_or_unix(gix::date::time::format::SHORT),
             color(Color::Blue),
         ));
+        if show_offset {
+            date_spans.push(Span::raw(" "));
+            date_spans.push(Span::styled(date_offset_label(date.offset), color(Color::LightBlue)));
+        }
         date_spans.push(Span::raw(" "));
     }
     let mut author_spans = Vec::new();
@@ -3606,6 +3612,22 @@ pub(crate) fn todo_metadata(app: &App, row: &CommitRow, mailmap: &gix::mailmap::
     gix::quote::for_display(out.as_bytes().as_bstr(), &mut Vec::new())
         .to_str_lossy()
         .into_owned()
+}
+
+fn date_offset_label(offset: gix::date::OffsetInSeconds) -> String {
+    if offset % 900 == 0 {
+        return format!("{:+}", f64::from(offset) / 3600.0);
+    }
+    let sign = if offset < 0 { '-' } else { '+' };
+    let seconds = offset.unsigned_abs();
+    let hours = seconds / 3600;
+    let minutes = seconds / 60 % 60;
+    let seconds = seconds % 60;
+    if seconds == 0 {
+        format!("{sign}{hours}:{minutes:02}")
+    } else {
+        format!("{sign}{hours}:{minutes:02}:{seconds:02}")
+    }
 }
 
 fn author_label(
@@ -6684,6 +6706,73 @@ Native tests: 2s"
     }
 
     #[test]
+    fn cycles_dates_with_and_without_offsets() -> gix_error::TestResult {
+        let offsets = [
+            (0, "+0"),
+            (7200, "+2"),
+            (-28_800, "-8"),
+            (20_700, "+5.75"),
+            (1140, "+0:19"),
+            (1172, "+0:19:32"),
+        ];
+        let mut app = App::new(offsets.len());
+        app.extend_commits(
+            offsets
+                .iter()
+                .enumerate()
+                .map(|(index, &(offset, _))| Commit {
+                    id: gix::ObjectId::Sha1([index as u8 + 1; 20]),
+                    parent_ids: Default::default(),
+                    author_time: gix::date::Time::new(43_200, offset),
+                    committer_time: gix::date::Time::new(129_600, -1800),
+                    author: author(b"author", b"author@example.com"),
+                    attributions: 0..0,
+                    title: "subject".into(),
+                    metadata_loaded: true,
+                    is_empty: false,
+                    has_agent_marker: false,
+                    is_review: false,
+                    has_merge_replay: false,
+                    signature: SignatureState::Unsigned,
+                })
+                .collect::<Vec<_>>(),
+        );
+        complete(&mut app);
+        let mut terminal = Terminal::new(TestBackend::new(120, offsets.len() as u16 + 1))?;
+        terminal.draw(|frame| draw(frame, &mut app, &Decorations::new()))?;
+        for (index, (_, suffix)) in offsets.into_iter().enumerate() {
+            let y = index as u16;
+            let line = rendered_line(&terminal, y);
+            assert!(
+                line.contains(&format!("1970-01-01 {suffix} author")),
+                "offset in {line:?}"
+            );
+            let date_start = line.find("1970-01-01").expect("the date is visible");
+            let x = line[..date_start].chars().count() as u16;
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(x, y)].fg, Color::Blue, "the date keeps its color");
+            assert_eq!(buffer[(x + 11, y)].fg, Color::LightBlue, "the offset is lighter");
+        }
+
+        let mailmap = gix::mailmap::Snapshot::default();
+        for expected in [
+            "1970-01-01 author subject",
+            "1970-01-02 -0.5 author subject",
+            "1970-01-02 author subject",
+            "author subject",
+            "1970-01-01 +0 author subject",
+        ] {
+            app.update(Action::ToggleDate);
+            assert_eq!(
+                todo_metadata(&app, &app.rows[0], &mailmap),
+                expected,
+                "the date action advances to the next date and offset mode"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn renders_rows_decorations_selection_and_footer() -> Result<(), Box<dyn std::error::Error>> {
         let id = gix::ObjectId::Sha1([1; 20]);
         let mut app = App::new(2);
@@ -6726,12 +6815,12 @@ Native tests: 2s"
 
         assert_eq!(
             super::todo_metadata(&app, &app.rows[0], &mailmap),
-            "1970-01-01 mapped author subject",
+            "1970-01-01 +0 mapped author subject",
             "todo commit metadata uses the author date and excludes separately represented refs"
         );
 
         let footer_text = "#0 · view · z position · actions · enrich · copy · refs · ? · quit";
-        let selected_line = "        > @ 0101010 1970-01-01 mapped author subject";
+        let selected_line = "        > @ 0101010 1970-01-01 +0 mapped author subject";
         let mut expected = Buffer::with_lines([format!("{selected_line:<180}"), format!("{footer_text:<180}")]);
         for x in 0..selected_line.chars().count() as u16 {
             expected[(x, 0)].set_style(Style::default().add_modifier(Modifier::REVERSED));
@@ -6749,7 +6838,10 @@ Native tests: 2s"
         for x in 20..30 {
             expected[(x, 0)].set_style(Style::default().fg(Color::Blue).add_modifier(Modifier::REVERSED));
         }
-        for x in 31..45 {
+        for x in 31..33 {
+            expected[(x, 0)].set_style(Style::default().fg(Color::LightBlue).add_modifier(Modifier::REVERSED));
+        }
+        for x in 34..48 {
             expected[(x, 0)].set_style(Style::default().fg(Color::Green).add_modifier(Modifier::REVERSED));
         }
         expected[(selected_line.chars().count() as u16 + 2, 0)]
@@ -6877,18 +6969,20 @@ Native tests: 2s"
         app.update(Action::ToggleMailmap);
 
         app.update(Action::ToggleDate);
+        app.update(Action::ToggleDate);
         terminal.draw(|frame| super::draw(frame, &mut app, &decorations, &mailmap, None, None))?;
         assert!(
             rendered_row(&terminal).contains("1970-01-02"),
-            "the first d switches to the committer date"
+            "the second date cycle switches to the committer date"
         );
         assert!(rendered_line(&terminal, 1).contains("committer date"));
 
         app.update(Action::ToggleDate);
+        app.update(Action::ToggleDate);
         app.update(Action::ToggleName);
         terminal.draw(|frame| super::draw(frame, &mut app, &decorations, &mailmap, None, None))?;
         let row = rendered_row(&terminal);
-        assert!(!row.contains("1970-01-0"), "the second d hides dates");
+        assert!(!row.contains("1970-01-0"), "the fourth date cycle hides dates");
         assert!(
             !row.contains("author"),
             "the first n hides the author when there are no attributions"
@@ -8862,7 +8956,7 @@ Native tests: 2s"
                     parent_ids: Default::default(),
                     author_time: gix::date::Time::default(),
                     committer_time: gix::date::Time::default(),
-                    author: author(b"author", b"author@example.com"),
+                    author: author(b"dev", b"author@example.com"),
                     attributions: 0..0,
                     title: if index == 0 {
                         "feat(scope)!: subject"
@@ -8989,8 +9083,8 @@ Native tests: 2s"
         let other_line = rendered_line(&shortened, 1);
         assert!(
             line.contains("│ @─┐")
-                && line.contains("1970-01-01 author +!")
-                && other_line.contains("1970-01-01 author")
+                && line.contains("1970-01-01 +0 dev +!")
+                && other_line.contains("1970-01-01 +0 dev")
                 && other_line.contains("~!"),
             "stacking does not minimize rows when shortening is sufficient: {line:?} / {other_line:?}"
         );
@@ -11557,7 +11651,7 @@ Clippy: 1s"
         let mut narrow_detail = Terminal::new(TestBackend::new(50, 3))?;
         narrow_detail.draw(|frame| draw(frame, &mut app, &Decorations::new()))?;
         assert!(
-            rendered_line(&narrow_detail, 0).contains("1970-01-01 author subject 1"),
+            rendered_line(&narrow_detail, 0).contains("1970-01-01 +0 author subject 1"),
             "a wide hidden title does not minimize visible history: {:?}",
             rendered_line(&narrow_detail, 0)
         );
@@ -11664,7 +11758,7 @@ Clippy: 1s"
             &decorations,
             &mailmap,
             MetadataOptions {
-                date_mode: DateMode::Committer,
+                date_mode: DateMode::CommitterWithOffset,
                 id_mode: IdMode::Commit,
                 change_id: row.id.into(),
                 configured_author: None,
@@ -11935,10 +12029,10 @@ Clippy: 1s"
         );
         app.set_lane(0, "● ");
 
-        let mut padded = Terminal::new(TestBackend::new(56, 3))?;
+        let mut padded = Terminal::new(TestBackend::new(59, 3))?;
         padded.draw(|frame| draw(frame, &mut app, &decorations))?;
         assert!(
-            rendered_line(&padded, 1).contains("1970-01-01 Byron Co: GPT [A] second-title"),
+            rendered_line(&padded, 1).contains("1970-01-01 +0 Byron Co: GPT [A] second-title"),
             "alignment padding falls away before metadata is minimized: {:?}",
             rendered_line(&padded, 1)
         );

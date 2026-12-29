@@ -247,7 +247,7 @@ impl Command {
 
     pub(crate) fn help(&self, app: &App) -> &'static str {
         match self.id {
-            CommandId::Date => "Cycle author dates, committer dates, and no dates.",
+            CommandId::Date => "Cycle author/committer dates with optional offsets, or hide dates.",
             CommandId::Ids => "Cycle commit IDs, change IDs, and automatic IDs.",
             CommandId::Emails => "Show or hide full actor names and email addresses.",
             CommandId::Names => "Cycle all attribution, author only, and no names.",
@@ -374,8 +374,8 @@ pub(crate) fn commands(app: &App, decorations: &Decorations, has_verifiable_sign
     let mut push = |id, row, label, active| out.push(command(id, row, label, active));
 
     let (date_label, date_active) = match app.date_mode {
-        DateMode::Author => ("author date", true),
-        DateMode::Committer => ("committer date", true),
+        DateMode::AuthorWithOffset | DateMode::Author => ("author date", true),
+        DateMode::CommitterWithOffset | DateMode::Committer => ("committer date", true),
         DateMode::None => ("date", false),
     };
     push(CommandId::Date, 0, date_label, date_active);
