@@ -26,23 +26,31 @@ fn complex() -> TestResult {
 fn chained_parent_ranges_match_git() -> TestResult {
     let repo = repo("complex_graph")?;
     let work_dir = repo.workdir().expect("the fixture has a working directory");
+    let baseline = std::fs::read_to_string(work_dir.join("chained-parent-ranges.git"))?;
+    let mut lines = baseline.lines();
     for shorthand in ["a~1^-", "a~1^-2", "a^2^-", "b-tag^{commit}^-"] {
-        let baseline = gix_testtools::git(work_dir, &format!("rev-parse '{shorthand}'"))?;
-        let mut lines = baseline.lines();
-        let to = lines.next().expect("Git prints the included commit").parse()?;
-        let from = lines
+        assert_eq!(
+            lines.next(),
+            Some(shorthand),
+            "the recorded baseline matches the requested spec"
+        );
+        let to_commit_id = lines.next().expect("Git prints the included commit").parse()?;
+        let from_commit_id = lines
             .next()
             .expect("Git prints the excluded parent")
             .strip_prefix('^')
             .expect("excluded commits have a caret prefix")
             .parse()?;
-        assert!(lines.next().is_none(), "Git prints exactly two range endpoints");
         assert_eq!(
             repo.rev_parse(shorthand)?.detach(),
-            gix_revision::Spec::Range { from, to },
+            gix_revision::Spec::Range {
+                from: from_commit_id,
+                to: to_commit_id,
+            },
             "{shorthand} matches Git's range endpoints"
         );
     }
+    assert!(lines.next().is_none(), "the recorded baseline has exactly four ranges");
     Ok(())
 }
 
