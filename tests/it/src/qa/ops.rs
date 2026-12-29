@@ -233,7 +233,8 @@ fn validate_ci_yml_jobs(jobs: &Map<String, Value>) -> Result<()> {
 fn validate_step(job: &str, step: &Value) -> Result<()> {
     if step["uses"]
         .as_str()
-        .is_some_and(|action| action.starts_with("actions/checkout@"))
+        .and_then(|action| action.split_once('@'))
+        .is_some_and(|(name, _)| name.eq_ignore_ascii_case("actions/checkout"))
         && step["with"]["persist-credentials"] != false
     {
         bail!("Job {job} must set persist-credentials: false on checkout");
@@ -995,6 +996,28 @@ mod tests {
     }
 
     #[test]
+    fn workflow_checkout_requires_persist_credentials_false() -> gix_error::TestResult {
+        let path = Path::new("build.yml");
+        for uses in ["actions/checkout@version", "Actions/Checkout@version"] {
+            let mut workflow = json!({"jobs": {"build": {"steps": [{"uses": uses}]}}});
+            assert!(
+                validate_workflow(path, &workflow).is_err(),
+                "{uses} must explicitly disable credential persistence"
+            );
+            for value in [json!(true), json!("false")] {
+                workflow["jobs"]["build"]["steps"][0]["with"]["persist-credentials"] = value;
+                assert!(
+                    validate_workflow(path, &workflow).is_err(),
+                    "{uses} requires boolean false"
+                );
+            }
+            workflow["jobs"]["build"]["steps"][0]["with"]["persist-credentials"] = false.into();
+            validate_workflow(path, &workflow)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn ci_yml_checks_include_workflow_rules_and_gate() -> gix_error::TestResult {
         let ci = Path::new(".github/workflows/ci.yml");
         let other = Path::new(".github/workflows/build.yml");
@@ -1006,6 +1029,8 @@ jobs:
       - uses: actions/checkout@version
         with:
           persist-credentials: false
+      - uses: actions/checkout-helper@version
+      - uses: other/checkout@version
   run:
     needs: plan
   downstream:
