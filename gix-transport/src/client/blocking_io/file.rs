@@ -3,8 +3,11 @@ use std::{
     any::Any,
     borrow::Cow,
     ffi::OsString,
+    hash::{BuildHasher, Hasher, RandomState},
     io::Write,
     process::{self, Stdio},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use bstr::{BStr, BString, ByteSlice, io::BufReadExt};
@@ -50,7 +53,7 @@ pub struct SpawnProcessOnDemand {
     envs: Vec<(&'static str, String)>,
     ssh_disallow_shell: bool,
     connection: Option<Connection<Box<dyn std::io::Read + Send>, process::ChildStdin>>,
-    child: Option<process::Child>,
+    child: Option<Arc<Mutex<process::Child>>>,
     trace: bool,
 }
 
@@ -103,8 +106,7 @@ impl SpawnProcessOnDemand {
         let (mut cmd, ssh_kind, cmd_name) = match &self.ssh_cmd {
             Some((command, kind)) => (
                 kind.prepare_invocation(command, &self.url, self.desired_version, self.ssh_disallow_shell)
-                    .map_err(client::Error::SshInvocation)?
-                    .stderr(Stdio::piped()),
+                    .map_err(client::Error::SshInvocation)?,
                 Some(*kind),
                 command.to_owned(),
             ),
@@ -191,7 +193,8 @@ impl client::TransportWithoutIO for SpawnProcessOnDemand {
 
 impl Drop for SpawnProcessOnDemand {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
+        if let Some(child) = self.child.take() {
+            let mut child = child.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             // The child process (e.g. `ssh`) may still be running at this point, so kill it before joining/waiting.
             // In the happy-path case, it should have already exited gracefully, but in error cases or if the user
             // interrupted the operation, it will likely still be running.
@@ -201,9 +204,26 @@ impl Drop for SpawnProcessOnDemand {
     }
 }
 
+/// How long to wait for `ssh` to exit after its stdout ended.
+///
+/// `ssh` exits right away, so this only limits programs that close stdout and keep running.
+const MAX_WAIT_FOR_EXIT: Duration = Duration::from_secs(1);
+
+/// How long to wait for the thread that reads stderr to see all that `ssh` wrote.
+///
+/// This takes no time unless the machine is very busy, or the thread is stuck as it passes on a line to our own stderr
+/// while that is locked, or is a pipe that nobody reads.
+const MAX_WAIT_FOR_STDERR: Duration = Duration::from_secs(5);
+
 struct ReadStdoutFailOnError {
-    recv: std::sync::mpsc::Receiver<std::io::Error>,
+    /// Receives errors found in stderr, or `None` once the thread reading it encountered `end_of_stderr`.
+    recv: std::sync::mpsc::Receiver<Option<std::io::Error>>,
     read: std::process::ChildStdout,
+    /// Our own handle to the pipe that `child` uses as stderr, or `None` if `end_of_stderr` was already sent.
+    stderr: Option<std::io::PipeWriter>,
+    /// Written to `stderr` once stdout ended. Everything that `ssh` wrote precedes it.
+    end_of_stderr: String,
+    child: Arc<Mutex<process::Child>>,
 }
 
 impl std::io::Read for ReadStdoutFailOnError {
@@ -214,11 +234,12 @@ impl std::io::Read for ReadStdoutFailOnError {
 }
 
 impl ReadStdoutFailOnError {
-    fn swap_err_if_present_in_stderr(&self, wanted: usize, res: std::io::Result<usize>) -> std::io::Result<usize> {
-        match self.recv.try_recv().ok() {
+    fn swap_err_if_present_in_stderr(&mut self, wanted: usize, res: std::io::Result<usize>) -> std::io::Result<usize> {
+        match self.recv.try_recv().ok().flatten() {
             Some(err) => Err(err),
             None => match res {
                 Ok(n) if n == wanted => Ok(n),
+                Ok(0) => self.last_err_in_stderr().map_or(Ok(0), Err),
                 Ok(n) => {
                     // TODO: fix this
                     // When parsing refs this seems to happen legitimately
@@ -231,43 +252,108 @@ impl ReadStdoutFailOnError {
                     // be able to handle these properly.
                     // Alternatively, one could implement something like `read2` to avoid blocking on stderr entirely.
                     self.recv
-                        .recv_timeout(std::time::Duration::from_millis(5))
+                        .recv_timeout(Duration::from_millis(5))
                         .ok()
+                        .flatten()
                         .map_or(Ok(n), Err)
                 }
-                Err(err) => Err(self.recv.recv().ok().unwrap_or(err)),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => Err(err),
+                Err(err) => Err(self.last_err_in_stderr().unwrap_or(err)),
             },
+        }
+    }
+
+    /// Return the error in what `ssh` wrote to stderr until it exited, to be called when stdout ended.
+    ///
+    /// It doesn't wait for stderr to be closed as processes that outlive `ssh` may keep it open, like the master
+    /// process of a shared connection.
+    fn last_err_in_stderr(&mut self) -> Option<std::io::Error> {
+        let mut stderr = self.stderr.take()?;
+        self.wait_for_exit();
+        // The thread reads the pipe in order, so once it sees this line it has seen everything `ssh` wrote.
+        let line = format!("{}\n", self.end_of_stderr);
+        // Writing blocks while the pipe is full, which lasts for as long as the reading thread is stuck.
+        // Without this thread, `stderr` is closed instead, which ends the wait as well unless others keep it open.
+        std::thread::Builder::new()
+            .name("signal end of ssh stderr".into())
+            .stack_size(128 * 1024)
+            .spawn(move || stderr.write_all(line.as_bytes()))
+            .ok();
+        self.recv.recv_timeout(MAX_WAIT_FOR_STDERR).ok().flatten()
+    }
+
+    /// Wait for the child as it may close stdout before it writes to stderr, but only for so long as it may not exit at all.
+    fn wait_for_exit(&self) {
+        let start = Instant::now();
+        let mut pause = Duration::from_millis(1);
+        loop {
+            let status = self
+                .child
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .try_wait();
+            if !matches!(status, Ok(None)) || start.elapsed() >= MAX_WAIT_FOR_EXIT {
+                break;
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(20));
         }
     }
 }
 
+/// Watch `stderr_reader` for lines that `ssh_kind` knows as errors, and return them when reading `stdout`. Other lines
+/// are passed on to our own stderr.
+/// `stderr_writer` is another handle to what `child` uses as stderr, to tell when all it wrote was read once it exited.
 fn supervise_stderr(
     ssh_kind: ssh::ProgramKind,
-    stderr: std::process::ChildStderr,
+    stderr_reader: std::io::PipeReader,
+    stderr_writer: std::io::PipeWriter,
     stdout: std::process::ChildStdout,
+    child: Arc<Mutex<process::Child>>,
 ) -> ReadStdoutFailOnError {
+    // While an error waits to be received, further ones are dropped, so the thread doesn't wait for a receiver and a
+    // server that causes them without end doesn't fill the memory. `None` can be dropped too, as the error is enough.
     let (send, recv) = std::sync::mpsc::sync_channel(1);
+    // Random, so the server can't send it to hide an error, and with null bytes to be unlike text.
+    let end_of_stderr = format!("\0end of stderr {:016x}\0", RandomState::new().build_hasher().finish());
+    let marker = end_of_stderr.clone();
     std::thread::Builder::new()
         .name("supervise ssh stderr".into())
         .stack_size(128 * 1024)
         .spawn(gix_trace::in_thread(move || -> std::io::Result<()> {
             let mut process_stderr = std::io::stderr();
-            for line in std::io::BufReader::new(stderr).byte_lines() {
-                let line = line?;
-                match ssh_kind.line_to_err(line.into()) {
-                    Ok(err) => {
-                        send.send(err).ok();
+            for line in std::io::BufReader::new(stderr_reader).byte_lines() {
+                let mut line = line?;
+                // A line without newline may precede the marker.
+                let is_end = line.ends_with(marker.as_bytes());
+                if is_end {
+                    line.truncate(line.len() - marker.len());
+                }
+                if !(is_end && line.is_empty()) {
+                    match ssh_kind.line_to_err(line.into()) {
+                        Ok(err) => {
+                            send.try_send(Some(err)).ok();
+                        }
+                        Err(line) => {
+                            process_stderr.write_all(&line).ok();
+                            writeln!(&process_stderr).ok();
+                        }
                     }
-                    Err(line) => {
-                        process_stderr.write_all(&line).ok();
-                        writeln!(&process_stderr).ok();
-                    }
+                }
+                if is_end {
+                    send.try_send(None).ok();
                 }
             }
             Ok(())
         }))
         .expect("named threads with small stack work on all platforms");
-    ReadStdoutFailOnError { read: stdout, recv }
+    ReadStdoutFailOnError {
+        recv,
+        read: stdout,
+        stderr: Some(stderr_writer),
+        end_of_stderr,
+        child,
+    }
 }
 
 impl client::blocking_io::Transport for SpawnProcessOnDemand {
@@ -276,7 +362,15 @@ impl client::blocking_io::Transport for SpawnProcessOnDemand {
         service: Service,
         extra_parameters: &'a [(&'a str, Option<&'a str>)],
     ) -> std::result::Result<SetServiceResponse<'_>, client::Error> {
-        let (cmd, ssh_kind, cmd_name) = self.prepare_command(service)?;
+        let (mut cmd, ssh_kind, cmd_name) = self.prepare_command(service)?;
+        let ssh = match ssh_kind {
+            Some(ssh_kind) => {
+                let (reader, writer) = std::io::pipe()?;
+                cmd = cmd.stderr(writer.try_clone()?.into());
+                Some((ssh_kind, reader, writer))
+            }
+            None => None,
+        };
         let envs = std::mem::take(&mut self.envs);
         let into_std_command = |mut cmd: gix_command::Prepare, command: &std::ffi::OsStr| {
             cmd.stdin = Stdio::piped();
@@ -320,17 +414,22 @@ impl client::blocking_io::Transport for SpawnProcessOnDemand {
                 });
             }
         };
-        let stdout: Box<dyn std::io::Read + Send> = match ssh_kind {
-            Some(ssh_kind) => Box::new(supervise_stderr(
+        let stdin = child.stdin.take().expect("stdin configured");
+        let stdout = child.stdout.take().expect("stdout configured");
+        let child = Arc::new(Mutex::new(child));
+        let stdout: Box<dyn std::io::Read + Send> = match ssh {
+            Some((ssh_kind, stderr_reader, stderr_writer)) => Box::new(supervise_stderr(
                 ssh_kind,
-                child.stderr.take().expect("configured beforehand"),
-                child.stdout.take().expect("configured"),
+                stderr_reader,
+                stderr_writer,
+                stdout,
+                Arc::clone(&child),
             )),
-            None => Box::new(child.stdout.take().expect("stdout configured")),
+            None => Box::new(stdout),
         };
         self.connection = Some(Connection::new_for_spawned_process(
             stdout,
-            child.stdin.take().expect("stdin configured"),
+            stdin,
             self.desired_version,
             self.path.clone(),
             self.trace,
