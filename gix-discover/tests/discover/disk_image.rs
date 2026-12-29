@@ -61,7 +61,8 @@ pub fn with_mount(mut root: TempDir, image: &Path, test: impl FnOnce(&Path, &Pat
     cleanup
 }
 
-// Like make_exfat_repo_darwin.sh, take the first device (the whole disk).
+// Like make_exfat_repo_darwin.sh, take the first device. An APFS image may list
+// its synthesized container first, but detaching that also ejects the image.
 // After an unmount followed by a busy eject the mount point no longer works.
 fn whole_disk(stdout: &[u8]) -> Option<&Path> {
     let first = stdout.split(u8::is_ascii_whitespace).find(|field| !field.is_empty())?;
