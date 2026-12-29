@@ -37,6 +37,19 @@ committer dates with offsets, committer dates alone, and hidden dates.
 Offsets appear as `+2`, `-8`, or `+5.75`. Historical offsets that need more
 precision display minutes and, when present, seconds.
 
+Set a shorter author label by adding a `tix.authorAlias` entry.
+
+```sh
+git config --add tix.authorAlias 'codex@openai.com=[C]'
+git config --add tix.authorAlias 'Codex=[C]'
+```
+
+The label replaces the entire displayed name, including any brackets. An
+empty label omits the name. Tix matches the recorded email before mailmap,
+or the name when a trailer has no email, as in `Assisted-by: Codex`.
+Matching ignores ASCII case. The last matching entry wins. Full-email mode
+shows the full identity for human authors.
+
 ## Undo and redo
 
 `tix op` (or `tix op log`) shows this worktree's operation history, newest first,

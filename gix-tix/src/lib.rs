@@ -1565,13 +1565,13 @@ fn event_loop(
         }
         Some(monitor)
     };
-    let (mut repository_is_bare, mut mailmap, mut ref_snapshot, mut worktree_head_unborn, configured_author) = {
+    app.configure_author_display(Some(&view_repository));
+    let (mut repository_is_bare, mut mailmap, mut ref_snapshot, mut worktree_head_unborn) = {
         let bare = view_repository.workdir().is_none();
         let mailmap = view_repository.open_mailmap();
         let refs = history::snapshot(&view_repository, &revisions, &hide, false)?;
         let unborn = !bare && view_repository.head()?.is_unborn();
-        let configured_author = configured_author_identity(&view_repository);
-        (bare, mailmap, refs, unborn, configured_author)
+        (bare, mailmap, refs, unborn)
     };
     if recovered_at_startup {
         repository = view_repository.into_sync();
@@ -1593,7 +1593,6 @@ fn event_loop(
     app.structural_diff_settings.colored = !Colored::ansi_color_disabled_memoized();
     app.set_enhanced_keyboard(enhanced_keyboard);
     let mut tree_selection_refs = None;
-    app.set_configured_author(configured_author);
     app.set_view_tips(&ref_snapshot.view_tips);
     app.set_worktree_head_unborn(worktree_head_unborn);
     app.set_worktree_branch(current_worktree_branch(&ref_snapshot));
@@ -1742,7 +1741,7 @@ fn event_loop(
         )? {
             recovered.object_cache_size(None);
             mailmap = recovered.open_mailmap();
-            app.set_configured_author(configured_author_identity(&recovered));
+            app.configure_author_display(Some(&recovered));
             fill_repository.path.clone_from(&repository_path);
             fill_repository.bare = true;
             fill_repository.retain = false;
@@ -2088,7 +2087,7 @@ fn event_loop(
                         let next_repository_path = next_repository.git_dir().to_owned();
                         let next_repository_is_bare = next_repository.workdir().is_none();
                         let next_mailmap = next_repository.open_mailmap();
-                        let next_configured_author = configured_author_identity(&next_repository);
+                        app.configure_author_display(Some(&next_repository));
                         drop(next_repository);
 
                         repository_path = next_repository_path;
@@ -2116,7 +2115,6 @@ fn event_loop(
                         app.worktree_changes.error = None;
                         app.set_worktree_conflicted(false);
                         app.set_worktree_changes_available(!repository_is_bare);
-                        app.set_configured_author(next_configured_author);
                         app.set_view_tips(&ref_snapshot.view_tips);
                         app.set_worktree_head_unborn(worktree_head_unborn);
                         app.set_worktree_branch(current_worktree_branch(&ref_snapshot));
@@ -2601,11 +2599,11 @@ fn event_loop(
             };
             match open_repository(&repository_path, repository_is_bare, false) {
                 Ok(configured_repository) => {
-                    app.set_configured_author(configured_author_identity(&configured_repository));
+                    app.configure_author_display(Some(&configured_repository));
                 }
                 Err(err) => {
-                    tracing::warn!(error = %err, "could not refresh configured Git author");
-                    app.set_configured_author(None);
+                    tracing::warn!(error = %err, "could not refresh configured author display");
+                    app.configure_author_display(None);
                 }
             }
             let Some(next) = retry_after_worktree_removal(
@@ -3263,7 +3261,7 @@ fn event_loop(
                                 let common_repository = recover_common_repository(&common_dir)
                                     .or_raise(|| message("could not leave the worktree before removing it"))?;
                                 mailmap = common_repository.open_mailmap();
-                                app.set_configured_author(configured_author_identity(&common_repository));
+                                app.configure_author_display(Some(&common_repository));
                                 repository_path.clone_from(&common_dir);
                                 repository_is_bare = true;
                                 fill_repository.path.clone_from(&common_dir);
@@ -4488,9 +4486,7 @@ fn event_loop(
                             .rows
                             .iter()
                             .find(|row| row.id == id)
-                            .map(|row| {
-                                ui::commit_diff_title(row, app.title(row), &mailmap, app.use_mailmap, app.show_emails)
-                            })
+                            .map(|row| ui::commit_diff_title(&app, row, app.title(row), &mailmap))
                             .ok_or_raise(|| message("selected commit is no longer available"))?,
                         app::TreeDiffTarget::Branch { base, tip } => {
                             format!("{}..{}", base.to_hex_with_len(7), tip.to_hex_with_len(7)).into()

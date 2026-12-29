@@ -714,6 +714,7 @@ pub(crate) struct App {
     time_travel_animation: Option<(ObjectId, usize)>,
     attributions: Vec<Attribution>,
     configured_author: Option<gix::actor::Identity>,
+    pub(crate) author_aliases: Vec<(BString, String)>,
     #[cfg(test)]
     test_lanes: Vec<String>,
     pub selected: Option<usize>,
@@ -860,6 +861,7 @@ impl App {
             time_travel_animation: None,
             attributions: Vec::new(),
             configured_author: None,
+            author_aliases: Vec::new(),
             #[cfg(test)]
             test_lanes: Vec::new(),
             selected: None,
@@ -1206,6 +1208,25 @@ impl App {
         self.active_branch = branch;
     }
 
+    pub(crate) fn configure_author_display(&mut self, repository: Option<&gix::Repository>) {
+        self.configured_author = repository.and_then(crate::configured_author_identity);
+        self.author_aliases = repository
+            .and_then(|repo| repo.config_snapshot().plumbing().strings("tix.authorAlias"))
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|entry| {
+                let (key, label) = entry.split_once_str(b"=")?;
+                let key = key.trim();
+                let label = label.to_str().ok()?;
+                if key.is_empty() || label.chars().any(char::is_control) {
+                    return None;
+                }
+                Some((key.into(), label.to_owned()))
+            })
+            .collect();
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_configured_author(&mut self, author: Option<gix::actor::Identity>) {
         self.configured_author = author;
     }

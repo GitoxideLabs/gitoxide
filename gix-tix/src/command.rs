@@ -644,6 +644,7 @@ fn write_history(
     let authors = gix::parallel::OwnShared::new(gix::parallel::Mutable::new(crate::history::Authors::default()));
     let refs = crate::history::snapshot(repository, revisions, hide, false)?;
     let mut app = crate::app::App::new(usize::MAX);
+    app.configure_author_display(Some(repository));
     app.id_mode = crate::app::IdMode::Commit;
     let mut decorations = crate::history::Decorations::default();
     let mut history_graph = None;
@@ -3308,6 +3309,33 @@ mod tests {
         assert!(
             output.contains("2000-01-03 +0 author main"),
             "UTC is explicit even when the configured author uses UTC\n{output}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn show_applies_configured_author_aliases_before_mailmap() -> gix_error::TestResult {
+        let fixture = gix_testtools::scripted_fixture_read_only("history.sh")?;
+        let repository = crate::test_repository::open_with(
+            fixture,
+            [
+                "tix.authorAlias=codex@openai.com=[older]",
+                "tix.authorAlias=CODEX@OPENAI.COM=[C]",
+                "tix.authorAlias=noreply@anthropic.com=",
+                "tix.authorAlias=opus 4.7=[O]",
+            ],
+        )?;
+        let mut output = Vec::new();
+        write_history(
+            &repository,
+            &[OsString::from("topic")],
+            &[OsString::from("v1")],
+            &mut output,
+        )?;
+        let output = String::from_utf8(output)?;
+        assert!(
+            output.contains("2000-01-04 +0 [C] Co: Human Coauthor As: [O]"),
+            "aliases match author emails and name-only attributions, and an empty alias omits a co-author\n{output}"
         );
         Ok(())
     }

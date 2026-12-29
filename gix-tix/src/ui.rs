@@ -956,6 +956,7 @@ fn draw_history(
                         id_mode,
                         change_id: app.change_id(row.id),
                         configured_author: app.configured_author(),
+                        author_aliases: &app.author_aliases,
                         show_author_name,
                         show_emails: app.show_emails && !compact_history,
                         show_trailers,
@@ -2252,20 +2253,20 @@ fn path_change_color(change: &crate::app::PathChange) -> Color {
     }
 }
 
-pub(crate) fn commit_diff_title(
-    row: &CommitRow,
-    title: &BStr,
-    mailmap: &gix::mailmap::Snapshot,
-    use_mailmap: bool,
-    show_emails: bool,
-) -> BString {
-    let author = author_label(row.author, mailmap, use_mailmap, show_emails && !row.author.is_bot());
-    let author = if row.author.is_bot() {
-        format!("[{author}]")
-    } else {
-        author
-    };
-    let mut out: BString = format!("{} {author} ", row.id.to_hex_with_len(7)).into();
+pub(crate) fn commit_diff_title(app: &App, row: &CommitRow, title: &BStr, mailmap: &gix::mailmap::Snapshot) -> BString {
+    let author = author_label(
+        row.author,
+        mailmap,
+        app.use_mailmap,
+        app.show_emails,
+        row.author.is_bot(),
+        &app.author_aliases,
+    );
+    let mut out: BString = format!("{} ", row.id.to_hex_with_len(7)).into();
+    if let Some(author) = author {
+        out.extend_from_slice(author.as_bytes());
+        out.push(b' ');
+    }
     out.extend_from_slice(title);
     out
 }
@@ -3189,6 +3190,7 @@ struct MetadataOptions<'a> {
     id_mode: IdMode,
     change_id: gix::hash::ChangeId,
     configured_author: Option<&'a gix::actor::Identity>,
+    author_aliases: &'a [(BString, String)],
     show_author_name: bool,
     show_emails: bool,
     show_trailers: bool,
@@ -3257,6 +3259,7 @@ fn metadata_columns<'a>(
         id_mode,
         change_id,
         configured_author,
+        author_aliases,
         show_author_name,
         show_emails,
         show_trailers,
@@ -3397,19 +3400,22 @@ fn metadata_columns<'a>(
     let mut author_spans = Vec::new();
     let mut attribution_spans = Vec::new();
     if show_author_name {
-        let author = author_label(row.author, mailmap, use_mailmap, show_emails && !row.author.is_bot());
+        let copying_author = copy_feedback == Some(CopyKind::Author);
+        let author = author_label(
+            row.author,
+            mailmap,
+            use_mailmap,
+            show_emails,
+            row.author.is_bot(),
+            if copying_author { &[] } else { author_aliases },
+        );
         let mut author_style = actor_style(row.author, configured_author, mailmap);
-        if copy_feedback == Some(CopyKind::Author) {
+        if copying_author {
             author_style = author_style.fg(Color::Reset);
         }
-        author_spans.push(Span::styled(
-            if row.author.is_bot() {
-                format!("[{author}] ")
-            } else {
-                format!("{author} ")
-            },
-            author_style,
-        ));
+        if let Some(author) = author {
+            author_spans.push(Span::styled(format!("{author} "), author_style));
+        }
         if show_trailers {
             type Group = (&'static str, Vec<&'static str>, Vec<(String, Style)>);
             let mut groups: Vec<Group> = Vec::new();
@@ -3424,16 +3430,20 @@ fn metadata_columns<'a>(
                 let actors: Vec<_> = attributions
                     .iter()
                     .filter(|actor| actor.kind == kind)
-                    .map(|actor| {
+                    .filter_map(|actor| {
                         let name = if actor.author == row.author {
                             "*".to_owned()
                         } else {
-                            let name =
-                                author_label(actor.author, mailmap, use_mailmap, show_emails && !actor.is_agent());
-                            if actor.is_agent() { format!("[{name}]") } else { name }
+                            author_label(
+                                actor.author,
+                                mailmap,
+                                use_mailmap,
+                                show_emails,
+                                actor.is_agent(),
+                                author_aliases,
+                            )?
                         };
-                        let style = actor_style(actor.author, configured_author, mailmap);
-                        (name, style)
+                        Some((name, actor_style(actor.author, configured_author, mailmap)))
                     })
                     .collect();
                 if actors.is_empty() {
@@ -3540,6 +3550,7 @@ pub(crate) fn plain_history_metadata(
             id_mode: app.effective_id_mode(),
             change_id: app.change_id(row.id),
             configured_author: app.configured_author(),
+            author_aliases: &app.author_aliases,
             show_author_name: app.name_mode != NameMode::None,
             show_emails: app.show_emails,
             show_trailers: app.name_mode == NameMode::All && app.show_trailers,
@@ -3578,6 +3589,7 @@ pub(crate) fn todo_metadata(app: &App, row: &CommitRow, mailmap: &gix::mailmap::
             id_mode: IdMode::Off,
             change_id: row.id.into(),
             configured_author: app.configured_author(),
+            author_aliases: &app.author_aliases,
             show_author_name: app.name_mode != crate::app::NameMode::None,
             show_emails: app.show_emails,
             show_trailers: app.name_mode == crate::app::NameMode::All && app.show_trailers,
@@ -3635,7 +3647,19 @@ fn author_label(
     mailmap: &gix::mailmap::Snapshot,
     use_mailmap: bool,
     show_email: bool,
-) -> String {
+    is_agent: bool,
+    aliases: &[(BString, String)],
+) -> Option<String> {
+    let key = if author.email.is_empty() {
+        author.name
+    } else {
+        author.email
+    };
+    if (!show_email || is_agent)
+        && let Some((_, label)) = aliases.iter().rev().find(|(alias, _)| key.eq_ignore_ascii_case(alias))
+    {
+        return (!label.is_empty()).then(|| label.clone());
+    }
     let identity = gix::actor::IdentityRef {
         name: author.name,
         email: author.email,
@@ -3645,11 +3669,13 @@ fn author_label(
     } else {
         identity
     };
-    if show_email {
+    Some(if is_agent {
+        format!("[{}]", identity.name.to_str_lossy())
+    } else if show_email {
         format!("{} <{}>", identity.name.to_str_lossy(), identity.email.to_str_lossy())
     } else {
         identity.name.to_str_lossy().into_owned()
-    }
+    })
 }
 
 fn mapped_identity<'a>(
@@ -6370,10 +6396,12 @@ Native tests: 2s"
         };
         let mailmap =
             gix::mailmap::Snapshot::from_bytes(b"mapped author <mapped@example.com> author <author@example.com>\n");
-        let title = commit_diff_title(&row, b"subject".as_bstr(), &mailmap, true, false);
+        let mut app = App::new(1);
+        let title = commit_diff_title(&app, &row, b"subject".as_bstr(), &mailmap);
         assert_eq!(title, "0101010 mapped author subject");
+        app.show_emails = true;
         assert_eq!(
-            commit_diff_title(&row, b"subject".as_bstr(), &mailmap, true, true),
+            commit_diff_title(&app, &row, b"subject".as_bstr(), &mailmap),
             "0101010 mapped author <mapped@example.com> subject"
         );
         let changes = Changes {
@@ -6609,6 +6637,21 @@ Native tests: 2s"
         assert!(row.contains("Human <human@example.com>"));
         assert!(!row.contains("codex@openai.com"));
         assert!(!row.contains("noreply@anthropic.com"));
+
+        app.author_aliases = vec![
+            ("codex@openai.com".into(), "C".into()),
+            ("noreply@anthropic.com".into(), "Cl".into()),
+        ];
+        terminal.draw(|frame| draw(frame, &mut app, &Decorations::new()))?;
+        assert!(
+            rendered_row(&terminal).contains(" C Co, A: Cl, * Re: Human <human@example.com>"),
+            "labels replace agent names and brackets even in full-email mode"
+        );
+        assert_eq!(
+            commit_diff_title(&app, &app.rows[0], app.title(&app.rows[0]), &mailmap),
+            "0101010 C subject",
+            "commit diff headers use the same alias as history"
+        );
         Ok(())
     }
 
@@ -11762,6 +11805,7 @@ Clippy: 1s"
                 id_mode: IdMode::Commit,
                 change_id: row.id.into(),
                 configured_author: None,
+                author_aliases: &[],
                 show_author_name: true,
                 show_emails: false,
                 show_trailers: true,
@@ -11888,6 +11932,7 @@ Clippy: 1s"
                 id_mode: app.effective_id_mode(),
                 change_id: app.change_id(id),
                 configured_author: None,
+                author_aliases: &[],
                 show_author_name: false,
                 show_emails: false,
                 show_trailers: false,
