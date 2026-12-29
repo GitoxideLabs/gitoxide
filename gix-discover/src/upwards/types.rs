@@ -125,6 +125,11 @@ pub struct Options<'a> {
     /// Entries are made absolute and lexically normalized, but symlinks are not resolved. They must therefore use the
     /// physical, symlink-resolved spelling of the directory to match the path traversed during discovery.
     ///
+    /// Matching is case-sensitive. On Unix, discovery preserves the supplied case of ordinary path components
+    /// instead of querying the filesystem for their spelling. On a case-insensitive volume, starting at `limit/sub`
+    /// can therefore miss a ceiling named `Limit` where Git would stop. If `match_ceiling_dir_or_error` is false,
+    /// discovery can then find a repository above that ceiling. Use consistent casing for both paths.
+    ///
     /// Note that we ignore ceiling directories if the search directory is directly on top of one, which by default is an error
     /// if `match_ceiling_dir_or_error` is true, the default.
     pub ceiling_dirs: Vec<PathBuf>,

@@ -29,6 +29,49 @@ fn repository_at_ceiling_is_not_probed() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn ceiling_matching_can_differ_from_git_on_case_insensitive_filesystems() -> TestResult {
+    let outer = gix_testtools::scripted_fixture_read_only("make_nested_repos.sh")?;
+    let inner = outer.join("inner");
+    let start = inner.join("limit/sub");
+    let git_status = std::fs::read_to_string(outer.join("ceiling-case.exit"))?;
+    // The fixture creates both `Limit` and `limit`, but never `LIMIT`.
+    let case_insensitive = inner.join("LIMIT").try_exists()?;
+    assert_eq!(
+        git_status.trim(),
+        if case_insensitive { "128" } else { "0" },
+        "Git stops at Limit when getcwd() reports that spelling for limit/sub"
+    );
+
+    // On Windows, gix_path normally obtains the on-disk spelling through native
+    // canonicalization. On Unix, its component walker preserves the supplied case.
+    // We avoid an extra lookup, so `limit` can miss a ceiling named `Limit` even
+    // when Git's getcwd() reports `Limit`.
+    let (matching, unrelated) = if cfg!(windows) && case_insensitive {
+        ("Limit", "limit")
+    } else {
+        ("limit", "Limit")
+    };
+    let discover = |ceiling: &str| {
+        gix_discover::upwards_opts(
+            &start,
+            Options {
+                ceiling_dirs: vec![inner.join(ceiling)],
+                match_ceiling_dir_or_error: false,
+                ..Default::default()
+            },
+        )
+    };
+    let err = discover(matching).expect_err("the ceiling matches the spelling used during traversal");
+    assert!(
+        matches!(err.downcast_any_ref::<gix_discover::upwards::Error>(),
+            Some(gix_discover::upwards::Error::NoGitRepositoryWithinCeiling { path, ceiling_height: 1 }) if path == &start),
+        "the ceiling applies without changing the caller's spelling of the start directory"
+    );
+    assert_repo_is_current_workdir(discover(unrelated)?.0, &inner);
+    Ok(())
+}
+
 fn assert_repo_is_current_workdir(path: gix_discover::repository::Path, work_dir: &Path) {
     assert_eq!(
         path.into_repository_and_work_tree_directories()
