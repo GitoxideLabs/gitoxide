@@ -50,6 +50,7 @@ pub(crate) enum CommandId {
     StartReview,
     FinishReview,
     Squash,
+    Fixorb,
     SelectTree,
     SelectSubtree,
     Attach,
@@ -120,6 +121,7 @@ const BINDINGS: &[(CommandId, CommandGroup, &str, Action)] = {
         (Id::StartReview, Actions, "ar", Action::Review),
         (Id::FinishReview, Actions, "ar", Action::Review),
         (Id::Squash, Actions, "as", Action::Squash),
+        (Id::Fixorb, Actions, "af", Action::Fixorb),
         (Id::SelectTree, Actions, "", Action::SelectTree),
         (Id::SelectSubtree, Actions, "", Action::SelectSubtree),
         (Id::Attach, Actions, "ah", Action::Attach),
@@ -301,6 +303,7 @@ impl Command {
             CommandId::ForgeSync => "Refresh GitHub Actions results for this worktree in the background.",
             CommandId::StartReview => "Choose a base and review the selected history as worktree changes.",
             CommandId::FinishReview => "Finish the review and return to its recorded checkout.",
+            CommandId::Fixorb => "Move matching hunks into fixups above their nearest ancestors. Keep any remainder.",
             CommandId::Squash => "Fold the selected commit into an eligible ancestor.",
             CommandId::SelectTree => "Start or adjust a tree selection for copying or moving commits.",
             CommandId::SelectSubtree => "Select the eligible subtree for copying or moving commits.",
@@ -529,6 +532,9 @@ pub(crate) fn commands(app: &App, decorations: &Decorations, has_verifiable_sign
         }
         if app.changes_focus.is_none() && app.can_squash() {
             push(CommandId::Squash, 1, "squash", true);
+        }
+        if app.fixorb_source().is_some() {
+            push(CommandId::Fixorb, 1, "fixorb", true);
         }
         if app.can_select_tree() {
             push(CommandId::SelectTree, 1, "select tree", true);
@@ -824,7 +830,11 @@ mod tests {
                 .expect("an eligible root offers both selection commands");
             assert_eq!(command.key(), None, "selection commands have no prefix shortcut");
         }
-        for old_key in ['y', 'm', 't', 'f'] {
+        assert!(!has(&catalog, CommandId::Fixorb), "the root cannot receive fixups");
+        app.select_commit(id(3));
+        assert!(has(&commands(&app, &decorations, false), CommandId::Fixorb));
+        app.select_commit(id(2));
+        for old_key in ['y', 'm', 't'] {
             assert_eq!(
                 shortcut_action(CommandGroup::Actions, old_key),
                 None,
@@ -1082,6 +1092,7 @@ mod tests {
             CommandId::Spill,
             CommandId::Split,
             CommandId::Squash,
+            CommandId::Fixorb,
         ] {
             assert!(
                 !has(&catalog, unavailable),

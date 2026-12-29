@@ -527,6 +527,7 @@ pub(crate) enum Action {
     Push,
     ForgeSync,
     Squash,
+    Fixorb,
     SelectTree,
     SelectSubtree,
     PreviousTreeLeaf,
@@ -594,6 +595,7 @@ pub(crate) enum Effect {
     Fetch(BString),
     Push(BString),
     ForgeSync,
+    Fixorb(ObjectId),
     Squash {
         source: ObjectId,
         target: ObjectId,
@@ -2411,6 +2413,7 @@ impl App {
                 | Action::Push
                 | Action::ForgeSync
                 | Action::Squash
+                | Action::Fixorb
                 | Action::SelectTree
                 | Action::SelectSubtree
                 | Action::Stash
@@ -2953,6 +2956,7 @@ impl App {
                 )];
             }
             Action::ForgeSync if self.forge_sync_available => return vec![Effect::ForgeSync],
+            Action::Fixorb => return self.fixorb_source().map(Effect::Fixorb).into_iter().collect(),
             Action::Squash if self.can_squash() => {
                 let source = self.rows[self.selected.expect("squash requires a selection")].id;
                 self.squash_source = Some(source);
@@ -4034,6 +4038,24 @@ impl App {
                 .selected
                 .and_then(|index| self.rows.get(index))
                 .is_some_and(|row| self.hidden_branch_updates.contains_key(&row.id))
+    }
+
+    pub(crate) fn fixorb_source(&self) -> Option<ObjectId> {
+        let source = self.cached_row(&self.selected_history_commit()?)?;
+        let [parent] = source.parent_ids.as_slice() else {
+            return None;
+        };
+        let parent = self.cached_row(parent)?;
+        (!self.has_conflict_marker()
+            && !source.is_empty
+            && [source, parent].iter().all(|row| {
+                row.parent_ids.len() == 1
+                    && !row.is_review
+                    && row.signature != SignatureState::PendingRebase
+                    && !self.hidden_rows.contains(&row.id)
+                    && !self.auto_merges.contains_key(&row.id)
+            }))
+        .then_some(source.id)
     }
 
     pub(crate) fn can_squash(&self) -> bool {
@@ -8599,6 +8621,11 @@ mod tests {
         complete(&mut app);
         app.selected = app.rows.iter().position(|row| row.id == id(5));
 
+        assert_eq!(
+            app.update(Action::Fixorb),
+            vec![Effect::Fixorb(id(5))],
+            "fixorb uses the selected source"
+        );
         assert!(app.can_squash());
         assert!(app.update(Action::Squash).is_empty());
         assert!(app.squash_selection_active());

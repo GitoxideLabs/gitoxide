@@ -21,14 +21,7 @@ pub(super) fn run(repository: &gix::Repository, args: Args) -> Result<()> {
         !repository.head()?.is_unborn(),
         "cannot delete a commit from an unborn HEAD"
     );
-    let (commit_id, resolved_graph) = super::resolve_commit(repository, &args.revision, "delete target")?;
-    let graph = match resolved_graph {
-        Some(graph) => graph,
-        None => {
-            let hidden = crate::history::available_hidden_revisions(repository, &[], true)?.0;
-            edit::loaded_explicit_view_graph(repository, &["HEAD".into(), commit_id.to_string().into()], &hidden)?
-        }
-    };
+    let (commit_id, graph) = super::resolve_edit_target(repository, &args.revision, "delete target")?;
     let Perform::Complete(outcome) = edit::delete::perform_conflict(
         repository.clone(),
         &graph,

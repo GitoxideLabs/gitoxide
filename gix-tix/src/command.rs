@@ -74,6 +74,12 @@ enum Command {
     Spill(Spill),
     /// Split HEAD by amending worktree changes into it and committing staged index changes on top.
     Split(Split),
+    /// Move matching hunks into fixup commits immediately above their nearest targets in the stack.
+    Fixorb {
+        /// Git revision or Tix change ID to distribute. Unmatched changes stay in this commit.
+        #[arg(value_name = "REV", default_value = "HEAD")]
+        revision: OsString,
+    },
     /// Save staged changes, or tracked and untracked changes with a clean index, in a stash associated with HEAD's change ID.
     Stash {
         #[command(subcommand)]
@@ -505,6 +511,19 @@ impl Platform {
                     selected_paths.as_deref(),
                 )?;
             }
+            Command::Fixorb { revision } => {
+                let _guard = crate::edit::mutation_lock(&repository)?;
+                let (source, graph) = resolve_edit_target(&repository, &revision, "fixorb source")?;
+                if let Some(outcome) = crate::edit::fixorb::perform(&repository, &graph, source, |_| {})? {
+                    record_undo(&repository, "fixorb", Ok(outcome.ref_changes));
+                    print_ref_rewrites(&repository, &outcome.ref_rewrites)?;
+                    if let Some(notice) = outcome.notice {
+                        eprintln!("{notice}");
+                    }
+                } else {
+                    eprintln!("no hunks matched earlier commits in this stack");
+                }
+            }
             Command::Split(args) => {
                 let graph = crate::edit::loaded_view_graph(&repository)?;
                 split(repository, &graph, args)?;
@@ -873,6 +892,26 @@ fn resolve_commit(
             }
         }
     }
+}
+
+fn resolve_edit_target(
+    repository: &gix::Repository,
+    revision: &OsStr,
+    description: &str,
+) -> Result<(gix::ObjectId, crate::history::HistoryGraph)> {
+    let (commit_id, resolved_graph) = resolve_commit(repository, revision, description)?;
+    let graph = match resolved_graph {
+        Some(graph) => graph,
+        None => {
+            let hidden = crate::history::available_hidden_revisions(repository, &[], true)?.0;
+            crate::edit::loaded_explicit_view_graph(
+                repository,
+                &["HEAD".into(), commit_id.to_string().into()],
+                &hidden,
+            )?
+        }
+    };
+    Ok((commit_id, graph))
 }
 
 fn transplant(repository: gix::Repository, args: Transplant) -> Result<()> {
@@ -3623,6 +3662,40 @@ mod tests {
                 .any(|line| line.contains("base @ ") && line.contains(&short_head)),
             "a HEAD base separator retains the marker: {base:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fixorb_defaults_to_head_and_records_one_undo_without_consuming_local_changes() -> gix::error::TestResult {
+        let fixture = gix_testtools::scripted_fixture_writable_with_args(
+            "fixorb.sh",
+            ["base"],
+            gix_testtools::Creation::CopyFromReadOnly,
+        )?;
+        let repo = crate::test_repository::open(fixture.path())?;
+        let before = repo.head_commit()?;
+        let index = std::fs::read(repo.index_path())?;
+        Cli::try_parse_from(["tix", "fixorb"])?
+            .platform
+            .run_as_initialized(repo.clone().into_sync(), Invocation::Tix)?;
+        let tip = repo.head_commit()?;
+        assert_eq!(
+            tip.message_raw()?,
+            "fixup! corrections\n",
+            "the parent last changed this line"
+        );
+        assert_eq!(tip.tree_id()?, before.tree_id()?);
+        assert_eq!(
+            tip.parent_ids().next(),
+            before.parent_ids().next(),
+            "the target stays intact"
+        );
+        assert_eq!(std::fs::read(repo.index_path())?, index, "staged changes survive");
+        assert_eq!(std::fs::read(fixture.path().join("local"))?, b"unstaged");
+        crate::edit::undo::plan_undo(&repo)?
+            .expect("fixorb recorded the rewrite")
+            .apply(&repo)?;
+        assert_eq!(repo.head_id()?, before.id);
         Ok(())
     }
 

@@ -5067,6 +5067,38 @@ fn event_loop(
                         Err(err) => app.leave_error(format!("rebase: {err:#}")),
                     }
                 }
+                Effect::Fixorb(source) => {
+                    fill_repository.retain = false;
+                    fill_repository.retained = None;
+                    let result = run_with_todo_progress(terminal, |report| {
+                        let graph = history_graph
+                            .as_ref()
+                            .ok_or_raise(|| message("fixorb requires a completed history graph"))?;
+                        let repository = open_repository(&repository_path, repository_is_bare, false)?;
+                        edit::fixorb::perform(&repository, graph, source, report)
+                    });
+                    match result {
+                        Ok(Some(outcome)) => {
+                            leave_recorded_success(
+                                &mut app,
+                                &repository_path,
+                                repository_is_bare,
+                                "fixorb",
+                                &outcome.ref_changes,
+                                outcome
+                                    .notice
+                                    .unwrap_or_else(|| format!("distributed fixes from {}", source.to_hex_with_len(7))),
+                            );
+                            if let Some(selected) = outcome.selected {
+                                app.select_commit_after_refresh(selected);
+                            }
+                            invalidate_worktree_changes(&mut worktree_changes);
+                            refresh_pending = true;
+                        }
+                        Ok(None) => app.leave_attention("no hunks matched earlier commits in this stack"),
+                        Err(err) => app.leave_error(format!("fixorb: {err:#}")),
+                    }
+                }
                 Effect::Squash { source, target } => {
                     fill_repository.retain = false;
                     fill_repository.retained = None;
@@ -15425,6 +15457,7 @@ added
             ('u', Action::RebaseUpdate),
             ('r', Action::Review),
             ('s', Action::Squash),
+            ('f', Action::Fixorb),
             ('h', Action::Attach),
             ('x', Action::RemoveFromAutoMerge),
         ] {

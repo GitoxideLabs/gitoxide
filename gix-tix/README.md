@@ -72,6 +72,24 @@ To discard temporary commits after finishing a review, delete them newest
 first. To cancel directly from a review commit with no descendants, delete
 that commit to return to the saved checkout.
 
+## Distributing corrections with fixorb
+
+Select a commit in history and press `a f` or choose **fixorb** from the
+command menu. In the shell, run `tix fixorb [REV]` with a Git revision or Tix
+change ID. The default is `HEAD`.
+
+Tix follows each text hunk back to the closest commit that changed overlapping
+lines in the same path. An insertion can match either neighboring line.
+The search starts at the selected commit’s parent and stops before the stack
+base, including a visible fork, merge, root or hidden boundary. Pending
+replays and review commits also stop the search.
+
+Each match goes into one `fixup! <subject>` commit immediately above its
+target. Tix replays the intervening commits and keeps only unmatched changes
+in the selected commit, including new files, binary changes and mode changes.
+If nothing remains, Tix removes that commit. If nothing matches, history stays
+as it was. Use `tix op undo` to reverse the entire operation.
+
 ## Saving unfinished work
 
 If you have staged changes, `tix stash` saves only those changes. With a clean

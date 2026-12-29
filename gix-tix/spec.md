@@ -32,6 +32,10 @@ to the branch tip. Tix keeps the later work reachable and replays it as needed.
 Show which changes still await replay. If a conflict interrupts the trip,
 explain where it stopped and how to proceed.
 
+**Distribute corrections.** A commit can contain fixes for several earlier
+patches. Keep each group of fixes reviewable directly above the patch it
+corrects. Leave unmatched work in place and preserve the combined result.
+
 **Review a series.** A reviewer can inspect the combined effect of a range
 as local changes, make corrections, and finish the review to return to the
 saved checkout. Back in history, they can tell which patches they reviewed

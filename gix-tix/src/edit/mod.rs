@@ -125,6 +125,7 @@ pub(crate) mod create;
 pub(crate) mod delete;
 pub(crate) mod discard;
 pub(crate) mod enrich;
+pub(crate) mod fixorb;
 pub(crate) mod head;
 pub(crate) mod rebase;
 pub(crate) mod replay_refs;
