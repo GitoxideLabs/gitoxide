@@ -119,4 +119,32 @@ mod optimize_chunk_size_and_thread_limit {
             );
         }
     }
+
+    mod edge_cases {
+        use gix_parallel::optimize_chunk_size_and_thread_limit;
+
+        #[test]
+        fn zero_available_threads_clamps_to_one_without_panicking() {
+            assert_eq!(
+                optimize_chunk_size_and_thread_limit(1, Some(10), None, Some(0)),
+                (5, Some(1), 1),
+            );
+            assert_eq!(
+                optimize_chunk_size_and_thread_limit(50, None, None, Some(0)),
+                (50, Some(1), 1),
+            );
+        }
+
+        #[test]
+        fn large_thread_limit_saturates_without_overflow_or_div_by_zero() {
+            assert_eq!(
+                optimize_chunk_size_and_thread_limit(1, Some(10), Some(usize::MAX), Some(4)),
+                (1, Some(5), 5),
+            );
+            assert_eq!(
+                optimize_chunk_size_and_thread_limit(1, Some(10), Some(1usize << (usize::BITS - 1)), Some(4)),
+                (1, Some(5), 5),
+            );
+        }
+    }
 }
