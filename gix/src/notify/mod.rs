@@ -194,8 +194,7 @@ mod classify;
 mod excludes;
 #[cfg(feature = "status-monitor")]
 pub(crate) use excludes::PathCache;
-#[cfg(target_os = "macos")]
-mod external_ignores;
+mod external_files;
 mod inventory;
 mod recovery;
 pub use recovery::CoverageStatus;
@@ -262,8 +261,8 @@ pub struct Layout {
     ///
     /// Includes `HEAD` for branch-conditioned configuration, configured pattern files even when missing,
     /// and the selected fallbacks for absent optional candidates. Ignore-aware worktree coverage
-    /// also observes external ignore files.
-    /// Configuration and attribute dependencies stay within repository roots.
+    /// also observes external ignore files. Configuration dependencies include external sources.
+    /// Attribute dependencies stay within repository roots.
     pub dependencies: Vec<Dependency>,
 }
 
@@ -1030,13 +1029,13 @@ impl Domain {
 /// stream, but each checkout has its own ignore rules and recovers independently from lost file events.
 /// With [`WorktreeCoverage::All`], recursive watches can overlap Git metadata or nested checkouts.
 ///
-/// Repository subscriptions stay within the selected checkouts and their private and shared Git directories, without
-/// additional parent subscriptions to detect replacement of an entire root directory. External
-/// configuration and attribute files are not watched unless supplied in [`Options::additional_paths`].
-/// Ignore-aware worktree coverage also observes external ignore dependencies. On macOS the pool
-/// shares file watches independently of directory watches, so unrelated activity under the files'
-/// parent directories stays out of FSEvents streams. Reopen the repository to read current external
-/// configuration.
+/// Directory subscriptions cover the selected checkouts and their private and shared Git directories, without
+/// additional parent subscriptions to detect replacement of an entire root directory. Metadata monitoring
+/// also watches external Git configuration by file name, including active includes and missing optional sources.
+/// Reopen the repository after a configuration invalidation to read the current values. Ignore-aware worktree
+/// coverage also observes external configuration and ignore dependencies. Both use their configured names
+/// so periodic checks can detect retargeted parent symlinks. External attribute files can be supplied in
+/// [`Options::additional_paths`].
 ///
 /// When the filesystem reports lost events, [`service()`](Self::service) repairs the affected watches
 /// and reports which cached data needs refreshing. The monitor reinstalls watches on replaced roots
@@ -1054,8 +1053,7 @@ pub struct RepositoryMonitor {
     options: Options,
     metadata: Domain,
     worktree: Domain,
-    #[cfg(target_os = "macos")]
-    external_ignores: external_ignores::Watcher,
+    external_files: external_files::Watcher,
     directories: HashTable<PathBuf>,
     nested_repositories: HashSet<PathBuf>,
     index_fingerprint: Option<gix_hash::ObjectId>,
@@ -1087,11 +1085,11 @@ pub struct RepositoryMonitor {
 impl Repository {
     /// List configuration, ignore and attribute sources selected with this repository's permissions.
     ///
-    /// Includes external paths and missing candidates before [`Layout::dependencies`] restricts
-    /// native watches to the monitor's coverage. This does not start watches. To observe additional
-    /// sources, select the desired dependencies, assign IDs with [`InvalidationPath::from_dependency()`]
-    /// and pass them in [`Options::additional_paths`]. Recompute from a freshly opened repository
-    /// after configuration or branch changes and use [`RepositoryMonitor::update_subscriptions()`].
+    /// Includes external paths and missing candidates before [`Layout::dependencies`] selects
+    /// sources for the monitor's coverage. This does not start watches. To observe sources beyond
+    /// that coverage, assign IDs with [`InvalidationPath::from_dependency()`] and pass them in
+    /// [`Options::additional_paths`]. Recompute from a freshly opened repository after configuration
+    /// or branch changes and use [`RepositoryMonitor::update_subscriptions()`].
     pub fn notification_dependencies(&self) -> Result<Vec<Dependency>> {
         self.collect_notification_dependencies(true)
     }
@@ -1153,8 +1151,7 @@ impl Repository {
             options,
             metadata: Domain::default(),
             worktree: Domain::default(),
-            #[cfg(target_os = "macos")]
-            external_ignores: external_ignores::Watcher::default(),
+            external_files: external_files::Watcher::default(),
             directories: HashTable::new(),
             nested_repositories: HashSet::new(),
             index_fingerprint: None,
@@ -1192,6 +1189,10 @@ impl Layout {
     }
 
     pub(crate) fn for_options(repo: &Repository, options: &Options) -> Result<Self> {
+        Self::with_external_files(repo, options).map(|(layout, _)| layout)
+    }
+
+    fn with_external_files(repo: &Repository, options: &Options) -> Result<(Self, external_files::Paths)> {
         let filesystem = repo
             .config
             .fs_capabilities(None)
@@ -1221,45 +1222,50 @@ impl Layout {
             index,
             dependencies: Vec::new(),
         };
+        let mut files = external_files::Paths::new();
         if !dependencies {
-            return Ok(layout);
+            return Ok((layout, files));
         }
-        for dependency in repo.collect_notification_dependencies(options.metadata)? {
-            // Observe a symlink's target as well as replacement of the link itself.
-            if let (Some(parent), Some(name)) = (dependency.path.parent(), dependency.path.file_name()) {
+        for Dependency { path, kind } in repo.collect_notification_dependencies(options.metadata)? {
+            let external = kind == DependencyKind::Configuration
+                || ignore_aware && layout.worktree.is_some() && kind == DependencyKind::Ignore;
+            let mut entry = None;
+            if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
                 let parent = if parent.as_os_str().is_empty() {
                     repo.current_dir()
                 } else {
                     parent
                 };
-                let path = absolute(parent)?.join(name);
-                if layout.contains(&path)
-                    || ignore_aware && layout.worktree.is_some() && dependency.kind == DependencyKind::Ignore
-                {
-                    // The macOS file watcher follows external symlinks from their configured name.
-                    let watch_name = cfg!(target_os = "macos") && !layout.contains(&path);
-                    layout.dependencies.push(Dependency {
-                        path,
-                        kind: dependency.kind,
-                    });
-                    if watch_name {
-                        continue;
-                    }
+                let resolved = absolute(parent)?.join(name);
+                if layout.contains(&resolved) {
+                    // Directory watches need both the link itself and its target.
+                    layout.dependencies.push(Dependency { path: resolved, kind });
+                } else if external {
+                    // A file watch follows the target itself, even if it is missing.
+                    entry = Some(resolved);
                 }
             }
-            let path = absolute(&dependency.path)?;
-            if layout.contains(&path)
-                || ignore_aware && layout.worktree.is_some() && dependency.kind == DependencyKind::Ignore
-            {
-                layout.dependencies.push(Dependency {
-                    path,
-                    kind: dependency.kind,
-                });
+            let resolved = match entry {
+                Some(entry) => entry,
+                None => absolute(&path)?,
+            };
+            if !layout.contains(&resolved) {
+                if !external {
+                    continue;
+                }
+                // Use the physical path for containment, but keep symlinks in the watched name's ancestors.
+                let name = repo.current_dir().join(path);
+                // A Windows drive-relative name can remain relative after joining.
+                let name = if name.is_absolute() { name } else { resolved.clone() };
+                let changes = files.entry(name).or_default();
+                changes.configuration |= kind == DependencyKind::Configuration;
+                changes.ignores |= kind == DependencyKind::Ignore;
             }
+            layout.dependencies.push(Dependency { path: resolved, kind });
         }
         layout.dependencies.sort();
         layout.dependencies.dedup();
-        Ok(layout)
+        Ok((layout, files))
     }
 
     fn contains(&self, path: &Path) -> bool {
@@ -1455,20 +1461,19 @@ impl RepositoryMonitor {
             return;
         }
         self.backlog = false;
-        #[cfg(target_os = "macos")]
-        if self.external_ignores.poll(now, &self.options, out, &mut self.backlog) {
+        let mut external = self.external_files.poll(now, &self.options, out, &mut self.backlog);
+        let worktree_enabled = self.worktree_enabled();
+        external.ignores &= worktree_enabled;
+        if !external.is_empty() {
+            self.metadata_dirty |= external.configuration;
+            self.index_dirty |= external.configuration;
             self.inventory_dirty = true;
             self.maintenance = Some(now);
-            self.pending_metadata.add(
-                Changes {
-                    ignores: true,
-                    worktree: Some(Scope::All),
-                    ..Changes::default()
-                },
-                now,
-                &self.options,
-                false,
-            );
+            if worktree_enabled {
+                external.worktree = Some(Scope::All);
+                external.index = external.configuration;
+            }
+            self.pending_metadata.add(external, now, &self.options, false);
         }
         for worktree in [false, true] {
             let domain = if worktree {
@@ -1571,8 +1576,7 @@ impl RepositoryMonitor {
         let now = Instant::now();
         #[cfg(feature = "status-monitor")]
         self.rescan_retained(now);
-        #[cfg(target_os = "macos")]
-        self.external_ignores.rescan(now, &mut self.pending_statistics);
+        self.external_files.rescan(now, &mut self.pending_statistics);
         self.coverage_lost(false, now);
     }
 
@@ -1700,8 +1704,7 @@ impl RepositoryMonitor {
             || [
                 &self.metadata.watcher,
                 &self.worktree.watcher,
-                #[cfg(target_os = "macos")]
-                &self.external_ignores.native,
+                &self.external_files.native,
             ]
             .into_iter()
             .flatten()
@@ -1714,8 +1717,7 @@ impl RepositoryMonitor {
             self.pending_metadata.deadline,
             self.pending_worktree.deadline(now),
             self.loss_deadline(),
-            #[cfg(target_os = "macos")]
-            self.external_ignores.retry,
+            self.external_files.retry,
         ]
         .into_iter()
         .flatten()
@@ -1746,9 +1748,8 @@ impl RepositoryMonitor {
         }
         #[cfg(feature = "status-monitor")]
         let retained = self.retained_deadline(now);
-        let polling = self.metadata.watcher.is_some() || self.worktree.watcher.is_some();
-        #[cfg(target_os = "macos")]
-        let polling = polling || self.external_ignores.native.is_some();
+        let polling =
+            self.metadata.watcher.is_some() || self.worktree.watcher.is_some() || self.external_files.native.is_some();
         [
             #[cfg(feature = "status-monitor")]
             retained,
@@ -1756,8 +1757,7 @@ impl RepositoryMonitor {
             self.pending_metadata.deadline,
             self.pending_worktree.deadline(now),
             self.loss_deadline(),
-            #[cfg(target_os = "macos")]
-            self.external_ignores.retry,
+            self.external_files.retry,
         ]
         .into_iter()
         .flatten()
@@ -1821,7 +1821,7 @@ impl RepositoryMonitor {
 // Reconcile the project layout and install the initial shared watches.
 impl RepositoryMonitor {
     fn maintain_primary(&mut self, repo: &Repository, now: Instant, out: &mut Outcome) -> Result {
-        let layout = Layout::for_options(repo, &self.options)?;
+        let (layout, files) = Layout::with_external_files(repo, &self.options)?;
         let relocated = !same_path(&layout.git_dir, &self.layout.git_dir, self.ignore_case);
         if relocated && self.all_worktrees_enabled() {
             if !self
@@ -1836,10 +1836,7 @@ impl RepositoryMonitor {
             // Child registrations are keyed by their Git directories, which may move with the primary.
             for (_, other) in std::mem::take(&mut self.other_worktrees) {
                 out.statistics.removed += other.worktree.registered.len();
-                #[cfg(target_os = "macos")]
-                {
-                    out.statistics.removed += other.external_ignores.registered_len();
-                }
+                out.statistics.removed += other.external_files.registered_len();
                 self.retired_worktrees
                     .extend(other.layout.worktree_change(WorktreeChange::Removed));
             }
@@ -1857,7 +1854,7 @@ impl RepositoryMonitor {
         if self.all_worktrees_enabled() {
             self.maintain_other_worktrees(repo, now, &mut out.statistics, &mut out.errors)?;
         }
-        self.maintain_coverage(repo, now, &mut out.statistics, &mut out.errors)
+        self.maintain_coverage(repo, files, now, &mut out.statistics, &mut out.errors)
     }
 
     fn install_initial_watches(&mut self, out: &mut Outcome) {
@@ -1900,9 +1897,9 @@ impl RepositoryMonitor {
         statistics: &mut Statistics,
         errors: &mut Vec<Error>,
     ) -> Result {
-        let layout = Layout::for_options(repo, &self.options)?;
+        let (layout, files) = Layout::with_external_files(repo, &self.options)?;
         self.update_layout(layout, now);
-        self.maintain_coverage(repo, now, statistics, errors)
+        self.maintain_coverage(repo, files, now, statistics, errors)
     }
 
     fn update_layout(&mut self, layout: Layout, now: Instant) {
@@ -1931,6 +1928,7 @@ impl RepositoryMonitor {
     fn maintain_coverage(
         &mut self,
         repo: &Repository,
+        files: external_files::Paths,
         now: Instant,
         statistics: &mut Statistics,
         errors: &mut Vec<Error>,
@@ -1941,12 +1939,9 @@ impl RepositoryMonitor {
             .or_raise(|| message("could not read filesystem options"))?;
         self.precompose_unicode = filesystem.precompose_unicode;
         self.ignore_case = filesystem.ignore_case;
-        #[cfg(target_os = "macos")]
-        self.external_ignores
-            .configure(&self.layout, now, &self.options, statistics, errors);
-        #[cfg(not(target_os = "macos"))]
-        let _ = errors;
-        let mut verify = false;
+        let mut verify = self
+            .external_files
+            .configure(files, now, &self.options, statistics, errors);
         let mut verify_additions = false;
         if (self.options.metadata || self.worktree_enabled() && self.ignore_aware())
             && (self.metadata_dirty

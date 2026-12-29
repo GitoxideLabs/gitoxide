@@ -11,6 +11,170 @@ mod processing;
 mod recovery;
 mod subscriptions;
 
+fn wait_for_external_files(
+    monitor: &mut RepositoryMonitor,
+    mut open: impl FnMut() -> gix::Result<gix::Repository>,
+    description: &str,
+    done: impl Fn(&Changes) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut changes = Changes::default();
+    loop {
+        let outcome = monitor.service(Instant::now(), &mut open);
+        assert!(outcome.errors.is_empty(), "{description}: {:?}", outcome.errors);
+        changes.merge(outcome.changes);
+        // Finish verification before the next edit so reopening during startup cannot mask a missed event.
+        if outcome.coverage == CoverageStatus::Healthy && done(&changes) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {description}: {changes:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn observes_external_configuration_replacements_and_new_includes() -> TestResult {
+    let fixture = crate::basic_repo()?;
+    let external = gix_testtools::tempfile::tempdir()?;
+    let directory = external.path().canonicalize()?;
+    let config = directory.join("gitconfig");
+    let include = directory.join("included");
+    let replacement = directory.join("replacement");
+    std::fs::write(
+        &config,
+        "[monitor]
+        value = before
+        ",
+    )?;
+    let open = || {
+        let mut options = crate::restricted().system_config_path(&config);
+        options.permissions.config.system = true;
+        options.permissions.config.includes = true;
+        gix::open_opts(fixture.git_dir(), options)
+    };
+    let mut monitor = open()?.monitor(Options {
+        worktree_coverage: None,
+        metadata_debounce: Duration::ZERO,
+        ..Default::default()
+    })?;
+    wait_for_external_files(&mut monitor, open, "initial configuration coverage", |_| true);
+    assert!(
+        has_dependency(monitor.layout(), &config, DependencyKind::Configuration),
+        "metadata coverage includes external config"
+    );
+
+    for (path, contents) in [
+        (
+            &config,
+            "[include]
+            path = included
+            ",
+        ),
+        (
+            &include,
+            "[monitor]
+            value = after
+            ",
+        ),
+    ] {
+        std::fs::write(&replacement, contents)?;
+        std::fs::rename(&replacement, path)?;
+        wait_for_external_files(&mut monitor, open, &path.display().to_string(), |changes| {
+            changes.configuration
+        });
+        assert!(
+            has_dependency(monitor.layout(), &include, DependencyKind::Configuration),
+            "a newly referenced include is watched before it exists"
+        );
+    }
+    let value = open()?
+        .config_snapshot()
+        .string("monitor.value")
+        .expect("reopening loads the new include");
+    assert_eq!(
+        value, "after",
+        "reopening after the notification reads the included value"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn external_configuration_and_excludes_follow_retargeted_parent_directories() -> TestResult {
+    use std::{fs, os::unix::fs::symlink};
+
+    use gix::notify::plumbing;
+
+    let fixture = crate::basic_repo()?;
+    let external = gix_testtools::tempfile::tempdir()?;
+    let root = external.path().canonicalize()?;
+    let config = root.join("config-dir");
+    let excludes = root.join("excludes-dir");
+    for (name, pattern) in [("old", "generated\n"), ("new", "other\n")] {
+        let directory = root.join(name);
+        fs::create_dir(&directory)?;
+        fs::write(directory.join("config"), format!("[monitor] value = {name}\n"))?;
+        fs::write(directory.join("ignore"), pattern)?;
+    }
+    symlink("old", &config)?;
+    symlink("old", &excludes)?;
+    let open = || {
+        let mut options = crate::restricted()
+            .system_config_path(config.join("config"))
+            .config_overrides([format!("core.excludesFile={}", excludes.join("ignore").display())]);
+        options.permissions.config.system = true;
+        gix::open_opts(fixture.git_dir(), options)
+    };
+    let mut monitor = open()?.monitor(Options {
+        watch_pool: Some(plumbing::WatchPool::new(plumbing::Options {
+            root_check_interval: Some(Duration::from_millis(50)),
+            ..Default::default()
+        })?),
+        metadata_debounce: Duration::ZERO,
+        ..Default::default()
+    })?;
+    let git_dir = monitor.layout().git_dir.clone();
+    wait_for_external_files(&mut monitor, open, "initial coverage", |_| true);
+    assert_eq!(
+        monitor.is_excluded(&git_dir, "generated".into(), false)?,
+        Some(true),
+        "the original directory supplies the exclude rules"
+    );
+
+    // Switch separately so refreshing one dependency cannot mask a missed event on the other.
+    symlink("new", root.join("next"))?;
+    fs::rename(root.join("next"), &config)?;
+    wait_for_external_files(&mut monitor, open, "retargeted config directory", |changes| {
+        changes.configuration
+    });
+    fs::write(root.join("new/config"), "[monitor] value = edited\n")?;
+    wait_for_external_files(&mut monitor, open, "new config target edit", |changes| {
+        changes.configuration
+    });
+
+    symlink("new", root.join("next"))?;
+    fs::rename(root.join("next"), &excludes)?;
+    wait_for_external_files(&mut monitor, open, "retargeted excludes directory", |changes| {
+        changes.ignores
+    });
+    assert_eq!(
+        monitor.is_excluded(&git_dir, "generated".into(), false)?,
+        Some(false),
+        "retargeting refreshes cached exclude rules"
+    );
+    fs::write(root.join("new/ignore"), "generated\n")?;
+    wait_for_external_files(&mut monitor, open, "new exclude target edit", |changes| changes.ignores);
+    assert_eq!(
+        monitor.is_excluded(&git_dir, "generated".into(), false)?,
+        Some(true),
+        "edits to the new target refresh cached exclude rules"
+    );
+    Ok(())
+}
+
 #[test]
 fn application_writes_classify_rules_and_coalesce_literal_paths() {
     let mut changes = Changes::index();
@@ -1287,7 +1451,6 @@ mod native {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn pooled_external_ignore_symlink_target_edits_refresh_the_cache() -> TestResult {
         let fixture = writable_fixture("ignore-sources")?;

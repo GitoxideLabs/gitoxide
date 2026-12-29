@@ -212,8 +212,7 @@ impl RepositoryMonitor {
         for watcher in [
             &mut self.metadata.watcher,
             &mut self.worktree.watcher,
-            #[cfg(target_os = "macos")]
-            &mut self.external_ignores.native,
+            &mut self.external_files.native,
         ]
         .into_iter()
         .flatten()

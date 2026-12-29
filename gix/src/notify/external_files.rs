@@ -1,16 +1,18 @@
-use std::{path::PathBuf, time::Instant};
+use std::{collections::BTreeMap, path::PathBuf, time::Instant};
 
 use gix_error::{ErrorExt, message};
 use gix_notify::{Budget, Loss, Watch};
 
-use super::{DependencyKind, Layout, Outcome, Statistics};
+use super::{Changes, Outcome, Statistics};
 use crate::Error;
+
+pub(super) type Paths = BTreeMap<PathBuf, Changes>;
 
 #[derive(Default)]
 pub(super) struct Watcher {
     pub(super) native: Option<gix_notify::Watcher>,
     pub(super) retry: Option<Instant>,
-    paths: Vec<PathBuf>,
+    paths: Paths,
 }
 
 impl Watcher {
@@ -18,26 +20,26 @@ impl Watcher {
         self.native.as_ref().map_or(0, |_| self.paths.len())
     }
 
+    pub(super) fn watches_configuration(&self) -> bool {
+        self.paths.values().any(|changes| changes.configuration)
+    }
+
     pub(super) fn configure(
         &mut self,
-        layout: &Layout,
+        paths: Paths,
         now: Instant,
         options: &super::Options,
         statistics: &mut Statistics,
         errors: &mut Vec<Error>,
-    ) {
-        let paths: Vec<_> = layout
-            .dependencies
-            .iter()
-            .filter(|dependency| dependency.kind == DependencyKind::Ignore && !layout.contains(&dependency.path))
-            .map(|dependency| dependency.path.clone())
-            .collect();
-        if self.paths != paths {
-            self.rescan(now, statistics);
-            self.paths = paths;
-            self.retry = None;
-            self.install(now, options, statistics, errors);
+    ) -> bool {
+        if self.paths == paths {
+            return false;
         }
+        self.rescan(now, statistics);
+        self.paths = paths;
+        self.retry = None;
+        self.install(now, options, statistics, errors);
+        self.native.is_some() && self.watches_configuration()
     }
 
     pub(super) fn rescan(&mut self, now: Instant, statistics: &mut Statistics) {
@@ -52,13 +54,14 @@ impl Watcher {
         options: &super::Options,
         out: &mut Outcome,
         backlog: &mut bool,
-    ) -> bool {
+    ) -> Changes {
+        let mut changes = Changes::default();
         let retry = self.retry.is_some_and(|deadline| deadline <= now);
         if retry {
             self.install(now, options, &mut out.statistics, &mut out.errors);
         }
         let Some(watcher) = self.native.as_mut() else {
-            return false;
+            return changes;
         };
         let batch = watcher.drain(Budget {
             max_events: 256,
@@ -69,13 +72,26 @@ impl Watcher {
         // Configuration installs the watch before scanning. A retry must cover the gap.
         let rescan = retry || batch.loss.is_some_and(|loss| loss != Loss::WatchSetChanged);
         out.statistics.rescans += usize::from(rescan);
-        let invalidated = rescan || batch.error.is_some() || !batch.events.is_empty();
+        if rescan || batch.error.is_some() {
+            for affected in self.paths.values() {
+                changes.merge(affected.clone());
+            }
+        } else {
+            for affected in batch
+                .events
+                .iter()
+                .flat_map(|event| &event.paths)
+                .filter_map(|path| self.paths.get(path))
+            {
+                changes.merge(affected.clone());
+            }
+        }
         if let Some(error) = batch.error {
             self.rescan(now + options.retry_interval, &mut out.statistics);
             out.errors
-                .push(error.and_raise(message("could not monitor external ignore files")));
+                .push(error.and_raise(message("could not monitor external repository files")));
         }
-        invalidated
+        changes
     }
 
     fn install(
@@ -93,7 +109,7 @@ impl Watcher {
             None => gix_notify::Watcher::new_for_files(Default::default()),
         }
         .and_then(|mut watcher| {
-            watcher.replace(self.paths.iter().cloned().map(|path| Watch { path, recursive: false }))?;
+            watcher.replace(self.paths.keys().cloned().map(|path| Watch { path, recursive: false }))?;
             Ok(watcher)
         });
         match watcher {
@@ -104,7 +120,7 @@ impl Watcher {
             }
             Err(error) => {
                 self.retry = Some(now + options.retry_interval);
-                errors.push(error.and_raise(message("could not watch external ignore files")));
+                errors.push(error.and_raise(message("could not watch external repository files")));
             }
         }
     }

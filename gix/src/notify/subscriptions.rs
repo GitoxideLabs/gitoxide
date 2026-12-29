@@ -120,10 +120,9 @@ impl RepositoryMonitor {
         if !enabled {
             self.pending_statistics.removed += self.worktree.registered.len();
             self.worktree = Domain::default();
-            #[cfg(target_os = "macos")]
-            {
-                self.pending_statistics.removed += self.external_ignores.registered_len();
-                self.external_ignores = Default::default();
+            if !self.options.metadata || !self.external_files.watches_configuration() {
+                self.pending_statistics.removed += self.external_files.registered_len();
+                self.external_files = Default::default();
             }
             self.directories.clear();
             self.nested_repositories.clear();

@@ -489,8 +489,7 @@ fn monitor() -> RepositoryMonitor {
             registered: BTreeMap::from([(PathBuf::from("/repo"), false), (PathBuf::from("/repo/src"), false)]),
             ..Domain::default()
         },
-        #[cfg(target_os = "macos")]
-        external_ignores: external_ignores::Watcher::default(),
+        external_files: external_files::Watcher::default(),
         directories: inventory::directory_lookup([PathBuf::from("/repo"), PathBuf::from("/repo/src")]),
         nested_repositories: HashSet::new(),
         index_fingerprint: None,
@@ -2182,7 +2181,7 @@ fn index_fingerprint_ignores_content_and_tracks_directory_topology() -> TestResu
 }
 
 #[test]
-fn metadata_watches_exclude_ancestors_and_external_configuration() -> TestResult {
+fn metadata_directory_watches_exclude_ancestors_and_external_files() -> TestResult {
     let fixture = fixture()?;
     let external = gix_testtools::tempfile::tempdir()?;
     let config = external.path().join("config");
@@ -2204,6 +2203,7 @@ fn metadata_watches_exclude_ancestors_and_external_configuration() -> TestResult
     let repo = open()?;
     let mut layout = Layout::from_repository(&repo)?;
     let root = layout.worktree.clone();
+    let external_root = external.path().canonicalize()?;
     let is_local = |path: &Path| {
         path.starts_with(&layout.git_dir)
             || path.starts_with(&layout.common_dir)
@@ -2213,20 +2213,25 @@ fn metadata_watches_exclude_ancestors_and_external_configuration() -> TestResult
         layout
             .dependencies
             .iter()
-            .all(|dependency| is_local(&dependency.path) || dependency.kind == DependencyKind::Ignore),
-        "only external ignore files become notification dependencies: {:?}",
+            .all(|dependency| is_local(&dependency.path) || dependency.kind != DependencyKind::Attributes),
+        "external attributes stay outside built-in notification coverage: {:?}",
         layout.dependencies
     );
-    let external_root = external.path().canonicalize()?;
+    assert!(
+        layout.dependencies.contains(&Dependency {
+            path: external_root.join("config"),
+            kind: DependencyKind::Configuration,
+        }),
+        "external configuration is retained for file-name watches"
+    );
     for worktree in [root, None] {
         layout.worktree = worktree;
         let watches = inventory::metadata_watches(&layout, None, false)?;
         assert!(
-            watches.keys().all(|path| path == &external_root
-                || path.starts_with(&layout.git_dir)
+            watches.keys().all(|path| path.starts_with(&layout.git_dir)
                 || path.starts_with(&layout.common_dir)
                 || layout.worktree.as_ref().is_some_and(|root| path.starts_with(root))),
-            "normal and bare views never watch repository ancestors or external configuration directories: {watches:?}"
+            "normal and bare directory watches exclude repository ancestors and unrelated paths: {watches:?}"
         );
         assert!(
             watches.contains_key(&layout.git_dir),
@@ -2235,11 +2240,6 @@ fn metadata_watches_exclude_ancestors_and_external_configuration() -> TestResult
         assert!(
             watches.contains_key(&layout.common_dir.join("info")),
             "repository-local ignore and attribute files remain covered"
-        );
-        assert_eq!(
-            watches.contains_key(&external_root),
-            !cfg!(target_os = "macos"),
-            "macOS external ignores leave their parent out of native repository roots"
         );
     }
     std::fs::write(&config, "[monitor]\nvalue = after\n")?;
@@ -2263,7 +2263,7 @@ fn metadata_watches_exclude_ancestors_and_external_configuration() -> TestResult
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[test]
 fn retargeting_an_external_ignore_watch_invalidates_ignores_only() -> TestResult {
     let fixture = fixture()?;
@@ -2294,14 +2294,15 @@ fn retargeting_an_external_ignore_watch_invalidates_ignores_only() -> TestResult
     assert!(outcome.errors.is_empty(), "registration succeeds: {:?}", outcome.errors);
     let poll_ignores = |monitor: &mut RepositoryMonitor| {
         monitor
-            .external_ignores
+            .external_files
             .poll(now, &monitor.options, &mut Outcome::default(), &mut monitor.backlog)
+            .ignores
     };
     assert!(
         !poll_ignores(&mut monitor),
         "the initial scan already covers registration"
     );
-    monitor.external_ignores.rescan(now, &mut Statistics::default());
+    monitor.external_files.rescan(now, &mut Statistics::default());
     assert!(
         poll_ignores(&mut monitor),
         "reinstallation must cover the gap in observation"
@@ -2315,7 +2316,7 @@ fn retargeting_an_external_ignore_watch_invalidates_ignores_only() -> TestResult
         "the pool has no directory watch covering the external ignore file's parent"
     );
     assert_eq!(
-        monitor.external_ignores.registered_len(),
+        monitor.external_files.registered_len(),
         1,
         "the symlink is watched by name"
     );
@@ -2368,7 +2369,7 @@ fn retargeting_an_external_ignore_watch_invalidates_ignores_only() -> TestResult
     );
     monitor.update_checkout_filter(Some(Vec::new()))?;
     assert!(
-        monitor.external_ignores.native.is_none() && monitor.external_ignores.retry.is_none(),
+        monitor.external_files.native.is_none() && monitor.external_files.retry.is_none(),
         "disabling checkout coverage releases the external ignore watch"
     );
     Ok(())
