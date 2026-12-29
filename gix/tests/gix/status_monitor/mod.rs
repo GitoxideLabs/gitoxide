@@ -549,6 +549,77 @@ fn full_status_monitor_requires_metadata_notifications() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn matching_unicode_paths_keep_incremental_coverage() -> TestResult {
+    let fixture = fixture()?;
+    let root = fixture.path();
+    let path = "東京.txt";
+    std::fs::write(root.join(path), "initial\n")?;
+    git(root, &["add", "--", path])?;
+    let (_project, mut monitor) = monitor(root)?;
+    refresh(&mut monitor, root)?;
+
+    std::fs::write(root.join(path), "changed\n")?;
+    monitor.invalidate_changes(&Changes::worktree_paths([path]));
+    assert_eq!(
+        refresh(&mut monitor, root)?.coverage().unstaged().cloned(),
+        scope(path),
+        "a non-ASCII path with matching spelling only refreshes that file"
+    );
+    assert_matches_fresh_status(&monitor, root)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn explicit_unicode_spellings_cover_new_and_removed_untracked_files() -> TestResult {
+    let fixture = fixture()?;
+    let root = fixture.path();
+    git(root, &["config", "core.precomposeUnicode", "false"])?;
+    let (_project, mut monitor) = monitor(root)?;
+    refresh(&mut monitor, root)?;
+
+    std::fs::create_dir(root.join("nested"))?;
+    for prefix in ["nested/", ""] {
+        let native = format!("{prefix}Cafe\u{301}");
+        let path = root.join(&native);
+        let changes = Changes::worktree_paths([native, format!("{prefix}Café")]);
+        std::fs::write(&path, "new\n")?;
+        monitor.invalidate_changes(&changes);
+        assert!(
+            matches!(
+                refresh(&mut monitor, root)?.coverage().unstaged(),
+                Some(Scope::Paths(_))
+            ),
+            "an untracked Unicode name does not require a full scan"
+        );
+        assert_matches_fresh_status(&monitor, root)?;
+
+        std::fs::remove_file(path)?;
+        monitor.invalidate_changes(&changes);
+        refresh(&mut monitor, root)?;
+        assert_matches_fresh_status(&monitor, root)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn reporting_both_unicode_spellings_retires_the_untracked_row_after_staging() -> TestResult {
+    let fixture = fixture()?;
+    let root = fixture.path();
+    git(root, &["config", "core.precomposeUnicode", "false"])?;
+    std::fs::write(root.join("Cafe\u{301}"), "untracked\n")?;
+    let (_project, mut monitor) = monitor(root)?;
+    refresh(&mut monitor, root)?;
+    std::fs::rename(root.join("Cafe\u{301}"), root.join("temporary"))?;
+    std::fs::rename(root.join("temporary"), root.join("Café"))?;
+    git(root, &["-c", "core.precomposeUnicode=true", "add", "--", "Café"])?;
+    monitor.invalidate_changes(&Changes::worktree_paths(["Cafe\u{301}", "Café"]));
+    invalidate_index(&mut monitor);
+    refresh(&mut monitor, root)?;
+    assert_matches_fresh_status(&monitor, root)
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn unicode_worktree_aliases_refresh_tracked_files_and_parent_directories() -> TestResult {
@@ -590,19 +661,15 @@ fn unicode_worktree_aliases_refresh_tracked_files_and_parent_directories() -> Te
         assert!(!has_tracked_change(&monitor), "the indexed Unicode file starts clean");
 
         std::fs::write(root.join(&native_path), "changed\n")?;
-        monitor.invalidate_changes(&Changes {
-            worktree: scope(&native_path),
-            ..Default::default()
-        });
+        monitor.invalidate_changes(&Changes::worktree_paths([native_path.as_str(), indexed_path.as_str()]));
         let update = refresh(&mut monitor, root)?;
         assert!(
             has_tracked_change(&monitor),
-            "the native file event refreshes the tracked row in its index spelling"
+            "including the index spelling refreshes the tracked row"
         );
-        assert_eq!(
-            update.coverage().unstaged().cloned(),
-            Some(Scope::All),
-            "Unicode aliases require full coverage"
+        assert!(
+            matches!(update.coverage().unstaged(), Some(Scope::Paths(_))),
+            "both literal spellings can be refreshed incrementally"
         );
         assert!(
             !update.coverage().staged(),
@@ -611,19 +678,15 @@ fn unicode_worktree_aliases_refresh_tracked_files_and_parent_directories() -> Te
         assert_matches_fresh_status(&monitor, root)?;
 
         std::fs::write(root.join(&native_path), "initial\n")?;
-        monitor.invalidate_changes(&Changes {
-            worktree: scope(native_directory),
-            ..Default::default()
-        });
+        monitor.invalidate_changes(&Changes::worktree_paths([native_directory, indexed_directory]));
         let update = refresh(&mut monitor, root)?;
         assert!(
             !has_tracked_change(&monitor),
-            "the native parent event removes the restored file's cached modification"
+            "reporting both parent spellings removes the restored file's cached modification"
         );
-        assert_eq!(
-            update.coverage().unstaged().cloned(),
-            Some(Scope::All),
-            "Unicode parent scopes cover aliases"
+        assert!(
+            matches!(update.coverage().unstaged(), Some(Scope::Paths(_))),
+            "explicit parent spellings keep the refresh scoped"
         );
         assert_matches_fresh_status(&monitor, root)?;
 

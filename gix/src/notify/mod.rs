@@ -502,6 +502,9 @@ pub enum Scope {
     /// Paths and their descendants may have changed, with coalesced advisory hints.
     ///
     /// Monitor outcomes contain unique paths sorted by their bytes, not by event order.
+    /// With `core.precomposeUnicode` enabled, a native worktree event contributes both the
+    /// reported spelling and its precomposed spelling if different, like Git's macOS monitor.
+    /// A precomposed event does not generate a decomposed spelling.
     Paths(Vec<PathChange>),
     /// All worktree paths may have changed.
     All,
@@ -2253,6 +2256,7 @@ impl RepositoryMonitor {
             } else {
                 original.as_path().into()
             };
+            let native = matches!(path, std::borrow::Cow::Owned(_)).then_some(original);
             let path = path.as_ref();
             if worktree {
                 // Shared metadata handles standalone index events. A paired event also needs
@@ -2403,8 +2407,8 @@ impl RepositoryMonitor {
                                 .all(|c| matches!(c, std::path::Component::Normal(_))) =>
                     {
                         match gix_path::into_bstr(relative) {
-                            Ok(relative) => {
-                                let path = gix_path::to_unix_separators_on_windows(relative).into_owned();
+                            Ok(bytes) => {
+                                let path = gix_path::to_unix_separators_on_windows(bytes).into_owned();
                                 if !is_directory
                                     && (path_kind == PathKind::File
                                         || path_kind == PathKind::Any && directory == Some(false))
@@ -2422,6 +2426,24 @@ impl RepositoryMonitor {
                                             filter_error = Some(err);
                                         }
                                     }
+                                }
+                                if let Some(native) = native {
+                                    // Like Git's Darwin listener, keep the original spelling too. Composition
+                                    // preserves component counts even if the root changed or we scoped to a parent.
+                                    let native: PathBuf = native
+                                        .components()
+                                        .skip(root.components().count())
+                                        .take(relative.components().count())
+                                        .collect();
+                                    let Ok(bytes) = gix_path::into_bstr(native) else {
+                                        changes.worktree = Some(Scope::All);
+                                        continue;
+                                    };
+                                    let path = gix_path::to_unix_separators_on_windows(bytes).into_owned();
+                                    self.options.insert_worktree_path(
+                                        &mut changes.worktree,
+                                        PathChange { path, kind, path_kind },
+                                    );
                                 }
                                 self.options
                                     .insert_worktree_path(&mut changes.worktree, PathChange { path, kind, path_kind });

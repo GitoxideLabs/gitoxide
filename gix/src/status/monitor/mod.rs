@@ -823,9 +823,15 @@ impl WorktreeStatusHandle {
     /// For example, after staging a file, passing [`Changes::index()`] makes the next refresh check
     /// the index even if its filesystem notification has not arrived yet.
     ///
+    /// Worktree paths in `changes` are literal. On macOS, the filesystem may treat different
+    /// Unicode spellings as the same path, but a refresh of one spelling can miss an index entry
+    /// or leave a cached row under another. Include both spellings when renaming or staging such
+    /// a path, e.g. `Changes::worktree_paths(["Cafe\u{301}", "Café"])`. An index change alone may
+    /// leave the old untracked name in the snapshot. If the spellings are unknown, invalidate
+    /// a common parent or use [`invalidate()`](Self::invalidate).
+    ///
     /// The handle may expand the scope of `changes`. For example, native Unicode aliases of
-    /// configured submodule paths require a full worktree refresh. [`invalidate()`](Self::invalidate)
-    /// requests a full refresh when the scope is unknown.
+    /// configured submodule paths require a full worktree refresh.
     pub fn invalidate_changes(&mut self, changes: &Changes) {
         if changes.configuration || changes.layout {
             self.head_tree_index = None;
@@ -1390,10 +1396,7 @@ impl WorktreeStatusHandle {
         }) {
             return Ok(Some(Scope::All));
         }
-        // macOS Unicode aliases need not match the index's byte spelling; avoid retaining another path map.
-        if cfg!(target_os = "macos") && scopes.iter().any(|change| !change.path.is_ascii()) {
-            return Ok(Some(Scope::All));
-        }
+
         let defaults = repo
             .pathspec_defaults()
             .or_raise(|| message("could not read incremental status pathspec defaults"))?;
@@ -1407,18 +1410,8 @@ impl WorktreeStatusHandle {
             .ignore_case;
         let mut expanded = Vec::new();
         for change in scopes {
-            let scope = &change.path;
+            let mut scope = change.path.clone();
             let path = gix_path::from_bstr(scope.as_bstr())?;
-            if !scope.is_ascii()
-                && index
-                    .entries()
-                    .iter()
-                    .any(|entry| unicode_path_alias(scope.as_bstr(), entry.path(index)))
-            {
-                // Native paths may use a different Unicode normalization from literal index
-                // paths. A literal pathspec and retained-row removal would otherwise miss them.
-                return Ok(Some(Scope::All));
-            }
             if path.as_os_str().is_empty()
                 || path
                     .components()
@@ -1426,7 +1419,6 @@ impl WorktreeStatusHandle {
             {
                 return Ok(Some(Scope::All));
             }
-            let mut scope = scope.clone();
             // An untracked descendant can change whether any ancestor collapses in the snapshot.
             if self.options.untracked_files == UntrackedFiles::Collapsed
                 && index.entry_by_path(scope.as_bstr()).is_none()

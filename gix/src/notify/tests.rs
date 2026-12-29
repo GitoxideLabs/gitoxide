@@ -1184,13 +1184,25 @@ fn case_and_unicode_settings_apply_to_event_paths() {
         monitor.pending_worktree.immediate.ignores,
         "case-insensitive filesystems recognize special filenames"
     );
-    monitor.pending_worktree = PendingWorktree::default();
-    monitor.observe(&modified("/repo/a\u{308}"), true, now);
-    assert_eq!(
-        monitor.pending_worktree.immediate.worktree,
-        Some(Scope::Paths(vec![path_change("ä", EventKind::Modify, PathKind::File)])),
-        "precomposed event paths match Git's index spelling"
-    );
+    for (precompose, name, expected) in [
+        (true, "a\u{308}", &["a\u{308}", "ä"][..]),
+        (true, "ä", &["ä"][..]),
+        (false, "a\u{308}", &["a\u{308}"][..]),
+    ] {
+        monitor.pending_worktree = PendingWorktree::default();
+        monitor.precompose_unicode = precompose;
+        monitor.observe(&modified(Path::new("/repo").join(name)), true, now);
+        assert_eq!(
+            monitor.pending_worktree.immediate.worktree,
+            Some(Scope::Paths(
+                expected
+                    .iter()
+                    .map(|&name| path_change(name, EventKind::Modify, PathKind::File))
+                    .collect()
+            )),
+            "like Git's Darwin listener, retain the native name and add only a distinct precomposition"
+        );
+    }
     assert!(
         classify_metadata(Path::new("/REPO/.GIT/head"), &monitor.layout, true)
             .0
@@ -1202,6 +1214,22 @@ fn case_and_unicode_settings_apply_to_event_paths() {
             .0
             .is_empty(),
         "case-sensitive filesystems do not treat lowercase head as HEAD"
+    );
+}
+
+#[test]
+fn precomposition_preserves_native_scopes_below_a_decomposed_root() {
+    let mut monitor = monitor();
+    monitor.precompose_unicode = true;
+    monitor.layout.worktree = Some("/répo".into());
+    monitor.observe(&modified("/re\u{301}po/a\u{308}/.gitignore"), true, Instant::now());
+    assert_eq!(
+        monitor.pending_worktree.immediate.worktree,
+        Some(Scope::Paths(vec![
+            path_change("a\u{308}", EventKind::Any, PathKind::Directory),
+            path_change("ä", EventKind::Any, PathKind::Directory),
+        ])),
+        "both spellings refer to the affected parent, excluding the root and rule file"
     );
 }
 
