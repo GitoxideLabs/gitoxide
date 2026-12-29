@@ -195,7 +195,8 @@ impl SpanCollector {
 
     #[inline]
     fn push_4x64(&mut self, hashes: [u32; 4]) {
-        if self.spilled && self.heap.len() + 4 <= FLUSH_LIMIT {
+        // Let `push_heap()` flush a batch that reaches or crosses the limit.
+        if self.spilled && self.heap.len() + 4 < FLUSH_LIMIT {
             self.heap.extend_from_slice(&[
                 Self::pack(hashes[0], SPAN_MAX_LEN),
                 Self::pack(hashes[1], SPAN_MAX_LEN),
@@ -772,6 +773,31 @@ other
                 sig.spans,
                 reference_spans(&data, false),
                 "mismatch across {extra_flushes} collector flushes"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn four_span_batches_flush_at_the_limit() -> gix_error::TestResult {
+        let mut collector = super::SpanCollector::new();
+        for _ in 0..super::FLUSH_LIMIT / 4 {
+            collector.push_4x64([1; 4]);
+        }
+        assert!(collector.heap.is_empty(), "the last batch must flush the full buffer");
+        assert_eq!(collector.merged, [(1, super::FLUSH_LIMIT * super::SPAN_MAX_LEN)]);
+        Ok(())
+    }
+
+    #[test]
+    fn four_span_batches_followed_by_a_partial_span_match_reference() -> gix_error::TestResult {
+        let data = vec![b'x'; super::FLUSH_LIMIT * super::SPAN_MAX_LEN + 1];
+        for is_binary in [false, true] {
+            let sig = Signature::new(&data, is_binary);
+            assert_eq!(
+                sig.spans,
+                reference_spans(&data, is_binary),
+                "the byte after a full buffer starts a new batch for is_binary={is_binary}"
             );
         }
         Ok(())
