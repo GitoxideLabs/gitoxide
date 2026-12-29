@@ -102,7 +102,8 @@ pub fn trust(paths: &[std::path::PathBuf], mut out: impl std::io::Write) -> Resu
     Ok(())
 }
 
-pub fn env(repo_trust: Option<gix::sec::Trust>, mut out: impl std::io::Write, format: OutputFormat) -> Result<()> {
+/// Write Git installation paths and, if `repo` is available, its paths and trust level to `out` in `format`.
+pub fn env(repo: Option<&gix::Repository>, mut out: impl std::io::Write, format: OutputFormat) -> Result<()> {
     if format != OutputFormat::Human {
         bail!(gix::error::unsupported("JSON output isn't supported"));
     }
@@ -150,8 +151,22 @@ pub fn env(repo_trust: Option<gix::sec::Trust>, mut out: impl std::io::Write, fo
         field = "core dir",
     )
     .or_error()?;
-    if let Some(trust) = repo_trust {
+    if let Some(repo) = repo {
+        let trust = repo.git_dir_trust();
         writeln!(out, "{field:>width$}: {trust:?}", field = "repo trust").or_error()?;
+        let cwd = repo.current_dir();
+        for (field, path) in [
+            ("git dir", Some(repo.git_dir())),
+            ("common dir", Some(repo.common_dir())),
+            ("worktree dir", repo.workdir()),
+            ("index file", Some(repo.index_path().as_path())),
+            ("shallow file", Some(repo.shallow_file()?.as_path())),
+        ] {
+            if let Some(path) = path {
+                #[allow(clippy::unnecessary_debug_formatting, reason = "escape path bytes")]
+                writeln!(out, "{field:>width$}: {:?}", cwd.join(path)).or_error()?;
+            }
+        }
     }
     Ok(())
 }

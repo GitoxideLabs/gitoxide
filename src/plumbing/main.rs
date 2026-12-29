@@ -184,10 +184,8 @@ pub fn main() -> Result<()> {
             0,
         ),
         Subcommands::Env => prepare_and_run("env", verbose, None, move |_progress, out, _err| {
-            let repo_trust = repository(Mode::LenientWithGitInstallConfig)
-                .ok()
-                .map(|repo| repo.git_dir_trust());
-            core::env(repo_trust, out, format)
+            let repo = repository(Mode::LenientWithGitInstallConfig).ok();
+            core::env(repo.as_ref(), out, format)
         }),
         Subcommands::Editor { paths } => core::repository::editor(repository(Mode::Lenient)?, paths),
         Subcommands::Merge(merge::Platform { cmd }) => match cmd {
