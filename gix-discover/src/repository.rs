@@ -283,16 +283,7 @@ mod path {
         /// as needed.
         ///
         /// `None` is returned if `dir` could not be resolved due to being relative and trying to reach outside of the filesystem root.
-        pub fn from_dot_git_dir(dir: PathBuf, kind: Kind, current_dir: &std::path::Path) -> Option<Self> {
-            let (dir, kind) = Self::normalize_dot_git_dir(dir, kind, current_dir)?;
-            Some(Self::from_normalized_dot_git_dir(dir, kind))
-        }
-
-        pub(crate) fn normalize_dot_git_dir(
-            mut dir: PathBuf,
-            kind: Kind,
-            current_dir: &std::path::Path,
-        ) -> Option<(PathBuf, Kind)> {
+        pub fn from_dot_git_dir(mut dir: PathBuf, kind: Kind, current_dir: &std::path::Path) -> Option<Self> {
             if matches!(kind, Kind::WorkTree { .. } | Kind::Submodule { .. })
                 && matches!(dir.components().next_back(), Some(std::path::Component::ParentDir))
             {
@@ -304,10 +295,10 @@ mod path {
                 },
                 other => other,
             };
-            Some((dir, kind))
+            Some(Self::from_normalized_dot_git_dir(dir, kind))
         }
 
-        pub(crate) fn from_normalized_dot_git_dir(mut dir: PathBuf, kind: Kind) -> Self {
+        pub(crate) fn from_normalized_dot_git_dir(dir: PathBuf, kind: Kind) -> Self {
             match kind {
                 Kind::Submodule { git_dir }
                 | Kind::WorkTree {
@@ -317,13 +308,7 @@ mod path {
                     work_dir: without_dot_git_dir(dir),
                 },
                 Kind::WorkTreeGitDir { work_dir } => Path::LinkedWorkTree { git_dir: dir, work_dir },
-                Kind::WorkTree { linked_git_dir: None } => {
-                    dir.pop(); // ".git" suffix
-                    if dir.as_os_str().is_empty() {
-                        dir.push(".");
-                    }
-                    Path::WorkTree(dir)
-                }
+                Kind::WorkTree { linked_git_dir: None } => Path::WorkTree(without_dot_git_dir(dir)),
                 Kind::PossiblyBare | Kind::SubmoduleGitDir => Path::Repository(dir),
             }
         }

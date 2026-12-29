@@ -311,5 +311,24 @@ fn ceiling_dirs_limit_the_physical_symlink_target() -> TestResult {
         err.is_not_found(),
         "the symlink target matches the ceiling before traversal reaches the repository"
     );
+    let cwd = root.join("lexical-parent/link");
+    for start in [Path::new("real-dir"), &search_dir] {
+        let err = gix_discover::upwards_opts(
+            start,
+            Options {
+                current_dir: Some(&cwd),
+                ceiling_dirs: vec![".".into()],
+                ..Default::default()
+            },
+        )
+        .expect_err("the relative ceiling denotes the physical working directory");
+        assert!(
+            matches!(
+                err.downcast_any_ref::<gix_discover::upwards::Error>(),
+                Some(gix_discover::upwards::Error::NoGitRepositoryWithinCeiling { ceiling_height: 1, .. })
+            ),
+            "the same ceiling applies to {start:?}"
+        );
+    }
     Ok(())
 }

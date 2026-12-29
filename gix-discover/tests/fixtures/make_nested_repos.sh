@@ -19,3 +19,8 @@ mkdir -p inner/Limit/sub inner/limit/sub
 status=0
 GIT_CEILING_DIRECTORIES="$ceiling/Limit" git -C inner/limit/sub rev-parse --show-toplevel >/dev/null 2>&1 || status=$?
 echo "$status" >ceiling-case.exit
+
+# Both candidates are valid. Git checks the child first even inside a directory named .git.
+git init -q --bare collision/.git
+git init -q --bare collision/.git/.git
+git -C collision/.git rev-parse --git-dir >collision/git-dir

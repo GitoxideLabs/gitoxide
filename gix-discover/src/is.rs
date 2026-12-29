@@ -10,7 +10,7 @@ use crate::path::RepositoryKind;
 ///
 /// Please note that repositories without an index generally _look_ bare, even though they might also be uninitialized.
 pub fn bare(git_dir_candidate: &Path) -> bool {
-    !(git_dir_candidate.join("index").exists() || (git_dir_candidate.file_name() == Some(OsStr::new(DOT_GIT_DIR))))
+    !git_dir_candidate.ends_with(DOT_GIT_DIR) && !git_dir_candidate.join("index").exists()
 }
 
 /// Returns true if `git_dir` is located within a `.git/modules` directory, indicating it's a submodule clone.

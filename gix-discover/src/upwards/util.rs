@@ -1,53 +1,50 @@
 use std::path::{Path, PathBuf};
 
+use super::Probe;
 use crate::DOT_GIT_DIR;
 
-pub(crate) fn same_location(a: &Path, b: &Path, cwd: &Path) -> bool {
-    cwd.join(a)
-        .canonicalize()
-        .is_ok_and(|a| cwd.join(b).canonicalize().is_ok_and(|b| a == b))
-}
-
-pub(crate) fn shorten_path_with_cwd(cursor: &Path, cwd: &Path) -> Option<PathBuf> {
-    fn comp_len(c: std::path::Component<'_>) -> usize {
-        use std::path::Component::*;
-        match c {
-            Prefix(p) => p.as_os_str().len(),
-            CurDir => 1,
-            ParentDir => 2,
-            Normal(p) => p.len(),
-            RootDir => 1,
+pub(super) fn candidate_path(
+    mut candidate: PathBuf,
+    directory: &Path,
+    height: usize,
+    probe: Probe,
+    base: &Path,
+    cwd: &Path,
+) -> PathBuf {
+    // Compare checkouts, since distinct checkouts can share the same `.git`.
+    let dot_git = candidate.ends_with(DOT_GIT_DIR);
+    if dot_git {
+        candidate.pop();
+    }
+    let steps = height + usize::from(dot_git && probe.is_direct());
+    if let Some(logical) = gix_path::normalize(base.join(directory).into(), base)
+        && let Some(spelling) = logical.ancestors().nth(steps)
+        && spelling != candidate
+        && spelling
+            .canonicalize()
+            .is_ok_and(|path| gix_path::strip_verbatim_prefix_on_windows(&path) == candidate)
+    {
+        spelling.clone_into(&mut candidate);
+    }
+    if directory.is_relative() {
+        let relative = gix_path::relativize_with_prefix(&candidate, base);
+        // Lexical and physical parents can disagree above a symlinked working directory.
+        if base == cwd || !relative.starts_with("..") {
+            candidate = relative.into_owned();
         }
     }
-
-    debug_assert_eq!(cursor.file_name().and_then(std::ffi::OsStr::to_str), Some(DOT_GIT_DIR));
-    let parent = cursor.parent().expect(".git appended");
-    cwd.strip_prefix(parent).ok().and_then(|path_relative_to_cwd| {
-        let relative_path_components = path_relative_to_cwd.components().count();
-        let current_component_len = cursor.components().map(comp_len).sum::<usize>();
-        (relative_path_components * "..".len() < current_component_len).then(|| {
-            std::iter::repeat_n("..", relative_path_components)
-                .chain(Some(DOT_GIT_DIR))
-                .collect()
-        })
-    })
+    if dot_git {
+        if candidate == Path::new(".") {
+            candidate.clear();
+        }
+        candidate.push(DOT_GIT_DIR);
+    }
+    candidate
 }
 
 /// Find the distance from the normalized `search_dir` to its nearest strict ancestor in `ceiling_dirs`.
 /// Resolve relative paths against `cwd`.
 pub(crate) fn find_ceiling_height(search_dir: &Path, ceiling_dirs: &[PathBuf], cwd: &Path) -> Option<usize> {
-    if ceiling_dirs.is_empty() {
-        return None;
-    }
-
-    let search_realpath;
-    let search_dir = if search_dir.is_absolute() {
-        search_dir
-    } else {
-        search_realpath = gix_path::realpath_opts(search_dir, cwd, gix_path::realpath::MAX_SYMLINKS).ok()?;
-        search_realpath.as_path()
-    };
-
     ceiling_dirs
         .iter()
         .filter_map(|ceiling_dir| {
@@ -77,37 +74,4 @@ pub(crate) fn device_id(m: &std::fs::Metadata) -> u64 {
 pub(crate) fn device_id(m: &std::fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
     m.dev()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::shorten_path_with_cwd;
-    use std::path::{Path, PathBuf};
-
-    #[test]
-    fn shorten_repository_paths_relative_to_cwd_when_beneficial() {
-        for (case_name, cursor, cwd, expected) in [
-            ("worktree itself", "long-repository/.git", "long-repository", ".git"),
-            (
-                "nested worktree directory",
-                "long-repository/.git",
-                "long-repository/a/b",
-                "../../.git",
-            ),
-            ("unrelated directory", "a/repo/.git", "elsewhere", "a/repo/.git"),
-            (
-                "component prefix is not an ancestor",
-                "a/repo/.git",
-                "a/repository/nested",
-                "a/repo/.git",
-            ),
-            ("relative path is not shorter", "a/.git", "a/b/c/d", "a/.git"),
-        ] {
-            assert_eq!(
-                shorten_path_with_cwd(Path::new(cursor), Path::new(cwd)).unwrap_or_else(|| PathBuf::from(cursor)),
-                PathBuf::from(expected),
-                "{case_name}"
-            );
-        }
-    }
 }

@@ -366,6 +366,18 @@ fn from_nested_dir() -> TestResult {
 }
 
 #[test]
+fn dot_git_entry_precedes_a_direct_match_even_inside_dot_git() -> TestResult {
+    let root = gix_testtools::scripted_fixture_read_only("make_nested_repos.sh")?.join("collision");
+    let start = root.join(".git");
+    let git_dir = std::fs::read_to_string(root.join("git-dir"))?;
+    assert_eq!(git_dir.trim(), ".git", "Git chose the nested repository");
+    let outcome = gix_discover::upwards(&start)?;
+    assert_eq!(outcome.probe, gix_discover::upwards::Probe::DotGit);
+    assert_eq!(outcome.candidate, start.join(git_dir.trim()));
+    Ok(())
+}
+
+#[test]
 fn an_invalid_dot_git_directory_does_not_skip_ancestors() -> TestResult {
     let repo = gix_path::realpath(repo_path()?)?;
     let start = repo.join("non-repo/.git");
@@ -423,6 +435,34 @@ fn symlink_is_resolved_before_parent_component() -> TestResult {
 }
 
 #[test]
+fn relative_candidates_remain_usable_from_the_configured_current_dir() -> TestResult {
+    use std::path::Path;
+
+    let root = repo_path()?;
+    for (base, start, candidate, worktree) in [
+        ("bare.git", "objects", ".", None),
+        ("bare.git/objects", ".", "..", None),
+        ("subdir", "../bare.git/objects", "../bare.git", None),
+        (".git", "objects", "../.git", Some("..")),
+        ("worktrees/a", ".", ".git", Some(".")),
+    ] {
+        let cwd = root.join(base);
+        let outcome = gix_discover::upwards_opts(
+            Path::new(start),
+            gix_discover::upwards::Options {
+                current_dir: Some(&cwd),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(outcome.candidate, Path::new(candidate), "{start} from {base}");
+        let (git_dir, work_dir) = outcome.into_repository_and_work_tree_directories();
+        assert!(cwd.join(git_dir).join("HEAD").is_file(), "the Git directory is usable");
+        assert_eq!(work_dir.as_deref(), worktree.map(Path::new), "checkout from {base}");
+    }
+    Ok(())
+}
+
+#[test]
 fn relative_discovery_uses_the_configured_current_dir() -> TestResult {
     if gix_testtools::run_in_isolated_process()? {
         return Ok(());
@@ -454,12 +494,30 @@ fn relative_discovery_uses_the_configured_current_dir() -> TestResult {
 }
 
 #[test]
+fn relative_current_dir_is_rejected_before_probing() {
+    let err = gix_discover::upwards_opts(
+        ".".as_ref(),
+        gix_discover::upwards::Options {
+            current_dir: Some(".".as_ref()),
+            ..Default::default()
+        },
+    )
+    .expect_err("a relative base would make discovery depend on the process directory");
+    assert!(err.is_validation());
+}
+
+#[test]
 #[cfg(unix)]
 fn relative_symlinks_use_the_configured_current_dir() -> TestResult {
     let root = gix_testtools::scripted_fixture_read_only("make_symlinked_nested_repo.sh")?;
 
     for (cwd, input, expected_worktree) in [
         (root.join("lexical-parent"), "link/..", std::path::Path::new("..")),
+        (
+            root.clone(),
+            "gitfile-symlink-checkout/admin",
+            std::path::Path::new("real-parent/repo"),
+        ),
         (
             root.clone(),
             "linked-parent/repo/nested",
@@ -486,20 +544,21 @@ fn relative_symlinks_use_the_configured_current_dir() -> TestResult {
 #[cfg(unix)]
 fn shortening_from_a_symlinked_current_dir_preserves_the_checkout() -> TestResult {
     let root = gix_testtools::scripted_fixture_read_only("make_symlinked_nested_repo.sh")?;
-    let cwd = root.join("lexical-parent/link");
-    let path = gix_discover::upwards_opts(
-        ".".as_ref(),
-        gix_discover::upwards::Options {
-            current_dir: Some(&cwd),
-            ..Default::default()
-        },
-    )?
-    .into_path();
-    assert_eq!(
-        path.as_ref(),
-        root.canonicalize()?,
-        "retain the checked checkout when ../../.git would reach a different directory"
-    );
+    for cwd in [root.join("lexical-parent/link"), root.join("same-admin/.git")] {
+        let path = gix_discover::upwards_opts(
+            ".".as_ref(),
+            gix_discover::upwards::Options {
+                current_dir: Some(&cwd),
+                ..Default::default()
+            },
+        )?
+        .into_path();
+        assert_eq!(
+            path.as_ref(),
+            root.canonicalize()?,
+            "the physical checkout is unambiguous when the parents of {cwd:?} disagree"
+        );
+    }
     Ok(())
 }
 
@@ -704,6 +763,47 @@ fn from_symlinked_worktree_with_relative_linking_files() -> TestResult {
         "the discovered worktree remains the user-provided symlinked checkout"
     );
 
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cross_fs_allows_discovery_to_reach_the_ceiling() -> TestResult {
+    use std::{os::unix::fs::MetadataExt, path::Path};
+
+    use gix_discover::upwards::{Error, Options};
+
+    // Use the existing devpts mount so the test needs no mount privileges.
+    let start = Path::new("/dev/pts");
+    let parent = Path::new("/dev");
+    if !start.try_exists()? || start.metadata()?.dev() == parent.metadata()?.dev() {
+        return Ok(());
+    }
+
+    let options = || Options {
+        ceiling_dirs: vec!["/".into()],
+        ..Default::default()
+    };
+    let err = gix_discover::upwards_opts(start, options()).expect_err("discovery stops at the device boundary");
+    assert!(
+        matches!(err.downcast_any_ref::<Error>(), Some(Error::NoGitRepositoryWithinFs { path, limit })
+            if path == start && limit == parent),
+        "by default discovery stops before probing /dev: {err}"
+    );
+
+    let err = gix_discover::upwards_opts(
+        start,
+        Options {
+            cross_fs: true,
+            ..options()
+        },
+    )
+    .expect_err("the ceiling still applies across filesystems");
+    assert!(
+        matches!(err.downcast_any_ref::<Error>(), Some(Error::NoGitRepositoryWithinCeiling { path, ceiling_height: 2 })
+            if path == start),
+        "crossing into /dev allows discovery to reach the ceiling at /: {err}"
+    );
     Ok(())
 }
 

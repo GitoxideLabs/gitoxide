@@ -25,7 +25,9 @@ impl Probe {
 /// into a [repository path][crate::repository::Path].
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Outcome {
-    /// The matching Git directory or gitfile, relative to [`Options::current_dir`] if not absolute.
+    /// The matching Git directory or gitfile. Relative paths use [`Options::current_dir`] or
+    /// the process working directory at discovery time. A direct match on `.git` retains that
+    /// component so its parent identifies the checkout.
     pub candidate: PathBuf,
     /// The kind detected at `candidate`, including the target of a gitfile, if any.
     pub kind: crate::repository::Kind,
@@ -43,6 +45,8 @@ impl Outcome {
     }
 
     /// Return the Git directory and optional worktree directory of the discovered repository.
+    /// Each relative path uses the same base as [`Self::candidate`]. A gitfile or a worktree
+    /// backlink can supply an absolute path even when the candidate is relative.
     pub fn into_repository_and_work_tree_directories(self) -> (PathBuf, Option<PathBuf>) {
         self.into_path().into_repository_and_work_tree_directories()
     }
@@ -56,28 +60,28 @@ impl Outcome {
 pub enum Error {
     /// No repository was found before reaching the root directory.
     NoGitRepository {
-        /// The normalized starting path, preserving its native spelling.
+        /// The starting path as supplied by the caller.
         path: PathBuf,
     },
     /// No repository was found within the configured ceiling.
     NoGitRepositoryWithinCeiling {
-        /// The normalized starting path.
+        /// The starting path as supplied by the caller.
         path: PathBuf,
         /// The number of parent steps from the starting path to the unsearched ceiling directory.
         ceiling_height: usize,
     },
     /// No repository was found on the starting filesystem.
     NoGitRepositoryWithinFs {
-        /// The normalized starting path.
+        /// The starting path as supplied by the caller.
         path: PathBuf,
         /// The first directory on a different filesystem.
         limit: PathBuf,
     },
     /// A repository was found but did not meet the required trust level.
     NoTrustedGitRepository {
-        /// The normalized starting path.
+        /// The starting path as supplied by the caller.
         path: PathBuf,
-        /// The rejected repository candidate.
+        /// The absolute repository candidate used for the ownership check.
         candidate: PathBuf,
         /// The required trust level.
         required: gix_sec::Trust,
@@ -164,25 +168,24 @@ pub struct Options<'a> {
     /// Set it to `Required(Full)` to only see repositories that [are owned by the current user][gix_sec::Trust::from_path_ownership()],
     /// or [`TrustPolicy::Assume`] to skip trust computation and return the given trust level.
     pub trust: TrustPolicy,
-    /// When discovering a repository, ignore any repositories that are located in these directories or any of their parents.
+    /// Stop before searching the nearest strict ancestor of the starting directory in this list.
+    /// An entry equal to the starting directory is ignored.
     ///
-    /// Entries are made absolute and lexically normalized, but symlinks are not resolved. They must therefore use the
-    /// physical, symlink-resolved spelling of the directory to match the path traversed during discovery.
+    /// Relative entries start at the physical [`Self::current_dir`]. Entries are lexically normalized,
+    /// without following symlinks in the entries themselves. Use the physical spelling of the directory.
     ///
     /// Matching is case-sensitive. On Unix, discovery preserves the supplied case of ordinary path components
     /// instead of querying the filesystem for their spelling. On a case-insensitive volume, starting at `limit/sub`
     /// can therefore miss a ceiling named `Limit` where Git would stop. If `match_ceiling_dir_or_error` is false,
     /// discovery can then find a repository above that ceiling. Use consistent casing for both paths.
     ///
-    /// Note that we ignore ceiling directories if the search directory is directly on top of one, which by default is an error
-    /// if `match_ceiling_dir_or_error` is true, the default.
+    /// See [`Self::match_ceiling_dir_or_error`] for handling a list without a matching ancestor.
     pub ceiling_dirs: Vec<PathBuf>,
-    /// If true, default true, and `ceiling_dirs` is not empty, we expect at least one ceiling directory to
-    /// contain our search dir or else there will be an error.
+    /// If true (the default), reject a nonempty [`Self::ceiling_dirs`] list without a matching
+    /// strict ancestor. Set this to false to ignore unrelated ceilings as Git does.
     pub match_ceiling_dir_or_error: bool,
-    /// if `true` avoid crossing filesystem boundaries.
+    /// If true, allow crossing filesystem boundaries. Defaults to false.
     /// Only supported on Unix-like systems.
-    // TODO: test on Linux
     // TODO: Handle WASI once https://github.com/rust-lang/rust/issues/71213 is resolved
     pub cross_fs: bool,
     /// If true, limit discovery to `.git` directories.
@@ -191,14 +194,12 @@ pub struct Options<'a> {
     /// Use this option if repos with worktrees are the only kind of repositories you are interested in for
     /// optimal discovery performance.
     pub dot_git_only: bool,
-    /// If set, use this absolute directory as the base for accessing and resolving relative paths.
-    /// Relative paths returned by discovery are relative to this directory.
+    /// The absolute base for relative inputs and results. Defaults to the process working directory.
+    /// A relative base is an error. Prefer the physical path as returned by [`std::env::current_dir()`].
+    /// If resolving this base changes its spelling, discovery keeps candidates above it absolute
+    /// so that interpreting `..` lexically cannot select a different checkout.
     ///
-    /// If unset, the current working directory will be obtained automatically.
-    /// Note that the path here might or might not contained decomposed unicode, which may end up in a path
-    /// relevant us, like the git-dir or the worktree-dir. However, when opening the repository, it will
-    /// change decomposed unicode to precomposed unicode based on the value of `core.precomposeUnicode`, and we
-    /// don't have to deal with that value here just yet.
+    /// Discovery does not read `core.precomposeUnicode`. The caller can apply it when opening the repository.
     pub current_dir: Option<&'a std::path::Path>,
 }
 
