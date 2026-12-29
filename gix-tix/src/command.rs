@@ -717,13 +717,17 @@ fn write_history(
 
     let mut checks_pass_messages = HashMap::new();
     let mut forge_ci = HashMap::new();
-    let mut forge_notes = crate::forge::Target::discover(repository)
+    let snapshot = crate::forge::Target::discover(repository)
         .and_then(|target| target.map(|target| target.load(repository)).transpose())
-        .and_then(|snapshot| snapshot.unwrap_or_default().notes(repository))
         .unwrap_or_else(|err| {
-            tracing::warn!(error = %err, "ignored Forge CI notes");
+            tracing::warn!(error = %err, "ignored Forge CI snapshot");
             None
-        });
+        })
+        .unwrap_or_default();
+    let mut forge_notes = snapshot.notes(repository).unwrap_or_else(|err| {
+        tracing::warn!(error = %err, "ignored Forge CI notes");
+        None
+    });
     let mut tree_enrichments = crate::enrich::open_tree(repository)?;
     for row in &app.rows {
         let loaded = crate::enrich::tree_id(repository, row.id).and_then(|tree_id| {
@@ -763,7 +767,12 @@ fn write_history(
             checks_pass_messages.get(&id).map(|message| message.as_bstr()),
             refackiewed_ids.contains(&id),
         );
-        marker.push_str(forge_ci.get(&id).map_or("", crate::forge::Ci::marker));
+        marker.push_str(
+            snapshot
+                .conflict(id)
+                .or_else(|| forge_ci.get(&id))
+                .map_or("", crate::forge::Ci::marker),
+        );
         marker
     };
     let mailmap = repository.open_mailmap();

@@ -222,10 +222,22 @@ fn ci_request(
 ) -> gix_reqwest::blocking::RequestBuilder {
     let event = if pull_requests_only { "&event=pull_request" } else { "" };
     let head = head.map_or_else(String::new, |id| format!("&head_sha={id}"));
+    api_request(
+        client,
+        repository,
+        &format!("actions/runs?per_page=100{event}{head}"),
+        authorization,
+    )
+}
+
+fn api_request(
+    client: &gix_reqwest::blocking::Client,
+    repository: &str,
+    path: &str,
+    authorization: Option<HeaderValue>,
+) -> gix_reqwest::blocking::RequestBuilder {
     let request = client
-        .get(format!(
-            "https://api.github.com/repos/{repository}/actions/runs?per_page=100{event}{head}"
-        ))
+        .get(format!("https://api.github.com/repos/{repository}/{path}"))
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28");
     match authorization {
@@ -238,7 +250,7 @@ pub(crate) fn fetch_ci(
     repo: &gix::Repository,
     repository: &str,
     upstream: Option<&str>,
-    snapshot: &forge::Snapshot,
+    snapshot: &mut forge::Snapshot,
     authorization: Option<HeaderValue>,
 ) -> Result<forge::Fetch> {
     let client = gix_reqwest::blocking::Client::builder()
@@ -285,7 +297,106 @@ pub(crate) fn fetch_ci(
             }
         }
     }
+    if retry_at <= forge::unix_seconds() {
+        snapshot.conflict = fetch_conflict(&client, repo, repository, upstream, authorization, &mut retry_at)
+            .unwrap_or_else(|err| {
+                tracing::warn!(error = %err, "could not check GitHub mergeability");
+                None
+            });
+    }
     Ok(forge::Fetch::Updated { records, retry_at })
+}
+
+#[derive(Deserialize)]
+struct MergeStatus {
+    state: String,
+    head: PullHead,
+    mergeable: Option<bool>,
+    mergeable_state: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PullHead {
+    sha: String,
+}
+
+impl MergeStatus {
+    fn conflicts(&self, head: &str) -> bool {
+        self.state == "open"
+            && self.head.sha == head
+            && self.mergeable == Some(false)
+            && self.mergeable_state.as_deref() == Some("dirty")
+    }
+}
+
+fn fetch_conflict(
+    client: &gix_reqwest::blocking::Client,
+    repo: &gix::Repository,
+    repository: &str,
+    upstream: Option<&str>,
+    authorization: Option<HeaderValue>,
+    retry_at: &mut u64,
+) -> Result<Option<(String, forge::Ci)>> {
+    #[derive(Deserialize)]
+    struct Pull {
+        number: u64,
+        head: PullHead,
+    }
+    let mut tip = repo.head()?.id().map(gix::Id::detach);
+    let mut filter = None;
+    if let Some(branch) = history::active_branch(repo)?
+        && let Some(remote) = forge::remote_tracking_tip(repo, &branch)?
+    {
+        tip = Some(remote);
+        if let Some(name) = repo
+            .branch_remote_ref_name(branch.as_ref(), gix::remote::Direction::Fetch)
+            .transpose()?
+            && let Some(branch) = name.as_bstr().strip_prefix(b"refs/heads/")
+            && let Some((owner, _)) = repository.split_once('/')
+        {
+            filter = Some(format!("{owner}:{}", branch.to_str().or_error()?));
+        }
+    }
+    let Some(tip) = tip else {
+        return Ok(None);
+    };
+    let get = |path: &str, head: Option<&str>, retry_at: &mut u64| -> Result<_> {
+        let mut request = api_request(client, upstream.unwrap_or(repository), path, authorization.clone())
+            .build()
+            .or_error()?;
+        if let Some(head) = head {
+            request.url_mut().query_pairs_mut().append_pair("head", head);
+        }
+        let response = client
+            .execute(request)
+            .or_raise(|| message("could not fetch GitHub pull requests"))?;
+        *retry_at = rate_limit_reset(response.headers(), forge::unix_seconds());
+        response.error_for_status().or_error()
+    };
+    let pulls: Vec<Pull> = serde_json::from_reader(get(
+        "pulls?state=open&sort=updated&direction=desc&per_page=100",
+        filter.as_deref(),
+        retry_at,
+    )?)
+    .or_error()?;
+    let mut matching = pulls.into_iter().filter(|pr| tip == pr.head.sha.as_str());
+    let Some(pr) = matching.next() else { return Ok(None) };
+    // Two PRs at one SHA can have different bases and mergeability.
+    if matching.next().is_some() || *retry_at > forge::unix_seconds() {
+        return Ok(None);
+    }
+    let status: MergeStatus =
+        serde_json::from_reader(get(&format!("pulls/{}", pr.number), None, retry_at)?).or_error()?;
+    Ok(status.conflicts(&pr.head.sha).then(|| {
+        (
+            pr.head.sha,
+            forge::Ci {
+                status: forge::Status::Conflict,
+                pull_request: true,
+                upstream: upstream.map(str::to_owned),
+            },
+        )
+    }))
 }
 
 fn fetch_ci_repository(
@@ -822,6 +933,26 @@ mod tests {
             keychain_selector(&fixture(local, Source::User)?).is_err(),
             "a partial selector is diagnosed"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_open_conflicting_pr_at_the_observed_head_blocks_ci() -> gix::error::TestResult {
+        let mut pr: MergeStatus = serde_json::from_str(
+            r#"{
+            "state":"open", "head":{"sha":"abc"}, "mergeable":false, "mergeable_state":"dirty"
+        }"#,
+        )?;
+        assert!(pr.conflicts("abc"), "GitHub confirmed a merge conflict");
+        assert!(!pr.conflicts("def"), "the PR moved during sync");
+        pr.mergeable = None;
+        assert!(!pr.conflicts("abc"), "GitHub may still be calculating mergeability");
+        pr.mergeable = Some(false);
+        pr.mergeable_state = Some("blocked".into());
+        assert!(!pr.conflicts("abc"), "branch protection is not a merge conflict");
+        pr.mergeable_state = Some("dirty".into());
+        pr.state = "closed".into();
+        assert!(!pr.conflicts("abc"), "closed PRs cannot block CI");
         Ok(())
     }
 

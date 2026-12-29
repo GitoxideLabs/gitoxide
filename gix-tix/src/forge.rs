@@ -36,6 +36,7 @@ pub(crate) struct Target {
 pub(crate) enum Status {
     Passed,
     Incomplete,
+    Conflict,
     Failed,
     Queued,
     Running,
@@ -56,6 +57,7 @@ impl Ci {
             Status::Passed => "🟢",
             Status::Failed => "🔴",
             Status::Incomplete => "⚪",
+            Status::Conflict => "⛔",
         }
     }
 
@@ -66,6 +68,7 @@ impl Ci {
             Status::Passed => "passed",
             Status::Failed => "failed",
             Status::Incomplete => "incomplete",
+            Status::Conflict => "blocked by merge conflicts",
         }
     }
 }
@@ -107,6 +110,9 @@ pub(crate) struct Snapshot {
     authenticated: bool,
     #[serde(default)]
     pub stale: bool,
+    // Mergeability belongs to the PR head and base, never to a shared tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) conflict: Option<(String, Ci)>,
     #[serde(skip)]
     notes_commit_id: Option<ObjectId>,
     #[serde(skip)]
@@ -115,7 +121,12 @@ pub(crate) struct Snapshot {
 
 impl Snapshot {
     pub(crate) fn has_records(&self) -> bool {
-        self.notes_tree_id.is_some()
+        self.notes_tree_id.is_some() || self.conflict.is_some()
+    }
+
+    pub(crate) fn conflict(&self, commit_id: ObjectId) -> Option<&Ci> {
+        let (head, ci) = self.conflict.as_ref()?;
+        (commit_id == head.as_str()).then_some(ci)
     }
 
     pub(crate) fn notes(&self, repo: &gix::Repository) -> Result<Option<Notes>> {
@@ -268,7 +279,7 @@ impl Target {
         interval: Option<Duration>,
         authorization: Option<HeaderValue>,
     ) -> Result<(Snapshot, Option<usize>)> {
-        let snapshot = self.load(repo)?;
+        let mut snapshot = self.load(repo)?;
         let now = unix_seconds();
         let authenticated = authorization.is_some();
         if snapshot.authenticated == authenticated
@@ -279,7 +290,7 @@ impl Target {
         }
         let fetched = match &self.repository {
             Repository::GitHub(name) => {
-                crate::github::fetch_ci(repo, name, self.upstream.as_deref(), &snapshot, authorization)?
+                crate::github::fetch_ci(repo, name, self.upstream.as_deref(), &mut snapshot, authorization)?
             }
         };
         self.apply_fetch(repo, snapshot, fetched, authenticated)
@@ -454,6 +465,9 @@ impl Monitor {
         in_history: impl FnOnce(ObjectId) -> bool,
     ) -> Option<Status> {
         let tip = self.remote_tracking_tip.filter(|&tip| in_history(tip))?;
+        if let Some(ci) = snapshot.conflict(tip) {
+            return Some(ci.status);
+        }
         let root_tree_id = snapshot.notes_tree_id?;
         if let Some((cached_tip, cached_root, status)) = self.remote_ci
             && (cached_tip, cached_root) == (tip, root_tree_id)
@@ -553,7 +567,9 @@ impl Monitor {
             return match result {
                 Ok((current, updated)) => {
                     self.schedule(&current);
-                    let changed = snapshot.notes_tree_id != current.notes_tree_id || snapshot.stale != current.stale;
+                    let changed = snapshot.notes_tree_id != current.notes_tree_id
+                        || snapshot.stale != current.stale
+                        || snapshot.conflict != current.conflict;
                     let report = manual || (current.stale && current.retry_at > unix_seconds());
                     *snapshot = current;
                     (changed, report.then(|| sync_count(snapshot, updated)))
@@ -591,7 +607,7 @@ impl Monitor {
     }
 }
 
-fn remote_tracking_tip(repo: &gix::Repository, branch: &gix::refs::FullName) -> Result<Option<ObjectId>> {
+pub(crate) fn remote_tracking_tip(repo: &gix::Repository, branch: &gix::refs::FullName) -> Result<Option<ObjectId>> {
     let Some(name) = repo
         .branch_remote_tracking_ref_name(branch.as_ref(), Direction::Fetch)
         .transpose()?
@@ -683,6 +699,29 @@ mod tests {
             Some(Status::Failed),
             "the prior fork result remains available for a tree with no PR CI"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn conflicts_belong_to_the_pr_head_even_without_workflow_notes() -> gix::error::TestResult {
+        let fixture = gix_testtools::scripted_fixture_read_only("history.sh")?;
+        let repo = crate::test_repository::open(fixture)?;
+        let head = repo.head_id()?.detach();
+        let snapshot = Snapshot {
+            conflict: Some((
+                head.to_string(),
+                Ci {
+                    status: Status::Conflict,
+                    pull_request: true,
+                    upstream: None,
+                },
+            )),
+            ..Snapshot::default()
+        };
+        let restored: Snapshot = serde_json::from_slice(&serde_json::to_vec(&snapshot)?)?;
+        assert!(restored.has_records(), "a blocked PR may have no Actions runs");
+        assert_eq!(restored.conflict(head).map(Ci::marker), Some("⛔"));
+        assert!(restored.conflict(ObjectId::null(repo.object_hash())).is_none());
         Ok(())
     }
 

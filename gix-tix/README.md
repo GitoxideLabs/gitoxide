@@ -104,6 +104,17 @@ to keep it fresh for a minute on focus changes. Set
 for manual sync only. History and the ref-tree show progress during a sync.
 The gutter shows ⏳ for active CI, 🟢 for success, 🔴 for failure, and ⚪ for
 incomplete runs. Press `v f` to toggle CI status in the history view.
+⛔ means GitHub reports merge conflicts that block ordinary `pull_request`
+workflows. Resolve the conflicts to let those workflows run. This marker
+applies only to the exact PR head and takes precedence over older tree results.
+Other triggers, including `push` and `pull_request_target`, can still run.
+
+Sync checks the active branch's remote-tracking tip, falling back to `HEAD`.
+It looks for one matching open PR in the upstream repository or, without an
+upstream, the fetch repository. It checks up to 100 recently updated PRs,
+filtering by the tracked branch when possible. Missing runs, ambiguous matches
+and unknown mergeability alone never indicate conflicts.
+
 `tix show` reads the worktree's notes. Commits with the same tree share CI status.
 Sync checks the latest 100 runs per repository. If a cached pending workflow
 at `HEAD` or the active branch's remote-tracking tip is missing from that
@@ -112,7 +123,7 @@ When the worktree has a GitHub upstream, PR runs from that repository take
 precedence over the fork's CI for the same tree. The selected row names that
 repository in its CI status.
 Interactive Tix also publishes `remote-branch-ci-status` via OSC 1337 for
-terminal integrations. It reports `pending`, `failure`, or `success` for the
+terminal integrations. It reports `pending`, `failure`, `conflict`, or `success` for the
 active branch's remote-tracking tip while that commit is in the history view.
 Tix unsets the variable when CI is hidden, the commit leaves the view, or its
 status is unavailable.

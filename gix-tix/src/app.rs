@@ -1690,7 +1690,9 @@ impl App {
     }
 
     pub(crate) fn tree_ci(&self, id: ObjectId) -> Option<&crate::forge::Ci> {
-        self.tree_enrichments.get(&id)?.forge_ci.as_ref()
+        self.forge_ci
+            .conflict(id)
+            .or_else(|| self.tree_enrichments.get(&id)?.forge_ci.as_ref())
     }
 
     pub(crate) fn clear_tree_enrichments(&mut self) {

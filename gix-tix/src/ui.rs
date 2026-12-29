@@ -5557,6 +5557,21 @@ Native tests: 2s"
             rendered_line(&terminal, 1).contains("PR CI failed from project/repo"),
             "the CI footer identifies the upstream repository"
         );
+        app.forge_ci.conflict = Some((
+            id.to_string(),
+            Ci {
+                status: Status::Conflict,
+                pull_request: true,
+                upstream: None,
+            },
+        ));
+        terminal.draw(|frame| draw(frame, &mut app, &head))?;
+        assert!(
+            rendered_line(&terminal, 0).contains('⛔'),
+            "a conflict takes precedence over an older tree result"
+        );
+        assert!(rendered_line(&terminal, 1).contains("PR CI blocked by merge conflicts"));
+        app.forge_ci.conflict = None;
         for (visible, selection_column) in [(false, 8), (true, 10)] {
             app.update(Action::ToggleForgeCi);
             terminal.draw(|frame| draw(frame, &mut app, &head))?;

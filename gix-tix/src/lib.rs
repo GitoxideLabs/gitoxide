@@ -326,6 +326,7 @@ fn emit_remote_branch_ci(
     let assignment = match status {
         Some(Status::Queued | Status::Running) => "=cGVuZGluZw==",
         Some(Status::Failed) => "=ZmFpbHVyZQ==",
+        Some(Status::Conflict) => "=Y29uZmxpY3Q=",
         Some(Status::Passed) => "=c3VjY2Vzcw==",
         Some(Status::Incomplete) | None => "",
     };
