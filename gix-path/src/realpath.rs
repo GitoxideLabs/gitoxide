@@ -25,6 +25,7 @@ pub(crate) mod function {
     /// Make `path` absolute and resolve its symlinks.
     /// Like Git's `strbuf_realpath_forgiving()`, allow missing components anywhere in the path,
     /// but propagate lookup errors other than [`io::ErrorKind::NotFound`].
+    /// A `..` component at the filesystem root leaves the root unchanged.
     /// Windows invalid-name errors for virtual drive paths are treated as missing components.
     ///
     /// If `path` is relative, the current working directory is used to make it absolute. On Windows, drive-relative
@@ -256,7 +257,7 @@ pub(crate) mod function {
                     let at_virtual_root = virtual_drive_root.as_ref() == Some(&real_path);
                     #[cfg(not(windows))]
                     let at_virtual_root = false;
-                    if at_virtual_root || !real_path.pop() {
+                    if at_virtual_root || (!real_path.pop() && real_path.is_relative()) {
                         bail!(validation(
                             "Ran out of path components while following parent component '..'",
                         ));
