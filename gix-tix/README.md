@@ -105,6 +105,9 @@ for manual sync only. History and the ref-tree show progress during a sync.
 The gutter shows ⏳ for active CI, 🟢 for success, 🔴 for failure, and ⚪ for
 incomplete runs. Press `v f` to toggle CI status in the history view.
 `tix show` reads the worktree's notes. Commits with the same tree share CI status.
+Sync checks the latest 100 runs per repository. If a cached pending workflow
+at `HEAD` or the active branch's remote-tracking tip is missing from that
+page, Tix also requests runs for that commit.
 When the worktree has a GitHub upstream, PR runs from that repository take
 precedence over the fork's CI for the same tree. The selected row names that
 repository in its CI status.

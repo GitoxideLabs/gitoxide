@@ -217,12 +217,14 @@ fn ci_request(
     client: &gix_reqwest::blocking::Client,
     repository: &str,
     pull_requests_only: bool,
+    head: Option<ObjectId>,
     authorization: Option<HeaderValue>,
 ) -> gix_reqwest::blocking::RequestBuilder {
     let event = if pull_requests_only { "&event=pull_request" } else { "" };
+    let head = head.map_or_else(String::new, |id| format!("&head_sha={id}"));
     let request = client
         .get(format!(
-            "https://api.github.com/repos/{repository}/actions/runs?per_page=100{event}"
+            "https://api.github.com/repos/{repository}/actions/runs?per_page=100{event}{head}"
         ))
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28");
@@ -236,6 +238,7 @@ pub(crate) fn fetch_ci(
     repo: &gix::Repository,
     repository: &str,
     upstream: Option<&str>,
+    snapshot: &forge::Snapshot,
     authorization: Option<HeaderValue>,
 ) -> Result<forge::Fetch> {
     let client = gix_reqwest::blocking::Client::builder()
@@ -251,18 +254,33 @@ pub(crate) fn fetch_ci(
         .into_iter()
         .chain([(repository, None)])
     {
-        if retry_at > forge::unix_seconds() {
-            break;
-        }
-        match fetch_ci_repository(&client, repo, name, upstream, authorization.clone())? {
-            forge::Fetch::RateLimited(retry_at) => return Ok(forge::Fetch::RateLimited(retry_at)),
-            forge::Fetch::Updated {
-                records: fetched,
-                retry_at: deadline,
-            } => {
-                retry_at = deadline;
-                for (tree_id, runs) in fetched {
-                    records.entry(tree_id).or_default().extend(runs);
+        let mut requests = vec![None];
+        while let Some(head) = requests.pop() {
+            if retry_at > forge::unix_seconds() {
+                break;
+            }
+            let request = ci_request(&client, name, upstream.is_some(), head, authorization.clone());
+            match fetch_ci_repository(request, repo, name, upstream)? {
+                forge::Fetch::RateLimited(retry_at) => return Ok(forge::Fetch::RateLimited(retry_at)),
+                forge::Fetch::Updated {
+                    records: fetched,
+                    retry_at: deadline,
+                } => {
+                    retry_at = deadline;
+                    if head.is_none() {
+                        requests.extend(
+                            snapshot
+                                .missing_pending(repo, upstream, &fetched)?
+                                .into_iter()
+                                .map(Some),
+                        );
+                    }
+                    for (tree_id, runs) in fetched {
+                        let current = records.entry(tree_id).or_default();
+                        for (workflow, run) in runs {
+                            run.remember(current, workflow);
+                        }
+                    }
                 }
             }
         }
@@ -271,13 +289,12 @@ pub(crate) fn fetch_ci(
 }
 
 fn fetch_ci_repository(
-    client: &gix_reqwest::blocking::Client,
+    request: gix_reqwest::blocking::RequestBuilder,
     repo: &gix::Repository,
     repository: &str,
     upstream: Option<&str>,
-    authorization: Option<HeaderValue>,
 ) -> Result<forge::Fetch> {
-    let response = ci_request(client, repository, upstream.is_some(), authorization)
+    let response = request
         .send()
         .or_raise(|| message!("could not fetch GitHub Actions runs for {repository}"))?;
     let now = forge::unix_seconds();
@@ -812,7 +829,7 @@ mod tests {
     fn workflow_requests_use_a_sensitive_bearer_header_only_when_configured() -> gix::error::TestResult {
         let client = gix_reqwest::blocking::Client::builder().https_only(true).build()?;
         let secret = b"test-token";
-        let request = ci_request(&client, "owner/repo", true, Some(bearer_header(secret)?)).build()?;
+        let request = ci_request(&client, "owner/repo", true, None, Some(bearer_header(secret)?)).build()?;
         assert_eq!(
             request.url().query(),
             Some("per_page=100&event=pull_request"),
@@ -822,7 +839,12 @@ mod tests {
         let header = &request.headers()[AUTHORIZATION];
         assert_eq!(header, "Bearer test-token");
         assert!(header.is_sensitive(), "request diagnostics redact the bearer header");
-        let anonymous = ci_request(&client, "owner/repo", false, None).build()?;
+        let head = ObjectId::null(gix::hash::Kind::Sha1);
+        let anonymous = ci_request(&client, "owner/repo", false, Some(head), None).build()?;
+        assert_eq!(
+            anonymous.url().query(),
+            Some(format!("per_page=100&head_sha={head}").as_str())
+        );
         assert!(
             !anonymous.headers().contains_key(AUTHORIZATION),
             "an anonymous request has no credentials"

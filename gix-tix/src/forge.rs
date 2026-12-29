@@ -124,6 +124,35 @@ impl Snapshot {
             .transpose()
     }
 
+    pub(crate) fn missing_pending(
+        &self,
+        repo: &gix::Repository,
+        upstream: Option<&str>,
+        records: &BTreeMap<ObjectId, Runs>,
+    ) -> Result<Vec<ObjectId>> {
+        let Some(mut notes) = self.notes(repo)? else {
+            return Ok(Vec::new());
+        };
+        let head = repo.head()?.id().map(gix::Id::detach);
+        let remote = crate::history::active_branch(repo)?
+            .map(|branch| remote_tracking_tip(repo, &branch))
+            .transpose()?
+            .flatten();
+        let mut missing = Vec::new();
+        for commit_id in head.into_iter().chain(remote.filter(|id| Some(*id) != head)) {
+            let tree_id = crate::enrich::tree_id(repo, commit_id)?;
+            let cached = load_runs(repo, &mut notes, tree_id)?;
+            if cached.iter().any(|(workflow, run)| {
+                run.ci.upstream.as_deref() == upstream
+                    && matches!(run.ci.status, Status::Queued | Status::Running)
+                    && !records.get(&tree_id).is_some_and(|runs| runs.contains_key(workflow))
+            }) {
+                missing.push(commit_id);
+            }
+        }
+        Ok(missing)
+    }
+
     fn delay(&self, interval: Duration, now: u64, authenticated: bool) -> Duration {
         if self.authenticated != authenticated {
             return Duration::ZERO;
@@ -249,7 +278,9 @@ impl Target {
             return Ok((snapshot, None));
         }
         let fetched = match &self.repository {
-            Repository::GitHub(name) => crate::github::fetch_ci(repo, name, self.upstream.as_deref(), authorization)?,
+            Repository::GitHub(name) => {
+                crate::github::fetch_ci(repo, name, self.upstream.as_deref(), &snapshot, authorization)?
+            }
         };
         self.apply_fetch(repo, snapshot, fetched, authenticated)
     }
@@ -693,6 +724,24 @@ mod tests {
             retry_at: 0,
         };
         let (first, _) = target.apply_fetch(&main, Snapshot::default(), fetch(2, Status::Running), false)?;
+        assert_eq!(
+            first.missing_pending(&main, None, &BTreeMap::new())?,
+            [head],
+            "a pending tip missing from the latest page needs a commit-specific lookup"
+        );
+        let Fetch::Updated { records, .. } = fetch(2, Status::Passed) else {
+            unreachable!()
+        };
+        assert!(
+            first.missing_pending(&main, None, &records)?.is_empty(),
+            "the page already covers this workflow"
+        );
+        assert!(
+            first
+                .missing_pending(&main, Some("other/repo"), &BTreeMap::new())?
+                .is_empty(),
+            "query only the reporting repository"
+        );
         target.apply_fetch(&main, first, fetch(1, Status::Failed), false)?;
 
         let mut monitor = Monitor::default();
