@@ -615,9 +615,6 @@ fn from_symlinked_worktree_with_relative_linking_files() -> TestResult {
 #[cfg(target_os = "macos")]
 #[test]
 fn cross_fs() -> TestResult {
-    use std::process::Command;
-
-    use gix_discover::upwards::Options;
     if gix_testtools::is_ci::cached() {
         // Don't run on CI as it's too slow there, resource busy, it fails more often than it succeeds by now.
         return Ok(());
@@ -625,50 +622,29 @@ fn cross_fs() -> TestResult {
 
     let top_level_repo = gix_testtools::scripted_fixture_writable("make_basic_repo.sh")?;
 
-    let _cleanup = {
-        // Create an empty dmg file
-        let dmg_location = tempfile::tempdir()?;
-        let dmg_file = dmg_location.path().join("temp.dmg");
-        Command::new("hdiutil")
-            .args(["create", "-size", "1m"])
-            .arg(&dmg_file)
-            .status()?;
+    let image = top_level_repo.path().join("temp.dmg");
+    crate::disk_image::create(&image)?;
 
-        // Mount the separate filesystem directly inside the repository so physical parent
-        // traversal reaches the repository when crossing filesystem boundaries is allowed.
-        let mount_point = top_level_repo.path().join("remote");
-        std::fs::create_dir(&mount_point)?;
-        Command::new("hdiutil")
-            .args(["attach", "-nobrowse", "-mountpoint"])
-            .arg(&mount_point)
-            .arg(&dmg_file)
-            .status()?;
+    // Mount inside the repository so physical parent traversal can reach it.
+    crate::disk_image::with_mount(top_level_repo, &image, check_cross_fs)
+}
 
-        // Ensure that the mount point is always cleaned up
-        defer::defer({
-            let arg = mount_point;
-            move || {
-                Command::new("hdiutil")
-                    .arg("detach")
-                    .arg(arg)
-                    .status()
-                    .expect("detach temporary test dmg filesystem successfully");
-            }
-        })
-    };
+#[cfg(target_os = "macos")]
+fn check_cross_fs(mount: &std::path::Path, top_level_repo: &std::path::Path) -> TestResult {
+    use gix_discover::upwards::Options;
 
-    let res = gix_discover::upwards(&top_level_repo.path().join("remote"))
-        .expect_err("the cross-fs option should prevent us from discovering the repo");
+    let res =
+        gix_discover::upwards(mount).expect_err("the cross-fs option should prevent us from discovering the repo");
     insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&res, &[
-        (&top_level_repo.path().canonicalize()?.to_string_lossy(), "<repository>"),
-        (&top_level_repo.path().to_string_lossy(), "<repository>"),
+        (&top_level_repo.canonicalize()?.to_string_lossy(), "<repository>"),
+        (&top_level_repo.to_string_lossy(), "<repository>"),
     ]), "discovery stops at the filesystem boundary", @"Could not find a git repository in \"<repository>/remote\" or in any of its parents within device limits below \"<repository>\"");
     assert!(res.is_not_found());
     assert!(
         matches!(res.downcast_any_ref::<gix_discover::upwards::Error>(),
             Some(gix_discover::upwards::Error::NoGitRepositoryWithinFs { path, limit })
-                if path == &top_level_repo.path().join("remote")
-                    && limit == &top_level_repo.path().canonicalize()?),
+                if path == mount
+                    && limit == &top_level_repo.canonicalize()?),
         "filesystem limits retain the starting path and the physical stopping directory"
     );
     assert!(
@@ -677,7 +653,7 @@ fn cross_fs() -> TestResult {
     );
 
     let (repo_path, _trust) = gix_discover::upwards_opts(
-        &top_level_repo.path().join("remote"),
+        mount,
         Options {
             cross_fs: true,
             ..Default::default()
@@ -690,7 +666,7 @@ fn cross_fs() -> TestResult {
             .1
             .expect("work dir")
             .file_name(),
-        top_level_repo.path().file_name()
+        top_level_repo.file_name()
     );
 
     Ok(())
