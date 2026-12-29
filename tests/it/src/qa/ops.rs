@@ -10,7 +10,7 @@ use std::{
 };
 
 use gix_error::{OptionExt, Result, ResultExt, bail, message};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 pub fn execute(root: &Path, args: &[String]) -> Result<()> {
     let (operation, args) = args.split_first().ok_or_raise(|| message("Missing QA operation"))?;
@@ -154,8 +154,7 @@ fn workflows(root: &Path) -> Result<()> {
         let input = fs::read(path).or_raise(|| message!("Read workflow {}", path.display()))?;
         let document =
             internal_tools::yaml_to_json(&input).or_raise(|| message!("Parse workflow {}", path.display()))?;
-        validate_workflow(&document, path.file_name() == Some(OsStr::new("ci.yml")))
-            .or_raise(|| message!("Check workflow {}", path.display()))?;
+        validate_workflow(path, &document).or_raise(|| message!("Check workflow {}", path.display()))?;
     }
     Ok(())
 }
@@ -172,10 +171,23 @@ fn dependencies(job: &Value) -> Result<Vec<&str>> {
     }
 }
 
-fn validate_workflow(document: &Value, ci: bool) -> Result<()> {
-    let jobs = document["jobs"]
+fn workflow_jobs(document: &Value) -> Result<&Map<String, Value>> {
+    document["jobs"]
         .as_object()
-        .ok_or_raise(|| message("Workflow is missing jobs"))?;
+        .ok_or_raise(|| message("Workflow is missing jobs"))
+}
+
+fn validate_workflow(path: &Path, document: &Value) -> Result<()> {
+    let jobs = workflow_jobs(document)?;
+    validate_jobs(jobs)?;
+    if path.file_name() == Some(OsStr::new("ci.yml")) {
+        validate_ci_yml_jobs(jobs)?;
+    }
+    Ok(())
+}
+
+/// Check `needs` references and checkout credentials in `jobs`.
+fn validate_jobs(jobs: &Map<String, Value>) -> Result<()> {
     for (name, job) in jobs {
         for dependency in dependencies(job)? {
             if !jobs.contains_key(dependency) {
@@ -184,39 +196,47 @@ fn validate_workflow(document: &Value, ci: bool) -> Result<()> {
         }
         if let Some(steps) = job["steps"].as_array() {
             for step in steps {
-                if step["uses"]
-                    .as_str()
-                    .is_some_and(|action| action.starts_with("actions/checkout@"))
-                    && step["with"]["persist-credentials"] != false
-                {
-                    bail!("Job {name} must set persist-credentials: false on checkout");
-                }
+                validate_step(name, step)?;
             }
         }
     }
-    if ci {
-        if jobs.keys().map(String::as_str).collect::<BTreeSet<_>>()
-            != BTreeSet::from(["plan", "run", "downstream", "downstream-report", "tests-pass"])
-        {
-            bail!("CI checks must use the planned QA and downstream jobs");
-        }
-        if dependencies(&jobs["downstream"])? != ["plan"] || jobs["downstream"]["continue-on-error"] != true {
-            bail!("Downstream checks must be planned and nonblocking");
-        }
-        if dependencies(&jobs["downstream-report"])?
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-            != BTreeSet::from(["plan", "downstream"])
-        {
-            bail!("The downstream report must wait for the planned checks");
-        }
-        if dependencies(&jobs["tests-pass"])?.into_iter().collect::<BTreeSet<_>>() != BTreeSet::from(["plan", "run"])
-            || !jobs["tests-pass"]["if"]
-                .as_str()
-                .is_some_and(|condition| condition.contains("always()"))
-        {
-            bail!("The Tests pass gate must always inspect both plan and run");
-        }
+    Ok(())
+}
+
+/// Check the job set, downstream policy and `Tests pass` gate in the `jobs` from `ci.yml`.
+fn validate_ci_yml_jobs(jobs: &Map<String, Value>) -> Result<()> {
+    if jobs.keys().map(String::as_str).collect::<BTreeSet<_>>()
+        != BTreeSet::from(["plan", "run", "downstream", "downstream-report", "tests-pass"])
+    {
+        bail!("CI checks must use the planned QA and downstream jobs");
+    }
+    if dependencies(&jobs["downstream"])? != ["plan"] || jobs["downstream"]["continue-on-error"] != true {
+        bail!("Downstream checks must be planned and nonblocking");
+    }
+    if dependencies(&jobs["downstream-report"])?
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        != BTreeSet::from(["plan", "downstream"])
+    {
+        bail!("The downstream report must wait for the planned checks");
+    }
+    if dependencies(&jobs["tests-pass"])?.into_iter().collect::<BTreeSet<_>>() != BTreeSet::from(["plan", "run"])
+        || !jobs["tests-pass"]["if"]
+            .as_str()
+            .is_some_and(|condition| condition.contains("always()"))
+    {
+        bail!("The Tests pass gate must always inspect both plan and run");
+    }
+    Ok(())
+}
+
+fn validate_step(job: &str, step: &Value) -> Result<()> {
+    if step["uses"]
+        .as_str()
+        .is_some_and(|action| action.starts_with("actions/checkout@"))
+        && step["with"]["persist-credentials"] != false
+    {
+        bail!("Job {job} must set persist-credentials: false on checkout");
     }
     Ok(())
 }
@@ -975,7 +995,9 @@ mod tests {
     }
 
     #[test]
-    fn workflow_checks_include_credentials_and_gate() -> gix_error::TestResult {
+    fn ci_yml_checks_include_workflow_rules_and_gate() -> gix_error::TestResult {
+        let ci = Path::new(".github/workflows/ci.yml");
+        let other = Path::new(".github/workflows/build.yml");
         let mut workflow = internal_tools::yaml_to_json(
             b"on: [push, pull_request]
 jobs:
@@ -1001,27 +1023,34 @@ jobs:
             json!(["push", "pull_request"]),
             "workflow event keys stay strings"
         );
-        validate_workflow(&workflow, true)?;
-        workflow["jobs"]["downstream"]["continue-on-error"] = false.into();
+        validate_workflow(ci, &workflow)?;
+        workflow["jobs"]["plan"]["steps"][0]["with"]["persist-credentials"] = true.into();
         assert!(
-            validate_workflow(&workflow, true).is_err(),
+            validate_workflow(ci, &workflow).is_err(),
+            "ci.yml must enforce the shared checkout policy"
+        );
+        workflow["jobs"]["plan"]["steps"][0]["with"]["persist-credentials"] = false.into();
+        workflow["jobs"]["downstream"]["continue-on-error"] = false.into();
+        validate_workflow(other, &workflow)?;
+        assert!(
+            validate_workflow(ci, &workflow).is_err(),
             "consumer incompatibilities cannot become blocking"
         );
         workflow["jobs"]["downstream"]["continue-on-error"] = true.into();
-        workflow["jobs"]["plan"]["steps"][0]["with"]["persist-credentials"] = true.into();
-        assert!(
-            validate_workflow(&workflow, true).is_err(),
-            "checkout credentials must not be retained"
-        );
-        workflow["jobs"]["plan"]["steps"][0]["with"]["persist-credentials"] = false.into();
         workflow["jobs"]["tests-pass"]["needs"] = json!(["run"]);
+        validate_workflow(other, &workflow)?;
         assert!(
-            validate_workflow(&workflow, true).is_err(),
+            validate_workflow(ci, &workflow).is_err(),
             "the planner must remain blocking"
         );
-        workflow["jobs"]["run"]["needs"] = "missing".into();
+        Ok(())
+    }
+
+    #[test]
+    fn workflow_dependencies_must_resolve() -> gix_error::TestResult {
+        let workflow = json!({"jobs": {"run": {"needs": "missing"}}});
         assert!(
-            validate_workflow(&workflow, false).is_err(),
+            validate_workflow(Path::new("build.yml"), &workflow).is_err(),
             "all workflow dependency names must resolve"
         );
         Ok(())
