@@ -186,13 +186,16 @@ fn validate_workflow(path: &Path, document: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Check `needs` references and checkout credentials in `jobs`.
+/// Check `needs` references, `uses` paths and checkout credentials in `jobs`.
 fn validate_jobs(jobs: &Map<String, Value>) -> Result<()> {
     for (name, job) in jobs {
         for dependency in dependencies(job)? {
             if !jobs.contains_key(dependency) {
                 bail!("Job {name} depends on missing job {dependency}");
             }
+        }
+        if let Some(uses) = parse_uses(name, job)? {
+            validate_uses(name, &uses)?;
         }
         if let Some(steps) = job["steps"].as_array() {
             for step in steps {
@@ -230,11 +233,77 @@ fn validate_ci_yml_jobs(jobs: &Map<String, Value>) -> Result<()> {
     Ok(())
 }
 
-fn validate_step(job: &str, step: &Value) -> Result<()> {
-    if step["uses"]
+#[derive(PartialEq, Eq)]
+enum UsesKind {
+    Local,
+    Docker,
+    External,
+}
+
+struct Uses<'a> {
+    raw: &'a str,
+    path: &'a str,
+    kind: UsesKind,
+}
+
+fn parse_uses<'a>(job: &str, item: &'a Value) -> Result<Option<Uses<'a>>> {
+    let Some(value) = item.get("uses") else {
+        return Ok(None);
+    };
+    let raw = value
         .as_str()
-        .and_then(|action| action.split_once('@'))
-        .is_some_and(|(name, _)| name.eq_ignore_ascii_case("actions/checkout"))
+        .ok_or_raise(|| message!("Job {job} needs a string for uses"))?;
+    let (kind, path) = if let Some(path) = raw.strip_prefix("./").or_else(|| raw.strip_prefix("$/")) {
+        (UsesKind::Local, path)
+    } else if let Some(path) = raw.strip_prefix("docker://") {
+        (UsesKind::Docker, path)
+    } else {
+        let (path, _) = raw
+            .split_once('@')
+            .filter(|(_, reference)| !reference.is_empty())
+            .ok_or_raise(|| message!("Job {job} must specify a ref for {raw:?}"))?;
+        (UsesKind::External, path)
+    };
+    Ok(Some(Uses { raw, path, kind }))
+}
+
+// GitHub resolves actions//checkout and actions/checKout (Kelvin sign) to actions/checkout.
+fn validate_uses(job: &str, uses: &Uses<'_>) -> Result<()> {
+    fn allowed_name(name: &str) -> bool {
+        name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    }
+
+    let raw = uses.raw;
+    let path = uses.path;
+    if uses.kind == UsesKind::Local && path.is_empty() {
+        return Ok(());
+    }
+    if path.contains('\\') {
+        bail!("Job {job} must not use backslashes in {raw:?}");
+    }
+    if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        bail!("Job {job} must not use empty, '.' or '..' path components in {raw:?}");
+    }
+    if uses.kind != UsesKind::External {
+        return Ok(());
+    }
+    if !path.contains('/') {
+        bail!("Job {job} must specify both an owner and a repository in {raw:?}");
+    }
+    // GitHub also ignores whitespace before the owner, so allow only characters that names can contain.
+    if !path.split('/').take(2).all(allowed_name) {
+        bail!("Job {job} must use only ASCII letters, digits, '-', '_' and '.' in the owner and repository in {raw:?}");
+    }
+    Ok(())
+}
+
+fn validate_step(job: &str, step: &Value) -> Result<()> {
+    let Some(uses) = parse_uses(job, step)? else {
+        return Ok(());
+    };
+    validate_uses(job, &uses)?;
+    if uses.kind == UsesKind::External
+        && uses.path.eq_ignore_ascii_case("actions/checkout")
         && step["with"]["persist-credentials"] != false
     {
         bail!("Job {job} must set persist-credentials: false on checkout");
@@ -992,6 +1061,88 @@ mod tests {
             path_from_git(b"../outside").is_err(),
             "snapshot paths cannot escape the source root"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn workflow_uses_require_unambiguous_paths() -> gix_error::TestResult {
+        let path = Path::new("build.yml");
+        let workflow = json!({"jobs": {
+            "build": {"steps": [
+                {"run": "echo build"},
+                {"uses": "Swatinem/rust-cache@v2"},
+                {"uses": "owner/repo/工具@release/v1"},
+                {"uses": "./"},
+                {"uses": "./.github/actions/local"},
+                {"uses": "$/"},
+                {"uses": "$/.github/actions/local"},
+                {"uses": "./actions/checkout"},
+                {"uses": "$/actions/checkout"},
+                {"uses": "docker://actions/checkout"},
+                {"uses": "docker://ghcr.io/owner/image:latest"}
+            ]},
+            "local": {"uses": "./.github/workflows/local.yml"},
+            "self": {"uses": "$/.github/workflows/local.yml"},
+            "shared": {"uses": "Owner/Repo/.github/workflows/build.yml@main"}
+        }});
+        validate_workflow(path, &workflow)?;
+
+        let null_uses = json!({"jobs": {"build": {"steps": [{"uses": null}]}}});
+        assert!(
+            validate_workflow(path, &null_uses).is_err(),
+            "an explicit null uses value is different from an omitted one"
+        );
+        for (uses, reason) in [
+            (r"owner\repo@v1", "must not use backslashes"),
+            ("owner//repo@v1", "must not use empty, '.' or '..' path components"),
+            ("action@v1", "specify both an owner and a repository"),
+            ("owner/repø@v1", "use only ASCII letters, digits"),
+        ] {
+            let workflow = json!({"jobs": {"build": {"steps": [{"uses": uses}]}}});
+            let error = validate_workflow(path, &workflow).expect_err("the action path is invalid");
+            assert!(
+                error.to_string().contains(reason),
+                "{uses:?} should explain why the path is invalid: {error}"
+            );
+        }
+        for uses in [
+            "actions/chec\u{212a}out@v4", // Kelvin sign
+            "action\u{17f}/checkout@v4",  // long s
+            " actions/checkout@v4",
+            "\tactions/checkout@v4",
+            "actions//checkout@v4",
+            "actions/checkout/@v4",
+            r"actions\checkout@v4",
+            "/actions/checkout@v4",
+            "actions/checkout/.@v4",
+            "other/action/sub/..@v1",
+            "other/action//sub@v1",
+            "owner/action",
+            "owner/action@",
+            "./.github//actions/local",
+            "$//",
+            "docker://",
+            "docker://ghcr.io//image:latest",
+        ] {
+            let step = json!({"uses": uses, "with": {"persist-credentials": false}});
+            let workflow = json!({"jobs": {"build": {"steps": [step]}}});
+            assert!(
+                validate_workflow(path, &workflow).is_err(),
+                "{uses:?} must be rejected even with credential persistence disabled"
+            );
+        }
+        for uses in [
+            "Owner/Repø/.github/workflows/build.yml@main",
+            "Owner/Repo/.github//workflows/build.yml@main",
+            "Owner/Repo/.github/workflows/../build.yml@main",
+            "$/.github/workflows//build.yml",
+        ] {
+            let workflow = json!({"jobs": {"shared": {"uses": uses}}});
+            assert!(
+                validate_workflow(path, &workflow).is_err(),
+                "reusable workflow {uses:?} must obey the same path rules"
+            );
+        }
         Ok(())
     }
 
