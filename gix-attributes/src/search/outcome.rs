@@ -182,7 +182,7 @@ impl Outcome {
             }
             // Let's be explicit - this is only non-empty for macros.
             let is_macro = !slot.macro_attributes.is_empty();
-            let expand_macro = is_macro && matches!(assignment.state, crate::State::Set);
+            let expand_macro = is_macro && assignment.state.as_ref().is_set();
 
             slot.r#match = Some(Match {
                 pattern: self.patterns.insert(pattern),

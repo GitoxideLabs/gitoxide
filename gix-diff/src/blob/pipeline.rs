@@ -608,6 +608,7 @@ mod tests {
             b"a diff=converted
 b diff=text
 c diff
+d diff=unknown
 unset -diff
 ",
             "<memory>".into(),
@@ -644,6 +645,7 @@ unset -diff
             ("a", true, true),
             ("b", false, false),
             ("c", false, false),
+            ("d", true, false),
             ("unset", true, true),
             ("e-no-attr", true, false),
         ] {

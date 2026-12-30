@@ -386,7 +386,7 @@ mod from_tree {
         let mut buf = Default::default();
         let attributes = gix_worktree::stack::state::Attributes::new(
             gix_attributes::Search::new_globals(None::<PathBuf>, &mut buf, &mut collection)?,
-            None,
+            Some(dir.join(".git/info/attributes")),
             Source::WorktreeThenIdMapping,
             collection,
         );

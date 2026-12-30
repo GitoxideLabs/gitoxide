@@ -63,15 +63,15 @@ impl Value {
 }
 
 /// Access
-impl StateRef<'_> {
-    /// Return `true` if the associated attribute was set to be unspecified using the `!attr` prefix or it wasn't mentioned.
+impl<'a> StateRef<'a> {
+    /// Return `true` for `!attr` or if the attribute wasn't mentioned.
     pub fn is_unspecified(&self) -> bool {
         matches!(self, StateRef::Unspecified)
     }
 
-    /// Return `true` if the associated attribute was set with `attr`. Note that this will also be `true` if a value is assigned.
+    /// Return `true` only for a bare `attr`, not `attr=value` or `attr=`.
     pub fn is_set(&self) -> bool {
-        matches!(self, StateRef::Set | StateRef::Value(_))
+        matches!(self, StateRef::Set)
     }
 
     /// Return `true` if the associated attribute was set with `-attr` to specifically remove it.
@@ -79,8 +79,18 @@ impl StateRef<'_> {
         matches!(self, StateRef::Unset)
     }
 
-    /// Attempt to obtain the string value of this state, or return `None` if there is no such value.
-    pub fn as_bstr(&self) -> Option<&BStr> {
+    /// Return `Some(true)` for `attr`, `Some(false)` for `-attr`, and `None` otherwise.
+    /// Assignments like `attr=true` are values, not booleans. Use [`Self::as_bstr()`] to read them.
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            StateRef::Set => Some(true),
+            StateRef::Unset => Some(false),
+            StateRef::Value(_) | StateRef::Unspecified => None,
+        }
+    }
+
+    /// Return the bytes of `value` in `attr=value`, including an empty slice for `attr=`, or `None` otherwise.
+    pub fn as_bstr(&self) -> Option<&'a BStr> {
         match self {
             StateRef::Value(v) => Some(v.as_bstr()),
             _ => None,

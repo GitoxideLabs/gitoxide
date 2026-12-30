@@ -10,7 +10,7 @@ use crate::{AdditionalEntry, SharedErrorSlot, Stream, entry, protocol};
 /// on demand with support for streaming each entry.
 ///
 /// `pipeline` is used to convert blobs to their worktree representation, and `attributes` is used to read
-/// the `export-ignore` attribute. If set on a directory or blob, it won't be added to the archive.
+/// the `export-ignore` attribute. Only a bare `export-ignore` excludes a directory or blob from the archive.
 ///
 /// ### Types of entries in stream
 ///
