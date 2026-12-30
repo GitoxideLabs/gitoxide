@@ -24,11 +24,11 @@ pub mod pipe {
 
     impl io::BufRead for Reader {
         fn fill_buf(&mut self) -> io::Result<&[u8]> {
-            if self.buf.is_empty() {
+            while self.buf.is_empty() {
                 match self.channel.recv() {
                     Ok(Ok(buf)) => self.buf = buf,
                     Ok(Err(err)) => return Err(err),
-                    Err(_) => {}
+                    Err(_) => break,
                 }
             }
             Ok(&self.buf)
