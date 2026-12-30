@@ -279,6 +279,60 @@ i
     }
 }
 
+mod word_diff_with {
+    use gix_imara_diff::{Algorithm, Diff, Hunk, InternedInput};
+
+    #[test]
+    fn borrowed_byte_words() {
+        let lines = InternedInput::new(
+            b"unchanged
+key:\xff:end"
+                .as_slice(),
+            b"unchanged
+key:\xfe:end"
+                .as_slice(),
+        );
+        let changes = Diff::compute(Algorithm::Histogram, &lines);
+        let hunk = changes.hunks().next().expect("the second line changed");
+        let mut words = InternedInput::<&[u8]>::default();
+        let mut diff = Diff::default();
+        let mut visited = Vec::new();
+        hunk.word_diff_with(&lines, &mut words, &mut diff, |line| {
+            visited.push(line);
+            line.split(|&byte| byte == b':')
+        });
+
+        assert_eq!(
+            visited,
+            [b"key:\xff:end", b"key:\xfe:end"],
+            "only tokenize the hunk, before then after"
+        );
+        assert_eq!(
+            diff.hunks().collect::<Vec<_>>(),
+            [Hunk {
+                before: 1..2,
+                after: 1..2
+            }],
+            "only the middle word changed"
+        );
+        assert_eq!(words.interner[words.before[1]], b"\xff", "preserve the removed bytes");
+        assert_eq!(words.interner[words.after[1]], b"\xfe", "preserve the added bytes");
+    }
+
+    #[test]
+    fn owned_words() {
+        let lines = InternedInput::new("UPPER", "upper");
+        let changes = Diff::compute(Algorithm::Histogram, &lines);
+        let hunk = changes.hunks().next().expect("the line changed case");
+        let mut words = InternedInput::default();
+        let mut diff = Diff::default();
+        hunk.word_diff_with(&lines, &mut words, &mut diff, |line| [line.to_lowercase()]);
+
+        assert_eq!(words.interner[words.before[0]], "upper", "intern the normalized word");
+        assert_eq!(diff.hunks().next(), None, "normalization makes both words equal");
+    }
+}
+
 mod latin_word_diff {
     use crate::ALL_ALGORITHMS;
 
