@@ -258,6 +258,17 @@ use it only to explain something beyond the signature or the fact that the API i
 - Platforms: cheap to create, keep reference to Repository
 - Caches: more expensive, clone `Repository` or free of lifetimes
 
+### Fix Root Causes
+
+Treat the reported failure as a starting point, not the boundary of the fix.
+Trace the behavior back to where the wrong decision is made or necessary information
+is lost. If an API discards information or makes a decision before the caller can
+supply the required context, fix the API rather than working around it at the call site.
+
+Do not settle for a spot fix just to avoid a breaking change. Follow the
+[API compatibility](#api-compatibility) rules. If a constraint prevents fixing the
+root cause, explain the constraint and what the workaround leaves unresolved.
+
 ### Ownership of Behavior
 
 Before fixing behavior at a call site, identify which component owns the rule. When
