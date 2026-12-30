@@ -183,14 +183,21 @@ mod signature {
         }
         const REVOKED_KEYS: &str = "relative-ssh-revoked-keys";
         const ALLOWED_SIGNERS: &str = "relative-ssh-allowed-signers";
-        let (fixture, ()) = gix_testtools::scripted_fixture_read_only_with_post("make_basic_repo.sh", 3, |state| {
-            if let gix_testtools::FixtureState::Uninitialized(path) = state {
-                // OpenSSH accepts a plain list of public keys as a revocation file.
-                std::fs::copy(signature::fixture("ssh-private.pub"), path.join(REVOKED_KEYS))?;
-                std::fs::copy(signature::fixture("ssh-allowed-signers"), path.join(ALLOWED_SIGNERS))?;
-            }
-            Ok(())
-        })?;
+        const DANGLING: &str = "dangling-revocation-file";
+        let (fixture, has_symlink) =
+            gix_testtools::scripted_fixture_read_only_with_post("make_basic_repo.sh", 4, |state| {
+                if let gix_testtools::FixtureState::Uninitialized(path) = state {
+                    // OpenSSH accepts a plain list of public keys as a revocation file.
+                    std::fs::copy(signature::fixture("ssh-private.pub"), path.join(REVOKED_KEYS))?;
+                    std::fs::copy(signature::fixture("ssh-allowed-signers"), path.join(ALLOWED_SIGNERS))?;
+                    if gix_fs::Capabilities::probe_symlink(path)? {
+                        gix_fs::symlink::create("missing-target".as_ref(), &path.join(DANGLING))?;
+                        // An unrelated file in the invocation directory must not influence either check.
+                        std::fs::write(path.join("unborn").join(DANGLING), "")?;
+                    }
+                }
+                Ok(state.path().join(DANGLING).is_symlink())
+            })?;
         let (_key_home, key) = signature::ssh_private_key()?;
         let options = gix::open::Options::isolated().config_overrides([
             User::NAME.validated_assignment_fmt(&"Gitoxide Signing Fixture")?,
@@ -234,12 +241,17 @@ mod signature {
         drop(signed);
 
         let optional_revoked = format!(":(optional){REVOKED_KEYS}");
-        for (path, expected_valid) in [
+        let optional_dangling = format!(":(optional){DANGLING}");
+        let mut cases = vec![
             ("missing-ssh-revoked-keys", true),
             (REVOKED_KEYS, false),
             (":(optional)missing-ssh-revoked-keys", true),
             (&optional_revoked, false),
-        ] {
+        ];
+        if has_symlink {
+            cases.extend([(DANGLING, false), (optional_dangling.as_str(), true)]);
+        }
+        for (path, expected_valid) in cases {
             let mut config = repo.config_snapshot_mut();
             config.append_config(
                 [gpg::Ssh::REVOCATION_FILE.validated_assignment_fmt(&path)?],

@@ -205,6 +205,9 @@ impl<'repo> Commit<'repo> {
     /// signer identity, and verifier output. A successful call does not necessarily mean that the signature is valid;
     /// use [`Outcome::is_valid()`](crate::commit::verify::Outcome::is_valid) to determine whether verification succeeded.
     ///
+    /// A missing `gpg.ssh.revocationFile` is ignored. A dangling symlink is passed to the verifier unless
+    /// the path is marked `:(optional)`, in which case the missing target makes the setting inapplicable.
+    ///
     /// ### Deviation from Git
     ///
     /// To keep verification independent of the caller's working directory, `gix` always resolves relative

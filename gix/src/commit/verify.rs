@@ -47,7 +47,10 @@ pub(crate) fn verify(commit: &crate::Commit<'_>) -> Result<Option<Outcome>> {
                 })?;
             let revocation_file = super::ssh_path(&config, gpg::Ssh::REVOCATION_FILE)
                 .or_raise(|| message("Could not resolve gpg.ssh.revocationFile"))?
-                .filter(|path| path.exists());
+                // Git uses lstat here. Leave dangling links and other unusable lists for ssh-keygen to reject.
+                .filter(
+                    |path| !matches!(path.symlink_metadata(), Err(err) if err.kind() == std::io::ErrorKind::NotFound),
+                );
             gix_object::signature::verify::Options::Ssh {
                 program,
                 program_arguments: Vec::new(),
