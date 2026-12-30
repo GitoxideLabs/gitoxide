@@ -1,3 +1,31 @@
+## Diff syntax
+
+`make_builtin_diff.sh` tests syntax selection and default headings. `make_syntax_baseline.sh`
+checks the patterns themselves against the installed Git, without a Git source checkout.
+It compares complete hunk headers and the exact removed and added byte spans from
+`git diff -U1 --word-diff=porcelain`. Either feature can be tested alone.
+
+```shell
+cargo test -p gix-diff --features blob-hunk-header,blob-word-diff --test diff syntax_baseline -- --nocapture
+```
+
+To exercise a pattern, add a `sample` with the syntax name, a heading, a lookalike to skip,
+and the text before and after an edit. Repeating a syntax adds another hunk. Git supplies the
+expected output. Git 2.36 covers the base set; Bash's revised patterns and INI require 2.50,
+R requires 2.51, and Swift requires 2.56 for all 28 syntaxes. `--nocapture` shows skipped cases.
+
+To also run Git's own language fixtures, point `GIX_DIFF_GIT_TESTS` at an absolute path to
+Git's `t/` directory (tested with `b8df996a24`):
+
+```shell
+GIX_DIFF_GIT_TESTS=/path/to/git/t cargo test -p gix-diff --features blob-hunk-header,blob-word-diff --test diff blob::syntax::upstream -- --ignored
+```
+
+These tests only read the fixture files. `t4018` checks for `RIGHT` in hunk headers after replacing
+`ChangeMe`, including the default matcher in `README` but excluding the three custom config patterns.
+`t4034` compares the exact sequence of removed and added byte spans (including whitespace between
+words) with the red and green highlights in each language's `expect` file.
+
 ## Rename and copy detection
 
 The built-in rename baseline generates before/after trees in an isolated fixture and compares the public

@@ -8,3 +8,6 @@
 # these are simple file-creators, this is portable and fast.
 /make_diff_for_sliders_smoke_repo.tar
 /make_diff_for_sliders_smoke_repo_sha256.tar
+
+# Compare against the fixture shell's Git, not another version's built-in syntax patterns.
+/make_syntax_baseline_*.tar

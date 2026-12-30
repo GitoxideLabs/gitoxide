@@ -50,22 +50,21 @@ pub struct Rewrites {
 #[cfg(feature = "blob")]
 pub mod rewrites;
 
-///
+/// Compare two trees and report added, deleted, and modified entries.
 pub mod tree;
 pub use tree::function::diff as tree;
 
-///
+/// Compare two trees with optional rename and copy detection.
 #[cfg(feature = "blob")]
 pub mod tree_with_rewrites;
 #[cfg(feature = "blob")]
 pub use tree_with_rewrites::function::diff as tree_with_rewrites;
 
-///
+/// Compare a sorted source of entries with a Git index.
 #[cfg(feature = "index")]
 pub mod index;
 #[cfg(feature = "index")]
 pub use index::function::diff as index;
 
-///
 #[cfg(feature = "blob")]
 pub mod blob;

@@ -29,6 +29,10 @@ blob = [
     "dep:gix-trace",
     "dep:gix-traverse",
 ]
+## Match hunk headings using the syntax selected by Git's `diff` attribute.
+blob-hunk-header = ["blob", "dep:regex-automata", "regex-automata/meta"]
+## Tokenize words using syntax-specific patterns as in `git diff --word-diff`.
+blob-word-diff = ["blob", "dep:regex-automata", "regex-automata/dfa-build", "regex-automata/syntax"]
 ## Enable diffing of two indices, which also allows for a generic rewrite tracking implementation.
 index = ["dep:gix-index", "dep:gix-pathspec", "dep:gix-attributes"]
 ## Data structures implement `serde::Serialize` and `serde::Deserialize`.
@@ -83,6 +87,7 @@ imara-diff = { package = "gix-imara-diff", version = "^0.3.4", optional = true, 
 serde = { version = "1.0.114", optional = true, default-features = false, features = ["derive"] }
 getrandom = { version = "0.4", optional = true, default-features = false, features = ["wasm_js"] }
 bstr = { version = "1.12.0", default-features = false }
+regex-automata = { version = "0.4.13", optional = true, default-features = false, features = ["std"] }
 
 document-features = { version = "0.2.0", optional = true }
 
@@ -117,8 +122,10 @@ ignored = [
 [package.metadata.qa]
 checks = [
     { args = ["--no-default-features", "--features", "sha1"] },
+    { args = ["--no-default-features", "--features", "sha1,blob-hunk-header"] },
+    { args = ["--no-default-features", "--features", "sha1,blob-word-diff"] },
 ]
 tests = [
     { args = [], env = { GIX_TEST_FIXTURE_HASH = "sha1" } },
-    { args = [], env = { GIX_TEST_FIXTURE_HASH = "sha256" } },
+    { args = ["--features", "blob-hunk-header,blob-word-diff"], env = { GIX_TEST_FIXTURE_HASH = "sha256" } },
 ]

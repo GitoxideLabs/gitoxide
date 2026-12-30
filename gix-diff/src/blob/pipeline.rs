@@ -14,7 +14,7 @@ use gix_filter::{
 };
 use gix_object::tree::EntryKind;
 
-use crate::blob::{Driver, Pipeline, ResourceKind};
+use crate::blob::{Driver, Pipeline, ResourceKind, Syntax};
 
 /// A way to access roots for different kinds of resources that are possibly located and accessible in a worktree.
 #[derive(Clone, Debug, Default)]
@@ -75,6 +75,8 @@ pub struct Outcome {
     ///
     /// Note that drivers are queried even if there is no object available.
     pub driver_index: Option<usize>,
+    /// The syntax selected by `diff=<name>`, independent of any configured driver settings.
+    pub syntax: Option<Syntax>,
     /// The data itself, suitable for diffing, and if the object or worktree item is present at all.
     pub data: Option<Data>,
 }
@@ -160,13 +162,18 @@ impl Pipeline {
         &self.drivers
     }
 
-    fn driver_index(&self, diff: StateRef<'_>) -> Option<usize> {
+    fn select_driver_and_syntax(&self, diff: StateRef<'_>) -> (Option<usize>, Option<Syntax>) {
         let find = |name: &BStr| self.drivers.binary_search_by(|d| d.name.as_bstr().cmp(name)).ok();
         match diff {
-            StateRef::Set | StateRef::Unset => None,
-            StateRef::Unspecified => find("default".into()),
+            StateRef::Set | StateRef::Unset => (None, None),
+            StateRef::Unspecified => (find("default".into()), None),
             StateRef::Value(name) => {
-                find(name.as_bstr()).or_else(|| find("default".into()).filter(|_| !is_builtin_driver(name.as_bstr())))
+                let name = name.as_bstr();
+                // A known syntax can have a driver of the same name, but never inherits `default` settings.
+                match (find(name), Syntax::by_name(name)) {
+                    (None, None) => (find("default".into()), None),
+                    selected => selected,
+                }
             }
         }
     }
@@ -267,7 +274,7 @@ impl Pipeline {
                 .assignment
                 .state
         };
-        let driver_index = self.driver_index(diff);
+        let (driver_index, syntax) = self.select_driver_and_syntax(diff);
         let driver = driver_index.map(|idx| &self.drivers[idx]);
         let use_textconv = convert.to_worktree() && driver.is_some_and(|d| d.binary_to_text_command.is_some());
         let is_binary = match diff.as_bool() {
@@ -415,7 +422,11 @@ impl Pipeline {
                         }
                     }
                 };
-                Ok(Outcome { driver_index, data })
+                Ok(Outcome {
+                    driver_index,
+                    syntax,
+                    data,
+                })
             }
             None => {
                 let data = if let Some(id) = id {
@@ -443,7 +454,11 @@ impl Pipeline {
                 } else {
                     None
                 };
-                Ok(Outcome { driver_index, data })
+                Ok(Outcome {
+                    driver_index,
+                    syntax,
+                    data,
+                })
             }
         }
     }
@@ -535,43 +550,6 @@ impl Pipeline {
         }
         Ok(())
     }
-}
-
-/// Return whether `name` identifies a built-in language driver in Git's `userdiff.c`.
-/// We recognize these names so unconfigured drivers use automatic binary detection instead of
-/// inheriting `default` settings. We don't yet implement their hunk-header or word-diff patterns.
-fn is_builtin_driver(name: &BStr) -> bool {
-    const BUILTINS: &[&[u8]] = &[
-        b"ada",
-        b"bash",
-        b"bibtex",
-        b"cpp",
-        b"csharp",
-        b"css",
-        b"dts",
-        b"elixir",
-        b"fortran",
-        b"fountain",
-        b"golang",
-        b"html",
-        b"ini",
-        b"java",
-        b"kotlin",
-        b"markdown",
-        b"matlab",
-        b"objc",
-        b"pascal",
-        b"perl",
-        b"php",
-        b"python",
-        b"r",
-        b"ruby",
-        b"rust",
-        b"scheme",
-        b"swift",
-        b"tex",
-    ];
-    BUILTINS.contains(&name.as_bytes())
 }
 
 fn is_binary_buf(buf: &[u8]) -> bool {

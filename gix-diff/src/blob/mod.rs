@@ -1,10 +1,11 @@
-//! For using text diffs, please have a look at the [`imara-diff` documentation](https://docs.rs/imara-diff),
-//! maintained by [Pascal Kuthe](https://github.com/pascalkuthe).
+//! For using text diffs.
 use std::{collections::HashMap, path::PathBuf};
 
 use bstr::BString;
 pub use imara_diff::*;
 
+mod syntax;
+pub use syntax::Syntax;
 pub mod unified_diff;
 pub use unified_diff::impls::UnifiedDiff;
 
@@ -36,10 +37,10 @@ pub fn diff_with_slider_heuristics<T: AsRef<[u8]>>(algorithm: Algorithm, input: 
     diff
 }
 
-///
+/// Convert blobs and worktree files into diffable content using Git attributes and filters.
 pub mod pipeline;
 
-///
+/// Cache converted resources and prepare internal or external diffs.
 pub mod platform;
 
 /// Line counts from a blob diff, computed independently of rewrite similarity.
@@ -130,8 +131,8 @@ pub struct Platform {
     /// The new version of a diff-able blob, if set.
     new: Option<platform::CacheKey>,
 
-    /// Drivers for the two missing object-backed resources, without a cache entry per absent path.
-    missing_driver_index: [Option<usize>; 2],
+    /// Driver and syntax for each missing object-backed resource, without a cache entry per absent path.
+    missing_drivers: [(Option<usize>, Option<Syntax>); 2],
 
     /// Options to alter how diffs should be performed.
     pub options: platform::Options,
