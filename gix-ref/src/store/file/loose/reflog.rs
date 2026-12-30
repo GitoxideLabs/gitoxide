@@ -185,6 +185,7 @@ pub mod create_or_update {
 
                     if let Some(mut file) = file_for_appending {
                         let committer = committer.ok_or_raise(|| MissingCommitter)?;
+                        let message = crate::log::normalize_message(message);
                         if cfg!(unix)
                             && self.shared_repository_permissions != gix_fs::SharedPermissions::Umask
                             && let Ok(metadata) = file.metadata()
@@ -204,7 +205,7 @@ pub mod create_or_update {
                             .and_then(|_| {
                                 if !message.is_empty() {
                                     file.write_all(b"\t")?;
-                                    file.write_all(message)?;
+                                    file.write_all(&message)?;
                                     file.write_all(b"\n")
                                 } else {
                                     writeln!(file)

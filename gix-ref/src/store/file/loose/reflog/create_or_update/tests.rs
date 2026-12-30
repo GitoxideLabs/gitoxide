@@ -269,3 +269,90 @@ fn reflog_write_normalizes_committer_name_and_email_like_git() -> TestResult {
     );
     Ok(())
 }
+
+/// The expectations were recorded with `git update-ref -m <message> --create-reflog`, which passes
+/// the message through Git's `copy_reflog_msg()` in `refs.c`. Note that Git's notion of whitespace
+/// excludes the vertical tab and the form feed, which it leaves in place.
+#[test]
+fn reflog_write_normalizes_the_message_like_git() -> TestResult {
+    for (message, expected) in [
+        (&b"plain"[..], &b"plain"[..]),
+        (b"a  b", b"a b"),
+        (b"  leading", b"leading"),
+        (b"trailing  ", b"trailing"),
+        (b"a\tb", b"a b"),
+        (b"a\n\nb", b"a b"),
+        (b"\n\nstart", b"start"),
+        (b"a\rb", b"a b"),
+        (b"a\x0bb\x0cc", b"a\x0bb\x0cc"),
+        (b" \t ", b""),
+    ] {
+        let (_keep, store) = empty_store(WriteReflog::Always)?;
+        let full_name_str = "refs/heads/main";
+        let full_name: &FullNameRef = full_name_str.try_into()?;
+        let new = hex_to_id("28ce6a8b26aa170e1de65536fe8abe1832bd3242");
+        let committer = Signature {
+            name: "committer".into(),
+            email: "committer@example.com".into(),
+            time: gix_date::parse_header("1234 +0800").unwrap(),
+        };
+
+        store.reflog_create_or_append(
+            full_name,
+            None,
+            &new,
+            committer.to_ref(&mut TimeBuf::default()).into(),
+            message.as_bstr(),
+            false,
+        )?;
+
+        let mut buf = Vec::new();
+        let lines = reflog_lines(&store, full_name_str, &mut buf)?;
+        assert_eq!(
+            lines.len(),
+            1,
+            "a message never contributes entries of its own, here {:?}",
+            message.as_bstr()
+        );
+        assert_eq!(
+            lines[0].message,
+            expected.as_bstr(),
+            "runs of whitespace collapse into a single space, with leading and trailing whitespace removed"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_message_with_a_newline_cannot_forge_a_reflog_entry() -> TestResult {
+    let (_keep, store) = empty_store(WriteReflog::Always)?;
+    let full_name_str = "refs/heads/main";
+    let full_name: &FullNameRef = full_name_str.try_into()?;
+    let new = hex_to_id("28ce6a8b26aa170e1de65536fe8abe1832bd3242");
+    let forged = hex_to_id("0000000000000000000000111111111111111111");
+    let committer = Signature {
+        name: "committer".into(),
+        email: "committer@example.com".into(),
+        time: gix_date::parse_header("1234 +0800").unwrap(),
+    };
+    // A URL like this one reaches the reflog through `clone: from <url>`.
+    let message = format!(
+        "clone: from https://example.com/\n{null} {forged} evil <evil@example.com> 1234 +0800\tforged",
+        null = gix_testtools::object_hash().null()
+    );
+
+    store.reflog_create_or_append(
+        full_name,
+        None,
+        &new,
+        committer.to_ref(&mut TimeBuf::default()).into(),
+        message.as_bytes().as_bstr(),
+        false,
+    )?;
+
+    let mut buf = Vec::new();
+    let lines = reflog_lines(&store, full_name_str, &mut buf)?;
+    assert_eq!(lines.len(), 1, "the forged entry did not become a reflog entry");
+    assert_eq!(lines[0].new_oid, new, "the only entry is the one that was requested");
+    Ok(())
+}
