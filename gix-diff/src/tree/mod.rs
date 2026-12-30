@@ -94,7 +94,7 @@ impl State {
 
 pub(super) mod function;
 
-///
+/// Changes reported to a [`Visit`] implementation and actions it can take to control traversal.
 pub mod visit;
 
 /// A [Visit] implementation to record every observed change and keep track of the changed paths.

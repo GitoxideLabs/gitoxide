@@ -3,14 +3,17 @@ use std::{
     io::{Read, Write},
     sync::{
         Arc,
-        mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
+        mpsc::{Receiver, SyncSender, sync_channel},
     },
     thread,
     time::Duration,
 };
 
 use bstr::ByteSlice;
-use curl::easy::{Auth, Easy2};
+use curl::{
+    easy::{Auth, Easy2},
+    multi::{Easy2Handle, Multi},
+};
 use gix_error::{ClassificationMarker, Error, ErrorExt, OptionExt, Result, ResultExt, message};
 use gix_utils::io::pipe;
 use parking_lot::Mutex;
@@ -44,11 +47,6 @@ enum StreamOrBuffer {
     Buffer(std::io::Cursor<Vec<u8>>),
 }
 
-/// Shared output for the redirected base URL of the active request.
-///
-/// Before request setup calls `track_redirects()`, this points to a private `None` value created by `Default`.
-/// During a request it points to the worker-shared output, allowing redirect headers observed by curl callbacks to
-/// update the transport-visible base URL before `perform()` returns.
 type SharedRedirectedBaseUrl = Arc<Mutex<Option<String>>>;
 
 #[derive(Default)]
@@ -76,11 +74,8 @@ struct Handler {
     follow: FollowRedirects,
     /// Per-request redirect behavior.
     redirect_action: RedirectAction,
-    /// URL curl is currently requested to fetch, including any previously published redirect target.
-    request_url: String,
-    /// Caller-provided base URL used to derive the transport-visible base URL after redirects.
-    base_url: String,
-    redirected_base_url: SharedRedirectedBaseUrl,
+    /// The first body chunk is waiting for the worker to publish curl's effective URL.
+    paused: bool,
 }
 
 impl Handler {
@@ -93,6 +88,7 @@ impl Handler {
         self.last_status = 0;
         self.follow = FollowRedirects::default();
         self.redirect_action = RedirectAction::Stop;
+        self.paused = false;
     }
 
     fn transfer_error(&mut self, err: curl::Error) -> io::Error {
@@ -107,19 +103,6 @@ impl Handler {
                 err,
             ),
         }
-    }
-
-    fn track_redirects(
-        &mut self,
-        request_url: String,
-        base_url: String,
-        redirected_base_url: SharedRedirectedBaseUrl,
-        redirect_action: RedirectAction,
-    ) {
-        self.request_url = request_url;
-        self.base_url = base_url;
-        self.redirected_base_url = redirected_base_url;
-        self.redirect_action = redirect_action;
     }
 
     fn parse_status_inner(data: &[u8]) -> Result<usize> {
@@ -177,127 +160,27 @@ impl Handler {
         }
     }
 
-    /// Record a redirected base URL while curl is still reporting response headers.
-    ///
-    /// Curl provides the normalized final URL through `effective_url()` only after `perform()` finishes
-    /// successfully. Redirected authentication failures need the new base before returning the 401 error so the retry
-    /// targets the redirected URL, which means we have to inspect and resolve the raw `Location` header here.
-    fn publish_redirect_location(&self, data: &[u8]) {
-        if self.redirect_action != RedirectAction::Follow || !self.current_status.is_some_and(is_redirect_status) {
-            return;
-        }
-
-        let Some((name, value)) = std::str::from_utf8(data).ok().and_then(|line| line.split_once(':')) else {
-            return;
-        };
-        if !name.eq_ignore_ascii_case("location") {
-            return;
-        }
-
-        let Some(location) = absolute_location(&self.request_url, value.trim()) else {
-            return;
-        };
-
-        let Ok(new_base_url) = redirect::base_url(&location, &self.base_url, self.request_url.clone()) else {
-            return;
-        };
-        *self.redirected_base_url.lock() = Some(new_base_url);
-    }
-}
-
-/// Convert a raw `Location` header into the absolute URL curl would eventually follow.
-///
-/// Unlike reqwest's error path, the curl header callback only gives us the server-provided value. Absolute and
-/// scheme-relative locations can be completed directly, while path-only locations must be resolved against the current
-/// request URL.
-fn absolute_location(request_url: &str, location: &str) -> Option<String> {
-    if location.starts_with("http://") || location.starts_with("https://") {
-        return Some(location.to_owned());
-    }
-
-    let request_url = gix_url::parse(request_url).ok()?;
-    let mut out = format!("{}://", request_url.scheme.as_str());
-    if location.starts_with("//") {
-        out.push_str(location.trim_start_matches('/'));
-        return Some(out);
-    }
-    out.push_str(request_url.host()?);
-    if let Some(port) = request_url.port {
-        out.push(':');
-        out.push_str(&port.to_string());
-    }
-    let request_path = request_url.original_path().to_str().ok()?;
-    out.push_str(&resolve_location_path(request_path, location));
-    Some(out)
-}
-
-/// Resolve a path-only `Location` value in `location` against the current `request_path`.
-///
-/// This mirrors URL redirect resolution for the subset curl does not expose during header processing: root-relative
-/// paths, relative paths, and query/fragment-only updates, including normalization of `.` and `..` path segments.
-fn resolve_location_path(request_path: &str, location: &str) -> String {
-    let (path, suffix) = split_url_path_suffix(location);
-    if path.starts_with('/') {
-        let mut out = normalize_url_path(path);
-        out.push_str(suffix);
-        return out;
-    }
-
-    let (request_path, _) = split_url_path_suffix(request_path);
-    if path.is_empty() {
-        let mut out = request_path.to_owned();
-        out.push_str(suffix);
-        return out;
-    }
-
-    let base_dir = request_path.rsplit_once('/').map_or("", |(dir, _)| dir);
-    let mut merged = String::new();
-    merged.push_str(base_dir);
-    merged.push('/');
-    merged.push_str(path);
-    let mut out = normalize_url_path(&merged);
-    out.push_str(suffix);
-    out
-}
-
-fn split_url_path_suffix(input: &str) -> (&str, &str) {
-    input
-        .find(['?', '#'])
-        .map_or((input, ""), |suffix| input.split_at(suffix))
-}
-
-/// Normalize URL path segments while preserving absolute and trailing-slash shape.
-fn normalize_url_path(path: &str) -> String {
-    let absolute = path.starts_with('/');
-    let trailing_slash = path.ends_with('/');
-    let mut segments = Vec::new();
-    for segment in path.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                segments.pop();
-            }
-            segment => segments.push(segment),
+    fn finish_headers(&mut self) {
+        if let Some(writer) = self.send_header.take()
+            && self.last_status == 401
+        {
+            writer
+                .channel
+                .send(Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    std::mem::take(&mut self.authentication),
+                )))
+                .ok();
         }
     }
-
-    let mut out = String::new();
-    if absolute {
-        out.push('/');
-    }
-    out.push_str(&segments.join("/"));
-    if trailing_slash && !out.ends_with('/') {
-        out.push('/');
-    }
-    if out.is_empty() {
-        out.push('/');
-    }
-    out
 }
 
 impl curl::easy::Handler for Handler {
     fn write(&mut self, data: &[u8]) -> std::result::Result<usize, curl::easy::WriteError> {
-        drop(self.send_header.take()); // signal header readers to stop trying
+        if self.send_header.is_some() {
+            self.paused = true;
+            return Err(curl::easy::WriteError::Pause);
+        }
         match self.send_data.as_mut() {
             Some(writer) => writer.write_all(data).map(|_| data.len()).or_else(|err| {
                 self.io_error = Some(err);
@@ -324,16 +207,9 @@ impl curl::easy::Handler for Handler {
         }
         let header_block_is_done = matches!(data, b"\r\n" | b"\n");
         if header_block_is_done {
-            if let Some(writer) = self.send_header.as_mut() {
-                if self.current_status == Some(401) {
-                    writer
-                        .channel
-                        .send(Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            std::mem::take(&mut self.authentication),
-                        )))
-                        .ok();
-                }
+            if self.current_status != Some(401)
+                && let Some(writer) = self.send_header.as_mut()
+            {
                 writer.write_all(data).ok();
             }
             self.checked_status = false;
@@ -342,13 +218,16 @@ impl curl::easy::Handler for Handler {
             return true;
         }
         if self.checked_status {
-            self.publish_redirect_location(data);
             if self.current_status == Some(401) {
                 self.collect_authentication_header(data);
             } else if let Some(writer) = self.send_header.as_mut() {
                 writer.write_all(data).ok();
             }
-        } else {
+        } else if data
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"HTTP/"))
+        {
+            // Curl also delivers trailers here. Only a new response supersedes completed challenges.
             self.checked_status = true;
             self.last_status = 200;
             self.current_status = Handler::parse_status_inner(data).ok();
@@ -415,6 +294,7 @@ pub fn new() -> Worker {
     let (req_send, req_recv) = sync_channel(0);
     let (res_send, res_recv) = sync_channel(0);
     let handle = std::thread::spawn(gix_trace::in_thread(move || -> Result {
+        let multi = Multi::new();
         let mut handle = Easy2::new(Handler::default());
         let mut follow = None;
 
@@ -450,9 +330,9 @@ pub fn new() -> Worker {
             // Don't wait for the possibility of pipelining to become clear; curl still tries to reuse connections.
             curl!(handle.pipewait(false));
 
-            let redirected_base_url = redirected_base_url_shared.lock().clone();
-            let effective_url = redirect::swap_tails(redirected_base_url.as_deref(), &base_url, url.clone());
-            curl!(handle.url(&effective_url));
+            // The caller selected headers for this exact URL. A previous transfer must never retarget it.
+            *redirected_base_url_shared.lock() = None;
+            curl!(handle.url(&url));
 
             curl!(handle.post(upload_body_kind.is_some()));
             let has_extra_headers = !extra_headers.is_empty();
@@ -562,7 +442,7 @@ pub fn new() -> Worker {
                 }
                 Some(proxy_type)
             } else {
-                let scheme = effective_url.split_once("://").map_or("", |(scheme, _)| scheme);
+                let scheme = url.split_once("://").map_or("", |(scheme, _)| scheme);
                 // Set the proxy even when empty so curl does not consult the environment.
                 curl!(handle.proxy(proxy_fallback.for_scheme(scheme).unwrap_or_default()));
                 None
@@ -624,12 +504,7 @@ pub fn new() -> Worker {
             {
                 let handler = handle.get_mut();
                 handler.follow = *follow;
-                handler.track_redirects(
-                    effective_url.clone(),
-                    base_url.clone(),
-                    redirected_base_url_shared.clone(),
-                    redirect_action,
-                );
+                handler.redirect_action = redirect_action;
             }
             curl!(handle.follow_location(redirect_action == RedirectAction::Follow));
 
@@ -662,36 +537,26 @@ pub fn new() -> Worker {
             });
             curl!(handle.http_headers(headers));
 
-            if let Err(err) = handle.perform() {
+            let mut transfer = multi.add2(handle).or_error()?;
+            let result = perform(&multi, &mut transfer, &url, &base_url, &redirected_base_url_shared);
+            handle = multi.remove2(transfer).or_error()?;
+            if let Err(err) = result {
                 let handler = handle.get_mut();
-                let err = Err(handler.transfer_error(err));
                 handler.reset();
 
                 if let Some((action, authenticate)) = proxy_auth_action {
                     authenticate.lock().expect("no panics in other threads")(action.erase()).ok();
                 }
                 handler.receive_body.take();
-                match (handler.send_header.take(), handler.send_data.take()) {
-                    (Some(header), mut data) => {
-                        if let Err(TrySendError::Disconnected(err) | TrySendError::Full(err)) =
-                            header.channel.try_send(err)
-                            && let Some(body) = data.take()
-                        {
-                            body.channel.try_send(err).ok();
-                        }
-                    }
-                    (None, Some(body)) => {
-                        body.channel.try_send(err).ok();
-                    }
-                    (None, None) => {}
+                // Queue the failure after any pending bytes so a full pipe cannot turn it into clean EOF.
+                let pending = match handler.send_header.take() {
+                    Some(header) => header.channel.send(Err(err)).err().map(|err| err.0),
+                    None => Some(Err(err)),
+                };
+                if let (Some(err), Some(body)) = (pending, handler.send_data.take()) {
+                    body.channel.send(err).ok();
                 }
             } else {
-                let actual_url = curl!(handle.effective_url()).expect("effective url is present and valid UTF-8");
-                if actual_url != effective_url {
-                    let new_base_url = redirect::base_url(actual_url, &base_url, url)?;
-                    *redirected_base_url_shared.lock() = Some(new_base_url);
-                }
-
                 let handler = handle.get_mut();
                 if let Some((action, authenticate)) = proxy_auth_action {
                     authenticate.lock().expect("no panics in other threads")(if handler.last_status == 200 {
@@ -703,13 +568,66 @@ pub fn new() -> Worker {
                 }
                 handler.reset();
                 handler.receive_body.take();
-                handler.send_header.take();
                 handler.send_data.take();
             }
         }
         Ok(())
     }));
     (handle, req_send, res_recv, redirected_base_url_shared_out)
+}
+
+// The multi API lets us read the effective URL between callbacks without buffering the response body.
+fn perform(
+    multi: &Multi,
+    transfer: &mut Easy2Handle<Handler>,
+    url: &str,
+    base_url: &str,
+    redirected_base_url: &SharedRedirectedBaseUrl,
+) -> io::Result<()> {
+    loop {
+        let done = multi.perform().map_err(io::Error::other)? == 0;
+        let mut result = None;
+        if done {
+            multi.messages(|msg| result = msg.result_for2(transfer));
+        }
+
+        let handler = transfer.get_ref();
+        // A body failure does not invalidate completed final headers. An intermediate redirect isn't final.
+        let final_headers = !handler.checked_status
+            && (handler.last_status == 401
+                || (done && matches!(transfer.response_code().map_err(io::Error::other)?, 200..=299 | 400..=599)));
+        if handler.send_header.is_some() && (handler.paused || final_headers || matches!(result, Some(Ok(())))) {
+            let actual_url = transfer
+                .effective_url()
+                .map_err(io::Error::other)?
+                .ok_or_else(|| io::Error::other("Missing effective URL"))?;
+            if actual_url != url {
+                let base = redirect::base_url(actual_url, base_url, url.to_owned()).map_err(io::Error::other)?;
+                *redirected_base_url.lock() = Some(base);
+            }
+            // Both header EOF and a 401 can cause the caller to select credentials for the next request.
+            let handler = transfer.get_mut();
+            handler.finish_headers();
+            // A stream reset can complete the transfer in the same call that paused the first write.
+            if handler.paused && !done {
+                transfer
+                    .unpause_write()
+                    .map_err(|err| transfer.get_mut().transfer_error(err))?;
+                continue;
+            }
+        }
+        if done {
+            return result
+                .expect("one completion message for the only active transfer")
+                .map_err(|err| transfer.get_mut().transfer_error(err));
+        }
+        if multi.wait(&mut [], Duration::from_secs(1)).map_err(io::Error::other)? == 0 {
+            // With no sockets (e.g. during DNS resolution), curl_multi_wait can return immediately.
+            let backoff = Duration::from_millis(10);
+            let timeout = multi.get_timeout().map_err(io::Error::other)?.unwrap_or(backoff);
+            thread::sleep(timeout.min(backoff));
+        }
+    }
 }
 
 fn to_curl_ssl_version(vers: SslVersion) -> curl::easy::SslVersion {
@@ -780,6 +698,7 @@ mod authentication_tests {
                 "headers are consumed without aborting the transfer"
             );
         }
+        handler.finish_headers();
         let error = reader
             .read_to_end(&mut Vec::new())
             .expect_err("401 is reported after all challenges have arrived");
@@ -794,152 +713,6 @@ mod authentication_tests {
                 bstr::BString::from(b"Bearer realm=\"\xff\"".as_slice()),
             ],
             "folding only extends its own challenge and earlier header blocks do not contribute hints"
-        );
-    }
-}
-
-#[cfg(test)]
-mod absolute_location_tests {
-    use super::absolute_location;
-
-    const REQUEST_URL: &str = "http://example.com:8080/original/repo/info/refs?service=git-upload-pack";
-
-    #[test]
-    fn keeps_absolute_locations() {
-        assert_eq!(
-            absolute_location(
-                REQUEST_URL,
-                "https://redirected.example/repo/info/refs?service=git-upload-pack"
-            ),
-            Some("https://redirected.example/repo/info/refs?service=git-upload-pack".to_owned()),
-            "absolute Location values already contain the authority curl would follow"
-        );
-    }
-
-    #[test]
-    fn uses_request_scheme_for_scheme_relative_locations() {
-        assert_eq!(
-            absolute_location(
-                REQUEST_URL,
-                "//redirected.example/repo/info/refs?service=git-upload-pack"
-            ),
-            Some("http://redirected.example/repo/info/refs?service=git-upload-pack".to_owned()),
-            "scheme-relative Location values inherit the scheme of the request URL"
-        );
-    }
-
-    #[test]
-    fn resolves_root_relative_locations() {
-        assert_eq!(
-            absolute_location(
-                REQUEST_URL,
-                "/redirected/./repo/../repo/info/refs?service=git-upload-pack"
-            ),
-            Some("http://example.com:8080/redirected/repo/info/refs?service=git-upload-pack".to_owned()),
-            "root-relative Location values keep the request authority and normalize path segments"
-        );
-    }
-
-    #[test]
-    fn resolves_relative_locations_from_the_request_directory() {
-        assert_eq!(
-            absolute_location(
-                REQUEST_URL,
-                "../../../redirected/repo/info/refs?service=git-upload-pack"
-            ),
-            Some("http://example.com:8080/redirected/repo/info/refs?service=git-upload-pack".to_owned()),
-            "relative Location values are resolved from the current request directory before normalization"
-        );
-    }
-
-    #[test]
-    fn resolves_query_only_locations_against_the_request_path() {
-        assert_eq!(
-            absolute_location(REQUEST_URL, "?service=git-receive-pack"),
-            Some("http://example.com:8080/original/repo/info/refs?service=git-receive-pack".to_owned()),
-            "query-only Location values replace the query while preserving the current request path"
-        );
-    }
-
-    #[test]
-    fn keeps_percent_encoded_separators_in_relative_locations() {
-        assert_eq!(
-            absolute_location(
-                "http://example.com/a%2Fb/info/refs?service=git-upload-pack",
-                "../objects/info/packs"
-            ),
-            Some("http://example.com/a%2Fb/objects/info/packs".to_owned()),
-            "relative redirects resolve against the encoded request path"
-        );
-    }
-
-    #[test]
-    fn keeps_percent_encoded_non_separators_in_relative_locations() {
-        assert_eq!(
-            absolute_location(
-                "http://example.com/a%20b/info/refs?service=git-upload-pack",
-                "../objects/info/packs"
-            ),
-            Some("http://example.com/a%20b/objects/info/packs".to_owned()),
-            "relative redirects use the original encoded request path"
-        );
-    }
-}
-
-#[cfg(test)]
-mod resolve_location_path_tests {
-    use super::resolve_location_path;
-
-    const REQUEST_PATH: &str = "/original/repo/info/refs?service=git-upload-pack";
-
-    #[test]
-    fn keeps_root_relative_locations_rooted_and_normalized() {
-        assert_eq!(
-            resolve_location_path(
-                REQUEST_PATH,
-                "/redirected/./repo/../repo/info/refs?service=git-upload-pack"
-            ),
-            "/redirected/repo/info/refs?service=git-upload-pack",
-            "root-relative Location paths should ignore the request path and normalize their own segments"
-        );
-    }
-
-    #[test]
-    fn resolves_relative_locations_from_the_request_directory() {
-        assert_eq!(
-            resolve_location_path(
-                REQUEST_PATH,
-                "../../../redirected/repo/info/refs?service=git-upload-pack"
-            ),
-            "/redirected/repo/info/refs?service=git-upload-pack",
-            "relative Location paths should resolve from the directory containing the current request path"
-        );
-    }
-
-    #[test]
-    fn replaces_query_only_locations_on_the_request_path() {
-        assert_eq!(
-            resolve_location_path(REQUEST_PATH, "?service=git-receive-pack"),
-            "/original/repo/info/refs?service=git-receive-pack",
-            "query-only Location values should preserve the current path and replace only the query"
-        );
-    }
-
-    #[test]
-    fn replaces_fragment_only_locations_on_the_request_path() {
-        assert_eq!(
-            resolve_location_path(REQUEST_PATH, "#advertisement"),
-            "/original/repo/info/refs#advertisement",
-            "fragment-only Location values should preserve the current path and replace the query with the fragment"
-        );
-    }
-
-    #[test]
-    fn strips_request_query_before_resolving_relative_locations() {
-        assert_eq!(
-            resolve_location_path(REQUEST_PATH, "../objects/info/packs"),
-            "/original/repo/objects/info/packs",
-            "relative Location paths should resolve against the request path without its existing query"
         );
     }
 }
@@ -974,6 +747,38 @@ mod tests {
                 "native parser errors capture their caller before propagation"
             );
         }
+    }
+
+    #[test]
+    fn a_paused_body_does_not_mask_the_completion_error() -> gix_error::TestResult {
+        let (writer, _headers) = pipe::unidirectional(1);
+        let mut handler = Handler {
+            send_header: Some(writer),
+            ..Default::default()
+        };
+        // Model the first body callback and completion in one multi.perform() without racing an HTTP/2 reset.
+        assert!(
+            matches!(handler.write(b"body"), Err(curl::easy::WriteError::Pause)),
+            "the first body write waits for header publication"
+        );
+        let mut handle = curl::easy::Easy2::new(handler);
+        let url = "unsupported://localhost/";
+        handle.url(url)?;
+        let multi = curl::multi::Multi::new();
+        let mut transfer = multi.add2(handle)?;
+        let err = super::perform(&multi, &mut transfer, url, url, &Default::default())
+            .expect_err("the unsupported scheme completes immediately");
+        assert!(
+            transfer.get_ref().send_header.is_none(),
+            "completed headers are published"
+        );
+        assert!(
+            err.get_ref()
+                .and_then(|err| err.downcast_ref::<curl::Error>())
+                .is_some_and(curl::Error::is_unsupported_protocol),
+            "the completion error survives instead of an unpause error: {err}"
+        );
+        Ok(())
     }
 
     #[test]

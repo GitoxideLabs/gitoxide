@@ -859,6 +859,11 @@ fn exercise_application(options: Options) -> TestResult {
         let root = directory.path().canonicalize()?.join("watched");
         fs::create_dir_all(root.join("before/nested"))?;
         fs::write(root.join("before/nested/file"), "baseline")?;
+        // A recovery scan can see a rename before the poller snapshots it. Delete a subtree
+        // that was already present at registration so polling always sees a removal.
+        let subtree_to_delete = root.join("subtree-to-delete");
+        fs::create_dir_all(subtree_to_delete.join("nested"))?;
+        fs::write(subtree_to_delete.join("nested/file"), "baseline")?;
         for name in ["edited", "replaced", "deleted"] {
             fs::write(root.join(name), "baseline")?;
         }
@@ -904,7 +909,7 @@ fn exercise_application(options: Options) -> TestResult {
         assert_converges(&mut application, "subtree rename")?;
         fs::write(root.join("after/nested/file"), "edited after moving")?;
         assert_converges(&mut application, "continued coverage of renamed descendants")?;
-        fs::remove_dir_all(root.join("after"))?;
+        fs::remove_dir_all(subtree_to_delete)?;
         assert_converges(&mut application, "subtree deletion")?;
 
         if options.max_bytes == 1 {

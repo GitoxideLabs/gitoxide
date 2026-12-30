@@ -26,9 +26,6 @@ These shortcuts also work directly, without a prefix:
 | `H` (`Shift+H`) | Show or hide explicit or inferred integration-branch history from history or a changes pane. |
 | `P` (`Shift+P`) | Push the active branch from history or Worktree. In Tree, cycle the comparison parent; `a P` pushes from there. |
 
-See the [full keyboard reference](spec.md#navigation-and-display-controls) for
-navigation and the remaining direct shortcuts.
-
 In history and the ref-tree, hold **Alt** (**Option** on macOS) and hover a graph
 line to preview its route. Alt/Option-click the line to select its nearest commit.
 Both gestures are listed in `?` help. Shift independently previews routes from
@@ -58,8 +55,9 @@ that commit to return to the saved checkout.
 
 ## Saving unfinished work
 
-`tix stash` saves staged, unstaged, and untracked changes for the current change.
-The stash follows its change ID through Tix rewording and rebasing. External
+If you have staged changes, `tix stash` saves only those changes. With a clean
+index, it saves unstaged changes and untracked files.
+The stash follows the current change ID through Tix rewording and rebasing. External
 rewrites must preserve an existing `change-id` header to keep this association.
 Traveling back restores it when that change has one visible version in the default
 Tix view; otherwise, choose the stash explicitly. `tix stash list` shows saved state
@@ -118,8 +116,8 @@ notes. Marking a commit without that header rewrites it and its descendants,
 preserving staged changes and worktree files; previously final descendants stay
 final. Lazy rebases hide the mark until replay refreshes the identity. Browsing
 only reads existing metadata and never calculates patch hashes or backfills old
-commits. See [patch identity and enrichment](spec.md#patch-identity-and-enrichment)
-for identity, eligibility, and caching rules.
+commits. See the [first principles](spec.md) for how review and checks follow
+changes through rewrites.
 
 ## Worktrees
 

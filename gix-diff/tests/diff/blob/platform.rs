@@ -17,6 +17,157 @@ use crate::{
     util::{insert, object_db},
 };
 
+fn syntax_platform(root: &std::path::Path) -> Platform {
+    let filter = gix_diff::blob::Pipeline::new(
+        Default::default(),
+        gix_filter::Pipeline::new(Default::default(), gix_testtools::object_hash(), Default::default()),
+        vec![gix_diff::blob::Driver {
+            name: "rust".into(),
+            is_binary: Some(false),
+            ..Default::default()
+        }],
+        default_options(),
+    );
+    Platform::new(
+        Default::default(),
+        filter,
+        pipeline::Mode::ToGit,
+        crate::blob::new_attributes_stack(root),
+    )
+}
+
+#[test]
+fn syntax_follows_the_source_then_destination_like_git() -> TestResult {
+    use gix_diff::blob::{
+        Syntax, UnifiedDiff, diff_with_slider_heuristics,
+        unified_diff::{ConsumeBinaryHunk, ContextSize},
+    };
+
+    let root = crate::scripted_fixture_read_only("make_builtin_diff.sh")?;
+    let db = object_db();
+    let before_blob_id = db.write_buf(gix_object::Kind::Blob, &std::fs::read(root.join("before"))?)?;
+    let after_blob_id = db.write_buf(gix_object::Kind::Blob, &std::fs::read(root.join("example.rs"))?)?;
+    #[cfg(feature = "blob-hunk-header")]
+    let patch = std::fs::read(root.join("patch"))?;
+    #[cfg(feature = "blob-word-diff")]
+    let words = std::fs::read(root.join("words"))?;
+    let mut platform = syntax_platform(&root);
+    for (old, new) in [("example.rs", "other.py"), ("plain", "example.rs")] {
+        platform.set_resource(
+            Some(before_blob_id),
+            EntryKind::Blob,
+            old.into(),
+            ResourceKind::OldOrSource,
+            &db,
+        )?;
+        platform.set_resource(
+            Some(after_blob_id),
+            EntryKind::Blob,
+            new.into(),
+            ResourceKind::NewOrDestination,
+            &db,
+        )?;
+        let out = platform.prepare_diff()?;
+        let Operation::InternalDiff { algorithm, change } = out.operation else {
+            panic!("both sides are text");
+        };
+        let syntax = out.syntax().expect("Rust syntax applies to both sides");
+        assert_eq!(Some(syntax), Syntax::by_name("rust".into()), "{old} -> {new}");
+        let lines = change.patch_input();
+        let diff = diff_with_slider_heuristics(algorithm, &lines);
+        let actual = UnifiedDiff::new(
+            &diff,
+            &lines,
+            ConsumeBinaryHunk::with_line_terminators(Vec::new()),
+            ContextSize::symmetrical(1),
+        )
+        .with_hunk_section(out.hunk_section())
+        .consume()?;
+        #[cfg(feature = "blob-hunk-header")]
+        {
+            let start = patch.find(b"@@ ").expect("Git emitted a hunk");
+            assert_eq!(
+                actual.as_bstr(),
+                patch[start..].as_bstr(),
+                "section headings for {old} -> {new}"
+            );
+        }
+        #[cfg(not(feature = "blob-hunk-header"))]
+        {
+            assert_eq!(
+                out.hunk_section(),
+                gix_diff::blob::unified_diff::HunkSection::GitDefault
+            );
+            assert!(
+                !actual.contains_str(b"@@ fn"),
+                "Git's default heuristic ignores indented functions"
+            );
+        }
+
+        #[cfg(feature = "blob-word-diff")]
+        {
+            let changes = super::syntax::changed_runs(syntax, &lines, &diff);
+            let expected = super::syntax::porcelain_runs(&words);
+            assert_eq!(changes, expected, "changed words for {old} -> {new}");
+        }
+    }
+
+    for (kind, blob_id) in [
+        (ResourceKind::OldOrSource, before_blob_id),
+        (ResourceKind::NewOrDestination, after_blob_id),
+    ] {
+        platform.set_resource(Some(blob_id), EntryKind::Blob, "plain".into(), kind, &db)?;
+    }
+    assert_eq!(
+        platform.prepare_diff()?.hunk_section(),
+        gix_diff::blob::unified_diff::HunkSection::GitDefault,
+        "without a syntax on either side Git uses its default heading heuristic"
+    );
+    Ok(())
+}
+
+#[test]
+fn gitoxide_retains_attributes_for_a_missing_source_with_a_different_path() -> TestResult {
+    // Git uses the same path on both sides of an addition. Only the platform API allows this pair.
+    let root = crate::scripted_fixture_read_only("make_builtin_diff.sh")?;
+    let db = object_db();
+    let blob_id = db.write_buf(gix_object::Kind::Blob, b"fn example() {}")?;
+    let mut platform = syntax_platform(&root);
+    platform.set_resource(
+        Some(blob_id),
+        EntryKind::Blob,
+        "example.rs".into(),
+        ResourceKind::NewOrDestination,
+        &db,
+    )?;
+    platform.set_resource(
+        None,
+        EntryKind::Blob,
+        "missing.py".into(),
+        ResourceKind::OldOrSource,
+        &db,
+    )?;
+    let out = platform.prepare_diff()?;
+    assert_eq!(out.old.driver_index, None, "no configuration for Python");
+    assert_eq!(
+        out.syntax().expect("missing source still selects a syntax").name(),
+        "python"
+    );
+    platform.set_resource(
+        None,
+        EntryKind::Link,
+        "missing.py".into(),
+        ResourceKind::OldOrSource,
+        &db,
+    )?;
+    assert_eq!(
+        platform.prepare_diff()?.old.syntax,
+        None,
+        "symlinks ignore syntax attributes"
+    );
+    Ok(())
+}
+
 #[test]
 fn byte_lines_without_terminator() -> TestResult {
     let mut platform = new_platform(

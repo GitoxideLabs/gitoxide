@@ -144,6 +144,7 @@
 //! );
 //! ```
 
+use std::hash::Hash;
 use std::ops::Range;
 use std::slice;
 
@@ -398,19 +399,10 @@ impl Hunk {
         self.after.is_empty()
     }
 
-    /// Performs a word-diff on this hunk.
+    /// Splits this hunk's lines from `input` with the built-in [`words`] tokenizer,
+    /// storing the words in `word_tokens` and their changes in `diff`.
     ///
-    /// This requires passing the original [`input`](InternedInput) in order to look up
-    /// the tokens of the current hunk, which typically are lines.
-    /// Each token is split into words using the built-in [`words`] tokenizer.
-    /// The resulting word tokens are stored in a second [`diff_input`](InternedInput),
-    /// and a [`diff`](Diff) is computed on them, with basic post-processing applied.
-    ///
-    /// For performance reasons, this second [`diff_input`](InternedInput) as well as
-    /// the computed [`diff`](Diff) need to be passed as parameters so that they can be
-    /// re-used when iterating over hunks. Note that word tokens are always
-    /// added but never removed from the interner. Consider clearing it if you expect
-    /// your input to have a large vocabulary.
+    /// See [`Self::word_diff_with`] for custom tokenization and buffer reuse.
     ///
     /// # Examples
     ///
@@ -441,18 +433,41 @@ impl Hunk {
         word_tokens: &mut InternedInput<&'a str>,
         diff: &mut Diff,
     ) {
+        self.word_diff_with(input, word_tokens, diff, words);
+    }
+
+    /// Computes a word diff for this hunk using the original `input`.
+    ///
+    /// Calls `tokenize` once per input token (typically a line) in this hunk, first
+    /// for the `before` range and then for `after`. The words from each side are
+    /// concatenated without separators, so `tokenize` can decide whether to keep line endings.
+    ///
+    /// Replaces the sequences in `word_tokens` and stores their Myers diff in `diff`
+    /// with basic post-processing. Both buffers can be reused across hunks. The interner
+    /// retains previous words until you call [`word_tokens.clear()`](InternedInput::clear).
+    pub fn word_diff_with<T, W, I>(
+        &self,
+        input: &InternedInput<T>,
+        word_tokens: &mut InternedInput<W>,
+        diff: &mut Diff,
+        mut tokenize: impl FnMut(T) -> I,
+    ) where
+        T: Copy + Eq + Hash,
+        W: Eq + Hash,
+        I: IntoIterator<Item = W>,
+    {
         let Hunk { before, after } = self.clone();
         word_tokens.update_before(
             before
                 .map(|index| input.before[index as usize])
                 .map(|token| input.interner[token])
-                .flat_map(|line| words(line)),
+                .flat_map(&mut tokenize),
         );
         word_tokens.update_after(
             after
                 .map(|index| input.after[index as usize])
                 .map(|token| input.interner[token])
-                .flat_map(|line| words(line)),
+                .flat_map(tokenize),
         );
         diff.removed.clear();
         diff.removed.resize(word_tokens.before.len(), false);

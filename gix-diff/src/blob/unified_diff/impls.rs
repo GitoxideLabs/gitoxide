@@ -1,9 +1,24 @@
 use bstr::{BString, ByteSlice, ByteVec};
 use imara_diff::{Diff, InternedInput, Interner, Token};
-use std::fmt::Write;
-use std::{hash::Hash, ops::Range};
+use std::{hash::Hash, io::Write, ops::Range};
 
-use super::{ConsumeBinaryHunk, ConsumeBinaryHunkDelegate, ConsumeHunk, ContextSize, DiffLineKind, HunkHeader};
+use super::{
+    ConsumeBinaryHunk, ConsumeBinaryHunkDelegate, ConsumeHunk, ContextSize, DiffLineKind, HunkHeader, HunkSection,
+};
+
+impl HunkSection {
+    fn heading(self, line: &[u8]) -> Option<&[u8]> {
+        match self {
+            Self::Disabled => None,
+            Self::GitDefault => match line.first()? {
+                b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' => Some(super::truncate_section(line)),
+                _ => None,
+            },
+            #[cfg(feature = "blob-hunk-header")]
+            Self::Syntax(syntax) => syntax.hunk_header(line),
+        }
+    }
+}
 
 /// A helper that renders a [`Diff`] as unified diff output.
 /// It can be used to create a textual diff in the format typically output by `git`
@@ -32,6 +47,9 @@ where
 
     /// Symmetrical context before and after the changed hunk.
     ctx_size: u32,
+    hunk_section: HunkSection,
+    section: &'a [u8],
+    section_search_start: usize,
 
     buffer: Vec<(DiffLineKind, &'a [u8])>,
 
@@ -63,12 +81,23 @@ where
             ctx_pos: None,
 
             ctx_size: context_size.symmetrical,
+            hunk_section: HunkSection::Disabled,
+            section: &[],
+            section_search_start: 0,
 
             buffer: Vec::with_capacity(8),
             delegate: consume_hunk,
 
             err: None,
         }
+    }
+
+    /// Use `section` to select the nearest heading preceding each hunk in the old file.
+    /// By default, headings are disabled. Pass [`crate::blob::platform::prepare_diff::Outcome::hunk_section()`]
+    /// to use Git's default heuristic and, with `blob-hunk-header`, follow `diff` attributes.
+    pub fn with_hunk_section(mut self, section: HunkSection) -> Self {
+        self.hunk_section = section;
+        self
     }
 
     fn print_tokens(&mut self, tokens: &[Token], line_type: DiffLineKind) {
@@ -90,7 +119,20 @@ where
         let hunk_start = self.before_hunk_start + 1;
         let hunk_end = self.after_hunk_start + 1;
 
+        if self.hunk_section != HunkSection::Disabled {
+            // Only scan lines not considered by the previous hunk. If none match, its section still applies.
+            let end = self.before_hunk_start as usize;
+            if let Some(section) = self.before[self.section_search_start..end]
+                .iter()
+                .rev()
+                .find_map(|&token| self.hunk_section.heading(self.interner[token].as_ref()))
+            {
+                self.section = section;
+            }
+            self.section_search_start = end;
+        }
         let header = HunkHeader {
+            section: self.section,
             before_hunk_start: hunk_start,
             before_hunk_len: self.before_hunk_len,
             after_hunk_start: hunk_end,
@@ -178,18 +220,17 @@ where
     }
 }
 
-/// An implementation that fails if the input isn't UTF-8.
+/// Render headers and lines as bytes, leaving encoding requirements to the delegate.
 impl<D> ConsumeHunk for ConsumeBinaryHunk<'_, D>
 where
     D: ConsumeBinaryHunkDelegate,
 {
     type Out = D;
 
-    fn consume_hunk(&mut self, header: HunkHeader, lines: &[(DiffLineKind, &[u8])]) -> std::io::Result<()> {
+    fn consume_hunk(&mut self, header: HunkHeader<'_>, lines: &[(DiffLineKind, &[u8])]) -> std::io::Result<()> {
         self.header_buf.clear();
-        self.header_buf
-            .write_fmt(format_args!("{header}{nl}", nl = self.newline))
-            .map_err(std::io::Error::other)?;
+        header.write_to(&mut self.header_buf)?;
+        self.header_buf.push_str(self.newline);
 
         let buf = &mut self.hunk_buf;
         buf.clear();
@@ -217,8 +258,13 @@ where
 
 /// An implementation that fails if the input isn't UTF-8.
 impl ConsumeBinaryHunkDelegate for String {
-    fn consume_binary_hunk(&mut self, _header: HunkHeader, header_str: &str, hunk: &[u8]) -> std::io::Result<()> {
-        self.push_str(header_str);
+    fn consume_binary_hunk(
+        &mut self,
+        _header: HunkHeader<'_>,
+        header_bytes: &[u8],
+        hunk: &[u8],
+    ) -> std::io::Result<()> {
+        self.push_str(header_bytes.to_str().map_err(std::io::Error::other)?);
         self.push_str(hunk.to_str().map_err(std::io::Error::other)?);
         Ok(())
     }
@@ -226,8 +272,13 @@ impl ConsumeBinaryHunkDelegate for String {
 
 /// An implementation that writes hunks into a byte buffer.
 impl ConsumeBinaryHunkDelegate for Vec<u8> {
-    fn consume_binary_hunk(&mut self, _header: HunkHeader, header_str: &str, hunk: &[u8]) -> std::io::Result<()> {
-        self.push_str(header_str);
+    fn consume_binary_hunk(
+        &mut self,
+        _header: HunkHeader<'_>,
+        header_bytes: &[u8],
+        hunk: &[u8],
+    ) -> std::io::Result<()> {
+        self.extend_from_slice(header_bytes);
         self.extend_from_slice(hunk);
         Ok(())
     }
@@ -235,8 +286,13 @@ impl ConsumeBinaryHunkDelegate for Vec<u8> {
 
 /// An implementation that writes hunks into a human-readable byte buffer.
 impl ConsumeBinaryHunkDelegate for BString {
-    fn consume_binary_hunk(&mut self, _header: HunkHeader, header_str: &str, hunk: &[u8]) -> std::io::Result<()> {
-        self.push_str(header_str);
+    fn consume_binary_hunk(
+        &mut self,
+        _header: HunkHeader<'_>,
+        header_bytes: &[u8],
+        hunk: &[u8],
+    ) -> std::io::Result<()> {
+        self.extend_from_slice(header_bytes);
         self.extend_from_slice(hunk);
         Ok(())
     }
@@ -255,7 +311,7 @@ where
             newline,
             delegate,
             mark_missing_newlines: false,
-            header_buf: String::new(),
+            header_buf: Vec::new(),
             hunk_buf: Vec::with_capacity(128),
         }
     }
@@ -282,12 +338,34 @@ impl DiffLineKind {
     }
 }
 
-impl std::fmt::Display for HunkHeader {
+impl HunkHeader<'_> {
+    /// Write the header to `out` without a trailing newline, preserving the original section bytes.
+    pub fn write_to(&self, mut out: impl Write) -> std::io::Result<()> {
+        write!(out, "{}", self.ranges())?;
+        if !self.section.is_empty() {
+            out.write_all(b" ")?;
+            out.write_all(self.section)?;
+        }
+        Ok(())
+    }
+
+    fn ranges(&self) -> impl std::fmt::Display {
+        std::fmt::from_fn(|f| {
+            write!(
+                f,
+                "@@ -{},{} +{},{} @@",
+                self.before_hunk_start, self.before_hunk_len, self.after_hunk_start, self.after_hunk_len
+            )
+        })
+    }
+}
+
+impl std::fmt::Display for HunkHeader<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "@@ -{},{} +{},{} @@",
-            self.before_hunk_start, self.before_hunk_len, self.after_hunk_start, self.after_hunk_len
-        )
+        write!(f, "{}", self.ranges())?;
+        if !self.section.is_empty() {
+            write!(f, " {}", self.section.as_bstr())?;
+        }
+        Ok(())
     }
 }

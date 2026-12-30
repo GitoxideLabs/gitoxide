@@ -276,6 +276,7 @@ pub struct Transport<H: Http> {
     http: H,
     service: Option<Service>,
     line_provider: Option<StreamingPeekableIter<H::ResponseBody>>,
+    response_rejected: bool,
     credentials: Option<gix_sec::identity::Credentials>,
     trace: bool,
 }
@@ -301,6 +302,7 @@ impl<H: Http> Transport<H> {
             service: None,
             http,
             line_provider: None,
+            response_rejected: false,
             credentials,
             trace,
         }
@@ -313,12 +315,18 @@ impl<H: Http> Transport<H> {
         self.credentials.as_ref()
     }
 
+    fn discard_rejected_response(&mut self) {
+        if std::mem::take(&mut self.response_rejected) {
+            // Drop the raw HTTP error body to unblock the worker without decoding it as packet lines.
+            self.line_provider = None;
+        }
+    }
+
     fn sync_redirected_base_url(&mut self) {
         Self::sync_redirected_base_url_from(&self.http, &mut self.url, &mut self.credentials);
     }
 
-    /// Update `url` with the backend's accepted redirect target, clearing credentials if the
-    /// redirected authority must not reuse the original credentials.
+    /// Update `url` with the redirect accepted by `http`, clearing `credentials` if the new authority cannot reuse them.
     fn sync_redirected_base_url_from(
         http: &H,
         url: &mut String,
@@ -453,6 +461,7 @@ impl<H: Http> blocking_io::Transport for Transport<H> {
         service: Service,
         extra_parameters: &'a [(&'a str, Option<&'a str>)],
     ) -> std::result::Result<SetServiceResponse<'_>, client::Error> {
+        self.discard_rejected_response();
         let url = append_url(self.url.as_ref(), &format!("info/refs?service={}", service.as_str()));
         let static_headers = [Cow::Borrowed(self.user_agent_header)];
         let mut dynamic_headers = Vec::<Cow<'_, str>>::new();
@@ -546,6 +555,7 @@ impl<H: Http> blocking_io::Transport for Transport<H> {
         trace: bool,
     ) -> std::result::Result<RequestWriter<'_>, client::Error> {
         let service = self.service.ok_or(client::Error::MissingHandshake)?;
+        self.discard_rejected_response();
         // A worker cannot accept another request while blocked sending the previous response.
         if let Some(previous_response) = self.line_provider.as_mut()
             && !previous_response.inner_mut().fill_buf()?.is_empty()
@@ -554,6 +564,8 @@ impl<H: Http> blocking_io::Transport for Transport<H> {
                 message("previous HTTP response body was not fully consumed").raise(),
             ));
         }
+        // The previous POST reader may have been dropped without reading its headers.
+        self.sync_redirected_base_url();
         let url = append_url(&self.url, service.as_str());
         let static_headers = &[
             Cow::Borrowed(self.user_agent_header),
@@ -581,15 +593,20 @@ impl<H: Http> blocking_io::Transport for Transport<H> {
                 self.sync_redirected_base_url();
                 client::Error::Http(err)
             })?;
-        self.sync_redirected_base_url();
-        let line_provider = self
-            .line_provider
-            .as_mut()
-            .expect("handshake to have been called first");
-        line_provider.replace(body);
+        let line_provider = match &mut self.line_provider {
+            Some(provider) => {
+                provider.replace(body);
+                provider
+            }
+            slot @ None => slot.insert(StreamingPeekableIter::new(body, &[PacketLineRef::Flush], self.trace)),
+        };
         Ok(RequestWriter::new_from_bufread(
             post_body,
-            Box::new(HeadersThenBody::<H, _> {
+            Box::new(HeadersThenBody {
+                http: &self.http,
+                url: &mut self.url,
+                credentials: &mut self.credentials,
+                response_rejected: &mut self.response_rejected,
                 service,
                 headers: Some(headers),
                 body: line_provider.as_read_without_sidebands(),
@@ -601,29 +618,39 @@ impl<H: Http> blocking_io::Transport for Transport<H> {
     }
 }
 
-struct HeadersThenBody<H: Http, B: Unpin> {
+struct HeadersThenBody<'a, H: Http, B: Unpin> {
+    http: &'a H,
+    url: &'a mut String,
+    credentials: &'a mut Option<gix_sec::identity::Credentials>,
+    response_rejected: &'a mut bool,
     service: Service,
     headers: Option<H::Headers>,
     body: B,
 }
 
-impl<H: Http, B: Unpin> HeadersThenBody<H, B> {
+impl<H: Http, B: Unpin> HeadersThenBody<'_, H, B> {
     fn handle_headers(&mut self) -> std::io::Result<()> {
         if let Some(headers) = self.headers.take() {
-            <Transport<H>>::check_content_type(self.service, "result", headers).map_err(std::io::Error::other)?;
+            let result = Transport::<H>::check_content_type(self.service, "result", headers);
+            // Even a 401 must identify the redirect target before the caller supplies new credentials.
+            Transport::<H>::sync_redirected_base_url_from(self.http, self.url, self.credentials);
+            *self.response_rejected = result.is_err();
+            result.map_err(std::io::Error::other)?;
+        } else if *self.response_rejected {
+            return Err(std::io::Error::other("HTTP response headers were rejected"));
         }
         Ok(())
     }
 }
 
-impl<H: Http, B: Read + Unpin> Read for HeadersThenBody<H, B> {
+impl<H: Http, B: Read + Unpin> Read for HeadersThenBody<'_, H, B> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.handle_headers()?;
         self.body.read(buf)
     }
 }
 
-impl<H: Http, B: BufRead + Unpin> BufRead for HeadersThenBody<H, B> {
+impl<H: Http, B: BufRead + Unpin> BufRead for HeadersThenBody<'_, H, B> {
     fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
         self.handle_headers()?;
         self.body.fill_buf()
@@ -634,7 +661,7 @@ impl<H: Http, B: BufRead + Unpin> BufRead for HeadersThenBody<H, B> {
     }
 }
 
-impl<H: Http, B: ReadlineBufRead + Unpin> ReadlineBufRead for HeadersThenBody<H, B> {
+impl<H: Http, B: ReadlineBufRead + Unpin> ReadlineBufRead for HeadersThenBody<'_, H, B> {
     fn readline(&mut self) -> Option<std::io::Result<Result<PacketLineRef<'_>>>> {
         if let Err(err) = self.handle_headers() {
             return Some(Err(err));
@@ -648,7 +675,7 @@ impl<H: Http, B: ReadlineBufRead + Unpin> ReadlineBufRead for HeadersThenBody<H,
     }
 }
 
-impl<'a, H: Http, B: ExtendedBufRead<'a> + Unpin> ExtendedBufRead<'a> for HeadersThenBody<H, B> {
+impl<'a, H: Http, B: ExtendedBufRead<'a> + Unpin> ExtendedBufRead<'a> for HeadersThenBody<'_, H, B> {
     fn set_progress_handler(&mut self, handle_progress: Option<HandleProgress<'a>>) {
         self.body.set_progress_handler(handle_progress);
     }

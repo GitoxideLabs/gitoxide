@@ -141,7 +141,7 @@ impl Wait {
                 tokio::select! {
                     ready = self.tty.ready(Interest::READABLE | Interest::ERROR) => {
                         let mut ready = ready?;
-                        // shortcut: catch idle hangups here until Crossterm handles EOF itself.
+                        // A hangup can report readiness without a decodable input event.
                         if ready.ready().is_read_closed() || ready.ready().is_error() {
                             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "terminal input disconnected"));
                         }

@@ -87,6 +87,8 @@ pub struct Resource<'a> {
     ///
     /// Note that drivers are queried even if there is no object available.
     pub driver_index: Option<usize>,
+    /// The syntax selected for this path, independent of any configured driver settings.
+    pub syntax: Option<super::Syntax>,
     /// The data itself, suitable for diffing, and if the object or worktree item is present at all.
     pub data: resource::Data<'a>,
     /// The kind of the resource we are looking at. Only possible values are `Blob`, `BlobExecutable` and `Link`.
@@ -100,7 +102,7 @@ pub struct Resource<'a> {
     pub id: Option<&'a gix_hash::oid>,
 }
 
-///
+/// Content states and line tokenization for a diff [`Resource`].
 pub mod resource {
     use bstr::ByteSlice;
 
@@ -168,6 +170,7 @@ pub mod resource {
         pub(crate) fn new(key: &'a CacheKey, value: &'a CacheValue) -> Self {
             Resource {
                 driver_index: value.conversion.driver_index,
+                syntax: value.conversion.syntax,
                 data: value.conversion.data.map_or(Data::Missing, |data| match data {
                     pipeline::Data::Buffer { is_derived } => Data::Buffer {
                         buf: &value.buffer,
@@ -285,7 +288,7 @@ pub mod set_resource {
     }
 }
 
-///
+/// Diff operations, text inputs, and errors returned by [`Platform::prepare_diff()`].
 pub mod prepare_diff {
     use bstr::BStr;
 
@@ -470,9 +473,28 @@ pub mod prepare_diff {
         /// The new or destination of the diff operation.
         pub new: Resource<'a>,
     }
+
+    impl Outcome<'_> {
+        /// Return the syntax for both sides, preferring the source as Git does.
+        /// With `blob-word-diff`, use `syntax.words()` with [`crate::blob::Hunk::word_diff_with()`] for word diffs.
+        pub fn syntax(&self) -> Option<crate::blob::Syntax> {
+            self.old.syntax.or(self.new.syntax)
+        }
+
+        /// Select the heading matcher for [`crate::blob::UnifiedDiff::with_hunk_section()`].
+        /// Use Git's default heuristic unless `blob-hunk-header` is enabled and a syntax is selected.
+        pub fn hunk_section(&self) -> crate::blob::unified_diff::HunkSection {
+            use crate::blob::unified_diff::HunkSection;
+            #[cfg(feature = "blob-hunk-header")]
+            if let Some(syntax) = self.syntax() {
+                return HunkSection::Syntax(syntax);
+            }
+            HunkSection::GitDefault
+        }
+    }
 }
 
-///
+/// An external diff command and the temporary files it needs to run.
 pub mod prepare_diff_command {
     use std::ops::{Deref, DerefMut};
 
@@ -530,7 +552,7 @@ impl Platform {
         Platform {
             old: None,
             new: None,
-            missing_driver_index: [None; 2],
+            missing_drivers: [(None, None); 2],
             diff_cache: Default::default(),
             free_list: Vec::with_capacity(2),
             options,
@@ -697,8 +719,10 @@ impl Platform {
             ResourceKind::NewOrDestination => self.new.as_ref(),
         }?;
         Some(if key.kind == CacheKeyKind::Missing {
+            let (driver_index, syntax) = self.missing_drivers[kind as usize];
             Resource {
-                driver_index: self.missing_driver_index[kind as usize],
+                driver_index,
+                syntax,
                 data: resource::Data::Missing,
                 mode: key.mode,
                 rela_path: key.location.as_ref(),
@@ -961,7 +985,7 @@ impl Platform {
                 rela_path: rela_path.into(),
             })?;
         if storage.kind == CacheKeyKind::Missing {
-            self.missing_driver_index[kind as usize] = out.driver_index;
+            self.missing_drivers[kind as usize] = (out.driver_index, out.syntax);
             self.free_list.push(buf);
             return Ok(());
         }

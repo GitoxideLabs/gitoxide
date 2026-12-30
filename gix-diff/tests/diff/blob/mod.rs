@@ -3,6 +3,7 @@ use bstr::ByteSlice;
 pub(crate) mod pipeline;
 mod platform;
 mod slider;
+mod syntax;
 mod textconv;
 mod unified_diff;
 
@@ -69,6 +70,6 @@ index 0000000..1111111 100644
     assert_eq!(
         skip_header_and_fold_to_unidiff(git),
         expected,
-        "Git's optional hunk section isn't part of gix-diff's unified diff output"
+        "these baselines render unified diffs with hunk sections disabled"
     );
 }

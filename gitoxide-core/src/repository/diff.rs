@@ -209,9 +209,10 @@ pub fn file(
         gix::diff::blob::unified_diff::ConsumeBinaryHunk::with_line_terminators(BString::default()),
         gix::diff::blob::unified_diff::ContextSize::symmetrical(3),
     )
+    .with_hunk_section(outcome.hunk_section())
     .consume()
     .or_error()?;
-    write!(out, "{rendered}").or_error()?;
+    out.write_all(&rendered).or_error()?;
 
     Ok(())
 }

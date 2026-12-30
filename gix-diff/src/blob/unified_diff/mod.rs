@@ -38,9 +38,22 @@ pub enum DiffLineKind {
     Remove,
 }
 
+/// How to select the section following `@@` in a unified diff hunk header.
+#[derive(Default, Debug, Copy, Clone, PartialEq, Eq, Hash, Ord, PartialOrd)]
+pub enum HunkSection {
+    /// Show only line ranges and skip searching the old file for headings.
+    #[default]
+    Disabled,
+    /// Use Git's default heuristic: an ASCII letter, `_` or `$` in column one.
+    GitDefault,
+    /// Use only the specified syntax, even if no heading matches.
+    #[cfg(feature = "blob-hunk-header")]
+    Syntax(super::Syntax),
+}
+
 /// Holds information about a unified diff hunk, specifically with respect to line numbers.
 #[derive(Default, Debug, Copy, Clone, PartialEq, Eq, Hash, Ord, PartialOrd)]
-pub struct HunkHeader {
+pub struct HunkHeader<'a> {
     /// The 1-based start position in the 'before' lines.
     pub before_hunk_start: u32,
     /// The size of the 'before' hunk in lines.
@@ -49,6 +62,8 @@ pub struct HunkHeader {
     pub after_hunk_start: u32,
     /// The size of the 'after' hunk in lines.
     pub after_hunk_len: u32,
+    /// The preceding heading selected by [`HunkSection`], or empty if disabled or none matched.
+    pub section: &'a [u8],
 }
 
 /// An adapter with [`ConsumeHunk`] implementation to call a delegate which receives each stringified hunk.
@@ -60,16 +75,15 @@ pub struct ConsumeBinaryHunk<'a, D> {
     pub delegate: D,
 
     mark_missing_newlines: bool,
-    header_buf: String,
+    header_buf: Vec<u8>,
     hunk_buf: Vec<u8>,
 }
 
 /// A trait for use in conjunction with [`ConsumeBinaryHunk`].
 pub trait ConsumeBinaryHunkDelegate {
-    /// Consume a single `hunk` in unified diff format, along with its `header_str` that already has a trailing newline added based
-    /// on the parent [`ConsumeBinaryHunk`] configuration, also in unified diff format.
-    /// The `header` is the data used to produce `header_str`.
-    fn consume_binary_hunk(&mut self, header: HunkHeader, header_str: &str, hunk: &[u8]) -> std::io::Result<()>;
+    /// Consume a single `hunk` in unified diff format. `header_bytes` contains the rendered `header`,
+    /// including any non-UTF-8 section bytes and the newline configured on [`ConsumeBinaryHunk`].
+    fn consume_binary_hunk(&mut self, header: HunkHeader<'_>, header_bytes: &[u8], hunk: &[u8]) -> std::io::Result<()>;
 }
 
 /// A utility trait for use in [`crate::blob::UnifiedDiff`].
@@ -83,10 +97,19 @@ pub trait ConsumeHunk {
     ///
     /// Note that [`crate::blob::UnifiedDiff`] will wrap its output in an [`std::io::Result`].
     /// After this method returned its first error, it will not be called anymore.
-    fn consume_hunk(&mut self, header: HunkHeader, lines: &[(DiffLineKind, &[u8])]) -> std::io::Result<()>;
+    fn consume_hunk(&mut self, header: HunkHeader<'_>, lines: &[(DiffLineKind, &[u8])]) -> std::io::Result<()>;
 
     /// Called after the last hunk is consumed to produce an output.
     fn finish(self) -> Self::Out;
+}
+
+// xdiff clips the capture to its 80-byte buffer before stripping Git's four whitespace bytes.
+pub(super) fn truncate_section(line: &[u8]) -> &[u8] {
+    let mut section = &line[..line.len().min(80)];
+    while let [rest @ .., b' ' | b'\t' | b'\r' | b'\n'] = section {
+        section = rest;
+    }
+    section
 }
 
 pub(crate) mod impls;
