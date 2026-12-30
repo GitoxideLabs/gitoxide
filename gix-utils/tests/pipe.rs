@@ -93,6 +93,22 @@ mod io {
     }
 
     #[test]
+    fn buffered_reads_continue_on_empty_writes() -> gix_testtools::TestResult {
+        let (mut writer, reader) = io::pipe::unidirectional(4);
+        assert_eq!(writer.write(&[])?, 0, "an empty write adds no bytes");
+        writer.write_all(b"first\n")?;
+        assert_eq!(writer.write(&[])?, 0, "an empty write between lines adds no bytes");
+        writer.write_all(b"second\n")?;
+        drop(writer);
+        assert_eq!(
+            reader.lines().collect::<Result<Vec<_>, _>>()?,
+            vec!["first", "second"],
+            "empty writes do not terminate buffered reads before the writer closes"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn small_reads() {
         const BLOCK_SIZE: usize = 20;
         let block_count = 20;
