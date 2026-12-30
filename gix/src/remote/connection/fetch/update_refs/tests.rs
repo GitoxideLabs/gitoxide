@@ -16,10 +16,11 @@ mod update {
     fn base_repo_path() -> String {
         gix::path::realpath(
             gix_testtools::scripted_fixture_read_only("make_remote_repos.sh")
-                .unwrap()
+                .expect("remote fixture is available")
                 .join("base"),
+            None,
         )
-        .unwrap()
+        .expect("the base repository path resolves")
         .to_string_lossy()
         .into_owned()
     }
@@ -274,10 +275,11 @@ mod update {
 
     #[test]
     fn checked_out_branches_in_worktrees_are_rejected_with_additional_information() -> TestResult {
-        let root = gix_path::realpath(gix_testtools::scripted_fixture_read_only_with_args_single_archive(
+        let fixture = gix_testtools::scripted_fixture_read_only_with_args_single_archive(
             "make_fetch_worktrees.sh",
             [base_repo_path()],
-        )?)?;
+        )?;
+        let root = gix_path::realpath(fixture, None)?;
         let repo = root.join("worktree-root");
         let repo = gix::open_opts(repo, restricted())?;
         for (branch, path_from_root) in [

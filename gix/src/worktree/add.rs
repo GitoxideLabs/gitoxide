@@ -107,8 +107,8 @@ impl crate::Repository {
     /// the shared config is upgraded to repository format version 1 with `extensions.relativeWorktrees=true`.
     /// This compatibility marker remains set even if checkout fails, and requires Git 2.48 or newer.
     /// The parent repository's configuration snapshot is unchanged; call [`reload()`][Self::reload()] to refresh it.
-    /// Source repository paths are anchored to its captured [`current_dir()`][Self::current_dir()], while a relative
-    /// `destination` uses the process's current directory. The returned repository has absolute paths.
+    /// Relative paths, including `destination`, use the repository's captured [`current_dir()`][Self::current_dir()].
+    /// The returned repository has absolute paths.
     pub fn add_worktree<P>(
         &self,
         destination: impl AsRef<Path>,
@@ -181,6 +181,7 @@ impl crate::Repository {
             destination,
             gix_worktree::add::Context {
                 common_dir: repo.common_dir(),
+                current_dir: repo.current_dir(),
                 git_dir: sparse_checkout_git_dir(&repo)?,
             },
             gix_worktree::add::Options {
@@ -194,7 +195,8 @@ impl crate::Repository {
         let canonical_destination =
             std::fs::canonicalize(prepared.work_dir()).or_raise(|| message("Could not prepare the linked worktree"))?;
         for registered_destination in registered_destinations {
-            let registered_destination = gix_path::realpath(registered_destination)
+            let registered_destination = repo
+                .realpath(registered_destination)
                 .or_raise(|| message("Failed to resolve a registered worktree directory"))?;
             let same_destination = if registered_destination == prepared.work_dir() {
                 true

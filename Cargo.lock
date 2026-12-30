@@ -2474,6 +2474,7 @@ dependencies = [
  "gix-error",
  "gix-testtools",
  "gix-trace",
+ "gix-utils",
  "gix-validate",
  "insta",
  "serial_test",

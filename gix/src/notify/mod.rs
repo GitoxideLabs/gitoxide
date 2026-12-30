@@ -1281,9 +1281,9 @@ impl Layout {
 /// Resolve `path` into an absolute path suitable for comparison with native notification paths.
 ///
 /// This performs filesystem I/O, resolves symbolic links, and normalizes `.` and `..` components,
-/// but preserves missing components so dependencies can be monitored before they exist. For relative
-/// paths, `current_dir` must already be absolute with symlinks resolved: the base itself is not
-/// traversed by `gix_path::realpath_opts()`. Windows drive-relative paths on another drive use that
+/// but preserves missing components so dependencies can be monitored before they exist.
+/// `current_dir` must be absolute with symlinks resolved: the base for relative paths is not
+/// traversed by `gix_path::realpath()`. Windows drive-relative paths on another drive use that
 /// drive's current directory supplied by the operating system instead.
 ///
 /// Canonicalize the nearest existing ancestor to obtain native spelling, then
@@ -1303,15 +1303,15 @@ impl Layout {
 /// - A valid-Unicode resolved path ending in `"a\u{308}"` (a decomposed `ä`) ends in `"ä"`
 ///   when `precompose` is `true`; with `false`, its decomposed spelling remains unchanged.
 ///
-/// Errors include an empty input, excessive symlink traversal, or parent components escaping the
-/// filesystem root. Windows native-path resolution also propagates errors other than missing-path
+/// Errors include an empty input, a relative `current_dir`, or excessive symlink traversal.
+/// Windows native-path resolution also propagates errors other than missing-path
 /// errors and fails if no ancestor can be canonicalized. Success does not guarantee existence or
 /// provide race-free filesystem containment.
 pub(crate) fn absolute_path(path: &Path, current_dir: &Path, precompose: bool) -> Result<PathBuf> {
-    // Native event paths use the physical spelling (notably /private/var on macOS).
+    // Keep the filesystem spelling until canonicalization. `Repository::realpath()` may precompose too early.
     // realpath also preserves missing suffixes for dependencies that can appear later.
-    let path = gix_path::realpath_opts(path, current_dir, gix_path::realpath::MAX_SYMLINKS)
-        .or_raise(|| message("could not resolve repository monitor path"))?;
+    let path =
+        gix_path::realpath(path, current_dir).or_raise(|| message("could not resolve repository monitor path"))?;
     let mut ancestor = path.as_path();
     let physical = loop {
         match ancestor.canonicalize() {

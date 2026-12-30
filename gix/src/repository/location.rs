@@ -1,6 +1,5 @@
 use crate::error::{ResultExt, bail, message};
 use gix_error::validation;
-use gix_path::realpath::MAX_SYMLINKS;
 use std::{
     borrow::Cow,
     path::{Path, PathBuf},
@@ -149,7 +148,7 @@ impl crate::Repository {
     /// If the repository was opened with relative paths, accessors such as [`git_dir()`](Self::git_dir)
     /// and [`workdir()`](Self::workdir) may still return relative paths. Join them to this directory,
     /// not the process's current working directory, or call [`make_paths_absolute()`](Self::make_paths_absolute)
-    /// to anchor them in place.
+    /// to anchor them in place. Use [`realpath()`](Self::realpath) to also resolve symlinks.
     ///
     /// On Windows, the captured path uses its on-disk spelling when it can be resolved.
     /// The path also reflects `core.precomposeUnicode`.
@@ -158,6 +157,21 @@ impl crate::Repository {
             .current_dir
             .as_deref()
             .expect("BUG: cwd is always set after instantiation")
+    }
+
+    /// Resolve symlinks in `path` and return an absolute path, allowing missing components like
+    /// [`gix::path::realpath()`][crate::path::realpath()].
+    ///
+    /// Relative paths are resolved from the repository's captured [`current_dir()`][Self::current_dir()],
+    /// not the process's current directory or the worktree root. The result honors `core.precomposeUnicode`
+    /// as read when opening the repository.
+    pub fn realpath(&self, path: impl AsRef<Path>) -> Result<PathBuf> {
+        self.realpath_options().resolve(path, self.current_dir())
+    }
+
+    /// Use the same Unicode normalization as the paths captured when opening.
+    pub(crate) fn realpath_options(&self) -> gix_path::realpath::Options<'static> {
+        gix_path::realpath::Options::default().with_precompose_unicode(self.refs.precompose_unicode)
     }
 
     /// Returns the main git repository if this is a repository on a linked work-tree, or the `git_dir` itself.
@@ -269,16 +283,12 @@ impl crate::Repository {
     pub fn normalize_path<'a>(&self, path: &'a (impl gix_utils::AsBStr + ?Sized)) -> Result<Cow<'a, BStr>> {
         let path = gix_path::from_bstr(Cow::Borrowed(path.as_bstr()))?;
         let path = if gix_path::is_absolute(path.as_ref()) {
-            let root = gix_path::realpath_opts(
-                self.workdir().unwrap_or_else(|| self.git_dir()),
-                self.current_dir(),
-                MAX_SYMLINKS,
-            )?;
+            let root = self.realpath(self.workdir().unwrap_or_else(|| self.git_dir()))?;
             let absolute = path.into_owned();
             let relative = if let Ok(relative) = absolute.strip_prefix(&root) {
                 relative.to_owned()
             } else {
-                gix_path::realpath_opts(&absolute, self.current_dir(), MAX_SYMLINKS)?
+                self.realpath(&absolute)?
                     .strip_prefix(&root)
                     .or_raise(|| {
                         gix_error::validation(format!(
@@ -322,13 +332,11 @@ impl crate::Repository {
     /// Here, CWD means the repository's captured [`current_dir()`](Self::current_dir).
     // TODO: tests, details - there is a lot about environment variables to change things around.
     pub fn prefix(&self) -> Result<Option<&Path>> {
-        let (root, current_dir) = match self.workdir().zip(self.options.current_dir.as_deref()) {
-            Some((work_dir, cwd)) => (work_dir, cwd),
-            None => return Ok(None),
+        let Some(root) = self.workdir() else {
+            return Ok(None);
         };
-
-        let root = gix_path::realpath_opts(root, current_dir, MAX_SYMLINKS)?;
-        Ok(current_dir.strip_prefix(&root).ok())
+        let root = self.realpath(root)?;
+        Ok(self.current_dir().strip_prefix(&root).ok())
     }
 
     /// Return the kind of repository as measured by its Git directory location.

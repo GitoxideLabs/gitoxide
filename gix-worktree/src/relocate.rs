@@ -77,7 +77,10 @@ pub fn relocate(
             gitfile_path.file_name() == Some(OsStr::new(".git")),
             validation("The worktree backlink does not name a Git file").with("path", backlink.path.as_path())
         );
-        let checkout = gix_path::realpath(gitfile_path.parent().expect("a worktree Git file has a parent"))?;
+        let checkout = gix_path::realpath(
+            gitfile_path.parent().expect("a worktree Git file has a parent"),
+            backlink.parent(),
+        )?;
         let checkout = strip_verbatim_prefix_on_windows(&checkout);
         if new_common_dir.is_none() && !checkout.starts_with(source) {
             continue;
@@ -237,7 +240,7 @@ impl WorktreeLink {
     }
 
     fn resolve(&self) -> Result<PathBuf> {
-        gix_path::realpath(self.parent().join(&self.target))
+        gix_path::realpath(&self.target, self.parent())
     }
 
     fn stage(

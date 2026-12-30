@@ -18,7 +18,6 @@ use gix_error::Result;
 use std::{fs, io, path::PathBuf};
 
 use gix_error::{ErrorExt, Message, ResultExt, bail};
-use gix_path::realpath::MAX_SYMLINKS;
 
 mod parse;
 pub use parse::parse;
@@ -48,7 +47,7 @@ impl std::error::Error for Cycle {
 
 /// Resolve the alternate object directories listed in `objects_directory/info/alternates` and any
 /// nested alternates into canonical paths. Resolve relative entries from the canonical object directory
-/// that lists them. Use `current_dir` to make a relative `objects_directory` absolute.
+/// that lists them. Use the absolute `current_dir` to resolve a relative `objects_directory`.
 /// On Windows, drive-less rooted entries such as `\cache\objects` also use the drive of `current_dir`.
 /// Skip alternate entries that cannot be resolved to an existing directory.
 /// If no alternate object database was resolved, the resulting `Vec` is empty (it is not an error
@@ -58,7 +57,7 @@ impl std::error::Error for Cycle {
 /// Read and parse failures include [metadata](gix_error::Error::metadata()) `path` (native path), the alternates file.
 /// Cycles retain their canonical directory chain in [`Cycle`].
 pub fn resolve(objects_directory: PathBuf, current_dir: &std::path::Path) -> Result<Vec<PathBuf>> {
-    let objects_directory = gix_path::realpath_opts(&objects_directory, current_dir, MAX_SYMLINKS)?;
+    let objects_directory = gix_path::realpath(objects_directory, current_dir)?;
     let mut dirs = vec![(None, objects_directory)];
     let mut seen = Vec::new();
     while let Some((parent_idx, dir)) = dirs.pop() {
@@ -86,7 +85,7 @@ pub fn resolve(objects_directory: PathBuf, current_dir: &std::path::Path) -> Res
                     .rev()
                 {
                     let base = if path.has_root() { current_dir } else { &dir };
-                    if let Ok(path) = gix_path::realpath_strict(&path, base, MAX_SYMLINKS)
+                    if let Ok(path) = gix_path::realpath::Options::strict().resolve(path, base)
                         && path.is_dir()
                     {
                         dirs.push((Some(idx), path));

@@ -71,10 +71,11 @@ mod blocking_and_async_io {
     pub(crate) fn base_repo_path() -> String {
         gix::path::realpath(
             gix_testtools::scripted_fixture_read_only("make_remote_repos.sh")
-                .unwrap()
+                .expect("remote fixture is available")
                 .join("base"),
+            None,
         )
-        .unwrap()
+        .expect("the base repository path resolves")
         .to_string_lossy()
         .into_owned()
     }

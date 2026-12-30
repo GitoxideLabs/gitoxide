@@ -86,8 +86,8 @@ impl Worktree<'_> {
                 .open(&dot_git)
                 .or_raise(|| message("Could not recreate the worktree link"))?;
             // Relative forward links work independently of the registration's original link style.
-            let git_dir = gix_path::realpath(&git_dir).or_error()?;
-            let work_dir = gix_path::realpath(&work_dir).or_error()?;
+            let git_dir = repo.realpath(&git_dir)?;
+            let work_dir = repo.realpath(&work_dir)?;
             let relative = gix_path::relativize_with_prefix(&git_dir, &work_dir);
             file.write_all(b"gitdir: ").or_error()?;
             file.write_all(gix_path::os_str_into_bstr(relative.as_os_str()).or_error()?)

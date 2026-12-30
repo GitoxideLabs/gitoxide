@@ -459,7 +459,7 @@ impl ThreadSafeRepository {
                     | gix_config::Source::Cli
                     | gix_config::Source::Api
                     | gix_config::Source::EnvOverride => worktree,
-                    _ => worktree_dir_from_repository_config(&git_dir, worktree, current_dir),
+                    _ => worktree_dir_from_repository_config(&git_dir, worktree, current_dir, refs.precompose_unicode),
                 };
                 let keep_worktree_relative = worktree_dir.as_deref().is_some_and(Path::is_relative)
                     && git_dir.is_relative()
@@ -769,10 +769,14 @@ fn is_eligible_worktree_config_section(
 /// directory on macOS - prefer the symlink-preserving path so all paths of the opened repository remain
 /// consistent with the path the repository was opened with.
 /// On Windows, drive-less rooted paths use the drive of `current_dir`.
-fn worktree_dir_from_repository_config(git_dir: &Path, wt_path: PathBuf, current_dir: &Path) -> PathBuf {
-    fn realpath(path: &Path, current_dir: &Path) -> Option<PathBuf> {
-        gix_path::realpath_opts(path, current_dir, crate::path::realpath::MAX_SYMLINKS).ok()
-    }
+/// Apply `precompose_unicode` when comparing resolved paths with `git_dir`.
+fn worktree_dir_from_repository_config(
+    git_dir: &Path,
+    wt_path: PathBuf,
+    current_dir: &Path,
+    precompose_unicode: bool,
+) -> PathBuf {
+    let options = || gix_path::realpath::Options::default().with_precompose_unicode(precompose_unicode);
     if wt_path.is_absolute() {
         return wt_path;
     }
@@ -789,15 +793,15 @@ fn worktree_dir_from_repository_config(git_dir: &Path, wt_path: PathBuf, current
     )
     .map(Cow::into_owned);
     let symlink_preserving = git_dir.join(&wt_path);
-    let real_git_dir = match (realpath(git_dir, current_dir), logical_git_dir) {
-        (Some(real_git_dir), Some(logical_git_dir)) if real_git_dir != logical_git_dir => real_git_dir,
+    let real_git_dir = match (options().resolve(git_dir, current_dir), logical_git_dir) {
+        (Ok(real_git_dir), Some(logical_git_dir)) if real_git_dir != logical_git_dir => real_git_dir,
         // There is no symlink to account for - keep existing paths stable.
         _ => return symlink_preserving,
     };
     let resolved = real_git_dir.join(&wt_path);
     let denotes_same_directory = gix_path::normalize(Cow::Borrowed(symlink_preserving.as_path()), current_dir)
-        .and_then(|normalized| realpath(&normalized, current_dir))
-        .zip(realpath(&resolved, current_dir))
+        .and_then(|normalized| options().resolve(normalized, current_dir).ok())
+        .zip(options().resolve(&resolved, current_dir).ok())
         .is_some_and(|(symlink_preserving, resolved)| symlink_preserving == resolved);
     if denotes_same_directory {
         symlink_preserving
@@ -814,6 +818,7 @@ fn rooted_core_worktree_uses_the_current_drive() -> gix_error::TestResult {
             Path::new(r"D:\repo\.git"),
             PathBuf::from(r"\checkout"),
             Path::new(r"C:\cwd"),
+            false,
         ),
         Path::new(r"C:\checkout"),
         "a drive-less rooted worktree is resolved from the current drive"
@@ -852,7 +857,7 @@ fn check_safe_directories(
     let mut is_safe = false;
     let realpath_or_original = |path: &std::path::Path| {
         std::fs::canonicalize(path)
-            .or_else(|_| gix_path::realpath_opts(path, current_dir, gix_path::realpath::MAX_SYMLINKS))
+            .or_else(|_| gix_path::realpath(path, current_dir))
             .unwrap_or_else(|_| path.to_owned())
     };
     let path_to_test = realpath_or_original(&current_dir.join(path_to_test));

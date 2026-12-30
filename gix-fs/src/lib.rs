@@ -174,7 +174,7 @@ pub mod dir;
 pub fn current_dir(precompose_unicode: bool) -> std::io::Result<PathBuf> {
     let cwd = std::env::current_dir()?;
     #[cfg(windows)]
-    let cwd = gix_path::realpath(&cwd).unwrap_or(cwd);
+    let cwd = gix_path::realpath(&cwd, None).unwrap_or(cwd);
     Ok(if precompose_unicode {
         gix_utils::str::precompose_path(cwd.into()).into_owned()
     } else {

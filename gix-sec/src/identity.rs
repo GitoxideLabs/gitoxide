@@ -300,7 +300,8 @@ mod impl_ {
         // Resolve aliases only as a fallback, avoiding a component-by-component filesystem scan
         // for the usual case of paths already owned by the current token.
         if let Some(home) = gix_path::env::home_dir()
-            && gix_path::realpath(path).is_ok_and(|resolved| resolved == home)
+            && let Ok(cwd) = path.is_relative().then(std::env::current_dir).transpose()
+            && gix_path::realpath(path, cwd.as_deref()).is_ok_and(|resolved| resolved == home)
         {
             return Ok(true);
         }

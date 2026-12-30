@@ -45,7 +45,7 @@ impl ThreadSafeRepository {
         options.current_dir = Some(if let Some(cwd) = current_dir {
             let cwd = match resolved_current_dir {
                 Some(path) => path,
-                None => gix_path::realpath_opts(cwd, cwd, gix_path::realpath::MAX_SYMLINKS)?,
+                None => gix_path::realpath(cwd, None)?,
             };
             git_dir = cwd.join(git_dir);
             worktree_dir = worktree_dir.map(|dir| cwd.join(dir));

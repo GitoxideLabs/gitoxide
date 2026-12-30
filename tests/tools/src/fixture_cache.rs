@@ -34,6 +34,7 @@ impl Cache {
 
     pub(super) fn from_env(
         script: &Path,
+        cwd: &Path,
         args: &[String],
         object_hash: gix_hash::Kind,
         script_identity: u32,
@@ -42,11 +43,11 @@ impl Cache {
         let Some((directory, source_root)) = Self::paths_from_env()? else {
             return Ok(None);
         };
-        let Some(mut identity) = source_identity(script, &source_root, object_hash)? else {
+        let Some(mut identity) = source_identity(script, cwd, &source_root, object_hash)? else {
             return Ok(None);
         };
         fs::create_dir_all(&directory).or_error()?;
-        let directory = fixture_realpath(&directory)?;
+        let directory = fixture_realpath(&directory, cwd)?;
         append_invocation_identity(&mut identity, args, script_identity, post_version);
         let mut hash = DefaultHasher::new();
         hash.write(&identity);
@@ -164,9 +165,9 @@ impl Cache {
     }
 }
 
-/// Resolve aliases before generation so Git, the shell and consumers use the same path spelling.
-fn fixture_realpath(path: &Path) -> Result<PathBuf> {
-    let path = gix_path::realpath(path)?;
+/// Resolve `path` against `cwd` so Git, the shell and consumers use the same path spelling.
+fn fixture_realpath(path: &Path, cwd: &Path) -> Result<PathBuf> {
+    let path = gix_path::realpath(path, cwd)?;
     #[cfg(windows)]
     {
         // `realpath()` resolves symlinks but leaves DOS short names like RUNNER~1 intact.
@@ -188,16 +189,21 @@ fn fixture_realpath(path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn source_identity(script: &Path, source_root: &Path, object_hash: gix_hash::Kind) -> Result<Option<Vec<u8>>> {
-    let canonical_source_root = fixture_realpath(source_root)?;
+fn source_identity(
+    script: &Path,
+    cwd: &Path,
+    source_root: &Path,
+    object_hash: gix_hash::Kind,
+) -> Result<Option<Vec<u8>>> {
+    let canonical_source_root = fixture_realpath(source_root, cwd)?;
     // Preserve invocation aliases, which can affect BASH_SOURCE, without embedding the snapshot root.
     let invocation_path = script
         .strip_prefix(source_root)
         .or_else(|_| script.strip_prefix(&canonical_source_root))
         .unwrap_or(script)
         .to_owned();
-    let cwd = fixture_realpath(&env::current_dir().or_error()?)?;
-    let script = fixture_realpath(&cwd.join(script))?;
+    let cwd = fixture_realpath(cwd, cwd)?;
+    let script = fixture_realpath(script, &cwd)?;
     let (Ok(crate_path), Ok(script_path)) = (
         cwd.strip_prefix(&canonical_source_root),
         script.strip_prefix(&canonical_source_root),

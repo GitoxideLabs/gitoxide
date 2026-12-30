@@ -98,9 +98,9 @@ fn circular_alternates_are_detected_with_relative_paths() -> gix_testtools::Test
         None,
     )?;
 
-    let err = alternate::resolve(from, &std::env::current_dir()?)
-        .expect_err("the relative alternate points back to its ancestor");
-    insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&(err), &[(&gix_path::realpath(&tmp)?.to_string_lossy(), "<root>")]), "alternate cycles are malformed configuration", @"Alternates form a cycle -> <root>/a -> <root>/b");
+    let err = alternate::resolve(from, &tmp).expect_err("the relative alternate points back to its ancestor");
+    let root = gix_path::realpath(&tmp, None)?;
+    insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&err, &[(&root.to_string_lossy(), "<root>")]), "alternate cycles are malformed configuration", @"Alternates form a cycle -> <root>/a -> <root>/b");
     assert!(err.is_corrupted(), "alternate cycles are malformed configuration");
     assert!(
         err.probable_cause().is::<alternate::Cycle>(),
@@ -134,14 +134,14 @@ fn alternates_reachable_on_multiple_paths_are_not_a_cycle() -> gix_testtools::Te
         None,
     )?;
 
-    let mut alternates = alternate::resolve(from, &std::env::current_dir()?)?;
+    let mut alternates = alternate::resolve(from, tmp)?;
     alternates.sort();
     assert_eq!(
         alternates,
         [
-            gix_path::realpath(a)?,
-            gix_path::realpath(b)?,
-            gix_path::realpath(shared)?
+            gix_path::realpath(a, None)?,
+            gix_path::realpath(b, None)?,
+            gix_path::realpath(shared, None)?
         ],
         "each object directory is listed once, even though 'shared' is reachable via both 'a' and 'b'"
     );
@@ -167,8 +167,8 @@ fn nested_rooted_alternates_use_the_current_drive() -> gix_testtools::TestResult
         Ok(())
     })?;
     let primary = fixture.join("primary");
-    let nested = gix_path::realpath(fixture.join("nested"))?;
-    let target = gix_path::realpath(fixture.join("target"))?;
+    let nested = gix_path::realpath(fixture.join("nested"), None)?;
+    let target = gix_path::realpath(fixture.join("target"), None)?;
     // Use a different base drive without mapping one on the test host.
     let other_drive = Path::new(if nested.starts_with(r"X:\") { r"Y:\" } else { r"X:\" });
 
@@ -200,8 +200,9 @@ fn cycles_between_alternates_also_listed_by_the_root_are_detected() -> gix_testt
         None,
     )?;
 
-    let err = alternate::resolve(from, &std::env::current_dir()?).expect_err("the alternate chain is cyclic");
-    insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&err, &[(&gix_path::realpath(tmp)?.to_string_lossy(), "<root>")]), "cycles reached from sibling roots retain the traversed directories", @"Alternates form a cycle -> <root>/a -> <root>/b");
+    let err = alternate::resolve(from, tmp).expect_err("the alternate chain is cyclic");
+    let root = gix_path::realpath(tmp, None)?;
+    insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&err, &[(&root.to_string_lossy(), "<root>")]), "cycles reached from sibling roots retain the traversed directories", @"Alternates form a cycle -> <root>/a -> <root>/b");
     assert_eq!(
         err.downcast_any_ref::<alternate::Cycle>()
             .expect("the discovered cycle is retained")
@@ -221,11 +222,11 @@ fn single_link_with_comment_before_path_and_ansi_c_escape() -> gix_testtools::Te
     let non_alternate = tmp.path().join("actual");
 
     let (from, to) = alternate_with(tmp.path().join("a"), non_alternate, Some("# comment\n"))?;
-    let alternates = alternate::resolve(from, &std::env::current_dir()?)?;
+    let alternates = alternate::resolve(from, tmp.path())?;
     assert_eq!(alternates.len(), 1);
     assert_eq!(
         alternates[0],
-        gix_path::realpath(to)?,
+        gix_path::realpath(to, None)?,
         "the alternate path is canonical"
     );
     Ok(())
@@ -234,6 +235,6 @@ fn single_link_with_comment_before_path_and_ansi_c_escape() -> gix_testtools::Te
 #[test]
 fn no_alternate_in_first_objects_dir() -> gix_testtools::TestResult {
     let tmp = gix_testtools::tempfile::TempDir::new()?;
-    assert!(alternate::resolve(tmp.path().to_owned(), &std::env::current_dir()?)?.is_empty());
+    assert!(alternate::resolve(tmp.path().to_owned(), tmp.path())?.is_empty());
     Ok(())
 }

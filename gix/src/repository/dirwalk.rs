@@ -108,8 +108,7 @@ impl Repository {
         )?;
         let mut pathspec = make_pathspec()?;
 
-        let git_dir_realpath =
-            crate::path::realpath_opts(self.git_dir(), self.current_dir(), crate::path::realpath::MAX_SYMLINKS)?;
+        let git_dir_realpath = self.realpath(self.git_dir())?;
         let fs_caps = self.config.fs_capabilities(None)?;
         let accelerate_lookup = fs_caps
             .ignore_case
@@ -208,19 +207,17 @@ impl Repository {
             };
             protect(&real_path)?;
             // Removing a link in the configured path would make the index inaccessible even if its target remains.
-            gix_path::realpath_opts_visit_symlinks(
-                path,
-                self.current_dir(),
-                gix_path::realpath::MAX_SYMLINKS,
-                |link| {
-                    let parent = link.parent().expect("a symlink has a parent directory");
-                    let parent = parent.canonicalize().or_raise(|| {
-                        gix_error::message!("Could not resolve the parent of index path symlink {link:?}")
-                    })?;
-                    let link = parent.join(link.file_name().expect("a symlink has a name"));
-                    protect(&link)
-                },
-            )?;
+            let mut visit = |link: &Path| {
+                let parent = link.parent().expect("a symlink has a parent directory");
+                let parent = parent
+                    .canonicalize()
+                    .or_raise(|| gix_error::message!("Could not resolve the parent of index path symlink {link:?}"))?;
+                let link = parent.join(link.file_name().expect("a symlink has a name"));
+                protect(&link)
+            };
+            gix_path::realpath::Options::default()
+                .with_symlink_visitor(&mut visit)
+                .resolve(path, self.current_dir())?;
         }
         Ok(paths)
     }

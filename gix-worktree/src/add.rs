@@ -12,6 +12,9 @@ pub struct Context<'a> {
     /// Existing shared Git directory, such as `/repo/.git` or `/repo.git`.
     pub common_dir: &'a Path,
 
+    /// Absolute, symlink-resolved base for relative paths, including the destination.
+    pub current_dir: &'a Path,
+
     /// Source worktree's private Git directory when sparse checkout is enabled.
     ///
     /// Its `info/sparse-checkout` file is copied verbatim if present, including an empty file. Use `None`
@@ -20,10 +23,11 @@ pub struct Context<'a> {
 }
 
 impl<'a> Context<'a> {
-    /// Create a context using `common_dir` without inheriting sparse-checkout patterns.
-    pub fn new(common_dir: &'a Path) -> Self {
+    /// Use `common_dir` without inheriting sparse-checkout patterns, resolving relative paths from `current_dir`.
+    pub fn new(common_dir: &'a Path, current_dir: &'a Path) -> Self {
         Self {
             common_dir,
+            current_dir,
             git_dir: None,
         }
     }
@@ -150,7 +154,8 @@ impl Drop for PreparedWorktree {
 /// empty files are copied as well. Other read or write errors roll back the prepared worktree, leaving a caller-owned
 /// empty destination in place. This does not create an index or interpret patterns; matching happens during checkout.
 ///
-/// Paths in the returned [`PreparedWorktree`] are absolute regardless of the link format selected by `options`.
+/// Relative paths are interpreted from `context.current_dir`. Paths in the returned [`PreparedWorktree`]
+/// are absolute regardless of the link format selected by `options`.
 pub fn prepare(
     destination_dir: impl AsRef<Path>,
     context: Context<'_>,
@@ -159,12 +164,18 @@ pub fn prepare(
         shared_repository_permissions,
     }: Options,
 ) -> io::Result<PreparedWorktree> {
-    let common_dir = context.common_dir;
-    ensure_directory(common_dir, "common Git directory")?;
+    let cwd = context.current_dir;
+    if !cwd.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected an absolute current directory",
+        ));
+    }
+    ensure_directory(&cwd.join(context.common_dir), "common Git directory")?;
     let work_dir = destination_dir.as_ref();
-    let empty_destination_exists = validate_destination(work_dir)?;
-    let common_dir = gix_path::realpath(common_dir).map_err(io::Error::other)?;
-    let work_dir = gix_path::realpath(work_dir).map_err(io::Error::other)?;
+    let empty_destination_exists = validate_destination(&cwd.join(work_dir))?;
+    let common_dir = gix_path::realpath(context.common_dir, cwd).map_err(io::Error::other)?;
+    let work_dir = gix_path::realpath(work_dir, cwd).map_err(io::Error::other)?;
 
     let worktrees_dir = common_dir.join("worktrees");
     gix_fs::dir::create::all(&worktrees_dir, Default::default(), shared_repository_permissions)?;
@@ -236,7 +247,7 @@ pub fn prepare(
     }
 
     if let Some(git_dir) = context.git_dir
-        && let Some(patterns) = crate::sparse::read_patterns(git_dir)?
+        && let Some(patterns) = crate::sparse::read_patterns(&cwd.join(git_dir))?
     {
         let info_dir = prepared.git_dir.join("info");
         gix_fs::dir::create::all(&info_dir, Default::default(), shared_repository_permissions)?;

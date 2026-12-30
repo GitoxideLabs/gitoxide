@@ -1896,14 +1896,15 @@ where
         ArgsInHash::Yes => script_identity,
         ArgsInHash::No => 0,
     };
-    let script_absolute_path = env::current_dir()?.join(&script_path);
+    let cwd = env::current_dir()?;
+    let script_absolute_path = cwd.join(&script_path);
     let shared_cache = if !force_run
         && archive_policy == ArchivePolicy::Normal
         && fixture_cache::Cache::is_requested_from_env()
         && (env::var_os("GIX_TEST_IGNORE_ARCHIVES").is_some() || !archive_file_path.try_exists()?)
         && (should_skip_all_archive_creation() || excludes.is_excluded(&archive_file_path))
     {
-        fixture_cache::Cache::from_env(&script_path, &args, object_hash, script_identity, post_version)?
+        fixture_cache::Cache::from_env(&script_path, &cwd, &args, object_hash, script_identity, post_version)?
     } else {
         None
     };

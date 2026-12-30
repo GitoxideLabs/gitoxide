@@ -192,7 +192,13 @@ pub fn script_helper(name: &str) -> Program {
     }
 
     let shell = gix_path::env::shell();
-    let fixture = gix_path::realpath(fixture_path(format!("{name}.sh"))).unwrap();
+    let fixture = gix_path::realpath(
+        fixture_path(format!("{name}.sh")),
+        std::env::current_dir()
+            .expect("test working directory exists")
+            .as_path(),
+    )
+    .expect("helper path resolves");
 
     let mut script = to_arg(Path::new(shell));
     script.push_char(' ');

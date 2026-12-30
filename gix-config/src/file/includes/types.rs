@@ -117,8 +117,8 @@ pub mod conditional {
         ///
         /// Used for conditional includes, e.g. `includeIf.gitdir:…` or `includeIf:gitdir/i…`.
         pub git_dir: Option<&'a std::path::Path>,
-        /// The canonical working directory to use when `git_dir` is relative. Must be absolute.
-        /// Not needed for an absolute `git_dir`.
+        /// The absolute, canonical working directory for relative `git_dir` and including configuration paths.
+        /// Required for a relative `git_dir`. Otherwise, relative configuration paths default to the process working directory.
         pub current_dir: Option<&'a std::path::Path>,
         /// The name of the branch that is currently checked out. If `None`, `onbranch` conditions cause an error.
         ///

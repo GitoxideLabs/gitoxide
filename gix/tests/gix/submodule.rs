@@ -308,9 +308,10 @@ mod url {
     }
 
     fn fixture() -> TestResult<PathBuf> {
-        Ok(gix::path::realpath(gix_testtools::scripted_fixture_read_only(
-            "make_submodule_urls.sh",
-        )?)?)
+        Ok(gix::path::realpath(
+            gix_testtools::scripted_fixture_read_only("make_submodule_urls.sh")?,
+            None,
+        )?)
     }
 
     fn submodule(repo: &gix::Repository) -> TestResult<gix::Submodule<'_>> {
@@ -1068,7 +1069,7 @@ mod open {
             .expect("modules present")
             .next()
             .expect("one submodule");
-        let submodule_workdir = gix_path::realpath(root.join("home/.config/awesome/lain"))?;
+        let submodule_workdir = gix_path::realpath(root.join("home/.config/awesome/lain"), None)?;
 
         assert_eq!(
             sm.work_dir()?.as_deref(),

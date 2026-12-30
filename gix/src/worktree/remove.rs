@@ -3,7 +3,6 @@ use std::path::Path;
 use gix_error::{ClassificationMarker, ErrorExt, ResultExt, bail, message};
 
 use crate::{Result, bstr::BString};
-use gix_path::realpath::MAX_SYMLINKS;
 use gix_utils::progress::{Count, NestedProgress, Progress};
 
 pub use gix_worktree::remove::Options;
@@ -362,9 +361,10 @@ fn resolve<'repo>(repo: &'repo crate::Repository, target: &Path) -> Result<Targe
 
     let cwd = repo.current_dir();
     let mut exact_matches = Vec::new();
-    if let Ok(resolved_target) = gix_path::realpath_strict(target, cwd, MAX_SYMLINKS) {
+    if let Ok(resolved_target) = super::strict_realpath_options(repo).resolve(target, cwd) {
         let matches = |path: &Path| {
-            gix_path::realpath_strict(path, cwd, MAX_SYMLINKS)
+            super::strict_realpath_options(repo)
+                .resolve(path, cwd)
                 .is_ok_and(|resolved| path_eq(&resolved, &resolved_target, ignore_case))
         };
         if let Some(path) = main

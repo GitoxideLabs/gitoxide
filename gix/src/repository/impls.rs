@@ -64,9 +64,7 @@ impl std::fmt::Debug for crate::Repository {
 
 impl PartialEq<crate::Repository> for crate::Repository {
     fn eq(&self, other: &crate::Repository) -> bool {
-        let realpath = |repo: &crate::Repository, path| {
-            gix_path::realpath_opts(path, repo.current_dir(), gix_path::realpath::MAX_SYMLINKS).ok()
-        };
+        let realpath = |repo: &crate::Repository, path| repo.realpath(path).ok();
         realpath(self, self.git_dir()) == realpath(other, other.git_dir())
             && self.work_tree.as_deref().and_then(|path| realpath(self, path))
                 == other.work_tree.as_deref().and_then(|path| realpath(other, path))

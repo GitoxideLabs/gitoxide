@@ -47,7 +47,7 @@ impl Engine {
         if tasks.is_empty() {
             bail!(validation("Cannot run without any task to perform on the repositories"));
         }
-        let (corpus_path, corpus_id) = self.prepare_corpus_path(corpus_path)?;
+        let (corpus_path, corpus_id) = self.prepare_corpus_path(corpus_path, &std::env::current_dir().or_error()?)?;
         let gitoxide_id = self.gitoxide_version_id_or_insert()?;
         let runner_id = self.runner_id_or_insert()?;
         let repos = self.find_repos_or_insert(&corpus_path, corpus_id, repo_sql_suffix)?;
@@ -55,7 +55,7 @@ impl Engine {
     }
 
     pub fn refresh(&mut self, corpus_path: PathBuf) -> Result<()> {
-        let (corpus_path, corpus_id) = self.prepare_corpus_path(corpus_path)?;
+        let (corpus_path, corpus_id) = self.prepare_corpus_path(corpus_path, &std::env::current_dir().or_error()?)?;
         let repos = self.refresh_repos(&corpus_path, corpus_id)?;
         self.state.progress.set_name("refresh repos".into());
         self.state.progress.info(format!(
@@ -217,8 +217,8 @@ impl Engine {
         Ok(())
     }
 
-    fn prepare_corpus_path(&self, corpus_path: PathBuf) -> Result<(PathBuf, db::Id)> {
-        let corpus_path = gix::path::realpath(corpus_path)?;
+    fn prepare_corpus_path(&self, corpus_path: PathBuf, cwd: &Path) -> Result<(PathBuf, db::Id)> {
+        let corpus_path = gix::path::realpath(corpus_path, cwd)?;
         let corpus_id = self.corpus_id_or_insert(&corpus_path)?;
         Ok((corpus_path, corpus_id))
     }

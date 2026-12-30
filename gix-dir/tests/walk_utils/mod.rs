@@ -1,4 +1,4 @@
-use gix_error::Result;
+use gix_error::{Result, ResultExt};
 use std::path::{Path, PathBuf};
 
 use bstr::BStr;
@@ -342,7 +342,11 @@ pub fn try_collect_filtered_opts(
         index.path_backing(),
     );
 
-    let mut cwd = worktree_root.to_owned();
+    let mut cwd = if worktree_root.is_absolute() {
+        worktree_root.to_owned()
+    } else {
+        std::env::current_dir().or_error()?
+    };
     if let Some(suffix) = append_to_cwd {
         assert!(
             worktree_root.is_absolute(),
@@ -350,7 +354,7 @@ pub fn try_collect_filtered_opts(
         );
         cwd.push(suffix);
     }
-    let git_dir_realpath = gix_path::realpath_opts(&git_dir, &cwd, gix_path::realpath::MAX_SYMLINKS)?;
+    let git_dir_realpath = gix_path::realpath(&git_dir, cwd.as_path())?;
     let lookup = index.prepare_icase_backing(gix_index::accelerate::Mode::Lazy);
     cb(
         delegate,

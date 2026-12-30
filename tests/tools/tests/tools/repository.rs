@@ -73,15 +73,16 @@ mod snapshot {
         let (fixture, ()) =
             gix_testtools::scripted_fixture_read_only_with_post("make_repository_state.sh", 6, |fixture| {
                 if let gix_testtools::FixtureState::Uninitialized(path) = fixture {
+                    let cwd = std::env::current_dir()?;
                     // Keep Windows verbatim prefixes out of the forward-slash config paths.
-                    let path = gix_path::realpath(path)?;
+                    let path = gix_path::realpath(path, None)?;
                     let config_path = path.join(".git/config");
                     let included_config = path.join(".git/included-config");
                     let sibling_source = path
                         .parent()
                         .expect("fixture repositories have a parent directory")
                         .join("source");
-                    let outside_repository = std::env::current_dir()?.join("absolute-generated-path");
+                    let outside_repository = cwd.join("absolute-generated-path");
                     std::fs::write(&included_config, b"[included]\n\tvalue = true\n")?;
                     let mut config = std::fs::OpenOptions::new().append(true).open(&config_path)?;
                     let outside_repository_for_config =
@@ -117,7 +118,7 @@ mod snapshot {
                 }
                 Ok(())
             })?;
-        let common_git_dir = gix_path::realpath(fixture.join(".git"))?;
+        let common_git_dir = gix_path::realpath(fixture.join(".git"), None)?;
         let config_path = common_git_dir.join("config");
         let config_on_disk = std::fs::read(&config_path)?;
 

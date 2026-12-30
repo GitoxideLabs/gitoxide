@@ -201,7 +201,7 @@ impl PrepareFetch {
         // Clones adopt the remote's object format, so `init.defaultObjectFormat` doesn't apply.
         let mut repo =
             crate::ThreadSafeRepository::create_and_open(path, kind, create_opts, open_opts)?.to_thread_local();
-        let current_dir = repo.options.current_dir_or_empty();
+        let current_dir = repo.current_dir();
         let original = if url.scheme == gix_url::Scheme::File
             && url.serialize_alternative_form
             && !gix_path::is_absolute(gix_path::from_byte_slice(input)?)

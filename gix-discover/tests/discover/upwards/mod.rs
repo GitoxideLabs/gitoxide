@@ -379,7 +379,8 @@ fn dot_git_entry_precedes_a_direct_match_even_inside_dot_git() -> TestResult {
 
 #[test]
 fn an_invalid_dot_git_directory_does_not_skip_ancestors() -> TestResult {
-    let repo = gix_path::realpath(repo_path()?)?;
+    let repo = repo_path()?;
+    let repo = gix_path::realpath(&repo, None)?;
     let start = repo.join("non-repo/.git");
 
     let path = gix_discover::upwards(&start)?.into_path();
@@ -405,8 +406,8 @@ fn from_symlinked_nested_dir_follows_target_ancestors() -> TestResult {
             "discovery through {link} finds the target's worktree"
         );
         assert_eq!(
-            gix_path::realpath(path.as_ref())?,
-            gix_path::realpath(&root)?,
+            gix_path::realpath(path.as_ref(), None)?,
+            gix_path::realpath(&root, None)?,
             "the checkout through {link} must be the physical parent even when the Git directory is shared"
         );
     }
@@ -426,8 +427,8 @@ fn symlink_is_resolved_before_parent_component() -> TestResult {
     ] {
         let actual = gix_discover::upwards(&root.join(path))?.into_path();
         assert_eq!(
-            gix_path::realpath(actual.as_ref())?,
-            gix_path::realpath(&root)?,
+            gix_path::realpath(actual.as_ref(), None)?,
+            gix_path::realpath(&root, None)?,
             "{path} follows the symlink before ascending, just like Git"
         );
     }
@@ -481,7 +482,7 @@ fn discovery_returns_the_configured_current_dir_only_when_resolved() -> TestResu
     );
     assert_eq!(
         discover("subdir")?.resolved_current_dir,
-        Some(gix_path::realpath(&root)?),
+        Some(gix_path::realpath(&root, None)?),
         "ascending from a relative start makes the physical base available to the caller"
     );
     Ok(())
@@ -705,6 +706,7 @@ fn from_non_existing_worktree_inside_dot_git() -> TestResult {
 #[test]
 fn from_existing_worktree() -> TestResult {
     let top_level_repo = repo_path()?;
+    let physical_repo = gix_path::realpath(&top_level_repo, None)?;
     for (discover_path, expected_worktree_path, expected_git_dir) in [
         (top_level_repo.join("worktrees/a"), "worktrees/a", ".git/worktrees/a"),
         (
@@ -719,7 +721,7 @@ fn from_existing_worktree() -> TestResult {
         assert!(matches!(path, gix_discover::repository::Path::LinkedWorkTree { .. }));
         let (git_dir, worktree) = path.into_repository_and_work_tree_directories();
         assert_eq!(
-            git_dir.strip_prefix(gix_path::realpath(&top_level_repo)?),
+            git_dir.strip_prefix(&physical_repo),
             Ok(std::path::Path::new(expected_git_dir)),
             "we don't skip over worktrees and discover their git dir (gitdir is absolute in file)"
         );
@@ -756,6 +758,7 @@ fn from_existing_worktree_with_relative_linking_files() -> TestResult {
         "the private git dir points back to the checkout with a relative path"
     );
 
+    let realpath = |path: &std::path::Path| gix_path::realpath(path, None);
     for discover_path in [&linked, &private_git_dir] {
         let outcome = gix_discover::upwards(discover_path)?;
         assert_eq!(outcome.trust, expected_trust());
@@ -778,13 +781,13 @@ fn from_existing_worktree_with_relative_linking_files() -> TestResult {
         }
         let (actual_git_dir, actual_worktree) = outcome.into_repository_and_work_tree_directories();
         assert_eq!(
-            gix_path::realpath(&actual_git_dir)?,
-            gix_path::realpath(&private_git_dir)?,
+            realpath(&actual_git_dir)?,
+            realpath(&private_git_dir)?,
             "discovery resolves the private git dir from relative worktree metadata"
         );
         assert_eq!(
-            actual_worktree.as_deref().map(gix_path::realpath).transpose()?,
-            Some(gix_path::realpath(&linked)?),
+            actual_worktree.as_deref().map(realpath).transpose()?,
+            Some(realpath(&linked)?),
             "discovery resolves the linked worktree from relative worktree metadata"
         );
     }
@@ -809,8 +812,8 @@ fn from_symlinked_worktree_with_relative_linking_files() -> TestResult {
     assert_eq!(outcome.trust, expected_trust());
     let (actual_git_dir, actual_worktree) = outcome.into_repository_and_work_tree_directories();
     assert_eq!(
-        gix_path::realpath(&actual_git_dir)?,
-        gix_path::realpath(main.join(".git/worktrees/linked"))?,
+        gix_path::realpath(&actual_git_dir, None)?,
+        gix_path::realpath(main.join(".git/worktrees/linked"), None)?,
         "the private git dir is found through a relative gitdir file reached via a symlinked checkout"
     );
     assert_eq!(
@@ -1065,7 +1068,7 @@ mod submodules {
     #[test]
     fn gitfile_target_is_returned_from_the_repository_that_was_checked() -> TestResult {
         let root = gix_testtools::scripted_fixture_read_only("make_symlinked_nested_repo.sh")?;
-        let expected_git_dir = gix_path::realpath(root.join("real-parent/repo/.git"))?;
+        let expected_git_dir = gix_path::realpath(root.join("real-parent/repo/.git"), None)?;
         for checkout in [root.join("gitfile-checkout"), root.join("gitfile-symlink-checkout")] {
             let outcome = gix_discover::upwards(&checkout)?;
             let with_ceiling = gix_discover::upwards_opts(

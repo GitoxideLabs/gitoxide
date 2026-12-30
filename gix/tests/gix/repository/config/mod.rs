@@ -178,8 +178,8 @@ fn config_path_for_repository_sources_matches_git() -> TestResult {
             )?;
             let path = repo.config_path(source)?;
             assert_eq!(
-                gix::path::realpath(&path)?,
-                gix::path::realpath(baseline.trim())?,
+                gix::path::realpath(&path, None)?,
+                gix::path::realpath(baseline.trim(), None)?,
                 "{name}: local configuration is shared, while worktree configuration belongs to each Git directory"
             );
             if source == Source::Worktree {

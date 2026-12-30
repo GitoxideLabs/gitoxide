@@ -19,7 +19,8 @@ impl Submodule<'_> {
         let mut url = self.url()?;
         let repo = self.state.repo();
         let root = repo.workdir().unwrap_or_else(|| repo.git_dir());
-        let root = gix_path::realpath_opts(root, repo.current_dir(), gix_path::realpath::MAX_SYMLINKS)
+        let root = repo
+            .realpath(root)
             .or_raise(|| message("Could not resolve the superproject's directory"))?;
         let configured_url = url.to_bstring();
         let modules = self.state.modules.config();
