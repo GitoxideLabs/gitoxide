@@ -61,15 +61,14 @@ pub fn parse(bytes: &[u8]) -> parse::Lines<'_> {
 #[derive(PartialEq, Eq, Debug, Hash, Ord, PartialOrd, Clone, Copy)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum StateRef<'a> {
-    /// The attribute is listed, or has the special value 'true'
+    /// The attribute is listed as `attr`, without a value.
     Set,
-    /// The attribute has the special value 'false', or was prefixed with a `-` sign.
+    /// The attribute is explicitly unset with `-attr`.
     Unset,
-    /// The attribute is set to the given value, which followed the `=` sign.
-    /// Note that values can be empty.
+    /// The attribute is assigned a value with `attr=value` or an empty value with `attr=`.
     #[cfg_attr(feature = "serde", serde(borrow))]
     Value(state::ValueRef<'a>),
-    /// The attribute isn't mentioned with a given path or is explicitly set to `Unspecified` using the `!` sign.
+    /// The attribute isn't mentioned for a given path or is explicitly reset with `!attr`.
     Unspecified,
 }
 
@@ -79,14 +78,13 @@ pub enum StateRef<'a> {
 #[derive(PartialEq, Eq, Debug, Hash, Ord, PartialOrd, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum State {
-    /// The attribute is listed, or has the special value 'true'
+    /// The attribute is listed as `attr`, without a value.
     Set,
-    /// The attribute has the special value 'false', or was prefixed with a `-` sign.
+    /// The attribute is explicitly unset with `-attr`.
     Unset,
-    /// The attribute is set to the given value, which followed the `=` sign.
-    /// Note that values can be empty.
+    /// The attribute is assigned a value with `attr=value` or an empty value with `attr=`.
     Value(state::Value),
-    /// The attribute isn't mentioned with a given path or is explicitly set to `Unspecified` using the `!` sign.
+    /// The attribute isn't mentioned for a given path or is explicitly reset with `!attr`.
     Unspecified,
 }
 

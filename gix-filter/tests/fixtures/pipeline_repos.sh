@@ -37,3 +37,27 @@ EOF
 (mkdir utf16 && cd utf16
   echo '* -text working-tree-encoding=UTF-16' >.gitattributes
 )
+
+# Unlike `working-tree-encoding` without a value, Git ignores these, and `ident` only works without a value.
+(mkdir ignored-attribute-values && cd ignored-attribute-values
+  cat <<EOF > .gitattributes
+* -text working-tree-encoding=UTF-16
+unset -working-tree-encoding
+empty working-tree-encoding=
+set working-tree-encoding
+ident-with-value -working-tree-encoding ident=1
+EOF
+
+  # Record what Git stores in `<path>.clean`, what it checks out in `<path>.smudge`, and its exit status for `set`.
+  git init -q
+  printf '$Id$ $Id: x $\n' >input
+  id=$(git hash-object -w --no-filters input)
+  for path in unset empty ident-with-value; do
+    git cat-file blob "$(git hash-object -w --path="$path" --stdin <input)" >"$path.clean"
+    git cat-file --filters --path="$path" "$id" >"$path.smudge"
+  done
+  exit_code=0
+  git cat-file --filters --path=set "$id" >/dev/null 2>&1 || exit_code=$?
+  echo "$exit_code" >set.exit-code
+  rm -Rf .git
+)

@@ -282,6 +282,36 @@ fn missing_resources_keep_their_own_attributes() -> TestResult {
 }
 
 #[test]
+fn identical_blobs_at_different_paths_keep_their_own_attributes() -> TestResult {
+    let mut platform = new_platform(
+        [gix_diff::blob::Driver {
+            name: "a".into(),
+            is_binary: Some(false),
+            ..Default::default()
+        }],
+        pipeline::Mode::ToGit,
+    );
+    platform.filter.roots.old_root = None;
+    let objects = object_db();
+    let blob_id = insert(&objects, "same bytes")?;
+    for (path, kind) in [
+        ("a", ResourceKind::OldOrSource),
+        ("unset", ResourceKind::NewOrDestination),
+    ] {
+        platform.set_resource(Some(blob_id), EntryKind::Blob, path.into(), kind, &objects)?;
+    }
+    let (old, new) = platform.resources().expect("both resources were set");
+    assert_eq!(old.driver_index, Some(0), "the source selects its named driver");
+    assert_eq!(new.driver_index, None, "the destination has -diff");
+    assert_eq!(old.data.as_slice(), Some(b"same bytes".as_slice()));
+    assert!(
+        matches!(new.data, platform::resource::Data::Binary { .. }),
+        "-diff forces binary"
+    );
+    Ok(())
+}
+
+#[test]
 fn cached_resources_preserve_the_supplied_mode() -> TestResult {
     let mut platform = new_platform(None, pipeline::Mode::default());
     platform.filter.roots.old_root = None;

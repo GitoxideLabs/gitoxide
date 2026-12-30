@@ -10,12 +10,12 @@ use crate::{AdditionalEntry, SharedErrorSlot, Stream, entry, protocol};
 /// on demand with support for streaming each entry.
 ///
 /// `pipeline` is used to convert blobs to their worktree representation, and `attributes` is used to read
-/// the `export-ignore` attribute. If set on a directory or blob, it won't be added to the archive.
+/// the `export-ignore` attribute. Only a bare `export-ignore` excludes a directory or blob from the archive.
 ///
 /// ### Types of entries in stream
 ///
-/// We only return blobs (with or without executable), which may be symlinks in which case their content will
-/// be target of the symlink.
+/// We only return regular files (executable or not) and symlinks. Symlink targets are returned
+/// as stored, without applying `pipeline`.
 /// Directories are never returned, but maybe added by the caller via [Stream::add_entry()].
 ///
 /// ### Progress and interruptions

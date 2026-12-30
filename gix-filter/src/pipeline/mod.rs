@@ -124,7 +124,7 @@ impl Pipeline {
             .attrs
             .iter_selected()
             .nth(FILTER_ATTR)
-            .and_then(|attr| util::filter_name(attr.assignment.state))
+            .and_then(|attr| attr.assignment.state.as_bstr())
             .is_some_and(|name| {
                 self.options
                     .drivers

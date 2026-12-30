@@ -117,6 +117,65 @@ pub(crate) mod convert_to_diffable {
     }
 
     #[test]
+    fn symlinks_use_the_default_driver_on_the_target_bytes() -> TestResult {
+        let tmp = gix_testtools::tempfile::TempDir::new()?;
+        std::fs::write(tmp.path().join("target"), b"file contents")?;
+        gix_fs::symlink::create("target".as_ref(), &tmp.path().join("link"))?;
+        let db = object_db();
+        let blob_id = insert(&db, "target")?;
+        let mut filter = gix_diff::blob::Pipeline::new(
+            WorktreeRoots {
+                old_root: Some(tmp.path().to_owned()),
+                new_root: None,
+            },
+            gix_filter::Pipeline::new(Default::default(), gix_testtools::object_hash(), Default::default()),
+            vec![gix_diff::blob::Driver {
+                name: "default".into(),
+                is_binary: Some(true),
+                binary_to_text_command: Some("echo link; cat <".into()),
+                ..Default::default()
+            }],
+            default_options(),
+        );
+        let mut buf = Vec::new();
+        for kind in [ResourceKind::OldOrSource, ResourceKind::NewOrDestination] {
+            for mode in [
+                pipeline::Mode::ToGit,
+                pipeline::Mode::ToWorktreeAndBinaryToText,
+                pipeline::Mode::ToGitUnlessBinaryToTextIsPresent,
+            ] {
+                let out = filter.convert_to_diffable(
+                    Some(&blob_id),
+                    EntryKind::Link,
+                    "link".into(),
+                    kind,
+                    &mut |_, _| {},
+                    &db,
+                    mode,
+                    &mut buf,
+                )?;
+                assert_eq!(out.driver_index, Some(0), "{kind}: symlinks use the default driver");
+                if mode == pipeline::Mode::ToGit {
+                    assert_eq!(
+                        out.data,
+                        Some(pipeline::Data::Binary { size: 6 }),
+                        "{kind}: raw mode honors binary=true"
+                    );
+                    assert!(buf.is_empty());
+                } else {
+                    assert_eq!(out.data, Some(pipeline::Data::Buffer { is_derived: true }));
+                    assert_eq!(
+                        buf.as_bstr(),
+                        "link\ntarget",
+                        "{kind}: textconv reads the link, not the file"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn invalid_resource_modes() -> gix_error::TestResult {
         let mut filter = gix_diff::blob::Pipeline::new(
             Default::default(),
@@ -692,6 +751,65 @@ pub(crate) mod convert_to_diffable {
     }
 
     #[test]
+    fn diff_attribute_binary_detection_matches_git() -> TestResult {
+        let root = crate::scripted_fixture_read_only("make_diff_attributes.sh")?;
+        let mut attributes = crate::blob::new_attributes_stack(&root);
+        let db = object_db();
+        let blob_id = insert(&db, "a\0b\n")?;
+        let mut buf = Vec::new();
+        for baseline in ["auto", "default"] {
+            let mut drivers = vec![gix_diff::blob::Driver {
+                name: "custom".into(),
+                is_binary: Some(true),
+                ..Default::default()
+            }];
+            if baseline == "default" {
+                drivers.push(gix_diff::blob::Driver {
+                    name: "default".into(),
+                    is_binary: Some(false),
+                    ..Default::default()
+                });
+            }
+            let mut filter = gix_diff::blob::Pipeline::new(
+                WorktreeRoots {
+                    old_root: Some(root.clone()),
+                    new_root: None,
+                },
+                gix_filter::Pipeline::new(Default::default(), gix_testtools::object_hash(), Default::default()),
+                drivers,
+                default_options(),
+            );
+            let numstat = std::fs::read_to_string(root.join(baseline))?;
+            assert_eq!(numstat.lines().count(), 7, "each attribute case has a Git baseline");
+            for line in numstat.lines() {
+                let (counts, path) = line.rsplit_once('\t').expect("numstat includes the path");
+                let entry = attributes.at_entry(path, None, &gix_object::find::Never)?;
+                for kind in [ResourceKind::OldOrSource, ResourceKind::NewOrDestination] {
+                    let out = filter.convert_to_diffable(
+                        Some(&blob_id),
+                        EntryKind::Blob,
+                        path.into(),
+                        kind,
+                        &mut |_, out| {
+                            entry.matching_attributes(out);
+                        },
+                        &db,
+                        pipeline::Mode::ToGit,
+                        &mut buf,
+                    )?;
+                    let expected = if counts == "-\t-" {
+                        pipeline::Data::Binary { size: 4 }
+                    } else {
+                        pipeline::Data::Buffer { is_derived: false }
+                    };
+                    assert_eq!(out.data, Some(expected), "{baseline}: {kind} {path}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn with_driver() -> TestResult {
         let root = crate::scripted_fixture_read_only("make_blob_repo.sh")?;
         let command = "echo to-text; cat <";
@@ -823,12 +941,12 @@ pub(crate) mod convert_to_diffable {
             "no filter was applied in this mode, also when using the ODB"
         );
 
-        let platform = attributes.at_entry("missing", None, &gix_object::find::Never)?;
         for mode in all_modes {
+            let platform = attributes.at_entry("missing", None, &gix_object::find::Never)?;
             buf.push(1);
             let out = filter.convert_to_diffable(
                 Some(&null),
-                EntryKind::Link,
+                EntryKind::Blob,
                 "missing".into(), /* does not actually exist */
                 ResourceKind::OldOrSource,
                 &mut |_, out| {
@@ -845,7 +963,7 @@ pub(crate) mod convert_to_diffable {
             buf.push(1);
             let out = filter.convert_to_diffable(
                 Some(&null),
-                EntryKind::Link,
+                EntryKind::Blob,
                 "missing".into(), /* does not actually exist */
                 ResourceKind::NewOrDestination,
                 &mut |_, out| {
@@ -861,19 +979,20 @@ pub(crate) mod convert_to_diffable {
 
             buf.push(1);
             let id = insert(&db, "link-target")?;
+            let link = attributes.at_entry("c", None, &gix_object::find::Never)?;
             let out = filter.convert_to_diffable(
                 Some(&id),
                 EntryKind::Link,
-                "missing".into(),
+                "c".into(),
                 ResourceKind::NewOrDestination,
                 &mut |_, out| {
-                    let _ = platform.matching_attributes(out);
+                    let _ = link.matching_attributes(out);
                 },
                 &db,
                 mode,
                 &mut buf,
             )?;
-            assert_eq!(out.driver_index, Some(4), "despite missing, we get driver information");
+            assert_eq!(out.driver_index, None, "symlinks ignore path-specific diff drivers");
             assert_eq!(out.data, Some(pipeline::Data::Buffer { is_derived: false }));
             assert_eq!(
                 buf.as_bstr(),

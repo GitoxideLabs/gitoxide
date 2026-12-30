@@ -3,7 +3,6 @@ use std::{num::NonZeroU8, str::FromStr};
 
 use bstr::{BStr, ByteSlice};
 use gix_error::{ResultExt, bail, message};
-use gix_filter::attributes;
 
 use crate::blob::{
     BuiltinDriver, MAX_TEXT_MERGE_SIZE, Platform, PlatformRef, ResourceKind,
@@ -97,22 +96,18 @@ impl Platform {
         let mut attrs = self.attrs.iter_selected();
         let merge_attr = attrs.next().expect("pre-initialized with 'merge'");
         let marker_size_attr = attrs.next().expect("pre-initialized with 'conflict-marker-size'");
-        let mut driver = match merge_attr.assignment.state {
-            attributes::StateRef::Set => DriverChoice::BuiltIn(BuiltinDriver::Text),
-            attributes::StateRef::Unset => DriverChoice::BuiltIn(BuiltinDriver::Binary),
-            attributes::StateRef::Value(_) | attributes::StateRef::Unspecified => {
-                let name = match merge_attr.assignment.state {
-                    attributes::StateRef::Value(name) => Some(name.as_bstr()),
-                    attributes::StateRef::Unspecified => {
-                        self.options.default_driver.as_ref().map(|name| name.as_bstr())
-                    }
-                    _ => unreachable!("only value and unspecified are possible here"),
-                };
-                self.find_driver_by_name(name)
-            }
+        let state = merge_attr.assignment.state;
+        let mut driver = match state.as_bool() {
+            Some(true) => DriverChoice::BuiltIn(BuiltinDriver::Text),
+            Some(false) => DriverChoice::BuiltIn(BuiltinDriver::Binary),
+            None => self.find_driver_by_name(
+                state
+                    .as_bstr()
+                    .or_else(|| self.options.default_driver.as_ref().map(|name| name.as_bstr())),
+            ),
         };
-        if let attributes::StateRef::Value(value) = marker_size_attr.assignment.state
-            && let Some(value) = u8::from_str(value.as_bstr().to_str_lossy().as_ref())
+        if let Some(value) = marker_size_attr.assignment.state.as_bstr()
+            && let Some(value) = u8::from_str(value.to_str_lossy().as_ref())
                 .ok()
                 .and_then(NonZeroU8::new)
         {

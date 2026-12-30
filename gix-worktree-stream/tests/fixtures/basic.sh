@@ -20,6 +20,16 @@ ln -s a symlink-to-a
 echo "/dir-ignored/ export-ignore" > .gitattributes
 echo "/file-ignored export-ignore" >> .gitattributes
 
+# Only bare export-ignore excludes entries. Keep these files and the entire dir subtree.
+mkdir -p .git/info
+cat >.git/info/attributes <<EOF
+/a export-ignore=1
+/bigfile export-ignore=
+/dir/ export-ignore=false
+# This would turn the one-byte symlink target into two bytes on a regular file.
+/symlink-to-a working-tree-encoding=UTF-16LE
+EOF
+
 dd if=/dev/zero of=bigfile bs=1024 count=156
 
 git add .

@@ -8,6 +8,7 @@ use std::{
 use bstr::{BStr, ByteSlice};
 use gix_error::{ResultExt, bail, message};
 use gix_filter::{
+    attributes::StateRef,
     driver::apply::{Delay, MaybeDelayed},
     pipeline::convert::{ToGitOutcome, ToWorktreeOutcome, to_worktree},
 };
@@ -69,7 +70,8 @@ pub enum Data {
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Debug)]
 pub struct Outcome {
     /// If available, an index into the `drivers` field to access more diff-related information of the driver for items
-    /// at the given path, as previously determined by git-attributes.
+    /// at the given path. Unspecified or unknown drivers and symlinks use the configured `default` driver
+    /// if present. Bare `diff` and `-diff` force text and binary respectively without selecting a named driver.
     ///
     /// Note that drivers are queried even if there is no object available.
     pub driver_index: Option<usize>,
@@ -80,13 +82,11 @@ pub struct Outcome {
 /// Options for use in a [`Pipeline`].
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug, Hash, Ord, PartialOrd)]
 pub struct Options {
-    /// The amount of bytes that an object has to reach before being treated as binary.
-    /// These objects will not be queried, nor will their data be processed in any way.
-    /// If `0`, no file is ever considered binary due to their size.
+    /// Treat files larger than this many bytes as binary during automatic detection, without reading their contents.
+    /// A bare `diff`, a driver forcing text, or an active text conversion overrides this threshold.
+    /// If `0`, no file is considered binary due to its size.
     ///
-    /// Note that for files stored in `git`, what counts is their stored, decompressed size,
-    /// thus `git-lfs` files would typically not be considered binary unless one explicitly sets
-    /// them
+    /// For files stored in `git`, this uses the decompressed blob size, e.g. the size of a `git-lfs` pointer.
     pub large_file_threshold_bytes: u64,
     /// Capabilities of the file system which affect how we read worktree files.
     pub fs: gix_fs::Capabilities,
@@ -158,6 +158,17 @@ impl Pipeline {
     /// They are sorted by [`name`](Driver::name) to support binary searches.
     pub fn drivers(&self) -> &[super::Driver] {
         &self.drivers
+    }
+
+    fn driver_index(&self, diff: StateRef<'_>) -> Option<usize> {
+        let find = |name: &BStr| self.drivers.binary_search_by(|d| d.name.as_bstr().cmp(name)).ok();
+        match diff {
+            StateRef::Set | StateRef::Unset => None,
+            StateRef::Unspecified => find("default".into()),
+            StateRef::Value(name) => {
+                find(name.as_bstr()).or_else(|| find("default".into()).filter(|_| !is_builtin_driver(name.as_bstr())))
+            }
+        }
     }
 }
 
@@ -245,22 +256,37 @@ impl Pipeline {
 
         let id = id.filter(|id| !id.is_null());
         out.clear();
-        attributes(rela_path, &mut self.attrs);
-        let attr = self.attrs.iter_selected().next().expect("pre-initialized with 'diff'");
-        let driver_index = attr
-            .assignment
-            .state
-            .as_bstr()
-            .and_then(|name| self.drivers.binary_search_by(|d| d.name.as_bstr().cmp(name)).ok());
-        let driver = driver_index.map(|idx| &self.drivers[idx]);
-        let mut is_binary = if let Some(driver) = driver {
-            driver
-                .is_binary
-                .map(|is_binary| is_binary && (for_renames || driver.binary_to_text_command.is_none()))
-        } else if for_renames && attr.assignment.state.is_set() {
-            Some(false)
+        let diff = if is_symlink {
+            StateRef::Unspecified
         } else {
-            attr.assignment.state.is_unset().then_some(true)
+            attributes(rela_path, &mut self.attrs);
+            self.attrs
+                .iter_selected()
+                .next()
+                .expect("pre-initialized with 'diff'")
+                .assignment
+                .state
+        };
+        let driver_index = self.driver_index(diff);
+        let driver = driver_index.map(|idx| &self.drivers[idx]);
+        let use_textconv = convert.to_worktree() && driver.is_some_and(|d| d.binary_to_text_command.is_some());
+        let is_binary = match diff.as_bool() {
+            Some(is_text) => Some(!is_text),
+            None if use_textconv => Some(false),
+            None => driver.and_then(|d| d.is_binary),
+        };
+        let classify = |buf: &mut Vec<u8>| {
+            if is_binary.unwrap_or_else(|| is_binary_buf(buf)) {
+                let size = buf.len() as u64;
+                if !for_renames {
+                    buf.clear();
+                }
+                Data::Binary { size }
+            } else {
+                Data::Buffer {
+                    is_derived: use_textconv,
+                }
+            }
         };
         match self.roots.by_kind(kind) {
             Some(root) => {
@@ -279,7 +305,11 @@ impl Pipeline {
                     target
                         .map(|target| -> Result<_> {
                             out.extend_from_slice(gix_path::into_bstr(target)?.as_ref());
-                            Ok(Data::Buffer { is_derived: false })
+                            // Give textconv the link target, never the path it would follow.
+                            if use_textconv {
+                                self.convert_buffer(driver_index, rela_path, attributes, out)?;
+                            }
+                            Ok(classify(out))
                         })
                         .transpose()?
                 } else {
@@ -300,21 +330,20 @@ impl Pipeline {
                         }
                         _ => {
                             match driver
-                                .filter(|_| convert.to_worktree())
+                                .filter(|_| use_textconv)
                                 .map(|d| d.prepare_binary_to_text_cmd(&self.path))
                                 .transpose()?
                                 .flatten()
                             {
                                 Some(cmd) => {
                                     // Avoid letting the driver program fail if it doesn't exist.
-                                    if self.options.large_file_threshold_bytes == 0
-                                        && none_if_missing(std::fs::symlink_metadata(&self.path))
-                                            .or_raise(|| {
-                                                message!(
-                                                    "Entry at {rela_path:?} could not be opened for reading or read from"
-                                                )
-                                            })?
-                                            .is_none()
+                                    if none_if_missing(std::fs::symlink_metadata(&self.path))
+                                        .or_raise(|| {
+                                            message!(
+                                                "Entry at {rela_path:?} could not be opened for reading or read from"
+                                            )
+                                        })?
+                                        .is_none()
                                     {
                                         None
                                     } else {
@@ -377,15 +406,7 @@ impl Pipeline {
                                                 })?;
                                             }
 
-                                            Some(if is_binary.unwrap_or_else(|| is_binary_buf(out)) {
-                                                let size = out.len() as u64;
-                                                if !for_renames {
-                                                    out.clear();
-                                                }
-                                                Data::Binary { size }
-                                            } else {
-                                                Data::Buffer { is_derived: false }
-                                            })
+                                            Some(classify(out))
                                         }
                                         None => None,
                                     }
@@ -403,14 +424,9 @@ impl Pipeline {
                         .or_raise(|| message!("Could not find object {id}"))?
                         .ok_or_else(|| message!("An object with id {id} could not be found").not_found())
                         .or_error()?;
-                    if !for_renames
-                        && is_binary.is_none()
-                        && self.options.large_file_threshold_bytes > 0
-                        && header.size > self.options.large_file_threshold_bytes
-                    {
-                        is_binary = Some(true);
-                    }
-                    let data = if !for_renames && is_binary == Some(true) {
+                    let too_large = self.options.large_file_threshold_bytes > 0
+                        && header.size > self.options.large_file_threshold_bytes;
+                    let data = if !for_renames && is_binary.unwrap_or(too_large) {
                         Data::Binary { size: header.size }
                     } else {
                         objects
@@ -418,113 +434,10 @@ impl Pipeline {
                             .or_raise(|| message!("Could not find object {id}"))?
                             .ok_or_else(|| message!("An object with id {id} could not be found").not_found())
                             .or_error()?;
-                        let mut is_derived = false;
-                        if matches!(mode, EntryKind::Blob | EntryKind::BlobExecutable)
-                            && convert == Mode::ToWorktreeAndBinaryToText
-                            || (convert == Mode::ToGitUnlessBinaryToTextIsPresent
-                                && driver.is_some_and(|d| d.binary_to_text_command.is_some()))
-                        {
-                            // Prepare before starting a streaming filter whose output must be consumed.
-                            let cmd_and_file = driver
-                                .and_then(|d| {
-                                    d.binary_to_text_command.is_some().then(|| {
-                                        gix_tempfile::new(
-                                            std::env::temp_dir(),
-                                            gix_tempfile::ContainingDirectory::Exists,
-                                            gix_tempfile::AutoRemove::Tempfile,
-                                        )
-                                        .and_then(|mut tmp_file| {
-                                            self.path.clear();
-                                            tmp_file.with_mut(|tmp| self.path.push(tmp.path()))?;
-                                            Ok(tmp_file)
-                                        })
-                                        .and_then(|tmp_file| {
-                                            Ok((
-                                                d.prepare_binary_to_text_cmd(&self.path)
-                                                    .map_err(|err| {
-                                                        std::io::Error::new(std::io::ErrorKind::InvalidInput, err)
-                                                    })?
-                                                    .expect("always get cmd if command is set"),
-                                                tmp_file,
-                                            ))
-                                        })
-                                    })
-                                })
-                                .transpose()
-                                .or_raise(|| {
-                                    message!(
-                                        "Binary-to-text conversion for entry at {rela_path:?} could not be prepared"
-                                    )
-                                })?;
-                            let res = self
-                                .worktree_filter
-                                .convert_to_worktree(
-                                    out,
-                                    rela_path,
-                                    attributes,
-                                    to_worktree::Options {
-                                        can_delay: Delay::Forbid,
-                                        unknown_encoding: to_worktree::UnknownEncoding::Fail,
-                                    },
-                                )
-                                .or_raise(|| {
-                                    message!("Entry at {rela_path:?} could not be converted to worktree form")
-                                })?;
-                            match cmd_and_file {
-                                Some((cmd, mut tmp_file)) => {
-                                    match res {
-                                        ToWorktreeOutcome::Unchanged(buf) | ToWorktreeOutcome::Buffer(buf) => {
-                                            tmp_file.write_all(buf)
-                                        }
-                                        ToWorktreeOutcome::Process(MaybeDelayed::Immediate(mut stream)) => {
-                                            std::io::copy(&mut stream, &mut tmp_file).map(|_| ())
-                                        }
-                                        ToWorktreeOutcome::Process(MaybeDelayed::Delayed(_)) => {
-                                            unreachable!("we prohibit this")
-                                        }
-                                    }
-                                    .or_raise(|| {
-                                        message!(
-                                            "Entry at {rela_path:?} could not be copied from a filter process to a memory buffer"
-                                        )
-                                    })?;
-                                    out.clear();
-                                    run_cmd(rela_path, cmd, out)?;
-                                    is_derived = true;
-                                }
-                                None => match res {
-                                    ToWorktreeOutcome::Unchanged(_) => {}
-                                    ToWorktreeOutcome::Buffer(src) => {
-                                        out.clear();
-                                        out.try_reserve(src.len())
-                                            .or_raise(|| message("Memory allocation failed"))?;
-                                        out.extend_from_slice(src);
-                                    }
-                                    ToWorktreeOutcome::Process(MaybeDelayed::Immediate(mut stream)) => {
-                                        std::io::copy(&mut stream, out).or_raise(|| {
-                                            message!(
-                                                "Entry at {rela_path:?} could not be copied from a filter process to a memory buffer"
-                                            )
-                                        })?;
-                                    }
-                                    ToWorktreeOutcome::Process(MaybeDelayed::Delayed(_)) => {
-                                        unreachable!("we prohibit this")
-                                    }
-                                },
-                            }
+                        if (!is_symlink && convert == Mode::ToWorktreeAndBinaryToText) || use_textconv {
+                            self.convert_buffer(driver_index, rela_path, attributes, out)?;
                         }
-
-                        if (for_renames || driver.is_none_or(|d| d.binary_to_text_command.is_none()))
-                            && is_binary.unwrap_or_else(|| is_binary_buf(out))
-                        {
-                            let size = out.len() as u64;
-                            if !for_renames {
-                                out.clear();
-                            }
-                            Data::Binary { size }
-                        } else {
-                            Data::Buffer { is_derived }
-                        }
+                        classify(out)
                     };
                     Some(data)
                 } else {
@@ -534,6 +447,131 @@ impl Pipeline {
             }
         }
     }
+
+    /// Convert the blob or symlink target in `out` to worktree form using `attributes` for `rela_path`.
+    /// If `driver_index` selects a driver with a binary-to-text command, write the worktree data to a
+    /// temporary file and replace `out` with the command's output. This lets the command read the target
+    /// bytes of a symlink without following it.
+    fn convert_buffer(
+        &mut self,
+        driver_index: Option<usize>,
+        rela_path: &BStr,
+        attributes: &mut dyn FnMut(&BStr, &mut gix_filter::attributes::search::Outcome),
+        out: &mut Vec<u8>,
+    ) -> Result {
+        let driver = driver_index.map(|idx| &self.drivers[idx]);
+        // Prepare before starting a streaming filter whose output must be consumed.
+        let cmd_and_file = driver
+            .and_then(|d| {
+                d.binary_to_text_command.is_some().then(|| {
+                    gix_tempfile::new(
+                        std::env::temp_dir(),
+                        gix_tempfile::ContainingDirectory::Exists,
+                        gix_tempfile::AutoRemove::Tempfile,
+                    )
+                    .and_then(|mut tmp_file| {
+                        self.path.clear();
+                        tmp_file.with_mut(|tmp| self.path.push(tmp.path()))?;
+                        Ok(tmp_file)
+                    })
+                    .and_then(|tmp_file| {
+                        Ok((
+                            d.prepare_binary_to_text_cmd(&self.path)
+                                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?
+                                .expect("always get cmd if command is set"),
+                            tmp_file,
+                        ))
+                    })
+                })
+            })
+            .transpose()
+            .or_raise(|| message!("Binary-to-text conversion for entry at {rela_path:?} could not be prepared"))?;
+        let res = self
+            .worktree_filter
+            .convert_to_worktree(
+                out,
+                rela_path,
+                attributes,
+                to_worktree::Options {
+                    can_delay: Delay::Forbid,
+                    unknown_encoding: to_worktree::UnknownEncoding::Fail,
+                },
+            )
+            .or_raise(|| message!("Entry at {rela_path:?} could not be converted to worktree form"))?;
+        match cmd_and_file {
+            Some((cmd, mut tmp_file)) => {
+                match res {
+                    ToWorktreeOutcome::Unchanged(buf) | ToWorktreeOutcome::Buffer(buf) => tmp_file.write_all(buf),
+                    ToWorktreeOutcome::Process(MaybeDelayed::Immediate(mut stream)) => {
+                        std::io::copy(&mut stream, &mut tmp_file).map(|_| ())
+                    }
+                    ToWorktreeOutcome::Process(MaybeDelayed::Delayed(_)) => {
+                        unreachable!("we prohibit this")
+                    }
+                }
+                .or_raise(|| {
+                    message!("Entry at {rela_path:?} could not be copied from a filter process to a memory buffer")
+                })?;
+                out.clear();
+                run_cmd(rela_path, cmd, out)?;
+            }
+            None => match res {
+                ToWorktreeOutcome::Unchanged(_) => {}
+                ToWorktreeOutcome::Buffer(src) => {
+                    out.clear();
+                    out.try_reserve(src.len())
+                        .or_raise(|| message("Memory allocation failed"))?;
+                    out.extend_from_slice(src);
+                }
+                ToWorktreeOutcome::Process(MaybeDelayed::Immediate(mut stream)) => {
+                    std::io::copy(&mut stream, out).or_raise(|| {
+                        message!("Entry at {rela_path:?} could not be copied from a filter process to a memory buffer")
+                    })?;
+                }
+                ToWorktreeOutcome::Process(MaybeDelayed::Delayed(_)) => {
+                    unreachable!("we prohibit this")
+                }
+            },
+        }
+        Ok(())
+    }
+}
+
+/// Return whether `name` identifies a built-in language driver in Git's `userdiff.c`.
+/// We recognize these names so unconfigured drivers use automatic binary detection instead of
+/// inheriting `default` settings. We don't yet implement their hunk-header or word-diff patterns.
+fn is_builtin_driver(name: &BStr) -> bool {
+    const BUILTINS: &[&[u8]] = &[
+        b"ada",
+        b"bash",
+        b"bibtex",
+        b"cpp",
+        b"csharp",
+        b"css",
+        b"dts",
+        b"elixir",
+        b"fortran",
+        b"fountain",
+        b"golang",
+        b"html",
+        b"ini",
+        b"java",
+        b"kotlin",
+        b"markdown",
+        b"matlab",
+        b"objc",
+        b"pascal",
+        b"perl",
+        b"php",
+        b"python",
+        b"r",
+        b"ruby",
+        b"rust",
+        b"scheme",
+        b"swift",
+        b"tex",
+    ];
+    BUILTINS.contains(&name.as_bytes())
 }
 
 fn is_binary_buf(buf: &[u8]) -> bool {
@@ -608,6 +646,7 @@ mod tests {
             b"a diff=converted
 b diff=text
 c diff
+d diff=unknown
 unset -diff
 ",
             "<memory>".into(),
@@ -644,6 +683,7 @@ unset -diff
             ("a", true, true),
             ("b", false, false),
             ("c", false, false),
+            ("d", true, false),
             ("unset", true, true),
             ("e-no-attr", true, false),
         ] {

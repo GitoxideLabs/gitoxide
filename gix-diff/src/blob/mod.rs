@@ -81,7 +81,8 @@ pub struct Driver {
     /// The external filter program to call like `<binary_to_text_command> /path/to/blob` which outputs a textual version of the provided
     /// binary file.
     /// Note that it's invoked with a shell if arguments are given.
-    /// Further, if present, it will always be executed, whether `is_binary` is set or not.
+    /// In modes that allow text conversion, it takes precedence over `is_binary`.
+    /// [`pipeline::Mode::ToGit`] and rename scoring use `is_binary` without running the command.
     pub binary_to_text_command: Option<BString>,
     /// `Some(true)` if this driver deals with binary files, which means that a `binary_to_text_command` should be used to convert binary
     /// into a textual representation.
