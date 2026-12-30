@@ -16,7 +16,7 @@ impl Repository {
         let base = self.pattern_file_base();
         Ok(self
             .config
-            .attribute_global_paths(self.options.permissions.attributes, Some(&base), &mut |_| {})?
+            .attribute_global_paths(self.options.permissions.attributes, &base, &mut |_| {})?
             .into_iter()
             .flatten()
             .collect())

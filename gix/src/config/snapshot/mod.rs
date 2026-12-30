@@ -1,5 +1,6 @@
 mod _impls;
 mod access;
+mod path;
 
 ///
 #[cfg(feature = "credentials")]

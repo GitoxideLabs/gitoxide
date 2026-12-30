@@ -1524,6 +1524,10 @@ pub mod commit {
     #[derive(Debug, clap::Subcommand)]
     pub enum Subcommands {
         /// Verify the signature of a commit.
+        ///
+        /// Unlike Git, `gix` always resolves relative SSH allowed-signers and revocation file paths from the
+        /// worktree root, or from the Git directory for bare repositories, even when invoked from elsewhere.
+        /// A hook can override the revocation file with `gix -c gpg.ssh.revocationFile=/path/to/revoked commit verify`.
         Verify {
             /// A specification of the revision to verify, or the current `HEAD` if unset.
             rev_spec: Option<String>,

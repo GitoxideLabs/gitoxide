@@ -21,6 +21,9 @@ fn empty_when_no_mailmap_present() -> gix_testtools::TestResult {
 #[test]
 #[cfg(any(unix, windows))]
 fn worktree_symlinks_are_rejected_but_configured_mailmaps_may_follow_them() -> gix_testtools::TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
     let dir = gix_testtools::scripted_fixture_read_only("make_symlinked_mailmap_repo.sh")?;
     if !gix_testtools::fixture_has_symlinks(&dir)? {
         return Ok(());
@@ -31,7 +34,9 @@ fn worktree_symlinks_are_rejected_but_configured_mailmaps_may_follow_them() -> g
         mailmap.symlink_metadata()?.file_type().is_symlink(),
         "the worktree .mailmap must be a symlink, not a copied regular file"
     );
-    let mut repo = gix::open_opts(&worktree, crate::util::restricted())?;
+    let _cwd = gix_testtools::set_current_dir(&dir)?;
+    let mut repo = gix::open_opts("repo", crate::util::restricted())?;
+    let _moved_cwd = gix_testtools::set_current_dir("repo/.git")?;
 
     let mut snapshot = gix_mailmap::Snapshot::default();
     let err = repo
@@ -45,6 +50,20 @@ fn worktree_symlinks_are_rejected_but_configured_mailmaps_may_follow_them() -> g
     assert!(
         repo.open_mailmap().entries().is_empty(),
         "ignoring the error must not expose the symlink target either"
+    );
+
+    repo.config_snapshot_mut()
+        .set_raw_value("mailmap.file", ":(optional)external-mailmap")?;
+    assert!(
+        repo.open_mailmap().entries().is_empty(),
+        "the optional file exists only in the captured current directory, not in the worktree"
+    );
+    repo.config_snapshot_mut()
+        .set_raw_value("mailmap.file", ":(optional).mailmap")?;
+    assert_eq!(
+        repo.open_mailmap().entries().len(),
+        1,
+        "the optional file is checked and opened relative to the original worktree root"
     );
 
     repo.config_snapshot_mut()

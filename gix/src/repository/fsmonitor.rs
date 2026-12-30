@@ -119,13 +119,14 @@ impl Repository {
             .or_raise(|| message("resolving the filesystem monitor worktree"))?;
         let git_dir = self.current_dir().join(self.git_dir()).canonicalize().or_error()?;
         let endpoint = server::endpoint_for_canonical_paths(&git_dir, &worktree, || {
-            match self
+            if let Some(path) = self
                 .config_snapshot()
                 .trusted_path(crate::config::tree::FsMonitor::SOCKET_DIR)?
+                && let Some(path) = path.to_absolute_path()?
             {
-                Some(path) => Ok(self.current_dir().join(path)),
-                None => self.interpolate_path("~"),
+                return Ok(path.into_owned());
             }
+            self.interpolate_path("~")
         })?;
         let capabilities = self.config.fs_capabilities(None)?;
         Ok(server::Context {

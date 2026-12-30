@@ -14,7 +14,7 @@ use crate::{
 ///
 /// Note that single-value methods always return the last value found, which is the one set most recently in the
 /// hierarchy of configuration files, aka 'last one wins'.
-impl Snapshot<'_> {
+impl<'repo> Snapshot<'repo> {
     /// Return the boolean at `key`, or `None` if there is no such value or if the value can't be interpreted as
     /// boolean.
     ///
@@ -91,17 +91,29 @@ impl Snapshot<'_> {
         self.repo.config.resolved.strings_implicit_filter(key, filter)
     }
 
-    /// Return the trusted and fully interpolated path at `key`, or `None` if there is no such value
-    /// or if no value was found in a trusted file.
-    /// An error occurs if the path could not be interpolated to its final value.
+    /// Return the interpolated path at `key` from trusted configuration, or `None` if unset, untrusted,
+    /// or empty in lenient mode. Interpolation errors are reported here, but no file is probed.
     ///
-    /// ### Optional paths
-    ///
-    /// The path can be prefixed with `:(optional)` which means it won't be returned if the interpolated
-    /// path couldn't be accessed. Note also that this is different from Git, which ignores it only if
-    /// it doesn't exist.
-    pub fn trusted_path(&self, key: impl gix_config::AsKey) -> Result<Option<std::path::PathBuf>> {
-        self.repo.config.trusted_file_path(key)
+    /// Even a missing `:(optional)` path is returned. Resolve it with [`crate::config::TrustedPath::to_absolute_path()`]
+    /// or [`crate::config::TrustedPath::to_absolute_path_with_bases()`] to check it in the appropriate directory.
+    /// For direct access without either step, see [`crate::config::TrustedPath::as_path()`].
+    pub fn trusted_path(&self, key: impl gix_config::AsKey) -> Result<Option<crate::config::TrustedPath<'repo>>> {
+        let config = &self.repo.config;
+        let Some((value, is_optional)) = crate::config::cache::access::trusted_path(
+            &config.resolved,
+            key,
+            config.filter_config_section,
+            config.lenient_config,
+            config.environment,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(crate::config::TrustedPath {
+            value,
+            is_optional,
+            current_dir: self.repo.current_dir(),
+        }))
     }
 
     /// Return the trusted string at `key` for launching using [command::prepare()](gix_command::prepare()),

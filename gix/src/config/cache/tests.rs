@@ -163,13 +163,13 @@ fn optional_pattern_sources_keep_configured_missing_paths_and_default_selection(
     permissions.attributes.git = true;
     let cache = cache(dir.path(), permissions)?;
     assert_eq!(
-        cache.excludes_file(None, &mut |_| {})?,
+        cache.excludes_file(dir.path(), &mut |_| {})?,
         Some(xdg.join("git/ignore")),
         "unset ignore source uses XDG"
     );
     assert_eq!(
         cache
-            .attribute_global_paths(permissions.attributes, None, &mut |_| {})?
+            .attribute_global_paths(permissions.attributes, dir.path(), &mut |_| {})?
             .into_iter()
             .flatten()
             .collect::<Vec<_>>(),
@@ -178,20 +178,18 @@ fn optional_pattern_sources_keep_configured_missing_paths_and_default_selection(
     );
     {
         let _env = Env::new().set("XDG_CONFIG_HOME", "missing/xdg");
-        for current_dir in [None, Some(dir.path())] {
-            let expected = current_dir.unwrap_or(Path::new("")).join("missing/xdg/git/ignore");
-            let mut observed = Vec::new();
-            assert_eq!(
-                cache.excludes_file(current_dir, &mut |path| observed.push(path.to_owned()))?,
-                Some(expected.clone()),
-                "relative fallbacks use the supplied directory without requiring the path to exist"
-            );
-            assert_eq!(
-                observed,
-                [expected],
-                "observers receive the same resolved fallback as consumers"
-            );
-        }
+        let expected = dir.path().join("missing/xdg/git/ignore");
+        let mut observed = Vec::new();
+        assert_eq!(
+            cache.excludes_file(dir.path(), &mut |path| observed.push(path.to_owned()))?,
+            Some(expected.clone()),
+            "relative fallbacks use the supplied directory without requiring the path to exist"
+        );
+        assert_eq!(
+            observed,
+            [expected],
+            "observers receive the same resolved fallback as consumers"
+        );
     }
 
     std::fs::write(
@@ -200,17 +198,17 @@ fn optional_pattern_sources_keep_configured_missing_paths_and_default_selection(
     )?;
     let cache = self::cache(dir.path(), Permissions::isolated())?;
     assert_eq!(
-        cache.excludes_file(None, &mut |_| {})?,
-        Some("missing-ignore".into()),
+        cache.excludes_file(dir.path(), &mut |_| {})?,
+        Some(dir.path().join("missing-ignore")),
         "a configured missing ignore file suppresses the default"
     );
     assert_eq!(
         cache
-            .attribute_global_paths(permissions.attributes, None, &mut |_| {})?
+            .attribute_global_paths(permissions.attributes, dir.path(), &mut |_| {})?
             .into_iter()
             .flatten()
             .collect::<Vec<_>>(),
-        [std::path::PathBuf::from("missing-attributes")],
+        [dir.path().join("missing-attributes")],
         "configured attributes suppress the default without checking existence"
     );
     Ok(())
@@ -231,12 +229,12 @@ fn optional_pattern_sources_preserve_permission_semantics() -> TestResult {
     permissions.attributes.git = true;
     let cache = cache(dir.path(), permissions)?;
     assert!(
-        cache.excludes_file(None, &mut |_| {}).is_err(),
+        cache.excludes_file(dir.path(), &mut |_| {}).is_err(),
         "ignore lookup reports forbidden fallback access"
     );
     assert_eq!(
         cache
-            .attribute_global_paths(permissions.attributes, None, &mut |_| {})?
+            .attribute_global_paths(permissions.attributes, dir.path(), &mut |_| {})?
             .into_iter()
             .flatten()
             .count(),
@@ -252,7 +250,6 @@ fn optional_pattern_candidates_use_fallback_until_present() -> TestResult {
         return Ok(());
     }
     let dir = tempdir()?;
-    let _cwd = gix_testtools::set_current_dir(dir.path())?;
     let xdg = dir.path().join("xdg");
     let _env = Env::new().set("XDG_CONFIG_HOME", xdg.to_str().expect("UTF-8 temporary path"));
     std::fs::write(
@@ -265,20 +262,20 @@ fn optional_pattern_candidates_use_fallback_until_present() -> TestResult {
     let cache = cache(dir.path(), permissions)?;
     let mut ignores = Vec::new();
     assert_eq!(
-        cache.excludes_file(None, &mut |path| ignores.push(path.to_owned()))?,
+        cache.excludes_file(dir.path(), &mut |path| ignores.push(path.to_owned()))?,
         Some(xdg.join("git/ignore")),
         "the missing optional ignore file still selects the default"
     );
     assert_eq!(
         ignores,
-        ["missing-ignore".into(), xdg.join("git/ignore")],
+        [dir.path().join("missing-ignore"), xdg.join("git/ignore")],
         "both the missing optional candidate and selected fallback remain observable"
     );
 
     let mut attributes = Vec::new();
     assert_eq!(
         cache
-            .attribute_global_paths(permissions.attributes, None, &mut |path| attributes
+            .attribute_global_paths(permissions.attributes, dir.path(), &mut |path| attributes
                 .push(path.to_owned()))?
             .into_iter()
             .flatten()
@@ -288,24 +285,24 @@ fn optional_pattern_candidates_use_fallback_until_present() -> TestResult {
     );
     assert_eq!(
         attributes,
-        ["missing-attributes".into(), xdg.join("git/attributes")],
+        [dir.path().join("missing-attributes"), xdg.join("git/attributes")],
         "attribute assembly and monitoring share selection without losing the missing candidate"
     );
 
     std::fs::write(dir.path().join("missing-ignore"), "")?;
     std::fs::write(dir.path().join("missing-attributes"), "")?;
     assert_eq!(
-        cache.excludes_file(None, &mut |_| {})?,
-        Some("missing-ignore".into()),
+        cache.excludes_file(dir.path(), &mut |_| {})?,
+        Some(dir.path().join("missing-ignore")),
         "the same selection logic starts using an optional candidate once it exists"
     );
     assert_eq!(
         cache
-            .attribute_global_paths(permissions.attributes, None, &mut |_| {})?
+            .attribute_global_paths(permissions.attributes, dir.path(), &mut |_| {})?
             .into_iter()
             .flatten()
             .collect::<Vec<_>>(),
-        [std::path::PathBuf::from("missing-attributes")],
+        [dir.path().join("missing-attributes")],
         "an existing optional attribute file suppresses the default"
     );
     Ok(())

@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use crate::error::{ResultExt, message};
 use crate::{
     Error, Result,
@@ -40,24 +38,25 @@ pub(crate) fn verify(commit: &crate::Commit<'_>) -> Result<Option<Outcome>> {
             minimum_trust,
         },
         Format::Ssh => {
-            let allowed_signers = config
-                .trusted_path(gpg::Ssh::ALLOWED_SIGNERS_FILE)
-                .or_raise(|| message("Could not interpolate a configured signature-verification path"))?
+            let allowed_signers = super::ssh_path(&config, gpg::Ssh::ALLOWED_SIGNERS_FILE)
+                .or_raise(|| message("Could not resolve gpg.ssh.allowedSignersFile"))?
                 .ok_or_else(|| {
                     Error::from_error(message(
                         "gpg.ssh.allowedSignersFile must be configured for SSH signature verification",
                     ))
                 })?;
-            let revocation_file = config
-                .trusted_path(gpg::Ssh::REVOCATION_FILE)
-                .or_raise(|| message("Could not interpolate a configured signature-verification path"))?
-                .filter(|path| path.exists());
+            let revocation_file = super::ssh_path(&config, gpg::Ssh::REVOCATION_FILE)
+                .or_raise(|| message("Could not resolve gpg.ssh.revocationFile"))?
+                // Git uses lstat here. Leave dangling links and other unusable lists for ssh-keygen to reject.
+                .filter(
+                    |path| !matches!(path.symlink_metadata(), Err(err) if err.kind() == std::io::ErrorKind::NotFound),
+                );
             gix_object::signature::verify::Options::Ssh {
                 program,
                 program_arguments: Vec::new(),
                 environment: Vec::new(),
-                allowed_signers: resolve_relative_to_repository(commit.repo, allowed_signers),
-                revocation_file: revocation_file.map(|path| resolve_relative_to_repository(commit.repo, path)),
+                allowed_signers,
+                revocation_file,
                 verify_time: commit.time()?,
                 minimum_trust,
             }
@@ -67,12 +66,4 @@ pub(crate) fn verify(commit: &crate::Commit<'_>) -> Result<Option<Outcome>> {
         .verify(&signature, options)
         .or_raise(|| message("Could not verify the commit signature"))?;
     Ok(Some(outcome))
-}
-
-fn resolve_relative_to_repository(repo: &crate::Repository, path: PathBuf) -> PathBuf {
-    if path.is_absolute() {
-        path
-    } else {
-        repo.workdir().unwrap_or_else(|| repo.git_dir()).join(path)
-    }
 }

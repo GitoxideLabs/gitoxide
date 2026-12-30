@@ -238,49 +238,54 @@ impl Cache {
         config_lock_timeout(&self.resolved, self.lenient_config, self.filter_config_section)
     }
 
-    /// Select the global excludes file, observing configured candidates before optional-file checks and any fallback.
-    /// Resolve both configured and fallback paths against `base_dir` (the worktree root, or the current directory in bare repositories), when given, before observation.
+    /// Resolve the trusted path at `key` against `base_dir` without canonicalizing it.
+    /// Call `observe` before checking existence so missing optional files can still be monitored.
     #[cfg(feature = "excludes")]
-    pub(crate) fn excludes_file(
+    fn pattern_file(
         &self,
-        base_dir: Option<&std::path::Path>,
+        key: impl gix_config::AsKey,
+        base_dir: &std::path::Path,
         observe: &mut dyn FnMut(&std::path::Path),
     ) -> Result<Option<PathBuf>> {
-        match trusted_file_path_with_observer(
+        let Some((path, is_optional)) = trusted_path(
             &self.resolved,
-            Core::EXCLUDES_FILE,
+            key,
             self.filter_config_section,
             self.lenient_config,
             self.environment,
-            base_dir,
-            observe,
-        )
-        .or_raise(|| gix_error::message("The value for `core.excludesFile` could not be read from configuration"))?
+        )?
+        else {
+            return Ok(None);
+        };
+        let path = base_dir.join(path);
+        observe(&path);
+        Ok((!is_optional || path.exists()).then_some(path))
+    }
+
+    /// Select the global excludes file, calling `observe` for configured candidates before optional-file checks
+    /// and for any selected fallback. Resolve both against `base_dir` before observation.
+    #[cfg(feature = "excludes")]
+    pub(crate) fn excludes_file(
+        &self,
+        base_dir: &std::path::Path,
+        observe: &mut dyn FnMut(&std::path::Path),
+    ) -> Result<Option<PathBuf>> {
+        match self
+            .pattern_file(Core::EXCLUDES_FILE, base_dir, observe)
+            .or_raise(|| gix_error::message("The value for `core.excludesFile` could not be read from configuration"))?
         {
             Some(path) => Ok(Some(path)),
             None => {
-                let fallback = self.xdg_config_path("ignore").or_error()?.map(|path| match base_dir {
-                    Some(base) => base.join(path),
-                    None => path,
-                });
+                let fallback = self
+                    .xdg_config_path("ignore")
+                    .or_error()?
+                    .map(|path| base_dir.join(path));
                 if let Some(path) = &fallback {
                     observe(path);
                 }
                 Ok(fallback)
             }
         }
-    }
-
-    /// A helper to obtain a file from trusted configuration at `section_name`, `subsection_name`, and `key`, which is interpolated
-    /// if present.
-    pub(crate) fn trusted_file_path(&self, key: impl gix_config::AsKey) -> Result<Option<PathBuf>> {
-        trusted_file_path(
-            &self.resolved,
-            key,
-            self.filter_config_section,
-            self.lenient_config,
-            self.environment,
-        )
     }
 
     pub(crate) fn apply_leniency<T, E>(
@@ -464,7 +469,7 @@ impl Cache {
         source: gix_worktree::stack::state::ignore::Source,
         buf: &mut Vec<u8>,
     ) -> Result<gix_worktree::stack::state::Ignore> {
-        let excludes_file = self.excludes_file(Some(base_dir), &mut |_| {})?;
+        let excludes_file = self.excludes_file(base_dir, &mut |_| {})?;
         let parse_ignore = self.ignore_pattern_parser()?;
         Ok(gix_worktree::stack::state::Ignore::new(
             overrides.unwrap_or_default(),
@@ -487,7 +492,7 @@ impl Cache {
         attributes: crate::open::permissions::Attributes,
     ) -> Result<(gix_worktree::stack::state::Attributes, Vec<u8>)> {
         let attribute_files = self
-            .attribute_global_paths(attributes, Some(base_dir), &mut |_| {})?
+            .attribute_global_paths(attributes, base_dir, &mut |_| {})?
             .into_iter()
             .flatten();
         let info_attributes_path = common_dir.join("info").join("attributes");
@@ -503,36 +508,27 @@ impl Cache {
         Ok((state, buf))
     }
 
-    /// Select attribute files in precedence order, observing candidates before optional-file checks and any fallback.
-    /// Resolve relative paths against `base_dir`, when given, before observing or returning them.
+    /// Select attribute files permitted by `attributes` in precedence order. Call `observe` for configured
+    /// candidates before optional-file checks and for all selected paths, resolved against `base_dir`.
     #[cfg(feature = "attributes")]
     pub(crate) fn attribute_global_paths(
         &self,
         attributes: crate::open::permissions::Attributes,
-        base_dir: Option<&std::path::Path>,
+        base_dir: &std::path::Path,
         observe: &mut dyn FnMut(&std::path::Path),
     ) -> Result<[Option<PathBuf>; 3]> {
         use gix_attributes::Source;
-        let with_base = |path| match base_dir {
-            Some(base) => base.join(path),
-            None => path,
-        };
-        let configured_or_user_attributes = match trusted_file_path_with_observer(
-            &self.resolved,
-            Core::ATTRIBUTES_FILE,
-            self.filter_config_section,
-            self.lenient_config,
-            self.environment,
-            base_dir,
-            observe,
-        )
-        .or_raise(|| {
-            gix_error::message("Failed to interpolate the attribute file configured at `core.attributesFile`")
-        })? {
-            Some(attributes) => Some(attributes),
-            None if attributes.git => self.xdg_config_path("attributes").ok().flatten().map(with_base),
-            None => None,
-        };
+        let with_base = |path| base_dir.join(path);
+        let configured_or_user_attributes =
+            match self
+                .pattern_file(Core::ATTRIBUTES_FILE, base_dir, observe)
+                .or_raise(|| {
+                    gix_error::message("Failed to interpolate the attribute file configured at `core.attributesFile`")
+                })? {
+                Some(attributes) => Some(attributes),
+                None if attributes.git => self.xdg_config_path("attributes").ok().flatten().map(with_base),
+                None => None,
+            };
         let [installation, system] = [Source::GitInstallation, Source::System].map(|source| {
             let allowed = match source {
                 Source::GitInstallation => attributes.git_binary,
@@ -667,40 +663,17 @@ pub(crate) fn pack_compression(
     )
 }
 
-pub(crate) fn trusted_file_path(
-    config: &gix_config::File,
-    key: impl gix_config::AsKey,
-    filter: impl SectionFilter,
-    lenient_config: bool,
-    environment: crate::open::permissions::Environment,
-) -> Result<Option<PathBuf>> {
-    trusted_file_path_with_observer(config, key, filter, lenient_config, environment, None, &mut |_| {})
-}
-
 /// Read the path at `key` from `config`, considering only sections accepted by `filter`, and interpolate it.
 /// `environment` controls permission to use the home directory during interpolation; `lenient_config`
 /// allows empty values to be ignored.
-///
-/// If `current_dir` is `Some`, join the interpolated path to this absolute, repository-captured directory
-/// before checking an optional path's metadata. Absolute paths remain unchanged, and no canonicalization
-/// is performed. With `None`, relative paths remain relative and metadata checks use the process's CWD.
-///
-/// Call `observe` once with the interpolated path, joined to `current_dir` if provided, before checking
-/// optional-path metadata. This includes optional paths whose metadata cannot be read, allowing callers
-/// to track them even when this function returns `None`. Missing or filtered-out values, ignored empty
-/// values, and interpolation failures do not invoke `observe`.
-///
-/// Return `None` for missing or filtered-out values, ignored empty values, or optional paths whose metadata
-/// cannot be read. Return an error if interpolation fails.
-fn trusted_file_path_with_observer(
+/// Return the path and whether it was marked `:(optional)` without resolving it or checking existence.
+pub(crate) fn trusted_path(
     config: &gix_config::File,
     key: impl gix_config::AsKey,
     filter: impl SectionFilter,
     lenient_config: bool,
     environment: crate::open::permissions::Environment,
-    current_dir: Option<&std::path::Path>,
-    observe: &mut dyn FnMut(&std::path::Path),
-) -> Result<Option<PathBuf>> {
+) -> Result<Option<(PathBuf, bool)>> {
     let Some(path) = config.path_filter(key, filter) else {
         return Ok(None);
     };
@@ -717,20 +690,7 @@ fn trusted_file_path_with_observer(
     }
 
     let is_optional = path.is_optional;
-    let path = super::util::interpolate_path(path, environment)?;
-    let path = match current_dir {
-        Some(base) => base.join(path),
-        None => path,
-    };
-    observe(&path);
-    if is_optional {
-        // As opposed to Git, for a lack of the right error variant, we ignore everything that can't
-        // be stat'ed, instead of just checking if it doesn't exist via error code.
-        if path.metadata().is_err() {
-            return Ok(None);
-        }
-    }
-    Ok(Some(path))
+    Ok(Some((super::util::interpolate_path(path, environment)?, is_optional)))
 }
 
 pub(crate) fn home_dir(environment: crate::open::permissions::Environment) -> Option<PathBuf> {

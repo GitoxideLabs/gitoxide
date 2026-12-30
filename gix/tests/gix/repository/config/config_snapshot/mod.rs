@@ -95,10 +95,23 @@ mod interpolate_path {
         );
         repo.config_snapshot_mut()
             .set_value(&gix::config::tree::FsMonitor::SOCKET_DIR, "~/sockets")?;
+        let path = repo
+            .config_snapshot()
+            .trusted_path(gix::config::tree::FsMonitor::SOCKET_DIR)?
+            .expect("the socket directory is configured");
         assert_eq!(
-            repo.config_snapshot()
-                .trusted_path(gix::config::tree::FsMonitor::SOCKET_DIR)?,
-            Some(repo.interpolate_path("~/sockets")?),
+            path.as_path(),
+            home.path().join("sockets"),
+            "direct access includes home-directory expansion"
+        );
+        let resolved = path.to_absolute_path_with_bases(std::iter::empty::<&str>())?;
+        assert!(
+            matches!(resolved, Some(std::borrow::Cow::Borrowed(_))),
+            "an interpolated absolute path is borrowed and needs no base"
+        );
+        assert_eq!(
+            resolved.as_deref(),
+            Some(repo.interpolate_path("~/sockets")?.as_path()),
             "trusted configuration paths share the same interpolation context"
         );
         Ok(())
@@ -189,25 +202,61 @@ fn fsmonitor_daemon_options_respect_the_configuration_filter() -> TestResult {
 }
 
 mod trusted_path {
-    use crate::util::named_repo;
     use gix_testtools::TestResult;
 
     #[test]
-    fn optional_is_respected() -> TestResult {
-        let mut repo = named_repo("make_basic_repo.sh")?;
-        repo.config_snapshot_mut().set_raw_value("my.path", "does-not-exist")?;
-
-        let actual = repo.config_snapshot().trusted_path("my.path")?.expect("is set");
+    fn relative_paths_use_the_opening_directory_and_search_bases_in_order() -> TestResult {
+        if gix_testtools::run_in_isolated_process()? {
+            return Ok(());
+        }
+        let fixture = gix_testtools::scripted_fixture_read_only("make_basic_repo.sh")?;
+        let _cwd = gix_testtools::set_current_dir(&fixture)?;
+        let repo = gix::open_opts(
+            "unborn",
+            gix::open::Options::isolated().config_overrides(["my.path=HEAD", "my.optional=:(optional)HEAD"]),
+        )?;
+        let cwd = repo.current_dir();
+        let _moved = gix_testtools::set_current_dir(cwd.join("all-untracked"))?;
+        let config = repo.config_snapshot();
+        let bases = ["unborn", "bare.git", ".git"];
+        let path: gix::config::TrustedPath<'_> = config.trusted_path("my.path")?.expect("configured");
+        assert!(!path.is_optional(), "ordinary paths do not require an existing file");
         assert_eq!(
-            actual,
-            std::path::PathBuf::from("does-not-exist"),
-            "the path isn't evaluated by default, and may not exist"
+            path.to_absolute_path()?.as_deref(),
+            Some(cwd.join("HEAD").as_path()),
+            "the default base is the opening directory, not the worktree or the new CWD"
+        );
+        assert_eq!(
+            path.to_absolute_path_with_bases(bases)?.as_deref(),
+            Some(cwd.join("unborn/HEAD").as_path()),
+            "ordinary paths use the first base even when the file is missing"
+        );
+        assert!(
+            path.to_absolute_path_with_bases(std::iter::empty::<&str>()).is_err(),
+            "a relative path requires a base"
         );
 
-        repo.config_snapshot_mut()
-            .set_raw_value("my.path", ":(optional)does-not-exist")?;
-        let actual = repo.config_snapshot().trusted_path("my.path")?;
-        assert_eq!(actual, None, "non-existing paths aren't returned to the caller");
+        let optional = config
+            .trusted_path("my.optional")?
+            .expect("lookup defers existence checks");
+        assert!(optional.is_optional(), "the optional marker survives interpolation");
+        assert_eq!(
+            optional.as_path(),
+            std::path::Path::new("HEAD"),
+            "direct access preserves a missing relative path without the optional marker"
+        );
+        let borrowed: &std::path::Path = &optional;
+        assert_eq!(
+            borrowed,
+            optional.as_path(),
+            "dereferencing does not resolve or probe the path"
+        );
+        assert_eq!(optional.to_absolute_path()?, None, "HEAD is absent at the fixture root");
+        assert_eq!(
+            optional.to_absolute_path_with_bases(bases)?.as_deref(),
+            Some(cwd.join("bare.git/HEAD").as_path()),
+            "relative bases use the opening directory and the first existing HEAD wins"
+        );
         Ok(())
     }
 }

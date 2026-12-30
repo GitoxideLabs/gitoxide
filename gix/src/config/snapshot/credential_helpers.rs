@@ -162,14 +162,16 @@ pub(super) mod function {
         let allow_git_env = environment.git_prefix.is_allowed();
         let allow_ssh_env = environment.ssh_prefix.is_allowed();
         let prompt_options = gix_prompt::Options {
-            askpass: crate::config::cache::access::trusted_file_path(
+            // Keep bare names for PATH lookup and relative commands relative to the process directory.
+            askpass: crate::config::cache::access::trusted_path(
                 config,
                 Core::ASKPASS,
                 &mut filter,
                 true, // An empty core.askpass is allowed even with strict configuration.
                 environment,
             )
-            .or_raise(|| gix_error::message("core.askpass could not be read"))?,
+            .or_raise(|| gix_error::message("core.askpass could not be read"))?
+            .and_then(|(path, is_optional)| (!is_optional || path.exists()).then_some(path)),
             mode: Credentials::TERMINAL_PROMPT
                 .enrich_error(config.boolean(Credentials::TERMINAL_PROMPT))
                 .with_leniency(is_lenient_config)?

@@ -203,7 +203,19 @@ impl<'repo> Commit<'repo> {
     /// Returns `Ok(None)` if the commit has no signature. If it is signed, the returned
     /// [`Outcome`](crate::commit::verify::Outcome) describes the signature's format, cryptographic status, trust,
     /// signer identity, and verifier output. A successful call does not necessarily mean that the signature is valid;
-    /// use [`Outcome::is_valid()`](crate::commit::verify::Outcome::is_valid) to determine whether Git would accept it.
+    /// use [`Outcome::is_valid()`](crate::commit::verify::Outcome::is_valid) to determine whether verification succeeded.
+    ///
+    /// A missing `gpg.ssh.revocationFile` is ignored. A dangling symlink is passed to the verifier unless
+    /// the path is marked `:(optional)`, in which case the missing target makes the setting inapplicable.
+    ///
+    /// ### Deviation from Git
+    ///
+    /// To keep verification independent of the caller's working directory, `gix` always resolves relative
+    /// `gpg.ssh.allowedSignersFile` and `gpg.ssh.revocationFile` paths from the worktree root, or from the Git
+    /// directory if there is no worktree. In contrast, `git verify-commit` uses the invocation directory when
+    /// `GIT_DIR` selects a bare repository or when `GIT_DIR` and `GIT_WORK_TREE` select a checkout from outside it.
+    /// A revocation file found only in the invocation directory is then ignored by `gix`. Hooks can explicitly
+    /// select a different file by setting `gpg.ssh.revocationFile` to an absolute path.
     #[cfg(feature = "command")]
     pub fn verify_signature(&self) -> Result<Option<crate::commit::verify::Outcome>> {
         crate::commit::verify::verify(self)
