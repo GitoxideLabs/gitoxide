@@ -219,9 +219,14 @@ impl Submodule<'_> {
             platform,
             attributes,
         } = &mut *self.state.active_state_mut()?;
-        let is_active = platform.is_active(config, self.name.as_ref(), &mut |relative_path, _, is_dir, out| {
-            attributes.collect_attributes(relative_path, is_dir, &self.state.repo().objects, out)
-        })?;
+        let is_active = platform.is_active(
+            &self.state.modules,
+            config,
+            self.name(),
+            &mut |relative_path, _, is_dir, out| {
+                attributes.collect_attributes(relative_path, is_dir, &self.state.repo().objects, out)
+            },
+        )?;
         Ok(is_active)
     }
 

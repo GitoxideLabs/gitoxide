@@ -65,15 +65,15 @@ impl File {
         let mut platform = self.is_active_platform(config, defaults)?;
         let iter = self
             .names()
-            .map(move |name| (name, platform.is_active(config, name, attributes)));
+            .map(move |name| (name, platform.is_active(self, config, name, attributes)));
         Ok(iter)
     }
 
     /// Return a platform which allows to check if a submodule name is active or inactive.
-    /// Use `defaults` for parsing the pathspecs used to later match on names via `submodule.active` configuration retrieved from `config`.
+    /// Use `defaults` for parsing the pathspecs used to later match on submodule paths via `submodule.active` configuration retrieved from `config`.
     ///
-    /// All `submodule.active` pathspecs are considered to be top-level specs and match the name of submodules, which are active
-    /// on inclusive match.
+    /// All `submodule.active` pathspecs are considered to be top-level specs and match the path of submodules, not their name,
+    /// which are active on inclusive match.
     /// The full algorithm is described as [hierarchy of rules](https://git-scm.com/docs/gitsubmodules#_active_submodules).
     pub fn is_active_platform(
         &self,
