@@ -29,6 +29,18 @@ pub struct FileTransaction {
     pub(crate) sync_method: Option<gix_fs::FsyncMethod>,
 }
 
+/// An interpolated path from [`Snapshot::trusted_path()`], with its `:(optional)` marker preserved.
+///
+/// Unlike [`Path`], this value knows the repository's opening directory. Use [`Self::to_absolute_path()`]
+/// or [`Self::to_absolute_path_with_bases()`] to resolve relative paths and check optional files.
+/// To handle both steps yourself, use [`Self::as_path()`] and [`Self::is_optional()`].
+#[derive(Debug, Clone)]
+pub struct TrustedPath<'repo> {
+    current_dir: &'repo std::path::Path,
+    value: std::path::PathBuf,
+    is_optional: bool,
+}
+
 /// A platform to access configuration values as read from disk.
 ///
 /// Note that these values won't update even if the underlying file(s) change.

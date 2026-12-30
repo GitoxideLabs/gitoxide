@@ -1,5 +1,4 @@
 use gix_testtools::TestResult;
-use std::path::Path;
 
 use gix_sec::Permission;
 use gix_testtools::{Env, tempfile};
@@ -288,15 +287,18 @@ fn author_and_committer_and_fallback() -> TestResult {
 
         let relative_path_key = "a.relative-path";
         if trust == gix_sec::Trust::Full {
-            assert_eq!(
-                config.trusted_path(relative_path_key)?.expect("exists"),
-                Path::new("./something")
+            for (key, value) in [(relative_path_key, "./something"), ("a.absolute-path", "/etc/man.conf")] {
+                let path = config.trusted_path(key)?.expect("trusted path is configured");
+                assert_eq!(
+                    path.to_absolute_path()?.as_deref(),
+                    Some(repo.current_dir().join(value).as_path()),
+                    "{key} resolves against the opening directory, retaining the drive on Windows"
+                );
+            }
+            assert!(
+                config.trusted_path("a.bad-user-path").is_err(),
+                "interpolation errors are reported at lookup, before resolution"
             );
-            assert_eq!(
-                config.trusted_path("a.absolute-path")?.expect("exists"),
-                Path::new("/etc/man.conf")
-            );
-            assert!(config.trusted_path("a.bad-user-path").is_err());
         } else {
             assert!(
                 config.trusted_path(relative_path_key)?.is_none(),

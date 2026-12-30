@@ -178,11 +178,16 @@ mod signature {
 
     #[test]
     fn sign_write_and_verify_an_ssh_commit() -> TestResult {
+        if gix_testtools::run_in_isolated_process()? {
+            return Ok(());
+        }
         const REVOKED_KEYS: &str = "relative-ssh-revoked-keys";
-        let (fixture, ()) = gix_testtools::scripted_fixture_read_only_with_post("make_basic_repo.sh", 2, |state| {
+        const ALLOWED_SIGNERS: &str = "relative-ssh-allowed-signers";
+        let (fixture, ()) = gix_testtools::scripted_fixture_read_only_with_post("make_basic_repo.sh", 3, |state| {
             if let gix_testtools::FixtureState::Uninitialized(path) = state {
                 // OpenSSH accepts a plain list of public keys as a revocation file.
                 std::fs::copy(signature::fixture("ssh-private.pub"), path.join(REVOKED_KEYS))?;
+                std::fs::copy(signature::fixture("ssh-allowed-signers"), path.join(ALLOWED_SIGNERS))?;
             }
             Ok(())
         })?;
@@ -195,6 +200,7 @@ mod signature {
             gpg::Ssh::ALLOWED_SIGNERS_FILE
                 .validated_assignment_fmt(&signature::fixture("ssh-allowed-signers").display())?,
         ]);
+        let _cwd = gix_testtools::set_current_dir(fixture.join("unborn"))?;
         let mut repo = gix::open_opts(fixture, options)?.with_object_memory();
         let mut signing_options = repo.commit_signing_options()?;
         assert_eq!(signing_options.format, gix::commit::sign::Format::Ssh);
@@ -227,7 +233,13 @@ mod signature {
         let commit_id = signed.id;
         drop(signed);
 
-        for (path, expected_valid) in [("missing-ssh-revoked-keys", true), (REVOKED_KEYS, false)] {
+        let optional_revoked = format!(":(optional){REVOKED_KEYS}");
+        for (path, expected_valid) in [
+            ("missing-ssh-revoked-keys", true),
+            (REVOKED_KEYS, false),
+            (":(optional)missing-ssh-revoked-keys", true),
+            (&optional_revoked, false),
+        ] {
             let mut config = repo.config_snapshot_mut();
             config.append_config(
                 [gpg::Ssh::REVOCATION_FILE.validated_assignment_fmt(&path)?],
@@ -244,6 +256,16 @@ mod signature {
                 "verification honors the repository-relative revocation file {path:?} when present"
             );
         }
+
+        repo.config_snapshot_mut()
+            .set_value(&gpg::Ssh::ALLOWED_SIGNERS_FILE, format!(":(optional){ALLOWED_SIGNERS}"))?;
+        assert!(
+            repo.find_commit(commit_id)?
+                .verify_signature()?
+                .expect("signed commit")
+                .is_valid(),
+            "optional allowed signers are checked relative to the worktree, not the process directory"
+        );
 
         repo.config_snapshot_mut()
             .append_config(["gpg.minTrustLevel=ultimate"], gix_config::Source::Api)?;
@@ -364,6 +386,48 @@ mod signature {
     }
 
     #[test]
+    fn signing_programs_and_ssh_keys_use_distinct_bases() -> TestResult {
+        if gix_testtools::run_in_isolated_process()? {
+            return Ok(());
+        }
+        let mut permissions = gix::open::Permissions::isolated();
+        permissions.env.other = gix::sec::Permission::Allow;
+        let options = gix::open::Options::isolated()
+            .permissions(permissions)
+            .config_overrides([
+                "gpg.format=ssh",
+                "gpg.ssh.program=custom-ssh-keygen",
+                "user.signingKey=:(optional).git/HEAD",
+            ]);
+        let mut repo = crate::util::repo_opts("make_basic_repo.sh", options)?.to_thread_local();
+        let options = repo.commit_signing_options()?;
+        assert_eq!(options.program, "custom-ssh-keygen", "bare programs use PATH");
+        assert_eq!(
+            options.signing_key,
+            repo.current_dir().join(repo.git_dir()).join("HEAD"),
+            "relative SSH key files use the worktree root"
+        );
+        repo.config_snapshot_mut()
+            .set_value(&gpg::Ssh::PROGRAM, "./custom-ssh-keygen")?;
+        assert_eq!(
+            repo.commit_signing_options()?.program,
+            repo.current_dir().join("custom-ssh-keygen"),
+            "explicit program paths use the captured current directory"
+        );
+        // Only resolve the options, using HEAD as a stand-in for a program on the search path.
+        let git_dir = repo.current_dir().join(repo.git_dir());
+        let _env = gix_testtools::isolate_git_environment()?.set("PATH", git_dir.display().to_string());
+        repo.config_snapshot_mut()
+            .set_value(&gpg::Ssh::PROGRAM, ":(optional)HEAD")?;
+        assert_eq!(
+            repo.commit_signing_options()?.program,
+            git_dir.join("HEAD"),
+            "optional bare programs use the matching file on PATH"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn expands_verification_program_paths() -> TestResult {
         let home = gix::path::env::home_dir().expect("the test environment has a home directory");
         let mut permissions = gix::open::Permissions::isolated();
@@ -427,6 +491,7 @@ mod signature {
             "user.name=Gitoxide Signing Fixture",
             "user.email=signing@example.com",
             "gpg.format=ssh",
+            "user.signingKey=:(optional)missing-signing-key",
             "gpg.ssh.defaultKeyCommand=printf 'key::ssh-ed25519 fixture-key\\n'",
         ]);
         let repo = crate::util::repo_opts("make_basic_repo.sh", options)?.to_thread_local();

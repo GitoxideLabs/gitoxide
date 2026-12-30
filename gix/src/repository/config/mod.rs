@@ -29,7 +29,7 @@ impl crate::Repository {
         config::Snapshot { repo: self }
     }
 
-    /// Interpolate a Git configuration path supplied as a string, byte string, or [`config::Path`].
+    /// Interpolate `path` supplied as a string, byte string, or [`config::Path`].
     ///
     /// Expand `~` and `~/` using the home directory permitted by this repository's environment
     /// permissions, `~user` using the platform's user lookup, and `%(prefix)/` using
@@ -39,7 +39,7 @@ impl crate::Repository {
     /// Relative paths remain relative; no canonicalization or filesystem existence checks are
     /// performed. A `:(optional)` prefix is stripped, but does not suppress errors or missing paths.
     /// To read a trusted configuration value and honor optional paths, use
-    /// [`config_snapshot()`](Self::config_snapshot) and [`trusted_path()`](config::Snapshot::trusted_path).
+    /// [`config::Snapshot::trusted_path()`] and resolve the returned [`config::TrustedPath`].
     pub fn interpolate_path(&self, path: impl Into<config::Path>) -> Result<std::path::PathBuf> {
         config::cache::util::interpolate_path(path.into(), self.options.permissions.env)
     }
@@ -175,7 +175,10 @@ impl crate::Repository {
     /// The returned plumbing options may be adjusted before use, for example to disable GPG pinentry by adding
     /// `--pinentry-mode=error` to `program_arguments`.
     /// `gpg.format`, `user.signingKey`, signing programs, and the fallback committer identity are read only from sections
-    /// accepted by the configuration filter.
+    /// accepted by the configuration filter. Relative SSH key files use the worktree root, or the Git directory
+    /// for bare repositories. Explicit relative program paths use [`Self::current_dir()`], while bare program
+    /// names are looked up on `PATH`. For `:(optional)` bare names, the first matching file on `PATH`
+    /// is used if environment permissions allow reading it. Otherwise the program setting is ignored.
     #[cfg(feature = "command")]
     pub fn commit_signing_options(&self) -> Result<gix_object::signature::sign::Options> {
         crate::commit::sign::signing_options(self)

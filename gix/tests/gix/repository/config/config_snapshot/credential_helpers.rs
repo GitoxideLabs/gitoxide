@@ -540,6 +540,33 @@ fn empty_core_askpass_is_ignored() -> TestResult {
 }
 
 #[test]
+fn core_askpass_preserves_command_lookup() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let repo_path = remote::repo_path("empty-core-askpass");
+    let dir = gix_testtools::tempfile::tempdir()?;
+    let _cwd = gix_testtools::set_current_dir(dir.path())?;
+    for (command, expected) in [
+        ("askpass", Some("askpass")),
+        ("bin/askpass", Some("bin/askpass")),
+        (":(optional)bin/askpass", None),
+    ] {
+        let repo = gix::open_opts(
+            &repo_path,
+            gix::open::Options::isolated().config_overrides([format!("core.askpass={command}")]),
+        )?;
+        let (_, _, prompt) = repo.config_snapshot().credential_helpers("does-not-matter".into())?;
+        assert_eq!(
+            prompt.askpass.as_deref(),
+            expected.map(std::path::Path::new),
+            "{command} uses process command lookup, not a repository base"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn core_askpass_interpolation_errors_are_not_ignored() -> TestResult {
     let mut error_snapshots = Vec::new();
     for strict in [false, true] {

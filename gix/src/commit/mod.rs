@@ -11,6 +11,18 @@ pub mod sign;
 pub mod verify;
 
 #[cfg(feature = "command")]
+fn ssh_path(config: &crate::config::Snapshot<'_>, key: impl gix_config::AsKey) -> Result<Option<std::path::PathBuf>> {
+    let Some(path) = config.trusted_path(key)? else {
+        return Ok(None);
+    };
+    let repo = config.repo();
+    let base = repo.workdir().unwrap_or_else(|| repo.git_dir());
+    Ok(path
+        .to_absolute_path_with_bases([base])?
+        .map(std::borrow::Cow::into_owned))
+}
+
+#[cfg(feature = "command")]
 fn signature_program(
     config: &crate::config::Snapshot<'_>,
     format: gix_object::signature::Format,
@@ -18,16 +30,20 @@ fn signature_program(
     use crate::config::tree::{Gpg, Key, gpg};
     use gix_object::signature::Format;
 
-    let (program, default) = match format {
-        Format::OpenPgp => (
-            match config.trusted_path(gpg::OpenPgp::PROGRAM)? {
-                Some(program) => Some(program),
-                None => config.trusted_path(Gpg::PROGRAM)?,
-            },
-            &gpg::OpenPgp::PROGRAM,
-        ),
-        Format::X509 => (config.trusted_path(gpg::X509::PROGRAM)?, &gpg::X509::PROGRAM),
-        Format::Ssh => (config.trusted_path(gpg::Ssh::PROGRAM)?, &gpg::Ssh::PROGRAM),
+    let configured = |key| -> Result<_> {
+        match config.trusted_path(key)? {
+            Some(path) => path.into_program(config.repo().open_options().permissions.env.other),
+            None => Ok(None),
+        }
+    };
+    let default = match format {
+        Format::OpenPgp => &gpg::OpenPgp::PROGRAM,
+        Format::X509 => &gpg::X509::PROGRAM,
+        Format::Ssh => &gpg::Ssh::PROGRAM,
+    };
+    let program = match configured(default)? {
+        None if format == Format::OpenPgp => configured(&Gpg::PROGRAM)?,
+        program => program,
     };
     let program = match program {
         Some(program) => program,

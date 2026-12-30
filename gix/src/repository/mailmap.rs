@@ -1,4 +1,4 @@
-use crate::error::{ErrorExt, message};
+use crate::error::{ErrorExt, ResultExt, message};
 use crate::{Error, Id, Result, bstr::ByteSlice, config::tree::Mailmap};
 use gix_fs::FileOrSymlink;
 
@@ -20,7 +20,9 @@ impl crate::Repository {
     ///   symlinks are reported as errors without reading their targets
     /// - OR read `HEAD:.mailmap` if this repository is bare (i.e. has no working tree), if the `mailmap.blob` is not set.
     /// - read the mailmap as configured in `mailmap.blob`, if set.
-    /// - read the file as configured by `mailmap.file`, following symlinks, if set.
+    /// - read the file as configured by `mailmap.file`, following symlinks, if set. Relative paths
+    ///   use the worktree root or, in a bare repository, the Git directory. A relative root is
+    ///   anchored to [`Self::current_dir()`]. `:(optional)` does not add any fallback locations.
     ///
     /// Only the first error will be reported, and as many source mailmaps will be merged into `target` as possible.
     /// Parsing errors will be ignored.
@@ -43,7 +45,7 @@ impl crate::Repository {
                     })
                 });
             }
-            Some(root) => match gix_fs::open_read_only_no_follow(&root.join(".mailmap")) {
+            Some(root) => match gix_fs::open_read_only_no_follow(&self.current_dir().join(root).join(".mailmap")) {
                 Ok(FileOrSymlink::File(mut file)) => {
                     buf.clear();
                     std::io::copy(&mut file, &mut buf)
@@ -73,22 +75,7 @@ impl crate::Repository {
             target.merge(gix_mailmap::parse_ignore_errors(&blob.data));
         }
 
-        let configured_path = self
-            .config_snapshot()
-            .trusted_path(Mailmap::FILE)
-            .map_err(|e| err.get_or_insert(Error::from_error(e)))
-            .ok()
-            .flatten();
-
-        if let Some(mut file) = configured_path.and_then(|path| {
-            std::fs::File::open(path)
-                .map_err(|e| {
-                    err.get_or_insert(
-                        e.and_raise(message("The mailmap file declared in `mailmap.file` could not be read")),
-                    )
-                })
-                .ok()
-        }) {
+        if let Ok(Some(mut file)) = self.open_configured_mailmap().map_err(|e| err.get_or_insert(e)) {
             buf.clear();
             std::io::copy(&mut file, &mut buf)
                 .map_err(|e| {
@@ -101,5 +88,16 @@ impl crate::Repository {
         }
 
         err.map_or(Ok(()), Err)
+    }
+
+    fn open_configured_mailmap(&self) -> Result<Option<std::fs::File>> {
+        if let Some(path) = self.config_snapshot().trusted_path(Mailmap::FILE)?
+            && let Some(path) = path.to_absolute_path_with_bases([self.workdir().unwrap_or_else(|| self.git_dir())])?
+        {
+            return std::fs::File::open(path)
+                .map(Some)
+                .or_raise(|| message("The mailmap file declared in `mailmap.file` could not be read"));
+        }
+        Ok(None)
     }
 }
