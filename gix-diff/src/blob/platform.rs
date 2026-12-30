@@ -36,28 +36,26 @@ pub(crate) struct CacheValue {
     buffer: Vec<u8>,
 }
 
+impl CacheKey {
+    fn identity(&self) -> (CacheKeyKind, bool, Option<&gix_hash::ObjectId>, &BStr) {
+        (
+            self.kind,
+            self.mode == gix_object::tree::EntryKind::Link,
+            self.id.as_ref().filter(|_| self.kind == CacheKeyKind::Object),
+            self.location.as_ref(),
+        )
+    }
+}
+
 impl std::hash::Hash for CacheKey {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.kind.hash(state);
-        if self.kind == CacheKeyKind::Object {
-            self.id.hash(state);
-            (self.mode == gix_object::tree::EntryKind::Link).hash(state);
-        } else {
-            self.location.hash(state);
-        }
+        self.identity().hash(state);
     }
 }
 
 impl PartialEq for CacheKey {
     fn eq(&self, other: &Self) -> bool {
-        self.kind == other.kind
-            && if self.kind == CacheKeyKind::Object {
-                self.id == other.id
-                    && (self.mode == gix_object::tree::EntryKind::Link)
-                        == (other.mode == gix_object::tree::EntryKind::Link)
-            } else {
-                self.location == other.location
-            }
+        self.identity() == other.identity()
     }
 }
 
@@ -558,12 +556,10 @@ impl Platform {
     ///   A diff needs both `OldOrSource` *and* `NewOrDestination`.
     /// * `objects` provides access to the object database in case the resource can't be read from a worktree.
     ///
-    /// Object-backed resources are cached by non-null ID and whether they are links. Worktree resources
-    /// are cached by root and relative path. Missing object-backed resources get their own attribute lookup
-    /// but are not cached, keeping memory bounded when many paths are absent.
-    /// Null IDs never identify shared content. Clear the cache when changing roots, filters, or worktree content.
-    /// Reusing an object ID across paths currently assumes equivalent path-dependent conversions and drivers;
-    /// clear the cache between comparisons with different conversion contexts.
+    /// Converted resources are cached by `rela_path` and whether `mode` is a link, together with the
+    /// non-null object ID or the worktree root. Identical blobs at different paths can have different attributes.
+    /// Missing object-backed resources get their own attribute lookup but are not cached.
+    /// Clear the cache when changing roots, filters, or worktree content.
     ///
     /// ### Important
     ///
