@@ -174,11 +174,20 @@ pub fn create(_original: &Path, _link: &Path) -> io::Result<()> {
     ))
 }
 
-/// Remove a symlink.
+/// Remove the symlink at `path` without following its target.
 ///
-/// Note that on only on windows this is special.
-#[cfg(any(unix, target_os = "wasi"))]
+/// On Windows, the link itself determines whether to remove a file or directory link,
+/// even if its target is missing or has a different type.
+#[cfg(any(unix, windows, target_os = "wasi"))]
 pub fn remove(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+
+        if path.symlink_metadata()?.file_type().is_symlink_dir() {
+            return std::fs::remove_dir(path);
+        }
+    }
     std::fs::remove_file(path)
 }
 
@@ -189,21 +198,6 @@ pub fn remove(_path: &Path) -> io::Result<()> {
         io::ErrorKind::Unsupported,
         "symbolic links are not supported on this platform",
     ))
-}
-
-// TODO: use the `symlink` crate once it can delete directory symlinks
-/// Remove a symlink.
-#[cfg(windows)]
-pub fn remove(path: &Path) -> io::Result<()> {
-    if let Ok(meta) = std::fs::metadata(path) {
-        if meta.is_file() {
-            std::fs::remove_file(path) // this removes the link itself
-        } else {
-            std::fs::remove_dir(path) // however, this sees the destination directory, which isn't the right thing actually
-        }
-    } else {
-        std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path))
-    }
 }
 
 /// Create a new symlink at `link` which points to `original`.

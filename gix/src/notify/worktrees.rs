@@ -222,10 +222,7 @@ impl RepositoryMonitor {
                 Ok(false) => {
                     if let Some(other) = self.other_worktrees.remove(&git_dir) {
                         statistics.removed += other.worktree.registered.len();
-                        #[cfg(target_os = "macos")]
-                        {
-                            statistics.removed += other.external_ignores.registered_len();
-                        }
+                        statistics.removed += other.external_files.registered_len();
                         self.retired_worktrees
                             .extend(other.layout.worktree_change(WorktreeChange::Removed));
                     }
@@ -261,10 +258,7 @@ impl RepositoryMonitor {
         for git_dir in excluded {
             if let Some(other) = self.other_worktrees.remove(&git_dir) {
                 statistics.removed += other.worktree.registered.len();
-                #[cfg(target_os = "macos")]
-                {
-                    statistics.removed += other.external_ignores.registered_len();
-                }
+                statistics.removed += other.external_files.registered_len();
                 self.retired_worktrees
                     .extend(other.layout.worktree_change(WorktreeChange::Removed));
             }

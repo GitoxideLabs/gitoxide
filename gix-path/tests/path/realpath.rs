@@ -287,6 +287,20 @@ fn drive_relative_paths_use_windows_drive_directories_when_needed() -> gix_testt
 }
 
 #[test]
+fn parent_components_stop_at_the_filesystem_root() -> gix_testtools::TestResult {
+    let root = Path::new(if cfg!(windows) { r"C:\" } else { "/" });
+    for resolve in [realpath_opts, realpath_strict] {
+        assert_eq!(
+            resolve(Path::new("../.."), root, 0)?,
+            root,
+            "like Git, the component walker leaves the root unchanged"
+        );
+    }
+    assert_validation(realpath_opts(Path::new("../.."), Path::new("relative"), 0));
+    Ok(())
+}
+
+#[test]
 fn parent_components_and_symlinks_follow_platform_order() -> gix_testtools::TestResult {
     let tmp = canonicalized_tempdir()?;
     let target = tmp.path().join("target/nested");

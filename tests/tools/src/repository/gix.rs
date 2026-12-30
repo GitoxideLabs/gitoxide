@@ -11,7 +11,7 @@ use super::{Commit, Head, IndexEntry, Reference, ReferenceTarget, State};
 use crate::Result;
 
 pub(super) fn snapshot(path: &Path) -> Result<State> {
-    let (discovered, _trust) = gix_discover::upwards(path)?;
+    let discovered = gix_discover::upwards(path)?;
     let (git_dir, discovered_work_dir) = discovered.into_repository_and_work_tree_directories();
     let git_dir = gix_path::realpath(git_dir)?;
     let common_dir = gix_discover::path::from_plain_file_relative_to_file(&git_dir.join("commondir"))

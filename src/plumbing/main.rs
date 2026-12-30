@@ -7,11 +7,11 @@ use clap::{CommandFactory, Parser};
 use gitoxide_core as core;
 use gitoxide_core::{pack::verify, repository::PathsOrPatterns};
 #[cfg(feature = "gitoxide-core-tools-corpus")]
-use gix::error::OptionExt;
+use gix::error::{OptionExt, message};
 use gix::{
     Result,
     bstr::{BString, io::BufReadExt},
-    error::{ResultExt, bail, message},
+    error::bail,
 };
 
 use crate::{
@@ -87,16 +87,14 @@ pub fn main() -> Result<()> {
                     .discover_with_environment_overrides(&repository),
                 None => gix::ThreadSafeRepository::discover_with_environment_overrides_opts(
                     &repository,
-                    Default::default(),
+                    gix::discover::upwards::Options {
+                        match_ceiling_dir_or_error: false,
+                        ..Default::default()
+                    },
                     |options, _| configure_open_options(options),
                 )
                 .map(Into::into),
             }?;
-            if !config_overrides.values.is_empty() {
-                repo.config_snapshot_mut()
-                    .append_config(config_overrides.values.iter(), gix::config::Source::Cli)
-                    .or_raise(|| message("Unable to parse command-line configuration"))?;
-            }
             {
                 let mut config_mut = repo.config_snapshot_mut();
                 // Enable precious file parsing unless the user made a choice.
@@ -186,10 +184,8 @@ pub fn main() -> Result<()> {
             0,
         ),
         Subcommands::Env => prepare_and_run("env", verbose, None, move |_progress, out, _err| {
-            let repo_trust = repository(Mode::LenientWithGitInstallConfig)
-                .ok()
-                .map(|repo| repo.git_dir_trust());
-            core::env(repo_trust, out, format)
+            let repo = repository(Mode::LenientWithGitInstallConfig).ok();
+            core::env(repo.as_ref(), out, format)
         }),
         Subcommands::Editor { paths } => core::repository::editor(repository(Mode::Lenient)?, paths),
         Subcommands::Merge(merge::Platform { cmd }) => match cmd {

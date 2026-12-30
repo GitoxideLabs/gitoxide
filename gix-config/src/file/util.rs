@@ -32,6 +32,9 @@ impl File {
 
     /// Inserts `section` after the section that comes `before` it, and maintains correct ordering in all of our lookup structures.
     pub(crate) fn insert_section_after(&mut self, mut section: file::SectionData, before: SectionId) -> SectionId {
+        if self.section_order.last() == Some(&before) {
+            return self.push_section_internal(section);
+        }
         let before_order = self.section_order_position(before);
         let new_section_id = self.allocate_section_id();
         section.id = new_section_id;

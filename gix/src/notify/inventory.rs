@@ -91,20 +91,10 @@ fn watch_directory(layout: &Layout, watches: &mut BTreeMap<PathBuf, bool>, path:
 }
 
 pub(super) fn watch_parent(layout: &Layout, watches: &mut BTreeMap<PathBuf, bool>, path: &Path) {
-    if let Some(parent) = path.parent() {
-        if layout.contains(path) {
-            watch_directory(layout, watches, parent, false);
-        } else if !cfg!(target_os = "macos")
-            && layout
-                .dependencies
-                .iter()
-                .any(|dependency| dependency.path == path && dependency.kind == DependencyKind::Ignore)
-        {
-            // Global ignore files can be replaced atomically or created below missing parents.
-            if let Some(parent) = parent.ancestors().find(|parent| parent.is_dir()) {
-                watches.entry(parent.to_owned()).or_insert(false);
-            }
-        }
+    if layout.contains(path)
+        && let Some(parent) = path.parent()
+    {
+        watch_directory(layout, watches, parent, false);
     }
 }
 

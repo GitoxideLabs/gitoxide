@@ -22,6 +22,7 @@ impl Default for Options {
             lossy_config: false,
             lenient_config: true,
             bail_if_untrusted: false,
+            discovered_directly: false,
             open_path_as_is: false,
             api_config_overrides: Vec::new(),
             cli_config_overrides: Vec::new(),
@@ -55,6 +56,7 @@ impl Options {
             lossy_config: self.lossy_config,
             lenient_config: self.lenient_config,
             bail_if_untrusted: self.bail_if_untrusted,
+            discovered_directly: self.discovered_directly,
             api_config_overrides: self.api_config_overrides.clone(),
             cli_config_overrides: self.cli_config_overrides.clone(),
             git_installation_config_path: self.git_installation_config_path.clone(),
@@ -74,6 +76,7 @@ impl Options {
     pub fn clone_without_trust(&self) -> Self {
         Options {
             git_dir_trust: None,
+            discovered_directly: false,
             current_dir: None,
             reload_worktree: None,
             open_path_as_is: false,
@@ -145,7 +148,8 @@ impl Options {
 
     /// Set configuration values of the form `core.abbrev=5` or `remote.origin.url = foo` or `core.bool-implicit-true` for application
     /// as CLI overrides to the repository configuration, marked with [source CLI][gix_config::Source::Cli].
-    /// These are equivalent to CLI overrides passed with `-c` in `git`, for example.
+    /// These are equivalent to CLI overrides passed with `-c` in `git`, including directives when
+    /// [`Permissions::config`] allows following includes.
     pub fn cli_overrides(mut self, values: impl IntoIterator<Item = impl Into<BString>>) -> Self {
         self.cli_config_overrides = values.into_iter().map(Into::into).collect();
         self
@@ -204,7 +208,7 @@ impl Options {
     /// before resolving any gitfile, the resolved Git directory, its common directory (if separate), and the
     /// initially identified worktree (if it exists). It does not change the [upward search's trust policy][crate::discover_opts()].
     ///
-    /// Opening still considers `safe.directory` and the ownership of the final worktree. The final worktree
+    /// Opening still considers `safe.bareRepository`, `safe.directory` and final worktree ownership. The worktree
     /// can differ because `core.worktree` is read after the initial path is identified and can point to a
     /// different checkout.
     ///
@@ -220,7 +224,7 @@ impl Options {
     /// Enforce `trust` when [opening a repository][Self::open], including after [discovery][Self::discover].
     /// Pass `None` to use the trust determined from ownership or supplied by discovery.
     ///
-    /// An enforced level skips opening's repository and worktree ownership checks and `safe.directory` approval.
+    /// An enforced level skips ownership checks during opening as well as `safe.bareRepository` and `safe.directory` checks.
     /// It does not change the [upward search's trust policy][crate::discover_opts()].
     /// [Reloading][crate::Repository::reload()] retains it. Submodules and other worktrees determine their own trust.
     /// [`bail_if_untrusted(true)`][Self::bail_if_untrusted] rejects an enforced [`Reduced`][gix_sec::Trust::Reduced] level.
@@ -368,16 +372,6 @@ impl Options {
         self
     }
 
-    /// Related worktrees can share computed repository trust. A caller's override applies only to the original one.
-    pub(crate) fn clone_for_linked_worktree(&self) -> Self {
-        let mut options = self.clone_with_trust().without_repository_environment_overrides();
-        options.reload_worktree = None;
-        if matches!(options.git_dir_trust, Some(RepositoryTrust::Enforced(_))) {
-            options.git_dir_trust = None;
-        }
-        options
-    }
-
     pub(crate) fn from_trust_callback(
         trust: gix_sec::Trust,
         open_options_by_trust: impl FnOnce(Self, gix_sec::Trust) -> Self,
@@ -407,6 +401,7 @@ impl Options {
                 filter_config_section: None,
                 lossy_config: false,
                 bail_if_untrusted: false,
+                discovered_directly: false,
                 lenient_config: true,
                 open_path_as_is: false,
                 api_config_overrides: Vec::new(),
@@ -426,6 +421,7 @@ impl Options {
                 retain_inferred_worktree_when_bare: false,
                 filter_config_section: None,
                 bail_if_untrusted: false,
+                discovered_directly: false,
                 lenient_config: true,
                 open_path_as_is: false,
                 lossy_config: false,

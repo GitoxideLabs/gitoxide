@@ -28,7 +28,7 @@ const COMMIT_TO_BLAME: &str = "d4db00dfdd5874ad13a40eff4d820fb242b986f7";
 
 fn bench_blame(c: &mut Criterion) {
     let crate_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let (repository, _trust) = gix_discover::upwards(&crate_path).expect("did not find a repository");
+    let repository = gix_discover::upwards(&crate_path).expect("did not find a repository");
     let (git_dir, worktree_dir) = repository.into_repository_and_work_tree_directories();
 
     let common_dir = match gix_discover::path::from_plain_file(&git_dir.join("commondir"))

@@ -336,8 +336,8 @@ type ExcludeCache = (gix_worktree::Stack, Option<gix_worktree::index::File>);
 #[cfg(feature = "worktree-exclusions")]
 static EXCLUDE_LUT: LazyLock<Mutex<Option<ExcludeCache>>> = LazyLock::new(|| {
     let cache = (|| {
-        let (repo_path, _) = gix_discover::upwards(Path::new(".")).ok()?;
-        let (gix_dir, work_tree) = repo_path.into_repository_and_work_tree_directories();
+        let outcome = gix_discover::upwards(Path::new(".")).ok()?;
+        let (gix_dir, work_tree) = outcome.into_repository_and_work_tree_directories();
         let work_tree = work_tree?.canonicalize().ok()?;
 
         let mut buf = Vec::with_capacity(512);

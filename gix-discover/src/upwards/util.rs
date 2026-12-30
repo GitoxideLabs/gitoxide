@@ -1,49 +1,67 @@
 use std::path::{Path, PathBuf};
 
+use super::Probe;
 use crate::DOT_GIT_DIR;
 
-pub(crate) fn shorten_path_with_cwd(cursor: PathBuf, cwd: &Path) -> PathBuf {
-    fn comp_len(c: std::path::Component<'_>) -> usize {
-        use std::path::Component::*;
-        match c {
-            Prefix(p) => p.as_os_str().len(),
-            CurDir => 1,
-            ParentDir => 2,
-            Normal(p) => p.len(),
-            RootDir => 1,
+pub(super) fn candidate_path(
+    mut candidate: PathBuf,
+    directory: &Path,
+    height: usize,
+    probe: Probe,
+    base: &Path,
+    cwd: &Path,
+    link_len: Option<u64>,
+) -> PathBuf {
+    // Compare checkouts, since distinct checkouts can share the same `.git`.
+    let dot_git = candidate.ends_with(DOT_GIT_DIR);
+    if dot_git {
+        candidate.pop();
+    }
+    let steps = height + usize::from(dot_git && probe.is_direct());
+    if let Some(logical) = gix_path::normalize(base.join(directory).into(), base)
+        && let Some(spelling) = logical.ancestors().nth(steps)
+        && spelling != candidate
+        && same_directory(spelling, &candidate, link_len.filter(|_| steps == 0))
+        // The checkout alias and a symlinked `.git` share one filesystem traversal limit.
+        && (!dot_git || spelling.join(DOT_GIT_DIR).exists())
+    {
+        spelling.clone_into(&mut candidate);
+    }
+    if directory.is_relative() {
+        let relative = gix_path::relativize_with_prefix(&candidate, base);
+        // Lexical and physical parents can disagree above a symlinked working directory.
+        if base == cwd || !relative.starts_with("..") {
+            candidate = relative.into_owned();
         }
     }
-
-    debug_assert_eq!(cursor.file_name().and_then(std::ffi::OsStr::to_str), Some(DOT_GIT_DIR));
-    let parent = cursor.parent().expect(".git appended");
-    cwd.strip_prefix(parent)
-        .ok()
-        .and_then(|path_relative_to_cwd| {
-            let relative_path_components = path_relative_to_cwd.components().count();
-            let current_component_len = cursor.components().map(comp_len).sum::<usize>();
-            (relative_path_components * "..".len() < current_component_len).then(|| {
-                std::iter::repeat_n("..", relative_path_components)
-                    .chain(Some(DOT_GIT_DIR))
-                    .collect()
-            })
-        })
-        .unwrap_or(cursor)
+    if dot_git {
+        if candidate == Path::new(".") {
+            candidate.clear();
+        }
+        candidate.push(DOT_GIT_DIR);
+    }
+    candidate
 }
 
-/// Find the number of components parenting the `search_dir` before the first directory in `ceiling_dirs`.
-/// `search_dir` needs to be normalized, and we normalize every ceiling as well.
-pub(crate) fn find_ceiling_height(search_dir: &Path, ceiling_dirs: &[PathBuf], cwd: &Path) -> Option<usize> {
-    if ceiling_dirs.is_empty() {
-        return None;
+fn same_directory(spelling: &Path, checked: &Path, link_len: Option<u64>) -> bool {
+    // Length only predicts whether re-reading the link can confirm the exact absolute path after trust checks.
+    if link_len == Some(checked.as_os_str().len() as u64)
+        && spelling
+            .components()
+            .as_path()
+            .read_link()
+            .is_ok_and(|target| target.as_os_str() == checked.as_os_str())
+    {
+        return true;
     }
+    // Use the same case-preserving resolution as case-sensitive `gitdir:` includes.
+    gix_path::realpath_strict(spelling, Path::new(""), gix_path::realpath::MAX_SYMLINKS)
+        .is_ok_and(|path| path == checked)
+}
 
-    let search_realpath;
-    let search_dir = if search_dir.is_absolute() {
-        search_dir
-    } else {
-        search_realpath = gix_path::realpath_opts(search_dir, cwd, gix_path::realpath::MAX_SYMLINKS).ok()?;
-        search_realpath.as_path()
-    };
+/// Find the distance from the normalized `search_dir` to its nearest strict ancestor in `ceiling_dirs`.
+/// Resolve relative paths against `cwd`.
+pub(crate) fn find_ceiling_height(search_dir: &Path, ceiling_dirs: &[PathBuf], cwd: &Path) -> Option<usize> {
     ceiling_dirs
         .iter()
         .filter_map(|ceiling_dir| {
@@ -73,37 +91,4 @@ pub(crate) fn device_id(m: &std::fs::Metadata) -> u64 {
 pub(crate) fn device_id(m: &std::fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
     m.dev()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::shorten_path_with_cwd;
-    use std::path::{Path, PathBuf};
-
-    #[test]
-    fn shorten_repository_paths_relative_to_cwd_when_beneficial() {
-        for (case_name, cursor, cwd, expected) in [
-            ("worktree itself", "long-repository/.git", "long-repository", ".git"),
-            (
-                "nested worktree directory",
-                "long-repository/.git",
-                "long-repository/a/b",
-                "../../.git",
-            ),
-            ("unrelated directory", "a/repo/.git", "elsewhere", "a/repo/.git"),
-            (
-                "component prefix is not an ancestor",
-                "a/repo/.git",
-                "a/repository/nested",
-                "a/repo/.git",
-            ),
-            ("relative path is not shorter", "a/.git", "a/b/c/d", "a/.git"),
-        ] {
-            assert_eq!(
-                shorten_path_with_cwd(PathBuf::from(cursor), Path::new(cwd)),
-                PathBuf::from(expected),
-                "{case_name}"
-            );
-        }
-    }
 }

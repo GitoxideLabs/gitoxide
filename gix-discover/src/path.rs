@@ -136,10 +136,13 @@ pub fn from_gitdir_file(path: &std::path::Path) -> Result<PathBuf> {
     Ok(gitdir)
 }
 
-/// Conditionally pop a trailing `.git` dir if present.
+/// Remove a trailing `.git` from `path`, returning `.` for `.git` alone.
 pub fn without_dot_git_dir(mut path: PathBuf) -> PathBuf {
-    if path.file_name().and_then(std::ffi::OsStr::to_str) == Some(DOT_GIT_DIR) {
+    if path.ends_with(DOT_GIT_DIR) {
         path.pop();
+        if path.as_os_str().is_empty() {
+            path.push(".");
+        }
     }
     path
 }

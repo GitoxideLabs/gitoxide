@@ -77,9 +77,9 @@ pub enum Trust {
     Full,
     /// Start with reduced trust and allow approval by `safe.directory`.
     Reduced,
-    /// Force full trust, skipping ownership and `safe.directory` checks when opening.
+    /// Force full trust, skipping ownership, `safe.bareRepository` and `safe.directory` checks when opening.
     ForceFull,
-    /// Force reduced trust, skipping ownership and `safe.directory` checks when opening.
+    /// Force reduced trust, skipping ownership, `safe.bareRepository` and `safe.directory` checks when opening.
     ForceReduced,
 }
 
@@ -186,7 +186,7 @@ pub enum Subcommands {
     Corpus(corpus::Platform),
     MergeBase(merge_base::Command),
     Merge(merge::Platform),
-    /// Print Git installation paths and the selected repository's trust level, when available.
+    /// Print Git installation paths and, when a repository is available, its paths and trust level.
     Env,
     /// Open paths in the editor selected by Git's precedence rules.
     Editor {

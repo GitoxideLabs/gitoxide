@@ -572,7 +572,7 @@ pub trait Validate {
 
 /// various implementations of the `Validate` trait.
 pub mod validate {
-    use crate::error::{ResultExt, validation};
+    use crate::error::{ErrorExt, ResultExt, validation};
 
     use crate::{
         Result,
@@ -587,6 +587,19 @@ pub mod validate {
     impl Validate for All {
         fn validate(&self, _value: &BStr) -> Result {
             Ok(())
+        }
+    }
+
+    /// Validate the discovery policy for bare repositories.
+    #[derive(Default, Clone, Copy)]
+    pub struct BareRepository;
+
+    impl Validate for BareRepository {
+        fn validate(&self, value: &BStr) -> Result {
+            match value.as_bytes() {
+                b"all" | b"explicit" => Ok(()),
+                _ => Err(validation("Expected 'all' or 'explicit'").raise()),
+            }
         }
     }
 

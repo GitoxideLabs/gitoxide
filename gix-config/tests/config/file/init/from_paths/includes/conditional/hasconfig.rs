@@ -40,9 +40,14 @@ fn cycle_breaker() -> TestResult {
 }
 
 #[test]
-fn no_cycle() -> TestResult {
+fn later_includes_supply_urls_to_root_and_nested_conditions() -> TestResult {
     let (config, root) = config_with_includes("no-cycle")?;
-    compare_baseline(&config, "user.name", root.join("expected"));
+    let expected = std::fs::read_to_string(root.join("expected"))?;
+    assert_eq!(
+        config.raw_values("user.name")?,
+        expected.lines().collect::<Vec<_>>(),
+        "later includes provide URLs while matched values retain their original positions"
+    );
     Ok(())
 }
 

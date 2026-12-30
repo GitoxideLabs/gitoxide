@@ -506,11 +506,9 @@ fn remove(workdir: &Path, entry: &Entry) -> Result<()> {
             )));
         }
         fs::remove_dir_all(&path)
+    } else if kind == Kind::Symlink {
+        gix_fs::symlink::remove(&path)
     } else {
-        #[cfg(windows)]
-        if std::os::windows::fs::FileTypeExt::is_symlink_dir(&actual) {
-            return fs::remove_dir(&path).or_raise(|| message!("Could not remove {path:?} during cleanup"));
-        }
         fs::remove_file(&path)
     };
     removed.or_raise(|| message!("Could not remove {path:?} during cleanup"))

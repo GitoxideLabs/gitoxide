@@ -81,7 +81,7 @@ impl Submodule<'_> {
 }
 
 fn is_dir_sep(byte: u8) -> bool {
-    byte == b'/' || cfg!(windows) && byte == b'\\'
+    std::path::is_separator(char::from(byte))
 }
 
 fn starts_with_dot_slash(url: &[u8]) -> bool {

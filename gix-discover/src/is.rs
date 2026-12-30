@@ -10,7 +10,7 @@ use crate::path::RepositoryKind;
 ///
 /// Please note that repositories without an index generally _look_ bare, even though they might also be uninitialized.
 pub fn bare(git_dir_candidate: &Path) -> bool {
-    !(git_dir_candidate.join("index").exists() || (git_dir_candidate.file_name() == Some(OsStr::new(DOT_GIT_DIR))))
+    !git_dir_candidate.ends_with(DOT_GIT_DIR) && !git_dir_candidate.join("index").exists()
 }
 
 /// Returns true if `git_dir` is located within a `.git/modules` directory, indicating it's a submodule clone.
@@ -38,20 +38,25 @@ pub fn git(git_dir: &Path) -> Result<crate::repository::Kind> {
     // precompose-unicode can't be known here, so we just default it to false, hoping it won't matter.
     let cwd = gix_fs::current_dir(false)
         .or_raise(|| message("Could not obtain current directory for resolving the \".\" repository path"))?;
-    git_with_metadata(git_dir, &git_dir_metadata, &cwd)
+    git_with_metadata(git_dir, &git_dir_metadata, &cwd, None)
 }
 
-pub(crate) fn git_with_cwd(git_dir: &Path, cwd: &Path) -> Result<crate::repository::Kind> {
+pub(crate) fn git_with_cwd(
+    git_dir: &Path,
+    cwd: &Path,
+    resolved_base: Option<&Path>,
+) -> Result<crate::repository::Kind> {
     let git_dir_metadata = git_dir
         .metadata()
         .or_raise(|| message!("Could not retrieve metadata of \"{}\"", git_dir.display()))?;
-    git_with_metadata(git_dir, &git_dir_metadata, cwd)
+    git_with_metadata(git_dir, &git_dir_metadata, cwd, resolved_base)
 }
 
 pub(crate) fn git_with_metadata(
     git_dir: &Path,
     git_dir_metadata: &std::fs::Metadata,
     cwd: &Path,
+    resolved_base: Option<&Path>,
 ) -> Result<crate::repository::Kind> {
     #[derive(Eq, PartialEq)]
     enum Kind {
@@ -63,7 +68,27 @@ pub(crate) fn git_with_metadata(
 
     let dot_git = if git_dir_metadata.is_file() {
         let private_git_dir = crate::path::from_gitdir_file(git_dir)?;
-        Cow::Owned(private_git_dir)
+        // Resolution can otherwise erase an inaccessible component followed by `..`.
+        private_git_dir
+            .metadata()
+            .or_raise(|| message!("Could not access gitfile target '{}'", private_git_dir.display()))?;
+        // The Unix component walker can skip a known physical prefix. Keep Windows' native whole-path lookup.
+        let (target, base) = if cfg!(unix)
+            && let Some(base) = resolved_base
+            && let Ok(suffix) = private_git_dir.strip_prefix(base)
+            && !suffix.as_os_str().is_empty()
+        {
+            (suffix, base)
+        } else {
+            (private_git_dir.as_path(), cwd)
+        };
+        // Like Git's `read_gitfile_gently()`, resolve symlinks before interpreting `..`.
+        let resolved = gix_path::realpath_opts(target, base, gix_path::realpath::MAX_SYMLINKS)?;
+        let original = gix_path::normalize(private_git_dir.into(), cwd);
+        Cow::Owned(match original {
+            Some(path) if cwd.join(&path) == resolved => path.into_owned(),
+            _ => resolved,
+        })
     } else {
         Cow::Borrowed(git_dir)
     };

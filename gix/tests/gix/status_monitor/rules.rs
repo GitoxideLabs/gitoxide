@@ -241,6 +241,55 @@ fn nested_indexed_attribute_fallback_changes_refresh_the_parent() -> TestResult 
     assert_matches_fresh_status(&monitor, root)
 }
 
+#[cfg(unix)]
+#[test]
+fn unreadable_worktree_attributes_make_index_changes_refresh_the_parent() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = fixture()?;
+    let root = fixture.path();
+    let path = "project/.gitattributes";
+    std::fs::create_dir(root.join("project"))?;
+    stable_file(root.join(path), "* text\n")?;
+    stable_file(root.join("project/tracked"), "line\r\n")?;
+    git(root, &["add", "project"])?;
+    // Skip comparing the unreadable file itself, but still use its rules for the sibling.
+    git(root, &["update-index", "--skip-worktree", path])?;
+    let file = root.join(path);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000))?;
+    match std::fs::File::open(&file) {
+        Ok(_) => return Ok(()), // Privileged users can read mode-000 files.
+        Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied),
+    }
+    // Change the mtime but not the size so status must compare the normalized contents.
+    std::fs::write(root.join("project/tracked"), "line\r\n")?;
+    let (_project, mut monitor) = super::monitor(root)?;
+    refresh(&mut monitor, root)?;
+    let tracked_is_dirty = |monitor: &WorktreeStatusHandle| {
+        cached_items(monitor)
+            .iter()
+            .any(|item| matches!(item, Item::IndexWorktree(_) if item.location() == "project/tracked"))
+    };
+    assert!(
+        !tracked_is_dirty(&monitor),
+        "the original indexed attributes normalize CRLF"
+    );
+
+    change_indexed_rule(root, path, "* -text\n")?;
+    invalidate_index(&mut monitor);
+    let update = refresh(&mut monitor, root)?;
+    assert!(
+        tracked_is_dirty(&monitor),
+        "the new indexed attributes leave CRLF unnormalized"
+    );
+    assert_eq!(
+        update.coverage().unstaged().cloned(),
+        scope("project"),
+        "unreadable worktree attributes fall back to the index despite valid metadata"
+    );
+    assert_matches_fresh_status(&monitor, root)
+}
+
 #[test]
 fn staging_an_existing_worktree_attribute_file_keeps_the_rule_policy() -> TestResult {
     let fixture = fixture()?;

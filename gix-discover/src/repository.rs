@@ -9,14 +9,46 @@ use gix_sec::Trust;
 /// possible gitfile. Its optional, previously determined ownership trust can only be lowered by the other paths.
 /// If its spelling exactly matches `git_dir` after joining with `current_dir`, ownership is checked only once.
 /// No normalization or filesystem alias checks are performed to establish equality.
-/// A missing `work_dir` is skipped, but missing `git_dir` or common directories are errors.
+/// A missing `work_dir` is skipped. Other ownership errors reduce trust for `work_dir` and propagate for Git directories.
 pub fn trust(
     git_dir: &std::path::Path,
     work_dir: Option<&std::path::Path>,
     current_dir: &std::path::Path,
     candidate: (&std::path::Path, Option<Trust>),
 ) -> Result<Trust> {
-    trust_with(git_dir, work_dir, current_dir, candidate, Trust::from_path_ownership)
+    trust_with(
+        git_dir,
+        work_dir,
+        current_dir,
+        candidate,
+        None,
+        Trust::from_path_ownership,
+    )
+}
+
+/// Derive trust from `git_dir`, the supplied `common_dir`, and an existing `work_dir` when provided.
+///
+/// Unlike [`trust()`], this uses `git_dir` as the candidate and checks `common_dir` without reading
+/// `git_dir/commondir`. For example, a linked worktree proxy opens its parent's common directory
+/// even if the worktree's `commondir` file points elsewhere. The trust check must cover the directory
+/// the proxy actually opens.
+///
+/// Relative paths use `current_dir`. As in [`trust()`], a missing `work_dir` is skipped and other ownership errors
+/// for that checkout reduce trust.
+pub fn trust_with_common_dir(
+    git_dir: &std::path::Path,
+    common_dir: &std::path::Path,
+    work_dir: Option<&std::path::Path>,
+    current_dir: &std::path::Path,
+) -> Result<Trust> {
+    trust_with(
+        git_dir,
+        work_dir,
+        current_dir,
+        (git_dir, None),
+        Some(common_dir),
+        Trust::from_path_ownership,
+    )
 }
 
 pub(crate) fn trust_with(
@@ -24,32 +56,33 @@ pub(crate) fn trust_with(
     work_dir: Option<&std::path::Path>,
     current_dir: &std::path::Path,
     (candidate, candidate_trust): (&std::path::Path, Option<Trust>),
+    known_common_dir: Option<&std::path::Path>,
     mut trust_from_path: impl FnMut(&std::path::Path) -> std::io::Result<Trust>,
 ) -> Result<Trust> {
     let git_dir = current_dir.join(git_dir);
     let candidate = current_dir.join(candidate);
-    let common_dir = crate::path::from_plain_file(&git_dir.join("commondir"))
-        .transpose()
-        .or_raise(|| message("Could not resolve the common repository directory for trust check"))?
-        .map(|common_dir| git_dir.join(common_dir));
+    let common_dir = match known_common_dir {
+        Some(common_dir) => Some(current_dir.join(common_dir)),
+        None => crate::path::from_plain_file(&git_dir.join("commondir"))
+            .transpose()
+            .or_raise(|| message("Could not resolve the common repository directory for trust check"))?
+            .map(|common_dir| git_dir.join(common_dir)),
+    };
     let mut trust = match candidate_trust {
         Some(trust) => trust,
         None => trust_from_path(&candidate)
             .or_raise(|| message!("Could not determine trust level for path '{}'.", candidate.display()))?,
     };
     for (path, optional_worktree) in [
-        (
-            (git_dir.as_os_str() != candidate.as_os_str()).then_some(git_dir.as_path()),
-            false,
-        ),
-        (common_dir.as_deref(), false),
-        (work_dir, true),
+        ((git_dir.as_os_str() != candidate.as_os_str()).then_some(git_dir), false),
+        (common_dir, false),
+        (work_dir.map(|path| current_dir.join(path)), true),
     ] {
         let Some(path) = path else { continue };
-        let path = current_dir.join(path);
         let ownership = match trust_from_path(&path) {
             // A private git directory remains usable after its checkout was removed.
             Err(err) if optional_worktree && err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) if optional_worktree => Ok(Trust::Reduced),
             ownership => ownership,
         };
         trust = trust
@@ -64,13 +97,37 @@ mod trust_tests {
     use gix_sec::Trust;
 
     #[test]
+    fn relative_trust_paths_use_the_base_once() -> gix_testtools::TestResult {
+        use std::path::Path;
+
+        let mut checked = Vec::new();
+        trust_with(
+            Path::new("private"),
+            Some(Path::new("checkout")),
+            Path::new("base"),
+            (Path::new("gitfile"), None),
+            Some(Path::new("shared")),
+            |path| {
+                checked.push(path.to_owned());
+                Ok(Trust::Full)
+            },
+        )?;
+        assert_eq!(
+            checked,
+            ["base/gitfile", "base/private", "base/shared", "base/checkout"].map(Path::new),
+            "each relative path is anchored exactly once"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn known_candidate_trust_skips_only_identical_git_directory_spellings() -> gix_testtools::TestResult {
         let cwd = gix_testtools::scripted_fixture_read_only("make_ownership_repos.sh")?;
         for name in ["worktree/.git", "bare"] {
             let git_dir = std::path::PathBuf::from(name);
             for candidate in [git_dir.clone(), cwd.join(&git_dir), git_dir.join(".")] {
                 let mut checked_paths = Vec::new();
-                let trust = trust_with(&git_dir, None, &cwd, (&candidate, Some(Trust::Reduced)), |path| {
+                let trust = trust_with(&git_dir, None, &cwd, (&candidate, Some(Trust::Reduced)), None, |path| {
                     checked_paths.push(path.to_path_buf());
                     Ok(Trust::Full)
                 })?;
@@ -104,6 +161,7 @@ mod trust_tests {
                 Some(&worktree),
                 &cwd,
                 (&candidate, Some(Trust::Full)),
+                None,
                 |path| {
                     Ok(if path.canonicalize()? == foreign_path {
                         Trust::Reduced
@@ -120,11 +178,33 @@ mod trust_tests {
                 Some(&worktree),
                 &cwd,
                 (&candidate, Some(Trust::Reduced)),
+                None,
                 |_| Ok(Trust::Full)
             )?,
             Trust::Reduced,
             "a trusted git directory must not upgrade an untrusted gitfile"
         );
+        for denied in [&worktree, &git_dir, &common_dir] {
+            let result = trust_with(
+                &git_dir,
+                Some(&worktree),
+                &root,
+                (&git_dir, None),
+                Some(&common_dir),
+                |path| {
+                    if path == denied {
+                        Err(std::io::ErrorKind::PermissionDenied.into())
+                    } else {
+                        Ok(Trust::Full)
+                    }
+                },
+            );
+            if denied == &worktree {
+                assert_eq!(result?, Trust::Reduced, "unverifiable checkout ownership limits trust");
+            } else {
+                assert!(result.is_err(), "both Git directories require readable ownership");
+            }
+        }
         let missing_worktree = root.join("missing-checkout");
         assert!(
             super::trust(&git_dir, Some(&missing_worktree), &cwd, (&candidate, Some(Trust::Full))).is_ok(),
@@ -137,6 +217,7 @@ mod trust_tests {
                 Some(&missing_worktree),
                 &cwd,
                 (&candidate, Some(Trust::Full)),
+                None,
                 |path| {
                     if path.canonicalize()? == common_dir {
                         Err(std::io::ErrorKind::NotFound.into())
@@ -202,44 +283,36 @@ mod path {
         /// as needed.
         ///
         /// `None` is returned if `dir` could not be resolved due to being relative and trying to reach outside of the filesystem root.
-        pub fn from_dot_git_dir(dir: PathBuf, kind: Kind, current_dir: &std::path::Path) -> Option<Self> {
-            let cwd = current_dir;
-            let normalize_on_trailing_dot_dot = |dir: PathBuf| -> Option<PathBuf> {
-                if !matches!(dir.components().next_back(), Some(std::path::Component::ParentDir)) {
-                    dir
-                } else {
-                    gix_path::normalize(dir.into(), cwd)?.into_owned()
-                }
-                .into()
-            };
-
-            match kind {
-                Kind::Submodule { git_dir } => Path::LinkedWorkTree {
-                    git_dir: gix_path::normalize(git_dir.into(), cwd)?.into_owned(),
-                    work_dir: without_dot_git_dir(normalize_on_trailing_dot_dot(dir)?),
-                },
-                Kind::SubmoduleGitDir => Path::Repository(dir),
-                Kind::WorkTreeGitDir { work_dir } => Path::LinkedWorkTree { git_dir: dir, work_dir },
-                Kind::WorkTree { linked_git_dir } => match linked_git_dir {
-                    Some(git_dir) => Path::LinkedWorkTree {
-                        git_dir,
-                        work_dir: without_dot_git_dir(normalize_on_trailing_dot_dot(dir)?),
-                    },
-                    None => {
-                        let mut dir = normalize_on_trailing_dot_dot(dir)?;
-                        dir.pop(); // ".git" suffix
-                        let work_dir = if dir.as_os_str().is_empty() {
-                            PathBuf::from(".")
-                        } else {
-                            dir
-                        };
-                        Path::WorkTree(work_dir)
-                    }
-                },
-                Kind::PossiblyBare => Path::Repository(dir),
+        pub fn from_dot_git_dir(mut dir: PathBuf, kind: Kind, current_dir: &std::path::Path) -> Option<Self> {
+            if matches!(kind, Kind::WorkTree { .. } | Kind::Submodule { .. })
+                && matches!(dir.components().next_back(), Some(std::path::Component::ParentDir))
+            {
+                dir = gix_path::normalize(dir.into(), current_dir)?.into_owned();
             }
-            .into()
+            let kind = match kind {
+                Kind::Submodule { git_dir } => Kind::Submodule {
+                    git_dir: gix_path::normalize(git_dir.into(), current_dir)?.into_owned(),
+                },
+                other => other,
+            };
+            Some(Self::from_normalized_dot_git_dir(dir, kind))
         }
+
+        pub(crate) fn from_normalized_dot_git_dir(dir: PathBuf, kind: Kind) -> Self {
+            match kind {
+                Kind::Submodule { git_dir }
+                | Kind::WorkTree {
+                    linked_git_dir: Some(git_dir),
+                } => Path::LinkedWorkTree {
+                    git_dir,
+                    work_dir: without_dot_git_dir(dir),
+                },
+                Kind::WorkTreeGitDir { work_dir } => Path::LinkedWorkTree { git_dir: dir, work_dir },
+                Kind::WorkTree { linked_git_dir: None } => Path::WorkTree(without_dot_git_dir(dir)),
+                Kind::PossiblyBare | Kind::SubmoduleGitDir => Path::Repository(dir),
+            }
+        }
+
         /// Returns the [kind][Kind] of this repository path.
         pub fn kind(&self) -> Kind {
             match self {

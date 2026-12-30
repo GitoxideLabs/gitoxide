@@ -7,6 +7,9 @@
 # Only the nested repository layout matters; regenerate it with the host's Git templates.
 /make_nested_repos.tar
 
+# Only Unix tests use this symlink layout. Generate it locally.
+/make_symlinked_nested_repo*.tar*
+
 # Only the bare/worktree layout matters; regenerate it with the host's Git templates.
 /make_ownership_repos.tar
 

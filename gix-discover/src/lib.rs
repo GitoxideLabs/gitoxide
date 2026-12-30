@@ -17,9 +17,10 @@
 //! # )?;
 //! # let nested = dir.path().join("src").join("module");
 //! # std::fs::create_dir_all(&nested)?;
-//! let (path, _trust) =
-//!     gix_discover::upwards(&nested)?;
-//! let (repository_dir, worktree_dir) = path.into_repository_and_work_tree_directories();
+//! let outcome = gix_discover::upwards(&nested)?;
+//! assert!(!outcome.probe.is_direct());
+//! assert_eq!(outcome.candidate, git_dir);
+//! let (repository_dir, worktree_dir) = outcome.into_repository_and_work_tree_directories();
 //!
 //! assert_eq!(repository_dir, git_dir);
 //! assert_eq!(worktree_dir, Some(dir.path().to_path_buf()));

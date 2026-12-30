@@ -122,11 +122,8 @@ impl RepositoryMonitor {
     }
 
     fn needs_repair(&self) -> bool {
-        #[cfg(target_os = "macos")]
-        if self.external_ignores.retry.is_some() {
-            return true;
-        }
-        self.registration_needs_repair()
+        self.external_files.retry.is_some()
+            || self.registration_needs_repair()
             || self.loss_deadline().is_some()
             || !self.undiscovered_worktrees.is_empty()
             || self.other_worktrees.values().any(Self::needs_repair)
@@ -142,8 +139,7 @@ impl RepositoryMonitor {
         [
             self.maintenance.filter(|_| self.registration_needs_repair()),
             self.loss_deadline(),
-            #[cfg(target_os = "macos")]
-            self.external_ignores.retry,
+            self.external_files.retry,
         ]
         .into_iter()
         .flatten()
@@ -181,18 +177,15 @@ mod tests {
             },
             "ordinary parent verification does not advertise an earlier child repair"
         );
-        #[cfg(target_os = "macos")]
-        {
-            let ignore_retry = now + Duration::from_secs(3);
-            monitor.external_ignores.retry = Some(ignore_retry);
-            assert_eq!(
-                monitor.coverage_status(),
-                CoverageStatus::Recovering {
-                    retry_at: Some(ignore_retry)
-                },
-                "an external ignore retry contributes its own deadline"
-            );
-        }
+        let external_retry = now + Duration::from_secs(3);
+        monitor.external_files.retry = Some(external_retry);
+        assert_eq!(
+            monitor.coverage_status(),
+            CoverageStatus::Recovering {
+                retry_at: Some(external_retry)
+            },
+            "an external file retry contributes its own deadline"
+        );
         let discovery_retry = now + Duration::from_secs(2);
         monitor
             .undiscovered_worktrees

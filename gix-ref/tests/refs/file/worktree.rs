@@ -46,9 +46,8 @@ fn worktree_store(
     Option<gix_testtools::tempfile::TempDir>,
 )> {
     let (dir, tmp) = dir(packed, writable.into())?;
-    let (git_dir, _work_tree) = gix_discover::upwards(&dir.join(worktree_name))?
-        .0
-        .into_repository_and_work_tree_directories();
+    let (git_dir, _work_tree) =
+        gix_discover::upwards(&dir.join(worktree_name))?.into_repository_and_work_tree_directories();
     let common_dir = git_dir.join("../..");
     Ok((
         gix_ref::file::Store::for_linked_worktree(git_dir, common_dir.clone(), crate::fixture_hash_kind()),
