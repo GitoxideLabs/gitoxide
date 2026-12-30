@@ -637,10 +637,24 @@ fn structural_diff_color_can_be_enabled_from_no_color_and_persists() -> gix_erro
 
 #[test]
 fn terminal_hangup_exits_without_a_signal() -> gix_error::TestResult {
+    check_terminal_hangup(View::Graph)
+}
+
+#[test]
+fn terminal_hangup_exits_from_the_builtin_diff_without_a_signal() -> gix_error::TestResult {
+    check_terminal_hangup(View::BuiltinDiff)
+}
+
+fn check_terminal_hangup(view: View) -> gix_error::TestResult {
     let repository = fixture()?;
     // Without a controlling terminal, closing the master generates no SIGHUP.
     let (mut terminal, _) = Pty::spawn(repository.path(), false)?;
     terminal.wait_for(|output| contains(output, b"second") && contains(output, b"\x1b[?25l"))?;
+    if matches!(view, View::BuiltinDiff) {
+        let viewer_start = terminal.output.len();
+        terminal.master.write_all(b"\t\r")?;
+        terminal.wait_for(|output| contains(&output[viewer_start..], b"/q/Esc back"))?;
+    }
     let idle_until = Instant::now() + Duration::from_millis(300);
     while Instant::now() < idle_until {
         terminal.pump()?;
