@@ -690,7 +690,8 @@ default-feature settings. This also keeps explicitly used plumbing crates on the
 tree. It verifies that the selected build actually compiles local `gix`, so Cargo cannot silently
 check a published version or skip a disabled optional dependency. Consumer API errors, removed
 features, and other failures remain visible as advisory warnings while `gix` is pre-1.0.
-The jobs print the upstream revision and use separate Rust caches for each consumer.
+The jobs print the upstream revision. Because they run code from the consumers' repositories, they
+have no access to GitHub Actions caches.
 
 The original [main CI run on 2026-10-31](https://github.com/GitoxideLabs/gitoxide/actions/runs/41186371733)
 took 28m23s; Windows ARM fixture regeneration and Linux feature tests dominated. Fast mode avoids
