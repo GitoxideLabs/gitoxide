@@ -40,7 +40,7 @@ pub struct CommitMetadata {
 ///    - Looks up commits, using its optional on-disk commit-graph when available. Reuse it across calls
 ///      to retain decoded commit metadata. It must describe the same history as `odb`.
 /// * `resource_cache`
-///    - Used for diffing trees.
+///    - Used for diffing trees. After each comparison, only the most recently selected resources are retained.
 /// * `file_path`
 ///    - A *slash-separated* worktree-relative path to the file to blame.
 /// * `options`
@@ -748,7 +748,7 @@ fn tree_diff_with_rewrites_at_file_path(
     let result = gix_diff::tree_with_rewrites(
         parent_tree_iter,
         tree_iter,
-        || Ok(resource_cache),
+        || Ok(&mut *resource_cache),
         state,
         &odb,
         |change_ref| {
@@ -762,6 +762,7 @@ fn tree_diff_with_rewrites_at_file_path(
         options,
     );
     stats.trees_diffed_with_rewrites += 1;
+    resource_cache.retain_current_resources();
 
     match result {
         Ok(_) | Err(gix_diff::tree::Error::Cancelled) => Ok(change.map(Into::into)),
@@ -828,12 +829,11 @@ fn blob_changes(
     }
 
     // Blame selects its own algorithm, even when a driver requests an external diff.
-    Ok(blob_changes_from_data(
-        pair.before().as_slice(),
-        pair.after().as_slice(),
-        diff_algorithm,
-        stats,
-    ))
+    let changes = blob_changes_from_data(pair.before().as_slice(), pair.after().as_slice(), diff_algorithm, stats);
+    // The next historical comparison commonly reuses one of these two blobs, but older versions
+    // otherwise accumulate for the entire traversal.
+    resource_cache.retain_current_resources();
+    Ok(changes)
 }
 
 fn blob_changes_from_data(

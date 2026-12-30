@@ -787,6 +787,16 @@ impl Platform {
         Ok(out)
     }
 
+    /// Remove cached diffable data other than the currently selected old and new resources.
+    ///
+    /// Use this between consecutive comparisons when previously selected resources are unlikely to be reused.
+    /// The selected pair remains available for diffing and can be reused in the next comparison.
+    pub fn retain_current_resources(&mut self) {
+        let (old, new) = (self.old.as_ref(), self.new.as_ref());
+        self.diff_cache.retain(|key, _| old == Some(key) || new == Some(key));
+        self.diff_cache.shrink_to(3);
+    }
+
     /// Every call to [set_resource()](Self::set_resource()) will keep the diffable data in memory, and that will never be cleared.
     ///
     /// Use this method to clear the cache, releasing memory. Note that this will also lose all information about resources
