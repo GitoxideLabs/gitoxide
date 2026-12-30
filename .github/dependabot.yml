@@ -6,7 +6,7 @@ updates:
       interval: cron
       cronjob: '0 9 15 * *'  # The 15th of each month.
     commit-message:
-      # Avoid non-"purposeful" prefix due to Dependabot misdetecting style (see `DEVELOPMENT.md`).
+      # Reserve conventional commit prefixes for changelog entries (see AGENTS.md).
       prefix: ''
     allow:
       - dependency-type: all
@@ -49,7 +49,7 @@ updates:
       interval: cron
       cronjob: '0 9 15 * *'  # The 15th of each month.
     commit-message:
-      # Avoid non-"purposeful" prefix due to Dependabot misdetecting style (see `DEVELOPMENT.md`).
+      # Reserve conventional commit prefixes for changelog entries (see AGENTS.md).
       prefix: ''
     groups:
       github-actions:

@@ -634,8 +634,7 @@ ignored = [
 github-release = true
 
 [package.metadata.qa]
-# Major external consumers with advisory compatibility checks.
-# CI checks each repository's default branch; see DEVELOPMENT.md for the selection.
+# Advisory CI checks use the default branches of widely used crates and applications that exercise different parts of gix.
 downstream = [
     { name = "built", repository = "lukaslueg/built", package = "built", features = [
         "gix",

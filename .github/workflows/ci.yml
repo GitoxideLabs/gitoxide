@@ -260,7 +260,7 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.downstream) }}
     continue-on-error: true
     runs-on: ubuntu-latest
-    # This runs code from other repositories, which must not be able to write caches that other jobs use.
+    # Consumer jobs run code from other repositories, so they have no access to GitHub Actions caches.
     cache-mode: none
     steps:
       - name: Check out the gix version under test
@@ -317,10 +317,13 @@ jobs:
         if: steps.check.outcome == 'success'
         run: exit 0
 
+  # The check succeeds when all selected consumers pass, or reports neutral with links to affected jobs.
+  # On same-repository PRs, the check and Actions summary link to the PR. A failure opens one
+  # file-level thread. Later runs update it and preserve its resolution. Resolve it before merging.
   downstream-report:
     name: Report consumer compatibility
     needs: [plan, downstream]
-    # Fork and Dependabot PRs have read-only tokens.
+    # Fork and Dependabot PRs report through the consumer job logs with read-only tokens.
     if: >-
       !cancelled() && needs.plan.outputs.downstream != '' && github.actor != 'dependabot[bot]' &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)

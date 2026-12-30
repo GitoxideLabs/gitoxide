@@ -6,11 +6,30 @@ description: Plan, run or verify a Gitoxide release.yml test in a fork using a D
 # Test the release workflow in a fork
 
 Read this skill in full before planning, running or verifying a test.
-Follow [Testing the release workflow](../../../DEVELOPMENT.md#testing-the-release-workflow).
 Review the workflow and relevant scripts at the exact commit to be tested.
 
 Use the request, Git remotes and read-only GitHub queries as needed to identify the intended fork.
 Don't rely on the order of the remotes. Ask if the fork is still unclear.
+
+Test [release.yml](.github/workflows/release.yml) in your own fork with Actions and Discussions
+enabled. **A test tag alone can still publish a release.** Set the repository Actions variables
+`DRY_RUN_RELEASE` to `true` to keep the release as a draft and `RELEASE_ANNOUNCEMENTS_URL` to the
+URL of a dedicated discussion in the fork. Start its title with `Test`, as in `Test release
+announcements`. Prefer a locked discussion to match upstream. Draft releases still generate
+announcement comments.
+
+Use `vX.Y.Z-alpha.N-DO-NOT-USE` with the anticipated next gitoxide version and a fresh number.
+Verify that your fork is the only push destination, then push the commit directly to the tag.
+This starts the workflow without creating a local tag.
+
+```sh
+git remote get-url --push --all <remote>
+git push --no-follow-tags <remote> <commit>:refs/tags/<tag>
+```
+
+Use a tag push for every fork test. Check the workflow run, draft release, uploaded assets and
+announcement in your fork. Use a fresh tag for subsequent tests to avoid duplicate drafts and
+conflicting uploads.
 
 ## Before triggering a run
 

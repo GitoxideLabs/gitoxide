@@ -5,7 +5,7 @@
 #   bash etc/scripts/remap-release-paths.sh build cargo build --release --locked --bins
 #   bash etc/scripts/remap-release-paths.sh check target/release/gix target/release/ein
 # `build` also accepts cross; `check` returns nonzero for known local path leaks
-# or scan errors (warning-only in release CI). This is best effort; see DEVELOPMENT.md.
+# or scan errors (warning-only in release CI). This check is best effort.
 
 set -euo pipefail
 

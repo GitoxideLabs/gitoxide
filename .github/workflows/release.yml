@@ -27,6 +27,8 @@ defaults:
     shell: bash # Use `bash` even in the Windows jobs.
 
 env:
+  # Set DRY_RUN_RELEASE explicitly. Values are case-insensitive and cannot contain whitespace.
+  # Keep the original release mode when rerunning jobs against an existing draft.
   # A missing variable can compare equal to '0'. Use an empty string in its place.
   RELEASE_MODE: >-
     ${{ case(
