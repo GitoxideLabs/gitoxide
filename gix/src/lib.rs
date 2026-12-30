@@ -47,7 +47,7 @@
 //!
 //! ### The prelude and extensions
 //!
-//! With `use git_repository::prelude::*` you should be ready to go as it pulls in various extension traits to make functionality
+//! With `use gix::prelude::*` you should be ready to go as it pulls in various extension traits to make functionality
 //! available on objects that may use it.
 //!
 //! The method signatures are still complex and may require various arguments for configuration and cache control.
@@ -106,7 +106,7 @@
 //! To make using  _sub-crates_ and their types easier, these are re-exported into the root of this crate. Here we list how to access nested plumbing
 //! crates which are otherwise harder to discover:
 //!
-//! **`git_repository::`**
+//! **`gix::`**
 //! * [`odb`]
 //!   * [`pack`][odb::pack]
 //! * [`protocol`]
