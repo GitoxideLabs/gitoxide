@@ -74,21 +74,24 @@ where
             .find(entry.oid, &mut self.buf)
             .or_raise(|| message("Could not find a tree's leaf, typically a blob"))?;
 
-        self.pipeline.driver_context_mut().blob = Some(entry.oid.into());
-        let converted = self
-            .pipeline
-            .convert_to_worktree(
-                &self.buf,
-                self.path.as_ref(),
-                &mut |a, b| {
-                    (self.fetch_attributes)(a, entry.mode, b).ok();
-                },
-                to_worktree::Options {
-                    can_delay: gix_filter::driver::apply::Delay::Forbid,
-                    unknown_encoding: to_worktree::UnknownEncoding::Fail,
-                },
-            )
-            .or_raise(|| message("Could not convert to worktree representation"))?;
+        let converted = if entry.mode.is_link() {
+            ToWorktreeOutcome::Unchanged(&self.buf)
+        } else {
+            self.pipeline.driver_context_mut().blob = Some(entry.oid.into());
+            self.pipeline
+                .convert_to_worktree(
+                    &self.buf,
+                    self.path.as_ref(),
+                    &mut |a, b| {
+                        (self.fetch_attributes)(a, entry.mode, b).ok();
+                    },
+                    to_worktree::Options {
+                        can_delay: gix_filter::driver::apply::Delay::Forbid,
+                        unknown_encoding: to_worktree::UnknownEncoding::Fail,
+                    },
+                )
+                .or_raise(|| message("Could not convert to worktree representation"))?
+        };
 
         // Our pipe writer always writes the whole amount.
         match converted {

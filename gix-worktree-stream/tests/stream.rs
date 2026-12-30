@@ -214,6 +214,9 @@ mod from_tree {
             paths_and_modes.push((entry.relative_path().to_owned(), entry.mode.kind(), entry.id));
             let mut buf = Vec::new();
             entry.read_to_end(&mut buf)?;
+            if entry.relative_path() == "symlink-to-a" {
+                assert_eq!(buf, b"a", "worktree encoding must not change a stored symlink target");
+            }
             if entry.relative_path() == "extra-dir/symlink-to-extra" {
                 assert_eq!(buf.as_bstr(), link_target.as_ref(), "the symlink target is preserved");
             }
