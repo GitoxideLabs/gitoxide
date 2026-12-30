@@ -689,7 +689,12 @@ consumer workspace with paths into the checkout under test, preserving requested
 default-feature settings. This also keeps explicitly used plumbing crates on the same source
 tree. It verifies that the selected build actually compiles local `gix`, so Cargo cannot silently
 check a published version or skip a disabled optional dependency. Consumer API errors, removed
-features, and other failures remain visible as advisory warnings while `gix` is pre-1.0.
+features, and other failures remain visible in the consumer job logs.
+After the matrix completes, the **Consumer compatibility** check reports success when every
+selected consumer passed, or neutral with links to any affected jobs. On same-repository PRs,
+the check and Actions summary link back to the PR. If a consumer fails, CI opens one file-level
+review thread. Later consumer runs update the thread and preserve its resolution. Resolve the thread
+before merging. Fork and Dependabot PRs report through the consumer job logs with read-only tokens.
 The jobs print the upstream revision and use separate Rust caches for each consumer.
 
 The original [main CI run on 2026-10-31](https://github.com/GitoxideLabs/gitoxide/actions/runs/41186371733)
