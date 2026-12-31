@@ -290,7 +290,8 @@ fn validate_uses(job: &str, uses: &Uses<'_>) -> Result<()> {
     if !path.contains('/') {
         bail!("Job {job} must specify both an owner and a repository in {raw:?}");
     }
-    // GitHub also ignores whitespace before the owner, so allow only characters that names can contain.
+    // GitHub accepts a leading space or tab before the owner. Both are ASCII,
+    // but either would prevent a case-insensitive match with `actions/checkout`.
     if !path.split('/').take(2).all(allowed_name) {
         bail!("Job {job} must use only ASCII letters, digits, '-', '_' and '.' in the owner and repository in {raw:?}");
     }
