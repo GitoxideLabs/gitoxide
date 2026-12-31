@@ -202,10 +202,14 @@ jobs:
         run: |
           # Attach to QA itself so a stopped keepalive cannot mask the container's exit.
           cargo_home=${CARGO_HOME:-$HOME/.cargo}
+          # Under QEMU, 32-bit Cargo can't read Git dependencies from the runner's disk, as libgit2 fails to
+          # list directories there. Keep them in memory while there are any and Cargo reads them with libgit2.
+          mkdir -p "$cargo_home/git" # Otherwise Docker creates the mount point as root.
           trap 'docker rm -f qa-32-bit >/dev/null 2>&1 || true' EXIT
           docker run --name qa-32-bit --init --platform "$QA_DOCKER_PLATFORM" \
             --mount "type=bind,src=$GITHUB_WORKSPACE,dst=$GITHUB_WORKSPACE" \
-            --mount "type=bind,src=$cargo_home,dst=$cargo_home" --workdir "$GITHUB_WORKSPACE" \
+            --mount "type=bind,src=$cargo_home,dst=$cargo_home" \
+            --mount "type=tmpfs,dst=$cargo_home/git,tmpfs-mode=1777" --workdir "$GITHUB_WORKSPACE" \
             --env "CARGO_HOME=$cargo_home" --env "QA_UID=$(id -u)" --env "QA_GID=$(id -g)" \
             --env HOST_TRIPLE --env RUNNER_ARCHITECTURE --env QA_XZ --env QA_PLAN --env QA_JOB --env NEXTEST_PROFILE \
             --env CI --env GITHUB_ACTIONS --env GIX_QA_COVERAGE --env CARGO_TERM_COLOR \
