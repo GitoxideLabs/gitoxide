@@ -5,6 +5,35 @@ use super::*;
 use gix_error::ErrorExt;
 use gix_notify::EventKind;
 
+#[cfg(unix)]
+#[test]
+fn normalization_resolves_the_parent_but_not_the_endpoint_symlink() -> gix_error::TestResult {
+    let fixture = gix_testtools::tempfile::tempdir()?;
+    let git_dir = fixture.path().join("git");
+    std::fs::create_dir(&git_dir)?;
+    let alias = fixture.path().join("alias");
+    std::os::unix::fs::symlink(&git_dir, &alias)?;
+    let endpoint = alias.join("socket");
+    std::os::unix::fs::symlink("missing", &endpoint)?;
+    let context = Context {
+        worktree: fixture.path().to_owned(),
+        git_dir: alias.clone(),
+        common_dir: alias,
+        endpoint,
+        precompose_unicode: false,
+        ignore_case: false,
+    }
+    .normalize()?;
+    assert_eq!(context.git_dir, git_dir.canonicalize()?, "the Git alias is resolved");
+    assert_eq!(context.common_dir, context.git_dir, "both roots use the same spelling");
+    assert_eq!(
+        context.endpoint,
+        context.git_dir.join("socket"),
+        "the leaf is untouched"
+    );
+    Ok(())
+}
+
 #[test]
 fn remote_worktree_permission_does_not_override_probe_errors() -> gix_error::TestResult {
     let worktree = Path::new("worktree");

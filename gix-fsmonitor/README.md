@@ -121,6 +121,11 @@ No pause/resume API is provided.
 
 ### Endpoints and ownership
 
+Supply absolute paths for repository roots, socket directories, and IPC endpoints.
+Both `server::endpoint()` and `server::endpoint_for_canonical_paths()` reject
+relative Git directories and worktrees. For local endpoints the worktree path
+is checked for absoluteness only; it need not exist.
+
 `server::endpoint()` selects the native endpoint without creating directories or
 binding it, and is available without the `daemon` feature. It canonicalizes the
 Git directory and, on Unix, classifies that directory's filesystem. Local Git

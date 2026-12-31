@@ -2319,6 +2319,7 @@ dependencies = [
  "futures-lite",
  "gix-error",
  "gix-parallel",
+ "gix-path",
  "inotify",
  "libc",
  "notify",

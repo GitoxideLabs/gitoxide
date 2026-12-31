@@ -1,6 +1,16 @@
 use super::*;
 use server::ipc::{self, Request};
 
+#[tokio::test(flavor = "current_thread")]
+async fn relative_endpoints_are_rejected_before_connecting() {
+    let path = std::path::Path::new("relative/socket");
+    assert!(ipc::is_running_async(path).await.is_err(), "relative probes must fail");
+    assert!(
+        ipc::query_async(path, Request::Flush).await.is_err(),
+        "relative control requests must fail"
+    );
+}
+
 #[cfg(windows)]
 #[tokio::test(flavor = "current_thread")]
 async fn ipc_helpers_wait_for_a_busy_pipe_without_blocking_the_executor() -> TestResult {

@@ -33,12 +33,34 @@ pub fn function(
             "the filesystem root check interval exceeds the supported clock range"
         ));
     }
+    let cwd = if paths.iter().any(|path| path.is_relative()) {
+        std::env::current_dir().or_raise(|| message("determining the base for relative notification paths"))?
+    } else {
+        PathBuf::new()
+    };
+    let mut seen = std::collections::BTreeSet::new();
     let watches = paths
         .iter()
+        .filter(|path| seen.insert(path.as_os_str()))
         .map(|path| {
-            path.canonicalize()
+            if path.as_os_str().is_empty() {
+                bail!(validation("notification paths must not be empty"));
+            }
+            let absolute = cwd.join(path);
+            // A drive-relative Windows path replaces the prefix instead of joining the base.
+            #[cfg(windows)]
+            let absolute = if absolute.is_relative() {
+                std::path::absolute(&absolute)
+                    .or_raise(|| message!("anchoring notification path {}", path.display()))?
+            } else {
+                absolute
+            };
+            gix::path::canonicalize(absolute)
                 .or_raise(|| message!("resolving notification path {}", path.display()))
-                .map(|path| Watch { path, recursive })
+                .map(|path| Watch {
+                    path: path.into(),
+                    recursive,
+                })
         })
         .collect::<Result<Vec<_>>>()?;
     let (send, receive) = mpsc::sync_channel(1);

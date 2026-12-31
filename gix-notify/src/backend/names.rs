@@ -172,17 +172,21 @@ pub(super) fn retry_binding<T>(mut bind: impl FnMut() -> Result<T>) -> Result<T>
 // Registration itself wakes the observer, closing the gap between reading a name and binding its parent.
 fn bind(parents: &mut Watcher, files: &[(PathBuf, State)]) -> Result {
     let mut roots = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
     for (path, state) in files {
         for name in std::iter::once(path).chain(state.link.iter()) {
             let parent = name
                 .ancestors()
                 .skip(1)
-                .find(|path| path.is_dir())
+                .find(|path| seen.contains(*path) || path.is_dir())
                 .ok_or_else(|| message!("no existing parent for {}", name.display()).raise())?;
+            if !seen.insert(parent) {
+                continue;
+            }
             roots.push(Watch {
-                path: parent
-                    .canonicalize()
-                    .or_raise(|| message!("could not resolve {}", parent.display()))?,
+                path: gix_path::canonicalize(parent)
+                    .or_raise(|| message!("could not resolve {}", parent.display()))?
+                    .into(),
                 recursive: false,
             });
         }

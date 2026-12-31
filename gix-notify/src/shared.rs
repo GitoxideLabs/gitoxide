@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use gix_error::{ErrorExt, Result, ResultExt, message};
+use gix_error::{Result, message};
 use gix_parallel::{Mutable, OwnShared, lock};
 
 use crate::{Budget, EventKind, Loss, Options, PathKind, Watch, Watcher, WatcherBackend, queue};
@@ -454,23 +454,14 @@ impl Subscription {
 
 impl Registrations {
     fn paths(&self, watches: impl IntoIterator<Item = Watch>) -> Result<BTreeMap<PathBuf, bool>> {
+        let requested = Watcher::validated_paths(watches, self.files_only)?;
+        if self.files_only {
+            return Ok(requested);
+        }
         let mut paths = BTreeMap::<PathBuf, bool>::new();
-        for Watch { path, recursive } in watches {
-            if !path.is_absolute() {
-                return Err(message!("watched path must be absolute: {}", path.display()).validation_error());
-            }
-            if self.files_only {
-                if recursive {
-                    return Err(gix_error::validation("file path watches must be non-recursive").raise());
-                }
-                paths.insert(path, false);
-                continue;
-            }
-            let physical = path
-                .canonicalize()
-                .or_raise(|| message!("could not resolve watched path {}", path.display()))?;
+        for (path, recursive) in requested {
             paths
-                .entry(physical)
+                .entry(crate::physical_watch_path(&path)?)
                 .and_modify(|existing| *existing |= recursive)
                 .or_insert(recursive);
         }

@@ -36,7 +36,7 @@ impl Stream {
         self.verify_mounts()?;
         for (path, &recursive) in &roots {
             if !self.roots.contains_key(path) {
-                if !path.canonicalize().is_ok_and(|physical| physical == *path) {
+                if !crate::is_physical(path) {
                     return Err(conflict("expected canonical inotify roots").raise());
                 }
                 self.add_tree(path, recursive)?;

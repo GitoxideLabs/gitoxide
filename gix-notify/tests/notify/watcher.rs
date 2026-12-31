@@ -19,6 +19,45 @@ fn native_recursive_capability_is_available_before_registration() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn pooled_duplicates_resolve_again_after_retargeting() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let alias = directory.path().join("alias");
+    for name in ["first", "second"] {
+        fs::create_dir(directory.path().join(name))?;
+    }
+    let pool = WatchPool::new(Options {
+        backend: BackendMode::Poll,
+        ..Default::default()
+    })?;
+    let mut watcher = pool.watcher();
+    for name in ["first", "second"] {
+        std::os::unix::fs::symlink(name, &alias)?;
+        watcher.replace([false, true].map(|recursive| Watch {
+            path: alias.clone(),
+            recursive,
+        }))?;
+        let baseline = watcher.drain(Budget::default());
+        assert_eq!(
+            baseline.loss,
+            Some(Loss::WatchSetChanged),
+            "each target needs a baseline"
+        );
+        watcher.replace([Watch {
+            path: directory.path().join(name),
+            recursive: true,
+        }])?;
+        assert_eq!(
+            watcher.drain(Budget::default()).generation,
+            baseline.generation,
+            "duplicate aliases already provide recursive coverage of the current target"
+        );
+        fs::remove_file(&alias)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn shared_watches_route_events_without_replacing_overlapping_coverage() -> TestResult {
     let directory = tempfile::tempdir()?;

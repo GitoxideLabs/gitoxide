@@ -73,10 +73,7 @@ impl<W: notify::Watcher> Backend<W> {
         // Resolve aliases so native registrations and emitted paths use the same spelling.
         let mut paths = std::collections::BTreeMap::new();
         for watch in watches {
-            let path = watch
-                .path
-                .canonicalize()
-                .or_raise(|| message!("could not resolve watched path {}", watch.path.display()))?;
+            let path = crate::physical_watch_path(&watch.path)?;
             paths
                 .entry(path)
                 .and_modify(|recursive| *recursive |= watch.recursive)

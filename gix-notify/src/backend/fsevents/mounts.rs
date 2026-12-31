@@ -32,7 +32,7 @@ pub(super) fn has_nonlocal_coverage(watches: &BTreeMap<PathBuf, bool>) -> io::Re
         // Resolve the local mount-point parent, not the remote filesystem itself. In
         // particular, /tmp and /var mount aliases must match /private/tmp and /private/var.
         let physical = match (path.parent(), path.file_name()) {
-            (Some(parent), Some(name)) => parent.canonicalize()?.join(name),
+            (Some(parent), Some(name)) => gix_path::canonicalize(parent)?.join(name),
             _ => path.clone(),
         };
         if watches

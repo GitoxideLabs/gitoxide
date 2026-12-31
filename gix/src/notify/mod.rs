@@ -1219,8 +1219,11 @@ impl Layout {
         };
         let mut layout = Self {
             registration: crate::worktree::id(repo.git_dir(), repo.common_dir.is_some()).map(ToOwned::to_owned),
+            common_dir: match repo.common_dir.as_deref() {
+                Some(path) => absolute(path)?,
+                None => git_dir.clone(),
+            },
             git_dir,
-            common_dir: absolute(repo.common_dir())?,
             worktree: repo.workdir().map(absolute).transpose()?,
             index,
             dependencies: Vec::new(),
@@ -1323,13 +1326,13 @@ fn resolve_path(path: &Path, current_dir: Option<&Path>, precompose: bool) -> Re
         .or_raise(|| message("could not resolve repository monitor path"))?;
     let mut ancestor = path.as_path();
     let physical = loop {
-        match ancestor.canonicalize() {
+        match gix_path::canonicalize(ancestor) {
             Ok(physical) => {
                 let suffix = path
                     .strip_prefix(ancestor)
                     .expect("ancestor belongs to the resolved path");
                 break if suffix.as_os_str().is_empty() {
-                    physical
+                    physical.into()
                 } else {
                     physical.join(suffix)
                 };

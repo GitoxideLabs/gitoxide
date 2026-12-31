@@ -375,10 +375,7 @@ impl Stream {
         let mut directories = BTreeSet::new();
         let mut local = true;
         for watch in watches {
-            let path = watch
-                .path
-                .canonicalize()
-                .or_raise(|| message!("could not resolve watched path {}", watch.path.display()))?;
+            let path = crate::physical_watch_path(&watch.path)?;
             let metadata =
                 std::fs::metadata(&path).or_raise(|| message!("could not inspect watched path {}", path.display()))?;
             local &= is_local(&path)?;
@@ -458,7 +455,7 @@ impl Stream {
             if get_ref(&self.context.watches).contains_key(path) {
                 return Err(conflict("cannot move a retained watch to another FSEvents stream in place").raise());
             }
-            if !path.canonicalize().is_ok_and(|physical| physical == *path) {
+            if !crate::is_physical(path) {
                 return Err(conflict("expected canonical directory roots").raise());
             }
             let root = Root {
@@ -556,7 +553,7 @@ impl Stream {
             return Err(SynchronizeError::Unsupported);
         }
         self.context.sender.fence(generation)?;
-        let directory = directory.canonicalize().map_err(|error| self.marker_error(error))?;
+        let directory = gix_path::canonicalize(directory).map_err(|error| self.marker_error(error))?;
         if !get_ref(&self.context.roots)
             .iter()
             .any(|root| directory.starts_with(&root.path))

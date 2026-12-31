@@ -187,21 +187,17 @@ impl Drop for Listener {
 
 /// Run `operation` on `path`, using a private parent-directory alias when needed for `sun_path` limits.
 fn at_short_path<T>(path: &Path, operation: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+    crate::require_absolute(path)?;
     if path.as_os_str().as_bytes().len() < 100 {
         return operation(path);
     }
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "socket has no parent"))?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "socket has no filename"))?;
+    let (parent, name) = crate::endpoint_parts(path)?;
     let directory = tempfile::Builder::new()
         .prefix("gix-fsm-")
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in("/tmp")?;
     let alias = directory.path().join("parent");
-    symlink(parent.canonicalize()?, &alias)?;
+    symlink(gix_path::canonicalize(parent)?, &alias)?;
     operation(&alias.join(name))
 }
 

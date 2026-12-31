@@ -218,8 +218,8 @@ pub(super) fn dependency_watches(layout: &Layout) -> BTreeMap<PathBuf, bool> {
 }
 
 pub(super) fn recursive_root_watch(root: &Path) -> Result<Watch> {
-    let path = root
-        .canonicalize()
+    let path = gix_path::canonicalize(root)
+        .map(Into::into)
         .or_raise(|| message!("could not resolve worktree notification root {}", root.display()))?;
     Ok(Watch { path, recursive: true })
 }

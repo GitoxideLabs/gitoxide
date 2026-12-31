@@ -225,10 +225,7 @@ impl Stream {
         let mut logical = BTreeMap::new();
         let mut roots = BTreeMap::new();
         for watch in watches {
-            let path = watch
-                .path
-                .canonicalize()
-                .or_raise(|| message!("could not resolve watched path {}", watch.path.display()))?;
+            let path = crate::physical_watch_path(&watch.path)?;
             let metadata =
                 std::fs::metadata(&path).or_raise(|| message!("could not inspect watched path {}", path.display()))?;
             canonical &= metadata.is_dir() && path == watch.path;
@@ -586,11 +583,10 @@ impl Stream {
         self.verify_mounts().map_err(|error| self.coverage_lost(error))?;
         // The marker drains pending parent events that can legitimately change nested
         // registrations. Verify the entire set after delivery, and the anchor on both sides.
-        let directory = directory
-            .canonicalize()
+        let directory = gix_path::canonicalize(directory)
             .or_raise(|| message("could not resolve inotify marker directory"))
             .map_err(|error| self.coverage_lost(error))?;
-        let Some(descriptor) = self.paths.get(&directory) else {
+        let Some(descriptor) = self.paths.get(directory.as_ref()) else {
             return Err(SynchronizeError::Unsupported);
         };
         let anchor = self.directories[descriptor].identity;

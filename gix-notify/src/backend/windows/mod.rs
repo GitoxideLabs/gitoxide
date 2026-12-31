@@ -277,10 +277,7 @@ impl Streams {
         let mut directories = BTreeMap::<PathBuf, Scope>::new();
         self.canonical = true;
         for watch in watches {
-            let path = watch
-                .path
-                .canonicalize()
-                .or_raise(|| message!("could not resolve watched path {}", watch.path.display()))?;
+            let path = crate::physical_watch_path(&watch.path)?;
             let metadata =
                 std::fs::metadata(&path).or_raise(|| message!("could not inspect watched path {}", path.display()))?;
             self.canonical &= metadata.is_dir() && path == watch.path;
@@ -485,7 +482,7 @@ impl Streams {
     ) -> bool {
         if added
             .iter()
-            .any(|watch| !watch.path.is_dir() || !watch.path.canonicalize().is_ok_and(|path| path == watch.path))
+            .any(|watch| !watch.path.is_dir() || !crate::is_physical(&watch.path))
         {
             return false;
         }
@@ -640,7 +637,7 @@ impl Streams {
         let key = match path.symlink_metadata() {
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
             Err(err) => return Err(err.and_raise(message!("cannot inspect watched directory {}", path.display()))),
-            Ok(metadata) if metadata.is_dir() && path.canonicalize().is_ok_and(|canonical| canonical == path) => {
+            Ok(metadata) if metadata.is_dir() && crate::is_physical(path) => {
                 Some(self.arm(path, Scope::directory(recursive))?)
             }
             Ok(_) => {

@@ -156,7 +156,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gix_error::{ClassificationMarker, Error, ErrorExt, Result, message, validation};
+use gix_error::{ClassificationMarker, Error, ErrorExt, Result, ResultExt, message, validation};
 use gix_parallel::{Mutable, OwnShared, lock};
 
 mod backend;
@@ -265,6 +265,17 @@ pub struct Watch {
     /// See [`Watcher::supports_native_recursive_watches()`] for whether this requires the backend
     /// to enumerate descendants and maintain additional watches.
     pub recursive: bool,
+}
+
+fn physical_watch_path(path: &Path) -> Result<PathBuf> {
+    gix_path::canonicalize(path)
+        .map(Into::into)
+        .or_raise(|| message!("could not resolve watched path {}", path.display()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn is_physical(path: &Path) -> bool {
+    gix_path::canonicalize(path).is_ok_and(|physical| physical.as_ref() == path)
 }
 
 /// A hint about a path change; the current filesystem remains authoritative.
@@ -496,9 +507,7 @@ impl Watcher {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             if additions.iter().any(|watch| {
-                !watch.path.is_dir()
-                    || !watch.path.canonicalize().is_ok_and(|path| path == watch.path)
-                    || self.options.backend.requires_polling(&watch.path)
+                !watch.path.is_dir() || !is_physical(&watch.path) || self.options.backend.requires_polling(&watch.path)
             }) {
                 return false;
             }
@@ -667,12 +676,20 @@ impl Watcher {
         watches: impl IntoIterator<Item = Watch>,
         needs_polling: impl Fn(&Path) -> bool,
     ) -> Result {
+        let paths = Self::validated_paths(watches, matches!(self.backend, WatcherBackend::Files(_)))?;
+        self.replace_paths(&paths, needs_polling, false)
+    }
+
+    fn validated_paths(
+        watches: impl IntoIterator<Item = Watch>,
+        files_only: bool,
+    ) -> Result<std::collections::BTreeMap<PathBuf, bool>> {
         let mut paths = std::collections::BTreeMap::new();
         for watch in watches {
             if !watch.path.is_absolute() {
                 return Err(message!("watched path must be absolute: {}", watch.path.display()).validation_error());
             }
-            if matches!(self.backend, WatcherBackend::Files(_)) && watch.recursive {
+            if files_only && watch.recursive {
                 return Err(validation("file path watches must be non-recursive").raise());
             }
             paths
@@ -680,7 +697,7 @@ impl Watcher {
                 .and_modify(|recursive| *recursive |= watch.recursive)
                 .or_insert(watch.recursive);
         }
-        self.replace_paths(&paths, needs_polling, false)
+        Ok(paths)
     }
 
     fn reduced_watches(paths: &std::collections::BTreeMap<PathBuf, bool>) -> impl Iterator<Item = Watch> {
@@ -909,7 +926,7 @@ impl Watcher {
 
     /// Fence preceding filesystem writes using a temporary marker in `directory` before `deadline`.
     ///
-    /// The caller supplies an existing writable, caller-owned administrative or temporary directory
+    /// The caller supplies an absolute path to an existing writable, caller-owned administrative or temporary directory
     /// covered by this same watcher's single native stream. This creates and deletes a uniquely named file there; it
     /// never adds watches or chooses a directory inside the application's data. macOS supports
     /// this on local filesystems. Linux supports known local filesystems, including ext4, XFS,
