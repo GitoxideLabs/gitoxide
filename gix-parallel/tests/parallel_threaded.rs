@@ -119,4 +119,39 @@ mod optimize_chunk_size_and_thread_limit {
             );
         }
     }
+
+    mod edge_cases {
+        use gix_parallel::optimize_chunk_size_and_thread_limit;
+        use gix_testtools::TestResult;
+
+        #[test]
+        fn zero_available_threads_clamps_to_one_without_panicking() -> TestResult {
+            assert_eq!(
+                optimize_chunk_size_and_thread_limit(1, Some(10), None, Some(0)),
+                (5, Some(1), 1),
+                "zero available_threads normalizes to one thread without dividing by zero when num_items is known"
+            );
+            assert_eq!(
+                optimize_chunk_size_and_thread_limit(50, None, None, Some(0)),
+                (50, Some(1), 1),
+                "zero available_threads normalizes to one thread and keeps desired_chunk_size when num_items is unknown"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn large_thread_limit_saturates_without_overflow_or_div_by_zero() -> TestResult {
+            assert_eq!(
+                optimize_chunk_size_and_thread_limit(1, Some(10), Some(usize::MAX), Some(4)),
+                (1, Some(5), 5),
+                "usize::MAX thread_limit avoids multiplication overflow and clamps chunk_size to 1"
+            );
+            assert_eq!(
+                optimize_chunk_size_and_thread_limit(1, Some(10), Some(1usize << (usize::BITS - 1)), Some(4)),
+                (1, Some(5), 5),
+                "thread_limit with the high bit set avoids wrapping to zero and dividing by zero"
+            );
+            Ok(())
+        }
+    }
 }

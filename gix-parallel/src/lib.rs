@@ -101,7 +101,9 @@ pub fn optimize_chunk_size_and_thread_limit(
 ) -> (usize, Option<usize>, usize) {
     let available_threads =
         available_threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, Into::into));
-    let available_threads = thread_limit.map_or(available_threads, |l| if l == 0 { available_threads } else { l });
+    let available_threads = thread_limit
+        .map_or(available_threads, |l| if l == 0 { available_threads } else { l })
+        .max(1);
 
     let (lower, upper) = (50, 1000);
     let (chunk_size, thread_limit) = num_items.map_or(
@@ -118,7 +120,7 @@ pub fn optimize_chunk_size_and_thread_limit(
         |num_items| {
             let desired_chunks_per_thread_at_least = 2;
             let items = num_items;
-            let chunk_size = (items / (available_threads * desired_chunks_per_thread_at_least)).clamp(1, upper);
+            let chunk_size = (items / available_threads / desired_chunks_per_thread_at_least).clamp(1, upper);
             let num_chunks = items / chunk_size;
             let thread_limit = if num_chunks <= available_threads {
                 (num_chunks / desired_chunks_per_thread_at_least).max(1)
