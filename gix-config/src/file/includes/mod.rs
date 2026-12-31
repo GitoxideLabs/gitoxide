@@ -1,7 +1,10 @@
-use std::path::{Path, PathBuf};
+use std::{
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 use bstr::{BStr, BString, ByteSlice, ByteVec};
-use gix_error::{OptionExt, Result, ResultExt, bail, message, not_found, validation};
+use gix_error::{ErrorExt, OptionExt, Result, ResultExt, bail, message, not_found, validation};
 use gix_parallel::OwnShared;
 use gix_ref::Category;
 
@@ -45,9 +48,6 @@ impl File {
         options: init::Options<'_>,
         mut observe: impl FnMut(&Path),
     ) -> Result {
-        if options.includes.max_depth == 0 {
-            return Ok(());
-        }
         resolve_includes(self, options, &mut State::new(&mut Vec::new(), &mut observe))
     }
 }
@@ -161,15 +161,8 @@ fn collect_includes(
     options: init::Options<'_>,
     state: &mut State<'_>,
 ) -> Result<Vec<Include>> {
-    if depth == options.includes.max_depth {
-        return if options.includes.err_on_max_depth_exceeded {
-            Err(message!(
-                "The maximum allowed length {} of the file include chain built by following nested resolve_includes is exceeded",
-                options.includes.max_depth
-            ).validation_error())
-        } else {
-            Ok(Vec::new())
-        };
+    if depth == options.includes.max_depth && !options.includes.err_on_max_depth_exceeded {
+        return Ok(Vec::new());
     }
 
     let mut includes = Vec::new();
@@ -220,41 +213,54 @@ fn load_files(
     let meta = &section.meta;
     let mut files = Vec::new();
     for (value_end, path) in section.body.values_with_end_in(&config.backing, "path") {
-        let path = crate::Path::from(path.unwrap_or_default());
+        let path = crate::Path::from(path.ok_or_raise(|| validation("Missing value for include path"))?);
         let Some(config_path) = resolve_path(path, meta.path.as_deref(), options.includes)? else {
             continue;
         };
         if !state.scanning_remote_urls {
             (state.observe)(&config_path);
         }
-        if !config_path.is_file() {
-            continue;
+        match std::fs::metadata(&config_path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(meta) if meta.is_dir() => bail!(validation(format!(
+                "Included configuration is a directory: {}",
+                config_path.display()
+            ))),
+            Ok(_) => continue,
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => continue,
+            Err(_) if options.ignore_io_errors => continue,
+            Err(err) => {
+                return Err(err.and_raise(message!(
+                    "Could not inspect included configuration at {}",
+                    config_path.display()
+                )));
+            }
+        }
+        if depth == options.includes.max_depth {
+            bail!(validation(format!(
+                "The maximum allowed length {} of the file include chain built by following nested resolve_includes is exceeded",
+                options.includes.max_depth
+            )));
         }
 
         let buf = &mut *state.buf;
         buf.clear();
-        std::io::copy(
-            &mut std::fs::File::open(&config_path).or_raise(|| {
-                message!(
-                    "Could not read included configuration file at \"{}\"",
-                    config_path.display()
-                )
-            })?,
-            buf,
-        )
-        .or_raise(|| message("Failed to copy configuration file into buffer"))?;
+        if let Err(err) = std::fs::File::open(&config_path).and_then(|mut file| std::io::copy(&mut file, buf)) {
+            if options.ignore_io_errors {
+                continue;
+            }
+            return Err(err.and_raise(message!(
+                "Could not read included configuration file at {}",
+                config_path.display()
+            )));
+        }
         let config_meta = Metadata {
             path: Some(config_path),
             trust: meta.trust,
             level: meta.level + 1,
             source: meta.source,
         };
-        let no_follow_options = init::Options {
-            includes: includes::Options::no_follow(),
-            ..options
-        };
-
-        let file = File::from_bytes_owned(buf, config_meta, no_follow_options)
+        let file = File::from_bytes_no_includes(buf, config_meta, options)
             .or_raise(|| message("Could not parse included configuration file"))?;
         let children = collect_includes(&file, depth + 1, options, state)?;
         files.push(IncludedFile {
@@ -537,16 +543,14 @@ fn gitdir_matches(
             .or_raise(|| message("Could not resolve the git directory to its real path"))?,
     )?);
 
-    let mut pattern_path = match check_interpolation_result(
-        err_on_interpolation_failure,
-        crate::Path::from(condition_path.to_owned()).interpolate(context),
-    )
-    .or_raise(|| message("Could not interpolate conditional include path"))?
-    {
-        Some(path) => gix_path::into_bstr(path)?.into_owned(),
-        // Git keeps the original condition pattern when interpolation fails.
-        None => condition_path.to_owned(),
-    };
+    let mut pattern_path =
+        match interpolate_path(condition_path.to_owned().into(), context, err_on_interpolation_failure)
+            .or_raise(|| message("Could not interpolate conditional include path"))?
+        {
+            Some(path) => gix_path::into_bstr(path)?.into_owned(),
+            // Git keeps the original condition pattern when interpolation fails.
+            None => condition_path.to_owned(),
+        };
     // NOTE: yes, only if we do path interpolation will the slashes be forced to unix separators on windows
     if pattern_path != condition_path {
         pattern_path = gix_path::to_unix_separators_on_windows(pattern_path).into_owned();
@@ -599,13 +603,18 @@ fn gitdir_matches(
     ))
 }
 
-fn check_interpolation_result(disable: bool, res: Result<impl Into<PathBuf>>) -> Result<Option<PathBuf>> {
-    if disable {
-        return res.map(|path| Some(path.into()));
+fn interpolate_path(
+    path: crate::Path,
+    context: crate::path::interpolate::Context<'_>,
+    strict: bool,
+) -> Result<Option<PathBuf>> {
+    // Git treats an explicit empty path or pattern as relative, not as a failed interpolation.
+    if path.is_empty() {
+        return Ok(Some(PathBuf::new()));
     }
-    match res {
-        Ok(good) => Ok(Some(good.into())),
-        Err(err) if err.is_validation() => Err(err),
+    match path.interpolate(context) {
+        Ok(path) => Ok(Some(path)),
+        Err(err) if strict || err.is_validation() => Err(err),
         Err(_) => Ok(None),
     }
 }
@@ -620,11 +629,10 @@ fn resolve_path(
         ..
     }: includes::Options<'_>,
 ) -> Result<Option<PathBuf>> {
-    let path = match check_interpolation_result(err_on_interpolation_failure, path.interpolate(context))
+    let Some(path) = interpolate_path(path, context, err_on_interpolation_failure)
         .or_raise(|| message("Could not interpolate include path"))?
-    {
-        Some(p) => p,
-        None => return Ok(None),
+    else {
+        return Ok(None);
     };
     let path: PathBuf = if !path.has_root() {
         if !err_on_missing_config_path && target_config_path.is_none() {
