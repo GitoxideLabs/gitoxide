@@ -578,6 +578,41 @@ fn additional_paths_keep_component_boundaries_debounce_and_loss_invalidations() 
 }
 
 #[test]
+fn additional_paths_ignore_modified_watched_parents_on_windows() {
+    for (path, kind, path_kind, matched) in [
+        // Elsewhere, like with kqueue, this can be all there is if an entry changed.
+        (
+            "/external/application",
+            EventKind::Modify,
+            PathKind::Any,
+            !cfg!(windows),
+        ),
+        // This directory isn't watched, so this can be all there is if `application` was renamed.
+        ("/external", EventKind::Modify, PathKind::Any, true),
+        ("/external/application/state", EventKind::Modify, PathKind::Any, true),
+        // Windows reports the parent as a directory if it doesn't know the name of a changed entry.
+        ("/external/application", EventKind::Modify, PathKind::Directory, true),
+        ("/external/application", EventKind::Rename, PathKind::Any, true),
+    ] {
+        let mut monitor = monitor();
+        let now = Instant::now();
+        monitor.options.worktree_coverage = None;
+        monitor.options.additional_paths = vec![InvalidationPath {
+            id: InvalidationId(1),
+            path: "/external/application/state".into(),
+            changes: Changes::default(),
+        }];
+        monitor
+            .metadata
+            .registered
+            .insert("/external/application".into(), false);
+        monitor.observe(&event(path, kind, path_kind), false, now);
+        let (_, ids) = monitor.take_invalidations(now + monitor.options.metadata_debounce);
+        assert_eq!(!ids.is_empty(), matched, "{kind:?} {path_kind:?} at {path}");
+    }
+}
+
+#[test]
 fn application_only_coverage_does_not_classify_git_dependencies() {
     let mut monitor = monitor();
     let now = Instant::now();

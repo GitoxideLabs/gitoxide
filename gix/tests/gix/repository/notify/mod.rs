@@ -1299,6 +1299,66 @@ mod topology {
         Ok(())
     }
 
+    #[test]
+    fn additional_paths_ignore_changes_to_neighbouring_files() -> TestResult {
+        let (repo, _keep) = crate::util::basic_rw_repo()?;
+        let directory = repo.git_dir().join("application");
+        std::fs::create_dir(&directory)?;
+        let [state, neighbour] = ["state", "neighbour"].map(|name| directory.join(name));
+        std::fs::write(&state, "before")?;
+        let ids = [InvalidationId(1), InvalidationId(2)];
+        let mut monitor = repo.monitor(Options {
+            worktree_coverage: None,
+            additional_paths: [&state, &neighbour]
+                .into_iter()
+                .zip(ids)
+                .map(|(path, id)| InvalidationPath {
+                    id,
+                    path: path.clone(),
+                    changes: Changes::default(),
+                })
+                .collect(),
+            ..Options::default()
+        })?;
+        let mut reported_until_quiet = |description: &str| {
+            let (mut reported, mut quiet_since) = (Vec::new(), Instant::now());
+            wait_for(&mut monitor, &repo, description, |out| {
+                reported.extend_from_slice(&out.additional_invalidations);
+                if out.statistics.received != 0 || !out.additional_invalidations.is_empty() {
+                    quiet_since = Instant::now();
+                }
+                !reported.is_empty() && quiet_since.elapsed() >= Duration::from_millis(500)
+            });
+            reported.sort();
+            reported.dedup();
+            reported
+        };
+        assert_eq!(
+            reported_until_quiet("the baseline"),
+            ids,
+            "registration reports all paths"
+        );
+        std::fs::write(&neighbour, "created")?;
+        assert_eq!(
+            reported_until_quiet("the creation"),
+            ids[1..],
+            "creating a file only affects that file"
+        );
+        std::fs::remove_file(&neighbour)?;
+        assert_eq!(
+            reported_until_quiet("the removal"),
+            ids[1..],
+            "removing a file only affects that file"
+        );
+        std::fs::write(&state, "after")?;
+        assert_eq!(
+            reported_until_quiet("the write"),
+            ids[..1],
+            "changes to the other file are still reported"
+        );
+        Ok(())
+    }
+
     pub(super) fn wait_for(
         monitor: &mut RepositoryMonitor,
         repo: &gix::Repository,
