@@ -501,7 +501,12 @@ A `zizmor` suppression does not waive this check.
 The OID check does not apply to `docker://` images.
 
 Housekeeping checks OID syntax offline, accepting either length (40 hexadecimal digits for
-SHA-1 or 64 for SHA-256).
+SHA-1 or 64 for SHA-256). CI also checks that the length matches the referenced repository’s
+hash algorithm. To run this additional check locally with an authenticated GitHub CLI:
+
+```bash
+cargo run --profile qa --locked -p internal-tools --no-default-features --bin qa -- exec check-pin-lengths
+```
 
 QA parses workflow and action YAML directly in Rust. The same parser is available as
 `cargo run --locked -p internal-tools -- yaml-to-json FILE`; omit `FILE` or use `-` to read stdin.

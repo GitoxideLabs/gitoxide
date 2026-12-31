@@ -1,6 +1,38 @@
 #!/usr/bin/env bash
 set -eu -o pipefail
 
+if [[ ${1:-} == pins ]]; then
+    git init -q
+    mkdir -p .github/workflows
+    sha1=0123456789abcdef0123456789abcdef01234567
+    sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    # Vary the length of the org/tools pin here while keeping the parallel step at 40 digits.
+    tools_pin=$sha1
+    if [[ ${2:-} == mixed-lengths ]]; then
+        tools_pin=$sha256
+    fi
+    cat >.github/workflows/cifuzz.yml <<EOF
+jobs:
+  build:
+    steps:
+      - uses: google/oss-fuzz/infra/cifuzz/actions/build_fuzzers@master
+      - uses: docker://alpine:3
+      - uses: ./
+      - parallel:
+          - uses: Org/Tools/build@$sha1
+  shared:
+    uses: Other/Workflows/.github/workflows/check.yml@$sha256
+EOF
+    cat >action.yml <<EOF
+runs:
+  using: composite
+  steps:
+    - uses: org/tools@$tools_pin
+    - uses: tools/nested@$sha256
+EOF
+    exit 0
+fi
+
 if [[ ${1:-} == links ]]; then
     gix_testtools_require_symlinks
     git init -q replaced

@@ -16,8 +16,9 @@ pub fn execute(root: &Path, args: &[String]) -> Result<()> {
     let (operation, args) = args.split_first().ok_or_raise(|| message("Missing QA operation"))?;
     match operation.as_str() {
         "badge" if args.is_empty() => badge(root),
-        "workflows" if args.is_empty() => workflows(root),
-        "local-actions" if args.is_empty() => local_actions(root),
+        "workflows" if args.is_empty() => workflows(root).map(drop),
+        "local-actions" if args.is_empty() => local_actions(root).map(drop),
+        "check-pin-lengths" if args.is_empty() => check_pin_lengths(root, github_hash_algorithm),
         "mode" if args.is_empty() => mode(root),
         "module-docs" if args.is_empty() => super::module_docs::check(&super::plan::metadata(root)?),
         "msrv" if args.is_empty() => msrv(root),
@@ -141,7 +142,49 @@ fn badge(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn workflows(root: &Path) -> Result<()> {
+#[derive(Debug)]
+struct ActionPin {
+    repository: String,
+    reference: String,
+}
+
+fn github_hash_algorithm(repository: &str) -> Result<String> {
+    let response = output(Command::new("gh").args([
+        "api",
+        "--hostname",
+        "github.com",
+        &format!("repos/{repository}/hash-algorithm"),
+        "--jq",
+        ".hash_algorithm",
+    ]))?;
+    Ok(std::str::from_utf8(&response)
+        .or_raise(|| message!("Read hash algorithm for {repository}"))?
+        .trim()
+        .to_owned())
+}
+
+fn check_pin_lengths(root: &Path, mut lookup: impl FnMut(&str) -> Result<String>) -> Result<()> {
+    let mut by_repo = BTreeMap::<_, Vec<_>>::new();
+    for pin in workflows(root)?.into_iter().chain(local_actions(root)?) {
+        by_repo.entry(pin.repository).or_default().push(pin.reference);
+    }
+    for (repo, references) in by_repo {
+        let algorithm = lookup(&repo).or_raise(|| message!("Get GitHub hash algorithm for {repo}"))?;
+        let digits = match algorithm.as_str() {
+            "sha1" => 40,
+            "sha256" => 64,
+            _ => bail!("Unknown GitHub hash algorithm {algorithm:?} for {repo}"),
+        };
+        if let Some(reference) = references.iter().find(|oid| oid.len() != digits) {
+            bail!("{repo} uses {algorithm} and requires a {digits}-digit commit OID, got {reference:?}");
+        }
+    }
+    Ok(())
+}
+
+/// Check workflows in the repository at `root` and return their external action and reusable workflow pins.
+fn workflows(root: &Path) -> Result<Vec<ActionPin>> {
+    let mut pins = Vec::new();
     let mut paths = fs::read_dir(root.join(".github/workflows"))
         .or_raise(|| message("List GitHub workflows"))?
         .map(|entry| entry.map(|entry| entry.path()))
@@ -155,13 +198,17 @@ fn workflows(root: &Path) -> Result<()> {
         let input = fs::read(path).or_raise(|| message!("Read workflow {}", path.display()))?;
         let document =
             internal_tools::yaml_to_json(&input).or_raise(|| message!("Parse workflow {}", path.display()))?;
-        validate_workflow(path, &document).or_raise(|| message!("Check workflow {}", path.display()))?;
+        let workflow_pins =
+            validate_workflow(path, &document).or_raise(|| message!("Check workflow {}", path.display()))?;
+        pins.extend(workflow_pins);
     }
-    Ok(())
+    Ok(pins)
 }
 
-// Check every definition, including nested actions and ones no workflow calls yet.
-fn local_actions(root: &Path) -> Result<()> {
+/// Check local action definitions in the repository at `root` and return their external action pins.
+/// Include nested actions and ones no workflow calls yet.
+fn local_actions(root: &Path) -> Result<Vec<ActionPin>> {
+    let mut pins = Vec::new();
     let files = output(git(root)?.args([
         "ls-files",
         "--cached",
@@ -188,14 +235,17 @@ fn local_actions(root: &Path) -> Result<()> {
         }
         let input = fs::read(root.join(&path)).or_raise(|| message!("Read action {}", path.display()))?;
         let document = internal_tools::yaml_to_json(&input).or_raise(|| message!("Parse action {}", path.display()))?;
-        validate_action(&document).or_raise(|| message!("Check action {}", path.display()))?;
+        let action_pins = validate_action(&document).or_raise(|| message!("Check action {}", path.display()))?;
+        pins.extend(action_pins);
     }
-    Ok(())
+    Ok(pins)
 }
 
-fn validate_action(document: &Value) -> Result<()> {
+/// Check composite action steps in `document` and return their external action pins.
+fn validate_action(document: &Value) -> Result<Vec<ActionPin>> {
+    let mut pins = Vec::new();
     let Some(runs) = action_field(document, "runs")? else {
-        return Ok(());
+        return Ok(pins);
     };
     if action_field(runs, "using")?
         .and_then(Value::as_str)
@@ -205,10 +255,10 @@ fn validate_action(document: &Value) -> Result<()> {
             .and_then(Value::as_array)
             .ok_or_raise(|| message("Composite action needs a runs.steps list"))?;
         for step in steps {
-            validate_step("Composite action", step, None)?;
+            validate_step("Composite action", step, None, &mut pins)?;
         }
     }
-    Ok(())
+    Ok(pins)
 }
 
 fn dependencies(job: &Value) -> Result<Vec<&str>> {
@@ -241,17 +291,21 @@ fn workflow_jobs(document: &Value) -> Result<&Map<String, Value>> {
         .ok_or_raise(|| message("Workflow is missing jobs"))
 }
 
-fn validate_workflow(path: &Path, document: &Value) -> Result<()> {
+/// Check the workflow in `document` and return its external action and reusable workflow pins.
+/// The workflow's `path` determines which file-specific checks and exceptions apply.
+fn validate_workflow(path: &Path, document: &Value) -> Result<Vec<ActionPin>> {
     let jobs = workflow_jobs(document)?;
-    validate_jobs(path, jobs)?;
+    let pins = validate_jobs(path, jobs)?;
     if path.file_name() == Some(OsStr::new("ci.yml")) {
         validate_ci_yml_jobs(jobs)?;
     }
-    Ok(())
+    Ok(pins)
 }
 
-/// Check dependencies, pins, paths and checkout credentials in the `jobs` of workflow `path`.
-fn validate_jobs(path: &Path, jobs: &Map<String, Value>) -> Result<()> {
+/// Check `needs` references, pins, paths and checkout credentials in the `jobs` of workflow `path`.
+/// Return the pins for external actions and reusable workflows.
+fn validate_jobs(path: &Path, jobs: &Map<String, Value>) -> Result<Vec<ActionPin>> {
+    let mut pins = Vec::new();
     for (name, job) in jobs {
         for dependency in dependencies(job)? {
             if !jobs.contains_key(dependency) {
@@ -260,15 +314,15 @@ fn validate_jobs(path: &Path, jobs: &Map<String, Value>) -> Result<()> {
         }
         let location = format!("Job {name}");
         if let Some(uses) = parse_uses(&location, job)? {
-            validate_uses(&location, &uses, None)?;
+            validate_uses(&location, &uses, None, &mut pins)?;
         }
         if let Some(steps) = action_field(job, "steps")?.and_then(Value::as_array) {
             for step in steps {
-                validate_step(&location, step, Some(path))?;
+                validate_step(&location, step, Some(path), &mut pins)?;
             }
         }
     }
-    Ok(())
+    Ok(pins)
 }
 
 /// Check the job set, downstream policy and `Tests pass` gate in the `jobs` from `ci.yml`.
@@ -341,13 +395,18 @@ fn parse_uses<'a>(location: &str, item: &'a Value) -> Result<Option<Uses<'a>>> {
     Ok(Some(Uses { raw, path, kind }))
 }
 
-/// Check the path and pin in `uses`, reporting errors at `location`.
+/// Check the path and pin in `uses`, reporting errors at `location`. Append any pin to `pins`.
 /// `step_workflow` supplies the workflow path for the CIFuzz exceptions. It is `None` for
 /// reusable workflow calls and steps in composite actions.
 ///
 /// GitHub resolves `actions//checkout` and `actions/checKout` (Kelvin sign) to `actions/checkout`.
 /// Reject both here because the ASCII case comparison in [`validate_step`] would miss them.
-fn validate_uses(location: &str, uses: &Uses<'_>, step_workflow: Option<&Path>) -> Result<()> {
+fn validate_uses(
+    location: &str,
+    uses: &Uses<'_>,
+    step_workflow: Option<&Path>,
+    pins: &mut Vec<ActionPin>,
+) -> Result<()> {
     fn allowed_name(name: &str) -> bool {
         name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
     }
@@ -366,12 +425,13 @@ fn validate_uses(location: &str, uses: &Uses<'_>, step_workflow: Option<&Path>) 
     let UsesKind::External(reference) = uses.kind else {
         return Ok(());
     };
-    if !path.contains('/') {
+    let Some((owner, rest)) = path.split_once('/') else {
         bail!("{location} must specify both an owner and a repository in {raw:?}");
-    }
+    };
+    let repo = rest.split_once('/').map_or(rest, |(repo, _)| repo);
     // GitHub accepts a leading space or tab before the owner. Both are ASCII,
     // but either would prevent a case-insensitive match with `actions/checkout`.
-    if !path.split('/').take(2).all(allowed_name) {
+    if !allowed_name(owner) || !allowed_name(repo) {
         bail!(
             "{location} must use only ASCII letters, digits, '-', '_' and '.' in the owner and repository in {raw:?}"
         );
@@ -388,22 +448,26 @@ fn validate_uses(location: &str, uses: &Uses<'_>, step_workflow: Option<&Path>) 
     if !matches!(reference.len(), 40 | 64) || !reference.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("{location} must pin {raw:?} to a full commit OID");
     }
+    pins.push(ActionPin {
+        repository: format!("{owner}/{repo}").to_ascii_lowercase(),
+        reference: reference.to_owned(),
+    });
     Ok(())
 }
 
-/// Check `step` and its parallel steps.
+/// Check `step` and its parallel steps, appending external action pins to `pins`.
 /// Use `location` in diagnostics. `workflow` is the enclosing workflow's path,
 /// or `None` for steps in a composite action.
-fn validate_step(location: &str, step: &Value, workflow: Option<&Path>) -> Result<()> {
+fn validate_step(location: &str, step: &Value, workflow: Option<&Path>, pins: &mut Vec<ActionPin>) -> Result<()> {
     if let Some(steps) = action_field(step, "parallel")?.and_then(Value::as_array) {
         for step in steps {
-            validate_step(location, step, workflow)?;
+            validate_step(location, step, workflow, pins)?;
         }
     }
     let Some(uses) = parse_uses(location, step)? else {
         return Ok(());
     };
-    validate_uses(location, &uses, workflow)?;
+    validate_uses(location, &uses, workflow, pins)?;
     if matches!(uses.kind, UsesKind::External(_))
         && uses.path.eq_ignore_ascii_case("actions/checkout")
         && step["with"]["persist-credentials"] != false
@@ -1250,6 +1314,56 @@ mod tests {
         assert!(
             validate_action(&missing).is_err(),
             "composite actions require runs.steps"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn action_pin_lengths_match_repository_hash_algorithms() -> gix_error::TestResult {
+        if gix_testtools::run_in_isolated_process()? {
+            return Ok(());
+        }
+        let root = gix_testtools::scripted_fixture_read_only_with_args("make_qa_actions.sh", ["pins"])?;
+        // The workflow and composite action both use org/tools, with different casing.
+        // Each also references one repository the other doesn't.
+        let algorithms = BTreeMap::from([
+            ("org/tools", "sha1"),
+            ("other/workflows", "sha256"),
+            ("tools/nested", "sha256"),
+        ]);
+        let mut remaining_lookups = algorithms.clone();
+        check_pin_lengths(&root, |repo| {
+            remaining_lookups
+                .remove(repo)
+                .map(String::from)
+                .ok_or_raise(|| message!("unexpected or repeated lookup for {repo}"))
+        })?;
+        assert!(remaining_lookups.is_empty(), "missing lookups: {remaining_lookups:?}");
+
+        // With both lengths for org/tools, checking only the first or last pin would miss one case.
+        let mixed =
+            gix_testtools::scripted_fixture_read_only_with_args("make_qa_actions.sh", ["pins", "mixed-lengths"])?;
+        for (fixture, repo, algorithm) in [
+            (&root, "other/workflows", "sha1"),
+            (&root, "org/tools", "sha256"),
+            (&mixed, "org/tools", "sha1"),
+            (&mixed, "org/tools", "sha256"),
+        ] {
+            let mut reported = algorithms.clone();
+            reported.insert(repo, algorithm);
+            let error = check_pin_lengths(fixture, |name| Ok(reported[name].into()))
+                .expect_err("a syntactically valid pin can have the wrong length");
+            let diagnostic = error.to_string();
+            assert!(
+                diagnostic.contains(repo) && diagnostic.contains(algorithm),
+                "{diagnostic}"
+            );
+        }
+        let error = check_pin_lengths(&root, |_| Ok("unknown".into())).expect_err("unknown algorithms must fail");
+        assert!(error.to_string().contains("Unknown GitHub hash algorithm"), "{error}");
+        assert!(
+            check_pin_lengths(&root, |_| bail!("API unavailable")).is_err(),
+            "failed lookups must fail the check"
         );
         Ok(())
     }
