@@ -12,3 +12,6 @@
 
 # The I/O error case depends on symlink availability.
 /include-boundaries.tar
+
+# Symlink availability is detected on the host running the tests.
+/gitdir-relative-config.tar

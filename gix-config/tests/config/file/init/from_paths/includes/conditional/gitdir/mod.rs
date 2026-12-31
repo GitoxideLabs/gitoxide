@@ -8,6 +8,14 @@ use util::{Condition, GitEnv, assert_section_value};
 use crate::file::init::from_paths::escape_backslashes;
 
 #[test]
+fn empty_patterns_match_after_adding_the_implicit_prefix() -> TestResult {
+    for condition in ["gitdir:", "gitdir/i:"] {
+        assert_section_value(Condition::new(condition), GitEnv::repo_name("worktree")?)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn relative_path_with_trailing_slash_matches_like_star_star() -> TestResult {
     assert_section_value(Condition::new("gitdir:worktree/"), GitEnv::repo_name("worktree")?).map_err(Into::into)
 }
@@ -224,6 +232,41 @@ fn dot_slash_path_with_dot_git_suffix_matches() -> TestResult {
         Condition::new("gitdir:./worktree/.git").set_user_config_instead_of_repo_config(),
         GitEnv::repo_name("worktree")?,
     )?)
+}
+
+#[test]
+fn dot_slash_matches_the_literal_real_config_parent() -> TestResult {
+    use gix_config::{File, Source};
+
+    let fixture = gix_testtools::scripted_fixture_read_only("gitdir-relative-config.sh")?;
+    if !gix_testtools::fixture_has_symlinks(&fixture)? {
+        return Ok(());
+    }
+    for source in ["[d]", "link"] {
+        for repo in ["[d]", "d"] {
+            let source_dir = fixture.join(source);
+            let git_dir = fixture.join(repo).join("repo/.git");
+            let mut config = File::from_path_no_includes(source_dir.join("root"), Source::Local)?;
+            config.resolve_includes(super::options_with_git_dir(&git_dir))?;
+            let expected = std::fs::read_to_string(source_dir.join(format!("expected-{repo}")))?;
+            assert_eq!(
+                config.string("test.marker"),
+                expected.lines().next().map(crate::file::bstring),
+                "Git and gix agree for {source}/root and {repo}/repo"
+            );
+        }
+    }
+    #[cfg(unix)]
+    {
+        let mut config = File::from_path_no_includes(fixture.join("link/parent-of-root"), Source::Local)?;
+        config.resolve_includes(super::options_with_git_dir(&fixture.join("[d]/repo/.git")))?;
+        assert_eq!(
+            config.raw_value("test.marker")?,
+            std::fs::read_to_string(fixture.join("link/expected-parent-of-root"))?.trim_end(),
+            "a parent component at the filesystem root is harmless"
+        );
+    }
+    Ok(())
 }
 
 #[test]
