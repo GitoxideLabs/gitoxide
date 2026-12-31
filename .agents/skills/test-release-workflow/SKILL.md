@@ -44,10 +44,10 @@ Confirm all of the following:
 - The **only** push URL is for the intended fork. GitHub returns that exact repository, `fork: true`
   and `GitoxideLabs/gitoxide` as the source (also check the parent for a direct fork).
 - `DRY_RUN_RELEASE` is `true`, `yes` or `1`. A test tag alone does not prevent publication.
-- The discussion exists in that fork, is dedicated to testing and its URL exactly matches
-  `RELEASE_ANNOUNCEMENTS_URL`. Its title starts with the word `test`, case insensitive, optionally
-  preceded by `[` or `(`. A bad URL can fail the run after publication. Even a draft run posts
-  a comment saying the version has been released.
+- Discussions are enabled in the fork. The dedicated test discussion exists and its URL exactly
+  matches `RELEASE_ANNOUNCEMENTS_URL`. Its title starts with the word `test`, case insensitive,
+  optionally preceded by `[` or `(`. A bad URL can fail the run after publication. Even a draft run
+  posts a comment saying the version has been released.
 
 ## Push a single test tag
 
@@ -83,14 +83,17 @@ git push --no-follow-tags "${remote:?}" "${commit:?}:refs/tags/${tag:?}"
 
 ## Check the result
 
-Find the fork's `push` run by tag and commit. Set `run_id` to its `databaseId`. Track it through
-completion and inspect jobs and logs, including skipped steps.
+Match the fork's `push` run by both `headBranch` (the tag name) and `headSha` (the commit ID).
+For an existing annotated tag, get the commit ID from the line ending in `^{}` in the output of
+`git ls-remote --tags "$(git remote get-url --push "$remote")" "refs/tags/$tag^{}"`.
+Set `run_id` to the matching run's `databaseId`. Track it through completion and inspect job and
+step outcomes, including skipped steps. Use `--log` to inspect relevant logs.
 
 ```bash
 gh run list --repo "$fork" --workflow release.yml --event push --commit "$commit" \
   --json databaseId,headBranch,headSha,status,conclusion,url
 gh run watch "$run_id" --repo "$fork"
-gh run view "$run_id" --repo "$fork" --log
+gh run view "$run_id" --repo "$fork" --verbose
 gh release view "$tag" --repo "$fork" --json tagName,isDraft,assets
 ```
 
