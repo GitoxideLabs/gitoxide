@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 
 use crate::{
     File,
-    file::{Metadata, init::Options},
+    file::{Metadata, includes, init::Options},
 };
 
 /// Instantiation from one or more paths
@@ -34,9 +34,10 @@ impl File {
         .or_raise(|| message("Could not initialize configuration from a path"))
     }
 
-    /// Constructs a `git-config` file from the provided metadata, which must include a path to read from or be ignored.
+    /// Constructs a `git-config` file from `path_meta`, skipping metadata without a path.
     /// Returns `Ok(None)` if there was not a single input path provided, which is a possibility due to
     /// [`Metadata::path`] being an `Option`.
+    /// `options` controls parsing and include resolution. Remote URL conditions can look ahead across all loaded files.
     /// If an input path doesn't exist, the entire operation will abort. See [`from_paths_metadata_buf()`][Self::from_paths_metadata_buf()]
     /// for a more powerful version of this method.
     pub fn from_paths_metadata(
@@ -56,7 +57,8 @@ impl File {
     /// Like [`from_paths_metadata()`][Self::from_paths_metadata()], but will use `buf` to temporarily store the config file
     /// contents for parsing instead of allocating an own buffer.
     ///
-    /// If `err_on_nonexisting_paths` is false, instead of aborting with error, we will continue to the next path instead.
+    /// `path_meta` supplies the paths to load and `options` controls parsing and include resolution.
+    /// If `err_on_non_existing_paths` is false, skip missing paths.
     pub fn from_paths_metadata_buf(
         path_meta: &mut dyn Iterator<Item = Metadata>,
         buf: &mut Vec<u8>,
@@ -107,7 +109,7 @@ impl File {
             }
             meta.path = Some(path);
 
-            let config = Self::from_bytes_owned(buf, meta, options)
+            let config = Self::from_bytes_no_includes(buf, meta, options)
                 .or_raise(|| message("Could not initialize configuration from a path"))?;
             match &mut target {
                 None => {
@@ -117,6 +119,11 @@ impl File {
                     target.append(config)?;
                 }
             }
+        }
+        if let Some(config) = target.as_mut() {
+            includes::resolve(config, buf, options)
+                .or_raise(|| message("Could not resolve configuration includes"))
+                .or_raise(|| message("Could not initialize configuration from a path"))?;
         }
         Ok(target)
     }

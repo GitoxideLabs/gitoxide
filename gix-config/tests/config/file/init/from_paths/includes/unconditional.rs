@@ -134,6 +134,28 @@ fn multiple_paths_in_one_section() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn next_sources_frontmatter_follows_the_entire_include() -> TestResult {
+    let dir = crate::scripted_fixture_read_only("multi-path-includes.sh")?;
+    let config = File::from_paths_metadata(into_meta([dir.join("first"), dir.join("second")]), follow_options())?
+        .expect("both sources exist");
+    assert_eq!(
+        config.to_string(),
+        "[include]
+path=child
+# child
+[include]
+path=note
+# note
+# second source
+[core]
+value=second
+",
+        "the next source's comment follows the child's postmatter on a separate line"
+    );
+    Ok(())
+}
+
 #[cfg(windows)]
 #[test]
 fn rooted_include_uses_the_current_drive_without_an_including_file() -> TestResult {

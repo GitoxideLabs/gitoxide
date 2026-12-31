@@ -122,6 +122,22 @@ fn from_git_dir() -> TestResult {
 
 #[test]
 #[serial]
+fn from_git_dir_matches_global_conditions_against_local_urls() -> TestResult {
+    let fixture = crate::scripted_fixture_read_only("include-remote-urls.sh")?;
+    let _environment =
+        gix_testtools::isolate_git_environment()?.set("GIT_CONFIG_GLOBAL", fixture.join("global").to_string_lossy());
+    let config = gix_config::File::from_git_dir(fixture.join("repo/.git"), None)?;
+    let expected = std::fs::read_to_string(fixture.join("expected"))?;
+    assert_eq!(
+        config.raw_values("test.marker")?,
+        expected.lines().collect::<Vec<_>>(),
+        "global conditions see URLs from local includes"
+    );
+    Ok(())
+}
+
+#[test]
+#[serial]
 fn from_git_dir_with_worktree_extension() -> TestResult {
     let _environment = gix_testtools::isolate_git_environment()?;
     let fixture = crate::scripted_fixture_read_only("config_with_worktree_extension.sh")?;

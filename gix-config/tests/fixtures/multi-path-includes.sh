@@ -38,6 +38,12 @@ value=last
 marker=last
 ' >last
 
+# The next source's leading comment must follow the entire preceding expansion,
+# even when that expansion ends in an unterminated comment of its own.
+printf '[include]\npath=child\n' >first
+printf '# child\n[include]\npath=note\n' >child
+printf '# second source\n[core]\nvalue=second\n' >second
+
 for key in core.value include.path include.marker; do
   git config --file config --includes --get-all "$key" >"$key"
 done

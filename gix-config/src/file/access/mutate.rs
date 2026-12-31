@@ -420,38 +420,12 @@ impl File {
         } else {
             insert_after.or_else(|| self.section_order.last().copied())
         };
-        let separator = if let Some(first) = other.frontmatter_events.first() {
-            let lhs = match postmatter_section {
-                Some(id) => self
-                    .frontmatter_post_section
-                    .get(&id)
-                    .map_or(&[][..], |events| events.as_slice()),
-                None => self.frontmatter_events.as_slice(),
-            };
-            let newlines =
-                newlines_needed(lhs, &self.backing).saturating_sub(usize::from(matches!(first, Event::Newline(_))));
-            (newlines != 0)
-                .then(|| {
-                    let nl = self.detect_newline_style_smallvec();
-                    let mut separator = smallvec::SmallVec::<[u8; 4]>::new();
-                    for _ in 0..newlines {
-                        separator.extend_from_slice(&nl);
-                    }
-                    Span::append(&mut self.backing, &separator).map(Event::Newline)
-                })
-                .transpose()?
-        } else {
-            None
-        };
         other.rebase_events(self.backing.len())?;
         self.backing.extend_from_slice(&other.backing);
 
-        fn extend_with_separator(lhs: &mut FrontMatterEvents, separator: Option<Event>, rhs: FrontMatterEvents) {
-            if let Some(separator) = separator {
-                lhs.push(separator);
-            }
-            lhs.extend(rhs);
-        }
+        // Inserting an include must leave the following source's preamble after the entire expansion.
+        let trailing = insert_after.and_then(|id| self.frontmatter_post_section.remove(&id));
+        self.append_matter(postmatter_section, other.frontmatter_events)?;
         for id in std::mem::take(&mut other.section_order) {
             let section = other.sections.remove(&id).expect("present");
 
@@ -469,18 +443,41 @@ impl File {
             }
         }
 
-        if other.frontmatter_events.is_empty() {
-            return Ok(());
+        if let Some(trailing) = trailing {
+            self.append_matter(insert_after, trailing)?;
         }
+        Ok(())
+    }
 
-        match postmatter_section {
-            Some(last_id) => extend_with_separator(
-                self.frontmatter_post_section.entry(last_id).or_default(),
-                separator,
-                other.frontmatter_events,
-            ),
-            None => extend_with_separator(&mut self.frontmatter_events, separator, other.frontmatter_events),
-        }
+    fn append_matter(&mut self, after: Option<SectionId>, events: FrontMatterEvents) -> Result {
+        let Some(first) = events.first() else {
+            return Ok(());
+        };
+        let previous = match after {
+            Some(id) => self
+                .frontmatter_post_section
+                .get(&id)
+                .map_or(&[][..], |events| events.as_slice()),
+            None => self.frontmatter_events.as_slice(),
+        };
+        let newlines =
+            newlines_needed(previous, &self.backing).saturating_sub(usize::from(matches!(first, Event::Newline(_))));
+        let separator = if newlines != 0 {
+            let nl = self.detect_newline_style_smallvec();
+            let mut separator = smallvec::SmallVec::<[u8; 4]>::new();
+            for _ in 0..newlines {
+                separator.extend_from_slice(&nl);
+            }
+            Some(Event::Newline(Span::append(&mut self.backing, &separator)?))
+        } else {
+            None
+        };
+        let dest = match after {
+            Some(id) => self.frontmatter_post_section.entry(id).or_default(),
+            None => &mut self.frontmatter_events,
+        };
+        dest.extend(separator);
+        dest.extend(events);
         Ok(())
     }
 
