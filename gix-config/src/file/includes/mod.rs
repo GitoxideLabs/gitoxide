@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use bstr::{BStr, BString, ByteSlice, ByteVec};
-use gix_error::{OptionExt, Result, ResultExt, message, not_found};
+use gix_error::{OptionExt, Result, ResultExt, bail, message, not_found, validation};
 use gix_parallel::OwnShared;
 use gix_ref::Category;
 
@@ -18,8 +18,8 @@ impl File {
     /// `gitdir` and `gitdir/i` conditions match the strictly resolved Git directory first, then its absolute spelling
     /// without resolving symlinks. A relative Git directory requires a working directory in
     /// [`conditional::Context`]. On Windows, drive-less rooted include paths use the current drive.
-    /// `hasconfig:remote.*.url` sees URLs from all active includes regardless of order, except for
-    /// files included directly or indirectly by another `hasconfig` condition.
+    /// `hasconfig:remote.*.url` looks ahead for URLs across the input sources and their includes.
+    /// During that scan, files reached through conditional includes cannot declare remote URLs.
     /// `hostname:<glob>` matches the hostname provided by [`conditional::Context::hostname`] case-sensitively,
     /// even outside a repository.
     /// `options` controls path interpolation, condition matching, and include depth.
@@ -30,11 +30,6 @@ impl File {
     ///   times. It's recommended use is as part of a multi-step bootstrapping which needs fine-grained control,
     ///   and unless that's given one should prefer one of the other ways of initialization that resolve includes
     ///   at the right time.
-    ///
-    /// # Deviation
-    ///
-    /// - `hasconfig:remote.*.url` will not prevent itself to include files with `[remote "name"]\nurl = x` values, but it also
-    ///   won't match them, i.e. one cannot include something that will cause the condition to match or to always be true.
     pub fn resolve_includes(&mut self, options: init::Options<'_>) -> Result {
         self.resolve_includes_with_observer(options, |_| {})
     }
@@ -66,6 +61,7 @@ struct State<'a> {
     observe: &'a mut dyn FnMut(&Path),
     hostname: Option<Result<BString>>,
     needs_remote_urls: bool,
+    scanning_remote_urls: bool,
 }
 
 impl<'a> State<'a> {
@@ -75,12 +71,17 @@ impl<'a> State<'a> {
             observe,
             hostname: None,
             needs_remote_urls: false,
+            scanning_remote_urls: false,
         }
     }
 }
 
 enum Include {
-    Files(SectionId, Vec<IncludedFile>),
+    Files {
+        id: SectionId,
+        conditional: bool,
+        files: Vec<IncludedFile>,
+    },
     HasConfig(SectionId, BString),
 }
 
@@ -95,26 +96,63 @@ fn resolve_includes(config: &mut File, options: init::Options<'_>, state: &mut S
     let includes = collect_includes(config, 0, options, state)?;
     let mut urls = Vec::new();
     if state.needs_remote_urls {
-        collect_remote_urls(config, &includes, &mut urls);
+        // Read deferred branches without reporting them as active includes.
+        state.scanning_remote_urls = true;
+        collect_remote_urls(config, &includes, 0, false, &mut urls, options, state)?;
+        state.scanning_remote_urls = false;
     }
     insert_includes(config, includes, 0, &urls, options, state)
 }
 
-fn collect_remote_urls(config: &File, includes: &[Include], urls: &mut Vec<BString>) {
+fn collect_remote_urls(
+    config: &File,
+    includes: &[Include],
+    depth: u8,
+    forbid_urls: bool,
+    urls: &mut Vec<BString>,
+    options: init::Options<'_>,
+    state: &mut State<'_>,
+) -> Result {
     let name = crate::parse::section::Name::from_str_unchecked("remote");
     if let Some(remotes) = config.section_lookup_tree.get(&name) {
         for id in remotes.by_subsection.values().flatten() {
             let remote = &config.sections[id];
-            urls.extend(remote.body.values_implicit_in(&config.backing, "url").flatten());
+            let mut values = remote.body.values_implicit_in(&config.backing, "url");
+            if forbid_urls && values.next().is_some() {
+                bail!(validation(format!(
+                    "Conditional includes cannot define remote URLs while resolving hasconfig: {}",
+                    remote
+                        .meta
+                        .path
+                        .as_deref()
+                        .map_or_else(|| "configuration".into(), |path| path.display().to_string())
+                )));
+            }
+            urls.extend(values.flatten());
         }
     }
     for include in includes {
-        if let Include::Files(_, files) = include {
-            for IncludedFile { file, children, .. } in files {
-                collect_remote_urls(file, children, urls);
+        let deferred;
+        let (files, conditional) = match include {
+            Include::Files { conditional, files, .. } => (files.as_slice(), *conditional),
+            Include::HasConfig(id, _) => {
+                deferred = load_files(config, *id, depth, options, state)?;
+                (deferred.as_slice(), true)
             }
+        };
+        for IncludedFile { file, children, .. } in files {
+            collect_remote_urls(
+                file,
+                children,
+                depth + 1,
+                forbid_urls || conditional,
+                urls,
+                options,
+                state,
+            )?;
         }
     }
+    Ok(())
 }
 
 fn collect_includes(
@@ -139,16 +177,19 @@ fn collect_includes(
         let section = &config.sections[&id];
         let header = &section.header;
         let name = header.name.as_bstr_in(&config.backing);
-        if name.eq_ignore_ascii_case(b"includeIf")
-            && let Some(condition) = &header.subsection_name
-        {
-            let condition = condition.value_in(&config.backing);
-            if let Some(pattern) = condition.strip_prefix(b"hasconfig:remote.*.url:") {
-                state.needs_remote_urls = true;
-                includes.push(Include::HasConfig(id, pattern.into()));
+        let conditional = name.eq_ignore_ascii_case(b"includeIf");
+        if conditional && let Some(condition) = &header.subsection_name {
+            if section.body.num_values() == 0 {
                 continue;
             }
-            if !include_condition_match(
+            let condition = condition.value_in(&config.backing);
+            if let Some(pattern) = condition.strip_prefix(b"hasconfig:remote.*.url:") {
+                if !state.scanning_remote_urls {
+                    state.needs_remote_urls = true;
+                    includes.push(Include::HasConfig(id, pattern.into()));
+                    continue;
+                }
+            } else if !include_condition_match(
                 condition,
                 section.meta.path.as_deref(),
                 options.includes,
@@ -159,7 +200,11 @@ fn collect_includes(
         } else if !name.eq_ignore_ascii_case(b"include") || header.subsection_name.is_some() {
             continue;
         }
-        includes.push(Include::Files(id, load_files(config, id, depth, options, state)?));
+        includes.push(Include::Files {
+            id,
+            conditional,
+            files: load_files(config, id, depth, options, state)?,
+        });
     }
     Ok(includes)
 }
@@ -179,7 +224,9 @@ fn load_files(
         let Some(config_path) = resolve_path(path, meta.path.as_deref(), options.includes)? else {
             continue;
         };
-        (state.observe)(&config_path);
+        if !state.scanning_remote_urls {
+            (state.observe)(&config_path);
+        }
         if !config_path.is_file() {
             continue;
         }
@@ -229,7 +276,7 @@ fn insert_includes(
 ) -> Result {
     for include in includes {
         let (id, files) = match include {
-            Include::Files(id, files) => (id, files),
+            Include::Files { id, files, .. } => (id, files),
             Include::HasConfig(id, pattern) => {
                 if !urls.iter().any(|url| {
                     gix_glob::wildmatch(

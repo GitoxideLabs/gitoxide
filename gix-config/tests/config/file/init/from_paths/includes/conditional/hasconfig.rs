@@ -31,11 +31,37 @@ fn globs() -> TestResult {
 }
 
 #[test]
-fn cycle_breaker() -> TestResult {
-    for name in ["cycle-breaker-direct", "cycle-breaker-indirect"] {
-        let (_config, _root) = config_with_includes(name)?;
+fn rejects_remote_urls_in_direct_and_nested_hasconfig_includes() -> TestResult {
+    for name in ["forbidden-url-direct", "forbidden-url-nested"] {
+        let err = config_with_includes(name).expect_err("remote URLs in a hasconfig branch are rejected");
+        assert!(
+            format!("{err:?}").contains("Conditional includes cannot define remote URLs"),
+            "remote URLs in conditional includes are invalid: {err:?}"
+        );
     }
 
+    Ok(())
+}
+
+#[test]
+fn enforces_include_depth_in_nonmatching_hasconfig_branch() -> TestResult {
+    let root = crate::scripted_fixture_read_only("hasconfig.sh")?.join("nonmatching-include-cycle");
+    let mut config = gix_config::File::from_path_no_includes(root.join("config"), gix_config::Source::Local)?;
+    let result = config.resolve_includes(init::Options {
+        includes: includes::Options::follow(Default::default(), Default::default()),
+        ..Default::default()
+    });
+    let git_status = std::fs::read_to_string(root.join("expected.status"))?;
+    assert_eq!(
+        result.is_err(),
+        git_status.trim_end() != "0",
+        "Git and gix agree on the cycle behind the nonmatching condition"
+    );
+    let err = result.expect_err("URL lookahead follows the cycle until the include depth limit");
+    assert!(
+        err.is_validation() && format!("{err:?}").contains("of the file include chain"),
+        "the cycle fails at the include depth limit: {err:?}"
+    );
     Ok(())
 }
 
@@ -57,6 +83,32 @@ fn searches_all_config_sources_and_their_nested_includes() -> TestResult {
         expected.lines().collect::<Vec<_>>(),
         "both conditions match the later URL and the nameless remote is ignored"
     );
+    Ok(())
+}
+
+#[test]
+fn validates_conditional_includes_during_url_collection() -> TestResult {
+    let dir = crate::scripted_fixture_read_only("include-remote-urls.sh")?;
+    let git_dir = dir.join("repo/.git");
+    for name in ["inactive-hasconfig", "active-gitdir"] {
+        let mut config = gix_config::File::from_path_no_includes(dir.join(name), gix_config::Source::Local)?;
+        let result = config.resolve_includes(init::Options {
+            includes: includes::Options::follow(
+                Default::default(),
+                includes::conditional::Context {
+                    git_dir: Some(&git_dir),
+                    ..Default::default()
+                },
+            ),
+            ..Default::default()
+        });
+        let status = std::fs::read_to_string(dir.join(format!("{name}.status")))?;
+        assert_eq!(
+            result.is_err(),
+            status.trim_end() != "0",
+            "Git and gix agree for {name}"
+        );
+    }
     Ok(())
 }
 

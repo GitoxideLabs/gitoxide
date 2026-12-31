@@ -106,8 +106,8 @@ EOF
 )
 
 
-git init --bare cycle-breaker-direct
-(cd cycle-breaker-direct
+git init --bare forbidden-url-direct
+(cd forbidden-url-direct
   cat >include-with-url <<-\EOF
   [remote "bar"]
     url = barurl
@@ -122,8 +122,8 @@ EOF
 EOF
 )
 
-git init --bare cycle-breaker-indirect
-(cd cycle-breaker-indirect
+git init --bare forbidden-url-nested
+(cd forbidden-url-nested
   cat >include-with-url <<-\EOF
   [include]
     path = indirect
@@ -140,6 +140,22 @@ EOF
   [include]
     path = "include-with-url"
 EOF
+)
+
+# The condition cannot match, but URL lookahead still follows the a -> b -> a loop.
+mkdir nonmatching-include-cycle
+(cd nonmatching-include-cycle
+  cat >config <<-'EOF'
+[remote "origin"]
+  url = actual
+[includeIf "hasconfig:remote.*.url:missing"]
+  path = a
+EOF
+  printf '[include]\n  path = b\n' >a
+  printf '[include]\n  path = a\n' >b
+  status=0
+  git config --file config --includes --list >/dev/null 2>/dev/null || status=$?
+  printf '%s\n' "$status" >expected.status
 )
 
 git init --bare no-cycle
