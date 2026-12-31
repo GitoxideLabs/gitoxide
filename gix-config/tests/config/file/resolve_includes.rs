@@ -3,9 +3,16 @@ use gix_config::{file, file::init};
 
 #[test]
 fn missing_includes_are_ignored_by_default() -> TestResult {
-    let input = r#"
+    let fixture = crate::scripted_fixture_read_only("include-boundaries.sh")?;
+    let missing_path = fixture.join("missing.config");
+    let missing_path = missing_path
+        .to_str()
+        .expect("fixture path is UTF-8")
+        .replace('\\', "\\\\");
+    let input = format!(
+        r#"
         [include]
-            path = /etc/absolute/missing.config
+            path = "{missing_path}"
             path = relative-missing.config
             path = ./also-relative-missing.config
             path = %(prefix)/no-install.config
@@ -15,7 +22,8 @@ fn missing_includes_are_ignored_by_default() -> TestResult {
             path = no-branch-provided.config
         [includeIf "gitdir:./no-git-dir"]
             path = no-git-dir.config
-    "#;
+    "#
+    );
 
     let mut config: gix_config::File = input.parse()?;
 

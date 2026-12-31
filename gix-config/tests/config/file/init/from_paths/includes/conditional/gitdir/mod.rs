@@ -315,6 +315,55 @@ fn resolves_relative_gitdir_against_the_supplied_current_dir() -> TestResult {
 }
 
 #[test]
+fn relative_config_bases_require_an_absolute_current_dir() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only("multi-path-includes.sh")?;
+    let git_dir = fixture.join(".git");
+    let mut options = super::options_with_git_dir(&git_dir);
+    for section in ["include", r#"includeIf "gitdir:./.git""#] {
+        let input = format!(
+            "
+            [{section}]
+                path = missing
+        "
+        );
+        for cwd in [None, Some(std::path::Path::new("relative"))] {
+            options.includes.conditional.current_dir = cwd;
+            let mut config = gix_config::File::from_bytes_no_includes(
+                input.as_bytes(),
+                gix_config::file::Metadata::api().at("config"),
+                options,
+            )?;
+            let err = config
+                .resolve_includes(options)
+                .expect_err("no implicit working directory");
+            assert!(err.is_validation(), "{section} rejects {cwd:?}: {err:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dot_slash_requires_existing_config_parents_even_for_a_future_repo() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only("multi-path-includes.sh")?;
+    let git_dir = fixture.join("future/.git");
+    let mut options = super::options_with_git_dir(&git_dir);
+    options.includes.allow_missing_git_dir_parents = true;
+    let mut config = gix_config::File::from_bytes_no_includes(
+        br#"
+        [includeIf "gitdir:./future/.git"]
+            path = last
+        "#,
+        gix_config::file::Metadata::api().at(fixture.join("missing/config")),
+        options,
+    )?;
+    let err = config
+        .resolve_includes(options)
+        .expect_err("only the config leaf may be missing");
+    assert!(err.is_not_found(), "missing config parents are reported: {err:?}");
+    Ok(())
+}
+
+#[test]
 fn dot_slash_resolves_relative_config_paths_against_the_supplied_current_dir() -> TestResult {
     if gix_testtools::run_in_isolated_process()? {
         return Ok(());
@@ -323,6 +372,16 @@ fn dot_slash_resolves_relative_config_paths_against_the_supplied_current_dir() -
     let cwd = gix_path::realpath(fixture.join("sub"))?;
     let _process_cwd = gix_testtools::set_current_dir(&fixture)?;
     let git_dir = cwd.join(".git");
+    let mut options = super::options_with_git_dir(&git_dir);
+    options.includes.conditional.current_dir = Some(&cwd);
+    let config = gix_config::File::from_paths_metadata([gix_config::file::Metadata::api().at("two")], options)?
+        .expect("the input and its nested include use the supplied directory");
+    assert_eq!(
+        config.raw_value("core.value")?,
+        "two",
+        "the root is read from the supplied directory"
+    );
+
     // `config` exists only in the process directory, `nested` only in the supplied directory.
     for (config_path, git_dir) in [("config", git_dir.as_path()), ("nested", ".git".as_ref())] {
         let mut options = super::options_with_git_dir(git_dir);

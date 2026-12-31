@@ -20,8 +20,10 @@ impl File {
     /// A section is split when inserted sections are followed by more values in the including section.
     /// `gitdir` and `gitdir/i` conditions match the strictly resolved Git directory first, then its absolute spelling
     /// without resolving symlinks. Patterns starting with `./` use the real parent of the including config file as a
-    /// literal prefix. A relative Git directory requires a working directory in
-    /// [`conditional::Context`]. On Windows, drive-less rooted include paths use the current drive.
+    /// literal prefix. The config file itself may be missing, but its parents must exist. Relative include
+    /// targets use the original config path, without resolving symlinks. Supply [`conditional::Context::current_dir`]
+    /// for relative Git directories and relative config paths used as bases for patterns or targets.
+    /// On Windows, drive-less rooted targets use the supplied working directory's drive.
     /// `hasconfig:remote.*.url` looks ahead for URLs across the input sources and their includes.
     /// During that scan, files reached through conditional includes cannot declare remote URLs.
     /// `hostname:<glob>` matches the hostname provided by [`conditional::Context::hostname`] case-sensitively,
@@ -556,25 +558,9 @@ fn gitdir_matches(
                 "Include paths from environment variables must not be relative as no config file path exists as root",
             )
         })?;
-        let process_cwd = (target_config_path.is_relative() && current_dir.is_none())
-            .then(std::env::current_dir)
-            .transpose()
-            .or_error()?;
-        let cwd = current_dir.or(process_cwd.as_deref());
-        let resolve_config = || gix_path::realpath::Options::default().resolve_relative(target_config_path, cwd);
-        let real_config_path = if cfg!(unix) {
-            let canonical = cwd.map_or_else(
-                || target_config_path.canonicalize(),
-                |cwd| cwd.join(target_config_path).canonicalize(),
-            );
-            match canonical {
-                Err(err) if err.kind() == ErrorKind::NotFound => resolve_config(),
-                path => path.or_error(),
-            }
-        } else {
-            resolve_config()
-        }
-        .or_raise(|| message("Could not resolve the including configuration file to its real path"))?;
+        let real_config_path = gix_path::realpath::Options::strict()
+            .resolve_relative(target_config_path, current_dir)
+            .or_raise(|| message("Could not resolve the including configuration file to its real path"))?;
         let parent_dir = real_config_path
             .parent()
             .ok_or_raise(|| validation("The including configuration path must have a parent directory"))?;
@@ -665,18 +651,23 @@ fn resolve_path(
                 not_found("Include paths from environment variables must not be relative as no config file path exists as root")
             })?
             .parent()
-            .expect("path is a config file which naturally lives in a directory");
-        if parent.is_relative()
-            && let Some(cwd) = conditional.current_dir
-        {
-            cwd.join(parent).join(path)
-        } else {
-            parent.join(path)
-        }
+            .ok_or_raise(|| validation("The including configuration path must have a parent directory"))?;
+        parent.join(path)
     } else {
         path
     };
-    Ok(Some(path))
+    anchor_config_path(path, conditional.current_dir).map(Some)
+}
+
+pub(crate) fn anchor_config_path(path: PathBuf, current_dir: Option<&Path>) -> Result<PathBuf> {
+    if path.is_absolute() {
+        return Ok(path);
+    }
+    current_dir
+        .filter(|cwd| cwd.is_absolute())
+        .map(|cwd| cwd.join(path))
+        .filter(|path| path.is_absolute())
+        .ok_or_raise(|| validation("A relative configuration path requires an absolute current directory"))
 }
 
 mod types;

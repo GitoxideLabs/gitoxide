@@ -38,6 +38,8 @@ impl File {
     /// Returns `Ok(None)` if there was not a single input path provided, which is a possibility due to
     /// [`Metadata::path`] being an `Option`.
     /// `options` controls parsing and include resolution. Remote URL conditions can look ahead across all loaded files.
+    /// Relative inputs are opened against `options.includes.conditional.current_dir` when supplied, otherwise
+    /// as given. Relative inputs used as bases for include resolution require that working directory.
     /// If an input path doesn't exist, the entire operation will abort. See [`from_paths_metadata_buf()`][Self::from_paths_metadata_buf()]
     /// for a more powerful version of this method.
     pub fn from_paths_metadata(
@@ -69,6 +71,10 @@ impl File {
         let mut target = None;
         let mut seen = BTreeSet::default();
         for (path, mut meta) in path_meta.filter_map(|mut meta| meta.path.take().map(|p| (p, meta))) {
+            let path = match options.includes.conditional.current_dir {
+                Some(cwd) => includes::anchor_config_path(path, Some(cwd))?,
+                None => path,
+            };
             if !seen.insert(path.clone()) {
                 continue;
             }

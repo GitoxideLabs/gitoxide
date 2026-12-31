@@ -3,7 +3,7 @@ use crate::{
     file::{Metadata, init},
     path, source,
 };
-use gix_error::Result;
+use gix_error::{Result, ResultExt, message};
 use std::{
     borrow::Cow,
     path::{Path, PathBuf},
@@ -27,36 +27,40 @@ impl File {
     ///
     /// which excludes repository local configuration, as well as override-configuration from environment variables.
     ///
+    /// Relative source paths use the working directory captured when loading starts. Relative includes
+    /// are resolved from the directory of the including file.
+    ///
     /// Note that the file might [be empty][File::is_void()] in case no configuration file was found.
     pub fn from_globals() -> Result<File> {
         let home = gix_path::env::home_dir();
-        Self::from_globals_with_options(init::Options {
-            includes: init::includes::Options::follow_without_conditional(home.as_deref()),
-            ..Default::default()
-        })
+        Self::from_globals_with_options(
+            &current_dir_for_globals()?,
+            init::Options {
+                includes: init::includes::Options::follow_without_conditional(home.as_deref()),
+                ..Default::default()
+            },
+        )
     }
 
-    fn from_globals_with_options(options: init::Options<'_>) -> Result<File> {
-        let metas = [
+    fn from_globals_with_options<'a>(current_dir: &'a Path, mut options: init::Options<'a>) -> Result<File> {
+        options.includes.conditional.current_dir = Some(current_dir);
+        let mut metas = Vec::new();
+        for &source in [
             source::Kind::GitInstallation,
             source::Kind::System,
             source::Kind::Global,
         ]
         .iter()
         .flat_map(|kind| kind.sources())
-        .filter_map(|source| {
-            let path = source
-                .storage_location(&mut gix_path::env::var)
-                .and_then(|p| p.is_file().then_some(p));
-
-            Metadata {
-                path,
-                source: *source,
-                level: 0,
-                trust: gix_sec::Trust::Full,
+        {
+            let Some(path) = source.storage_location(&mut gix_path::env::var) else {
+                continue;
+            };
+            let path = init::includes::anchor_config_path(path, Some(current_dir))?;
+            if path.is_file() {
+                metas.push(Metadata::from(source).at(path));
             }
-            .into()
-        });
+        }
 
         File::from_paths_metadata(metas, options).map(Option::unwrap_or_default)
     }
@@ -89,12 +93,14 @@ impl File {
     /// - environment
     ///
     /// `dir` is the `.git` directory, not the configuration file. For a relative `dir`, supply the
-    /// canonical, absolute `current_dir` it is relative to. An absolute `dir` needs no `current_dir`.
+    /// canonical, absolute `current_dir` it is relative to. When supplied, `current_dir` also anchors
+    /// relative global configuration paths, such as a relative `GIT_CONFIG_GLOBAL`. Otherwise,
+    /// global configuration uses the process working directory.
     ///
     /// Includes are resolved together so remote URL conditions can look ahead across sources.
     /// The Git installation directory and branch name are unavailable during resolution.
     pub fn from_git_dir(dir: PathBuf, current_dir: Option<&Path>) -> Result<File> {
-        use gix_error::{OptionExt, ResultExt, message, validation};
+        use gix_error::{OptionExt, validation};
 
         let git_dir = if dir.is_absolute() {
             Cow::Borrowed(dir.as_path())
@@ -108,6 +114,10 @@ impl File {
                         validation("A relative git directory must be anchored to an absolute current directory")
                     })?,
             )
+        };
+        let current_dir = match current_dir {
+            Some(dir) => Cow::Borrowed(dir),
+            None => Cow::Owned(current_dir_for_globals()?),
         };
         let source = Source::Local;
         let path = git_dir.join(
@@ -143,7 +153,7 @@ impl File {
                 },
                 init::includes::conditional::Context {
                     git_dir: Some(dir.as_path()),
-                    current_dir,
+                    current_dir: Some(&current_dir),
                     branch_name: None,
                     hostname: Some(&init::includes::conditional::hostname),
                 },
@@ -151,7 +161,7 @@ impl File {
             ..Default::default()
         };
 
-        let mut globals = Self::from_globals_with_options(Default::default())
+        let mut globals = Self::from_globals_with_options(&current_dir, Default::default())
             .or_raise(|| message("Could not read global configuration"))?;
         globals.append(local)?;
         if let Some(worktree) = worktree {
@@ -167,4 +177,8 @@ impl File {
             .or_raise(|| message("Could not resolve includes in repository configuration"))?;
         Ok(globals)
     }
+}
+
+fn current_dir_for_globals() -> Result<PathBuf> {
+    std::env::current_dir().or_raise(|| message("Could not obtain the working directory for global configuration"))
 }

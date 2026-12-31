@@ -21,6 +21,28 @@ fn from_globals() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn relative_global_config_resolves_includes_from_its_own_directory() -> TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = crate::scripted_fixture_read_only("make_config_repo.sh")?;
+    let git_dir = fixture.join(".git");
+    let _cwd = gix_testtools::set_current_dir(&git_dir)?;
+    let _environment = gix_testtools::isolate_git_environment()?.set("GIT_CONFIG_GLOBAL", "../system.config");
+    for config in [
+        gix_config::File::from_globals()?,
+        gix_config::File::from_git_dir(git_dir, None)?,
+    ] {
+        assert_eq!(
+            config.raw_value("a.system-override")?,
+            "from-b.config",
+            "the include is relative to the global file, not the working directory"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(any(unix, windows))]
 #[test]
 #[serial]
@@ -124,7 +146,7 @@ fn from_git_dir() -> TestResult {
 #[serial]
 fn from_git_dir_matches_global_conditions_against_local_urls() -> TestResult {
     let fixture = crate::scripted_fixture_read_only("include-remote-urls.sh")?;
-    let _environment =
+    let environment =
         gix_testtools::isolate_git_environment()?.set("GIT_CONFIG_GLOBAL", fixture.join("global").to_string_lossy());
     let config = gix_config::File::from_git_dir(fixture.join("repo/.git"), None)?;
     let expected = std::fs::read_to_string(fixture.join("expected"))?;
@@ -132,6 +154,14 @@ fn from_git_dir_matches_global_conditions_against_local_urls() -> TestResult {
         config.raw_values("test.marker")?,
         expected.lines().collect::<Vec<_>>(),
         "global conditions see URLs from local includes"
+    );
+    let _environment = environment.set("GIT_CONFIG_GLOBAL", "global");
+    let cwd = gix_path::realpath(&fixture)?;
+    let relative = gix_config::File::from_git_dir("repo/.git".into(), Some(&cwd))?;
+    assert_eq!(
+        relative.raw_values("test.marker")?,
+        config.raw_values("test.marker")?,
+        "relative global and repository inputs share the supplied working directory"
     );
     Ok(())
 }

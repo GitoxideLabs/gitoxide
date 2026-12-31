@@ -13,7 +13,7 @@ use crate::file::{
     init::from_paths::{escape_backslashes, into_meta},
 };
 
-fn follow_options() -> init::Options<'static> {
+fn follow_options<'a>() -> init::Options<'a> {
     init::Options {
         includes: includes::Options::follow(Default::default(), Default::default()),
         ..Default::default()
@@ -60,7 +60,7 @@ fn multiple() -> TestResult {
 
     let a_path_string = escape_backslashes(a_path.parent().unwrap());
     let non_canonical_path_a = format!("{a_path_string}/./a");
-    let non_existing_path = "/dfgwfsghfdsfs";
+    let non_existing_path = escape_backslashes(dir.path().join("missing"));
     let c_path = dir.path().join("c");
     fs::write(
         c_path.as_path(),
@@ -70,7 +70,7 @@ fn multiple() -> TestResult {
   c = 12
   d = 42
 [include]
-  path = {}
+  path = \"{}\"
   path = {}
   path = {}
 [include.ignore]
@@ -234,7 +234,7 @@ fn include_io_errors_follow_leniency() -> TestResult {
 
 #[cfg(windows)]
 #[test]
-fn rooted_include_uses_the_current_drive_without_an_including_file() -> TestResult {
+fn rooted_include_uses_the_supplied_drive_without_an_including_file() -> TestResult {
     let included = crate::scripted_fixture_read_only("make_include_case.sh")?.join("included");
     let rooted: std::path::PathBuf = included.components().skip(1).collect();
     let input = format!(
@@ -245,11 +245,18 @@ fn rooted_include_uses_the_current_drive_without_an_including_file() -> TestResu
         escape_backslashes(&rooted)
     );
     let mut config = File::try_from(input.as_bytes().as_bstr())?;
-    config.resolve_includes(follow_options())?;
+    let mut options = follow_options();
+    let err = config
+        .resolve_includes(options)
+        .expect_err("the current drive is not implicit");
+    assert!(err.is_validation());
+    let mut config = File::try_from(input.as_bytes().as_bstr())?;
+    options.includes.conditional.current_dir = included.parent();
+    config.resolve_includes(options)?;
     assert_eq!(
         config.raw_value("test.marker")?,
         "found",
-        "a rooted include opens on the current drive without requiring a source config path"
+        "a rooted include uses the supplied drive without requiring a source config path"
     );
     Ok(())
 }
