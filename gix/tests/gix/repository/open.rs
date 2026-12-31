@@ -1202,6 +1202,35 @@ fn safe_directory_accepts_command_scope() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn safe_directory_dot_approves_only_the_current_directory() -> TestResult {
+    use gix::sec::Trust;
+
+    let fixture = gix_testtools::scripted_fixture_read_only("make_basic_repo.sh")?;
+    for (cwd, allowed, expected) in [
+        ("", ".", Trust::Full),
+        ("some", ".", Trust::Reduced),
+        ("some", "..", Trust::Reduced),
+        ("", "./", Trust::Reduced),
+        ("bare.git", ".", Trust::Full),
+        ("bare.git/objects", ".", Trust::Reduced),
+    ] {
+        let cwd = fixture.join(cwd);
+        let repo = gix::discover_opts(
+            ".",
+            gix::discover::upwards::Options {
+                current_dir: Some(&cwd),
+                ..Default::default()
+            },
+            crate::restricted()
+                .with_trust(Trust::Reduced)
+                .cli_overrides([format!("safe.directory={allowed}")]),
+        )?;
+        assert_eq!(repo.git_dir_trust(), expected, "safe.directory={allowed} from {cwd:?}");
+    }
+    Ok(())
+}
+
 #[cfg(unix)] // Windows normalizes `..` before looking up the parent.
 #[test]
 fn safe_directory_ignores_an_entry_with_a_missing_parent() -> TestResult {

@@ -888,7 +888,7 @@ fn check_safe_directories(
                     Ok(path) => path,
                     Err(_) => gix_path::from_bstr(safe_dir)?.into_owned(),
                 };
-            if !safe_dir.is_absolute() {
+            if !safe_dir.is_absolute() && safe_dir.as_os_str() != "." {
                 gix_trace::warn!(
                     "safe.directory \"{safe_dir}\" not absolute",
                     safe_dir = safe_dir.display()
@@ -900,7 +900,7 @@ fn check_safe_directories(
             if wildcard {
                 safe_dir.pop();
             }
-            let Ok(safe_dir) = gix_path::realpath::Options::strict().resolve(safe_dir) else {
+            let Ok(safe_dir) = gix_path::realpath::Options::strict().resolve_relative(safe_dir, current_dir) else {
                 continue;
             };
             let safe_dir = gix_path::strip_verbatim_prefix_on_windows(&safe_dir);
