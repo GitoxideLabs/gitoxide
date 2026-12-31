@@ -80,7 +80,8 @@ pub fn steps() -> Option<Unit> {
     Some(unit::dynamic(unit::Range::new("steps")))
 }
 
-/// A structure passing every [`read`](std::io::Read::read()) call through to the contained Progress instance using [`inc_by(bytes_read)`](Count::inc_by()).
+/// A reader that counts bytes read or consumed through its contained Progress instance using [`inc_by()`](Count::inc_by()).
+/// Peeking through [`fill_buf()`](std::io::BufRead::fill_buf) does not count bytes until they are consumed.
 pub struct Read<T, P> {
     /// The implementor of [`std::io::Read`] to which progress is added
     pub inner: T,
@@ -111,6 +112,7 @@ where
 
     fn consume(&mut self, amt: usize) {
         self.inner.consume(amt);
+        self.progress.inc_by(amt);
     }
 }
 

@@ -2,6 +2,8 @@ mod backoff;
 mod bstr;
 mod btoi;
 mod buffers;
+#[cfg(feature = "progress")]
+mod progress;
 mod str;
 
 #[test]
