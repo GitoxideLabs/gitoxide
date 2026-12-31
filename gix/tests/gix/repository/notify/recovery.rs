@@ -263,6 +263,70 @@ fn primary_git_directory_changes_retire_status_handles() -> TestResult {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn directories_without_permission_do_not_prevent_coverage_of_their_siblings() -> TestResult {
+    use std::{fs, io::Write, os::unix::fs::PermissionsExt};
+
+    use super::topology::{wait_for, wait_for_file_change};
+
+    let denied = [("closed", 0o000), ("unsearchable", 0o444)];
+    for pooled in [false, true] {
+        let fixture = gix_testtools::tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        crate::init_repo_isolated(&root, gix::create::Kind::WithWorktree)?;
+        fs::write(root.join(".gitignore"), "ignored/\n")?;
+        fs::create_dir_all(root.join("parent/ignored/deep"))?;
+        fs::create_dir(root.join("parent/unsearchable"))?;
+        let mut log = fs::File::create(root.join("parent/unsearchable/log"))?;
+        for (name, mode) in denied {
+            let directory = root.join("parent").join(name);
+            fs::create_dir_all(directory.join("deep"))?;
+            fs::set_permissions(directory, fs::Permissions::from_mode(mode))?;
+        }
+        if fs::read_dir(root.join("parent/closed")).is_ok() {
+            return Ok(()); // Privileged users can list mode-000 directories.
+        }
+
+        let repo = gix::open_opts(&root, crate::restricted())?;
+        let mut monitor = repo.monitor(Options {
+            watch_pool: pooled.then(Default::default),
+            ..Options::default()
+        })?;
+        wait_for(&mut monitor, &repo, "coverage despite denied directories", |out| {
+            out.coverage == CoverageStatus::Healthy
+        });
+        if cfg!(target_os = "linux") {
+            // Its ignore rules are inaccessible, so an event from this directory would fail coverage.
+            log.write_all(b"written by a process with access")?;
+        }
+        wait_for_file_change(&mut monitor, &repo, "parent/file")?;
+
+        // Discovering a sibling reuses what is known about the remaining directories.
+        fs::write(root.join(".gitignore"), "")?;
+        wait_for_file_change(&mut monitor, &repo, "parent/ignored/deep/file")?;
+
+        for (name, _) in denied {
+            let directory = root.join("parent").join(name);
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o755))?;
+            wait_for_file_change(&mut monitor, &repo, &format!("parent/{name}/deep/file"))?;
+        }
+
+        // Status sees tracked files in or beside these, so leaving them out would hide changes.
+        #[cfg(target_os = "linux")]
+        for (name, mode) in [("parent/closed", 0o111), (".gitignore", 0o000)] {
+            let path = root.join(name);
+            let permissions = fs::metadata(&path)?.permissions();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+            monitor.rescan();
+            let out = monitor.service(Instant::now(), || gix::open_opts(&root, crate::restricted()));
+            assert_eq!(out.errors.len(), 1, "lost coverage of {name} is reported");
+            fs::set_permissions(&path, permissions)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn failed_registrations_in_a_shared_pool_wait_for_their_retry() -> TestResult {

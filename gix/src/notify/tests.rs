@@ -4117,3 +4117,53 @@ fn directories_vanishing_in_linked_worktrees_are_retried_soon() -> TestResult {
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn permission_changes_update_retained_directories() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = fixture()?;
+    let root = fixture.path().canonicalize()?;
+    let set_modes = |modes: [u32; 3]| -> std::io::Result<()> {
+        for (name, mode) in ["opened", "closed", "unchanged"].into_iter().zip(modes) {
+            std::fs::set_permissions(root.join(name), std::fs::Permissions::from_mode(mode))?;
+        }
+        Ok(())
+    };
+    for name in ["opened", "closed", "unchanged"] {
+        std::fs::create_dir_all(root.join(name).join("deep"))?;
+    }
+    set_modes([0o000, 0o755, 0o000])?;
+    if std::fs::read_dir(root.join("opened")).is_ok() {
+        return Ok(()); // Privileged users can list mode-000 directories.
+    }
+    let repo = open(&root)?;
+    let index = repo.index_or_empty()?;
+    let index = inventory::Index::new(&index, repo.config.fs_capabilities(None)?.ignore_case);
+    let mut inventory = inventory::worktree_directories(&repo, &index)?;
+
+    set_modes([0o755, 0o000, 0o000])?;
+    let changed = HashSet::from(["opened", "closed"].map(|name| root.join(name)));
+    let reused = inventory::worktree_directories_reusing(&repo, &index, Some(&inventory), &changed)?;
+    inventory.refresh_shallow(&repo, &index, &changed)?;
+    // Changed ignore rules derive the watches from the retained directories again.
+    inventory.recheck(&repo, &index)?;
+    let expected: std::collections::BTreeMap<_, _> = ["", "opened", "opened/deep"]
+        .into_iter()
+        .map(|path| (root.join(path), false))
+        .collect();
+    for (name, inventory) in [
+        ("fresh", inventory::worktree_directories(&repo, &index)?),
+        ("reused", reused),
+        ("refreshed", inventory),
+    ] {
+        assert_eq!(
+            inventory.watches_for_backend(false),
+            expected,
+            "the {name} inventory watches only directories that can be searched"
+        );
+    }
+    set_modes([0o755; 3])?;
+    Ok(())
+}

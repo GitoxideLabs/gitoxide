@@ -275,6 +275,9 @@ pub enum WorktreeCoverage {
     /// Tracked files, directory changes, and events whose file type cannot be resolved remain visible.
     /// Each covered checkout retains tracked names, Git's exclude stack, and index-backed ignore blobs
     /// so ordinary file events can be filtered without opening a repository.
+    ///
+    /// Without native recursive watches, directories without permission to search them are left out until
+    /// their permissions change.
     #[default]
     ExcludeIgnoredFiles,
     /// Recursively observe the entire worktree, including ignored paths and nested repositories.
