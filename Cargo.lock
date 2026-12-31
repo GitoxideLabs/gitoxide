@@ -1854,6 +1854,7 @@ dependencies = [
  "insta",
  "libc",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
