@@ -918,13 +918,14 @@ pub(super) mod function {
                     let file_path = worktree_root.join(rela_path.as_ref());
                     let file = std::fs::File::open(&file_path).or_raise(|| message("Could not open worktree file"))?;
                     let out = filter
-                        .convert_to_git(
+                        .convert_to_git_with_crlf_check(
                             file,
                             rela_path.as_ref(),
                             &mut |_path, attrs| {
                                 platform.matching_attributes(attrs);
                             },
                             &mut |_buf| Ok(None),
+                            gix_filter::pipeline::CrlfRoundTripCheck::Skip,
                         )
                         .or_raise(|| message!("Could not convert worktree file {rela_path:?} to Git format"))?;
                     match out {

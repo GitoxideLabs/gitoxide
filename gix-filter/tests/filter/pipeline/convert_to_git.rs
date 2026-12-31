@@ -41,6 +41,42 @@ fn no_driver_but_filter_with_autocrlf() -> gix_testtools::TestResult {
 }
 
 #[test]
+fn crlf_round_trip_override_applies_to_one_conversion() -> gix_testtools::TestResult {
+    let (_cache, mut pipe) = pipeline("no-filter", || {
+        (
+            vec![],
+            Vec::new(),
+            CrlfRoundTripCheck::Fail,
+            eol::Configuration {
+                auto_crlf: eol::AutoCrlf::Input,
+                eol: None,
+            },
+        )
+    })?;
+    let input = b"hi\r\n".as_slice();
+    let path = Path::new("any.txt");
+    let out = pipe.convert_to_git_with_crlf_check(
+        input,
+        path,
+        &mut |_, _| {},
+        &mut no_object_in_index,
+        CrlfRoundTripCheck::Skip,
+    )?;
+    assert_eq!(
+        out.as_bytes(),
+        Some(b"hi\n".as_slice()),
+        "the override allows normalization"
+    );
+    drop(out);
+    assert!(
+        pipe.convert_to_git(input, path, &mut |_, _| {}, &mut no_object_in_index)
+            .is_err(),
+        "the next conversion still rejects CRLF that checkout would not restore"
+    );
+    Ok(())
+}
+
+#[test]
 fn all_stages_mean_streaming_is_impossible() -> gix_testtools::TestResult {
     let (mut cache, mut pipe) = pipeline("all-filters", || {
         (

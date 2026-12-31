@@ -10,7 +10,10 @@ use gix_error::{ResultExt, bail, message};
 use gix_filter::{
     attributes::StateRef,
     driver::apply::{Delay, MaybeDelayed},
-    pipeline::convert::{ToGitOutcome, ToWorktreeOutcome, to_worktree},
+    pipeline::{
+        CrlfRoundTripCheck,
+        convert::{ToGitOutcome, ToWorktreeOutcome, to_worktree},
+    },
 };
 use gix_object::tree::EntryKind;
 
@@ -366,9 +369,14 @@ impl Pipeline {
                                     match file {
                                         Some(mut file) => {
                                             if convert.to_git() {
+                                                let crlf_check =
+                                                    match self.worktree_filter.options_mut().crlf_roundtrip_check {
+                                                        CrlfRoundTripCheck::Fail => CrlfRoundTripCheck::Warn,
+                                                        check => check,
+                                                    };
                                                 let res = self
                                                     .worktree_filter
-                                                    .convert_to_git(
+                                                    .convert_to_git_with_crlf_check(
                                                         file,
                                                         gix_path::from_bstr(rela_path)?.as_ref(),
                                                         attributes,
@@ -376,6 +384,7 @@ impl Pipeline {
                                                             let Some(id) = id else { return Ok(None) };
                                                             objects.try_find(id, buf).map(|obj| obj.map(|_| ()))
                                                         },
+                                                        crlf_check,
                                                     )
                                                     .or_raise(|| {
                                                         message!(

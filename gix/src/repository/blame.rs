@@ -20,16 +20,18 @@ impl Repository {
     ///
     /// Use [`Self::filter_pipeline()`] and [`convert_to_git()`](crate::filter::Pipeline::convert_to_git())
     /// with the same repository-relative path you pass to blame. This applies the clean filters
-    /// selected by `.gitattributes` and the repository configuration, as `git add` would,
-    /// without staging the file or writing a blob. Skip this step for bytes already in Git form.
+    /// selected by `.gitattributes` and the repository configuration. Disable the CRLF
+    /// round-trip check for this read-only conversion, as `git blame --contents` does.
+    /// Skip this step for bytes already in Git form.
     ///
     /// ```no_run
     /// # fn example(repo: &gix::Repository, buffer: &[u8]) -> gix::Result<()> {
     /// use std::{io::Read, path::Path};
-    /// use gix::{blame::Start, error::ResultExt};
+    /// use gix::{blame::Start, error::ResultExt, filter::plumbing::pipeline::CrlfRoundTripCheck};
     ///
     /// let path = "src/lib.rs";
     /// let (mut pipeline, index) = repo.filter_pipeline(None)?;
+    /// pipeline.options_mut().crlf_roundtrip_check = CrlfRoundTripCheck::Skip;
     /// let mut contents = Vec::new();
     /// pipeline.convert_to_git(buffer, Path::new(path), &index)?
     ///     .read_to_end(&mut contents).or_error()?;
