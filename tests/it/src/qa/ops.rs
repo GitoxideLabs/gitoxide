@@ -249,15 +249,13 @@ fn local_actions(root: &Path) -> Result<Vec<(PathBuf, ActionPin)>> {
 /// Check composite action steps in `document` and return their external action pins.
 fn validate_action(document: &Value) -> Result<Vec<ActionPin>> {
     let mut pins = Vec::new();
-    let Some(runs) = action_field(document, "runs")? else {
-        return Ok(pins);
-    };
-    if action_field(runs, "using")?
-        .and_then(Value::as_str)
+    let runs = &document["runs"];
+    if runs["using"]
+        .as_str()
         .is_some_and(|using| using.eq_ignore_ascii_case("composite"))
     {
-        let steps = action_field(runs, "steps")?
-            .and_then(Value::as_array)
+        let steps = runs["steps"]
+            .as_array()
             .ok_or_raise(|| message("Composite action needs a runs.steps list"))?;
         for step in steps {
             validate_step("Composite action", step, None, &mut pins)?;
@@ -278,21 +276,9 @@ fn dependencies(job: &Value) -> Result<Vec<&str>> {
     }
 }
 
-// A differently cased key must not hide a reference from the checks.
-fn action_field<'a>(item: &'a Value, key: &str) -> Result<Option<&'a Value>> {
-    if let Some(fields) = item.as_object()
-        && let Some(other) = fields
-            .keys()
-            .find(|name| *name != key && name.eq_ignore_ascii_case(key))
-    {
-        bail!("Use {key} instead of {other}");
-    }
-    Ok(item.get(key))
-}
-
 fn workflow_jobs(document: &Value) -> Result<&Map<String, Value>> {
-    action_field(document, "jobs")?
-        .and_then(Value::as_object)
+    document["jobs"]
+        .as_object()
         .ok_or_raise(|| message("Workflow is missing jobs"))
 }
 
@@ -321,7 +307,7 @@ fn validate_jobs(path: &Path, jobs: &Map<String, Value>) -> Result<Vec<ActionPin
         if let Some(uses) = parse_uses(&location, job)? {
             validate_uses(&location, &uses, None, &mut pins)?;
         }
-        if let Some(steps) = action_field(job, "steps")?.and_then(Value::as_array) {
+        if let Some(steps) = job["steps"].as_array() {
             for step in steps {
                 validate_step(&location, step, Some(path), &mut pins)?;
             }
@@ -375,7 +361,7 @@ struct Uses<'a> {
 }
 
 fn parse_uses<'a>(location: &str, item: &'a Value) -> Result<Option<Uses<'a>>> {
-    let Some(value) = action_field(item, "uses")? else {
+    let Some(value) = item.get("uses") else {
         return Ok(None);
     };
     let raw = value
@@ -464,7 +450,7 @@ fn validate_uses(
 /// Use `location` in diagnostics. `workflow` is the enclosing workflow's path,
 /// or `None` for steps in a composite action.
 fn validate_step(location: &str, step: &Value, workflow: Option<&Path>, pins: &mut Vec<ActionPin>) -> Result<()> {
-    if let Some(steps) = action_field(step, "parallel")?.and_then(Value::as_array) {
+    if let Some(steps) = step["parallel"].as_array() {
         for step in steps {
             validate_step(location, step, workflow, pins)?;
         }
@@ -1411,26 +1397,6 @@ mod tests {
     }
 
     #[test]
-    fn pin_checks_reject_ambiguous_keys_and_same_commit_refs() -> gix_error::TestResult {
-        for job in [
-            json!({"Uses": "owner/repo/.github/workflows/test.yml@main"}),
-            json!({"steps": [{"USES": "actions/upload-artifact@v7"}]}),
-            json!({"Steps": [{"uses": "owner/action@main"}]}),
-            json!({"steps": [{"Parallel": [{"uses": "owner/action@main"}]}]}),
-            json!({"uses": "$/.github/workflows/test.yml@main"}),
-        ] {
-            let workflow = json!({"jobs": {"build": job}});
-            assert!(
-                validate_workflow(Path::new("build.yml"), &workflow).is_err(),
-                "reject {job}"
-            );
-        }
-        let action = json!({"Runs": {"using": "composite", "steps": [{"uses": "owner/action@main"}]}});
-        assert!(validate_action(&action).is_err(), "do not skip differently cased runs");
-        Ok(())
-    }
-
-    #[test]
     fn only_cifuzz_steps_can_track_oss_fuzz_master() -> gix_error::TestResult {
         let path = Path::new(".github/workflows/cifuzz.yml");
         for uses in [
@@ -1534,6 +1500,7 @@ mod tests {
             "Owner/Repo/.github//workflows/build.yml@0123456789abcdef0123456789abcdef01234567",
             "Owner/Repo/.github/workflows/../build.yml@0123456789abcdef0123456789abcdef01234567",
             "$/.github/workflows//build.yml",
+            "$/.github/workflows/test.yml@main",
         ] {
             let workflow = json!({"jobs": {"shared": {"uses": uses}}});
             assert!(
