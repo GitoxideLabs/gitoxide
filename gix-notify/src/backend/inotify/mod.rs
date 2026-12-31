@@ -281,8 +281,10 @@ impl Stream {
                             let _ = reply.send(Ok(()));
                         }
                         Err(error) => {
+                            // The caller reports this failure and then retires the worker. Stopping
+                            // on our own could report it to all subscribers of a pool as well.
+                            self.failed = true;
                             let _ = reply.send(Err(error));
-                            return Ok(());
                         }
                     }
                 }

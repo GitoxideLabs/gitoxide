@@ -342,3 +342,23 @@ fn descriptor_reuse_requires_a_new_stream() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn failed_replacements_leave_the_worker_for_the_caller_to_retire() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let state = OwnShared::new(Mutable::new(queue::State::new(Options::default())));
+    let watch = |path| Watch { path, recursive: false };
+    let mut backend = Backend::new(
+        &[watch(root.clone())],
+        queue::Sender::new(state.clone(), 0),
+        Options::default(),
+    )?;
+    let error = backend
+        .replace(&[watch(root.join("missing"))])
+        .expect_err("a missing directory can't be watched");
+    assert!(error.is_not_found(), "the caller learns the cause: {error:?}");
+    backend.replace(&[watch(root)])?;
+    assert!(lock(&state).error.is_none(), "the worker didn't stop on its own");
+    Ok(())
+}
