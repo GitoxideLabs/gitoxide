@@ -190,8 +190,7 @@ impl crate::Repository {
         .or_raise(|| message("Could not prepare the linked worktree"))?;
         // Compare canonical paths for existing directories, including Windows short-name aliases.
         // The `realpath()` comparison also handles registered directories that are missing.
-        let canonical_destination =
-            std::fs::canonicalize(prepared.work_dir()).or_raise(|| message("Could not prepare the linked worktree"))?;
+        let mut canonical_destination = None;
         for registered_destination in registered_destinations {
             let registered_destination = self
                 .realpath_options()
@@ -200,8 +199,17 @@ impl crate::Repository {
             let same_destination = if registered_destination == prepared.work_dir() {
                 true
             } else {
-                match std::fs::canonicalize(&registered_destination) {
-                    Ok(path) => path == canonical_destination,
+                match gix_path::canonicalize(&registered_destination) {
+                    Ok(path) => {
+                        let destination = match &canonical_destination {
+                            Some(destination) => destination,
+                            None => canonical_destination.insert(
+                                gix_path::canonicalize(prepared.work_dir())
+                                    .or_raise(|| message("Could not prepare the linked worktree"))?,
+                            ),
+                        };
+                        &path == destination
+                    }
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
                     Err(err) => {
                         bail!(err.and_raise(message("Failed to resolve a registered worktree directory")));

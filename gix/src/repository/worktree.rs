@@ -162,10 +162,8 @@ impl crate::Repository {
         use crate::error::{OptionExt, validation};
         use crate::repository::Kind;
 
-        let resolve = |path: &Path| {
-            path.canonicalize()
-                .or_raise(|| message!("Could not resolve '{}'", path.display()))
-        };
+        let resolve =
+            |path: &Path| gix_path::canonicalize(path).or_raise(|| message!("Could not resolve '{}'", path.display()));
         let common_dir = resolve(self.common_dir())?;
         let source = match (self.kind(), self.workdir()) {
             (Kind::LinkedWorkTree, Some(workdir)) => {
@@ -184,7 +182,7 @@ impl crate::Repository {
             }
             (Kind::Common, Some(workdir)) => {
                 let source = resolve(workdir)?;
-                if source.join(".git") != common_dir {
+                if source.join(".git") != common_dir.as_ref() {
                     bail!(validation("Cannot relocate a checkout with a separate Git directory"));
                 }
                 source

@@ -315,8 +315,7 @@ fn same_existing_location(left: &Path, right: &Path) -> bool {
 
 #[cfg(not(unix))]
 fn same_existing_location(left: &Path, right: &Path) -> bool {
-    left.canonicalize()
-        .is_ok_and(|left| right.canonicalize().is_ok_and(|right| left == right))
+    gix::path::canonicalize(left).is_ok_and(|left| gix::path::canonicalize(right).is_ok_and(|right| left == right))
 }
 
 fn move_repository(source: &Path, destination: &Path, destination_root: &Path) -> Result<()> {

@@ -417,7 +417,7 @@ pub(super) fn path_eq(left: &Path, right: &Path, ignore_case: bool) -> bool {
         return true;
     }
     #[cfg(windows)]
-    if let (Ok(left), Ok(right)) = (left.canonicalize(), right.canonicalize()) {
+    if let (Ok(left), Ok(right)) = (gix_path::canonicalize(left), gix_path::canonicalize(right)) {
         // Windows short names and verbatim paths can refer to the same existing directory.
         return left == right;
     }

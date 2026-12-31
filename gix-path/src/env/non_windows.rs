@@ -54,10 +54,10 @@ pub(super) fn config_paths_without_git() -> Option<ConfigPaths> {
             return None;
         }
         // Only the first executable counts, even when its layout is unknown.
-        let resolved = executable.canonicalize().ok()?;
+        let resolved = crate::canonicalize(&executable).ok()?;
         let (config, is_system) = config_path_from_executable(&resolved)?;
         // Apple Git's installation config can depend on the invocation path instead of its symlink target.
-        if !is_system && executable != resolved {
+        if !is_system && executable != resolved.as_ref() {
             return None;
         }
         return config_paths_at(config, is_system, system_config()?);

@@ -204,14 +204,14 @@ pub(crate) mod function {
 
             fn windows_canonicalize(path: &Path) -> io::Result<PathBuf> {
                 if matches!(path.components().next(), Some(Prefix(prefix)) if prefix.kind().is_verbatim()) {
-                    return path.canonicalize();
+                    return crate::canonicalize(path).map(Into::into);
                 }
                 let resolved = dunce::canonicalize(path)?;
                 // Keep ordinary UNC spelling when it addresses the same path. Some names require the
                 // verbatim namespace, which the round trip preserves in that case.
                 if let Some(suffix) = resolved.to_str().and_then(|path| path.strip_prefix(r"\\?\UNC\")) {
                     let unc = PathBuf::from(format!(r"\\{suffix}"));
-                    if unc.canonicalize().is_ok_and(|canonical| canonical == resolved) {
+                    if crate::canonicalize(&unc).is_ok_and(|canonical| canonical.as_ref() == resolved) {
                         return Ok(unc);
                     }
                 }

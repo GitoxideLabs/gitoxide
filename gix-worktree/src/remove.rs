@@ -334,7 +334,7 @@ fn normalize_root(root: &Path) -> Result<PathBuf, DirectoryError> {
     let resolved = match fs::symlink_metadata(&absolute) {
         // Keep file and symlink leaves intact; only directories need root and mount checks.
         Ok(metadata) if !metadata.is_dir() => return Ok(absolute),
-        Ok(_) => fs::canonicalize(&absolute),
+        Ok(_) => gix_path::canonicalize(&absolute).map(Into::into),
         Err(source) => Err(source),
     };
     match resolved {
