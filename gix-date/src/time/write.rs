@@ -1,15 +1,10 @@
-use crate::{SecondsSinceUnixEpoch, Time};
+use crate::{SecondsSinceUnixEpoch, Time, parse::TimeBuf};
 
 /// Serialize this instance as string, similar to what [`write_to()`](Self::write_to()) would do.
 impl std::fmt::Display for Time {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut buf = Vec::with_capacity(Time::MIN.size());
-        self.write_to(&mut buf).expect("write to memory cannot fail");
-        // Time serializes as ASCII, which is a subset of UTF-8.
-        // Use `from_utf8()` (validated) instead of `from_utf8_unchecked()` for safety,
-        // with the option to switch to an unsafe version if 30% performance boost are needed here.
-        let raw = std::str::from_utf8(&buf).expect("time serializes as valid UTF-8");
-        f.write_str(raw)
+        let mut buf = TimeBuf::default();
+        f.write_str(self.to_str(&mut buf))
     }
 }
 
