@@ -293,7 +293,10 @@ even if only one caller needs the change today. Keep caller-specific policy with
 
 ## Documentation
 
-- In function and method doc-strings, mention every parameter by its exact name in backticks in the prose and explain its role. A signature or code example alone doesn't count.
+- In function and method doc-strings, name each parameter in backticks using its exact name and explain its role in prose.
+  For parameters with the same names and roles, you may link to another function or method that documents them
+  (e.g. “Like [`Self::convert_to_git()`], but …”) instead of repeating their names and explanations.
+  Document new, renamed, or changed parameters locally. A signature or code example alone doesn't count.
 - High-level docs: README.md, CONTRIBUTING.md, DEVELOPMENT.md
 - Crate status: crate-status.md
 - Stability guide: STABILITY.md
