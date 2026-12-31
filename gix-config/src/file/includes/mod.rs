@@ -2,16 +2,19 @@ use std::path::{Path, PathBuf};
 
 use bstr::{BStr, BString, ByteSlice, ByteVec};
 use gix_error::{OptionExt, Result, ResultExt, message, not_found};
+use gix_parallel::OwnShared;
 use gix_ref::Category;
 
 use crate::{
     File, file,
     file::{Metadata, SectionId, includes, init},
+    parse::{Event, Span},
 };
 
 impl File {
     /// Traverse all `include` and `includeIf` directives found in this instance and follow them, loading the
     /// referenced files from their location and adding their content right past the value that included them.
+    /// A section is split when inserted sections are followed by more values in the including section.
     /// `gitdir` and `gitdir/i` conditions match the strictly resolved Git directory first, then its absolute spelling
     /// without resolving symlinks. A relative Git directory requires a working directory in
     /// [`conditional::Context`]. On Windows, drive-less rooted include paths use the current drive.
@@ -19,6 +22,7 @@ impl File {
     /// files included directly or indirectly by another `hasconfig` condition.
     /// `hostname:<glob>` matches the hostname provided by [`conditional::Context::hostname`] case-sensitively,
     /// even outside a repository.
+    /// `options` controls path interpolation, condition matching, and include depth.
     ///
     /// # Limitations
     ///
@@ -29,11 +33,6 @@ impl File {
     ///
     /// # Deviation
     ///
-    /// - included values are added after the _section_ that included them, not directly after the value. This is
-    ///   a deviation from how git does it, as it technically adds new value right after the include path itself,
-    ///   technically 'splitting' the section. This can only make a difference if the `include` section also has values
-    ///   which later overwrite portions of the included file, which seems unusual as these would be related to `includes`.
-    ///   We can fix this by 'splitting' the include section if needed so the included sections are put into the right place.
     /// - `hasconfig:remote.*.url` will not prevent itself to include files with `[remote "name"]\nurl = x` values, but it also
     ///   won't match them, i.e. one cannot include something that will cause the condition to match or to always be true.
     pub fn resolve_includes(&mut self, options: init::Options<'_>) -> Result {
@@ -81,8 +80,14 @@ impl<'a> State<'a> {
 }
 
 enum Include {
-    Files(SectionId, Vec<(File, Vec<Include>)>),
+    Files(SectionId, Vec<IncludedFile>),
     HasConfig(SectionId, BString),
+}
+
+struct IncludedFile {
+    value_end: usize,
+    file: File,
+    children: Vec<Include>,
 }
 
 fn resolve_includes(config: &mut File, options: init::Options<'_>, state: &mut State<'_>) -> Result {
@@ -105,7 +110,7 @@ fn collect_remote_urls(config: &File, includes: &[Include], urls: &mut Vec<BStri
     }
     for include in includes {
         if let Include::Files(_, files) = include {
-            for (file, children) in files {
+            for IncludedFile { file, children, .. } in files {
                 collect_remote_urls(file, children, urls);
             }
         }
@@ -165,15 +170,14 @@ fn load_files(
     depth: u8,
     options: init::Options<'_>,
     state: &mut State<'_>,
-) -> Result<Vec<(File, Vec<Include>)>> {
+) -> Result<Vec<IncludedFile>> {
     let section = &config.sections[&id];
     let meta = &section.meta;
     let mut files = Vec::new();
-    for config_path in gather_paths(section, &config.backing) {
-        let target_config_path = meta.path.as_deref();
-        let config_path = match resolve_path(config_path, target_config_path, options.includes)? {
-            Some(p) => p,
-            None => continue,
+    for (value_end, path) in section.body.values_with_end_in(&config.backing, "path") {
+        let path = crate::Path::from(path.unwrap_or_default());
+        let Some(config_path) = resolve_path(path, meta.path.as_deref(), options.includes)? else {
+            continue;
         };
         (state.observe)(&config_path);
         if !config_path.is_file() {
@@ -206,7 +210,11 @@ fn load_files(
         let file = File::from_bytes_owned(buf, config_meta, no_follow_options)
             .or_raise(|| message("Could not parse included configuration file"))?;
         let children = collect_includes(&file, depth + 1, options, state)?;
-        files.push((file, children));
+        files.push(IncludedFile {
+            value_end,
+            file,
+            children,
+        });
     }
     Ok(files)
 }
@@ -235,24 +243,107 @@ fn insert_includes(
                 (id, load_files(config, id, depth, options, state)?)
             }
         };
-        let mut insert_after = Some(id);
-        for (mut file, children) in files {
+        let mut insertions = Vec::new();
+        for IncludedFile {
+            value_end,
+            mut file,
+            children,
+        } in files
+        {
             insert_includes(&mut file, children, depth + 1, urls, options, state)?;
-            insert_after = config
-                .append_or_insert(file, insert_after)
-                .or_raise(|| message("Could not append included configuration"))?;
+            if !file.section_order.is_empty() || !file.frontmatter_events.is_empty() {
+                insertions.push((value_end, file));
+            }
+        }
+        if !insertions.is_empty() {
+            insert_into_section(config, id, insertions.into_iter())?;
         }
     }
     Ok(())
 }
 
-fn gather_paths(section: &file::SectionData, backing: &[u8]) -> Vec<crate::Path> {
-    section
+fn insert_into_section(
+    config: &mut File,
+    mut id: SectionId,
+    insertions: impl Iterator<Item = (usize, File)>,
+) -> Result {
+    let section = config.sections.get_mut(&id).expect("include section is present");
+    let mut events = std::mem::take(&mut section.body.0).into_iter();
+    let meta = OwnShared::clone(&section.meta);
+    let mut consumed_events = 0;
+    let result = (|| {
+        for (value_end, included) in insertions {
+            let anchor = id;
+            if (!included.section_order.is_empty() || !included.has_unsectioned_keys())
+                && let Some(split_at) = split_after_directive(events.as_slice(), value_end - consumed_events)
+            {
+                let section = config.sections.get_mut(&anchor).expect("include section is present");
+                section.body.0.extend(events.by_ref().take(split_at));
+                consumed_events += split_at;
+                if included.section_order.is_empty() {
+                    // Comments can stay in the body without manufacturing a continuation header.
+                    if matches!(events.as_slice().first(), Some(Event::Newline(_))) {
+                        section.body.0.extend(events.next());
+                        consumed_events += 1;
+                    }
+                    insert_comments(config, anchor, included)?;
+                    continue;
+                }
+                let continuation = file::SectionData {
+                    header: section.header.clone(),
+                    body: Default::default(),
+                    meta: OwnShared::clone(&meta),
+                    id: anchor,
+                };
+                id = config.insert_section_after(continuation, anchor);
+                if let Some(postmatter) = config.frontmatter_post_section.remove(&anchor) {
+                    config.frontmatter_post_section.insert(id, postmatter);
+                }
+            }
+            config
+                .append_or_insert(included, Some(anchor))
+                .or_raise(|| message("Could not append included configuration"))?;
+        }
+        Ok(())
+    })();
+    config
+        .sections
+        .get_mut(&id)
+        .expect("include section is present")
         .body
-        .values_in(backing, "path")
-        .into_iter()
-        .map(crate::Path::from)
-        .collect()
+        .0
+        .extend(events);
+    result
+}
+
+fn insert_comments(config: &mut File, id: SectionId, included: File) -> Result {
+    let nl = config.detect_newline_style_smallvec();
+    let body = &mut config.sections.get_mut(&id).expect("include section is present").body.0;
+    if !matches!(body.last(), Some(Event::Newline(_))) {
+        body.push(Event::Newline(Span::append(&mut config.backing, &nl)?));
+    }
+    for event in included.frontmatter_events {
+        body.push(event.copy_to_backing_in(&included.backing, &mut config.backing)?);
+    }
+    if !matches!(body.last(), Some(Event::Newline(_))) {
+        body.push(Event::Newline(Span::append(&mut config.backing, &nl)?));
+    }
+    Ok(())
+}
+
+fn split_after_directive(events: &[Event], value_end: usize) -> Option<usize> {
+    let rest = &events[value_end..];
+    let next_key = rest
+        .iter()
+        .position(|event| matches!(event, Event::SectionValueName(_)))?;
+    // Keep the inline comment with its directive and the next newline with the continuation header.
+    Some(
+        value_end
+            + rest[..next_key]
+                .iter()
+                .position(|event| matches!(event, Event::Newline(_)))
+                .unwrap_or(next_key),
+    )
 }
 
 fn include_condition_match(

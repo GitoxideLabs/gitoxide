@@ -407,18 +407,15 @@ impl File {
         Ok(self)
     }
 
-    /// Like [`Self::append`], but insert sections after `insert_after` when given.
-    /// Return the insertion cursor, advancing it past any inserted sections.
-    pub(crate) fn append_or_insert(
-        &mut self,
-        mut other: Self,
-        mut insert_after: Option<SectionId>,
-    ) -> Result<Option<SectionId>> {
-        let postmatter_section = if other
-            .frontmatter_events
+    pub(crate) fn has_unsectioned_keys(&self) -> bool {
+        self.frontmatter_events
             .iter()
             .any(|event| matches!(event, Event::SectionValueName(_)))
-        {
+    }
+
+    /// Like [`Self::append`], but insert sections after `insert_after` when given.
+    pub(crate) fn append_or_insert(&mut self, mut other: Self, mut insert_after: Option<SectionId>) -> Result {
+        let postmatter_section = if other.has_unsectioned_keys() {
             None
         } else {
             insert_after.or_else(|| self.section_order.last().copied())
@@ -473,7 +470,7 @@ impl File {
         }
 
         if other.frontmatter_events.is_empty() {
-            return Ok(insert_after);
+            return Ok(());
         }
 
         match postmatter_section {
@@ -484,7 +481,7 @@ impl File {
             ),
             None => extend_with_separator(&mut self.frontmatter_events, separator, other.frontmatter_events),
         }
-        Ok(insert_after)
+        Ok(())
     }
 
     fn rebase_events(&mut self, offset: usize) -> Result {
