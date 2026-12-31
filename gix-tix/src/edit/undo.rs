@@ -505,8 +505,9 @@ fn worktree_transitions(
     changes: &[RefChange],
     restore_current_tree: Option<ObjectId>,
 ) -> Result<Vec<WorktreeTransition>> {
-    let current_git_dir =
-        gix::path::realpath(repo.git_dir()).or_raise(|| message("could not resolve the current Git directory"))?;
+    let current_git_dir = repo
+        .realpath(repo.git_dir())
+        .or_raise(|| message("could not resolve the current Git directory"))?;
     let mut repos = vec![
         repo.main_repo()
             .or_raise(|| message("could not open the main worktree repository"))?,
@@ -539,7 +540,8 @@ fn worktree_transitions(
                 .or_raise(|| message("could not read a worktree HEAD reference"))?
                 .target(),
         );
-        let current = gix::path::realpath(worktree_repo.git_dir())
+        let current = worktree_repo
+            .realpath(worktree_repo.git_dir())
             .or_raise(|| message("could not resolve an affected worktree Git directory"))?
             == current_git_dir;
         let projected_head = projected_ref_state(&worktree_repo, b"HEAD".as_bstr(), &raw_head, changes, current)?;

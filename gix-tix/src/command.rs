@@ -2807,7 +2807,7 @@ mod tests {
 
     #[test]
     fn transplant_rejects_a_bare_repository_before_rewriting_it() -> gix_testtools::Result {
-        let source = gix::path::realpath(gix_testtools::scripted_fixture_read_only("rebase_edit.sh")?)?;
+        let source = gix_testtools::scripted_fixture_read_only("rebase_edit.sh")?;
         let fixture = gix_testtools::tempfile::tempdir()?;
         assert!(
             gix_testtools::git_command(fixture.path())

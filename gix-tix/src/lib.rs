@@ -1029,7 +1029,7 @@ fn run_ui(
 ) -> Result<UiExit> {
     let _interrupt = interrupt::install()?;
     let mut repository_path = repository.git_dir().to_owned();
-    let common_dir = normalize_common_dir(repository.common_dir.clone().unwrap_or_else(|| repository_path.clone()))?;
+    let common_dir = normalize_common_dir(repository.common_dir().to_owned())?;
     let show_hidden = options.hide.is_empty() && !options.auto_hide;
     let (hide, unavailable) =
         validate_hidden_revisions(&mut repository_path, &common_dir, &options.hide, options.auto_hide)?;
@@ -1512,7 +1512,7 @@ fn event_loop(
     let quit_on_finish = quit_on_finish.is_some();
     let preview_mode = picker.is_some();
     let mut repository_path = repository.git_dir().to_owned();
-    let common_dir = normalize_common_dir(repository.common_dir.clone().unwrap_or_else(|| repository_path.clone()))?;
+    let common_dir = normalize_common_dir(repository.common_dir().to_owned())?;
     let (mut view_repository, recovered_at_startup) = open_history_repository(&mut repository_path, &common_dir)?;
     view_repository.object_cache_size(None);
     let mut app = App::new(1);

@@ -19,7 +19,8 @@ pub(super) fn mutation_lock(repo: &gix::Repository) -> Result<Rc<gix::lock::Mark
         // Rc keeps a nested guard on its acquiring thread. Weak entries retain no lock or repository.
         static HELD: Mutable<HashMap<PathBuf, Weak<gix::lock::Marker>>> = Mutable::default();
     }
-    let path = gix::path::realpath(repo.common_dir())
+    let path = repo
+        .realpath(repo.common_dir())
         .or_raise(|| message("could not resolve the shared Git directory"))?
         .join("tix-mutation");
     HELD.with(|held| {
