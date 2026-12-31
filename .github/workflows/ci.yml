@@ -249,6 +249,8 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.downstream) }}
     continue-on-error: true
     runs-on: ubuntu-latest
+    # This runs code from other repositories, which must not be able to write caches that other jobs use.
+    cache-mode: none
     steps:
       - name: Check out the gix version under test
         id: gitoxide
@@ -291,19 +293,9 @@ jobs:
         if: ${{ !contains(steps.*.outcome, 'failure') }}
         continue-on-error: true
         run: rustup update stable && rustup default stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        id: cache
-        if: steps.rust.outcome == 'success'
-        continue-on-error: true
-        with:
-          shared-key: downstream-${{ matrix.name }}
-          workspaces: |
-            gitoxide -> target
-            consumer -> target
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check the consumer with this gix
         id: check
-        if: steps.cache.outcome == 'success'
+        if: steps.rust.outcome == 'success'
         continue-on-error: true
         working-directory: gitoxide
         env:

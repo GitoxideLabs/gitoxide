@@ -695,7 +695,8 @@ selected consumer passed, or neutral with links to any affected jobs. On same-re
 the check and Actions summary link back to the PR. If a consumer fails, CI opens one file-level
 review thread. Later consumer runs update the thread and preserve its resolution. Resolve the thread
 before merging. Fork and Dependabot PRs report through the consumer job logs with read-only tokens.
-The jobs print the upstream revision and use separate Rust caches for each consumer.
+The jobs print the upstream revision. Because they run code from the consumers' repositories, they
+have no access to GitHub Actions caches.
 
 The original [main CI run on 2026-10-31](https://github.com/GitoxideLabs/gitoxide/actions/runs/41186371733)
 took 28m23s; Windows ARM fixture regeneration and Linux feature tests dominated. Fast mode avoids
