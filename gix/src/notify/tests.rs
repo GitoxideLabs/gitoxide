@@ -513,6 +513,7 @@ fn monitor() -> RepositoryMonitor {
         retired_worktrees: Vec::new(),
         worktree_transition: None,
         maintenance_failed: false,
+        directory_vanished: false,
         primary_missing: false,
         undiscovered_worktrees: BTreeMap::new(),
     }
@@ -3427,8 +3428,8 @@ fn worktree_replace_failure_invalidates_coverage_despite_latched_maintenance_fai
         );
         assert_eq!(
             monitor.maintenance,
-            Some(retry + monitor.options.retry_interval),
-            "native registration failure still backs off"
+            Some(retry + monitor.options.poll_interval),
+            "native registration failure still backs off, but not for long if a directory vanished"
         );
         assert!(
             monitor.worktree.watcher.is_none(),
@@ -4057,6 +4058,62 @@ fn shallow_verification_revisits_only_new_subtrees() -> TestResult {
         inventory.index_fingerprint(&index)?,
         full.index_fingerprint(&index)?,
         "both ignored boundaries are retained"
+    );
+    Ok(())
+}
+
+// Native recursive watches only register the checkout itself.
+#[cfg(target_os = "linux")]
+#[test]
+fn directories_vanishing_in_linked_worktrees_are_retried_soon() -> TestResult {
+    use gix_parallel::{Mutable, OwnShared, lock};
+
+    let fixture = gix_testtools::scripted_fixture_writable("make_notify_worktrees.sh")?;
+    let root = fixture.path().canonicalize()?;
+    let directory = root.join("linked-a/vanishing");
+    std::fs::create_dir(&directory)?;
+    let open = || open(&root.join("main"));
+    let mut monitor = open()?.monitor(Options {
+        all_worktrees: true,
+        ..Options::default()
+    })?;
+    let now = Instant::now();
+    monitor.service(now, open);
+
+    // The waker runs after discovery, but before native registration.
+    let remove_on_replace = OwnShared::new(Mutable::new(None::<PathBuf>));
+    let mut watcher = plumbing::Watcher::new(plumbing::Options::default())?;
+    watcher.set_waker({
+        let remove_on_replace = remove_on_replace.clone();
+        move || {
+            if let Some(directory) = lock(&remove_on_replace).take() {
+                std::fs::remove_dir(directory).expect("the disposable directory can be removed before registration");
+            }
+        }
+    });
+    *lock(&remove_on_replace) = Some(directory.clone());
+    let other = monitor
+        .other_worktrees
+        .values_mut()
+        .find(|other| other.layout.worktree.as_deref() == directory.parent())
+        .expect("the linked worktree is monitored");
+    other.worktree = Domain {
+        watcher: Some(watcher),
+        ..Domain::default()
+    };
+    other.coverage_lost(true, now);
+    let out = monitor.service(now, open);
+    assert_eq!(out.errors.len(), 1, "registration fails: {:?}", out.errors);
+    assert!(!directory.try_exists()?, "the waker removed the directory");
+    let retry = monitor
+        .other_worktrees
+        .values()
+        .filter_map(|other| other.maintenance)
+        .max();
+    assert_eq!(
+        retry,
+        Some(now + monitor.options.poll_interval),
+        "the next discovery won't find the directory, so there is no need to wait longer"
     );
     Ok(())
 }

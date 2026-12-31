@@ -262,3 +262,104 @@ fn primary_git_directory_changes_retire_status_handles() -> TestResult {
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_registrations_in_a_shared_pool_wait_for_their_retry() -> TestResult {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    for checkout in ["main", "linked-a"] {
+        for projects in [1, 2] {
+            let fixture = gix_testtools::scripted_fixture_writable("make_notify_worktrees.sh")?;
+            let root = fixture.path().canonicalize()?;
+            // Discovery stops at a nested repository, so only registration finds that it can't be listed.
+            let nested = root.join(checkout).join("nested");
+            crate::init_repo_isolated(&nested, gix::create::Kind::WithWorktree)?;
+            fs::set_permissions(&nested, fs::Permissions::from_mode(0o311))?;
+            if fs::read_dir(&nested).is_ok() {
+                return Ok(()); // Privileged users can list any directory.
+            }
+
+            let open = || gix::open_opts(root.join("main"), crate::restricted());
+            let options = Options {
+                all_worktrees: true,
+                watch_pool: Some(Default::default()),
+                ..Options::default()
+            };
+            let mut monitors = (0..projects)
+                .map(|_| open()?.monitor(options.clone()))
+                .collect::<gix::Result<Vec<_>>>()?;
+            let now = Instant::now();
+            for _ in 0..5 {
+                for monitor in &mut monitors {
+                    monitor.service(now, open);
+                }
+            }
+            let retry_at = now + options.retry_interval;
+            for attempt in [now, retry_at] {
+                let mut failures = 0;
+                for _ in 0..5 {
+                    for monitor in &mut monitors {
+                        failures += monitor.service(attempt, open).errors.len();
+                    }
+                }
+                let expected = if attempt == now { 0 } else { projects };
+                assert_eq!(
+                    failures, expected,
+                    "{projects} project(s) with an unwatchable {checkout} only retry when due"
+                );
+            }
+            for monitor in &monitors {
+                assert_eq!(
+                    monitor.next_timeout(retry_at),
+                    Some(options.poll_interval),
+                    "the failed {checkout} doesn't keep the event loop awake"
+                );
+            }
+            fs::set_permissions(&nested, fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_main_checkouts_do_not_delay_directories_in_linked_worktrees() -> TestResult {
+    use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+
+    let fixture = gix_testtools::scripted_fixture_writable("make_notify_worktrees.sh")?;
+    let root = fixture.path().canonicalize()?;
+    let open = || gix::open_opts(root.join("main"), crate::restricted());
+    let options = Options {
+        all_worktrees: true,
+        watch_pool: Some(Default::default()),
+        retry_interval: Duration::from_secs(60),
+        ..Options::default()
+    };
+    let mut monitor = open()?.monitor(options)?;
+    let mut service_until = |goal: &str, done: &dyn Fn(&gix::notify::Outcome) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done(&monitor.service(Instant::now(), open)) {
+            assert!(Instant::now() < deadline, "timed out waiting for {goal}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    service_until("initial coverage", &|out| out.coverage == CoverageStatus::Healthy);
+
+    let ignores = root.join("main/.gitignore");
+    fs::write(&ignores, "")?;
+    fs::set_permissions(&ignores, fs::Permissions::from_mode(0o000))?;
+    if fs::read(&ignores).is_ok() {
+        return Ok(()); // Privileged users can read any file.
+    }
+    service_until("the main checkout to fail", &|out| !out.errors.is_empty());
+
+    let directory = root.join("linked-a/new");
+    fs::create_dir(&directory)?;
+    service_until("the new directory", &|out| !out.other_worktrees.is_empty());
+    std::thread::sleep(Duration::from_millis(50));
+    service_until("a pass without changes", &|out| out.other_worktrees.is_empty());
+    fs::write(directory.join("file"), "content")?;
+    service_until("a file in the new directory", &|out| !out.other_worktrees.is_empty());
+    Ok(())
+}

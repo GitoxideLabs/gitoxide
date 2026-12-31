@@ -290,7 +290,6 @@ impl RepositoryMonitor {
         if self.worktree_enabled() {
             super::inventory::watch_parent(&self.layout, &mut self.metadata.registered, &self.layout.index);
         }
-        self.maintenance = Some(now + self.options.retry_interval);
     }
 
     fn maintain_other(
