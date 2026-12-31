@@ -131,6 +131,31 @@ fn native_endpoint_selection_ignores_socket_directory_on_local_filesystems() -> 
 }
 
 #[test]
+fn native_endpoint_selection_requires_absolute_paths_even_for_unused_worktrees() -> TestResult {
+    let fixture = Fixture::new()?;
+    let relative = std::path::Path::new("relative");
+    let absolute = fixture.worktree.as_path();
+    for (git_dir, worktree) in [(relative, absolute), (absolute, relative)] {
+        let socket_dir = || panic!("invalid paths must fail before requesting a socket directory");
+        for result in [
+            server::endpoint(git_dir, worktree, socket_dir),
+            server::endpoint_for_canonical_paths(git_dir, worktree, socket_dir),
+        ] {
+            let error = result.expect_err("both paths must be absolute");
+            assert_eq!(
+                error
+                    .downcast_any_ref::<std::io::Error>()
+                    .expect("native path error")
+                    .kind(),
+                std::io::ErrorKind::InvalidInput,
+                "relative inputs are rejected without a filesystem lookup"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn native_endpoint_selection_reports_git_directory_errors_before_socket_directory() -> TestResult {
     let fixture = Fixture::new()?;
     let error = server::endpoint(&fixture.worktree.join("missing-git-dir"), &fixture.worktree, || {
@@ -317,6 +342,16 @@ fn servers_have_independent_ownership_and_drop_releases_the_endpoint() -> TestRe
 #[test]
 fn relative_paths_are_rejected_before_starting_a_server() -> TestResult {
     let fixture = Fixture::new()?;
+    for path in [
+        PathBuf::from("socket"),
+        PathBuf::from("directory/".repeat(16)).join("socket"),
+    ] {
+        assert!(server::ipc::is_running(&path).is_err(), "relative probes must fail");
+        assert!(
+            server::ipc::query(&path, server::ipc::Request::Flush).is_err(),
+            "relative control requests must fail"
+        );
+    }
     let mut contexts: [_; 4] = std::array::from_fn(|_| fixture.context());
     contexts[0].worktree = "relative".into();
     contexts[1].git_dir = "relative".into();

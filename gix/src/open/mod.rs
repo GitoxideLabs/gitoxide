@@ -39,7 +39,7 @@ pub struct RelatedRepository<'a> {
     /// says nothing about ownership of [`Self::inferred_worktree`]. Opening normally checks the effective
     /// checkout's ownership after `core.bare` and `core.worktree` determine which checkout, if any, to use.
     pub initial_trust: Trust,
-    /// The repository initiating the open. Its paths may be relative to its captured working directory.
+    /// The repository initiating the open. Its repository paths are absolute.
     pub parent: &'a Repository,
 }
 
@@ -139,6 +139,7 @@ pub struct Options {
 mod options;
 pub mod permissions;
 mod repository;
+pub(crate) use repository::anchor;
 
 #[cfg(test)]
 mod tests {
@@ -245,7 +246,7 @@ mod tests {
                 let err = opened.expect_err("reduced trust requires safe.directory approval");
                 assert!(
                     err.to_string()
-                        .contains(worktree.canonicalize()?.to_string_lossy().as_ref()),
+                        .contains(gix_path::realpath(&worktree)?.to_string_lossy().as_ref()),
                     "safe.directory checks must use the retained checkout, not the Git directory: {err}"
                 );
             }

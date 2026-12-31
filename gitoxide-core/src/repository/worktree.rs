@@ -87,7 +87,7 @@ where
     }
     let info = create_worktree_info(
         &created,
-        gix::path::realpath(
+        created.realpath(
             created
                 .workdir()
                 .ok_or_raise(|| message("The new worktree has no checkout directory"))?,
@@ -145,11 +145,12 @@ pub fn list(repo: gix::Repository, out: &mut dyn std::io::Write, format: OutputF
     let mut worktrees = Vec::new();
 
     if let Some(worktree) = main_repo.worktree() {
-        worktrees.push(create_worktree_info(&main_repo, gix::path::realpath(worktree.base())?)?);
+        let base = main_repo.realpath(worktree.base())?;
+        worktrees.push(create_worktree_info(&main_repo, base)?);
     }
 
     for proxy in main_repo.worktrees()? {
-        let base = gix::path::realpath(proxy.base()?)?;
+        let base = main_repo.realpath(proxy.base()?)?;
 
         match proxy.into_repo() {
             Ok(worktree_repo) => {

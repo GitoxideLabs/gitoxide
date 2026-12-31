@@ -43,7 +43,7 @@ pub fn integrity(
     if let Some(index) = repo.worktree().map(|wt| wt.index()).transpose()? {
         index.verify_integrity()?;
         index.verify_entries()?;
-        index.verify_extensions(true, repo.objects)?;
+        index.verify_extensions(true, &repo.objects)?;
         progress.info(format!("Index at \"{}\" OK", index.path().display()));
     }
     match output_statistics {
@@ -52,6 +52,24 @@ pub fn integrity(
         }
         #[cfg(feature = "serde")]
         Some(OutputFormat::Json) => {
+            let mut outcome = outcome;
+            let display_path = |path: &mut std::path::PathBuf| {
+                if let Ok(relative) = path.strip_prefix(repo.common_dir()) {
+                    *path = repo.common_dir_original().join(relative);
+                }
+            };
+            for store in &mut outcome.loose_object_stores {
+                display_path(&mut store.path);
+            }
+            for index in &mut outcome.index_statistics {
+                display_path(&mut index.path);
+                if let gix::odb::store::verify::integrity::SingleOrMultiStatistics::Multi(packs) = &mut index.statistics
+                {
+                    for (path, _) in packs {
+                        display_path(path);
+                    }
+                }
+            }
             serde_json::to_writer_pretty(
                 out,
                 &serde_json::json!({

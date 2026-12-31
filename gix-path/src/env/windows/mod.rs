@@ -263,7 +263,9 @@ pub(super) fn exe_path() -> Option<&'static Path> {
             path.clone()
         };
         match scoop::target(&path) {
-            Some(target) => crate::realpath(target).ok(),
+            Some(target) => crate::realpath::Options::default()
+                .resolve_relative(target, path.parent())
+                .ok(),
             None => Some(path),
         }
     });

@@ -218,8 +218,8 @@ pub(super) fn dependency_watches(layout: &Layout) -> BTreeMap<PathBuf, bool> {
 }
 
 pub(super) fn recursive_root_watch(root: &Path) -> Result<Watch> {
-    let path = root
-        .canonicalize()
+    let path = gix_path::canonicalize(root)
+        .map(Into::into)
         .or_raise(|| message!("could not resolve worktree notification root {}", root.display()))?;
     Ok(Watch { path, recursive: true })
 }
@@ -342,7 +342,7 @@ pub(super) fn worktree_directories_reusing(
         .config
         .fs_capabilities(None)
         .or_raise(|| message("could not read filesystem options"))?;
-    let root = super::absolute_path(root, repo.current_dir(), caps.precompose_unicode)?;
+    let root = super::repository_path(root, caps.precompose_unicode)?;
     let root = root.as_path();
     let mut excludes = repo
         .excludes(
@@ -354,7 +354,7 @@ pub(super) fn worktree_directories_reusing(
     // Watch coverage is independent of command-line/environment pathspec settings.
     let mut pathspec = gix_pathspec::Search::from_specs(std::iter::empty(), None, root)
         .or_raise(|| message("could not prepare unrestricted monitor pathspec"))?;
-    let git_dir = super::absolute_path(repo.git_dir(), repo.current_dir(), caps.precompose_unicode)?;
+    let git_dir = super::repository_path(repo.git_dir(), caps.precompose_unicode)?;
 
     let mut directories = Directories {
         root: root.to_owned(),

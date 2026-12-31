@@ -142,6 +142,7 @@ pub fn find_git_repository_workdirs(
 fn handle(
     mode: Mode,
     git_workdir: &Path,
+    cwd: &Path,
     canonicalized_destination: &Path,
     ignore_case: bool,
     origin_url: Option<&BStr>,
@@ -153,7 +154,7 @@ fn handle(
             .collect()
     }
 
-    let source = realpath(git_workdir)?;
+    let source = realpath::Options::default().resolve_relative(git_workdir, cwd)?;
     let source = strip_verbatim_prefix_on_windows(&source);
     if let Some(parent_repo_path) = source.ancestors().skip(1).find(|parent| {
         let gitfile = parent.join(".git");
@@ -217,7 +218,8 @@ fn handle(
     // Unlike canonicalize(), realpath also resolves existing symlinks when the destination leaf
     // does not exist yet. Check confinement before creating directories or moving the repository.
     let destination_metadata = std::fs::symlink_metadata(&destination);
-    let destination = realpath(&destination)
+    let destination = realpath::Options::default()
+        .resolve_relative(&destination, canonicalized_destination)
         .or_raise(|| message("Failed to resolve repository destination").with("destination", destination.as_path()))?;
     let destination = strip_verbatim_prefix_on_windows(&destination);
     if !destination.starts_with(canonicalized_destination) || destination == canonicalized_destination {
@@ -245,7 +247,11 @@ fn handle(
             .filter(|url| url.as_bstr() != origin.as_ref())
             .filter_map(|url| gix_url::Url::from_bytes(url.as_bstr()).ok())
             .filter_map(|url| destination_for_url(&url).ok().flatten())
-            .filter_map(|path| realpath(path).ok())
+            .filter_map(|path| {
+                realpath::Options::default()
+                    .resolve_relative(path, canonicalized_destination)
+                    .ok()
+            })
             .any(|path| {
                 let path = strip_verbatim_prefix_on_windows(&path);
                 path != canonicalized_destination
@@ -309,8 +315,7 @@ fn same_existing_location(left: &Path, right: &Path) -> bool {
 
 #[cfg(not(unix))]
 fn same_existing_location(left: &Path, right: &Path) -> bool {
-    left.canonicalize()
-        .is_ok_and(|left| right.canonicalize().is_ok_and(|right| left == right))
+    gix::path::canonicalize(left).is_ok_and(|left| gix::path::canonicalize(right).is_ok_and(|right| left == right))
 }
 
 fn move_repository(source: &Path, destination: &Path, destination_root: &Path) -> Result<()> {
@@ -433,14 +438,12 @@ pub fn run_with_origin_override<P: NestedProgress>(
     origin_url: Option<&BStr>,
 ) -> Result<()> {
     let mut errors = Vec::new();
-    let destination = gix::path::realpath_strict(
-        destination.as_ref(),
-        &std::env::current_dir().or_error()?,
-        gix::path::realpath::MAX_SYMLINKS,
-    )
-    .or_raise(|| {
-        message("Failed to resolve repository destination root").with("destination_root", destination.as_ref())
-    })?;
+    let cwd = std::env::current_dir().or_error()?;
+    let destination = realpath::Options::strict()
+        .resolve_relative(destination.as_ref(), cwd.as_path())
+        .or_raise(|| {
+            message("Failed to resolve repository destination root").with("destination_root", destination.as_ref())
+        })?;
     let destination = strip_verbatim_prefix_on_windows(&destination);
     let ignore_case = gix::fs::Capabilities::probe_dir(destination).ignore_case;
     let mut repositories =
@@ -449,7 +452,15 @@ pub fn run_with_origin_override<P: NestedProgress>(
             .collect::<Vec<_>>();
     repositories.sort_unstable();
     for path_to_move in repositories {
-        if let Err(err) = handle(mode, &path_to_move, destination, ignore_case, origin_url, &mut progress) {
+        if let Err(err) = handle(
+            mode,
+            &path_to_move,
+            &cwd,
+            destination,
+            ignore_case,
+            origin_url,
+            &mut progress,
+        ) {
             progress.fail(format!(
                 "Failed to organize repository {:?}: {}",
                 path_to_move.display(),

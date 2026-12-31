@@ -459,7 +459,7 @@ mod tests {
 
     #[test]
     fn deleting_without_a_worktree_only_retargets_references() -> gix_testtools::Result {
-        let source = gix::path::realpath(gix_testtools::scripted_fixture_read_only("forget_commit.sh")?)?;
+        let source = gix_testtools::scripted_fixture_read_only("forget_commit.sh")?;
         let fixture = gix_testtools::tempfile::tempdir()?;
         assert!(
             gix_testtools::git_command(fixture.path())

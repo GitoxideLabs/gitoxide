@@ -109,14 +109,14 @@ pub(crate) mod function {
             let base = if current_dir.is_some()
                 && (directory.is_relative() || ceiling_dirs.iter().any(|path| path.is_relative()))
             {
-                Cow::Owned(gix_path::realpath_opts(&cwd, &cwd, gix_path::realpath::MAX_SYMLINKS)?)
+                Cow::Owned(gix_path::realpath(&cwd)?)
             } else {
                 Cow::Borrowed(cwd.as_ref())
             };
             let start = if directory.as_os_str().is_empty() {
                 base.to_path_buf()
             } else {
-                gix_path::realpath_opts(directory, &base, gix_path::realpath::MAX_SYMLINKS)?
+                gix_path::realpath::Options::default().resolve_relative(directory, base.as_ref())?
             };
             Ok((start, base))
         };

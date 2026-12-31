@@ -31,7 +31,7 @@ pub enum Command {
     Run {
         /// Seconds without a client connection before shutdown; zero disables idle shutdown.
         idle_timeout: u64,
-        /// An internal startup channel to receive the PID once native registration is complete.
+        /// Absolute path to an internal startup channel receiving the PID once native registration is complete.
         ready_file: Option<PathBuf>,
     },
     /// Start a detached child and wait for its native registration to complete.
@@ -120,6 +120,14 @@ pub fn execute(
         bail!(validation("filesystem monitor hooks support only protocol version 2"));
     }
 
+    context.validate_paths()?;
+    crate::require_absolute(reopen_git_dir).or_error()?;
+    if let Command::Run {
+        ready_file: Some(path), ..
+    } = &command
+    {
+        crate::require_absolute(path).or_error()?;
+    }
     if !matches!(command, Command::Path) {
         context.check_worktree(options.allow_remote)?;
     }

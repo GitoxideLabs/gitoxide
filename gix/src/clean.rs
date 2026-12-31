@@ -1,10 +1,6 @@
 //! Preview or remove untracked and ignored worktree entries via [`Repository::clean()`].
 
-use std::{
-    collections::BTreeMap,
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, fs, path::PathBuf};
 
 use gix_dir::{
     Entry, EntryRef,
@@ -12,6 +8,7 @@ use gix_dir::{
     walk::{self, EmissionMode, ForDeletionMode, IgnoredForDeletion},
 };
 use gix_error::{ResultExt, bail, cancelled, message, unsupported, validation};
+use gix_path::Canonical;
 
 use crate::{
     Error, Pathspec, Repository, Result,
@@ -205,8 +202,6 @@ impl Platform<'_> {
     /// Select and permanently remove worktree entries matching `patterns`.
     ///
     /// Uses the same pathspec and repository path rules as [`Self::dry_run()`].
-    /// If the worktree or Git directory path is relative, call [`Repository::make_paths_absolute()`]
-    /// before running cleanup from a directory other than the one where the repository was opened.
     ///
     /// Keep the worktree, index, and ignore rules stable from the start of the walk through deletion.
     /// Removals made before an I/O error or cancellation remain in effect.
@@ -231,7 +226,7 @@ impl Platform<'_> {
 
     pub(crate) fn remove_items(
         &self,
-        workdir: &Path,
+        workdir: &Canonical,
         outcome: &Outcome,
         mut visit: impl FnMut(&Item) -> Result<()>,
     ) -> Result<()> {
@@ -258,23 +253,15 @@ impl Platform<'_> {
         &self,
         patterns: impl IntoIterator<Item = impl AsRef<BStr>>,
         index: Option<&gix_index::State>,
-    ) -> Result<(PathBuf, Outcome)> {
+    ) -> Result<(Canonical, Outcome)> {
         self.check_interrupt()?;
         let repo = self.repo;
         let Some(workdir) = repo.workdir() else {
             bail!(unsupported("Need a worktree to clean, this is a bare repository"));
         };
-        // Relative repository paths are used by the walk and linked-worktree discovery.
-        if (workdir.is_relative() || repo.git_dir().is_relative())
-            && current_dir()? != repo.current_dir().canonicalize().or_error()?
-        {
-            bail!(validation(
-                "Cleanup with relative repository paths requires the repository's original working directory"
-            ));
-        }
-        let workdir = workdir
-            .canonicalize()
-            .or_raise(|| message!("Could not resolve the worktree at {workdir:?}"))?;
+        let git_dir_realpath = repo.realpath_options().resolve(repo.git_dir())?;
+        let roots = walk::DeletionRoots::new(workdir, &git_dir_realpath)?;
+        let workdir = roots.worktree();
         let persisted;
         let index = match index {
             // Discard supplies the locked index after checking its literal paths for sparse directory overlaps.
@@ -333,7 +320,7 @@ impl Platform<'_> {
             .emit_ignored(Some(emission))
             .empty_patterns_match_prefix(true)
             .emit_empty_directories(true);
-        let mut outcome = if self.literal_paths {
+        let pathspec = if self.literal_paths {
             use crate::pathspec::{MagicSignature, Pattern, Search};
 
             let patterns = patterns.iter().map(|path| {
@@ -344,9 +331,9 @@ impl Platform<'_> {
                 };
                 Pattern::from_literal(path, signature)
             });
-            let search = Search::from_specs(patterns, None, &workdir)?;
-            repo.dirwalk_with_search(index, search, walk, &mut collect)?
-        } else if pathspec_matches_result {
+            let search = Search::from_specs(patterns, None, workdir)?;
+            repo.dirwalk_pathspec(index, search)?
+        } else {
             let pathspec = repo.pathspec(
                 &patterns,
                 index,
@@ -356,18 +343,21 @@ impl Platform<'_> {
                     inherit_ignore_case: true,
                 },
             )?;
-            let search = pathspec
-                .search()
-                .exclusions_for_result_traversal(repo.prefix()?, &workdir)?;
-            collect.result_pathspec = Some(pathspec);
-            let outcome = repo.dirwalk_with_search(index, search, walk, &mut collect);
-            if let Some(err) = collect.error.take() {
-                return Err(err);
+            if pathspec_matches_result {
+                let search = pathspec
+                    .search()
+                    .exclusions_for_result_traversal(repo.prefix()?, workdir)?;
+                collect.result_pathspec = Some(pathspec);
+                repo.dirwalk_pathspec(index, search)?
+            } else {
+                pathspec
             }
-            outcome?
-        } else {
-            repo.dirwalk(index, &patterns, walk, &mut collect)?
         };
+        let outcome = repo.dirwalk_inner(index, || Ok(pathspec), walk, &mut collect, Some(&roots));
+        if let Some(err) = collect.error.take() {
+            return Err(err);
+        }
+        let mut outcome = outcome?;
         let statistics = Statistics {
             traversal_root: outcome.traversal_root,
             dirwalk: outcome.dirwalk,
@@ -391,7 +381,7 @@ impl Platform<'_> {
             })
             .collect();
         Ok((
-            workdir,
+            workdir.clone(),
             Outcome {
                 items,
                 statistics,
@@ -466,13 +456,13 @@ fn skip_reason(entry: &Entry, status: Status, directories: bool, options: Option
     (entry.property == Some(Property::EmptyDirectoryAndCWD)).then_some(Skip::CurrentDirectory)
 }
 
-fn current_dir() -> Result<PathBuf> {
+fn current_dir() -> Result<Canonical> {
     std::env::current_dir()
-        .and_then(|cwd| cwd.canonicalize())
+        .and_then(gix_path::canonicalize)
         .or_raise(|| message("Could not resolve the current working directory for cleanup"))
 }
 
-fn remove(workdir: &Path, entry: &Entry) -> Result<()> {
+fn remove(workdir: &Canonical, entry: &Entry) -> Result<()> {
     let kind = entry
         .disk_kind
         .expect("only entries with a known kind can be scheduled");
@@ -496,9 +486,7 @@ fn remove(workdir: &Path, entry: &Entry) -> Result<()> {
         )));
     }
     let removed = if kind.is_dir() {
-        let physical = path
-            .canonicalize()
-            .or_raise(|| message!("Could not resolve {path:?}"))?;
+        let physical = gix_path::canonicalize(&path).or_raise(|| message!("Could not resolve {path:?}"))?;
         if current_dir()?.starts_with(physical) {
             bail!(validation(format!(
                 "Cannot remove \"{}\" as it contains the current working directory",

@@ -2,6 +2,25 @@ use bstr::ByteSlice;
 use gix_fsmonitor::client;
 use gix_testtools::TestResult;
 
+#[test]
+fn relative_endpoints_do_not_trigger_startup() {
+    let error = client::daemon::query(
+        "relative/socket".as_ref(),
+        b"".as_bstr(),
+        || panic!("an invalid endpoint must not trigger startup"),
+        Default::default(),
+    )
+    .expect_err("the socket path must be absolute");
+    assert_eq!(
+        error
+            .downcast_any_ref::<std::io::Error>()
+            .expect("native path error")
+            .kind(),
+        std::io::ErrorKind::InvalidInput,
+        "relative paths fail before connecting"
+    );
+}
+
 #[cfg(unix)]
 fn spawn_mock_daemon(
     listener: std::os::unix::net::UnixListener,

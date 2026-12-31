@@ -151,7 +151,7 @@ fn exclude_by_dir_is_handled_just_like_git() -> TestResult {
             Default::default(),
         ),
     );
-    let mut cache = Stack::new(&dir, state, case, buf, Default::default());
+    let mut cache = Stack::new(dir.canonicalize()?, state, case, buf, Default::default()).with_pattern_source_root(".");
     let baseline = std::fs::read(git_dir.parent().unwrap().join("git-check-ignore.baseline")).unwrap();
     let expectations = IgnoreExpectations {
         lines: baseline.lines(),
@@ -191,6 +191,11 @@ fn exclude_by_dir_is_handled_just_like_git() -> TestResult {
         );
         assert_eq!(line, 2);
         assert_eq!(source, ".gitignore");
+        assert_eq!(
+            match_.source.map(std::path::Path::as_os_str),
+            Some(std::path::Path::new(".").join(".gitignore").as_os_str()),
+            "inherited matches preserve the original worktree spelling"
+        );
     }
     Ok(())
 }

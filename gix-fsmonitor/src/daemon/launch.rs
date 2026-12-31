@@ -281,11 +281,11 @@ mod windows {
     }
 
     fn working_directory(path: &Path) -> io::Result<Vec<u16>> {
-        let canonical = path.canonicalize()?;
+        let canonical = gix_path::canonicalize(path)?;
         let mut directory: Vec<_> = canonical.as_os_str().encode_wide().collect();
         crate::windows_path::remove_verbatim_prefix(&mut directory);
         let directory = PathBuf::from(OsString::from_wide(&directory));
-        if !directory.is_absolute() || directory.canonicalize()? != canonical {
+        if !directory.is_absolute() || gix_path::canonicalize(&directory)? != canonical {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "working directory has no equivalent non-verbatim path",

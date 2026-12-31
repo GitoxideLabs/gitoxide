@@ -8,6 +8,7 @@ use std::{
 use bstr::{BStr, BString, ByteSlice};
 use gix_error::{Result, ResultExt, message};
 use gix_fs::symlink::Junctions;
+use gix_path::Canonical;
 use gix_pathspec::search::DirectoryMatch;
 
 use crate::{
@@ -16,14 +17,14 @@ use crate::{
     walk::{self, Delegate, ForDeletionMode, IgnoredDirectories, Options, function::can_recurse},
 };
 
-pub(super) struct Context<'a> {
+pub(super) struct Context<'a, 'roots> {
     pub walk: walk::Context<'a>,
-    pub resolved_worktree_root: Option<PathBuf>,
-    pub protected_git_dir: Option<PathBuf>,
-    pub protected_current_dir: Option<PathBuf>,
+    pub resolved_worktree_root: Option<&'roots Canonical>,
+    pub protected_git_dir: Option<&'roots Canonical>,
+    pub protected_current_dir: Option<&'roots Canonical>,
 }
 
-impl Context<'_> {
+impl Context<'_, '_> {
     pub(super) fn relative_path_for_protection<'a>(
         &self,
         path: &'a Path,
@@ -122,7 +123,7 @@ pub fn root(
     buf: &mut BString,
     worktree_relative_root: &Path,
     options: Options<'_>,
-    ctx: &mut Context<'_>,
+    ctx: &mut Context<'_, '_>,
     delegate: &mut dyn Delegate,
 ) -> Result<(Outcome, bool, PathBuf)> {
     buf.clear();
@@ -136,8 +137,7 @@ pub fn root(
     let file_kind = kind_at(worktree_root);
     let mut path_buf = ctx
         .resolved_worktree_root
-        .clone()
-        .unwrap_or_else(|| worktree_root.to_owned());
+        .map_or_else(|| worktree_root.to_owned(), |root| root.to_path_buf());
     let mut out = path(&mut path_buf, buf, 0, file_kind, || Ok(None), false, options, ctx)?;
     if options.for_deletion.is_some() && out.status.is_pruned() {
         return Ok((out, false, path_buf));
@@ -171,9 +171,9 @@ pub fn root(
         if options.for_deletion.is_some() && file_kind == Some(entry::Kind::Directory) {
             // Caller-supplied components can use alternate spellings. Directory entries
             // discovered during recursion already have their on-disk names.
-            path_buf = path_buf
-                .canonicalize()
-                .or_raise(|| message("Could not resolve the directory").with("path", path_buf.as_path()))?;
+            path_buf = gix_path::canonicalize(&path_buf)
+                .or_raise(|| message("Could not resolve the directory").with("path", path_buf.as_path()))?
+                .into();
         }
 
         out = path(
@@ -302,7 +302,7 @@ pub fn path(
     on_demand_disk_kind: impl FnOnce() -> io::Result<Option<entry::Kind>>,
     parent_covers_immediate_files: bool,
     options: Options<'_>,
-    ctx: &mut Context<'_>,
+    ctx: &mut Context<'_, '_>,
 ) -> Result<Outcome> {
     let (is_protected_path, contains_protected_path) = if options.for_deletion.is_some() {
         let relative = ctx.relative_path_for_protection(path, rela_path.as_bstr(), options)?;
@@ -401,7 +401,7 @@ pub fn path(
         {
             return Ok(out.with_kind(kind, index_kind));
         }
-        out.is_current_dir = protected_current_dir.as_deref() == Some(real_path);
+        out.is_current_dir = protected_current_dir.is_some_and(|cwd| cwd.as_ref() == real_path);
         (
             protected_git_dir
                 .as_ref()
@@ -478,7 +478,7 @@ pub fn path(
         maybe_upgrade_to_repository(
             current_kind,
             find_harder,
-            recurse_repositories,
+            options,
             path,
             ctx.current_dir,
             ctx.git_dir_realpath,
@@ -566,34 +566,26 @@ pub fn path(
 pub fn maybe_upgrade_to_repository(
     current_kind: Option<entry::Kind>,
     find_harder: bool,
-    recurse_repositories: bool,
+    options: Options<'_>,
     path: &mut PathBuf,
     current_dir: &Path,
     git_dir_realpath: &Path,
 ) -> Option<entry::Kind> {
-    if recurse_repositories {
+    if options.recurse_repositories {
         return current_kind;
     }
-    if find_harder {
-        let mut is_nested_repo = gix_discover::is_git(path).is_ok();
-        if is_nested_repo {
-            let git_dir_is_our_own = gix_path::realpath_opts(path, current_dir, gix_path::realpath::MAX_SYMLINKS)
-                .ok()
-                .is_some_and(|realpath_candidate| realpath_candidate == git_dir_realpath);
-            is_nested_repo = !git_dir_is_our_own;
-        }
-        if is_nested_repo {
-            return Some(entry::Kind::Repository);
-        }
+    let is_nested_repo = |path: &Path| {
+        gix_discover::is_git(path).is_ok()
+            && !gix_path::realpath::Options::default()
+                .with_precompose_unicode(options.precompose_unicode)
+                .resolve_relative(path, current_dir)
+                .is_ok_and(|candidate| candidate == git_dir_realpath)
+    };
+    if find_harder && is_nested_repo(path) {
+        return Some(entry::Kind::Repository);
     }
     path.push(gix_discover::DOT_GIT_DIR);
-    let mut is_nested_nonbare_repo = gix_discover::is_git(path).is_ok();
-    if is_nested_nonbare_repo {
-        let git_dir_is_our_own = gix_path::realpath_opts(path, current_dir, gix_path::realpath::MAX_SYMLINKS)
-            .ok()
-            .is_some_and(|realpath_candidate| realpath_candidate == git_dir_realpath);
-        is_nested_nonbare_repo = !git_dir_is_our_own;
-    }
+    let is_nested_nonbare_repo = is_nested_repo(path);
     path.pop();
 
     if is_nested_nonbare_repo {

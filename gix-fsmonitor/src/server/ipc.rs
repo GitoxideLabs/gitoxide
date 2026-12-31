@@ -4,7 +4,7 @@ use gix_error::{OptionExt, Result, ResultExt, message};
 
 use super::{protocol, transport};
 
-/// Probe `endpoint` without requesting filesystem changes or starting a server.
+/// Probe the absolute `endpoint` without requesting filesystem changes or starting a server.
 /// Missing endpoints and refused connections return `false`; other connection errors are reported.
 /// On Windows, a busy named pipe is considered running without waiting for it to become available.
 /// Windows resolves the endpoint's parent directory before deriving Git's named-pipe name.
@@ -34,7 +34,7 @@ pub enum Request<'a> {
     Message(&'a [u8]),
 }
 
-/// Send `request` to `endpoint` and return the server's raw response.
+/// Send `request` to the absolute `endpoint` and return the server's raw response.
 ///
 /// [`Request::Quit`] stops the service at this endpoint, and [`Request::Flush`] invalidates its token history.
 /// Use [`Handle::shutdown()`](super::Handle::shutdown) to stop only an application-owned instance.
@@ -53,7 +53,7 @@ pub fn query(endpoint: &Path, request: Request<'_>) -> Result<Vec<u8>> {
         .ok_or_raise(|| message("filesystem monitor closed without a response"))
 }
 
-/// Probe an endpoint with Tokio I/O, without starting a daemon. The connection has a five-second deadline.
+/// Probe the absolute `endpoint` with Tokio I/O, without starting a daemon. The connection has a five-second deadline.
 /// Busy Windows pipe instances are retried within that deadline.
 #[cfg(feature = "async-tokio")]
 pub async fn is_running_async(endpoint: &Path) -> Result<bool> {
@@ -68,7 +68,8 @@ pub async fn is_running_async(endpoint: &Path) -> Result<bool> {
     }
 }
 
-/// Send an IPC request using Tokio. Like [`query()`], one five-second I/O deadline bounds connecting and the entire exchange.
+/// Send `request` to the absolute `endpoint` using Tokio. Like [`query()`], one five-second I/O deadline
+/// bounds connecting and the entire exchange.
 /// Busy Windows pipe instances are retried within that deadline.
 /// Dropping the future closes its connection; a sent control request may still execute on the server.
 #[cfg(feature = "async-tokio")]

@@ -204,7 +204,10 @@ fn command_context_paths_use_the_captured_current_directory() -> TestResult {
     let _cwd = gix_testtools::set_current_dir(&fixture)?;
     let repo = gix::open_opts(".", gix::open::Options::isolated())?;
     let bare = gix::open_opts("bare.git", gix::open::Options::isolated())?;
-    assert!(repo.git_dir().is_relative(), "exercise a relative repository path");
+    assert!(
+        repo.git_dir_original().is_relative(),
+        "exercise a relative repository path"
+    );
     let _moved_cwd = gix_testtools::set_current_dir(elsewhere.path())?;
 
     for repo in [&repo, &bare] {

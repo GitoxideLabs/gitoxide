@@ -190,6 +190,21 @@ mod to_filter {
         );
 
         out.clear();
+        config.write_to_filter_with(
+            &mut out,
+            |section| section.header().name() == "keep",
+            |_, out| writeln!(out, "# source"),
+        )?;
+        assert_eq!(
+            out.to_str_lossy(),
+            "# prefix
+# source
+[keep]
+",
+            "only the selected section receives a source comment, on its own line"
+        );
+
+        out.clear();
         config.write_to_filter(&mut out, |_| false)?;
         assert_eq!(
             out.to_str_lossy(),

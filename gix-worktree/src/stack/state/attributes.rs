@@ -103,11 +103,9 @@ impl Attributes {
         self.stack.pop_pattern_list().expect("something to pop");
     }
 
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn push_directory(
         &mut self,
-        root: &Path,
-        dir: &Path,
+        directory: crate::stack::delegate::PatternDirectory<'_>,
         rela_dir: &BStr,
         buf: &mut Vec<u8>,
         id_mappings: &[PathIdMapping],
@@ -116,6 +114,8 @@ impl Attributes {
     ) -> std::io::Result<()> {
         use gix_attributes::search::Attributes as Parse;
 
+        let root = directory.stack.root();
+        let dir = directory.stack.current();
         let is_root = root == dir;
         let attribute_path = || gix_path::join_bstr_unix_pathsep(rela_dir, ".gitattributes");
         let mut from_index = |buf: &mut Vec<u8>| -> std::io::Result<_> {
@@ -132,7 +132,10 @@ impl Attributes {
             Ok(Some(list))
         };
         let mut from_file = |buf: &mut Vec<u8>| -> std::io::Result<_> {
-            let list = Parse::from_file(dir.join(".gitattributes"), Some(root), false, buf)?;
+            let mut list = Parse::from_file(dir.join(".gitattributes"), Some(root), false, buf)?;
+            if let Some(list) = &mut list {
+                directory.set_source(list);
+            }
             stats.pattern_files += usize::from(list.is_some());
             stats.tried_pattern_files += 1;
             Ok(list)

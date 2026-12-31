@@ -41,6 +41,7 @@ impl Drop for AliasDirectory {
 
 #[cfg(unix)]
 pub(crate) async fn connect(path: &Path) -> io::Result<Stream> {
+    crate::require_absolute(path)?;
     match Stream::connect(path).await {
         Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
             let path = path.to_owned();

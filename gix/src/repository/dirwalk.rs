@@ -1,5 +1,7 @@
 use std::{collections::BTreeSet, io, path::Path};
 
+use gix_dir::walk::DeletionRoots;
+
 use crate::error::{ErrorExt, ResultExt, message};
 use crate::{
     Error, Pathspec, Repository, Result,
@@ -52,6 +54,7 @@ impl Repository {
             },
             options,
             delegate,
+            None,
         )
     }
 
@@ -65,37 +68,39 @@ impl Repository {
         options: dirwalk::Options,
         delegate: &mut dyn gix_dir::walk::Delegate,
     ) -> Result<dirwalk::Outcome<'_>> {
-        self.dirwalk_inner(
-            index,
-            || {
-                let stack = search
-                    .patterns()
-                    .any(|pattern| !pattern.attributes.is_empty())
-                    .then(|| {
-                        self.attributes_only(
-                            index,
-                            crate::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
-                        )
-                        .map(crate::AttributeStack::detach)
-                    })
-                    .transpose()?;
-                Ok(Pathspec {
-                    search,
-                    stack,
-                    repo: self,
-                })
-            },
-            options,
-            delegate,
-        )
+        self.dirwalk_inner(index, || self.dirwalk_pathspec(index, search), options, delegate, None)
     }
 
-    fn dirwalk_inner<'repo>(
+    pub(crate) fn dirwalk_pathspec(
+        &self,
+        index: &gix_index::State,
+        search: gix_pathspec::Search,
+    ) -> Result<Pathspec<'_>> {
+        let stack = search
+            .patterns()
+            .any(|pattern| !pattern.attributes.is_empty())
+            .then(|| {
+                self.attributes_only(
+                    index,
+                    crate::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
+                )
+                .map(crate::AttributeStack::detach)
+            })
+            .transpose()?;
+        Ok(Pathspec {
+            search,
+            stack,
+            repo: self,
+        })
+    }
+
+    pub(crate) fn dirwalk_inner<'repo>(
         &'repo self,
         index: &gix_index::State,
         make_pathspec: impl FnOnce() -> Result<Pathspec<'repo>>,
         options: dirwalk::Options,
         delegate: &mut dyn gix_dir::walk::Delegate,
+        prepared: Option<&DeletionRoots<'_>>,
     ) -> Result<dirwalk::Outcome<'repo>> {
         let _span = gix_trace::coarse!("gix::dirwalk");
         let workdir = self
@@ -107,9 +112,6 @@ impl Repository {
             crate::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
         )?;
         let mut pathspec = make_pathspec()?;
-
-        let git_dir_realpath =
-            crate::path::realpath_opts(self.git_dir(), self.current_dir(), crate::path::realpath::MAX_SYMLINKS)?;
         let fs_caps = self.config.fs_capabilities(None)?;
         let accelerate_lookup = fs_caps
             .ignore_case
@@ -118,19 +120,28 @@ impl Repository {
         opts.preserve_pathspec_exclusions = pathspec.search.matches_exclusions_as_results();
         let mut protected_worktrees = BTreeSet::new();
         let protected_paths;
-        if opts.for_deletion.is_some() {
+        let resolved;
+        let standalone;
+        let (git_dir_realpath, roots) = match prepared {
+            Some(roots) => (roots.git_dir_realpath(), Some(roots)),
+            None => {
+                resolved = self.realpath_options().resolve(self.git_dir())?;
+                standalone = opts
+                    .for_deletion
+                    .map(|_| DeletionRoots::new(workdir, &resolved))
+                    .transpose()?;
+                (resolved.as_path(), standalone.as_ref())
+            }
+        };
+        if let Some(roots) = roots {
             let checkouts = self
                 .checkout_paths_including_main()
                 .or_raise(|| message("Could not list checkouts to protect them from deletion"))?;
-            let workdir = self.current_dir().join(workdir);
-            let real_workdir = workdir
-                .canonicalize()
-                .or_raise(|| gix_error::message!("Could not resolve the worktree at {workdir:?}"))?;
             for checkout in checkouts {
                 if checkout == workdir {
                     continue;
                 }
-                let real_checkout = match checkout.canonicalize() {
+                let real_checkout = match gix_path::canonicalize(&checkout) {
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                     result => {
                         result.or_raise(|| gix_error::message!("Could not resolve the worktree at {checkout:?}"))?
@@ -138,37 +149,36 @@ impl Repository {
                 };
                 add_protected_path(
                     &mut protected_worktrees,
-                    &real_workdir,
+                    roots.worktree(),
                     &real_checkout,
                     opts.precompose_unicode,
                 )?;
             }
             opts.worktree_relative_worktree_dirs = (!protected_worktrees.is_empty()).then_some(&protected_worktrees);
-            protected_paths = self.protected_index_paths(&real_workdir, &git_dir_realpath, opts.precompose_unicode)?;
+            protected_paths = self.protected_index_paths(roots, opts.precompose_unicode)?;
             opts.protected_paths = (!protected_paths.is_empty()).then_some(&protected_paths);
         }
-        let (outcome, traversal_root) = gix_dir::walk(
-            workdir,
-            gix_dir::walk::Context {
-                git_dir_realpath: git_dir_realpath.as_ref(),
-                current_dir: self.current_dir(),
-                index,
-                ignore_case_index_lookup: accelerate_lookup.as_ref(),
-                pathspec: &mut pathspec.search,
-                pathspec_attributes: &mut |relative_path, _, is_dir, out| {
-                    let stack = pathspec
-                        .stack
-                        .as_mut()
-                        .expect("can only be called if attributes are used in patterns");
-                    stack.collect_attributes(relative_path, is_dir, &self.objects, out)
-                },
-                excludes: Some(&mut excludes.inner),
-                objects: &self.objects,
-                explicit_traversal_root: (!options.empty_patterns_match_prefix).then_some(workdir),
+        let ctx = gix_dir::walk::Context {
+            git_dir_realpath,
+            current_dir: self.current_dir(),
+            index,
+            ignore_case_index_lookup: accelerate_lookup.as_ref(),
+            pathspec: &mut pathspec.search,
+            pathspec_attributes: &mut |relative_path, _, is_dir, out| {
+                let stack = pathspec
+                    .stack
+                    .as_mut()
+                    .expect("can only be called if attributes are used in patterns");
+                stack.collect_attributes(relative_path, is_dir, &self.objects, out)
             },
-            opts,
-            delegate,
-        )?;
+            excludes: Some(&mut excludes.inner),
+            objects: &self.objects,
+            explicit_traversal_root: (!options.empty_patterns_match_prefix).then_some(workdir),
+        };
+        let (outcome, traversal_root) = match roots {
+            Some(roots) => roots.walk(ctx, opts, delegate),
+            None => gix_dir::walk(workdir, ctx, opts, delegate),
+        }?;
 
         Ok(dirwalk::Outcome {
             dirwalk: outcome,
@@ -178,12 +188,7 @@ impl Repository {
         })
     }
 
-    fn protected_index_paths(
-        &self,
-        real_workdir: &Path,
-        git_dir: &Path,
-        precompose_unicode: bool,
-    ) -> Result<BTreeSet<BString>> {
+    fn protected_index_paths(&self, roots: &DeletionRoots<'_>, precompose_unicode: bool) -> Result<BTreeSet<BString>> {
         let index = self.index_path();
         // `gix_index::File::write()` can lock and replace the configured symlink, while `Repository::discard()`
         // locks and updates its target. Preserve both lockfiles during cleanup even though these writers
@@ -192,35 +197,31 @@ impl Repository {
         let resource = gix_lock::acquire::resolve_symlink(&index);
         let target_lock = (resource != index).then(|| gix_lock::acquire::lock_path(&resource));
         let mut paths = BTreeSet::new();
-        let real_git_dir = git_dir.canonicalize().ok();
         let mut protect = |path: &Path| {
             // Deletion walks already protect the Git directory and everything in it.
-            if real_git_dir.as_ref().is_some_and(|git_dir| path.starts_with(git_dir)) {
+            if roots.git_dir().is_some_and(|git_dir| path.starts_with(git_dir)) {
                 return Ok(());
             }
-            add_protected_path(&mut paths, real_workdir, path, precompose_unicode)
+            add_protected_path(&mut paths, roots.worktree(), path, precompose_unicode)
         };
         for path in [&index, &lock].into_iter().chain(target_lock.as_ref()) {
-            let real_path = match path.canonicalize() {
+            let real_path = match gix_path::canonicalize(path) {
                 Ok(path) => path,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
                 Err(err) => return Err(err.and_raise(gix_error::message!("Could not resolve index path {path:?}"))),
             };
             protect(&real_path)?;
             // Removing a link in the configured path would make the index inaccessible even if its target remains.
-            gix_path::realpath_opts_visit_symlinks(
-                path,
-                self.current_dir(),
-                gix_path::realpath::MAX_SYMLINKS,
-                |link| {
-                    let parent = link.parent().expect("a symlink has a parent directory");
-                    let parent = parent.canonicalize().or_raise(|| {
-                        gix_error::message!("Could not resolve the parent of index path symlink {link:?}")
-                    })?;
-                    let link = parent.join(link.file_name().expect("a symlink has a name"));
-                    protect(&link)
-                },
-            )?;
+            let mut visit = |link: &Path| {
+                let parent = link.parent().expect("a symlink has a parent directory");
+                let parent = gix_path::canonicalize(parent)
+                    .or_raise(|| gix_error::message!("Could not resolve the parent of index path symlink {link:?}"))?;
+                let link = parent.join(link.file_name().expect("a symlink has a name"));
+                protect(&link)
+            };
+            gix_path::realpath::Options::default()
+                .with_symlink_visitor(&mut visit)
+                .resolve(path)?;
         }
         Ok(paths)
     }
@@ -249,7 +250,7 @@ impl Repository {
 
 fn add_protected_path(
     paths: &mut BTreeSet<BString>,
-    workdir: &Path,
+    workdir: &gix_path::Canonical,
     path: &Path,
     precompose_unicode: bool,
 ) -> Result<()> {

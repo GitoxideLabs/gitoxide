@@ -16,7 +16,10 @@ impl Safe {
         keys::Any::new_with_validate("bareRepository", &config::Tree::SAFE, BareRepository)
             .with_default(b"all")
             .with_deviation("explicit reduces trust unless bail_if_untrusted is set");
-    /// The `safe.directory` key
+    /// The `safe.directory` key allows protected configuration to approve repositories regardless of ownership.
+    /// Appending `/*` to an absolute directory approves repositories strictly below it.
+    /// The only accepted relative path is `.`, which approves a worktree or bare repository only when
+    /// its root is the current directory used for opening.
     pub const DIRECTORY: keys::Any = keys::Any::new("directory", &config::Tree::SAFE);
 }
 

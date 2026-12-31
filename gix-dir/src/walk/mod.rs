@@ -273,6 +273,7 @@ pub struct Options<'a> {
     pub ignored_directories: IgnoredDirectories,
     /// Set this when using entries as deletion candidates. In checked modes, directory summaries preserve
     /// unselected paths, repository boundaries, special files and ignored contents that the caller will keep.
+    /// Pass absolute worktree, Git directory, current directory and traversal root paths to [`crate::walk()`].
     /// Set [`Self::ignored_for_deletion`] when removing ignored entries.
     /// Supply [`Self::worktree_relative_worktree_dirs`] to protect other checkouts of the same repository
     /// nested within the worktree, including those inside opaque repositories.
@@ -416,9 +417,7 @@ pub struct Context<'a> {
     /// This can be useful if the traversal root may be a file, in which case the traversal will
     /// still be returning possibly matching root entries.
     ///
-    /// ### Panics
-    ///
-    /// If the `traversal_root` is not in the `worktree_root` passed to [walk()](crate::walk()).
+    /// Must start with the `worktree_root` passed to [`crate::walk()`] and thus be absolute for deletion walks.
     pub explicit_traversal_root: Option<&'a std::path::Path>,
 }
 
@@ -439,4 +438,5 @@ pub struct Outcome {
 
 mod classify;
 pub(crate) mod function;
+pub use function::DeletionRoots;
 mod readdir;

@@ -13,7 +13,7 @@ use crate::file::{
     init::from_paths::{escape_backslashes, into_meta},
 };
 
-fn follow_options() -> init::Options<'static> {
+fn follow_options<'a>() -> init::Options<'a> {
     init::Options {
         includes: includes::Options::follow(Default::default(), Default::default()),
         ..Default::default()
@@ -60,7 +60,7 @@ fn multiple() -> TestResult {
 
     let a_path_string = escape_backslashes(a_path.parent().unwrap());
     let non_canonical_path_a = format!("{a_path_string}/./a");
-    let non_existing_path = "/dfgwfsghfdsfs";
+    let non_existing_path = escape_backslashes(dir.path().join("missing"));
     let c_path = dir.path().join("c");
     fs::write(
         c_path.as_path(),
@@ -70,7 +70,7 @@ fn multiple() -> TestResult {
   c = 12
   d = 42
 [include]
-  path = {}
+  path = \"{}\"
   path = {}
   path = {}
 [include.ignore]
@@ -97,32 +97,144 @@ fn multiple() -> TestResult {
 
 #[test]
 fn multiple_paths_in_one_section() -> TestResult {
-    let root = crate::scripted_fixture_read_only("multi-path-includes.sh")?.join("config");
-    let config = File::from_paths_metadata(into_meta([root]), follow_options())?.expect("non-empty");
+    let dir = crate::scripted_fixture_read_only("multi-path-includes.sh")?;
+    let config = File::from_paths_metadata(into_meta([dir.join("config")]), follow_options())?.expect("non-empty");
+    let serialized = config.to_bstring();
+    let reloaded = File::try_from(serialized.as_bstr())?;
+    for key in ["core.value", "include.path", "include.marker"] {
+        let expected = fs::read_to_string(dir.join(key))?;
+        let expected: Vec<_> = expected.lines().collect();
+        assert_eq!(config.raw_values(key)?, expected, "include order matches Git for {key}");
+        assert_eq!(
+            reloaded.raw_values(key)?,
+            expected,
+            "serialization keeps the order for {key}"
+        );
+    }
     assert_eq!(
-        config.raw_values("core.value")?,
-        ["one", "two", "last"],
-        "a sibling follows the entire nested include"
+        config.raw_value("core.value")?,
+        fs::read_to_string(dir.join("expected-winner"))?.trim_end(),
+        "the last included value wins"
     );
     assert!(
-        config.to_string().ends_with(
-            r#"value=two
+        serialized.contains_str("path=sub/nested # inline comment from the root\n")
+            && serialized.contains_str("\n# standalone comment from the root\n")
+            && serialized.contains_str("path=note\n# note\npath=last\n# last\n[core]\nvalue=last\n"),
+        "each comment stays with the directive that introduced it: {serialized}"
+    );
+    assert_eq!(
+        config
+            .sections_by_name("include")
+            .expect("include directives exist")
+            .filter(|section| section.meta().level == 0)
+            .count(),
+        3,
+        "comment-only includes do not split a section"
+    );
+    Ok(())
+}
+
+#[test]
+fn next_sources_frontmatter_follows_the_entire_include() -> TestResult {
+    let dir = crate::scripted_fixture_read_only("multi-path-includes.sh")?;
+    let config = File::from_paths_metadata(into_meta([dir.join("first"), dir.join("second")]), follow_options())?
+        .expect("both sources exist");
+    assert_eq!(
+        config.to_string(),
+        "[include]
+path=child
+# child
+[include]
+path=note
 # note
-# last
+# second source
 [core]
-value=last
-[remote "origin"]
-url=here
-"#
-        ),
-        "comments and included sections precede the next section of the root file"
+value=second
+",
+        "the next source's comment follows the child's postmatter on a separate line"
+    );
+    Ok(())
+}
+
+#[test]
+fn only_existing_files_count_toward_the_depth_limit() -> TestResult {
+    let dir = crate::scripted_fixture_read_only("include-boundaries.sh")?;
+    let config = File::from_paths_metadata(into_meta([dir.join("at-limit/0")]), follow_options())?
+        .expect("the root config exists");
+    assert_eq!(
+        config.raw_value("core.level")?,
+        fs::read_to_string(dir.join("at-limit/expected"))?.trim_end(),
+        "the tenth included file is read even if it names a missing file"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("over-limit/0.status"))?.trim_end(),
+        "128",
+        "Git rejects the eleventh include"
+    );
+    let config = File::from_paths_metadata(into_meta([dir.join("over-limit/0")]), follow_options());
+    assert_include_depth(config.expect_err("an existing file beyond the depth limit is an error"));
+    Ok(())
+}
+
+#[test]
+fn malformed_include_paths_are_errors() -> TestResult {
+    let dir = crate::scripted_fixture_read_only("include-boundaries.sh")?;
+    for name in [
+        "implicit",
+        "directory-include",
+        "directory/empty",
+        "directory/quoted-empty",
+    ] {
+        let status = fs::read_to_string(dir.join(format!("{name}.status")))?;
+        let result = File::from_paths_metadata(into_meta([dir.join(name)]), follow_options());
+        assert_eq!(result.is_err(), status.trim_end() != "0", "Git and gix agree on {name}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn nonregular_include_targets_do_not_imply_a_directory_error() -> TestResult {
+    let dir = crate::scripted_fixture_read_only("include-boundaries.sh")?;
+    let config = File::from_paths_metadata(into_meta([dir.join("null-include")]), follow_options())?
+        .expect("the root config exists");
+    assert_eq!(
+        config.raw_value("test.marker")?,
+        fs::read_to_string(dir.join("null.expected"))?.trim_end(),
+        "reading through the /dev/null include agrees with Git"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn include_io_errors_follow_leniency() -> TestResult {
+    let dir = crate::scripted_fixture_read_only("include-boundaries.sh")?;
+    if !gix_testtools::fixture_has_symlinks(&dir)? {
+        return Ok(());
+    }
+    let load = |ignore_io_errors| {
+        File::from_paths_metadata(
+            into_meta([dir.join("io-error")]),
+            init::Options {
+                ignore_io_errors,
+                ..follow_options()
+            },
+        )
+    };
+    assert!(load(false).is_err(), "a symlink loop is reported in strict mode");
+    let config = load(true)?.expect("the root config exists");
+    assert_eq!(
+        config.raw_value("test.marker")?,
+        "present",
+        "lenient mode skips the unreachable include"
     );
     Ok(())
 }
 
 #[cfg(windows)]
 #[test]
-fn rooted_include_uses_the_current_drive_without_an_including_file() -> TestResult {
+fn rooted_include_uses_the_supplied_drive_without_an_including_file() -> TestResult {
     let included = crate::scripted_fixture_read_only("make_include_case.sh")?.join("included");
     let rooted: std::path::PathBuf = included.components().skip(1).collect();
     let input = format!(
@@ -133,11 +245,18 @@ fn rooted_include_uses_the_current_drive_without_an_including_file() -> TestResu
         escape_backslashes(&rooted)
     );
     let mut config = File::try_from(input.as_bytes().as_bstr())?;
-    config.resolve_includes(follow_options())?;
+    let mut options = follow_options();
+    let err = config
+        .resolve_includes(options)
+        .expect_err("the current drive is not implicit");
+    assert!(err.is_validation());
+    let mut config = File::try_from(input.as_bytes().as_bstr())?;
+    options.includes.conditional.current_dir = included.parent();
+    config.resolve_includes(options)?;
     assert_eq!(
         config.raw_value("test.marker")?,
         "found",
-        "a rooted include opens on the current drive without requiring a source config path"
+        "a rooted include uses the supplied drive without requiring a source config path"
     );
     Ok(())
 }

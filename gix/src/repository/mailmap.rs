@@ -45,7 +45,7 @@ impl crate::Repository {
                     })
                 });
             }
-            Some(root) => match gix_fs::open_read_only_no_follow(&self.current_dir().join(root).join(".mailmap")) {
+            Some(root) => match gix_fs::open_read_only_no_follow(&root.join(".mailmap")) {
                 Ok(FileOrSymlink::File(mut file)) => {
                     buf.clear();
                     std::io::copy(&mut file, &mut buf)

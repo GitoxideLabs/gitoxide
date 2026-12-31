@@ -52,6 +52,7 @@ pub fn query(
     options: Options,
 ) -> Result<Vec<u8>> {
     let _span = gix_trace::coarse!("gix_fsmonitor::client::daemon::query", protocol = 2);
+    crate::require_absolute(socket_path).or_error()?;
     let mut stream = match connect(socket_path, &options) {
         Ok(stream) => stream,
         Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
@@ -73,6 +74,7 @@ pub fn query(
                 let Some(workdir) = context.worktree_dir.clone() else {
                     bail!(message("Cannot start a filesystem monitor without a worktree"));
                 };
+                validate_startup_paths(&workdir, &context)?;
                 let mut command = std::process::Command::try_from(
                     gix_command::prepare("git")
                         .args(["fsmonitor--daemon", "start"])
@@ -130,10 +132,10 @@ pub fn query(
     Ok(response)
 }
 
-/// Query a native daemon using Tokio I/O and timers, with an asynchronous startup callback.
+/// Query the daemon at absolute `socket_path` with `token` using Tokio I/O and timers.
 ///
 /// Like [`query()`], missing endpoints invoke `start` once; returning a command context requests
-/// Git startup on macOS or Windows. Like the blocking client, `socket_timeout` bounds each connection
+/// Git startup on macOS or Windows. In `options`, `socket_timeout` bounds each connection
 /// attempt and, separately, the entire exchange; startup and retry delays are excluded.
 /// Dropping the future closes its connection; a started daemon is not stopped.
 /// Requires a Tokio runtime with I/O, timers, and process support enabled.
@@ -189,6 +191,7 @@ pub async fn query_async(
                 let Some(workdir) = context.worktree_dir.clone() else {
                     bail!(message("Cannot start a filesystem monitor without a worktree"));
                 };
+                validate_startup_paths(&workdir, &context)?;
                 let command = std::process::Command::try_from(
                     gix_command::prepare("git")
                         .args(["fsmonitor--daemon", "start"])
@@ -222,6 +225,14 @@ pub async fn query_async(
     crate::asynchronous::exchange(&mut stream, token, options.max_response_size, options.socket_timeout)
         .await
         .or_raise(|| message("Could not query the filesystem monitor"))
+}
+
+fn validate_startup_paths(workdir: &Path, context: &gix_command::Context) -> Result<()> {
+    crate::require_absolute(workdir).or_error()?;
+    if let Some(git_dir) = &context.git_dir {
+        crate::require_absolute(git_dir).or_error()?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

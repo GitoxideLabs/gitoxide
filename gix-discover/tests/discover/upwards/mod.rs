@@ -379,7 +379,8 @@ fn dot_git_entry_precedes_a_direct_match_even_inside_dot_git() -> TestResult {
 
 #[test]
 fn an_invalid_dot_git_directory_does_not_skip_ancestors() -> TestResult {
-    let repo = gix_path::realpath(repo_path()?)?;
+    let repo = repo_path()?;
+    let repo = gix_path::realpath(&repo)?;
     let start = repo.join("non-repo/.git");
 
     let path = gix_discover::upwards(&start)?.into_path();
@@ -705,6 +706,7 @@ fn from_non_existing_worktree_inside_dot_git() -> TestResult {
 #[test]
 fn from_existing_worktree() -> TestResult {
     let top_level_repo = repo_path()?;
+    let physical_repo = gix_path::realpath(&top_level_repo)?;
     for (discover_path, expected_worktree_path, expected_git_dir) in [
         (top_level_repo.join("worktrees/a"), "worktrees/a", ".git/worktrees/a"),
         (
@@ -719,7 +721,7 @@ fn from_existing_worktree() -> TestResult {
         assert!(matches!(path, gix_discover::repository::Path::LinkedWorkTree { .. }));
         let (git_dir, worktree) = path.into_repository_and_work_tree_directories();
         assert_eq!(
-            git_dir.strip_prefix(gix_path::realpath(&top_level_repo)?),
+            git_dir.strip_prefix(&physical_repo),
             Ok(std::path::Path::new(expected_git_dir)),
             "we don't skip over worktrees and discover their git dir (gitdir is absolute in file)"
         );
@@ -756,6 +758,7 @@ fn from_existing_worktree_with_relative_linking_files() -> TestResult {
         "the private git dir points back to the checkout with a relative path"
     );
 
+    let realpath = |path: &std::path::Path| gix_path::realpath(path);
     for discover_path in [&linked, &private_git_dir] {
         let outcome = gix_discover::upwards(discover_path)?;
         assert_eq!(outcome.trust, expected_trust());
@@ -778,13 +781,13 @@ fn from_existing_worktree_with_relative_linking_files() -> TestResult {
         }
         let (actual_git_dir, actual_worktree) = outcome.into_repository_and_work_tree_directories();
         assert_eq!(
-            gix_path::realpath(&actual_git_dir)?,
-            gix_path::realpath(&private_git_dir)?,
+            realpath(&actual_git_dir)?,
+            realpath(&private_git_dir)?,
             "discovery resolves the private git dir from relative worktree metadata"
         );
         assert_eq!(
-            actual_worktree.as_deref().map(gix_path::realpath).transpose()?,
-            Some(gix_path::realpath(&linked)?),
+            actual_worktree.as_deref().map(realpath).transpose()?,
+            Some(realpath(&linked)?),
             "discovery resolves the linked worktree from relative worktree metadata"
         );
     }

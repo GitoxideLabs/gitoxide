@@ -25,9 +25,8 @@ fn server_context_resolves_repository_paths_and_filesystem_options() -> gix_erro
         "the private Git directory uses its canonical filesystem spelling"
     );
     assert_eq!(
-        context.common_dir,
-        repo.common_dir().canonicalize()?,
-        "the shared Git directory is canonicalized independently"
+        context.common_dir, context.git_dir,
+        "the main worktree shares its private and common Git directory"
     );
     assert_eq!(
         context.endpoint,
@@ -138,12 +137,15 @@ fn daemon_commands_use_the_server_context() -> gix_error::TestResult {
         context.endpoint,
         "already-canonical paths select the same native endpoint"
     );
+    let socket_dir = || panic!("local Git directories do not query the socket directory");
+    assert!(
+        gix::fsmonitor::daemon::endpoint(repo.git_dir(), std::path::Path::new(""), socket_dir).is_err(),
+        "an empty worktree path is not absolute"
+    );
     assert_eq!(
-        gix::fsmonitor::daemon::endpoint(&repo.git_dir().join("."), std::path::Path::new(""), || {
-            panic!("local Git directories do not query the socket directory")
-        })?,
+        gix::fsmonitor::daemon::endpoint(&repo.git_dir().join("."), &context.worktree.join("missing"), socket_dir)?,
         context.endpoint,
-        "unresolved Git paths are canonicalized without requiring a worktree for local endpoints"
+        "local endpoints canonicalize the Git directory without looking up the absolute worktree"
     );
     let mut out = Vec::new();
     repo.fsmonitor_daemon_execute(

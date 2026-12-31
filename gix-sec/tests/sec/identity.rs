@@ -242,7 +242,13 @@ fn windows_foreign_owned_path_is_not_owned_by_current_user() -> Result {
         Ok(())
     }
 
-    let is_home_dir = |path: &Path| gix_path::realpath(path).ok() == gix_path::env::home_dir();
+    let cwd = std::env::current_dir()?;
+    let is_home_dir = |path: &Path| {
+        gix_path::realpath::Options::default()
+            .resolve_relative(path, cwd.as_path())
+            .ok()
+            == gix_path::env::home_dir()
+    };
 
     if let Some(path) = std::env::var_os("GIX_TEST_FOREIGN_OWNED_PATH").map(PathBuf::from) {
         if !path.exists() {

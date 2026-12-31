@@ -26,7 +26,9 @@ pub(super) fn snapshot(watches: &BTreeMap<PathBuf, bool>) -> Result<Snapshot> {
 }
 
 pub(in crate::backend) fn is_virtiofs(path: &Path) -> bool {
-    let Ok(path) = path.canonicalize() else { return false };
+    let Ok(path) = gix_path::canonicalize(path) else {
+        return false;
+    };
     let Ok(data) = read() else { return false };
     data.split(|byte| *byte == b'\n')
         .filter_map(|record| parse_record(record).ok())

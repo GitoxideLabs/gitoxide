@@ -83,7 +83,7 @@ pub(crate) fn git_with_metadata(
             (private_git_dir.as_path(), cwd)
         };
         // Like Git's `read_gitfile_gently()`, resolve symlinks before interpreting `..`.
-        let resolved = gix_path::realpath_opts(target, base, gix_path::realpath::MAX_SYMLINKS)?;
+        let resolved = gix_path::realpath::Options::default().resolve_relative(target, base)?;
         let original = gix_path::normalize(private_git_dir.into(), cwd);
         Cow::Owned(match original {
             Some(path) if cwd.join(&path) == resolved => path.into_owned(),
@@ -179,7 +179,8 @@ pub(crate) fn git_with_metadata(
         },
         Kind::MaybeRepo => {
             let conformed_git_dir = if git_dir == Path::new(".") {
-                gix_path::realpath_opts(git_dir, cwd, gix_path::realpath::MAX_SYMLINKS)
+                gix_path::realpath::Options::default()
+                    .resolve_relative(git_dir, cwd)
                     .map(Cow::Owned)
                     .unwrap_or(Cow::Borrowed(git_dir))
             } else {

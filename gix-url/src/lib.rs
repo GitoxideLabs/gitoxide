@@ -407,13 +407,13 @@ impl Url {
         self
     }
 
-    /// Resolve the path of a file location against `current_dir` and normalize it in place.
+    /// Resolve the path of a file location against the absolute `current_dir` and normalize it in place.
     ///
     /// Other schemes are unchanged.
     pub fn canonicalize(&mut self, current_dir: &std::path::Path) -> Result {
         if self.scheme == Scheme::File {
             let path = gix_path::from_bstr(Cow::Borrowed(self.path.as_ref()))?;
-            let abs_path = gix_path::realpath_opts(path.as_ref(), current_dir, gix_path::realpath::MAX_SYMLINKS)?;
+            let abs_path = gix_path::realpath::Options::default().resolve_relative(path, current_dir)?;
             self.path = gix_path::into_bstr(abs_path)?.into_owned();
         }
         Ok(())
@@ -741,7 +741,7 @@ fn looks_like_command_line_option(b: &[u8]) -> bool {
 
 /// Transformation
 impl Url {
-    /// Return a clone whose file path is resolved against `current_dir` and normalized.
+    /// Return a clone whose file path is resolved against the absolute `current_dir` and normalized.
     ///
     /// Other schemes are returned unchanged.
     pub fn canonicalized(&self, current_dir: &std::path::Path) -> Result<Self> {

@@ -74,7 +74,7 @@ mod windows {
             ));
         }
         // Resolve symlinks, junctions, and SUBST aliases before classifying the containing volume.
-        let path = path.canonicalize()?;
+        let path = gix_path::canonicalize(path)?;
         let wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let root = volume_root(&wide)?;
         // SAFETY: GetVolumePathNameW returned a NUL-terminated native root with its trailing separator.

@@ -72,7 +72,7 @@ impl GitEnv {
         let root_dir = gix_path::realpath(tempdir.path())?;
         let worktree_dir = root_dir.join(repo_name);
         std::fs::create_dir_all(&worktree_dir)?;
-        let home_dir = gix_path::realpath(tempdir.path())?;
+        let home_dir = root_dir.clone();
         Ok(Self {
             tempdir,
             root_dir,

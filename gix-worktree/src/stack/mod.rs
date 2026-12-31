@@ -75,6 +75,7 @@ impl Stack {
         let root = worktree_root.into();
         Stack {
             stack: gix_fs::Stack::new(root),
+            pattern_source_root: None,
             state,
             reject_terminal_symlinks: false,
             case,
@@ -82,6 +83,14 @@ impl Stack {
             id_mappings,
             statistics: Statistics::default(),
         }
+    }
+
+    /// Report worktree pattern files relative to `root` instead of the filesystem root passed to [`Stack::new()`].
+    /// This only affects newly loaded files, not filesystem access, matching, global files or index sources.
+    pub fn with_pattern_source_root(mut self, root: impl AsRef<Path>) -> Self {
+        let root = root.as_ref();
+        self.pattern_source_root = (root.as_os_str() != self.stack.root().as_os_str()).then(|| root.to_owned());
+        self
     }
 
     /// Enable Windows-only no-follow validation of terminal non-directory entries for checkout stacks.
@@ -132,6 +141,7 @@ impl Stack {
     ) -> std::io::Result<Platform<'_>> {
         self.statistics.platforms += 1;
         let mut delegate = StackDelegate {
+            pattern_source_root: self.pattern_source_root.as_deref(),
             state: &mut self.state,
             buf: &mut self.buf,
             mode,

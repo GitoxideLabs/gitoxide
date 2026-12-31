@@ -28,16 +28,31 @@ pub mod server;
 #[cfg(feature = "daemon")]
 pub mod daemon;
 
-#[cfg(any(windows, feature = "server"))]
+fn require_absolute(path: &std::path::Path) -> std::io::Result<()> {
+    if !path.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("filesystem monitor path must be absolute: {}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn normalize_endpoint(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let (parent, name) = endpoint_parts(path)?;
+    Ok(gix_path::canonicalize(parent)?.join(name))
+}
+
+#[cfg(any(windows, feature = "server"))]
+fn endpoint_parts(path: &std::path::Path) -> std::io::Result<(&std::path::Path, &std::ffi::OsStr)> {
     use std::io;
 
     // Resolve only the parent: the endpoint may not exist and must not follow a stale socket symlink.
-    let (parent, name) = path.parent().zip(path.file_name()).ok_or_else(|| {
+    path.parent().zip(path.file_name()).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "filesystem monitor endpoint must name a file",
         )
-    })?;
-    Ok(parent.canonicalize()?.join(name))
+    })
 }

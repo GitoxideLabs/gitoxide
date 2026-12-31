@@ -539,7 +539,8 @@ struct Cache {
 
 impl Cache {
     fn new() -> gix_testtools::Result<Self> {
-        let directory = gix_testtools::tempfile::tempdir_in(gix_path::realpath(std::env::temp_dir())?)?;
+        let temp_dir = std::path::absolute(std::env::temp_dir())?;
+        let directory = gix_testtools::tempfile::tempdir_in(gix_path::realpath(&temp_dir)?)?;
         let cache = directory.path().join("cache");
         let runs = directory.path().join("runs");
         std::fs::create_dir(&cache)?;

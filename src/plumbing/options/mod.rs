@@ -186,7 +186,7 @@ pub enum Subcommands {
     Corpus(corpus::Platform),
     MergeBase(merge_base::Command),
     Merge(merge::Platform),
-    /// Print Git installation paths and, when a repository is available, its paths and trust level.
+    /// Print Git installation paths and, when a repository is available, its paths, their original spellings, and its trust level.
     Env,
     /// Open paths in the editor selected by Git's precedence rules.
     Editor {

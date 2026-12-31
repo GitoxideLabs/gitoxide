@@ -3,7 +3,7 @@ use std::{sync::mpsc, time::Duration};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args_os().nth(1).unwrap_or_else(|| ".".into());
-    let path = std::fs::canonicalize(path)?;
+    let path = gix_path::canonicalize(std::path::absolute(path)?)?.into();
     let (send, receive) = mpsc::sync_channel(1);
     let mut watcher = gix_notify::Watcher::new(Default::default())?;
     watcher.set_waker(move || {

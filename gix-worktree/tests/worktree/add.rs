@@ -21,8 +21,9 @@ fn copies_sparse_patterns_from_the_source_private_git_directory() -> gix_testtoo
     let prepared = gix_worktree::add::prepare(
         &work_dir,
         Context {
+            current_dir: &tmp.path().canonicalize()?,
             common_dir: &common_dir,
-            git_dir: Some(&source_git_dir),
+            git_dir: Some(source_git_dir.strip_prefix(tmp.path())?),
         },
         gix_worktree::add::Options {
             shared_repository_permissions: gix_fs::SharedPermissions::Explicit(0o640),
@@ -61,7 +62,7 @@ fn creates_deep_destination_parents() -> gix_testtools::TestResult {
     let common_dir = tmp.path().join("repo.git");
     fs::create_dir(&common_dir)?;
     let destination = tmp.path().join("d/".repeat(30)).join("worktree");
-    let prepared = gix_worktree::add::prepare(&destination, Context::new(&common_dir), Default::default())?;
+    let prepared = gix_worktree::add::prepare(&destination, Context::new(&common_dir, tmp.path()), Default::default())?;
     assert!(
         prepared.work_dir().join(".git").is_file(),
         "all missing parents are created"
@@ -80,7 +81,7 @@ fn no_source_git_directory_disables_sparse_pattern_inheritance() -> gix_testtool
     fs::write(common_dir.join("info/sparse-checkout"), b"/common-only/\n")?;
     fs::write(source_git_dir.join("info/sparse-checkout"), b"/private-only/\n")?;
 
-    let prepared = gix_worktree::add::prepare(&work_dir, Context::new(&common_dir), Default::default())?;
+    let prepared = gix_worktree::add::prepare(&work_dir, Context::new(&common_dir, tmp.path()), Default::default())?;
 
     assert!(
         !prepared.git_dir().join("info").exists(),
@@ -102,6 +103,7 @@ fn missing_source_sparse_patterns_are_skipped() -> gix_testtools::TestResult {
     let prepared = gix_worktree::add::prepare(
         &work_dir,
         Context {
+            current_dir: tmp.path(),
             common_dir: &common_dir,
             git_dir: Some(&source_git_dir),
         },
@@ -127,6 +129,7 @@ fn empty_source_sparse_pattern_file_is_copied() -> gix_testtools::TestResult {
     let prepared = gix_worktree::add::prepare(
         &work_dir,
         Context {
+            current_dir: tmp.path(),
             common_dir: &common_dir,
             git_dir: Some(&source_git_dir),
         },
@@ -158,6 +161,7 @@ fn invalid_source_sparse_pattern_file_rolls_back_new_and_caller_owned_destinatio
         let err = gix_worktree::add::prepare(
             &work_dir,
             Context {
+                current_dir: tmp.path(),
                 common_dir: &common_dir,
                 git_dir: Some(&source_git_dir),
             },
@@ -207,7 +211,7 @@ fn shared_permissions_include_linking_files_but_preserve_existing_directories() 
         ..Default::default()
     };
     let destination = tmp.path().join("parent/worktree");
-    let prepared = gix_worktree::add::prepare(&destination, Context::new(&common_dir), options)?;
+    let prepared = gix_worktree::add::prepare(&destination, Context::new(&common_dir, tmp.path()), options)?;
     for path in [
         destination.join(".git"),
         prepared.git_dir().join("gitdir"),
@@ -235,7 +239,7 @@ fn shared_permissions_include_linking_files_but_preserve_existing_directories() 
     let existing = tmp.path().join("existing");
     fs::create_dir(&existing)?;
     fs::set_permissions(&existing, fs::Permissions::from_mode(0o700))?;
-    let prepared = gix_worktree::add::prepare(&existing, Context::new(&common_dir), options)?;
+    let prepared = gix_worktree::add::prepare(&existing, Context::new(&common_dir, tmp.path()), options)?;
     prepared.rollback()?;
     assert_eq!(
         fs::metadata(existing)?.permissions().mode() & 0o777,
@@ -247,24 +251,29 @@ fn shared_permissions_include_linking_files_but_preserve_existing_directories() 
 
 #[test]
 fn relative_input_paths_are_made_absolute_with_default_options() -> gix_testtools::TestResult {
-    let cwd = std::env::current_dir()?;
-    let tmp = gix_testtools::tempfile::tempdir_in(&cwd)?;
-    let relative = tmp.path().strip_prefix(&cwd)?;
-    let common_dir = relative.join("repo.git");
-    let destination = relative.join("worktree");
-    fs::create_dir(&common_dir)?;
+    let tmp = tempdir()?;
+    let cwd = tmp.path().canonicalize()?;
+    let common_dir = std::path::Path::new("repo.git");
+    let destination = std::path::Path::new("worktree");
+    fs::create_dir(cwd.join(common_dir))?;
+    fs::create_dir(cwd.join(destination))?;
 
-    let prepared = gix_worktree::add::prepare(&destination, Context::new(&common_dir), Default::default())?;
+    let prepared = gix_worktree::add::prepare(destination, Context::new(common_dir, &cwd), Default::default())?;
 
     assert_eq!(
         prepared.common_dir(),
-        gix_path::realpath(common_dir)?,
-        "the common directory is absolute"
+        cwd.join(common_dir),
+        "the common directory uses the supplied base"
     );
     assert_eq!(
         prepared.work_dir(),
-        gix_path::realpath(destination)?,
-        "the destination is absolute"
+        cwd.join(destination),
+        "the destination uses the supplied base"
+    );
+    prepared.rollback()?;
+    assert!(
+        cwd.join(destination).is_dir(),
+        "validation recognized a caller-owned directory"
     );
     Ok(())
 }
@@ -277,7 +286,7 @@ fn prepares_git_compatible_links_and_unique_sanitized_names() -> gix_testtools::
 
     let first = gix_worktree::add::prepare(
         tmp.path().join("a b.lock"),
-        Context::new(&common_dir),
+        Context::new(&common_dir, tmp.path()),
         Default::default(),
     )?;
     assert!(first.common_dir().is_absolute(), "the common directory is absolute");
@@ -289,7 +298,7 @@ fn prepares_git_compatible_links_and_unique_sanitized_names() -> gix_testtools::
     );
     let lock_name = gix_worktree::add::prepare(
         tmp.path().join(".lock.lock"),
-        Context::new(&common_dir),
+        Context::new(&common_dir, tmp.path()),
         Default::default(),
     )?;
     assert_eq!(
@@ -317,7 +326,7 @@ fn prepares_git_compatible_links_and_unique_sanitized_names() -> gix_testtools::
     let second_parent = tmp.path().join("other");
     let second = gix_worktree::add::prepare(
         second_parent.join("a b.lock"),
-        Context::new(&common_dir),
+        Context::new(&common_dir, tmp.path()),
         Default::default(),
     )?;
     assert_eq!(
@@ -357,7 +366,7 @@ fn rollback_preserves_a_caller_owned_empty_directory() -> gix_testtools::TestRes
     fs::create_dir(&common_dir)?;
     fs::create_dir(&work_dir)?;
 
-    let prepared = gix_worktree::add::prepare(&work_dir, Context::new(&common_dir), Default::default())?;
+    let prepared = gix_worktree::add::prepare(&work_dir, Context::new(&common_dir, tmp.path()), Default::default())?;
     let git_dir = prepared.git_dir().to_owned();
     fs::write(work_dir.join("checkout-file"), b"created after preparation")?;
     fs::create_dir(work_dir.join("checkout-dir"))?;
@@ -380,7 +389,7 @@ fn explicit_rollback_removes_new_directories_but_preserves_their_parents() -> gi
     let common_dir = tmp.path().join("repo.git");
     let work_dir = tmp.path().join("new-parent/worktree");
     fs::create_dir(&common_dir)?;
-    let prepared = gix_worktree::add::prepare(&work_dir, Context::new(&common_dir), Default::default())?;
+    let prepared = gix_worktree::add::prepare(&work_dir, Context::new(&common_dir, tmp.path()), Default::default())?;
     let git_dir = prepared.git_dir().to_owned();
     fs::write(work_dir.join("checkout-file"), b"created after preparation")?;
 
@@ -406,7 +415,8 @@ fn explicit_rollback_attempts_both_directories_even_if_one_fails() -> gix_testto
     let work_dir = tmp.path().join("worktree");
     fs::create_dir(&common_dir)?;
     for remove_work_dir in [false, true] {
-        let prepared = gix_worktree::add::prepare(&work_dir, Context::new(&common_dir), Default::default())?;
+        let prepared =
+            gix_worktree::add::prepare(&work_dir, Context::new(&common_dir, tmp.path()), Default::default())?;
         let git_dir = prepared.git_dir().to_owned();
         fs::remove_dir_all(if remove_work_dir { &work_dir } else { &git_dir })?;
 
@@ -435,7 +445,7 @@ fn rollback_removes_directory_symlinks_without_touching_their_target() -> gix_te
     fs::create_dir(&target)?;
     fs::write(target.join("keep"), b"user data")?;
 
-    let prepared = gix_worktree::add::prepare(&work_dir, Context::new(&common_dir), Default::default())?;
+    let prepared = gix_worktree::add::prepare(&work_dir, Context::new(&common_dir, tmp.path()), Default::default())?;
     let link = work_dir.join("checkout-link");
     if let Err(err) = gix_fs::symlink::create(&target, &link) {
         #[cfg(windows)]
@@ -466,7 +476,7 @@ fn linking_paths_preserve_backslashes_in_unix_filenames() -> gix_testtools::Test
     for relative_paths in [false, true] {
         let prepared = gix_worktree::add::prepare(
             &work_dir,
-            Context::new(&common_dir),
+            Context::new(&common_dir, tmp.path()),
             gix_worktree::add::Options {
                 relative_paths,
                 ..Default::default()
@@ -503,7 +513,7 @@ fn linking_paths_resolve_symlinked_parent_directories() -> gix_testtools::TestRe
 
     let prepared = gix_worktree::add::prepare(
         linked_parent.join("worktree"),
-        Context::new(&common_dir),
+        Context::new(&common_dir, tmp.path()),
         Default::default(),
     )?;
     let actual_common_dir = gix_path::realpath(actual_parent.join("repo.git"))?;
@@ -541,7 +551,7 @@ fn rejects_occupied_destinations() -> gix_testtools::TestResult {
     fs::create_dir(&nonempty)?;
     fs::write(nonempty.join("file"), b"content")?;
     assert_eq!(
-        gix_worktree::add::prepare(&nonempty, Context::new(&common_dir), Default::default())
+        gix_worktree::add::prepare(&nonempty, Context::new(&common_dir, tmp.path()), Default::default())
             .expect_err("nonempty directories are rejected")
             .kind(),
         io::ErrorKind::AlreadyExists
@@ -550,7 +560,7 @@ fn rejects_occupied_destinations() -> gix_testtools::TestResult {
     let file = tmp.path().join("file");
     fs::write(&file, b"content")?;
     assert_eq!(
-        gix_worktree::add::prepare(&file, Context::new(&common_dir), Default::default())
+        gix_worktree::add::prepare(&file, Context::new(&common_dir, tmp.path()), Default::default())
             .expect_err("files are rejected")
             .kind(),
         io::ErrorKind::AlreadyExists
@@ -561,7 +571,7 @@ fn rejects_occupied_destinations() -> gix_testtools::TestResult {
         let link = tmp.path().join("link");
         std::os::unix::fs::symlink(tmp.path().join("missing"), &link)?;
         assert_eq!(
-            gix_worktree::add::prepare(&link, Context::new(&common_dir), Default::default())
+            gix_worktree::add::prepare(&link, Context::new(&common_dir, tmp.path()), Default::default())
                 .expect_err("symbolic links are rejected")
                 .kind(),
             io::ErrorKind::AlreadyExists

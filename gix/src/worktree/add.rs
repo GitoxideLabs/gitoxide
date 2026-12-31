@@ -107,8 +107,7 @@ impl crate::Repository {
     /// the shared config is upgraded to repository format version 1 with `extensions.relativeWorktrees=true`.
     /// This compatibility marker remains set even if checkout fails, and requires Git 2.48 or newer.
     /// The parent repository's configuration snapshot is unchanged; call [`reload()`][Self::reload()] to refresh it.
-    /// Source repository paths are anchored to its captured [`current_dir()`][Self::current_dir()], while a relative
-    /// `destination` uses the process's current directory. The returned repository has absolute paths.
+    /// Relative values of `destination` use the repository's captured [`current_dir()`][Self::current_dir()].
     pub fn add_worktree<P>(
         &self,
         destination: impl AsRef<Path>,
@@ -136,25 +135,24 @@ impl crate::Repository {
         head: Head,
         should_interrupt: &dyn Fn() -> bool,
     ) -> Result<PrepareCheckout> {
-        let repo = self.with_absolute_paths()?;
         let destination = destination.as_ref();
         let relative_paths = Worktree::USE_RELATIVE_PATHS
-            .enrich_error(repo.config.resolved.boolean(Worktree::USE_RELATIVE_PATHS))
-            .with_leniency(repo.config.lenient_config)?
+            .enrich_error(self.config.resolved.boolean(Worktree::USE_RELATIVE_PATHS))
+            .with_leniency(self.config.lenient_config)?
             .unwrap_or_default();
         let (head_target, root_tree_id) = match head {
             Head::Attached(name) => {
                 if name.category() != Some(gix_ref::Category::LocalBranch) {
                     bail!(Error::NotLocalBranch { name });
                 }
-                let checked_out = repo.checked_out_branches_without_namespace()?;
+                let checked_out = self.checked_out_branches_without_namespace()?;
                 if let Some(worktree_dirs) = checked_out.get(&name) {
                     bail!(Error::CheckedOut {
                         name,
                         worktree_dirs: worktree_dirs.clone(),
                     });
                 }
-                let mut source = repo.as_ref().clone();
+                let mut source = self.clone();
                 source.clear_namespace();
                 let mut reference = source
                     .find_reference(name.as_ref())
@@ -164,7 +162,7 @@ impl crate::Repository {
                 (gix_ref::Target::Symbolic(name), root_tree_id)
             }
             Head::Detached(commit_id) => {
-                let root_tree_id = repo
+                let root_tree_id = self
                     .find_commit(commit_id)
                     .or_raise(|| message("The detached target is not an existing commit"))?
                     .tree_id()?
@@ -174,33 +172,44 @@ impl crate::Repository {
         };
         ensure!(!should_interrupt(), Error::Interrupted);
 
-        let registered_destinations = repo
+        let registered_destinations = self
             .checkout_paths_including_main()
             .or_raise(|| message("Could not determine existing checkout paths"))?;
         let prepared = gix_worktree::add::prepare(
             destination,
             gix_worktree::add::Context {
-                common_dir: repo.common_dir(),
-                git_dir: sparse_checkout_git_dir(&repo)?,
+                common_dir: self.common_dir(),
+                current_dir: self.current_dir(),
+                git_dir: sparse_checkout_git_dir(self)?,
             },
             gix_worktree::add::Options {
                 relative_paths,
-                shared_repository_permissions: repo.config.shared_repository_permissions,
+                shared_repository_permissions: self.config.shared_repository_permissions,
             },
         )
         .or_raise(|| message("Could not prepare the linked worktree"))?;
         // Compare canonical paths for existing directories, including Windows short-name aliases.
         // The `realpath()` comparison also handles registered directories that are missing.
-        let canonical_destination =
-            std::fs::canonicalize(prepared.work_dir()).or_raise(|| message("Could not prepare the linked worktree"))?;
+        let mut canonical_destination = None;
         for registered_destination in registered_destinations {
-            let registered_destination = gix_path::realpath(registered_destination)
+            let registered_destination = self
+                .realpath_options()
+                .resolve(registered_destination)
                 .or_raise(|| message("Failed to resolve a registered worktree directory"))?;
             let same_destination = if registered_destination == prepared.work_dir() {
                 true
             } else {
-                match std::fs::canonicalize(&registered_destination) {
-                    Ok(path) => path == canonical_destination,
+                match gix_path::canonicalize(&registered_destination) {
+                    Ok(path) => {
+                        let destination = match &canonical_destination {
+                            Some(destination) => destination,
+                            None => canonical_destination.insert(
+                                gix_path::canonicalize(prepared.work_dir())
+                                    .or_raise(|| message("Could not prepare the linked worktree"))?,
+                            ),
+                        };
+                        &path == destination
+                    }
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
                     Err(err) => {
                         bail!(err.and_raise(message("Failed to resolve a registered worktree directory")));
@@ -214,8 +223,8 @@ impl crate::Repository {
             }
         }
         if relative_paths {
-            let mut config = repo
-                .config_file_mut(repo.common_dir().join("config"))
+            let mut config = self
+                .config_file_mut(self.common_dir().join("config"))
                 .or_raise(|| message("Could not enable relative worktrees in the shared configuration"))?;
             let version = Core::REPOSITORY_FORMAT_VERSION
                 .try_into_repository_format_version(config.integer(Core::REPOSITORY_FORMAT_VERSION))
@@ -240,39 +249,39 @@ impl crate::Repository {
             }
         }
         // Discovery needs HEAD, and conditional includes must see the selected branch when opening the worktree.
-        let (files, packed) = repo.config.lock_timeout()?;
+        let (files, packed) = self.config.lock_timeout()?;
         let edit = RefEdit::update(
             "HEAD".try_into().expect("valid reference name"),
             head_target,
             PreviousValue::MustNotExist,
             "",
         );
-        repo.refs
+        self.refs
             .to_linked_worktree(prepared.git_dir().to_owned())
             .transaction()
             .prepare([edit], files, packed)?
-            .commit(repo.committer().transpose()?)
+            .commit(self.committer().transpose()?)
             .or_raise(|| message("Could not initialize the linked worktree HEAD and its reflog"))?;
 
         let worktree_config = if Extensions::WORKTREE_CONFIG
-            .enrich_error(repo.config.resolved.boolean(Extensions::WORKTREE_CONFIG))
-            .with_leniency(repo.config.lenient_config)?
+            .enrich_error(self.config.resolved.boolean(Extensions::WORKTREE_CONFIG))
+            .with_leniency(self.config.lenient_config)?
             .unwrap_or_default()
         {
             copy_worktree_config(
-                &repo.git_dir().join("config.worktree"),
+                &self.git_dir().join("config.worktree"),
                 &prepared.git_dir().join("config.worktree"),
-                repo.config.shared_repository_permissions,
+                self.config.shared_repository_permissions,
             )?
         } else {
             None
         };
 
-        let options = repo.options.clone_without_trust().open_path_as_is(true);
+        let options = self.options.clone_without_trust().open_path_as_is(true);
         let mut repo = crate::ThreadSafeRepository::open_opts_inner(
             prepared.git_dir().to_owned(),
             options,
-            Some((&repo, crate::open::RelatedRepositoryKind::LinkedWorktree)),
+            Some((self, crate::open::RelatedRepositoryKind::LinkedWorktree)),
         )
         .or_raise(|| message("Could not open a worktree repository"))?
         .to_thread_local();
@@ -308,7 +317,7 @@ pub struct PrepareCheckout {
 
 /// Access
 impl PrepareCheckout {
-    /// Access the repository with absolute paths before checking out or persisting its registration.
+    /// Access the repository before checking out or persisting its registration.
     pub fn repo(&self) -> &crate::Repository {
         &self.repo
     }
@@ -377,7 +386,6 @@ where
     P::SubProgress: NestedProgress + 'static,
 {
     ensure!(!should_interrupt(), Error::Interrupted);
-    let repo = repo.with_absolute_paths()?;
     let work_dir = repo
         .workdir()
         .ok_or_raise(|| validation("A bare repository has no worktree to check out"))?;
@@ -386,7 +394,7 @@ where
         .or_raise(|| message("Could not create an index from the target tree"))?;
     let mut checkout_options = repo.checkout_options(gix_worktree::stack::state::attributes::Source::IdMapping)?;
     checkout_options.destination_is_initially_empty = true;
-    if let Some(git_dir) = sparse_checkout_git_dir(&repo)?
+    if let Some(git_dir) = sparse_checkout_git_dir(repo)?
         && let Some(patterns) = gix_worktree::sparse::read_patterns(git_dir).or_raise(|| {
             message!(
                 "Could not read sparse-checkout patterns at {}",

@@ -3,7 +3,6 @@ use std::path::Path;
 use gix_error::{ClassificationMarker, ErrorExt, ResultExt, bail, message};
 
 use crate::{Result, bstr::BString};
-use gix_path::realpath::MAX_SYMLINKS;
 use gix_utils::progress::{Count, NestedProgress, Progress};
 
 pub use gix_worktree::remove::Options;
@@ -77,7 +76,7 @@ impl Target<'_> {
     ///
     /// Obtain a target with [`Repository::prepare_remove_worktree()`][crate::Repository::prepare_remove_worktree()],
     /// which accepts an absolute or relative worktree path or a unique suffix of whole path components.
-    /// Relative target and registered paths use the [working directory captured when the repository was opened][crate::Repository::current_dir()].
+    /// Relative targets use the [working directory captured when the repository was opened][crate::Repository::current_dir()].
     /// If no suffix uniquely matches, exact lookup uses strict path resolution and skips registrations whose paths fail to resolve.
     /// On Windows, existing paths also match their equivalent short-name and verbatim forms.
     /// The returned target can be inspected with [`Target::repository()`] before it is consumed by this method.
@@ -113,10 +112,9 @@ impl Target<'_> {
             base: work_dir,
             options,
         } = self;
-        let work_dir = proxy.parent.current_dir().join(work_dir);
         let mut validation = progress.add_child("validate");
         validation.init(Some(1), gix_utils::progress::count("worktree"));
-        let git_dir = proxy.parent.current_dir().join(proxy.git_dir());
+        let git_dir = proxy.git_dir().to_owned();
 
         if matches!(force, Force::Never | Force::DiscardChanges)
             && let Some(reason) = proxy.lock_reason()?
@@ -362,9 +360,10 @@ fn resolve<'repo>(repo: &'repo crate::Repository, target: &Path) -> Result<Targe
 
     let cwd = repo.current_dir();
     let mut exact_matches = Vec::new();
-    if let Ok(resolved_target) = gix_path::realpath_strict(target, cwd, MAX_SYMLINKS) {
+    if let Ok(resolved_target) = super::strict_realpath_options(repo).resolve_relative(target, cwd) {
         let matches = |path: &Path| {
-            gix_path::realpath_strict(path, cwd, MAX_SYMLINKS)
+            super::strict_realpath_options(repo)
+                .resolve(path)
                 .is_ok_and(|resolved| path_eq(&resolved, &resolved_target, ignore_case))
         };
         if let Some(path) = main
@@ -418,7 +417,7 @@ pub(super) fn path_eq(left: &Path, right: &Path, ignore_case: bool) -> bool {
         return true;
     }
     #[cfg(windows)]
-    if let (Ok(left), Ok(right)) = (left.canonicalize(), right.canonicalize()) {
+    if let (Ok(left), Ok(right)) = (gix_path::canonicalize(left), gix_path::canonicalize(right)) {
         // Windows short names and verbatim paths can refer to the same existing directory.
         return left == right;
     }

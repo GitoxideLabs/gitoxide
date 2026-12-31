@@ -380,10 +380,6 @@ impl Options {
         options.git_dir_trust.get_or_insert(RepositoryTrust::Precomputed(trust));
         options
     }
-
-    pub(crate) fn current_dir_or_empty(&self) -> &std::path::Path {
-        self.current_dir.as_deref().unwrap_or(std::path::Path::new(""))
-    }
 }
 
 impl Options {

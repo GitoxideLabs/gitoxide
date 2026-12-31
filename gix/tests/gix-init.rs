@@ -319,7 +319,7 @@ mod config_mut {
 ";
         std::fs::write(&path, original)?;
         std::fs::write(&included, included_contents)?;
-        let _environment = _environment.set("GIT_CONFIG_GLOBAL", path.display().to_string());
+        let _environment = _environment.set("GIT_CONFIG_GLOBAL", "global.config");
         let mut options = options_for(Source::User)
             .lossy_config(true)
             .cli_overrides(["marker.cli=transient"])
@@ -364,10 +364,14 @@ mod config_mut {
             included_contents,
             "included files are untouched"
         );
+        let globals = gix::config(None, &options)?;
         assert_eq!(
-            gix::config(None, &options)?
-                .string("marker.value")
-                .expect("committed marker"),
+            globals.boolean("marker.included")?,
+            Some(true),
+            "standalone reads follow relative includes from relative global paths"
+        );
+        assert_eq!(
+            globals.string("marker.value").expect("committed marker"),
             "after",
             "standalone reads see the committed value"
         );
@@ -1281,18 +1285,18 @@ fn repository_transitions_do_not_inherit_repository_environment_overrides() -> g
         context: &str,
     ) -> gix_testtools::Result {
         assert_eq!(
-            gix_path::realpath(repo.git_dir())?,
-            gix_path::realpath(git_dir)?,
+            repo.realpath(repo.git_dir())?,
+            repo.realpath(git_dir)?,
             "{context}: git directory"
         );
         assert_eq!(
-            repo.workdir().map(gix_path::realpath).transpose()?,
-            Some(gix_path::realpath(worktree)?),
+            repo.workdir().map(|path| repo.realpath(path)).transpose()?,
+            Some(repo.realpath(worktree)?),
             "{context}: worktree"
         );
         assert_eq!(
-            gix_path::realpath(repo.index_path())?,
-            gix_path::realpath(index)?,
+            repo.realpath(repo.index_path())?,
+            repo.realpath(index)?,
             "{context}: index"
         );
         Ok(())

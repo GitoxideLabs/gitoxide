@@ -61,11 +61,9 @@ impl<'repo> Pathspec<'repo> {
         let search = Search::from_specs(
             patterns,
             prefix,
-            &gix_path::realpath_opts(
-                repo.workdir().unwrap_or_else(|| repo.git_dir()),
-                repo.options.current_dir_or_empty(),
-                gix_path::realpath::MAX_SYMLINKS,
-            )?,
+            &repo
+                .realpath_options()
+                .resolve(repo.workdir().unwrap_or_else(|| repo.git_dir()))?,
         )
         .or_raise(|| {
             gix_error::message(

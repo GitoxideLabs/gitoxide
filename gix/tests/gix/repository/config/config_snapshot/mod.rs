@@ -7,6 +7,25 @@ use crate::{named_repo, repo_rw, repo_rw_opts};
 mod credential_helpers;
 
 #[test]
+fn gitdir_includes_use_the_current_worktrees_git_dir() -> TestResult {
+    let dir = gix_testtools::scripted_fixture_read_only("gitdir-include-worktree.sh")?;
+    for checkout in ["main", "linked"] {
+        let checkout = dir.join(checkout);
+        let repo = gix::open_opts(&checkout, options_with_includes())?;
+        let expected = std::fs::read_to_string(checkout.join("expected"))?;
+        assert_eq!(
+            repo.config_snapshot()
+                .string("test.from")
+                .expect("one condition matches"),
+            expected.trim_end(),
+            "the Git directory for {} matches Git's selection",
+            checkout.display()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn commit_auto_rollback() -> TestResult {
     let mut repo = named_repo("make_basic_repo.sh")?;
     let default_abbrev = repo.head_id()?.to_string()[..7].to_owned();

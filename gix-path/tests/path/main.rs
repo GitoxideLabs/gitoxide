@@ -1,3 +1,4 @@
+mod canonicalize;
 mod convert;
 mod realpath;
 mod relative_path;

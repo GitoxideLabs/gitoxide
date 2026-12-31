@@ -836,10 +836,10 @@ mod find_remote {
     fn base_dir(repo: &Repository) -> String {
         gix_path::to_unix_separators_on_windows(
             gix::path::into_bstr(
-                gix::path::realpath(repo.workdir().unwrap())
-                    .unwrap()
+                repo.realpath(repo.workdir().expect("non-bare fixture"))
+                    .expect("the worktree path resolves")
                     .parent()
-                    .unwrap()
+                    .expect("the fixture has a parent directory")
                     .join("base"),
             )
             .expect("fixture paths can be represented as Git bytes"),

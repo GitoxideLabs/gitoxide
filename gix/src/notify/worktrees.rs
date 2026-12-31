@@ -8,7 +8,7 @@ use gix_error::{ErrorExt, ResultExt, message};
 
 use super::{
     Changes, Event, EventKind, InvalidationId, Layout, Options, RepositoryMonitor, Scope, Statistics, WorktreeChange,
-    WorktreeChanges, absolute_path, same_path, strip_prefix,
+    WorktreeChanges, repository_path, same_path, strip_prefix,
 };
 use crate::{Error, Repository, Result, bstr::BStr};
 
@@ -185,7 +185,7 @@ impl RepositoryMonitor {
             .worktrees()
             .or_raise(|| message("could not enumerate worktrees for monitoring"))?;
         let mut seen = HashSet::new();
-        let main_git_dir = absolute_path(repo.common_dir(), repo.current_dir(), self.precompose_unicode)?;
+        let main_git_dir = repository_path(repo.common_dir(), self.precompose_unicode)?;
         if !same_path(&main_git_dir, &self.layout.git_dir, self.ignore_case) && self.includes_worktree(&main_git_dir) {
             seen.insert(main_git_dir.clone());
             if self.other_needs_maintenance(&main_git_dir, now) {
@@ -193,7 +193,7 @@ impl RepositoryMonitor {
             }
         }
         for proxy in linked {
-            let git_dir = absolute_path(proxy.git_dir(), repo.current_dir(), self.precompose_unicode)?;
+            let git_dir = repository_path(proxy.git_dir(), self.precompose_unicode)?;
             if same_path(&git_dir, &self.layout.git_dir, self.ignore_case) || !self.includes_worktree(&git_dir) {
                 continue;
             }

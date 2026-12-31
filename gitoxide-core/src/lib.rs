@@ -102,13 +102,14 @@ pub fn trust(paths: &[std::path::PathBuf], mut out: impl std::io::Write) -> Resu
     Ok(())
 }
 
-/// Write Git installation paths and, if `repo` is available, its paths and trust level to `out` in `format`.
+/// Write Git installation paths to `out` in `format`.
+/// If `repo` is available, also show its paths, their original spellings where available, and its trust level.
 pub fn env(repo: Option<&gix::Repository>, mut out: impl std::io::Write, format: OutputFormat) -> Result<()> {
     if format != OutputFormat::Human {
         bail!(gix::error::unsupported("JSON output isn't supported"));
     }
 
-    let width = 15;
+    let width = "original worktree dir".len();
     writeln!(
         out,
         "{field:>width$}: {}",
@@ -165,6 +166,16 @@ pub fn env(repo: Option<&gix::Repository>, mut out: impl std::io::Write, format:
             if let Some(path) = path {
                 #[allow(clippy::unnecessary_debug_formatting, reason = "escape path bytes")]
                 writeln!(out, "{field:>width$}: {:?}", cwd.join(path)).or_error()?;
+            }
+        }
+        for (field, path) in [
+            ("original git dir", Some(repo.git_dir_original())),
+            ("original common dir", Some(repo.common_dir_original())),
+            ("original worktree dir", repo.workdir_original()),
+        ] {
+            if let Some(path) = path {
+                #[allow(clippy::unnecessary_debug_formatting, reason = "escape path bytes")]
+                writeln!(out, "{field:>width$}: {path:?}").or_error()?;
             }
         }
     }

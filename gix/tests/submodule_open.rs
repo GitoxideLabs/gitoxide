@@ -18,11 +18,16 @@ fn on_nested_symlink() -> gix_testtools::TestResult {
     // TODO(symlink): This should work though
     // let repo = gix::discover(&repo_root)?;
     let repo = gix::discover_opts(".", Default::default(), gix::open::Options::isolated())?;
+    assert_eq!(
+        repo.workdir_original(),
+        Some(p("../..")),
+        "discovery retains the relative root"
+    );
     let sm = repo.submodules()?.into_iter().flatten().next().expect("one submodule");
     assert_eq!(
         sm.work_dir()?.as_deref(),
-        Some(p("../../m1")),
-        "the workdir remains relative and is available"
+        Some(repo.current_dir().join("../../m1").as_path()),
+        "the submodule checkout is anchored without canonicalization"
     );
     let sm_repo = sm.open()?.expect("repo is present and accessible");
     assert!(
@@ -30,8 +35,11 @@ fn on_nested_symlink() -> gix_testtools::TestResult {
         "gitlink resolution may preserve symlink-sensitive parent components"
     );
     assert_eq!(
-        sm_repo.workdir().expect("worktree present as we have one"),
-        p("../../m1")
+        sm_repo
+            .workdir()
+            .expect("worktree present as we have one")
+            .canonicalize()?,
+        repo.current_dir().join("../../m1").canonicalize()?
     );
 
     for item in repo.status(gix::progress::Discard)?.into_iter(None)? {

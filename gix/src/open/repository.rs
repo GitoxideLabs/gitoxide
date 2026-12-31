@@ -39,8 +39,8 @@ impl ThreadSafeRepository {
     /// [`Options::with_enforced_trust()`] to set the final level.
     /// Use [`crate::discover()`] if options such as permissions should also be selected according to ownership.
     ///
-    /// Opening an absolute Git directory keeps repository paths absolute. The selected index path is always absolute,
-    /// even when the Git directory is relative; see [`crate::Repository::index_path()`] for override resolution.
+    /// Repository roots and the selected index are anchored to the opening directory without canonicalization.
+    /// See [`crate::Repository::index_path()`] for override resolution.
     ///
     /// ### Differences to `git2::Repository::open_ext()`
     ///
@@ -208,8 +208,7 @@ impl ThreadSafeRepository {
     /// rereading `git_dir/commondir`. With `None`, read that file and resolve its contents relative to `git_dir`; if the
     /// file is absent, `git_dir` also serves as the common directory.
     ///
-    /// An absolute `git_dir` keeps the resulting repository paths absolute. The selected index path is always made
-    /// absolute using `options.current_dir` where needed, even if `git_dir` is relative.
+    /// Anchor repository paths to `options.current_dir` before constructing either store.
     pub(crate) fn open_from_paths(
         mut git_dir: PathBuf,
         mut worktree_dir: Option<PathBuf>,
@@ -258,6 +257,15 @@ impl ThreadSafeRepository {
             .current_dir
             .as_deref()
             .expect("BUG: current_dir must be set by caller");
+        let mut original = crate::types::OriginalPaths {
+            git_dir: anchor(&mut git_dir, current_dir)?,
+            ..Default::default()
+        };
+        let inferred_spelling = worktree_dir
+            .as_mut()
+            .map(|path| anchor(path, current_dir))
+            .transpose()?
+            .flatten();
         let load_protected_config = |options: &Options| {
             crate::config(None, options).or_raise(|| message("Protected configuration could not be loaded"))
         };
@@ -265,14 +273,14 @@ impl ThreadSafeRepository {
             .then(|| load_protected_config(&options))
             .transpose()?;
         let disallowed_bare = match &protected_config {
-            Some(config) => implicit_bare_disallowed(config, &git_dir, current_dir)?,
+            Some(config) => implicit_bare_disallowed(config, &git_dir)?,
             None => false,
         };
         if disallowed_bare {
             if bail_if_untrusted {
                 return Err(message!(
                     "Cannot use bare repository '{}' with safe.bareRepository=explicit",
-                    current_dir.join(&git_dir).display()
+                    git_dir.display()
                 )
                 .permission_denied_error());
             }
@@ -284,10 +292,15 @@ impl ThreadSafeRepository {
             None => gix_discover::path::from_plain_file(git_dir.join("commondir").as_ref())
                 .transpose()
                 .or_error()?
-                .map(|cd| git_dir.join(cd)),
+                .map(|cd| {
+                    if let Some(relative) = original.git_dir.as_deref().filter(|_| cd.is_relative()) {
+                        original.common_dir = Some(relative.join(&cd).into());
+                    }
+                    git_dir.join(cd)
+                }),
         };
-        if git_dir.is_absolute() {
-            common_dir = common_dir.map(|path| absolute_path(&path, current_dir)).transpose()?;
+        if let Some(path) = common_dir.as_mut().filter(|path| path.is_relative()) {
+            original.common_dir = anchor(path, current_dir)?;
         }
         let mut filter_config_section = filter_config_section.unwrap_or(config::section::is_trusted);
         let repo_config = config::cache::StageOne::new(
@@ -358,7 +371,7 @@ impl ThreadSafeRepository {
         let mut resolved = repo_config
             .resolve(
                 gix_config::file::includes::conditional::Context {
-                    git_dir: Some(common_dir_ref),
+                    git_dir: Some(&git_dir),
                     current_dir: Some(current_dir),
                     branch_name: head.as_ref().and_then(|head| head.target.try_name()),
                     hostname: Some(&gix_config::file::includes::conditional::hostname),
@@ -430,6 +443,7 @@ impl ThreadSafeRepository {
             .map(Into::into);
         let inferred_worktree_dir = worktree_dir;
         let worktree_dir = loop {
+            let mut spelling = inferred_spelling.clone();
             let mut worktree_dir = inferred_worktree_dir.clone();
             let mut is_bare = resolved.is_bare;
             // Git's precedence is: GIT_WORK_TREE, core.bare, core.worktree, inferred worktree.
@@ -454,34 +468,31 @@ impl ThreadSafeRepository {
                 }
                 // Git treats core.worktree as a literal path, without tilde or prefix interpolation.
                 let worktree = gix_path::from_bstr(worktree.as_bstr())?.into_owned();
+                let relative_to_git_dir = worktree.is_relative() && original.git_dir.is_some();
                 let worktree = match source {
                     gix_config::Source::Env
                     | gix_config::Source::Cli
                     | gix_config::Source::Api
                     | gix_config::Source::EnvOverride => worktree,
-                    _ => worktree_dir_from_repository_config(&git_dir, worktree, current_dir),
+                    _ => worktree_dir_from_repository_config(&git_dir, worktree, current_dir, refs.precompose_unicode),
                 };
-                let keep_worktree_relative = worktree_dir.as_deref().is_some_and(Path::is_relative)
-                    && git_dir.is_relative()
-                    && worktree.is_relative()
-                    && !matches!(
-                        source,
-                        gix_config::Source::Env
-                            | gix_config::Source::Cli
-                            | gix_config::Source::Api
-                            | gix_config::Source::EnvOverride
-                    );
+                let relative_checkout = relative_to_git_dir && worktree.starts_with(&git_dir);
+                spelling = worktree.is_relative().then(|| worktree.as_path().into());
                 worktree_dir = if worktree_from_environment {
                     Some(gix_path::normalize_saturating(worktree.into(), current_dir)?.into_owned())
                 } else {
                     gix_path::normalize(worktree.into(), current_dir).map(Cow::into_owned)
                 };
-                // Normalization can consume leading `..` through CWD; preserve a relative inferred checkout's namespace.
-                if keep_worktree_relative && let Some(worktree) = worktree_dir.as_mut() {
-                    *worktree = gix_path::relativize_with_prefix(worktree, current_dir).into_owned();
+                if let Some(path) = worktree_dir.as_mut().filter(|path| path.is_relative()) {
+                    *path = absolute_path(path, current_dir)?;
+                }
+                // A relative core.worktree is based at the Git directory. Display its resolved
+                // checkout relative to the caller, not the unqualified configuration value.
+                if relative_checkout && let Some(path) = &worktree_dir {
+                    spelling = Some(gix_path::relativize_with_prefix(path, current_dir).as_ref().into());
                 }
                 #[allow(unused_variables, reason = "Used when tracing is enabled at compile time.")]
-                if let Some(worktree_path) = worktree_dir.as_deref().filter(|wtd| !current_dir.join(wtd).is_dir()) {
+                if let Some(worktree_path) = worktree_dir.as_deref().filter(|wtd| !wtd.is_dir()) {
                     gix_trace::warn!(
                         "The configured worktree path \"{}\" is not a directory or doesn't exist - `core.worktree` may be misleading",
                         worktree_path.display()
@@ -516,22 +527,17 @@ impl ThreadSafeRepository {
                 if retain_inferred_worktree_when_bare {
                     // Preserve the submodule checkout before checking its ownership, not after initialization.
                     if let Some(worktree) = worktree_dir.as_ref() {
-                        _ = std::fs::read_dir(current_dir.join(worktree)).or_error()?;
+                        _ = std::fs::read_dir(worktree).or_error()?;
                     }
                 } else {
                     worktree_dir = None;
                 }
             }
 
-            if git_dir.is_absolute()
-                && let Some(worktree) = worktree_dir.as_mut().filter(|path| path.is_relative())
-            {
-                *worktree = absolute_path(worktree, current_dir)?;
-            }
             // A configured checkout can differ from the one used to determine initial trust.
             if let RepositoryTrust::Precomputed(trust @ Trust::Full) = &mut git_dir_trust
                 && let Some(worktree) = worktree_dir.as_deref()
-                && !gix_sec::identity::is_path_owned_by_current_user(&current_dir.join(worktree)).unwrap_or(false)
+                && !gix_sec::identity::is_path_owned_by_current_user(worktree).unwrap_or(false)
                 && let Err(err) = check_safe_directory(worktree)
             {
                 if bail_if_untrusted {
@@ -541,6 +547,9 @@ impl ThreadSafeRepository {
                 update_repository_section_trust(&mut resolved.file, Trust::Reduced, is_safe);
                 // Consult core.worktree again with the final section trust.
                 continue;
+            }
+            if worktree_dir.is_some() {
+                original.work_tree = spelling;
             }
             resolved.is_bare = is_bare;
             break worktree_dir;
@@ -648,6 +657,7 @@ impl ThreadSafeRepository {
             common_dir,
             refs,
             work_tree: worktree_dir,
+            original,
             index_path,
             config,
             // used when spawning new repositories off this one when following worktrees
@@ -661,7 +671,7 @@ impl ThreadSafeRepository {
     }
 }
 
-fn implicit_bare_disallowed(config: &gix_config::File, git_dir: &Path, current_dir: &Path) -> Result<bool> {
+fn implicit_bare_disallowed(config: &gix_config::File, git_dir: &Path) -> Result<bool> {
     let mut explicit = false;
     for value in config
         .strings_filter(Safe::BARE_REPOSITORY, Safe::directory_filter)
@@ -676,7 +686,7 @@ fn implicit_bare_disallowed(config: &gix_config::File, git_dir: &Path, current_d
     }
     // Git exempts .git itself and private directories under .git/{modules,worktrees}.
     // Like Git's getcwd(), use the stored case on case-insensitive filesystems.
-    let path = current_dir.join(git_dir).canonicalize().or_error()?;
+    let path = gix_path::canonicalize(git_dir).or_error()?;
     Ok(!path.ends_with(gix_discover::DOT_GIT_DIR)
         && !path
             .ancestors()
@@ -718,6 +728,15 @@ fn update_repository_section_trust(config: &mut gix_config::File, trust: Trust, 
     }
 }
 
+/// Anchor a relative `path` in place at `current_dir`, returning its spelling for display.
+pub(crate) fn anchor(path: &mut PathBuf, current_dir: &Path) -> Result<Option<OwnShared<Path>>> {
+    if path.is_absolute() {
+        return Ok(None);
+    }
+    let absolute = absolute_path(path, current_dir)?;
+    Ok(Some(std::mem::replace(path, absolute).into()))
+}
+
 /// Anchor `path` lexically to the captured `current_dir`, without requiring it to exist.
 fn absolute_path(path: &Path, current_dir: &Path) -> Result<PathBuf> {
     let absolute = current_dir.join(path);
@@ -749,7 +768,7 @@ fn is_eligible_worktree_config_section(
         return true;
     }
     // Compare normalized paths without changing symlink-sensitive filesystem path spelling.
-    let Some(git_dir) = gix_path::normalize(current_dir.join(git_dir).into(), current_dir) else {
+    let Some(git_dir) = gix_path::normalize(git_dir.into(), current_dir) else {
         return false;
     };
     section
@@ -769,35 +788,31 @@ fn is_eligible_worktree_config_section(
 /// directory on macOS - prefer the symlink-preserving path so all paths of the opened repository remain
 /// consistent with the path the repository was opened with.
 /// On Windows, drive-less rooted paths use the drive of `current_dir`.
-fn worktree_dir_from_repository_config(git_dir: &Path, wt_path: PathBuf, current_dir: &Path) -> PathBuf {
-    fn realpath(path: &Path, current_dir: &Path) -> Option<PathBuf> {
-        gix_path::realpath_opts(path, current_dir, crate::path::realpath::MAX_SYMLINKS).ok()
-    }
+/// Apply `precompose_unicode` when comparing resolved paths with `git_dir`.
+fn worktree_dir_from_repository_config(
+    git_dir: &Path,
+    wt_path: PathBuf,
+    current_dir: &Path,
+    precompose_unicode: bool,
+) -> PathBuf {
+    let options = || gix_path::realpath::Options::default().with_precompose_unicode(precompose_unicode);
     if wt_path.is_absolute() {
         return wt_path;
     }
     if wt_path.has_root() {
         return current_dir.join(wt_path);
     }
-    let logical_git_dir = gix_path::normalize(
-        Cow::Owned(if git_dir.is_relative() {
-            current_dir.join(git_dir)
-        } else {
-            git_dir.to_owned()
-        }),
-        current_dir,
-    )
-    .map(Cow::into_owned);
+    let logical_git_dir = gix_path::normalize(git_dir.into(), current_dir);
     let symlink_preserving = git_dir.join(&wt_path);
-    let real_git_dir = match (realpath(git_dir, current_dir), logical_git_dir) {
-        (Some(real_git_dir), Some(logical_git_dir)) if real_git_dir != logical_git_dir => real_git_dir,
+    let real_git_dir = match (options().resolve(git_dir), logical_git_dir) {
+        (Ok(real_git_dir), Some(logical_git_dir)) if real_git_dir != logical_git_dir => real_git_dir,
         // There is no symlink to account for - keep existing paths stable.
         _ => return symlink_preserving,
     };
     let resolved = real_git_dir.join(&wt_path);
     let denotes_same_directory = gix_path::normalize(Cow::Borrowed(symlink_preserving.as_path()), current_dir)
-        .and_then(|normalized| realpath(&normalized, current_dir))
-        .zip(realpath(&resolved, current_dir))
+        .and_then(|normalized| options().resolve(normalized).ok())
+        .zip(options().resolve(&resolved).ok())
         .is_some_and(|(symlink_preserving, resolved)| symlink_preserving == resolved);
     if denotes_same_directory {
         symlink_preserving
@@ -814,6 +829,7 @@ fn rooted_core_worktree_uses_the_current_drive() -> gix_error::TestResult {
             Path::new(r"D:\repo\.git"),
             PathBuf::from(r"\checkout"),
             Path::new(r"C:\cwd"),
+            false,
         ),
         Path::new(r"C:\checkout"),
         "a drive-less rooted worktree is resolved from the current drive"
@@ -850,12 +866,12 @@ fn check_safe_directories(
     safe_dirs: &[BString],
 ) -> Result<()> {
     let mut is_safe = false;
-    let realpath_or_original = |path: &std::path::Path| {
-        std::fs::canonicalize(path)
-            .or_else(|_| gix_path::realpath_opts(path, current_dir, gix_path::realpath::MAX_SYMLINKS))
-            .unwrap_or_else(|_| path.to_owned())
-    };
-    let path_to_test = realpath_or_original(&current_dir.join(path_to_test));
+    let path_to_test = gix_path::realpath::Options::strict()
+        .resolve_relative(path_to_test, current_dir)
+        .or_raise(|| {
+            message!("Could not resolve '{}' for safe.directory", path_to_test.display()).permission_denied()
+        })?;
+    let path_to_test = gix_path::strip_verbatim_prefix_on_windows(&path_to_test);
     for safe_dir in safe_dirs {
         let safe_dir = safe_dir.as_bstr();
         if safe_dir == "*" {
@@ -867,27 +883,35 @@ fn check_safe_directories(
             continue;
         }
         if !is_safe {
-            let safe_dir =
+            let mut safe_dir =
                 match gix_config::Path::from(safe_dir).interpolate(interpolate_context(git_install_dir, home)) {
                     Ok(path) => path,
                     Err(_) => gix_path::from_bstr(safe_dir)?.into_owned(),
                 };
-            if !safe_dir.is_absolute() {
+            if !safe_dir.is_absolute() && safe_dir.as_os_str() != "." {
                 gix_trace::warn!(
                     "safe.directory \"{safe_dir}\" not absolute",
                     safe_dir = safe_dir.display()
                 );
                 continue;
             }
-            if safe_dir.ends_with("*") {
-                let safe_dir = safe_dir.parent().expect("* is last component");
+            // The wildcard is a pattern component and Windows rejects it in filesystem paths.
+            let wildcard = safe_dir.ends_with("*");
+            if wildcard {
+                safe_dir.pop();
+            }
+            let Ok(safe_dir) = gix_path::realpath::Options::strict().resolve_relative(safe_dir, current_dir) else {
+                continue;
+            };
+            let safe_dir = gix_path::strip_verbatim_prefix_on_windows(&safe_dir);
+            if wildcard {
                 if path_to_test
-                    .strip_prefix(realpath_or_original(safe_dir))
+                    .strip_prefix(safe_dir)
                     .is_ok_and(|relative| !relative.as_os_str().is_empty())
                 {
                     is_safe = true;
                 }
-            } else if realpath_or_original(&safe_dir) == path_to_test {
+            } else if safe_dir == path_to_test {
                 is_safe = true;
             }
         }
@@ -900,5 +924,17 @@ fn check_safe_directories(
             path_to_test.display()
         )
         .permission_denied_error())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn wildcard_requires_a_resolvable_candidate() -> gix_testtools::TestResult {
+        let cwd = gix_testtools::scripted_fixture_read_only("make_repository_trust.sh")?;
+        let err = super::check_safe_directories("absent/repo".as_ref(), None, &cwd, None, &["*".into()])
+            .expect_err("even a wildcard requires the repository parent to resolve");
+        assert!(err.is_permission_denied(), "unresolved candidates are unsafe: {err:?}");
+        Ok(())
     }
 }

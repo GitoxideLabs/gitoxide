@@ -372,7 +372,7 @@ impl Context {
         check_worktree(&self.worktree, allow_remote, filesystem::is_remote)
     }
 
-    fn normalize(self) -> Result<Self> {
+    pub(crate) fn validate_paths(&self) -> Result<()> {
         for (field, path) in [
             ("worktree", &self.worktree),
             ("git_dir", &self.git_dir),
@@ -386,33 +386,41 @@ impl Context {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn normalize(self) -> Result<Self> {
+        self.validate_paths()?;
         // Native watchers need the stored case and Unicode spelling, including when callers use aliases.
-        let worktree = self
-            .worktree
-            .canonicalize()
-            .or_raise(|| message("resolving the monitored worktree"))?;
-        let git_dir = self
-            .git_dir
-            .canonicalize()
-            .or_raise(|| message("resolving the private Git directory"))?;
-        let common_dir = self
-            .common_dir
-            .canonicalize()
-            .or_raise(|| message("resolving the shared Git directory"))?;
-        for path in [&worktree, &git_dir, &common_dir] {
+        let root = |path: &Path| -> Result<gix_path::Canonical> {
+            let path = gix_path::canonicalize(path).or_error()?;
             if !path.is_dir() {
                 bail!(message!(
                     "filesystem monitor root must be a directory: {}",
                     path.display()
                 ));
             }
-        }
-        let endpoint = crate::normalize_endpoint(&self.endpoint)
-            .or_raise(|| message("resolving the native IPC endpoint directory"))?;
+            Ok(path)
+        };
+        let worktree = root(&self.worktree).or_raise(|| message("resolving the monitored worktree"))?;
+        let git_dir = root(&self.git_dir).or_raise(|| message("resolving the private Git directory"))?;
+        let common_dir = if self.common_dir.as_os_str() == self.git_dir.as_os_str() {
+            git_dir.clone()
+        } else {
+            root(&self.common_dir).or_raise(|| message("resolving the shared Git directory"))?
+        };
+        let (parent, name) = crate::endpoint_parts(&self.endpoint).or_error()?;
+        let endpoint = if parent.as_os_str() == self.git_dir.as_os_str() {
+            git_dir.join(name)
+        } else {
+            gix_path::canonicalize(parent)
+                .or_raise(|| message("resolving the native IPC endpoint directory"))?
+                .join(name)
+        };
         Ok(Self {
-            worktree,
-            git_dir,
-            common_dir,
+            worktree: worktree.into(),
+            git_dir: git_dir.into(),
+            common_dir: common_dir.into(),
             endpoint,
             ..self
         })

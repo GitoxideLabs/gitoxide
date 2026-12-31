@@ -8,6 +8,7 @@ impl crate::Repository {
         refs: crate::RefStore,
         mut objects: crate::OdbHandle,
         work_tree: Option<std::path::PathBuf>,
+        original: crate::types::OriginalPaths,
         index_path: std::path::PathBuf,
         common_dir: Option<std::path::PathBuf>,
         config: crate::config::Cache,
@@ -21,6 +22,7 @@ impl crate::Repository {
         crate::Repository {
             bufs: Some(RefCell::new(Vec::with_capacity(4))),
             work_tree,
+            original,
             index_path,
             common_dir,
             objects,
@@ -54,9 +56,6 @@ impl crate::Repository {
     /// # Notes on relative paths
     ///
     /// Relative environment overrides keep using the captured [`current_dir()`](Self::current_dir).
-    /// When the [`git_dir`](Self::git_dir()) is relative and the current working dir changed,
-    /// then a reload will be performed on the joined path of both to make it succeed, which makes
-    /// the reloaded repository git-dir absolute.
     pub fn reload(&mut self) -> Result<&mut Self> {
         self.reload_with(|options| options)
     }
@@ -81,23 +80,25 @@ impl crate::Repository {
         &mut self,
         configure: impl FnOnce(crate::open::Options) -> crate::open::Options,
     ) -> Result<&mut Self> {
-        let mut git_dir = self.git_dir().to_owned();
         let mut options = self.options.clone_with_trust();
         let current_dir = options.current_dir.take();
-        let mut worktree = options.reload_worktree.take();
-        if git_dir.is_relative() && std::env::current_dir().is_ok_and(|cwd| self.current_dir() != cwd) {
-            git_dir = self.current_dir().join(git_dir);
-        }
-        if git_dir.is_absolute()
-            && let Some(path) = worktree.as_deref().filter(|path| path.is_relative())
-        {
-            worktree = Some(self.current_dir().join(path).into());
-        }
+        let worktree = options.reload_worktree.take();
         let mut options = configure(options).open_path_as_is(true);
         options.discovered_directly = self.options.discovered_directly;
         options.reload_worktree = worktree;
         options.current_dir = current_dir;
-        *self = crate::ThreadSafeRepository::open_opts(git_dir, options)?.to_thread_local();
+        let mut reopened = crate::ThreadSafeRepository::open_opts(self.git_dir(), options)?;
+        // Reopening uses absolute paths even when the original discovery was relative.
+        if reopened.git_dir() == self.git_dir() {
+            reopened.original.git_dir.clone_from(&self.original.git_dir);
+        }
+        if reopened.common_dir() == self.common_dir() {
+            reopened.original.common_dir.clone_from(&self.original.common_dir);
+        }
+        if reopened.work_dir() == self.workdir() && reopened.original.work_tree.is_none() {
+            reopened.original.work_tree.clone_from(&self.original.work_tree);
+        }
+        *self = reopened.into();
         Ok(self)
     }
 }

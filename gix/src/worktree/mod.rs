@@ -15,10 +15,13 @@ pub mod add;
 #[cfg(feature = "worktree-mutation")]
 mod checkout;
 #[cfg(feature = "worktree-mutation")]
+fn strict_realpath_options(repo: &Repository) -> gix_path::realpath::Options<'static> {
+    repo.realpath_options().with_allow_missing_parents(false)
+}
+
+#[cfg(feature = "worktree-mutation")]
 mod gitfile {
     use std::path::{Path, PathBuf};
-
-    use gix_path::realpath::MAX_SYMLINKS;
 
     use crate::{
         Error, Repository, Result,
@@ -31,17 +34,11 @@ mod gitfile {
         expected_git_dir: &Path,
         mismatch: impl FnOnce(PathBuf, PathBuf) -> Error,
     ) -> Result<()> {
-        let cwd = repo.current_dir();
-        let path = cwd.join(path);
-        ensure!(
-            path.is_absolute(),
-            validation("A relative gitfile path must be anchored to an absolute working directory")
-        );
         ensure!(
             path.metadata().or_error()?.is_file(),
             validation(format!("Expected a regular gitfile at \"{}\"", path.display()))
         );
-        let git_dir = gix_discover::path::from_gitdir_file(&path)?;
+        let git_dir = gix_discover::path::from_gitdir_file(path)?;
         ensure!(
             git_dir.is_absolute(),
             validation(format!(
@@ -70,13 +67,15 @@ mod gitfile {
             );
         }
 
-        let actual = gix_path::realpath_strict(&git_dir, cwd, MAX_SYMLINKS)?;
-        let expected = gix_path::realpath_strict(expected_git_dir, cwd, MAX_SYMLINKS).or_raise(|| {
-            message!(
-                "Could not resolve the private Git directory \"{}\"",
-                expected_git_dir.display()
-            )
-        })?;
+        let actual = super::strict_realpath_options(repo).resolve(&git_dir)?;
+        let expected = super::strict_realpath_options(repo)
+            .resolve(expected_git_dir)
+            .or_raise(|| {
+                message!(
+                    "Could not resolve the private Git directory \"{}\"",
+                    expected_git_dir.display()
+                )
+            })?;
         if !super::remove::path_eq(&actual, &expected, repo.config.ignore_case) {
             return Err(mismatch(expected, actual));
         }

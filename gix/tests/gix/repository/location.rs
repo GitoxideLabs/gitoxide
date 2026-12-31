@@ -55,12 +55,13 @@ fn relative_paths_retain_runtime_state_and_the_selected_index_after_changing_cwd
     let current_dir = repo.current_dir().to_owned();
     let original_paths = Paths::of(&repo);
     assert!(
-        original_paths.git_dir.is_relative()
+        repo.git_dir_original() == Path::new("some/../.git")
+            && original_paths.git_dir == current_dir.join(repo.git_dir_original())
             && original_paths
                 .git_dir
                 .components()
                 .any(|component| component == std::path::Component::ParentDir),
-        "the input Git directory is relative and contains a parent component to detect canonicalization"
+        "anchoring preserves the input spelling, including parent components"
     );
     assert_eq!(
         original_paths.index_path,
@@ -88,13 +89,12 @@ fn relative_paths_retain_runtime_state_and_the_selected_index_after_changing_cwd
     )?;
     let namespace = repo.namespace().cloned();
     let config = repo.config_snapshot().to_bstring();
-    let blob_id = repo.write_blob(b"only in object memory before anchoring")?.detach();
+    let blob_id = repo.write_blob(b"only in object memory before changing CWD")?.detach();
     let clone = repo.clone();
     let _moved_cwd = gix_testtools::set_current_dir(elsewhere.path())?;
 
-    let returned_repo: &mut Repository = repo.make_paths_absolute()?;
     assert_eq!(
-        Paths::of(returned_repo),
+        Paths::of(&repo),
         original_paths.absolute(&current_dir),
         "every selected path is joined to the captured CWD without canonicalization or reselecting the index"
     );
@@ -102,27 +102,27 @@ fn relative_paths_retain_runtime_state_and_the_selected_index_after_changing_cwd
     assert_eq!(
         repo.refs.shared_repository_permissions,
         gix::fs::SharedPermissions::Explicit(0o640),
-        "anchoring retains the reference store's sharing policy"
+        "changing CWD retains the reference store's sharing policy"
     );
     assert_eq!(
         repo.objects.shared_repository_permissions,
         gix::fs::SharedPermissions::Explicit(0o640),
-        "anchoring retains the object handle's sharing policy"
+        "changing CWD retains the object handle's sharing policy"
     );
     assert_eq!(
         repo.refs.sync_method,
         Some(gix::fs::FsyncMethod::Fsync { best_effort: false }),
-        "anchoring retains the reference store's sync method"
+        "changing CWD retains the reference store's sync method"
     );
     assert_eq!(
         repo.objects.sync_method,
         Some(gix::fs::FsyncMethod::Fsync { best_effort: false }),
-        "anchoring retains the object handle's sync method"
+        "changing CWD retains the object handle's sync method"
     );
     assert_eq!(
         repo.config_snapshot().to_bstring(),
         config,
-        "anchoring retains the complete configuration snapshot, including runtime edits"
+        "changing CWD retains the complete configuration snapshot, including runtime edits"
     );
     assert_eq!(repo.namespace(), namespace.as_ref(), "the runtime namespace survives");
     assert_eq!(
@@ -154,14 +154,14 @@ fn relative_paths_retain_runtime_state_and_the_selected_index_after_changing_cwd
     assert_eq!(
         repo.find_object(commit_id)?.kind,
         gix::object::Kind::Commit,
-        "the reconstructed ODB reads existing disk objects from the original repository"
+        "the ODB reads existing disk objects from the original repository"
     );
     assert_eq!(
         repo.find_blob(blob_id)?.data,
-        b"only in object memory before anchoring",
-        "objects written only to memory are carried into the reconstructed ODB"
+        b"only in object memory before changing CWD",
+        "objects written only to memory are carried into the ODB"
     );
-    let next_blob_id = repo.write_blob(b"only in object memory after anchoring")?.detach();
+    let next_blob_id = repo.write_blob(b"only in object memory after changing CWD")?.detach();
     let disk = gix::open_opts(repo.git_dir(), crate::restricted())?;
     assert!(
         !disk.has_object(blob_id)? && !disk.has_object(next_blob_id)?,
@@ -173,12 +173,12 @@ fn relative_paths_retain_runtime_state_and_the_selected_index_after_changing_cwd
             max_entry_bytes: Some(2 * 1024 * 1024),
             max_decode_workspace_bytes: Some(1024 * 1024),
         },
-        "reconstructing the ODB preserves both configured limits"
+        "the ODB has both configured limits"
     );
     assert_eq!(
         Paths::of(&clone),
         original_paths,
-        "existing clones keep their relative paths"
+        "existing clones have the same absolute paths"
     );
 
     assert!(
@@ -195,7 +195,7 @@ fn relative_paths_retain_runtime_state_and_the_selected_index_after_changing_cwd
         );
         assert!(
             gix_parallel::OwnShared::ptr_eq(&index, &original_index),
-            "anchoring retains the same cached index snapshot instead of reloading it"
+            "changing CWD retains the same cached index snapshot instead of reloading it"
         );
         assert_eq!(
             index.entries().len(),
@@ -208,22 +208,13 @@ fn relative_paths_retain_runtime_state_and_the_selected_index_after_changing_cwd
             "the outstanding snapshot retains the index path selected during opening"
         );
     }
-    let absolute_paths = Paths::of(&repo);
-    let object_store = std::ptr::from_ref(repo.objects.store_ref());
-    #[cfg(feature = "index")]
-    let index = repo.index()?;
-    repo.make_paths_absolute()?;
-    #[cfg(feature = "index")]
-    assert!(
-        std::ptr::eq(&*index, &*repo.index()?),
-        "an already-absolute repository keeps its existing index cache"
-    );
-    assert_eq!(Paths::of(&repo), absolute_paths, "repeated anchoring is idempotent");
-    assert_eq!(
-        std::ptr::from_ref(repo.objects.store_ref()),
-        object_store,
-        "an already-absolute repository does not reconstruct its ODB"
-    );
+    let sync = clone.into_sync();
+    assert_eq!(sync.git_dir_original(), repo.git_dir_original());
+    assert_eq!(sync.workdir_original(), Some(Path::new("some/..")));
+    repo.reload()?;
+    assert_eq!(repo.git_dir_original(), sync.git_dir_original());
+    assert_eq!(repo.workdir_original(), sync.workdir_original());
+    assert_eq!(repo.head_id()?, commit_id, "reload uses the absolute Git directory");
     Ok(())
 }
 
@@ -235,16 +226,20 @@ fn bare_repositories_and_missing_checkouts_do_not_require_canonicalization() -> 
     let fixture = gix_testtools::scripted_fixture_writable("make_basic_repo.sh")?;
     let elsewhere = gix_testtools::tempfile::TempDir::new()?;
     let _cwd = gix_testtools::set_current_dir(fixture.path())?;
-    let mut bare = gix::open_opts("bare.git", crate::restricted())?;
+    let bare = gix::open_opts("bare.git", crate::restricted())?;
     let bare_paths = Paths::of(&bare).absolute(bare.current_dir());
     let mut missing = gix::open_opts(".", crate::restricted())?;
+    let _moved_cwd = gix_testtools::set_current_dir(elsewhere.path())?;
     missing.set_workdir(Some(PathBuf::from("some/very/../very")))?;
+    assert!(
+        missing.set_workdir(Some(PathBuf::from("absent"))).is_err(),
+        "an invalid replacement leaves both paths intact"
+    );
     let missing_paths = Paths::of(&missing).absolute(missing.current_dir());
     let commit_id = missing.head_id()?.detach();
-    std::fs::remove_dir_all("some")?;
-    let _moved_cwd = gix_testtools::set_current_dir(elsewhere.path())?;
+    std::fs::remove_dir_all(fixture.path().join("some"))?;
 
-    bare.make_paths_absolute()?;
+    assert_eq!(bare.git_dir_original(), Path::new("bare.git"));
     assert_eq!(
         Paths::of(&bare),
         bare_paths,
@@ -257,7 +252,11 @@ fn bare_repositories_and_missing_checkouts_do_not_require_canonicalization() -> 
         "the bare repository's disk HEAD is still accessible"
     );
 
-    missing.make_paths_absolute()?;
+    assert_eq!(missing.workdir_original(), Some(Path::new("some/very/../very")));
+    assert_eq!(
+        missing.workdir(),
+        Some(missing.current_dir().join("some/very/../very").as_path())
+    );
     assert_eq!(
         Paths::of(&missing),
         missing_paths,
@@ -303,11 +302,11 @@ fn linked_worktree_paths_are_anchored_independently() -> TestResult {
         gix::progress::Discard,
         &|| false,
     )?;
-    let mut linked = gix::open_opts(".git/worktrees/linked", crate::restricted())?;
+    let linked = gix::open_opts(".git/worktrees/linked", crate::restricted())?;
     let original_paths = Paths::of(&linked);
     assert!(
-        original_paths.git_dir.is_relative() && original_paths.common_dir.is_relative(),
-        "both the private Git directory and the redirected common directory need anchoring"
+        original_paths.git_dir.is_absolute() && original_paths.common_dir.is_absolute(),
+        "both the private Git directory and the redirected common directory are absolute from opening"
     );
     assert_ne!(
         original_paths.git_dir, original_paths.common_dir,
@@ -316,7 +315,12 @@ fn linked_worktree_paths_are_anchored_independently() -> TestResult {
     let expected_paths = original_paths.absolute(linked.current_dir());
     let _moved_cwd = gix_testtools::set_current_dir(elsewhere.path())?;
 
-    linked.make_paths_absolute()?;
+    assert_eq!(linked.git_dir_original(), Path::new(".git/worktrees/linked"));
+    assert_eq!(
+        linked.common_dir_original(),
+        Path::new(".git/worktrees/linked/../.."),
+        "the common directory spelling is relative to the private Git directory"
+    );
     assert_eq!(
         Paths::of(&linked),
         expected_paths,
@@ -325,7 +329,7 @@ fn linked_worktree_paths_are_anchored_independently() -> TestResult {
     assert_eq!(
         linked.kind(),
         gix::repository::Kind::LinkedWorkTree,
-        "the linked-worktree relationship survives reconstruction"
+        "the linked-worktree relationship survives changing CWD"
     );
     assert_eq!(
         linked.head_id()?,

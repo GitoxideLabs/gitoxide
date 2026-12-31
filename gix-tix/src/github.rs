@@ -207,7 +207,8 @@ impl Snapshot {
     }
 
     fn path(repo: &gix::Repository, repository: &str) -> Result<PathBuf> {
-        Ok(gix::path::realpath(repo.common_dir())
+        Ok(repo
+            .realpath(repo.common_dir())
             .or_raise(|| message("could not resolve the shared PR cache directory"))?
             .join("tix/github")
             .join(repository)
@@ -238,7 +239,7 @@ impl Snapshot {
         let mut lock = gix::lock::File::acquire_to_update_resource(
             &path,
             gix::lock::acquire::Fail::Immediately,
-            Some(gix::path::realpath(repo.common_dir()).or_error()?),
+            Some(repo.realpath(repo.common_dir())?),
             Default::default(),
         )
         .or_raise(|| message("could not lock PR cache"))?;

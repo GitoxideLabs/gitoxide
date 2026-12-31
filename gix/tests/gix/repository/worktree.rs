@@ -1747,14 +1747,13 @@ mod add {
         assert_eq!(detached.head_id()?.detach(), commit_id);
 
         let listing = gix_testtools::git(repo.workdir().expect("non-bare fixture"), "worktree list --porcelain")?;
-        assert!(
-            listing.contains(to_unix_separators_on_windows(into_bstr(gix_path::realpath(&attached_path)?)?).to_str()?),
-            "Git recognizes the attached worktree"
-        );
-        assert!(
-            listing.contains(to_unix_separators_on_windows(into_bstr(gix_path::realpath(&detached_path)?)?).to_str()?),
-            "Git recognizes the detached worktree"
-        );
+        for (kind, path) in [("attached", &attached_path), ("detached", &detached_path)] {
+            let path = gix_path::realpath(path)?;
+            assert!(
+                listing.contains(to_unix_separators_on_windows(into_bstr(path)?).to_str()?),
+                "Git recognizes the {kind} worktree"
+            );
+        }
         Ok(())
     }
 
@@ -1793,7 +1792,7 @@ mod add {
                 git_err.to_string().contains("already"),
                 "Git reports that the branch is occupied: {git_err}"
             );
-            let expected_dirs = vec![gix_path::realpath(worktree_dir)?];
+            let expected_dirs = vec![linked.realpath(worktree_dir)?];
             let name = branch(name);
             let err = linked
                 .add_worktree(
@@ -2383,17 +2382,26 @@ mod remove {
                 "worktree.useRelativePaths",
                 if relative_links { "true" } else { "false" },
             )?;
-            let (linked, _) = repo.add_worktree(
-                &destination,
-                gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
-                gix::progress::Discard,
-                &|| false,
-            )?;
+            let commit_id = repo.head_id()?.detach();
+            let (linked, _) = {
+                let _moved_cwd = gix_testtools::set_current_dir(elsewhere.path())?;
+                repo.add_worktree(
+                    "linked",
+                    gix::worktree::add::Head::Detached(commit_id),
+                    gix::progress::Discard,
+                    &|| false,
+                )?
+            };
+            assert_eq!(
+                linked.realpath(linked.workdir().expect("linked worktree"))?,
+                destination,
+                "relative destinations use the opening CWD"
+            );
             let private_git_dir = linked.git_dir().to_owned();
             drop(linked);
             let proxy = repo.worktrees()?.pop().expect("one linked worktree was registered");
             assert!(
-                repo.git_dir().is_relative(),
+                repo.git_dir_original().is_relative(),
                 "the parent repository's private Git directory needs an absolute base"
             );
             assert!(
@@ -3041,16 +3049,18 @@ mod with_core_worktree_config {
         for (name, is_relative) in [("absolute-worktree", false), ("relative-worktree", true)] {
             let repo = repo(name);
 
+            let original = repo.git_dir().parent().expect("the fixture has a main worktree");
+            let expected = original.parent().expect("fixture root").join("worktree");
             if is_relative {
                 assert_eq!(
-                    repo.workdir().unwrap(),
-                    repo.git_dir().parent().unwrap().parent().unwrap().join("worktree"),
+                    repo.workdir().expect("configured worktree"),
+                    expected,
                     "{name}|{is_relative}: work_dir is set to core.worktree config value, relative paths are appended to `git_dir() and made absolute`"
                 );
             } else {
                 assert_eq!(
-                    repo.workdir().unwrap(),
-                    gix_path::realpath(repo.git_dir().parent().unwrap().parent().unwrap().join("worktree"))?,
+                    repo.workdir().expect("configured worktree"),
+                    repo.realpath(expected)?,
                     "absolute workdirs are left untouched"
                 );
             }
@@ -3065,7 +3075,7 @@ mod with_core_worktree_config {
             assert_eq!(baseline.len(), 1, "git lists the main worktree");
             assert_eq!(
                 baseline[0].root,
-                gix_path::realpath(repo.git_dir().parent().unwrap())?,
+                repo.realpath(original)?,
                 "git lists the original worktree, to which we have no access anymore"
             );
             assert_eq!(
@@ -3136,6 +3146,24 @@ mod with_core_worktree_config {
 
     #[test]
     #[cfg(unix)] // symlinks are used here, let's not try our luck on Windows.
+    fn relative_configuration_keeps_the_selected_checkout_in_the_callers_namespace() -> TestResult {
+        if gix_testtools::run_in_isolated_process()? {
+            return Ok(());
+        }
+        let fixture = gix_testtools::scripted_fixture_read_only("make_core_worktree_repo.sh")?;
+        let _cwd = gix_testtools::set_current_dir(&fixture)?;
+        let repo = gix::open_opts("relative-worktree", crate::restricted())?;
+        assert_eq!(repo.workdir(), Some(repo.current_dir().join("worktree").as_path()));
+        assert_eq!(
+            repo.workdir_original(),
+            Some(std::path::Path::new("worktree")),
+            "display the configured checkout, not the inferred checkout"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn relative_through_symlinked_ancestor_keeps_callers_path_namespace() -> TestResult {
         let link = gix_testtools::scripted_fixture_read_only("make_core_worktree_repo.sh")?.join("symlinked-ancestor");
 
@@ -3158,7 +3186,7 @@ mod with_core_worktree_config {
         let git_worktree = std::fs::read_to_string(root.join("worktree.baseline"))?;
 
         assert_eq!(
-            gix_path::realpath(repo.workdir().expect("core.worktree is configured"))?,
+            repo.realpath(repo.workdir().expect("core.worktree is configured"))?,
             gix_path::realpath(git_worktree.trim_end())?,
             "relative core.worktree values from repository config are resolved against the real git dir"
         );
@@ -3436,7 +3464,10 @@ fn linked_worktree_proxy_base_with_relative_linking_files() -> TestResult {
     let _cwd = gix_testtools::set_current_dir(&fixture)?;
     let linked = fixture.join("linked");
     let repo = gix::open_opts("main", crate::restricted())?;
-    assert!(repo.git_dir().is_relative(), "exercise a relative parent Git directory");
+    assert!(
+        repo.git_dir_original().is_relative(),
+        "exercise a relative parent Git directory"
+    );
     let private_git_dir = repo.git_dir().join("worktrees/linked");
     let worktrees = repo.worktrees()?;
     assert_eq!(worktrees.len(), 1, "the relative-path fixture has one linked worktree");
@@ -3449,8 +3480,8 @@ fn linked_worktree_proxy_base_with_relative_linking_files() -> TestResult {
     );
     let linked_repo = proxy.into_repo()?;
     assert_eq!(
-        linked_repo.workdir().map(gix_path::realpath).transpose()?,
-        Some(gix_path::realpath(&linked)?)
+        linked_repo.realpath(linked_repo.workdir().expect("linked worktree"))?,
+        gix_path::realpath(&linked)?
     );
     assert_eq!(
         linked_repo.git_dir(),
@@ -3486,8 +3517,8 @@ fn linked_worktree_proxy_base_with_symlinked_main_repo() -> TestResult {
     );
     let repo = proxy.into_repo()?;
     assert_eq!(
-        repo.workdir().map(gix_path::realpath).transpose()?,
-        Some(gix_path::realpath(&linked)?)
+        repo.realpath(repo.workdir().expect("linked worktree"))?,
+        gix_path::realpath(&linked)?
     );
 
     Ok(())

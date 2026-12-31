@@ -61,8 +61,8 @@ impl crate::Repository {
         use gix_error::{OptionExt, bail, message};
 
         let path = match source {
-            Source::Local => self.common_dir().join("config"),
-            Source::Worktree => self.git_dir().join("config.worktree"),
+            Source::Local => return Ok(self.common_dir().join("config")),
+            Source::Worktree => return Ok(self.git_dir().join("config.worktree")),
             Source::GitInstallation | Source::System | Source::Git | Source::User => {
                 let options = self.open_options();
                 config::cache::source_path(
@@ -287,8 +287,7 @@ impl crate::Repository {
     }
 
     /// Return the context to be passed to any spawned program that is supposed to interact with the repository, like
-    /// hooks or filters. Repository paths are made absolute using the captured
-    /// [current directory][Self::current_dir], so they remain valid if the process changes its working directory.
+    /// hooks or filters. Absolute repository paths remain valid if the process changes its working directory.
     #[cfg(feature = "command")]
     pub fn command_context(&self) -> Result<gix_command::Context> {
         use crate::config::{cache::util::ApplyLeniency, tree::gitoxide};
@@ -306,8 +305,8 @@ impl crate::Repository {
                     .unwrap_or(true)
                     .into()
             },
-            git_dir: self.current_dir().join(self.git_dir()).into(),
-            worktree_dir: self.workdir().map(|path| self.current_dir().join(path)),
+            git_dir: Some(self.git_dir().to_owned()),
+            worktree_dir: self.workdir().map(ToOwned::to_owned),
             no_replace_objects: config::shared::is_replace_refs_enabled(
                 &self.config.resolved,
                 self.config.lenient_config,

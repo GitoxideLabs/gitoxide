@@ -93,7 +93,8 @@ fn selected_attribute_files_use_only_index_mappings() -> TestResult {
     attributes.use_worktree_except_for(["restored/.gitattributes".into(), "removed/.gitattributes".into()]);
     let state = gix_worktree::stack::State::AttributesStack(attributes);
     let mappings = state.id_mappings_from_index(&index, index.path_backing(), case);
-    let mut stack = gix_worktree::Stack::new(base, state, case, Vec::new(), mappings);
+    let mut stack = gix_worktree::Stack::new(base.canonicalize()?, state, case, Vec::new(), mappings)
+        .with_pattern_source_root("..");
     let mut out = stack.selected_attribute_matches(["source"]);
 
     for (path, expected, reason) in [
@@ -114,8 +115,18 @@ fn selected_attribute_files_use_only_index_mappings() -> TestResult {
         ),
     ] {
         stack.at_entry(path, None, &odb)?.matching_attributes(&mut out);
-        let actual = out.iter_selected().next().map(|m| m.assignment.state);
-        assert_eq!(actual, Some(expected), "{path}: {reason}");
+        let actual = out.iter_selected().next().expect("one selected attribute");
+        assert_eq!(actual.assignment.state, expected, "{path}: {reason}");
+        let source = match path {
+            "restored/file" => Some(std::path::Path::new("restored").join(".gitattributes")),
+            "unselected/file" => Some(std::path::Path::new("..").join("unselected").join(".gitattributes")),
+            _ => None,
+        };
+        assert_eq!(
+            actual.location.source,
+            source.as_deref(),
+            "only worktree sources use the original root"
+        );
     }
     Ok(())
 }

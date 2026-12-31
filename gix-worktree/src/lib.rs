@@ -48,6 +48,9 @@ pub use gix_validate as validate;
 #[derive(Clone)]
 pub struct Stack {
     stack: gix_fs::Stack,
+    /// Overrides the root used to report sources of newly loaded worktree attribute and ignore files.
+    /// File access and pattern matching still use the filesystem stack's root.
+    pattern_source_root: Option<std::path::PathBuf>,
     /// tells us what to do as we change paths.
     state: stack::State,
     /// Whether to reject terminal non-directory symlinks on Windows.

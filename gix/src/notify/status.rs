@@ -691,7 +691,7 @@ impl Layout {
     /// Compare the layout's selected paths with `repo` without resolving unrelated watch dependencies.
     pub(crate) fn matches_repository(&self, repo: &Repository) -> Result<bool> {
         let filesystem = repo.config.fs_capabilities(None)?;
-        let absolute = |path: &Path| super::absolute_path(path, repo.current_dir(), filesystem.precompose_unicode);
+        let absolute = |path: &Path| super::repository_path(path, filesystem.precompose_unicode);
         Ok(self.git_dir == absolute(repo.git_dir())?
             && self.common_dir == absolute(repo.common_dir())?
             && self.worktree == repo.workdir().map(absolute).transpose()?
