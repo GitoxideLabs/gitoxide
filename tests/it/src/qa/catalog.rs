@@ -197,6 +197,7 @@ pub fn tasks(metadata: &Value, selection: &Value, platform: &str) -> Result<Vec<
             &["housekeeping"],
             vec![
                 Command::new("@qa", &["workflows"]),
+                Command::new("@qa", &["local-actions"]),
                 Command::new("@qa", &["badge"]),
                 Command::new("@qa", &["mode"]),
                 Command::new("@qa", &["module-docs"]),
@@ -856,6 +857,16 @@ mod tests {
                 tasks.iter().any(|task| task.id == "policy" && task.blocking),
                 "licenses cannot be selected away"
             );
+            let housekeeping = tasks
+                .iter()
+                .find(|task| task.id == "housekeeping" && task.blocking)
+                .expect("housekeeping remains mandatory");
+            for operation in ["workflows", "local-actions"] {
+                assert!(
+                    housekeeping.commands.contains(&Command::new("@qa", &[operation])),
+                    "housekeeping must run {operation} even when no packages are selected"
+                );
+            }
             assert!(
                 !tasks.iter().any(|task| task.id == "native-tests"),
                 "empty selections do not run package tests"

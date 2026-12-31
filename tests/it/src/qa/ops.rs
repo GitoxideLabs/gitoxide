@@ -17,6 +17,7 @@ pub fn execute(root: &Path, args: &[String]) -> Result<()> {
     match operation.as_str() {
         "badge" if args.is_empty() => badge(root),
         "workflows" if args.is_empty() => workflows(root),
+        "local-actions" if args.is_empty() => local_actions(root),
         "mode" if args.is_empty() => mode(root),
         "module-docs" if args.is_empty() => super::module_docs::check(&super::plan::metadata(root)?),
         "msrv" if args.is_empty() => msrv(root),
@@ -159,6 +160,55 @@ fn workflows(root: &Path) -> Result<()> {
     Ok(())
 }
 
+// Check every definition, including nested actions and ones no workflow calls yet.
+fn local_actions(root: &Path) -> Result<()> {
+    let files = output(git(root)?.args([
+        "ls-files",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "-z",
+        "--",
+        ":(glob,icase)**/action.yml",
+        ":(glob,icase)**/action.yaml",
+    ]))?;
+    for path in source_paths(&files)? {
+        let Some(metadata) = source_metadata(root, &path)? else {
+            continue;
+        };
+        // The index can still list a manifest replaced by a directory in the working tree.
+        if metadata.is_dir() {
+            continue;
+        }
+        if !metadata.is_file() {
+            bail!(
+                "Action manifest {} must be a regular file (no symlinks)",
+                path.display()
+            );
+        }
+        let input = fs::read(root.join(&path)).or_raise(|| message!("Read action {}", path.display()))?;
+        let document = internal_tools::yaml_to_json(&input).or_raise(|| message!("Parse action {}", path.display()))?;
+        validate_action(&document).or_raise(|| message!("Check action {}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn validate_action(document: &Value) -> Result<()> {
+    let runs = &document["runs"];
+    if runs["using"]
+        .as_str()
+        .is_some_and(|using| using.eq_ignore_ascii_case("composite"))
+    {
+        let steps = runs["steps"]
+            .as_array()
+            .ok_or_raise(|| message("Composite action needs a runs.steps list"))?;
+        for step in steps {
+            validate_step("Composite action", step)?;
+        }
+    }
+    Ok(())
+}
+
 fn dependencies(job: &Value) -> Result<Vec<&str>> {
     match job.get("needs") {
         None => Ok(Vec::new()),
@@ -194,12 +244,13 @@ fn validate_jobs(jobs: &Map<String, Value>) -> Result<()> {
                 bail!("Job {name} depends on missing job {dependency}");
             }
         }
-        if let Some(uses) = parse_uses(name, job)? {
-            validate_uses(name, &uses)?;
+        let location = format!("Job {name}");
+        if let Some(uses) = parse_uses(&location, job)? {
+            validate_uses(&location, &uses)?;
         }
         if let Some(steps) = job["steps"].as_array() {
             for step in steps {
-                validate_step(name, step)?;
+                validate_step(&location, step)?;
             }
         }
     }
@@ -246,13 +297,13 @@ struct Uses<'a> {
     kind: UsesKind,
 }
 
-fn parse_uses<'a>(job: &str, item: &'a Value) -> Result<Option<Uses<'a>>> {
+fn parse_uses<'a>(location: &str, item: &'a Value) -> Result<Option<Uses<'a>>> {
     let Some(value) = item.get("uses") else {
         return Ok(None);
     };
     let raw = value
         .as_str()
-        .ok_or_raise(|| message!("Job {job} needs a string for uses"))?;
+        .ok_or_raise(|| message!("{location} needs a string for uses"))?;
     let (kind, path) = if let Some(path) = raw.strip_prefix("./").or_else(|| raw.strip_prefix("$/")) {
         (UsesKind::Local, path)
     } else if let Some(path) = raw.strip_prefix("docker://") {
@@ -261,14 +312,14 @@ fn parse_uses<'a>(job: &str, item: &'a Value) -> Result<Option<Uses<'a>>> {
         let (path, _) = raw
             .split_once('@')
             .filter(|(_, reference)| !reference.is_empty())
-            .ok_or_raise(|| message!("Job {job} must specify a ref for {raw:?}"))?;
+            .ok_or_raise(|| message!("{location} must specify a ref for {raw:?}"))?;
         (UsesKind::External, path)
     };
     Ok(Some(Uses { raw, path, kind }))
 }
 
 // GitHub resolves actions//checkout and actions/checKout (Kelvin sign) to actions/checkout.
-fn validate_uses(job: &str, uses: &Uses<'_>) -> Result<()> {
+fn validate_uses(location: &str, uses: &Uses<'_>) -> Result<()> {
     fn allowed_name(name: &str) -> bool {
         name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
     }
@@ -279,40 +330,42 @@ fn validate_uses(job: &str, uses: &Uses<'_>) -> Result<()> {
         return Ok(());
     }
     if path.contains('\\') {
-        bail!("Job {job} must not use backslashes in {raw:?}");
+        bail!("{location} must not use backslashes in {raw:?}");
     }
     if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
-        bail!("Job {job} must not use empty, '.' or '..' path components in {raw:?}");
+        bail!("{location} must not use empty, '.' or '..' path components in {raw:?}");
     }
     if uses.kind != UsesKind::External {
         return Ok(());
     }
     if !path.contains('/') {
-        bail!("Job {job} must specify both an owner and a repository in {raw:?}");
+        bail!("{location} must specify both an owner and a repository in {raw:?}");
     }
     // GitHub accepts a leading space or tab before the owner. Both are ASCII,
     // but either would prevent a case-insensitive match with `actions/checkout`.
     if !path.split('/').take(2).all(allowed_name) {
-        bail!("Job {job} must use only ASCII letters, digits, '-', '_' and '.' in the owner and repository in {raw:?}");
+        bail!(
+            "{location} must use only ASCII letters, digits, '-', '_' and '.' in the owner and repository in {raw:?}"
+        );
     }
     Ok(())
 }
 
-fn validate_step(job: &str, step: &Value) -> Result<()> {
+fn validate_step(location: &str, step: &Value) -> Result<()> {
     if let Some(steps) = step["parallel"].as_array() {
         for step in steps {
-            validate_step(job, step)?;
+            validate_step(location, step)?;
         }
     }
-    let Some(uses) = parse_uses(job, step)? else {
+    let Some(uses) = parse_uses(location, step)? else {
         return Ok(());
     };
-    validate_uses(job, &uses)?;
+    validate_uses(location, &uses)?;
     if uses.kind == UsesKind::External
         && uses.path.eq_ignore_ascii_case("actions/checkout")
         && step["with"]["persist-credentials"] != false
     {
-        bail!("Job {job} must set persist-credentials: false on checkout");
+        bail!("{location} must set persist-credentials: false on checkout");
     }
     Ok(())
 }
@@ -1066,6 +1119,94 @@ mod tests {
         assert!(
             path_from_git(b"../outside").is_err(),
             "snapshot paths cannot escape the source root"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn local_actions_check_manifests_independently_of_workflows() -> gix_error::TestResult {
+        if gix_testtools::run_in_isolated_process()? {
+            return Ok(());
+        }
+        let fixture = gix_testtools::scripted_fixture_read_only("make_qa_actions.sh")?;
+        execute(&fixture.join("root"), &["workflows".into()])?;
+        execute(&fixture.join("valid"), &["local-actions".into()])?;
+        let error = local_actions(&fixture.join("malformed")).expect_err("malformed action YAML cannot be checked");
+        assert!(
+            error.to_string().contains("Action.YAML"),
+            "identify the manifest even on a case-sensitive filesystem: {error}"
+        );
+        for (repo, path) in [
+            ("root", "action.yml"),
+            ("mixed", "Action.YML"),
+            ("nested", "tools/build/action.yaml"),
+        ] {
+            let error = execute(&fixture.join(repo), &["local-actions".into()])
+                .expect_err("checkout needs persist-credentials: false");
+            let diagnostic = format!("{error:?}");
+            assert!(
+                diagnostic.contains(path) && diagnostic.contains("persist-credentials") && !diagnostic.contains("Job "),
+                "identify the action manifest and the failed step check: {diagnostic}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_actions_do_not_follow_symlinks() -> gix_error::TestResult {
+        if gix_testtools::run_in_isolated_process()? {
+            return Ok(());
+        }
+        let fixture = gix_testtools::scripted_fixture_read_only_with_args("make_qa_actions.sh", ["links"])?;
+        if !gix_testtools::fixture_has_symlinks(&fixture)? {
+            return Ok(());
+        }
+        local_actions(&fixture.join("replaced"))?;
+        for repo in ["linked-file", "linked-directory"] {
+            let error = local_actions(&fixture.join(repo)).expect_err("a symlink cannot serve as a manifest");
+            assert!(
+                error.to_string().contains("action.yml") && error.to_string().contains("symlink"),
+                "identify the manifest symlink in {repo}: {error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn composite_actions_share_workflow_step_checks() -> gix_error::TestResult {
+        let mut action = json!({"runs": {"using": "Composite", "steps": [
+            {"uses": "$/tools/setup"},
+            {"uses": "Actions/Checkout@v4", "with": {"persist-credentials": false}}
+        ]}});
+        validate_action(&action)?;
+        for value in [json!(true), json!("false"), Value::Null] {
+            action["runs"]["steps"][1]["with"]["persist-credentials"] = value;
+            assert!(validate_action(&action).is_err(), "checkout requires the boolean false");
+        }
+        for uses in [
+            "actions//checkout@v4",
+            "actions/chec\u{212a}out@v4",
+            " actions/checkout@v4",
+            "\tactions/checkout@v4",
+            "./tools//setup",
+        ] {
+            action["runs"]["steps"][1] = json!({"uses": uses, "with": {"persist-credentials": false}});
+            assert!(
+                validate_action(&action).is_err(),
+                "reject ambiguous action path {uses:?}"
+            );
+        }
+        // QA neither validates nor requires steps in non-composite actions.
+        for using in ["node24", "docker"] {
+            let action = json!({"runs": {"using": using, "steps": [{"uses": "./tools//setup"}]}});
+            validate_action(&action)?;
+        }
+        validate_action(&json!({"runs": {"using": "node24", "main": "index.js"}}))?;
+        validate_action(&json!({"runs": {"using": "docker", "image": "Dockerfile"}}))?;
+        let missing = json!({"runs": {"using": "composite"}});
+        assert!(
+            validate_action(&missing).is_err(),
+            "composite actions require runs.steps"
         );
         Ok(())
     }

@@ -433,7 +433,7 @@ environment produce new cache keys that need a `main` run to populate.
 | --- | --- |
 | `self-test` | Lightweight planner/runner tests; CI runs these once in the planning gate |
 | `policy`, `advisories`, `audit` | Dependency licenses, bans and sources; advisory reporting; `audit` selects both |
-| `housekeeping` | Workflow references, checkout credentials and CI gates, executable script modes, MSRV badge and modules documented in two places |
+| `housekeeping` | Workflow and local action checks, CI gates, executable script modes, MSRV badge and modules documented in two places |
 | `lint`, `check` | Formatting and Clippy; `check` also compiles selected manifest configurations; exhaustive adds machete and workspace feature contracts |
 | `tests`, `default-tests` | Native nextest, isolated package tests, and supported Windows checks; `tests` also includes declared feature/hash variants |
 | `doctests`, `docs`, `docs-rs` | Cargo doctests, stable rustdoc, and nightly `docs.rs` / `document-features` doc builds (`docs` runs both doc checks) |
@@ -491,7 +491,11 @@ cargo install --locked cargo-auditable --version 0.7.6
 cargo install --locked cargo-diet --version 1.2.7
 ```
 
-Housekeeping parses workflow YAML directly in Rust. The same parser is available as
+Housekeeping checks `uses` paths and requires `persist-credentials: false` on `actions/checkout`
+steps in workflows and local composite actions. It checks all local action manifests, including
+non-ignored untracked files, even if no workflow references them.
+
+QA parses workflow and action YAML directly in Rust. The same parser is available as
 `cargo run --locked -p internal-tools -- yaml-to-json FILE`; omit `FILE` or use `-` to read stdin.
 It emits JSON on stdout and rejects duplicate keys, non-string mapping keys, non-finite numbers,
 and multiple YAML documents.
