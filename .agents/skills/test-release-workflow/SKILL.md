@@ -41,8 +41,12 @@ gh api graphql -F owner="${fork%/*}" -F name="${fork#*/}" -F number="$number" -f
 
 Confirm all of the following:
 
-- The **only** push URL is for the intended fork. GitHub returns that exact repository, `fork: true`
-  and `GitoxideLabs/gitoxide` as the source (also check the parent for a direct fork).
+- The **only** push URL points to the authorized fork. In the `gh api` output, `full_name` matches
+  that fork's `OWNER/REPO` and `fork` is `true`.
+- GitHub's [`source` field](https://docs.github.com/en/rest/repos/repos#get-a-repository) identifies
+  the root of the fork network. The query above must show `GitoxideLabs/gitoxide` for `source`.
+  The `parent` field identifies the repository from which this fork was created. For a direct fork
+  of Gitoxide, `parent` must also be `GitoxideLabs/gitoxide`.
 - `DRY_RUN_RELEASE` is `true`, `yes` or `1`. A test tag alone does not prevent publication.
 - Discussions are enabled in the fork. The dedicated test discussion exists and its URL exactly
   matches `RELEASE_ANNOUNCEMENTS_URL`. Its title starts with the word `test`, case insensitive,
