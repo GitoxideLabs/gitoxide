@@ -246,7 +246,7 @@ mod tests {
                 let err = opened.expect_err("reduced trust requires safe.directory approval");
                 assert!(
                     err.to_string()
-                        .contains(worktree.canonicalize()?.to_string_lossy().as_ref()),
+                        .contains(gix_path::realpath(&worktree)?.to_string_lossy().as_ref()),
                     "safe.directory checks must use the retained checkout, not the Git directory: {err}"
                 );
             }

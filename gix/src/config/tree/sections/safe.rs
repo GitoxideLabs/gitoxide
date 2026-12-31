@@ -17,6 +17,7 @@ impl Safe {
             .with_default(b"all")
             .with_deviation("explicit reduces trust unless bail_if_untrusted is set");
     /// The `safe.directory` key
+    /// Appending `/*` to an absolute directory approves repositories strictly below it.
     pub const DIRECTORY: keys::Any = keys::Any::new("directory", &config::Tree::SAFE);
 }
 

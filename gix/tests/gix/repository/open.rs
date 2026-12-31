@@ -1202,6 +1202,26 @@ fn safe_directory_accepts_command_scope() -> TestResult {
     Ok(())
 }
 
+#[cfg(unix)] // Windows normalizes `..` before looking up the parent.
+#[test]
+fn safe_directory_ignores_an_entry_with_a_missing_parent() -> TestResult {
+    use gix::sec::Trust;
+
+    let fixture = gix_testtools::scripted_fixture_read_only("make_repository_trust.sh")?;
+    let git_dir = fixture.join("bare.git");
+    let missing = fixture.join("absent/../bare.git");
+    let repo = crate::restricted()
+        .with_trust(Trust::Reduced)
+        .cli_overrides([format!("safe.directory={}", missing.display())])
+        .open(&git_dir)?;
+    assert_eq!(
+        repo.git_dir_trust(),
+        Trust::Reduced,
+        "a missing parent cannot be erased to grant trust"
+    );
+    Ok(())
+}
+
 #[test]
 fn safe_directory_wildcard_approves_only_descendants() -> TestResult {
     use gix::sec::Trust;
@@ -1253,7 +1273,7 @@ fn safe_directory_matches_the_discovered_checkout_or_bare_git_directory() -> Tes
         assert!(err.is_permission_denied(), "{name}: an unapproved checkout is unsafe");
         assert!(
             err.to_string()
-                .contains(&format!("\"{}\"", path.canonicalize()?.display())),
+                .contains(&format!("\"{}\"", gix::path::realpath(&path)?.display())),
             "{name}: the error identifies the discovered checkout"
         );
     }

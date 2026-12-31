@@ -686,7 +686,7 @@ fn implicit_bare_disallowed(config: &gix_config::File, git_dir: &Path) -> Result
     }
     // Git exempts .git itself and private directories under .git/{modules,worktrees}.
     // Like Git's getcwd(), use the stored case on case-insensitive filesystems.
-    let path = git_dir.canonicalize().or_error()?;
+    let path = gix_path::canonicalize(git_dir).or_error()?;
     Ok(!path.ends_with(gix_discover::DOT_GIT_DIR)
         && !path
             .ancestors()
@@ -866,12 +866,12 @@ fn check_safe_directories(
     safe_dirs: &[BString],
 ) -> Result<()> {
     let mut is_safe = false;
-    let realpath_or_original = |path: &std::path::Path| {
-        std::fs::canonicalize(path)
-            .or_else(|_| gix_path::realpath(path))
-            .unwrap_or_else(|_| path.to_owned())
-    };
-    let path_to_test = realpath_or_original(&current_dir.join(path_to_test));
+    let path_to_test = gix_path::realpath::Options::strict()
+        .resolve_relative(path_to_test, current_dir)
+        .or_raise(|| {
+            message!("Could not resolve '{}' for safe.directory", path_to_test.display()).permission_denied()
+        })?;
+    let path_to_test = gix_path::strip_verbatim_prefix_on_windows(&path_to_test);
     for safe_dir in safe_dirs {
         let safe_dir = safe_dir.as_bstr();
         if safe_dir == "*" {
@@ -883,7 +883,7 @@ fn check_safe_directories(
             continue;
         }
         if !is_safe {
-            let safe_dir =
+            let mut safe_dir =
                 match gix_config::Path::from(safe_dir).interpolate(interpolate_context(git_install_dir, home)) {
                     Ok(path) => path,
                     Err(_) => gix_path::from_bstr(safe_dir)?.into_owned(),
@@ -895,15 +895,23 @@ fn check_safe_directories(
                 );
                 continue;
             }
-            if safe_dir.ends_with("*") {
-                let safe_dir = safe_dir.parent().expect("* is last component");
+            // The wildcard is a pattern component and Windows rejects it in filesystem paths.
+            let wildcard = safe_dir.ends_with("*");
+            if wildcard {
+                safe_dir.pop();
+            }
+            let Ok(safe_dir) = gix_path::realpath::Options::strict().resolve(safe_dir) else {
+                continue;
+            };
+            let safe_dir = gix_path::strip_verbatim_prefix_on_windows(&safe_dir);
+            if wildcard {
                 if path_to_test
-                    .strip_prefix(realpath_or_original(safe_dir))
+                    .strip_prefix(safe_dir)
                     .is_ok_and(|relative| !relative.as_os_str().is_empty())
                 {
                     is_safe = true;
                 }
-            } else if realpath_or_original(&safe_dir) == path_to_test {
+            } else if safe_dir == path_to_test {
                 is_safe = true;
             }
         }
@@ -916,5 +924,17 @@ fn check_safe_directories(
             path_to_test.display()
         )
         .permission_denied_error())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn wildcard_requires_a_resolvable_candidate() -> gix_testtools::TestResult {
+        let cwd = gix_testtools::scripted_fixture_read_only("make_repository_trust.sh")?;
+        let err = super::check_safe_directories("absent/repo".as_ref(), None, &cwd, None, &["*".into()])
+            .expect_err("even a wildcard requires the repository parent to resolve");
+        assert!(err.is_permission_denied(), "unresolved candidates are unsafe: {err:?}");
+        Ok(())
     }
 }
