@@ -636,6 +636,42 @@ fn root_may_be_a_symlink_if_it_is_the_worktree() -> TestResult {
 }
 
 #[test]
+fn prepared_deletion_roots_protect_the_same_paths_as_a_standalone_walk() -> TestResult {
+    let root = fixture_in("many-symlinks", "worktree-root-is-symlink");
+
+    let opts = walk::Options {
+        for_deletion: Some(ForDeletionMode::default()),
+        ..options()
+    };
+    let run = |prepared: bool| {
+        try_collect_filtered_opts_collect(
+            &root,
+            None,
+            |keep, ctx| {
+                if prepared {
+                    walk::DeletionRoots::new(&root, ctx.git_dir_realpath)?.walk(ctx, opts, keep)
+                } else {
+                    walk(&root, ctx, opts, keep)
+                }
+            },
+            None::<&str>,
+            Options::git_dir("src"),
+        )
+    };
+    let result = run(true)?;
+    assert_eq!(
+        result,
+        run(false)?,
+        "preparation preserves the traversal root and selection"
+    );
+    let ((_, traversal_root), entries) = result;
+    assert_eq!(traversal_root, root, "the caller sees the original worktree spelling");
+    assert!(!entries.is_empty());
+    assert!(!entries.iter().any(|(entry, _)| entry.rela_path.starts_with(b"src/")));
+    Ok(())
+}
+
+#[test]
 #[cfg(unix)]
 fn deletion_uses_the_observed_type_of_a_cached_directory() -> TestResult {
     let root = fixture_in("many-symlinks", "cached-directory-symlink");

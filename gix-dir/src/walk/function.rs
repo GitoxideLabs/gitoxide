@@ -7,6 +7,7 @@ use std::{
 use bstr::{BStr, BString, ByteSlice};
 use gix_error::{ErrorExt, OptionExt, ResultExt, bail, cancelled, message};
 use gix_fs::symlink::Junctions;
+use gix_path::Canonical;
 
 use crate::{
     EntryRef, entry,
@@ -22,6 +23,7 @@ use crate::{
 ///     - If [`Options::precompose_unicode`] is enabled, all involved paths must be precomposed.
 ///     - Must be contained in `worktree_root`.
 /// * `ctx` - everything needed to classify the paths seen during the traversal.
+/// * `options` - controls traversal, classification and which entries to emit.
 /// * `delegate` - an implementation of [`Delegate`] to control details of the traversal and receive its results.
 ///
 /// Returns `(outcome, traversal_root)`, with the `traversal_root` actually being used for the traversal,
@@ -36,13 +38,16 @@ use crate::{
 /// These errors carry the native entry or directory as `path` metadata, including when a deletion walk
 /// returns the error directly without calling the delegate.
 ///
-/// Deletion walks resolve the worktree and the requested starting path for protection checks,
-/// then extend that resolved path using the on-disk names of discovered entries.
+/// Deletion walks require absolute paths for `worktree_root`, [`Context::git_dir_realpath`],
+/// [`Context::current_dir`] and any [`Context::explicit_traversal_root`]. A relative worktree is
+/// rejected before any filesystem access. Ordinary walks still accept a relative worktree.
+/// Deletion walks resolve the worktree and starting path for protection checks, then extend that
+/// resolved path using the on-disk names of discovered entries.
 ///
 /// Traversal-root normalization failures attach the requested root as `path` metadata. A failed symlink
 /// check, rejected symlink, or encoding failure attaches the native path through the offending component,
 /// which can be shorter than the requested root. Canonicalization failures during a deletion walk attach
-/// the native path passed to [`Path::canonicalize()`].
+/// the native path being resolved.
 ///
 /// ### Performance Notes
 ///
@@ -64,6 +69,93 @@ pub fn walk(
     options: Options<'_>,
     delegate: &mut dyn Delegate,
 ) -> Result<(Outcome, PathBuf)> {
+    let roots = options
+        .for_deletion
+        .map(|_| DeletionRoots::new(worktree_root, ctx.git_dir_realpath))
+        .transpose()?;
+    walk_inner(worktree_root, ctx, options, delegate, roots.as_ref())
+}
+
+/// Canonical worktree and Git directory paths for one deletion walk.
+///
+/// Deletion walks must recognize protected directories even when reached through a different path
+/// spelling. Callers preparing additional protected paths can reuse these roots in [`Self::walk()`]
+/// so both steps compare paths against the same roots without canonicalizing them twice.
+/// Ordinary walks don't need these protection checks and skip the extra filesystem lookups.
+pub struct DeletionRoots<'a> {
+    worktree_root: &'a Path,
+    git_dir_realpath: &'a Path,
+    worktree: Canonical,
+    git_dir: Option<Canonical>,
+}
+
+impl<'a> DeletionRoots<'a> {
+    /// Resolve the absolute `worktree_root` and `git_dir_realpath` for deletion protection.
+    /// A relative worktree is rejected before any filesystem access. The Git directory may be missing.
+    pub fn new(worktree_root: &'a Path, git_dir_realpath: &'a Path) -> Result<Self> {
+        Ok(Self {
+            worktree_root,
+            git_dir_realpath,
+            worktree: gix_path::canonicalize(worktree_root)
+                .or_raise(|| message("Could not resolve the worktree").with("path", worktree_root))?,
+            git_dir: optional_canonical(git_dir_realpath, "Could not resolve the Git directory")?,
+        })
+    }
+
+    /// The physical worktree used for traversal and removal.
+    pub fn worktree(&self) -> &Canonical {
+        &self.worktree
+    }
+
+    /// The physical Git directory, if it exists.
+    pub fn git_dir(&self) -> Option<&Canonical> {
+        self.git_dir.as_ref()
+    }
+
+    /// The Git-style path for [`Context::git_dir_realpath`], distinct from the physical spelling.
+    pub fn git_dir_realpath(&self) -> &Path {
+        self.git_dir_realpath
+    }
+
+    /// Like [`crate::walk()`] with `ctx`, deletion `options` and `delegate`, reusing this scan's roots.
+    /// The Git directory must match the one used for preparation. Keep both roots stable during the scan.
+    pub fn walk(
+        &self,
+        ctx: Context<'_>,
+        options: Options<'_>,
+        delegate: &mut dyn Delegate,
+    ) -> Result<(Outcome, PathBuf)> {
+        if options.for_deletion.is_none() || ctx.git_dir_realpath != self.git_dir_realpath {
+            bail!(validation("Expected a deletion walk with the prepared Git directory"));
+        }
+        walk_inner(self.worktree_root, ctx, options, delegate, Some(self))
+    }
+}
+
+fn optional_canonical(path: &Path, context: &'static str) -> Result<Option<Canonical>> {
+    match gix_path::canonicalize(path) {
+        Ok(path) => Ok(Some(path)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.and_raise(message(context).with("path", path))),
+    }
+}
+
+fn walk_inner(
+    worktree_root: &Path,
+    ctx: Context<'_>,
+    options: Options<'_>,
+    delegate: &mut dyn Delegate,
+    roots: Option<&DeletionRoots<'_>>,
+) -> Result<(Outcome, PathBuf)> {
+    let cwd;
+    let protected_current_dir = match roots {
+        Some(roots) if ctx.current_dir == worktree_root => Some(roots.worktree()),
+        Some(roots) => {
+            cwd = optional_canonical(ctx.current_dir, "Could not resolve the current directory")?;
+            cwd.as_ref().filter(|cwd| cwd.starts_with(roots.worktree()))
+        }
+        None => None,
+    };
     let root = match ctx.explicit_traversal_root {
         Some(root) => root.to_owned(),
         None => match ctx.pathspec.longest_common_directory()?.and_then(|candidate| {
@@ -87,41 +179,11 @@ pub fn walk(
         return Ok((Outcome::default(), worktree_root.to_owned()));
     };
     let _span = gix_trace::coarse!("walk", root = ?root, worktree_root = ?worktree_root, options = ?options);
-    let resolved_worktree_root = options
-        .for_deletion
-        .map(|_| {
-            worktree_root
-                .canonicalize()
-                .or_raise(|| message("Could not resolve the worktree").with("path", worktree_root))
-        })
-        .transpose()?;
-    let (protected_git_dir, protected_current_dir) = if let Some(worktree) = resolved_worktree_root.as_deref() {
-        let git_dir = match ctx.git_dir_realpath.canonicalize() {
-            Ok(git_dir) => git_dir.starts_with(worktree).then_some(git_dir),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            Err(err) => {
-                return Err(
-                    err.and_raise(message("Could not resolve the Git directory").with("path", ctx.git_dir_realpath))
-                );
-            }
-        };
-        let cwd = match ctx.current_dir.canonicalize() {
-            Ok(cwd) => cwd.starts_with(worktree).then_some(cwd),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            Err(err) => {
-                return Err(
-                    err.and_raise(message("Could not resolve the current directory").with("path", ctx.current_dir))
-                );
-            }
-        };
-        (git_dir, cwd)
-    } else {
-        (None, None)
-    };
+
     let mut ctx = classify::Context {
         walk: ctx,
-        resolved_worktree_root,
-        protected_git_dir,
+        resolved_worktree_root: roots.map(DeletionRoots::worktree),
+        protected_git_dir: roots.and_then(|roots| roots.git_dir().filter(|dir| dir.starts_with(roots.worktree()))),
         protected_current_dir,
     };
     let mut out = Outcome::default();
@@ -222,7 +284,8 @@ fn validate_traversal_root<'root>(
     let mut current = worktree_root.to_owned();
     let worktree_relative = root
         .strip_prefix(worktree_root)
-        .expect("BUG: root was created from worktree_root + prefix");
+        .ok()
+        .ok_or_raise(|| validation("Traversal root must be within the worktree").with("path", root))?;
     let worktree_relative = gix_path::normalize(worktree_relative.into(), Path::new(""))
         .ok_or_raise(|| validation("Traversal root could not be normalized within the worktree").with("path", root))?;
 
