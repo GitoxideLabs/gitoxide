@@ -165,8 +165,8 @@ fn github_hash_algorithm(repository: &str) -> Result<String> {
 
 fn check_pin_lengths(root: &Path, mut lookup: impl FnMut(&str) -> Result<String>) -> Result<()> {
     let mut by_repo = BTreeMap::<_, Vec<_>>::new();
-    for pin in workflows(root)?.into_iter().chain(local_actions(root)?) {
-        by_repo.entry(pin.repository).or_default().push(pin.reference);
+    for (path, pin) in workflows(root)?.into_iter().chain(local_actions(root)?) {
+        by_repo.entry(pin.repository).or_default().push((path, pin.reference));
     }
     for (repo, references) in by_repo {
         let algorithm = lookup(&repo).or_raise(|| message!("Get GitHub hash algorithm for {repo}"))?;
@@ -175,15 +175,19 @@ fn check_pin_lengths(root: &Path, mut lookup: impl FnMut(&str) -> Result<String>
             "sha256" => 64,
             _ => bail!("Unknown GitHub hash algorithm {algorithm:?} for {repo}"),
         };
-        if let Some(reference) = references.iter().find(|oid| oid.len() != digits) {
-            bail!("{repo} uses {algorithm} and requires a {digits}-digit commit OID, got {reference:?}");
+        if let Some((path, reference)) = references.iter().find(|(_, oid)| oid.len() != digits) {
+            bail!(
+                "{}: {repo} uses {algorithm} and requires a {digits}-digit commit OID, got {reference:?}",
+                path.display()
+            );
         }
     }
     Ok(())
 }
 
-/// Check workflows in the repository at `root` and return their external action and reusable workflow pins.
-fn workflows(root: &Path) -> Result<Vec<ActionPin>> {
+/// Check workflows in the repository at `root` and return each external action and reusable workflow pin
+/// with its workflow path relative to `root`.
+fn workflows(root: &Path) -> Result<Vec<(PathBuf, ActionPin)>> {
     let mut pins = Vec::new();
     let mut paths = fs::read_dir(root.join(".github/workflows"))
         .or_raise(|| message("List GitHub workflows"))?
@@ -200,14 +204,15 @@ fn workflows(root: &Path) -> Result<Vec<ActionPin>> {
             internal_tools::yaml_to_json(&input).or_raise(|| message!("Parse workflow {}", path.display()))?;
         let workflow_pins =
             validate_workflow(path, &document).or_raise(|| message!("Check workflow {}", path.display()))?;
-        pins.extend(workflow_pins);
+        let path = path.strip_prefix(root).unwrap_or(path);
+        pins.extend(workflow_pins.into_iter().map(|pin| (path.to_owned(), pin)));
     }
     Ok(pins)
 }
 
-/// Check local action definitions in the repository at `root` and return their external action pins.
-/// Include nested actions and ones no workflow calls yet.
-fn local_actions(root: &Path) -> Result<Vec<ActionPin>> {
+/// Check local action definitions in the repository at `root` and return each external action pin
+/// with its manifest path relative to `root`. Include nested actions and ones no workflow calls yet.
+fn local_actions(root: &Path) -> Result<Vec<(PathBuf, ActionPin)>> {
     let mut pins = Vec::new();
     let files = output(git(root)?.args([
         "ls-files",
@@ -236,7 +241,7 @@ fn local_actions(root: &Path) -> Result<Vec<ActionPin>> {
         let input = fs::read(root.join(&path)).or_raise(|| message!("Read action {}", path.display()))?;
         let document = internal_tools::yaml_to_json(&input).or_raise(|| message!("Parse action {}", path.display()))?;
         let action_pins = validate_action(&document).or_raise(|| message!("Check action {}", path.display()))?;
-        pins.extend(action_pins);
+        pins.extend(action_pins.into_iter().map(|pin| (path.clone(), pin)));
     }
     Ok(pins)
 }
@@ -1343,20 +1348,22 @@ mod tests {
         // With both lengths for org/tools, checking only the first or last pin would miss one case.
         let mixed =
             gix_testtools::scripted_fixture_read_only_with_args("make_qa_actions.sh", ["pins", "mixed-lengths"])?;
-        for (fixture, repo, algorithm) in [
-            (&root, "other/workflows", "sha1"),
-            (&root, "org/tools", "sha256"),
-            (&mixed, "org/tools", "sha1"),
-            (&mixed, "org/tools", "sha256"),
+        let workflow = ".github/workflows/cifuzz.yml";
+        let action = "tools/build/action.yml";
+        for (fixture, repo, algorithm, path) in [
+            (&root, "other/workflows", "sha1", workflow),
+            (&root, "tools/nested", "sha1", action),
+            (&mixed, "org/tools", "sha1", action),
+            (&mixed, "org/tools", "sha256", workflow),
         ] {
             let mut reported = algorithms.clone();
             reported.insert(repo, algorithm);
             let error = check_pin_lengths(fixture, |name| Ok(reported[name].into()))
                 .expect_err("a syntactically valid pin can have the wrong length");
-            let diagnostic = error.to_string();
+            let diagnostic = error.to_string().replace('\\', "/");
             assert!(
-                diagnostic.contains(repo) && diagnostic.contains(algorithm),
-                "{diagnostic}"
+                diagnostic.starts_with(path) && diagnostic.contains(repo) && diagnostic.contains(algorithm),
+                "identify the mismatched pin in {path} for {repo} ({algorithm}): {diagnostic}"
             );
         }
         let error = check_pin_lengths(&root, |_| Ok("unknown".into())).expect_err("unknown algorithms must fail");

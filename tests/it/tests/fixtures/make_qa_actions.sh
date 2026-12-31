@@ -3,7 +3,7 @@ set -eu -o pipefail
 
 if [[ ${1:-} == pins ]]; then
     git init -q
-    mkdir -p .github/workflows
+    mkdir -p .github/workflows tools/build
     sha1=0123456789abcdef0123456789abcdef01234567
     sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
     # Vary the length of the org/tools pin here while keeping the parallel step at 40 digits.
@@ -23,7 +23,7 @@ jobs:
   shared:
     uses: Other/Workflows/.github/workflows/check.yml@$sha256
 EOF
-    cat >action.yml <<EOF
+    cat >tools/build/action.yml <<EOF
 runs:
   using: composite
   steps:
