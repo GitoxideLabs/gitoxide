@@ -24,7 +24,7 @@ fi
 git init -q valid
 mkdir -p valid/tools/build valid/ignored
 echo 'runs: {using: composite, steps: [{uses: ./tools/build}]}' >valid/action.yml
-echo 'runs: {using: composite, steps: [{uses: Actions/Checkout@v4, with: {persist-credentials: false}}]}' >valid/tools/build/action.yaml
+echo 'runs: {using: composite, steps: [{uses: Actions/Checkout@0123456789abcdef0123456789abcdef01234567, with: {persist-credentials: false}}]}' >valid/tools/build/action.yaml
 echo 'ignored/' >valid/.gitignore
 echo 'invalid: [' >valid/ignored/action.yml
 echo 'invalid: [' >valid/other-action.yml
@@ -47,7 +47,7 @@ git init -q root
 # The workflow check should pass even though the action check fails.
 mkdir -p root/.github/workflows
 echo 'jobs: {build: {steps: [{uses: ./}]}}' >root/.github/workflows/build.yml
-echo 'runs: {using: composite, steps: [{uses: actions/checkout@v4}]}' >root/action.yml
+echo 'runs: {using: composite, steps: [{uses: actions/checkout@0123456789abcdef0123456789abcdef01234567}]}' >root/action.yml
 git init -q nested
 mkdir -p nested/tools/build
 cp valid/action.yml nested/action.yml

@@ -194,16 +194,18 @@ fn local_actions(root: &Path) -> Result<()> {
 }
 
 fn validate_action(document: &Value) -> Result<()> {
-    let runs = &document["runs"];
-    if runs["using"]
-        .as_str()
+    let Some(runs) = action_field(document, "runs")? else {
+        return Ok(());
+    };
+    if action_field(runs, "using")?
+        .and_then(Value::as_str)
         .is_some_and(|using| using.eq_ignore_ascii_case("composite"))
     {
-        let steps = runs["steps"]
-            .as_array()
+        let steps = action_field(runs, "steps")?
+            .and_then(Value::as_array)
             .ok_or_raise(|| message("Composite action needs a runs.steps list"))?;
         for step in steps {
-            validate_step("Composite action", step)?;
+            validate_step("Composite action", step, None)?;
         }
     }
     Ok(())
@@ -221,23 +223,35 @@ fn dependencies(job: &Value) -> Result<Vec<&str>> {
     }
 }
 
+// A differently cased key must not hide a reference from the checks.
+fn action_field<'a>(item: &'a Value, key: &str) -> Result<Option<&'a Value>> {
+    if let Some(fields) = item.as_object()
+        && let Some(other) = fields
+            .keys()
+            .find(|name| *name != key && name.eq_ignore_ascii_case(key))
+    {
+        bail!("Use {key} instead of {other}");
+    }
+    Ok(item.get(key))
+}
+
 fn workflow_jobs(document: &Value) -> Result<&Map<String, Value>> {
-    document["jobs"]
-        .as_object()
+    action_field(document, "jobs")?
+        .and_then(Value::as_object)
         .ok_or_raise(|| message("Workflow is missing jobs"))
 }
 
 fn validate_workflow(path: &Path, document: &Value) -> Result<()> {
     let jobs = workflow_jobs(document)?;
-    validate_jobs(jobs)?;
+    validate_jobs(path, jobs)?;
     if path.file_name() == Some(OsStr::new("ci.yml")) {
         validate_ci_yml_jobs(jobs)?;
     }
     Ok(())
 }
 
-/// Check `needs` references, `uses` paths and checkout credentials in `jobs`.
-fn validate_jobs(jobs: &Map<String, Value>) -> Result<()> {
+/// Check dependencies, pins, paths and checkout credentials in the `jobs` of workflow `path`.
+fn validate_jobs(path: &Path, jobs: &Map<String, Value>) -> Result<()> {
     for (name, job) in jobs {
         for dependency in dependencies(job)? {
             if !jobs.contains_key(dependency) {
@@ -246,11 +260,11 @@ fn validate_jobs(jobs: &Map<String, Value>) -> Result<()> {
         }
         let location = format!("Job {name}");
         if let Some(uses) = parse_uses(&location, job)? {
-            validate_uses(&location, &uses)?;
+            validate_uses(&location, &uses, None)?;
         }
-        if let Some(steps) = job["steps"].as_array() {
+        if let Some(steps) = action_field(job, "steps")?.and_then(Value::as_array) {
             for step in steps {
-                validate_step(&location, step)?;
+                validate_step(&location, step, Some(path))?;
             }
         }
     }
@@ -285,41 +299,55 @@ fn validate_ci_yml_jobs(jobs: &Map<String, Value>) -> Result<()> {
 }
 
 #[derive(PartialEq, Eq)]
-enum UsesKind {
+enum UsesKind<'a> {
+    /// A local action or reusable workflow referenced with `./` or `$/`.
     Local,
+    /// A container image referenced with `docker://`.
     Docker,
-    External,
+    /// An action or reusable workflow in `owner/repo[/path]@ref` form.
+    /// The field holds the text after the first `@`, before pin validation.
+    External(&'a str),
 }
 
 struct Uses<'a> {
     raw: &'a str,
     path: &'a str,
-    kind: UsesKind,
+    kind: UsesKind<'a>,
 }
 
 fn parse_uses<'a>(location: &str, item: &'a Value) -> Result<Option<Uses<'a>>> {
-    let Some(value) = item.get("uses") else {
+    let Some(value) = action_field(item, "uses")? else {
         return Ok(None);
     };
     let raw = value
         .as_str()
         .ok_or_raise(|| message!("{location} needs a string for uses"))?;
-    let (kind, path) = if let Some(path) = raw.strip_prefix("./").or_else(|| raw.strip_prefix("$/")) {
+    let (kind, path) = if let Some(path) = raw.strip_prefix("./") {
+        (UsesKind::Local, path)
+    } else if let Some(path) = raw.strip_prefix("$/") {
+        if path.contains('@') {
+            bail!("{location} must omit the ref in {raw:?}");
+        }
         (UsesKind::Local, path)
     } else if let Some(path) = raw.strip_prefix("docker://") {
         (UsesKind::Docker, path)
     } else {
-        let (path, _) = raw
+        let (path, reference) = raw
             .split_once('@')
             .filter(|(_, reference)| !reference.is_empty())
             .ok_or_raise(|| message!("{location} must specify a ref for {raw:?}"))?;
-        (UsesKind::External, path)
+        (UsesKind::External(reference), path)
     };
     Ok(Some(Uses { raw, path, kind }))
 }
 
-// GitHub resolves actions//checkout and actions/checKout (Kelvin sign) to actions/checkout.
-fn validate_uses(location: &str, uses: &Uses<'_>) -> Result<()> {
+/// Check the path and pin in `uses`, reporting errors at `location`.
+/// `step_workflow` supplies the workflow path for the CIFuzz exceptions. It is `None` for
+/// reusable workflow calls and steps in composite actions.
+///
+/// GitHub resolves `actions//checkout` and `actions/checKout` (Kelvin sign) to `actions/checkout`.
+/// Reject both here because the ASCII case comparison in [`validate_step`] would miss them.
+fn validate_uses(location: &str, uses: &Uses<'_>, step_workflow: Option<&Path>) -> Result<()> {
     fn allowed_name(name: &str) -> bool {
         name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
     }
@@ -335,9 +363,9 @@ fn validate_uses(location: &str, uses: &Uses<'_>) -> Result<()> {
     if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
         bail!("{location} must not use empty, '.' or '..' path components in {raw:?}");
     }
-    if uses.kind != UsesKind::External {
+    let UsesKind::External(reference) = uses.kind else {
         return Ok(());
-    }
+    };
     if !path.contains('/') {
         bail!("{location} must specify both an owner and a repository in {raw:?}");
     }
@@ -348,20 +376,35 @@ fn validate_uses(location: &str, uses: &Uses<'_>) -> Result<()> {
             "{location} must use only ASCII letters, digits, '-', '_' and '.' in the owner and repository in {raw:?}"
         );
     }
+    if step_workflow.and_then(Path::file_name) == Some(OsStr::new("cifuzz.yml"))
+        && matches!(
+            raw,
+            "google/oss-fuzz/infra/cifuzz/actions/build_fuzzers@master"
+                | "google/oss-fuzz/infra/cifuzz/actions/run_fuzzers@master"
+        )
+    {
+        return Ok(());
+    }
+    if !matches!(reference.len(), 40 | 64) || !reference.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("{location} must pin {raw:?} to a full commit OID");
+    }
     Ok(())
 }
 
-fn validate_step(location: &str, step: &Value) -> Result<()> {
-    if let Some(steps) = step["parallel"].as_array() {
+/// Check `step` and its parallel steps.
+/// Use `location` in diagnostics. `workflow` is the enclosing workflow's path,
+/// or `None` for steps in a composite action.
+fn validate_step(location: &str, step: &Value, workflow: Option<&Path>) -> Result<()> {
+    if let Some(steps) = action_field(step, "parallel")?.and_then(Value::as_array) {
         for step in steps {
-            validate_step(location, step)?;
+            validate_step(location, step, workflow)?;
         }
     }
     let Some(uses) = parse_uses(location, step)? else {
         return Ok(());
     };
-    validate_uses(location, &uses)?;
-    if uses.kind == UsesKind::External
+    validate_uses(location, &uses, workflow)?;
+    if matches!(uses.kind, UsesKind::External(_))
         && uses.path.eq_ignore_ascii_case("actions/checkout")
         && step["with"]["persist-credentials"] != false
     {
@@ -1176,7 +1219,7 @@ mod tests {
     fn composite_actions_share_workflow_step_checks() -> gix_error::TestResult {
         let mut action = json!({"runs": {"using": "Composite", "steps": [
             {"uses": "$/tools/setup"},
-            {"uses": "Actions/Checkout@v4", "with": {"persist-credentials": false}}
+            {"uses": "Actions/Checkout@0123456789abcdef0123456789abcdef01234567", "with": {"persist-credentials": false}}
         ]}});
         validate_action(&action)?;
         for value in [json!(true), json!("false"), Value::Null] {
@@ -1184,10 +1227,10 @@ mod tests {
             assert!(validate_action(&action).is_err(), "checkout requires the boolean false");
         }
         for uses in [
-            "actions//checkout@v4",
-            "actions/chec\u{212a}out@v4",
-            " actions/checkout@v4",
-            "\tactions/checkout@v4",
+            "actions//checkout@0123456789abcdef0123456789abcdef01234567",
+            "actions/chec\u{212a}out@0123456789abcdef0123456789abcdef01234567",
+            " actions/checkout@0123456789abcdef0123456789abcdef01234567",
+            "\tactions/checkout@0123456789abcdef0123456789abcdef01234567",
             "./tools//setup",
         ] {
             action["runs"]["steps"][1] = json!({"uses": uses, "with": {"persist-credentials": false}});
@@ -1212,15 +1255,101 @@ mod tests {
     }
 
     #[test]
+    fn external_uses_require_commit_pins() -> gix_error::TestResult {
+        let path = Path::new("build.yml");
+        for reference in [
+            "main",
+            "v1",
+            "v1@0123456789abcdef0123456789abcdef01234567",
+            "0123456",
+            "0123456789abcdef0123456789abcdef0123456g",
+        ] {
+            let uses = format!("owner/action@{reference}");
+            let action = json!({"runs": {"using": "composite", "steps": [{"uses": uses}]}});
+            assert!(validate_action(&action).is_err(), "reject {uses} inside a local action");
+            for job in [
+                json!({"steps": [{"uses": uses}]}),
+                json!({"steps": [{"parallel": [{"uses": uses}]}]}),
+                json!({"uses": format!("owner/repo/.github/workflows/build.yml@{reference}")}),
+            ] {
+                let workflow = json!({"jobs": {"build": job}});
+                let error = validate_workflow(path, &workflow).expect_err("external uses need a pin");
+                assert!(error.to_string().contains("commit OID"), "{job}: {error}");
+            }
+        }
+        for length in [39, 40, 41, 63, 64, 65] {
+            let uses = format!("SomeOrg/Tools/Build@{}", "A".repeat(length));
+            let workflow = json!({"jobs": {"build": {"steps": [{"uses": uses}]}}});
+            assert_eq!(
+                validate_workflow(path, &workflow).is_ok(),
+                matches!(length, 40 | 64),
+                "{uses}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pin_checks_reject_ambiguous_keys_and_same_commit_refs() -> gix_error::TestResult {
+        for job in [
+            json!({"Uses": "owner/repo/.github/workflows/test.yml@main"}),
+            json!({"steps": [{"USES": "actions/upload-artifact@v7"}]}),
+            json!({"Steps": [{"uses": "owner/action@main"}]}),
+            json!({"steps": [{"Parallel": [{"uses": "owner/action@main"}]}]}),
+            json!({"uses": "$/.github/workflows/test.yml@main"}),
+        ] {
+            let workflow = json!({"jobs": {"build": job}});
+            assert!(
+                validate_workflow(Path::new("build.yml"), &workflow).is_err(),
+                "reject {job}"
+            );
+        }
+        let action = json!({"Runs": {"using": "composite", "steps": [{"uses": "owner/action@main"}]}});
+        assert!(validate_action(&action).is_err(), "do not skip differently cased runs");
+        Ok(())
+    }
+
+    #[test]
+    fn only_cifuzz_steps_can_track_oss_fuzz_master() -> gix_error::TestResult {
+        let path = Path::new(".github/workflows/cifuzz.yml");
+        for uses in [
+            "google/oss-fuzz/infra/cifuzz/actions/build_fuzzers@master",
+            "google/oss-fuzz/infra/cifuzz/actions/run_fuzzers@master",
+        ] {
+            let workflow = json!({"jobs": {"build": {"steps": [{"uses": uses}]}}});
+            validate_workflow(path, &workflow)?;
+            assert!(
+                validate_workflow(Path::new("other.yml"), &workflow).is_err(),
+                "only cifuzz.yml may use {uses}"
+            );
+            let job = json!({"jobs": {"build": {"uses": uses}}});
+            assert!(validate_workflow(path, &job).is_err(), "no exemption for job calls");
+            let action = json!({"runs": {"using": "composite", "steps": [{"uses": uses}]}});
+            assert!(validate_action(&action).is_err(), "no exemption inside local actions");
+        }
+        for uses in [
+            "google/oss-fuzz/infra/cifuzz/actions/build_fuzzers@main",
+            "Google/oss-fuzz/infra/cifuzz/actions/run_fuzzers@master",
+            "google/oss-fuzz/infra/cifuzz/actions/other@master",
+            "actions/upload-artifact@v7",
+        ] {
+            let workflow = json!({"jobs": {"build": {"steps": [{"uses": uses}]}}});
+            assert!(validate_workflow(path, &workflow).is_err(), "reject {uses}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn workflow_uses_require_unambiguous_paths() -> gix_error::TestResult {
         let path = Path::new("build.yml");
         let workflow = json!({"jobs": {
             "build": {"steps": [
                 {"run": "echo build"},
-                {"uses": "Swatinem/rust-cache@v2"},
-                {"uses": "owner/repo/工具@release/v1"},
+                {"uses": "Swatinem/rust-cache@0123456789abcdef0123456789abcdef01234567"},
+                {"uses": "owner/repo/工具@0123456789abcdef0123456789abcdef01234567"},
                 {"uses": "./"},
                 {"uses": "./.github/actions/local"},
+                {"uses": "./node_modules/@org/action"},
                 {"uses": "$/"},
                 {"uses": "$/.github/actions/local"},
                 {"uses": "./actions/checkout"},
@@ -1230,7 +1359,7 @@ mod tests {
             ]},
             "local": {"uses": "./.github/workflows/local.yml"},
             "self": {"uses": "$/.github/workflows/local.yml"},
-            "shared": {"uses": "Owner/Repo/.github/workflows/build.yml@main"}
+            "shared": {"uses": "Owner/Repo/.github/workflows/build.yml@0123456789abcdef0123456789abcdef01234567"}
         }});
         validate_workflow(path, &workflow)?;
 
@@ -1253,17 +1382,18 @@ mod tests {
             );
         }
         for uses in [
-            "actions/chec\u{212a}out@v4", // Kelvin sign
-            "action\u{17f}/checkout@v4",  // long s
-            " actions/checkout@v4",
-            "\tactions/checkout@v4",
-            "actions//checkout@v4",
-            "actions/checkout/@v4",
-            r"actions\checkout@v4",
-            "/actions/checkout@v4",
-            "actions/checkout/.@v4",
-            "other/action/sub/..@v1",
-            "other/action//sub@v1",
+            // Cover both non-ASCII characters that map to ASCII under simple Unicode case folding.
+            "actions/chec\u{212a}out@0123456789abcdef0123456789abcdef01234567", // Kelvin sign
+            "action\u{17f}/checkout@0123456789abcdef0123456789abcdef01234567",  // long s
+            " actions/checkout@0123456789abcdef0123456789abcdef01234567",
+            "\tactions/checkout@0123456789abcdef0123456789abcdef01234567",
+            "actions//checkout@0123456789abcdef0123456789abcdef01234567",
+            "actions/checkout/@0123456789abcdef0123456789abcdef01234567",
+            r"actions\checkout@0123456789abcdef0123456789abcdef01234567",
+            "/actions/checkout@0123456789abcdef0123456789abcdef01234567",
+            "actions/checkout/.@0123456789abcdef0123456789abcdef01234567",
+            "other/action/sub/..@0123456789abcdef0123456789abcdef01234567",
+            "other/action//sub@0123456789abcdef0123456789abcdef01234567",
             "owner/action",
             "owner/action@",
             "./.github//actions/local",
@@ -1279,9 +1409,9 @@ mod tests {
             );
         }
         for uses in [
-            "Owner/Repø/.github/workflows/build.yml@main",
-            "Owner/Repo/.github//workflows/build.yml@main",
-            "Owner/Repo/.github/workflows/../build.yml@main",
+            "Owner/Repø/.github/workflows/build.yml@0123456789abcdef0123456789abcdef01234567",
+            "Owner/Repo/.github//workflows/build.yml@0123456789abcdef0123456789abcdef01234567",
+            "Owner/Repo/.github/workflows/../build.yml@0123456789abcdef0123456789abcdef01234567",
             "$/.github/workflows//build.yml",
         ] {
             let workflow = json!({"jobs": {"shared": {"uses": uses}}});
@@ -1296,10 +1426,16 @@ mod tests {
     #[test]
     fn workflow_checkout_requires_persist_credentials_false() -> gix_error::TestResult {
         let path = Path::new("build.yml");
-        for uses in ["actions/checkout@version", "Actions/Checkout@version"] {
+        for uses in [
+            "actions/checkout@0123456789abcdef0123456789abcdef01234567",
+            "Actions/Checkout@0123456789abcdef0123456789abcdef01234567",
+        ] {
             let mut workflow = json!({"jobs": {"build": {"steps": [{"uses": uses}]}}});
             assert!(
-                validate_workflow(path, &workflow).is_err(),
+                validate_workflow(path, &workflow)
+                    .expect_err("checkout credentials must not be persisted")
+                    .to_string()
+                    .contains("persist-credentials"),
                 "{uses} must explicitly disable credential persistence"
             );
             for value in [json!(true), json!("false")] {
@@ -1320,19 +1456,19 @@ mod tests {
         let path = Path::new("build.yml");
         let mut workflow = json!({"jobs": {"build": {"steps": [{"parallel": [
             {"run": "echo build"},
-            {"uses": "actions/checkout@version", "with": {"persist-credentials": false}}
+            {"uses": "actions/checkout@0123456789abcdef0123456789abcdef01234567", "with": {"persist-credentials": false}}
         ]}]}}});
         validate_workflow(path, &workflow)?;
 
         let step = &mut workflow["jobs"]["build"]["steps"][0]["parallel"][1];
-        step["uses"] = "actions//checkout@version".into();
+        step["uses"] = "actions//checkout@0123456789abcdef0123456789abcdef01234567".into();
         assert!(
             validate_workflow(path, &workflow).is_err(),
             "parallel steps must obey the same path rules"
         );
 
         let step = &mut workflow["jobs"]["build"]["steps"][0]["parallel"][1];
-        *step = json!({"uses": "actions/checkout@version"});
+        *step = json!({"uses": "actions/checkout@0123456789abcdef0123456789abcdef01234567"});
         assert!(
             validate_workflow(path, &workflow).is_err(),
             "checkouts in parallel steps must explicitly disable credential persistence"
@@ -1349,11 +1485,11 @@ mod tests {
 jobs:
   plan:
     steps:
-      - uses: actions/checkout@version
+      - uses: actions/checkout@0123456789abcdef0123456789abcdef01234567
         with:
           persist-credentials: false
-      - uses: actions/checkout-helper@version
-      - uses: other/checkout@version
+      - uses: actions/checkout-helper@0123456789abcdef0123456789abcdef01234567
+      - uses: other/checkout@0123456789abcdef0123456789abcdef01234567
   run:
     needs: plan
   downstream:
