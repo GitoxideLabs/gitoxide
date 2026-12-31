@@ -739,8 +739,9 @@ Actions variables:
 
 - `DRY_RUN_RELEASE` to `true` so the release remains a draft.
 - `RELEASE_ANNOUNCEMENTS_URL` to the URL of a dedicated discussion in the fork with a title
-  such as `Test release announcements`. Start the title with the word `Test`. Even draft releases
-  generate announcement comments.
+  such as `Test release announcements`. Start the title with the word `Test`. Prefer a locked
+  discussion to match the upstream announcement thread. Even draft releases generate
+  announcement comments.
 
 Tag the commit to test with `vX.Y.Z-alpha.N-DO-NOT-USE`, using the anticipated next gitoxide
 version and a fresh number. Verify that the only push destination is your fork, then push the tag.

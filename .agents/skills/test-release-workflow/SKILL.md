@@ -34,7 +34,7 @@ gh variable get RELEASE_ANNOUNCEMENTS_URL --repo "$fork"
 gh api graphql -F owner="${fork%/*}" -F name="${fork#*/}" -F number="$number" -f query='
   query($owner: String!, $name: String!, $number: Int!) {
     repository(owner: $owner, name: $name) {
-      discussion(number: $number) { url title closed locked }
+      discussion(number: $number) { url title locked }
     }
   }' --jq .data.repository.discussion
 ```
@@ -52,6 +52,11 @@ Confirm all of the following:
   matches `RELEASE_ANNOUNCEMENTS_URL`. Its title starts with the word `test`, case insensitive,
   optionally preceded by `[` or `(`. A bad URL can fail the run after publication. Even a draft run
   posts a comment saying the version has been released.
+
+Check `locked`. Prefer a locked discussion to match upstream. If it is unlocked, report before
+pushing that the test cannot verify whether the workflow can post to a locked discussion.
+Other release tests may proceed, but fully testing changes to announcement permissions or
+authentication requires a locked discussion. Do not change the lock state without permission.
 
 ## Push a single test tag
 
