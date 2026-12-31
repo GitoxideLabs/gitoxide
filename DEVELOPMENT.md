@@ -495,6 +495,19 @@ Housekeeping checks `uses` paths and requires `persist-credentials: false` on `a
 steps in workflows and local composite actions. It checks all local action manifests, including
 non-ignored untracked files, even if no workflow references them.
 
+Pin external actions and reusable workflows, including GitHub’s own, directly to full commit OIDs.
+The only exceptions are the two OSS-Fuzz actions tracking `master` in [cifuzz.yml](.github/workflows/cifuzz.yml).
+A `zizmor` suppression does not waive this check.
+The OID check does not apply to `docker://` images.
+
+Housekeeping checks OID syntax offline, accepting either length (40 hexadecimal digits for
+SHA-1 or 64 for SHA-256). CI also checks that the length matches the referenced repository’s
+hash algorithm. To run this additional check locally with an authenticated GitHub CLI:
+
+```bash
+cargo run --profile qa --locked -p internal-tools --no-default-features --bin qa -- exec check-pin-lengths
+```
+
 QA parses workflow and action YAML directly in Rust. The same parser is available as
 `cargo run --locked -p internal-tools -- yaml-to-json FILE`; omit `FILE` or use `-` to read stdin.
 It emits JSON on stdout and rejects duplicate keys, non-string mapping keys, non-finite numbers,
