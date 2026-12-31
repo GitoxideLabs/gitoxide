@@ -433,7 +433,7 @@ environment produce new cache keys that need a `main` run to populate.
 | --- | --- |
 | `self-test` | Lightweight planner/runner tests; CI runs these once in the planning gate |
 | `policy`, `advisories`, `audit` | Dependency licenses, bans and sources; advisory reporting; `audit` selects both |
-| `housekeeping` | Workflow credentials/gate policy, executable script modes, MSRV badge and modules documented in two places |
+| `housekeeping` | Workflow references, checkout credentials and CI gates, executable script modes, MSRV badge and modules documented in two places |
 | `lint`, `check` | Formatting and Clippy; `check` also compiles selected manifest configurations; exhaustive adds machete and workspace feature contracts |
 | `tests`, `default-tests` | Native nextest, isolated package tests, and supported Windows checks; `tests` also includes declared feature/hash variants |
 | `doctests`, `docs`, `docs-rs` | Cargo doctests, stable rustdoc, and nightly `docs.rs` / `document-features` doc builds (`docs` runs both doc checks) |
