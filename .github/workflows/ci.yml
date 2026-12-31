@@ -253,37 +253,150 @@ jobs:
     cache-mode: none
     steps:
       - name: Check out the gix version under test
+        id: gitoxide
+        continue-on-error: true
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: gitoxide
           persist-credentials: false
       - name: Check out the consumer's default branch
+        id: consumer
+        if: steps.gitoxide.outcome == 'success'
+        continue-on-error: true
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ matrix.repository }}
           path: consumer
           persist-credentials: false
       - name: Install GitButler dependencies
-        if: matrix.repository == 'gitbutlerapp/gitbutler'
+        id: gitbutler
+        if: steps.consumer.outcome == 'success' && matrix.repository == 'gitbutlerapp/gitbutler'
+        continue-on-error: true
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
       - name: Install GitButler GPUI dependencies
-        if: matrix.name == 'gitbutler-gpui'
+        id: gpui
+        if: ${{ matrix.name == 'gitbutler-gpui' && !contains(steps.*.outcome, 'failure') }}
+        continue-on-error: true
         run: sudo apt-get install -y --no-install-recommends libxcb1-dev libxkbcommon-x11-dev libfontconfig-dev
       - name: Install Zig for GitButler's terminal
-        if: matrix.name == 'gitbutler-gpui'
+        id: zig
+        if: steps.gpui.outcome == 'success'
+        continue-on-error: true
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.0
           use-cache: false
       - name: Install Rust
+        id: rust
+        if: ${{ !contains(steps.*.outcome, 'failure') }}
+        continue-on-error: true
         run: rustup update stable && rustup default stable
       - name: Check the consumer with this gix
+        id: check
+        if: steps.rust.outcome == 'success'
+        continue-on-error: true
         working-directory: gitoxide
         env:
           QA_DOWNSTREAM_NAME: ${{ matrix.name }}
         run: cargo run --profile qa --locked -p internal-tools --no-default-features --bin qa -- downstream "$QA_DOWNSTREAM_NAME" --checkout ../consumer
+      # The reporter reads job step conclusions, which hide tolerated failures.
+      - name: Consumer passed
+        if: steps.check.outcome == 'success'
+        run: exit 0
+
+  downstream-report:
+    name: Report consumer compatibility
+    needs: [plan, downstream]
+    # Fork and Dependabot PRs have read-only tokens.
+    if: >-
+      !cancelled() && needs.plan.outputs.downstream != '' && github.actor != 'dependabot[bot]' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read # Required to list consumer jobs and read their step conclusions.
+      checks: write # Required to create and update the compatibility check.
+      pull-requests: write # Required to create and update the consumer review thread.
+    steps:
+      - name: Publish consumer compatibility report
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          CI_PR_NUMBER: ${{ github.event.pull_request.number }}
+          CI_PR_URL: ${{ github.event.pull_request.html_url }}
+          CHECK_NAME: Consumer compatibility
+          CONSUMERS: ${{ needs.plan.outputs.downstream }}
+        run: |
+          # Partial reruns can leave some consumers in earlier attempts.
+          jobs=$(gh api --paginate --slurp \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" |
+            jq --argjson consumers "$CONSUMERS" '
+              [.[].jobs[]] | sort_by(.id) | INDEX(.name) as $jobs
+              | [$consumers.include[].name | "Consumer / \(.)" as $name | $jobs[$name] // {name: $name}]')
+
+          details_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          report=$(jq --arg name "$CHECK_NAME" --arg run "$GITHUB_RUN_ID" --arg url "$details_url" '
+            [.[] | select(.conclusion != "success" or
+              (any(.steps[]?; .name == "Consumer passed" and .conclusion == "success") | not))] as $failed
+            | {
+                name: $name,
+                external_id: $run,
+                details_url: $url,
+                status: "completed",
+                conclusion: (if $failed == [] then "success" else "neutral" end),
+                output: {
+                  title: (if $failed == [] then "All \(length) consumer checks passed"
+                          else "\($failed | length) of \(length) consumer checks did not pass" end),
+                  summary: (if $failed == [] then "All selected compatibility checks passed."
+                            else ($failed | map("- [\(.name)](\(.html_url // $url))") | join("\n")) end)
+                }
+              }' <<< "$jobs")
+
+          summary=$(jq -r '"### \(.name)\n\n\(.output.title)\n\n\(.output.summary)"' <<< "$report")
+          printf '%s\n' "$summary" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -n "$CI_PR_URL" ]]; then
+            pr_link="[Pull request #$CI_PR_NUMBER]($CI_PR_URL)"
+            printf '\n%s\n' "$pr_link" >> "$GITHUB_STEP_SUMMARY"
+            report=$(jq --arg link "$pr_link" '.output.summary += "\n\n" + $link' <<< "$report")
+          fi
+
+          check_id=$(gh api --method GET --paginate --slurp \
+            "repos/$GITHUB_REPOSITORY/commits/$CI_HEAD_SHA/check-runs" \
+            -f check_name="$CHECK_NAME" -f filter=all -F per_page=100 |
+            jq -r --arg run "$GITHUB_RUN_ID" '[.[].check_runs[] |
+              select(.app.slug == "github-actions" and .external_id == $run)] | max_by(.id).id // empty')
+          if [[ -n "$check_id" ]]; then
+            gh api --silent --method PATCH "repos/$GITHUB_REPOSITORY/check-runs/$check_id" --input - <<< "$report"
+          else
+            jq --arg sha "$CI_HEAD_SHA" '. + {head_sha: $sha}' <<< "$report" |
+              gh api --silent --method POST "repos/$GITHUB_REPOSITORY/check-runs" --input -
+          fi
+
+          if [[ -z "$CI_PR_NUMBER" ]]; then
+            exit 0
+          fi
+          pr_api="repos/$GITHUB_REPOSITORY/pulls/$CI_PR_NUMBER"
+          pr_head=$(gh api "$pr_api" --jq 'select(.state == "open") | .head.sha')
+          if [[ "$pr_head" != "$CI_HEAD_SHA" ]]; then
+            exit 0
+          fi
+
+          # Editing the original comment preserves its thread's resolution.
+          marker='<!-- gitoxide-consumer-compatibility -->'
+          comment_id=$(gh api --paginate --slurp "$pr_api/comments?per_page=100" |
+            jq -r --arg marker "$marker" '[.[][] | select(.user.login == "github-actions[bot]" and
+              .in_reply_to_id == null and (.body | startswith($marker)))] | first.id // empty')
+          body=$(printf '%s\n\n%s\n\n[Actions run](%s)' "$marker" "$summary" "$details_url")
+          if [[ -n "$comment_id" ]]; then
+            gh api --silent --method PATCH "repos/$GITHUB_REPOSITORY/pulls/comments/$comment_id" -f body="$body"
+          elif [[ $(jq -r .conclusion <<< "$report") == neutral ]]; then
+            comment=$(gh api "$pr_api/files" | jq --arg body "$body" --arg sha "$CI_HEAD_SHA" '
+              {path: (first.filename // error("pull request has no changed files")),
+                body: $body, commit_id: $sha, subject_type: "file"}')
+            gh api --silent --method POST "$pr_api/comments" --input - <<< "$comment"
+          fi
 
   tests-pass:
     name: Tests pass

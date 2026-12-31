@@ -196,12 +196,19 @@ fn validate_workflow(document: &Value, ci: bool) -> Result<()> {
     }
     if ci {
         if jobs.keys().map(String::as_str).collect::<BTreeSet<_>>()
-            != BTreeSet::from(["plan", "run", "downstream", "tests-pass"])
+            != BTreeSet::from(["plan", "run", "downstream", "downstream-report", "tests-pass"])
         {
             bail!("CI checks must use the planned QA and downstream jobs");
         }
         if dependencies(&jobs["downstream"])? != ["plan"] || jobs["downstream"]["continue-on-error"] != true {
             bail!("Downstream checks must be planned and nonblocking");
+        }
+        if dependencies(&jobs["downstream-report"])?
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            != BTreeSet::from(["plan", "downstream"])
+        {
+            bail!("The downstream report must wait for the planned checks");
         }
         if dependencies(&jobs["tests-pass"])?.into_iter().collect::<BTreeSet<_>>() != BTreeSet::from(["plan", "run"])
             || !jobs["tests-pass"]["if"]
@@ -982,6 +989,8 @@ jobs:
   downstream:
     needs: plan
     continue-on-error: true
+  downstream-report:
+    needs: [plan, downstream]
   tests-pass:
     needs: [plan, run]
     if: always()
@@ -1015,6 +1024,49 @@ jobs:
             validate_workflow(&workflow, false).is_err(),
             "all workflow dependency names must resolve"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn downstream_pass_marker_requires_a_successful_check() -> gix_error::TestResult {
+        let workflow = internal_tools::yaml_to_json(include_bytes!("../../../../.github/workflows/ci.yml"))?;
+        let (marker, checks) = workflow["jobs"]["downstream"]["steps"]
+            .as_array()
+            .and_then(|steps| steps.split_last())
+            .ok_or_raise(|| message("Consumer jobs must include a pass marker"))?;
+        assert!(
+            checks.iter().all(|step| step["continue-on-error"] == true),
+            "consumer setup and check failures must stay advisory"
+        );
+        assert_eq!(
+            checks.last().and_then(|step| step["id"].as_str()),
+            Some("check"),
+            "the pass marker follows the compatibility check"
+        );
+        assert_eq!(
+            marker["name"], "Consumer passed",
+            "the reporter identifies the pass marker by name"
+        );
+        assert_eq!(
+            marker["if"], "steps.check.outcome == 'success'",
+            "the marker uses the outcome before continue-on-error is applied"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn downstream_review_writes_are_scoped_to_the_reporter() -> gix_error::TestResult {
+        let workflow = internal_tools::yaml_to_json(include_bytes!("../../../../.github/workflows/ci.yml"))?;
+        assert_eq!(
+            workflow["jobs"]["downstream-report"]["permissions"]["pull-requests"], "write",
+            "the reporter needs to create and update review threads"
+        );
+        for permissions in [&workflow["permissions"], &workflow["jobs"]["downstream"]["permissions"]] {
+            assert_ne!(
+                permissions["pull-requests"], "write",
+                "consumer code must run without access to write PR comments"
+            );
+        }
         Ok(())
     }
 }
