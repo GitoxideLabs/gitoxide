@@ -9,7 +9,7 @@ type SymlinkVisitor<'a> = dyn FnMut(&Path) -> Result<()> + 'a;
 /// How to resolve paths with [`realpath()`][crate::realpath()].
 ///
 /// Start with [`Options::default()`] or [`Options::strict()`] and customize the options before
-/// calling [`Options::resolve()`].
+/// calling [`Options::resolve()`] or [`Options::resolve_relative()`].
 #[must_use]
 pub struct Options<'a> {
     max_symlinks: u8,
@@ -29,7 +29,7 @@ impl Default for Options<'_> {
     }
 }
 
-impl Options<'_> {
+impl<'a> Options<'a> {
     /// Require all but the final component to exist, like Git's `strbuf_realpath()`.
     pub fn strict() -> Self {
         Self::default().with_allow_missing_parents(false)
@@ -54,12 +54,13 @@ impl Options<'_> {
     /// Call `visit` before following each symlink, stopping if it returns an error.
     /// A visitor forces component-wise resolution on every platform and sees the original symlink
     /// spelling, before Unicode precomposition.
-    pub fn with_symlink_visitor(self, visit: &mut dyn FnMut(&Path) -> Result<()>) -> Options<'_> {
+    pub fn with_symlink_visitor<'b>(self, visit: &'b mut dyn FnMut(&Path) -> Result<()>) -> Options<'b>
+    where
+        'a: 'b,
+    {
         Options {
             visit_symlink: Some(visit),
-            max_symlinks: self.max_symlinks,
-            allow_missing_parents: self.allow_missing_parents,
-            precompose_unicode: self.precompose_unicode,
+            ..self
         }
     }
 
@@ -90,19 +91,16 @@ pub(crate) mod function {
 
     use super::Options;
 
-    /// Make `path` absolute and resolve symlinks.
-    /// Supply an absolute `cwd` for relative paths. It is used as-is, so supply a canonical directory.
-    /// Pass `None` for fully qualified paths. An input that needs a base fails without `cwd`;
-    /// the process working directory is not used as a fallback.
+    /// Resolve symlinks in a fully qualified `path`.
+    /// For relative paths, use [`Options::resolve_relative()`] instead.
+    /// The process working directory is not used as a fallback.
     ///
     /// By default, missing components are allowed, but other lookup errors are propagated.
     /// `.` and `..` are handled lexically without requiring the preceding component to be a
     /// directory. A `..` at the filesystem root leaves the root unchanged.
     ///
-    /// On Windows, a drive-relative path like `C:repo` requires `cwd` and uses it if its drive matches;
-    /// otherwise Windows supplies that drive's current directory. A drive-less rooted path
-    /// like `\repo` uses the root of `cwd`. Virtual drives like `1:` and `ä:` are recognized
-    /// too, treating invalid-name errors for them as missing components.
+    /// On Windows, virtual drives like `1:` and `ä:` are recognized, treating invalid-name
+    /// errors for them as missing components.
     ///
     /// Windows tries native whole-path resolution first. It can cancel parent components
     /// before following links, uses the operating system's link limit, and preserves the
@@ -110,13 +108,29 @@ pub(crate) mod function {
     ///
     /// Use [`Options::resolve()`] for strict resolution, a custom symlink limit, a visitor or
     /// Unicode precomposition.
-    pub fn realpath<'a>(path: impl AsRef<Path>, cwd: impl Into<Option<&'a Path>>) -> Result<PathBuf> {
-        Options::default().resolve(path, cwd)
+    pub fn realpath(path: impl AsRef<Path>) -> Result<PathBuf> {
+        Options::default().resolve(path)
     }
 
     impl Options<'_> {
-        /// Resolve `path` like [`realpath()`], using these options and the absolute `cwd` if needed.
-        pub fn resolve<'a>(self, path: impl AsRef<Path>, cwd: impl Into<Option<&'a Path>>) -> Result<PathBuf> {
+        /// Resolve a fully qualified `path` like [`realpath()`], with these options.
+        pub fn resolve(self, path: impl AsRef<Path>) -> Result<PathBuf> {
+            self.resolve_relative(path, None)
+        }
+
+        /// Resolve `path` like [`realpath()`], making it absolute against `cwd` if it is relative.
+        /// Supply a canonical, absolute `cwd` because it is used as-is. A relative `cwd` is rejected
+        /// even when `path` is absolute. Passing `None` requires a fully qualified `path`, just like
+        /// [`Self::resolve()`].
+        ///
+        /// On Windows, a drive-relative path like `C:repo` uses `cwd` if its drive matches;
+        /// otherwise Windows supplies that drive's current directory. A drive-less rooted path
+        /// like `\repo` uses the root of `cwd`.
+        pub fn resolve_relative<'cwd>(
+            self,
+            path: impl AsRef<Path>,
+            cwd: impl Into<Option<&'cwd Path>>,
+        ) -> Result<PathBuf> {
             let cwd = cwd.into();
             if cwd.is_some_and(Path::is_relative) {
                 bail!(validation("The current directory must be absolute"));

@@ -1163,7 +1163,9 @@ fn with_sorted_fixture<T>(
     );
 
     let cwd = gix_fs::current_dir(capabilities.precompose_unicode).expect("test working directory exists");
-    let git_dir_real = gix_path::realpath(&git_dir, cwd.as_path()).expect("the git directory resolves");
+    let git_dir_real = gix_path::realpath::Options::default()
+        .resolve_relative(&git_dir, cwd.as_path())
+        .expect("the git directory resolves");
     let context = Context {
         pathspec: search,
         resource_cache,

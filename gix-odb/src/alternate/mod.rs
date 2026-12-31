@@ -57,7 +57,7 @@ impl std::error::Error for Cycle {
 /// Read and parse failures include [metadata](gix_error::Error::metadata()) `path` (native path), the alternates file.
 /// Cycles retain their canonical directory chain in [`Cycle`].
 pub fn resolve(objects_directory: PathBuf, current_dir: &std::path::Path) -> Result<Vec<PathBuf>> {
-    let objects_directory = gix_path::realpath(objects_directory, current_dir)?;
+    let objects_directory = gix_path::realpath::Options::default().resolve_relative(objects_directory, current_dir)?;
     let mut dirs = vec![(None, objects_directory)];
     let mut seen = Vec::new();
     while let Some((parent_idx, dir)) = dirs.pop() {
@@ -85,7 +85,7 @@ pub fn resolve(objects_directory: PathBuf, current_dir: &std::path::Path) -> Res
                     .rev()
                 {
                     let base = if path.has_root() { current_dir } else { &dir };
-                    if let Ok(path) = gix_path::realpath::Options::strict().resolve(path, base)
+                    if let Ok(path) = gix_path::realpath::Options::strict().resolve_relative(path, base)
                         && path.is_dir()
                     {
                         dirs.push((Some(idx), path));

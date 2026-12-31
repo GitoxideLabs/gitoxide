@@ -44,23 +44,22 @@ impl Repository {
         if changes.is_empty() {
             return Ok(());
         }
-        let repo = self.with_absolute_paths()?;
-        let workdir = repo
+        let workdir = self
             .workdir()
             .ok_or_raise(|| unsupported("Discard requires a worktree"))?;
-        let index_path = repo.index_path();
+        let index_path = self.index_path();
         let mut lock = gix_lock::File::acquire(
             &index_path,
             gix_lock::acquire::Fail::Immediately,
             None,
-            repo.config.shared_repository_permissions,
+            self.config.shared_repository_permissions,
             Some(&gix_lock::acquire::resolve_symlink),
         )
         .or_raise(|| message("Could not acquire the index lock for discard"))?;
-        let (skip_hash, decode) = repo.index_options()?;
-        let mut index = gix_index::File::at_or_default(lock.resource_path(), repo.object_hash(), skip_hash, decode)?;
+        let (skip_hash, decode) = self.index_options()?;
+        let mut index = gix_index::File::at_or_default(lock.resource_path(), self.object_hash(), skip_hash, decode)?;
         if index.is_sparse() {
-            let fs = repo.config.fs_capabilities(None)?;
+            let fs = self.config.fs_capabilities(None)?;
             let paths = changes.iter().map(|&change| match change {
                 Change::RestoreFromIndex(path) | Change::RestoreFromHead(path) | Change::RemoveAddition(path) => path,
             });
@@ -73,9 +72,9 @@ impl Repository {
         let head_tree = changes
             .iter()
             .any(|change| matches!(change, Change::RestoreFromHead(_)))
-            .then(|| repo.head_tree_id_or_empty()?.object()?.try_into_tree())
+            .then(|| self.head_tree_id_or_empty()?.object()?.try_into_tree())
             .transpose()?;
-        let protect = repo.config.protect_options()?;
+        let protect = self.config.protect_options()?;
         let mut seen = BTreeSet::new();
         let mut edits = BTreeMap::new();
         let mut restore = Vec::new();
@@ -138,7 +137,7 @@ impl Repository {
             }
         }
 
-        let clean = repo.clean().literal_paths();
+        let clean = self.clean().literal_paths();
         let patterns = || untracked.iter().map(|&(raw, _, _)| raw);
         let cleanup = if untracked.is_empty() {
             None
@@ -176,12 +175,12 @@ impl Repository {
             }
             // Check reused stats against the old index timestamp before checkout records fresh stats.
             index.invalidate_racy_stat();
-            let objects = repo
+            let objects = self
                 .objects
                 .clone()
                 .into_arc()
                 .or_raise(|| message("Could not reopen the object database for discard"))?;
-            let mut options = repo.checkout_options(Source::WorktreeThenIdMapping)?;
+            let mut options = self.checkout_options(Source::WorktreeThenIdMapping)?;
             if let Some((_, outcome)) = &cleanup {
                 // Cleanup runs after checkout so restored ignore rules can protect untracked files.
                 // Exclude only the worktree attributes that cleanup plans to remove.
@@ -199,7 +198,7 @@ impl Repository {
                     },
                 )
                 .or_raise(|| message("Could not write the index after discard"))?;
-            if let Some(method) = repo.config.fsync.method_for(crate::config::fsync::Components::INDEX) {
+            if let Some(method) = self.config.fsync.method_for(crate::config::fsync::Components::INDEX) {
                 lock.with_mut(|file| gix_fs::sync(file, method))
                     .or_raise(|| message("Could not sync the index after discard"))?;
             }

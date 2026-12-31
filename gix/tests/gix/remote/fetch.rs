@@ -73,7 +73,6 @@ mod blocking_and_async_io {
             gix_testtools::scripted_fixture_read_only("make_remote_repos.sh")
                 .expect("remote fixture is available")
                 .join("base"),
-            None,
         )
         .expect("the base repository path resolves")
         .to_string_lossy()

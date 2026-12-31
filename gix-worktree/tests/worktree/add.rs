@@ -487,12 +487,12 @@ fn linking_paths_preserve_backslashes_in_unix_filenames() -> gix_testtools::Test
         let backlink = gix_discover::path::from_plain_file_relative_to_file(&prepared.git_dir().join("gitdir"))
             .expect("preparation writes the backlink file")?;
         assert_eq!(
-            gix_path::realpath(git_dir, None)?,
+            gix_path::realpath(git_dir)?,
             prepared.git_dir(),
             "relative_paths={relative_paths}: the forward link preserves backslashes in the common directory"
         );
         assert_eq!(
-            gix_path::realpath(backlink, None)?,
+            gix_path::realpath(backlink)?,
             dot_git,
             "relative_paths={relative_paths}: the backlink preserves backslashes in the destination"
         );
@@ -516,8 +516,8 @@ fn linking_paths_resolve_symlinked_parent_directories() -> gix_testtools::TestRe
         Context::new(&common_dir, tmp.path()),
         Default::default(),
     )?;
-    let actual_common_dir = gix_path::realpath(actual_parent.join("repo.git"), None)?;
-    let actual_work_dir = gix_path::realpath(actual_parent.join("worktree"), None)?;
+    let actual_common_dir = gix_path::realpath(actual_parent.join("repo.git"))?;
+    let actual_work_dir = gix_path::realpath(actual_parent.join("worktree"))?;
     assert_eq!(
         prepared.common_dir(),
         actual_common_dir,

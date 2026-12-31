@@ -354,7 +354,7 @@ pub fn try_collect_filtered_opts(
         );
         cwd.push(suffix);
     }
-    let git_dir_realpath = gix_path::realpath(&git_dir, cwd.as_path())?;
+    let git_dir_realpath = gix_path::realpath::Options::default().resolve_relative(&git_dir, cwd.as_path())?;
     let lookup = index.prepare_icase_backing(gix_index::accelerate::Mode::Lazy);
     cb(
         delegate,

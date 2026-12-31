@@ -82,7 +82,7 @@ impl Repository {
         should_interrupt: impl FnMut() -> bool,
         child_arguments: impl FnOnce(&server::Context) -> Result<Vec<std::ffi::OsString>>,
     ) -> Result<()> {
-        let reopen_git_dir = self.current_dir().join(self.git_dir());
+        let reopen_git_dir = self.git_dir().to_owned();
         let context = self.fsmonitor_server_context()?;
         let options = if matches!(command, crate::fsmonitor::daemon::Command::Path) {
             Default::default()
@@ -112,12 +112,10 @@ impl Repository {
         let worktree = self
             .workdir()
             .ok_or_raise(|| message("filesystem monitoring requires a worktree"))?;
-        let worktree = self
-            .current_dir()
-            .join(worktree)
+        let worktree = worktree
             .canonicalize()
             .or_raise(|| message("resolving the filesystem monitor worktree"))?;
-        let git_dir = self.current_dir().join(self.git_dir()).canonicalize().or_error()?;
+        let git_dir = self.git_dir().canonicalize().or_error()?;
         let endpoint = server::endpoint_for_canonical_paths(&git_dir, &worktree, || {
             if let Some(path) = self
                 .config_snapshot()
@@ -132,7 +130,7 @@ impl Repository {
         Ok(server::Context {
             worktree,
             git_dir,
-            common_dir: self.current_dir().join(self.common_dir()).canonicalize().or_error()?,
+            common_dir: self.common_dir().canonicalize().or_error()?,
             endpoint,
             precompose_unicode: capabilities.precompose_unicode,
             ignore_case: capabilities.ignore_case,

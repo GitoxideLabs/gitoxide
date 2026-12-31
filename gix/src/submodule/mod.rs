@@ -465,7 +465,7 @@ pub(crate) fn open(
         work_dir.as_deref(),
     )?
     else {
-        return Ok(ControlFlow::Break(cwd.join(git_dir)));
+        return Ok(ControlFlow::Break(git_dir));
     };
     match crate::ThreadSafeRepository::open_from_paths(git_dir, work_dir, options, None) {
         Ok(repo) => Ok(ControlFlow::Continue(Some(repo.into()))),

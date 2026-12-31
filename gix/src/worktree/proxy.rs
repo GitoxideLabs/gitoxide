@@ -13,7 +13,7 @@ impl<'repo> Proxy<'repo> {
     pub(crate) fn new(parent: &'repo Repository, git_dir: impl Into<PathBuf>) -> Self {
         Proxy {
             parent,
-            git_dir: parent.current_dir().join(git_dir.into()),
+            git_dir: git_dir.into(),
         }
     }
 
@@ -46,7 +46,6 @@ impl Proxy<'_> {
     }
 
     /// The absolute git directory for the work tree, typically contained within the parent git dir.
-    /// Relative repository paths are anchored to the parent repository's captured current directory.
     pub fn git_dir(&self) -> &Path {
         &self.git_dir
     }
@@ -113,16 +112,13 @@ impl Proxy<'_> {
     /// was removed or moved in the mean time or is unavailable for other reasons.
     /// The caller will encounter io errors if it's used like the work tree is guaranteed to be present, but can still access
     /// a lot of information if work tree access is avoided.
-    /// The returned repository has absolute paths.
     pub fn into_repo_with_possibly_inaccessible_worktree(self) -> Result<Repository> {
         let base = self.base().ok();
         self.open(base)
     }
 
-    /// Like `into_repo_with_possibly_inaccessible_worktree()` but will fail if the `base()` cannot be read or
-    /// if the worktree doesn't exist.
-    ///
-    /// The returned repository has absolute paths, as with [`Self::into_repo_with_possibly_inaccessible_worktree()`].
+    /// Like [`Self::into_repo_with_possibly_inaccessible_worktree()`], but fails if [`Self::base()`] cannot be read
+    /// or the worktree doesn't exist.
     pub fn into_repo(self) -> Result<Repository> {
         let base = self.base()?;
         if !base.is_dir() {
@@ -133,7 +129,7 @@ impl Proxy<'_> {
 
     fn open(self, base: Option<PathBuf>) -> Result<Repository> {
         let cwd = self.parent.current_dir();
-        let common_dir = cwd.join(self.parent.common_dir());
+        let common_dir = self.parent.common_dir().to_owned();
         // A proxy can check an accessible inferred checkout now. Opening checks the effective checkout again.
         let work_dir = base.as_deref().filter(|path| path.is_dir());
         let trust = gix_discover::repository::trust_with_common_dir(&self.git_dir, &common_dir, work_dir, cwd)?;

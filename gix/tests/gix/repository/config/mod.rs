@@ -178,8 +178,8 @@ fn config_path_for_repository_sources_matches_git() -> TestResult {
             )?;
             let path = repo.config_path(source)?;
             assert_eq!(
-                gix::path::realpath(&path, None)?,
-                gix::path::realpath(baseline.trim(), None)?,
+                gix::path::realpath(&path)?,
+                gix::path::realpath(baseline.trim())?,
                 "{name}: local configuration is shared, while worktree configuration belongs to each Git directory"
             );
             if source == Source::Worktree {
@@ -204,7 +204,10 @@ fn command_context_paths_use_the_captured_current_directory() -> TestResult {
     let _cwd = gix_testtools::set_current_dir(&fixture)?;
     let repo = gix::open_opts(".", gix::open::Options::isolated())?;
     let bare = gix::open_opts("bare.git", gix::open::Options::isolated())?;
-    assert!(repo.git_dir().is_relative(), "exercise a relative repository path");
+    assert!(
+        repo.git_dir_original().is_relative(),
+        "exercise a relative repository path"
+    );
     let _moved_cwd = gix_testtools::set_current_dir(elsewhere.path())?;
 
     for repo in [&repo, &bare] {

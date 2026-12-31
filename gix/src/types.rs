@@ -1,6 +1,10 @@
-use std::{cell::RefCell, path::PathBuf};
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+};
 
 use gix_hash::ObjectId;
+use gix_parallel::OwnShared;
 
 use crate::{head, remote};
 
@@ -182,13 +186,16 @@ pub struct Reference<'repo> {
 /// When built with `default-features = false`, this type is **not** `Send`.
 /// The minimal feature set to activate `Send` is `features = ["parallel"]`.
 pub struct Repository {
-    /// A ref store with shared ownership (or the equivalent of it).
+    /// The reference store. If replaced, its Git directory and any separate common directory
+    /// must remain absolute and point to the same directories selected when opening this repository.
     pub refs: crate::RefStore,
-    /// A way to access objects.
+    /// The object database. If replaced, its root must remain absolute and point to the same
+    /// object directory selected when opening this repository.
     pub objects: crate::OdbHandle,
 
     /// The worktree selected when the repository was opened, or `None` for a bare repository.
     pub(crate) work_tree: Option<PathBuf>,
+    pub(crate) original: OriginalPaths,
     /// The index selected when the repository was opened, including any `gitoxide.core.indexFile` override.
     pub(crate) index_path: PathBuf,
     /// The path to the resolved common directory if this is a linked worktree repository or it is otherwise set.
@@ -223,16 +230,19 @@ pub struct Repository {
 /// When built with `default-features = false`, this type is **not** `Send`.
 /// The minimal feature set to activate `Send` is `features = ["parallel"]`.
 pub struct ThreadSafeRepository {
-    /// A store for references to point at objects
+    /// The reference store. If replaced, its Git directory and any separate common directory
+    /// must remain absolute and point to the same directories selected when opening this repository.
     pub refs: crate::RefStore,
-    /// A store for objects that contain data
+    /// The object database. If replaced, its root must remain absolute and point to the same
+    /// object directory selected when opening this repository.
     pub objects: gix_parallel::OwnShared<gix_odb::Store>,
     /// The path to the worktree at which to find checked out files
-    pub work_tree: Option<PathBuf>,
+    pub(crate) work_tree: Option<PathBuf>,
+    pub(crate) original: OriginalPaths,
     /// The path to the index selected when the repository was opened.
     pub(crate) index_path: PathBuf,
     /// The path to the common directory if this is a linked worktree repository or it is otherwise set.
-    pub common_dir: Option<PathBuf>,
+    pub(crate) common_dir: Option<PathBuf>,
     pub(crate) config: crate::config::Cache,
     /// options obtained when instantiating this repository for use when following linked worktrees.
     pub(crate) linked_worktree_options: crate::open::Options,
@@ -332,4 +342,12 @@ pub struct AttributeStack<'repo> {
     /// The owning repository.
     pub(crate) repo: &'repo Repository,
     pub(crate) inner: gix_worktree::Stack,
+}
+
+/// Only relative spellings need separate storage. Never use these for filesystem access.
+#[derive(Clone, Default)]
+pub(crate) struct OriginalPaths {
+    pub git_dir: Option<OwnShared<Path>>,
+    pub common_dir: Option<OwnShared<Path>>,
+    pub work_tree: Option<OwnShared<Path>>,
 }

@@ -99,7 +99,7 @@ fn circular_alternates_are_detected_with_relative_paths() -> gix_testtools::Test
     )?;
 
     let err = alternate::resolve(from, &tmp).expect_err("the relative alternate points back to its ancestor");
-    let root = gix_path::realpath(&tmp, None)?;
+    let root = gix_path::realpath(&tmp)?;
     insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&err, &[(&root.to_string_lossy(), "<root>")]), "alternate cycles are malformed configuration", @"Alternates form a cycle -> <root>/a -> <root>/b");
     assert!(err.is_corrupted(), "alternate cycles are malformed configuration");
     assert!(
@@ -139,9 +139,9 @@ fn alternates_reachable_on_multiple_paths_are_not_a_cycle() -> gix_testtools::Te
     assert_eq!(
         alternates,
         [
-            gix_path::realpath(a, None)?,
-            gix_path::realpath(b, None)?,
-            gix_path::realpath(shared, None)?
+            gix_path::realpath(a)?,
+            gix_path::realpath(b)?,
+            gix_path::realpath(shared)?
         ],
         "each object directory is listed once, even though 'shared' is reachable via both 'a' and 'b'"
     );
@@ -167,8 +167,8 @@ fn nested_rooted_alternates_use_the_current_drive() -> gix_testtools::TestResult
         Ok(())
     })?;
     let primary = fixture.join("primary");
-    let nested = gix_path::realpath(fixture.join("nested"), None)?;
-    let target = gix_path::realpath(fixture.join("target"), None)?;
+    let nested = gix_path::realpath(fixture.join("nested"))?;
+    let target = gix_path::realpath(fixture.join("target"))?;
     // Use a different base drive without mapping one on the test host.
     let other_drive = Path::new(if nested.starts_with(r"X:\") { r"Y:\" } else { r"X:\" });
 
@@ -201,7 +201,7 @@ fn cycles_between_alternates_also_listed_by_the_root_are_detected() -> gix_testt
     )?;
 
     let err = alternate::resolve(from, tmp).expect_err("the alternate chain is cyclic");
-    let root = gix_path::realpath(tmp, None)?;
+    let root = gix_path::realpath(tmp)?;
     insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&err, &[(&root.to_string_lossy(), "<root>")]), "cycles reached from sibling roots retain the traversed directories", @"Alternates form a cycle -> <root>/a -> <root>/b");
     assert_eq!(
         err.downcast_any_ref::<alternate::Cycle>()
@@ -226,7 +226,7 @@ fn single_link_with_comment_before_path_and_ansi_c_escape() -> gix_testtools::Te
     assert_eq!(alternates.len(), 1);
     assert_eq!(
         alternates[0],
-        gix_path::realpath(to, None)?,
+        gix_path::realpath(to)?,
         "the alternate path is canonical"
     );
     Ok(())

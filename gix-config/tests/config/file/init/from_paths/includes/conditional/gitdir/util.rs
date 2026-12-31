@@ -69,7 +69,7 @@ impl Condition {
 impl GitEnv {
     pub fn repo_name(repo_name: impl AsRef<Path>) -> Result<Self> {
         let tempdir = gix_testtools::tempfile::tempdir()?;
-        let root_dir = gix_path::realpath(tempdir.path(), None)?;
+        let root_dir = gix_path::realpath(tempdir.path())?;
         let worktree_dir = root_dir.join(repo_name);
         std::fs::create_dir_all(&worktree_dir)?;
         let home_dir = root_dir.clone();

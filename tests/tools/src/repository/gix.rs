@@ -21,10 +21,10 @@ pub(super) fn snapshot(path: &Path) -> Result<State> {
         },
     )?;
     let (git_dir, discovered_work_dir) = discovered.into_repository_and_work_tree_directories();
-    let git_dir = gix_path::realpath(git_dir, cwd)?;
+    let git_dir = gix_path::realpath::Options::default().resolve_relative(git_dir, cwd)?;
     let common_dir = gix_discover::path::from_plain_file_relative_to_file(&git_dir.join("commondir"))
         .transpose()?
-        .map(|path| gix_path::realpath(path, git_dir.as_path()))
+        .map(|path| gix_path::realpath::Options::default().resolve_relative(path, git_dir.as_path()))
         .transpose()?
         .unwrap_or_else(|| git_dir.clone());
     let config_path = common_dir.join("config");

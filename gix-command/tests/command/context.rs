@@ -8,7 +8,7 @@ fn winfix(expected: impl Into<String>) -> String {
 #[test]
 fn git_dir_sets_env_only() -> gix_testtools::TestResult {
     let dir = gix_testtools::tempfile::TempDir::new()?;
-    let path = gix_path::realpath(dir.path(), None)?;
+    let path = gix_path::realpath(dir.path())?;
     let ctx = Context {
         git_dir: Some(path.clone()),
         ..Default::default()
@@ -26,7 +26,7 @@ fn git_dir_sets_env_only() -> gix_testtools::TestResult {
 #[test]
 fn worktree_dir_sets_env_only() -> gix_testtools::TestResult {
     let dir = gix_testtools::tempfile::TempDir::new()?;
-    let path = gix_path::realpath(dir.path(), None)?;
+    let path = gix_path::realpath(dir.path())?;
     let ctx = Context {
         worktree_dir: Some(path.clone()),
         ..Default::default()

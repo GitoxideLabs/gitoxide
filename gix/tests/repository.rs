@@ -288,7 +288,7 @@ fn relative_paths_use_the_cwd_captured_when_opening() -> gix_testtools::TestResu
 #[serial]
 fn paths_cannot_leave_the_repository() -> gix_testtools::TestResult {
     let fixture = gix_testtools::scripted_fixture_read_only("make_basic_repo.sh")?;
-    let root = gix::path::realpath(fixture, None)?;
+    let root = gix::path::realpath(fixture)?;
     let nested = root.join("some");
 
     let _cwd = gix_testtools::set_current_dir(&nested)?;
@@ -322,7 +322,7 @@ fn paths_cannot_leave_the_repository() -> gix_testtools::TestResult {
 #[serial]
 fn absolute_paths_outside_the_repository_are_rejected() -> gix_testtools::TestResult {
     let fixture = gix_testtools::scripted_fixture_read_only("make_basic_repo.sh")?;
-    let root = gix::path::realpath(fixture, None)?;
+    let root = gix::path::realpath(fixture)?;
     let repo = gix::discover_opts(&root, Default::default(), gix::open::Options::isolated())?;
     let outside = root.parent().expect("fixture has a parent").to_owned();
     let outside_as_bstr = gix::path::into_bstr(outside.clone())?;

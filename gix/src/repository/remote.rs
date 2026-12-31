@@ -184,7 +184,7 @@ impl crate::Repository {
     pub(super) fn self_remote_location(&self) -> Result<Location> {
         let mut url = gix_url::parse(".")?;
         // The Git directory is already a filesystem path, not URL syntax (e.g. a verbatim Windows path).
-        url.path = gix_path::into_bstr(self.current_dir().join(self.git_dir()))?.into_owned();
+        url.path = gix_path::into_bstr(self.git_dir())?.into_owned();
         Ok(Location::new(".".into(), url))
     }
 

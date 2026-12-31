@@ -218,7 +218,7 @@ impl Engine {
     }
 
     fn prepare_corpus_path(&self, corpus_path: PathBuf, cwd: &Path) -> Result<(PathBuf, db::Id)> {
-        let corpus_path = gix::path::realpath(corpus_path, cwd)?;
+        let corpus_path = gix::path::realpath::Options::default().resolve_relative(corpus_path, cwd)?;
         let corpus_id = self.corpus_id_or_insert(&corpus_path)?;
         Ok((corpus_path, corpus_id))
     }

@@ -1641,7 +1641,7 @@ mod tests {
                 path,
                 gix::path::realpath(
                     temp.path()
-                        .join(format!("repo.{}{suffix}", head_commit_id.to_hex_with_len(7)))
+                        .join(format!("repo.{}{suffix}", head_commit_id.to_hex_with_len(7))),
                 )?,
                 "each invocation creates a new worktree beside the main worktree"
             );

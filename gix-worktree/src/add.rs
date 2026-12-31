@@ -174,8 +174,12 @@ pub fn prepare(
     ensure_directory(&cwd.join(context.common_dir), "common Git directory")?;
     let work_dir = destination_dir.as_ref();
     let empty_destination_exists = validate_destination(&cwd.join(work_dir))?;
-    let common_dir = gix_path::realpath(context.common_dir, cwd).map_err(io::Error::other)?;
-    let work_dir = gix_path::realpath(work_dir, cwd).map_err(io::Error::other)?;
+    let common_dir = gix_path::realpath::Options::default()
+        .resolve_relative(context.common_dir, cwd)
+        .map_err(io::Error::other)?;
+    let work_dir = gix_path::realpath::Options::default()
+        .resolve_relative(work_dir, cwd)
+        .map_err(io::Error::other)?;
 
     let worktrees_dir = common_dir.join("worktrees");
     gix_fs::dir::create::all(&worktrees_dir, Default::default(), shared_repository_permissions)?;

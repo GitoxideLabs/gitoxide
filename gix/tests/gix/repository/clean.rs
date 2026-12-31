@@ -290,7 +290,7 @@ fn cleanup_pathspecs_use_a_shared_traversal_root() -> TestResult {
         return Ok(());
     }
     let fixture = gix_testtools::scripted_fixture_read_only_with_args("clean.sh", ["pathspec-prefix"])?;
-    let worktree = gix::path::realpath(&fixture, None)?;
+    let worktree = gix::path::realpath(&fixture)?;
     let worktree = gix::path::to_unix_separators_on_windows(gix::path::into_bstr(worktree)?);
     let absolute_exclusion = format!(":(exclude){}/build-*/keep.tmp", worktree.to_str()?);
     for (cwd, patterns, baseline) in [

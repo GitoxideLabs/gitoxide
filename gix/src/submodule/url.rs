@@ -20,7 +20,8 @@ impl Submodule<'_> {
         let repo = self.state.repo();
         let root = repo.workdir().unwrap_or_else(|| repo.git_dir());
         let root = repo
-            .realpath(root)
+            .realpath_options()
+            .resolve(root)
             .or_raise(|| message("Could not resolve the superproject's directory"))?;
         let configured_url = url.to_bstring();
         let modules = self.state.modules.config();

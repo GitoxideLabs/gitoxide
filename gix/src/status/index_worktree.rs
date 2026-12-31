@@ -128,7 +128,7 @@ impl Repository {
         let pathspec = self.index_worktree_status_pathspec(patterns, index, options.dirwalk_options.as_ref())?;
 
         let cwd = self.current_dir();
-        let git_dir_realpath = self.realpath(self.git_dir())?;
+        let git_dir_realpath = self.realpath_options().resolve(self.git_dir())?;
         let fs_caps = self.config.fs_capabilities(None)?;
         let fscache = config::tree::Core::FS_CACHE
             .enrich_error(self.config.resolved.boolean(config::tree::Core::FS_CACHE))

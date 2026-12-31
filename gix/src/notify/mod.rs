@@ -1200,7 +1200,7 @@ impl Layout {
             .config
             .fs_capabilities(None)
             .or_raise(|| message("could not read filesystem options"))?;
-        let absolute = |path: &Path| absolute_path(path, repo.current_dir(), filesystem.precompose_unicode);
+        let absolute = |path: &Path| repository_path(path, filesystem.precompose_unicode);
         let git_dir = absolute(repo.git_dir())?;
         let coverage = options.worktree_coverage.filter(|_| {
             options.checkout_filter.as_ref().is_none_or(|paths| {
@@ -1215,7 +1215,7 @@ impl Layout {
             absolute(&repo.index_path())?
         } else {
             // Unfiltered coverage must also work with an inaccessible or cyclic index path.
-            repo.current_dir().join(repo.index_path())
+            repo.index_path()
         };
         let mut layout = Self {
             registration: crate::worktree::id(repo.git_dir(), repo.common_dir.is_some()).map(ToOwned::to_owned),
@@ -1239,7 +1239,7 @@ impl Layout {
                 } else {
                     parent
                 };
-                let resolved = absolute(parent)?.join(name);
+                let resolved = absolute_path(parent, repo.current_dir(), filesystem.precompose_unicode)?.join(name);
                 if layout.contains(&resolved) {
                     // Directory watches need both the link itself and its target.
                     layout.dependencies.push(Dependency { path: resolved, kind });
@@ -1250,7 +1250,7 @@ impl Layout {
             }
             let resolved = match entry {
                 Some(entry) => entry,
-                None => absolute(&path)?,
+                None => absolute_path(&path, repo.current_dir(), filesystem.precompose_unicode)?,
             };
             if !layout.contains(&resolved) {
                 if !external {
@@ -1307,11 +1307,20 @@ impl Layout {
 /// Windows native-path resolution also propagates errors other than missing-path
 /// errors and fails if no ancestor can be canonicalized. Success does not guarantee existence or
 /// provide race-free filesystem containment.
-pub(crate) fn absolute_path(path: &Path, current_dir: &Path, precompose: bool) -> Result<PathBuf> {
+fn absolute_path(path: &Path, current_dir: &Path, precompose: bool) -> Result<PathBuf> {
+    resolve_path(path, Some(current_dir), precompose)
+}
+
+pub(crate) fn repository_path(path: &Path, precompose: bool) -> Result<PathBuf> {
+    resolve_path(path, None, precompose)
+}
+
+fn resolve_path(path: &Path, current_dir: Option<&Path>, precompose: bool) -> Result<PathBuf> {
     // Keep the filesystem spelling until canonicalization. `Repository::realpath()` may precompose too early.
     // realpath also preserves missing suffixes for dependencies that can appear later.
-    let path =
-        gix_path::realpath(path, current_dir).or_raise(|| message("could not resolve repository monitor path"))?;
+    let path = gix_path::realpath::Options::default()
+        .resolve_relative(path, current_dir)
+        .or_raise(|| message("could not resolve repository monitor path"))?;
     let mut ancestor = path.as_path();
     let physical = loop {
         match ancestor.canonicalize() {

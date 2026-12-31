@@ -108,7 +108,7 @@ impl Repository {
         )?;
         let mut pathspec = make_pathspec()?;
 
-        let git_dir_realpath = self.realpath(self.git_dir())?;
+        let git_dir_realpath = self.realpath_options().resolve(self.git_dir())?;
         let fs_caps = self.config.fs_capabilities(None)?;
         let accelerate_lookup = fs_caps
             .ignore_case
@@ -121,7 +121,6 @@ impl Repository {
             let checkouts = self
                 .checkout_paths_including_main()
                 .or_raise(|| message("Could not list checkouts to protect them from deletion"))?;
-            let workdir = self.current_dir().join(workdir);
             let real_workdir = workdir
                 .canonicalize()
                 .or_raise(|| gix_error::message!("Could not resolve the worktree at {workdir:?}"))?;
@@ -217,7 +216,7 @@ impl Repository {
             };
             gix_path::realpath::Options::default()
                 .with_symlink_visitor(&mut visit)
-                .resolve(path, self.current_dir())?;
+                .resolve(path)?;
         }
         Ok(paths)
     }

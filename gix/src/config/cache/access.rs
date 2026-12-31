@@ -335,10 +335,8 @@ impl Cache {
                         .filter(|repo| {
                             repo.git_dir_trust() != gix_sec::Trust::Full || repo.options.filter_config_section.is_some()
                         })
-                        .and_then(|repo| {
-                            let dir = repo.workdir()?;
-                            gix_fs::Capabilities::probe_symlink(&repo.current_dir().join(dir)).ok()
-                        })
+                        .and_then(crate::Repository::workdir)
+                        .and_then(|dir| gix_fs::Capabilities::probe_symlink(dir).ok())
                         .unwrap_or_else(|| gix_fs::Capabilities::default().symlink)
                 }),
         })
@@ -436,8 +434,8 @@ impl Cache {
             filters,
             attributes: self
                 .assemble_attribute_globals(
-                    &repo.current_dir().join(repo.common_dir()),
-                    &repo.pattern_file_base(),
+                    repo.common_dir(),
+                    repo.pattern_file_base(),
                     attributes_source,
                     self.attributes,
                 )?

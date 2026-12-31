@@ -16,7 +16,30 @@ pub struct Statistics {
     pub pop_directory: usize,
 }
 
+/// The directory being visited while loading per-directory attribute and ignore files.
+///
+/// Keep the filesystem path used to load and match patterns separate from the path reported as their source.
+#[derive(Clone, Copy)]
+pub(crate) struct PatternDirectory<'a> {
+    /// The filesystem stack positioned at the directory being visited.
+    pub stack: &'a gix_fs::Stack,
+    /// An optional replacement for the filesystem stack's root when reporting pattern sources.
+    source_root: Option<&'a std::path::Path>,
+}
+
+impl PatternDirectory<'_> {
+    pub fn set_source<T: gix_glob::search::Pattern>(&self, list: &mut gix_glob::search::pattern::List<T>) {
+        if let (Some(root), Some(source)) = (self.source_root, &mut list.source) {
+            let relative = source
+                .strip_prefix(self.stack.root())
+                .expect("file loaded below the stack root");
+            *source = root.join(relative);
+        }
+    }
+}
+
 pub(crate) struct StackDelegate<'a, 'find> {
+    pub pattern_source_root: Option<&'a std::path::Path>,
     pub state: &'a mut State,
     pub buf: &'a mut Vec<u8>,
     #[cfg_attr(not(feature = "attributes"), allow(dead_code))]
@@ -31,14 +54,17 @@ pub(crate) struct StackDelegate<'a, 'find> {
 impl gix_fs::stack::Delegate for StackDelegate<'_, '_> {
     fn push_directory(&mut self, stack: &gix_fs::Stack) -> std::io::Result<()> {
         self.statistics.delegate.push_directory += 1;
+        let directory = PatternDirectory {
+            stack,
+            source_root: self.pattern_source_root,
+        };
         let rela_dir_bstr = gix_path::into_bstr(stack.current_relative()).map_err(std::io::Error::other)?;
         let rela_dir = gix_path::to_unix_separators_on_windows(rela_dir_bstr);
         match &mut self.state {
             #[cfg(feature = "attributes")]
             State::CreateDirectoryAndAttributesStack { attributes, .. } | State::AttributesStack(attributes) => {
                 attributes.push_directory(
-                    stack.root(),
-                    stack.current(),
+                    directory,
                     &rela_dir,
                     self.buf,
                     self.id_mappings,
@@ -50,8 +76,7 @@ impl gix_fs::stack::Delegate for StackDelegate<'_, '_> {
             State::AttributesAndIgnoreStack { ignore, attributes } => {
                 // Unlike attributes, ignore state can be rolled back completely by popping it.
                 ignore.push_directory(
-                    stack.root(),
-                    stack.current(),
+                    directory,
                     &rela_dir,
                     self.buf,
                     self.id_mappings,
@@ -60,8 +85,7 @@ impl gix_fs::stack::Delegate for StackDelegate<'_, '_> {
                     &mut self.statistics.ignore,
                 )?;
                 if let Err(err) = attributes.push_directory(
-                    stack.root(),
-                    stack.current(),
+                    directory,
                     &rela_dir,
                     self.buf,
                     self.id_mappings,
@@ -73,8 +97,7 @@ impl gix_fs::stack::Delegate for StackDelegate<'_, '_> {
                 }
             }
             State::IgnoreStack(ignore) => ignore.push_directory(
-                stack.root(),
-                stack.current(),
+                directory,
                 &rela_dir,
                 self.buf,
                 self.id_mappings,

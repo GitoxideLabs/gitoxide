@@ -18,20 +18,20 @@ fn explicit_base_and_unicode_composition() -> gix_testtools::TestResult {
     let cwd = tmp.path();
     let decomposed = "missing-e\u{301}";
     assert_eq!(
-        realpath(decomposed, cwd)?,
+        Options::default().resolve_relative(decomposed, cwd)?,
         cwd.join(decomposed),
         "relative names use the supplied base and retain their spelling by default"
     );
     assert_eq!(
         Options::default()
             .with_precompose_unicode(true)
-            .resolve(decomposed, cwd)?,
+            .resolve_relative(decomposed, cwd)?,
         cwd.join("missing-é"),
         "precomposition also applies to the missing leaf"
     );
     for invalid in [Path::new(""), Path::new("relative")] {
-        assert_validation(realpath("leaf", invalid));
-        assert_validation(realpath(cwd, invalid));
+        assert_validation(Options::default().resolve_relative("leaf", invalid));
+        assert_validation(Options::default().resolve_relative(cwd, invalid));
     }
     Ok(())
 }
@@ -40,25 +40,31 @@ fn explicit_base_and_unicode_composition() -> gix_testtools::TestResult {
 fn a_base_is_only_needed_for_relative_input() -> gix_testtools::TestResult {
     let tmp = canonicalized_tempdir()?;
     let absolute = tmp.path().join("missing");
-    assert_eq!(realpath(&absolute, None)?, absolute, "absolute input needs no base");
+    assert_eq!(realpath(&absolute)?, absolute, "absolute input needs no base");
     assert_eq!(
-        limit(0).resolve(&absolute, None)?,
+        limit(0).resolve(&absolute)?,
         absolute,
         "the component walker needs no base for absolute input either"
     );
     assert_eq!(
-        realpath("missing", Some(tmp.path()))?,
+        Options::default().resolve_relative("missing", Some(tmp.path()))?,
         absolute,
         "an optional base anchors relative input"
     );
+    assert_validation(Options::default().resolve_relative("missing", None));
+    assert_eq!(
+        Options::default().resolve_relative(&absolute, None)?,
+        absolute,
+        "an absent optional base still accepts fully qualified input"
+    );
     for path in [".", "..", "missing", "missing/../other"] {
-        assert_validation(realpath(path, None));
-        assert_validation(limit(0).resolve(path, None));
+        assert_validation(realpath(path));
+        assert_validation(limit(0).resolve(path));
     }
     #[cfg(windows)]
     for path in [r"\missing", r"C:missing", r"C:", r"1:missing"] {
-        assert_validation(realpath(path, None));
-        assert_validation(limit(0).resolve(path, None));
+        assert_validation(realpath(path));
+        assert_validation(limit(0).resolve(path));
     }
     Ok(())
 }
@@ -76,7 +82,7 @@ fn precomposition_happens_after_following_symlinks() -> gix_testtools::TestResul
             visited.push(path.to_owned());
             Ok(())
         })
-        .resolve(cwd.join(link), None)?;
+        .resolve_relative(link, cwd)?;
     assert_eq!(visited, [cwd.join(link)], "the visitor sees the actual link spelling");
     assert_eq!(resolved, cwd.join("target-ä"), "the symlink target is precomposed");
     Ok(())
@@ -95,7 +101,7 @@ fn fuzzed_timeout() -> gix_testtools::TestResult {
     let cwd = std::env::current_dir()?;
     let start = std::time::Instant::now();
     assert!(
-        realpath(&path, cwd.as_path()).is_err(),
+        Options::default().resolve_relative(&path, cwd.as_path()).is_err(),
         "reject the fuzzed path even if a filesystem lookup fails before the work limit is reached"
     );
     assert!(
@@ -106,7 +112,7 @@ fn fuzzed_timeout() -> gix_testtools::TestResult {
     );
     let cwd = cwd.join(gix_testtools::fixture_path("fuzzed"));
     let detours = "missing/../".repeat(2049);
-    let err = assert_validation(limit(0).resolve(&detours, cwd.as_path()));
+    let err = assert_validation(limit(0).resolve_relative(&detours, cwd.as_path()));
     insta::assert_debug_snapshot!(err, "the work limit also applies when each individual lookup uses a short path", @"Cannot resolve symlinks in path with more than 2048 components (takes too long)");
     Ok(())
 }
@@ -116,34 +122,34 @@ fn assorted() -> gix_testtools::TestResult {
     let cwd = tempfile::tempdir()?;
     let cwd = cwd.path();
 
-    insta::assert_debug_snapshot!(assert_validation(limit(0).resolve("", cwd)), "assorted", @"Empty is not a valid path");
+    insta::assert_debug_snapshot!(assert_validation(limit(0).resolve_relative("", cwd)), "assorted", @"Empty is not a valid path");
 
     assert_eq!(
-        limit(0).resolve("b/.git", cwd)?,
+        limit(0).resolve_relative("b/.git", cwd)?,
         cwd.join("b").join(".git"),
         "relative paths are prefixed with current dir"
     );
 
     assert_eq!(
-        limit(0).resolve("b//.git", cwd)?,
+        limit(0).resolve_relative("b//.git", cwd)?,
         cwd.join("b").join(".git"),
         "empty path components are ignored"
     );
 
     assert_eq!(
-        limit(0).resolve("./tmp/.git", cwd)?,
+        limit(0).resolve_relative("./tmp/.git", cwd)?,
         cwd.join("tmp").join(".git"),
         "path starting with dot is relative and is prefixed with current dir"
     );
 
     assert_eq!(
-        limit(0).resolve("./tmp/a/./.git", cwd)?,
+        limit(0).resolve_relative("./tmp/a/./.git", cwd)?,
         cwd.join("tmp").join("a").join(".git"),
         "all ./ path components are ignored unless they the one at the beginning of the path"
     );
 
     assert_eq!(
-        limit(0).resolve("./b/../tmp/.git", cwd)?,
+        limit(0).resolve_relative("./b/../tmp/.git", cwd)?,
         cwd.join("tmp").join(".git"),
         "dot dot goes to parent path component"
     );
@@ -154,7 +160,7 @@ fn assorted() -> gix_testtools::TestResult {
         #[cfg(windows)]
         let absolute_path = Path::new(r"C:\c\d\.git");
         assert_eq!(
-            limit(0).resolve(absolute_path, None)?,
+            limit(0).resolve(absolute_path)?,
             absolute_path,
             "absolute path without symlinks has nothing to resolve and remains unchanged"
         );
@@ -166,12 +172,12 @@ fn assorted() -> gix_testtools::TestResult {
 #[test]
 fn missing_components() -> gix_testtools::TestResult {
     let strict = || Options::strict().with_max_symlinks(0);
-    let cwd = realpath(
+    let cwd = Options::default().resolve_relative(
         gix_testtools::fixture_path("fuzzed"),
         std::env::current_dir()?.as_path(),
     )?;
     assert_eq!(
-        strict().resolve("../fuzzed/missing", cwd.as_path())?,
+        strict().resolve_relative("../fuzzed/missing", cwd.as_path())?,
         cwd.join("missing"),
         "strict resolution permits a missing final component"
     );
@@ -182,7 +188,7 @@ fn missing_components() -> gix_testtools::TestResult {
         ("missing/.", "missing"),
     ] {
         let err = strict()
-            .resolve(path, cwd.as_path())
+            .resolve_relative(path, cwd.as_path())
             .expect_err("the missing component isn't final");
         assert_eq!(
             err.downcast_any_ref::<io::Error>().map(io::Error::kind),
@@ -190,7 +196,9 @@ fn missing_components() -> gix_testtools::TestResult {
             "strict resolution reports the missing component in {path}"
         );
         assert_eq!(
-            strict().with_allow_missing_parents(true).resolve(path, cwd.as_path())?,
+            strict()
+                .with_allow_missing_parents(true)
+                .resolve_relative(path, cwd.as_path())?,
             cwd.join(resolved),
             "allowing missing parents switches strict options back to forgiving resolution for {path}"
         );
@@ -200,7 +208,7 @@ fn missing_components() -> gix_testtools::TestResult {
 
 #[test]
 fn non_directory_components() -> gix_testtools::TestResult {
-    let cwd = realpath(
+    let cwd = Options::default().resolve_relative(
         gix_testtools::fixture_path("fuzzed"),
         std::env::current_dir()?.as_path(),
     )?;
@@ -210,13 +218,13 @@ fn non_directory_components() -> gix_testtools::TestResult {
             assert_eq!(
                 limit(0)
                     .with_allow_missing_parents(allow_missing_parents)
-                    .resolve(&path, cwd.as_path())?,
+                    .resolve_relative(&path, cwd.as_path())?,
                 cwd.join(resolved),
                 "like Git, handle `.` and `..` without requiring {file} to be a directory"
             );
         }
     }
-    let err = realpath(cwd.join(file).join("leaf"), None).expect_err("don't ignore non-missing lookup errors");
+    let err = realpath(cwd.join(file).join("leaf")).expect_err("don't ignore non-missing lookup errors");
     assert_eq!(
         err.downcast_any_ref::<io::Error>().map(io::Error::kind),
         Some(io::ErrorKind::NotADirectory),
@@ -243,31 +251,31 @@ fn native_lookup_can_normalize_away_missing_components() -> gix_testtools::TestR
     ] {
         for options in [Options::strict(), Options::default()] {
             assert_eq!(
-                options.resolve(path, base)?,
+                options.resolve_relative(path, base)?,
                 *expected,
                 "native resolution recovers the directory's case in the supplied namespace for {path:?}"
             );
         }
     }
     assert_eq!(
-        Options::strict().resolve(detour.join("MissingLeaf"), cwd.path())?,
+        Options::strict().resolve_relative(detour.join("MissingLeaf"), cwd.path())?,
         existing.join("MissingLeaf"),
         "native strict resolution recovers the existing parent's spelling and preserves a missing leaf"
     );
     assert_eq!(
-        Options::strict().resolve(detour.join("MissingLeaf"), verbatim_cwd.as_path())?,
+        Options::strict().resolve_relative(detour.join("MissingLeaf"), verbatim_cwd.as_path())?,
         verbatim_existing.join("MissingLeaf"),
         "a missing leaf stays in the verbatim namespace of its base directory"
     );
     assert!(
         Options::strict()
             .with_max_symlinks(0)
-            .resolve(detour, cwd.path())
+            .resolve_relative(detour, cwd.path())
             .is_err(),
         "a custom symlink limit keeps the component-wise resolver"
     );
     assert!(
-        Options::strict().resolve(r"missing\leaf", cwd.path()).is_err(),
+        Options::strict().resolve_relative(r"missing\leaf", cwd.path()).is_err(),
         "native lookup does not allow a missing parent unless it is normalized away"
     );
     Ok(())
@@ -282,7 +290,7 @@ fn default_lookup_resolves_dangling_symlinks() -> gix_testtools::TestResult {
     create_symlink(cwd.path().join(link), destination)?;
     for options in [Options::strict(), Options::default()] {
         assert_eq!(
-            options.resolve(link, cwd.path())?,
+            options.resolve_relative(link, cwd.path())?,
             cwd.path().join(destination),
             "a dangling link still resolves to its target rather than the link itself"
         );
@@ -302,13 +310,13 @@ fn drive_relative_paths_use_the_supplied_directory_on_the_same_drive() -> gix_te
             (r"C:repo\..\other", "other"),
         ] {
             assert_eq!(
-                limit(0).resolve(input, cwd)?,
+                limit(0).resolve_relative(input, cwd)?,
                 cwd.join(suffix),
                 "{input} uses the supplied directory on its drive, including verbatim directories"
             );
         }
         assert_eq!(
-            limit(0).resolve(r"C:\repo", cwd)?,
+            limit(0).resolve_relative(r"C:\repo", cwd)?,
             Path::new(r"C:\repo"),
             "a fully qualified path still ignores the supplied directory"
         );
@@ -323,13 +331,13 @@ fn virtual_drive_paths_remain_absolute() -> gix_testtools::TestResult {
         for separator in ["/", r"\"] {
             let input = format!("{drive}:{separator}gix-realpath-test-missing{separator}..{separator}other");
             assert_eq!(
-                limit(0).resolve(&input, None)?,
+                limit(0).resolve(&input)?,
                 Path::new(&format!(r"{drive}:\other")),
                 "virtual drives must not be resolved against the supplied directory"
             );
             let input = format!("{drive}:{separator}..");
             assert!(
-                limit(0).resolve(&input, None).is_err(),
+                limit(0).resolve(&input).is_err(),
                 "parent traversal must not remove the virtual drive root"
             );
         }
@@ -345,7 +353,7 @@ fn virtual_drive_paths_preserve_unpaired_surrogates() -> gix_testtools::TestResu
     let input = PathBuf::from(OsString::from_wide(&[b'1' as u16, b':' as u16, b'/' as u16, 0xd800]));
     let expected = PathBuf::from(OsString::from_wide(&[b'1' as u16, b':' as u16, b'\\' as u16, 0xd800]));
     assert_eq!(
-        limit(0).resolve(&input, None)?,
+        limit(0).resolve(&input)?,
         expected,
         "native path normalization does not require the suffix to be valid Unicode"
     );
@@ -359,12 +367,12 @@ fn drive_relative_paths_use_windows_drive_directories_when_needed() -> gix_testt
         let input = Path::new(input);
         let expected = std::path::absolute(input)?;
         assert_eq!(
-            realpath(input, std::env::current_dir()?.as_path())?,
+            Options::default().resolve_relative(input, std::env::current_dir()?.as_path())?,
             expected,
             "the default lookup agrees with Windows drive-directory lookup"
         );
         assert_eq!(
-            limit(40).resolve(input, Path::new(r"Z:\unrelated"))?,
+            limit(40).resolve_relative(input, Path::new(r"Z:\unrelated"))?,
             expected,
             "a directory on another drive cannot supply the base, so it's looked up as escape hatch"
         );
@@ -379,7 +387,7 @@ fn parent_components_stop_at_the_filesystem_root() -> gix_testtools::TestResult 
         assert_eq!(
             limit(0)
                 .with_allow_missing_parents(allow_missing_parents)
-                .resolve("../..", root)?,
+                .resolve_relative("../..", root)?,
             root,
             "like Git, the component walker leaves the root unchanged"
         );
@@ -410,14 +418,14 @@ fn parent_components_and_symlinks_follow_platform_order() -> gix_testtools::Test
         assert_eq!(
             Options::default()
                 .with_allow_missing_parents(allow_missing_parents)
-                .resolve(&path, tmp.path())?,
+                .resolve_relative(&path, tmp.path())?,
             native,
             "default lookup matches Git's path on this platform"
         );
         assert_eq!(
             limit(1)
                 .with_allow_missing_parents(allow_missing_parents)
-                .resolve(&path, tmp.path())?,
+                .resolve_relative(&path, tmp.path())?,
             component_wise,
             "a custom limit follows the symlink before handling the parent component"
         );
@@ -429,14 +437,14 @@ fn parent_components_and_symlinks_follow_platform_order() -> gix_testtools::Test
                 visited.push(path.to_owned());
                 Ok(())
             })
-            .resolve(&path, tmp.path())?,
+            .resolve_relative(&path, tmp.path())?,
         component_wise,
         "a symlink visitor uses component order even with the default limit"
     );
     assert!(
         Options::strict()
             .with_max_symlinks(1)
-            .resolve(link.join("missing/../file"), tmp.path())
+            .resolve_relative(link.join("missing/../file"), tmp.path())
             .is_err(),
         "a symlink does not relax validation of the remaining path"
     );
@@ -453,7 +461,7 @@ fn link_cycle_is_detected() -> gix_testtools::TestResult {
     let link_path = dir.join(link_name);
     create_symlink(&link_path, link_destination)?;
 
-    insta::assert_debug_snapshot!(assert_validation(limit(8).resolve(link_path.join(".git"), dir)), "link cycle is detected", @"The maximum allowed number 8 of symlinks in path is exceeded");
+    insta::assert_debug_snapshot!(assert_validation(limit(8).resolve_relative(link_path.join(".git"), dir)), "link cycle is detected", @"The maximum allowed number 8 of symlinks in path is exceeded");
     Ok(())
 }
 
@@ -465,7 +473,7 @@ fn symlink_with_absolute_path_gets_expanded() -> gix_testtools::TestResult {
     let link_to = dir.join("p").join("q");
     create_symlink(&link_from, &link_to)?;
     assert_eq!(
-        limit(8).resolve(link_from.join(".git"), dir)?,
+        limit(8).resolve_relative(link_from.join(".git"), dir)?,
         link_to.join(".git"),
         "symlink with absolute path gets expanded"
     );
@@ -480,13 +488,13 @@ fn symlink_to_relative_path_gets_expanded_into_absolute_path() -> gix_testtools:
     create_symlink(dir.join("r").join(link_name), Path::new("p").join("q"))?;
     let path = Path::new(link_name).join(".git");
     assert_eq!(
-        limit(8).resolve(&path, dir.join("r").as_path())?,
+        limit(8).resolve_relative(&path, dir.join("r").as_path())?,
         dir.join("r").join("p").join("q").join(".git"),
         "symlink to relative path gets expanded into absolute path"
     );
     let err = Options::strict()
         .with_max_symlinks(8)
-        .resolve(&path, dir.join("r").as_path())
+        .resolve_relative(&path, dir.join("r").as_path())
         .expect_err("the missing target components aren't final");
     assert_eq!(
         err.downcast_any_ref::<io::Error>().map(io::Error::kind),
@@ -501,7 +509,7 @@ fn symlink_processing_is_disabled_if_the_value_is_zero() -> gix_testtools::TestR
     let cwd = canonicalized_tempdir()?;
     let link_name = "x_link";
     create_symlink(cwd.path().join(link_name), Path::new("link destination does not exist"))?;
-    insta::assert_debug_snapshot!(assert_validation(limit(0).resolve(Path::new(link_name).join(".git"), cwd.path())), "symlink processing is disabled if the value is zero", @"The maximum allowed number 0 of symlinks in path is exceeded");
+    insta::assert_debug_snapshot!(assert_validation(limit(0).resolve_relative(Path::new(link_name).join(".git"), cwd.path())), "symlink processing is disabled if the value is zero", @"The maximum allowed number 0 of symlinks in path is exceeded");
     Ok(())
 }
 
@@ -518,6 +526,7 @@ fn create_symlink(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io::Resu
 }
 
 fn canonicalized_tempdir() -> std::result::Result<tempfile::TempDir, Box<dyn std::error::Error + Send + Sync>> {
-    let canonicalized_tempdir = realpath(std::env::temp_dir(), std::env::current_dir()?.as_path())?;
+    let canonicalized_tempdir =
+        Options::default().resolve_relative(std::env::temp_dir(), std::env::current_dir()?.as_path())?;
     Ok(tempfile::tempdir_in(canonicalized_tempdir)?)
 }

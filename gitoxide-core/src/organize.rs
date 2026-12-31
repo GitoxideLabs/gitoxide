@@ -154,7 +154,7 @@ fn handle(
             .collect()
     }
 
-    let source = realpath(git_workdir, cwd)?;
+    let source = realpath::Options::default().resolve_relative(git_workdir, cwd)?;
     let source = strip_verbatim_prefix_on_windows(&source);
     if let Some(parent_repo_path) = source.ancestors().skip(1).find(|parent| {
         let gitfile = parent.join(".git");
@@ -218,7 +218,8 @@ fn handle(
     // Unlike canonicalize(), realpath also resolves existing symlinks when the destination leaf
     // does not exist yet. Check confinement before creating directories or moving the repository.
     let destination_metadata = std::fs::symlink_metadata(&destination);
-    let destination = realpath(&destination, canonicalized_destination)
+    let destination = realpath::Options::default()
+        .resolve_relative(&destination, canonicalized_destination)
         .or_raise(|| message("Failed to resolve repository destination").with("destination", destination.as_path()))?;
     let destination = strip_verbatim_prefix_on_windows(&destination);
     if !destination.starts_with(canonicalized_destination) || destination == canonicalized_destination {
@@ -246,7 +247,11 @@ fn handle(
             .filter(|url| url.as_bstr() != origin.as_ref())
             .filter_map(|url| gix_url::Url::from_bytes(url.as_bstr()).ok())
             .filter_map(|url| destination_for_url(&url).ok().flatten())
-            .filter_map(|path| realpath(path, canonicalized_destination).ok())
+            .filter_map(|path| {
+                realpath::Options::default()
+                    .resolve_relative(path, canonicalized_destination)
+                    .ok()
+            })
             .any(|path| {
                 let path = strip_verbatim_prefix_on_windows(&path);
                 path != canonicalized_destination
@@ -436,7 +441,7 @@ pub fn run_with_origin_override<P: NestedProgress>(
     let mut errors = Vec::new();
     let cwd = std::env::current_dir().or_error()?;
     let destination = realpath::Options::strict()
-        .resolve(destination.as_ref(), cwd.as_path())
+        .resolve_relative(destination.as_ref(), cwd.as_path())
         .or_raise(|| {
             message("Failed to resolve repository destination root").with("destination_root", destination.as_ref())
         })?;

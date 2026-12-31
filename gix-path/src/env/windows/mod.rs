@@ -258,12 +258,14 @@ pub(super) fn exe_path() -> Option<&'static Path> {
         let path = if std::fs::symlink_metadata(path).ok()?.file_type().is_symlink() {
             // WinGet's Links directory points into the selected portable package, potentially
             // at a custom installation root. Follow links rather than searching other packages.
-            crate::realpath(path, None).ok()?
+            crate::realpath(path).ok()?
         } else {
             path.clone()
         };
         match scoop::target(&path) {
-            Some(target) => crate::realpath(target, path.parent()).ok(),
+            Some(target) => crate::realpath::Options::default()
+                .resolve_relative(target, path.parent())
+                .ok(),
             None => Some(path),
         }
     });

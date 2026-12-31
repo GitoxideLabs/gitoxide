@@ -9,6 +9,10 @@ git config core.attributesFile .my-attributes
 printf 'secret\n' >.my-ignore
 printf 'file mine\n' >.my-attributes
 
+# Distinguish worktree sources from the configured global files even though both live at the root.
+printf 'local\n' >.gitignore
+printf 'local mine\n' >.gitattributes
+
 # `sub/` contains no pattern files, so a lookup from there would not find any.
 mkdir sub
 touch sub/secret sub/file

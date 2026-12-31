@@ -1748,7 +1748,7 @@ mod add {
 
         let listing = gix_testtools::git(repo.workdir().expect("non-bare fixture"), "worktree list --porcelain")?;
         for (kind, path) in [("attached", &attached_path), ("detached", &detached_path)] {
-            let path = gix_path::realpath(path, None)?;
+            let path = gix_path::realpath(path)?;
             assert!(
                 listing.contains(to_unix_separators_on_windows(into_bstr(path)?).to_str()?),
                 "Git recognizes the {kind} worktree"
@@ -1978,7 +1978,7 @@ mod add {
             ["separate-git-dir"],
             gix_testtools::Creation::Execute,
         )?;
-        let work_dir = gix_path::realpath(fixture.path().join("main"), None)?;
+        let work_dir = gix_path::realpath(fixture.path().join("main"))?;
         let mut repo = gix::open_opts(&work_dir, crate::restricted())?;
         let commit_id = repo.head_id()?.detach();
         let name = branch("main");
@@ -2063,10 +2063,7 @@ mod add {
         )?;
 
         assert_eq!(worktree.head_name()?, Some(main));
-        assert_eq!(
-            worktree.workdir(),
-            Some(gix_path::realpath(&destination, None)?.as_path())
-        );
+        assert_eq!(worktree.workdir(), Some(gix_path::realpath(&destination)?.as_path()));
         let copied = gix_config::File::from_path_no_includes(
             worktree.git_dir().join("config.worktree"),
             gix_config::Source::Worktree,
@@ -2404,7 +2401,7 @@ mod remove {
             drop(linked);
             let proxy = repo.worktrees()?.pop().expect("one linked worktree was registered");
             assert!(
-                repo.git_dir().is_relative(),
+                repo.git_dir_original().is_relative(),
                 "the parent repository's private Git directory needs an absolute base"
             );
             assert!(
@@ -2585,7 +2582,7 @@ mod remove {
     fn dirty_and_locked_worktrees_require_the_corresponding_force_level() -> gix_testtools::TestResult {
         let (repo, _fixture) = crate::basic_rw_repo()?;
         let destinations = gix_testtools::tempfile::TempDir::new()?;
-        let dirty_path = gix_path::realpath(destinations.path().join("dirty"), None)?;
+        let dirty_path = gix_path::realpath(destinations.path().join("dirty"))?;
         let (dirty, _) = repo.add_worktree(
             &dirty_path,
             gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
@@ -2606,7 +2603,7 @@ mod remove {
         );
         proxy.remove(Force::DiscardChanges, gix::progress::Discard)?;
 
-        let locked_path = gix_path::realpath(destinations.path().join("locked"), None)?;
+        let locked_path = gix_path::realpath(destinations.path().join("locked"))?;
         let (locked, _) = repo.add_worktree(
             &locked_path,
             gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
@@ -2679,7 +2676,7 @@ mod remove {
     fn untracked_files_hidden_by_status_configuration_require_force() -> gix_testtools::TestResult {
         let (repo, _fixture) = crate::basic_rw_repo()?;
         let destinations = gix_testtools::tempfile::TempDir::new()?;
-        let destination = gix_path::realpath(destinations.path().join("hidden-untracked"), None)?;
+        let destination = gix_path::realpath(destinations.path().join("hidden-untracked"))?;
         let (linked, _) = repo.add_worktree(
             &destination,
             gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
@@ -2852,7 +2849,7 @@ mod remove {
         assert!(!private_git_dir.exists(), "a missing checkout is unregistered");
 
         // Use the registered spelling since strict lookup cannot traverse the file below.
-        let blocked_parent = gix_path::realpath(destinations.path().join("non-directory"), None)?;
+        let blocked_parent = gix_path::realpath(destinations.path().join("non-directory"))?;
         let blocked_path = blocked_parent.join("missing");
         let (blocked, _) = repo.add_worktree(
             &blocked_path,
@@ -3149,6 +3146,24 @@ mod with_core_worktree_config {
 
     #[test]
     #[cfg(unix)] // symlinks are used here, let's not try our luck on Windows.
+    fn relative_configuration_keeps_the_selected_checkout_in_the_callers_namespace() -> TestResult {
+        if gix_testtools::run_in_isolated_process()? {
+            return Ok(());
+        }
+        let fixture = gix_testtools::scripted_fixture_read_only("make_core_worktree_repo.sh")?;
+        let _cwd = gix_testtools::set_current_dir(&fixture)?;
+        let repo = gix::open_opts("relative-worktree", crate::restricted())?;
+        assert_eq!(repo.workdir(), Some(repo.current_dir().join("worktree").as_path()));
+        assert_eq!(
+            repo.workdir_original(),
+            Some(std::path::Path::new("worktree")),
+            "display the configured checkout, not the inferred checkout"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn relative_through_symlinked_ancestor_keeps_callers_path_namespace() -> TestResult {
         let link = gix_testtools::scripted_fixture_read_only("make_core_worktree_repo.sh")?.join("symlinked-ancestor");
 
@@ -3172,7 +3187,7 @@ mod with_core_worktree_config {
 
         assert_eq!(
             repo.realpath(repo.workdir().expect("core.worktree is configured"))?,
-            gix_path::realpath(git_worktree.trim_end(), None)?,
+            gix_path::realpath(git_worktree.trim_end())?,
             "relative core.worktree values from repository config are resolved against the real git dir"
         );
         Ok(())
@@ -3449,21 +3464,24 @@ fn linked_worktree_proxy_base_with_relative_linking_files() -> TestResult {
     let _cwd = gix_testtools::set_current_dir(&fixture)?;
     let linked = fixture.join("linked");
     let repo = gix::open_opts("main", crate::restricted())?;
-    assert!(repo.git_dir().is_relative(), "exercise a relative parent Git directory");
+    assert!(
+        repo.git_dir_original().is_relative(),
+        "exercise a relative parent Git directory"
+    );
     let private_git_dir = repo.git_dir().join("worktrees/linked");
     let worktrees = repo.worktrees()?;
     assert_eq!(worktrees.len(), 1, "the relative-path fixture has one linked worktree");
     let proxy = worktrees.into_iter().next().expect("one worktree");
 
     assert_eq!(
-        gix_path::realpath(proxy.base()?, None)?,
-        gix_path::realpath(&linked, None)?,
+        gix_path::realpath(proxy.base()?)?,
+        gix_path::realpath(&linked)?,
         "proxy bases resolve relative worktrees/<id>/gitdir paths against the private git dir"
     );
     let linked_repo = proxy.into_repo()?;
     assert_eq!(
         linked_repo.realpath(linked_repo.workdir().expect("linked worktree"))?,
-        gix_path::realpath(&linked, None)?
+        gix_path::realpath(&linked)?
     );
     assert_eq!(
         linked_repo.git_dir(),
@@ -3493,14 +3511,14 @@ fn linked_worktree_proxy_base_with_symlinked_main_repo() -> TestResult {
     let proxy = worktrees.into_iter().next().expect("one worktree");
 
     assert_eq!(
-        gix_path::realpath(proxy.base()?, None)?,
-        gix_path::realpath(&linked, None)?,
+        gix_path::realpath(proxy.base()?)?,
+        gix_path::realpath(&linked)?,
         "proxy bases preserve symlink semantics when resolving relative worktrees/<id>/gitdir paths"
     );
     let repo = proxy.into_repo()?;
     assert_eq!(
         repo.realpath(repo.workdir().expect("linked worktree"))?,
-        gix_path::realpath(&linked, None)?
+        gix_path::realpath(&linked)?
     );
 
     Ok(())
@@ -3674,8 +3692,8 @@ fn run_assertions(main_repo: gix::Repository, should_be_bare: bool) -> Result {
             "The git directories are the same"
         );
         assert_eq!(
-            gix_path::realpath(proxy_by_id.git_dir(), None).ok(),
-            gix_path::realpath(actual.git_dir(), None).ok(),
+            gix_path::realpath(proxy_by_id.git_dir()).ok(),
+            gix_path::realpath(actual.git_dir()).ok(),
             "the git directories are effectively the same"
         );
     }

@@ -34,17 +34,11 @@ mod gitfile {
         expected_git_dir: &Path,
         mismatch: impl FnOnce(PathBuf, PathBuf) -> Error,
     ) -> Result<()> {
-        let cwd = repo.current_dir();
-        let path = cwd.join(path);
-        ensure!(
-            path.is_absolute(),
-            validation("A relative gitfile path must be anchored to an absolute working directory")
-        );
         ensure!(
             path.metadata().or_error()?.is_file(),
             validation(format!("Expected a regular gitfile at \"{}\"", path.display()))
         );
-        let git_dir = gix_discover::path::from_gitdir_file(&path)?;
+        let git_dir = gix_discover::path::from_gitdir_file(path)?;
         ensure!(
             git_dir.is_absolute(),
             validation(format!(
@@ -73,9 +67,9 @@ mod gitfile {
             );
         }
 
-        let actual = super::strict_realpath_options(repo).resolve(&git_dir, cwd)?;
+        let actual = super::strict_realpath_options(repo).resolve(&git_dir)?;
         let expected = super::strict_realpath_options(repo)
-            .resolve(expected_git_dir, cwd)
+            .resolve(expected_git_dir)
             .or_raise(|| {
                 message!(
                     "Could not resolve the private Git directory \"{}\"",

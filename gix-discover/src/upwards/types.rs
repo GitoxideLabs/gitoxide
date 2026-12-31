@@ -251,7 +251,7 @@ pub(crate) fn parse_ceiling_dirs(ceiling_dirs: &OsStr) -> Vec<PathBuf> {
 
         if !should_normalize {
             out.push(ceiling_dir);
-        } else if let Ok(dir) = gix_path::realpath::Options::strict().resolve(&ceiling_dir, None) {
+        } else if let Ok(dir) = gix_path::realpath::Options::strict().resolve(&ceiling_dir) {
             out.push(dir);
         }
     }
@@ -314,7 +314,7 @@ mod tests {
         assert_eq!(ceiling_dirs.len(), 2, "Relative path is discarded");
         assert_eq!(
             ceiling_dirs[0],
-            gix_path::realpath(&direct_path, dir.path())?,
+            gix_path::realpath::Options::default().resolve_relative(&direct_path, dir.path())?,
             "Symlinks are resolved"
         );
         assert_eq!(

@@ -578,7 +578,7 @@ pub fn maybe_upgrade_to_repository(
         gix_discover::is_git(path).is_ok()
             && !gix_path::realpath::Options::default()
                 .with_precompose_unicode(options.precompose_unicode)
-                .resolve(path, current_dir)
+                .resolve_relative(path, current_dir)
                 .is_ok_and(|candidate| candidate == git_dir_realpath)
     };
     if find_harder && is_nested_repo(path) {

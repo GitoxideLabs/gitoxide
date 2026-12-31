@@ -167,8 +167,7 @@ impl Ignore {
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn push_directory(
         &mut self,
-        root: &Path,
-        dir: &Path,
+        directory: crate::stack::delegate::PatternDirectory<'_>,
         rela_dir: &BStr,
         buf: &mut Vec<u8>,
         id_mappings: &[PathIdMapping],
@@ -205,17 +204,19 @@ impl Ignore {
                 }
             }
             Source::WorktreeThenIdMappingIfNotSkipped => {
-                let added = gix_glob::search::add_patterns_file(
-                    &mut self.stack.patterns,
-                    dir.join(".gitignore"),
+                let list = gix_glob::search::pattern::List::from_file(
+                    directory.stack.current().join(".gitignore"),
+                    Some(directory.stack.root()),
                     false,
-                    Some(root),
                     buf,
                     self.parse,
                 )?;
-                stats.pattern_files += usize::from(added);
                 stats.tried_pattern_files += 1;
-                if !added {
+                if let Some(mut list) = list {
+                    directory.set_source(&mut list);
+                    self.stack.patterns.push(list);
+                    stats.pattern_files += 1;
+                } else {
                     match ignore_file_in_index {
                         Ok(idx) => {
                             let ignore_blob = objects

@@ -435,16 +435,15 @@ pub fn open_opts(directory: impl Into<std::path::PathBuf>, options: open::Option
 ///
 /// `git_dir` supplies context for `includeIf.gitdir` conditions and does not have to exist. Without it, these
 /// conditions aren't matched. Repository-local and branch-dependent configuration isn't available at this stage.
-/// Relative source paths use the working directory captured in `options` when available.
+/// Relative source paths use the working directory captured in `options` or the current directory at
+/// the time of the call. Relative includes are resolved from the directory of the including file.
 pub fn config(git_dir: Option<&std::path::Path>, options: &open::Options) -> Result<config::File> {
     use gix_error::{ResultExt, message};
 
-    let current_dir = (options.current_dir.is_none()
-        && options.permissions.config.includes
-        && git_dir.is_some_and(std::path::Path::is_relative))
-    .then(|| gix_fs::current_dir(false))
-    .transpose()
-    .or_raise(|| message("Could not obtain the current directory"))?;
+    let current_dir = (options.current_dir.is_none() && options.permissions.config.includes)
+        .then(|| gix_fs::current_dir(false))
+        .transpose()
+        .or_raise(|| message("Could not obtain the current directory"))?;
     let environment = options.permissions.env;
     let git_install_dir = path::install_dir().ok();
     let home = gix_path::env::home_dir().and_then(|home| environment.home.check_opt(home));

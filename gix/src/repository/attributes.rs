@@ -16,7 +16,7 @@ impl Repository {
         let base = self.pattern_file_base();
         Ok(self
             .config
-            .attribute_global_paths(self.options.permissions.attributes, &base, &mut |_| {})?
+            .attribute_global_paths(self.options.permissions.attributes, base, &mut |_| {})?
             .into_iter()
             .flatten()
             .collect())
@@ -50,31 +50,27 @@ impl Repository {
             gix_glob::pattern::Case::Sensitive
         };
         let (attributes, mut buf) = self.config.assemble_attribute_globals(
-            &self.current_dir().join(self.common_dir()),
-            &self.pattern_file_base(),
+            self.common_dir(),
+            self.pattern_file_base(),
             attributes_source,
             self.options.permissions.attributes,
         )?;
         let ignore = self.config.assemble_exclude_globals(
-            &self.current_dir().join(self.common_dir()),
-            &self.pattern_file_base(),
+            self.common_dir(),
+            self.pattern_file_base(),
             exclude_overrides,
             ignore_source,
             &mut buf,
         )?;
         let state = gix_worktree::stack::State::AttributesAndIgnoreStack { attributes, ignore };
         let attribute_list = state.id_mappings_from_index(index, index.path_backing(), case);
-        Ok(AttributeStack::new(
-            gix_worktree::Stack::new(
-                // this is alright as we don't cause mutation of that directory, it's virtual.
-                self.workdir().unwrap_or(self.git_dir()),
-                state,
-                case,
-                buf,
-                attribute_list,
-            ),
-            self,
-        ))
+        Ok(self.pattern_stack(gix_worktree::Stack::new(
+            self.pattern_stack_root(),
+            state,
+            case,
+            buf,
+            attribute_list,
+        )))
     }
 
     /// Like [attributes()][Self::attributes()], but without access to exclude/ignore information.
@@ -84,7 +80,7 @@ impl Repository {
         index: &gix_index::State,
         attributes_source: gix_worktree::stack::state::attributes::Source,
     ) -> Result<AttributeStack<'_>> {
-        self.attributes_only_with_base(index, attributes_source, &self.pattern_file_base())
+        self.attributes_only_with_base(index, attributes_source, self.pattern_file_base())
     }
 
     #[cfg(feature = "attributes")]
@@ -100,24 +96,20 @@ impl Repository {
             gix_glob::pattern::Case::Sensitive
         };
         let (attributes, buf) = self.config.assemble_attribute_globals(
-            &self.current_dir().join(self.common_dir()),
+            self.common_dir(),
             base_dir,
             attributes_source,
             self.options.permissions.attributes,
         )?;
         let state = gix_worktree::stack::State::AttributesStack(attributes);
         let attribute_list = state.id_mappings_from_index(index, index.path_backing(), case);
-        Ok(AttributeStack::new(
-            gix_worktree::Stack::new(
-                // this is alright as we don't cause mutation of that directory, it's virtual.
-                self.workdir().unwrap_or(self.git_dir()),
-                state,
-                case,
-                buf,
-                attribute_list,
-            ),
-            self,
-        ))
+        Ok(self.pattern_stack(gix_worktree::Stack::new(
+            self.pattern_stack_root(),
+            state,
+            case,
+            buf,
+            attribute_list,
+        )))
     }
 
     /// Configure a file-system cache checking if files below the repository are excluded, reading `.gitignore` files from
@@ -142,12 +134,17 @@ impl Repository {
         overrides: Option<gix_ignore::Search>,
         source: gix_worktree::stack::state::ignore::Source,
     ) -> Result<AttributeStack<'_>> {
+        Ok(self.pattern_stack(self.exclude_stack(self.pattern_stack_root(), index, overrides, source)?))
+    }
+
+    fn pattern_stack_root(&self) -> &std::path::Path {
         // Bare repositories use a virtual worktree for these read-only queries.
-        let root = self.workdir().unwrap_or(self.git_dir());
-        Ok(AttributeStack::new(
-            self.exclude_stack(root, index, overrides, source)?,
-            self,
-        ))
+        self.workdir().unwrap_or_else(|| self.git_dir())
+    }
+
+    fn pattern_stack(&self, stack: gix_worktree::Stack) -> AttributeStack<'_> {
+        let source_root = self.workdir_original().unwrap_or_else(|| self.git_dir_original());
+        AttributeStack::new(stack.with_pattern_source_root(source_root), self)
     }
 
     pub(crate) fn exclude_stack(
@@ -164,8 +161,8 @@ impl Repository {
         };
         let mut buf = Vec::with_capacity(512);
         let ignore = self.config.assemble_exclude_globals(
-            &self.current_dir().join(self.common_dir()),
-            &self.pattern_file_base(),
+            self.common_dir(),
+            self.pattern_file_base(),
             overrides,
             source,
             &mut buf,
@@ -180,10 +177,7 @@ impl Repository {
     ///
     /// For worktree-oriented operations, use the worktree root if present, following Git's usual
     /// setup. Otherwise, use the [current directory][Self::current_dir()].
-    pub(crate) fn pattern_file_base(&self) -> std::path::PathBuf {
-        match self.workdir() {
-            Some(workdir) => self.current_dir().join(workdir),
-            None => self.current_dir().to_owned(),
-        }
+    pub(crate) fn pattern_file_base(&self) -> &std::path::Path {
+        self.workdir().unwrap_or_else(|| self.current_dir())
     }
 }

@@ -69,7 +69,7 @@ fn visit(
     out: &mut Discovery,
 ) -> Result {
     check_interrupted(should_interrupt)?;
-    let git_dir = crate::notify::absolute_path(repo.git_dir(), repo.current_dir(), false)?;
+    let git_dir = crate::notify::repository_path(repo.git_dir(), false)?;
     if ancestors.len() >= 64 || !ancestors.insert(git_dir.clone()) {
         return Err(
             message("submodule repository cycle or excessive nesting while discovering status monitors").raise(),
@@ -140,7 +140,7 @@ fn visit(
             monitor_options.worktree_coverage = worktree.then(|| options.worktree_coverage.unwrap_or_default());
             let child_top = top_level.unwrap_or(&path);
             let monitor = child_repo.monitor(monitor_options)?;
-            let key = crate::notify::absolute_path(child_repo.git_dir(), child_repo.current_dir(), false)?;
+            let key = crate::notify::repository_path(child_repo.git_dir(), false)?;
             if ancestors.contains(&key) {
                 return Err(message("submodule repository cycle while discovering status monitors").raise());
             }

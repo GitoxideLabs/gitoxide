@@ -468,7 +468,7 @@ mod program {
         assert_eq!(
             gix_credentials::helper::invoke(
                 &mut Program::from_custom_definition(
-                    gix_path::into_bstr(gix_path::realpath(
+                    gix_path::into_bstr(gix_path::realpath::Options::default().resolve_relative(
                         gix_testtools::fixture_path("custom-helper.sh"),
                         std::env::current_dir()?.as_path()
                     )?)?

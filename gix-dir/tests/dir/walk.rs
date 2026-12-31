@@ -1822,7 +1822,7 @@ fn ignored_dir_with_cwd_handling() -> TestResult {
         "even if the traversal root is for deletion, unless the CWD is set it will be collapsed (no special cases)"
     );
 
-    let real_root = gix_path::realpath(&root, None)?;
+    let real_root = gix_path::realpath(&root)?;
     let ((out, _root), entries) = collect_filtered_with_cwd(
         &real_root,
         Some(&real_root.join("ignored")),
@@ -1858,7 +1858,7 @@ fn ignored_dir_with_cwd_handling() -> TestResult {
         "the traversal starts from the top, but we automatically prevent the 'd' directory from being deleted by stopping its collapse."
     );
 
-    let real_root = gix_path::realpath(fixture("subdir-untracked-and-ignored"), None)?;
+    let real_root = gix_path::realpath(fixture("subdir-untracked-and-ignored"))?;
     let ((out, _root), entries) = collect_filtered_with_cwd(
         &real_root,
         None,
@@ -1904,7 +1904,7 @@ fn ignored_dir_with_cwd_handling() -> TestResult {
 
 #[test]
 fn ignored_with_cwd_handling() -> TestResult {
-    let root = gix_path::realpath(fixture("ignored-with-empty"), None)?;
+    let root = gix_path::realpath(fixture("ignored-with-empty"))?;
     let ((out, _root), entries) = collect_filtered_with_cwd(
         &root,
         None,
@@ -2061,7 +2061,7 @@ fn only_untracked_with_cwd_handling() -> TestResult {
         "even if the traversal root is for deletion, unless the CWD is set it will be collapsed (no special cases)"
     );
 
-    let real_root = gix_path::realpath(&root, None)?;
+    let real_root = gix_path::realpath(&root)?;
     let ((out, _root), entries) = collect_filtered_with_cwd(
         &real_root,
         Some(&real_root),
@@ -3876,7 +3876,7 @@ fn untracked_and_ignored_collapse_handling_for_deletion_mixed() -> TestResult {
         "the wildcard matches the whole subtree, so both `d/d` and `d/d/generated` collapse"
     );
 
-    let real_root = gix_path::realpath(&root, None)?;
+    let real_root = gix_path::realpath(&root)?;
     let ((out, _root), entries) = collect_filtered_with_cwd(
         &real_root,
         Some(&real_root),

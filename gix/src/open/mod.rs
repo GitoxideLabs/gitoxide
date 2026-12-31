@@ -39,7 +39,7 @@ pub struct RelatedRepository<'a> {
     /// says nothing about ownership of [`Self::inferred_worktree`]. Opening normally checks the effective
     /// checkout's ownership after `core.bare` and `core.worktree` determine which checkout, if any, to use.
     pub initial_trust: Trust,
-    /// The repository initiating the open. Its paths may be relative to its captured working directory.
+    /// The repository initiating the open. Its repository paths are absolute.
     pub parent: &'a Repository,
 }
 
@@ -139,6 +139,7 @@ pub struct Options {
 mod options;
 pub mod permissions;
 mod repository;
+pub(crate) use repository::anchor;
 
 #[cfg(test)]
 mod tests {

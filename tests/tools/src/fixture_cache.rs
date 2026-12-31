@@ -167,7 +167,7 @@ impl Cache {
 
 /// Resolve `path` against `cwd` so Git, the shell and consumers use the same path spelling.
 fn fixture_realpath(path: &Path, cwd: &Path) -> Result<PathBuf> {
-    let path = gix_path::realpath(path, cwd)?;
+    let path = gix_path::realpath::Options::default().resolve_relative(path, cwd)?;
     #[cfg(windows)]
     {
         // `realpath()` resolves symlinks but leaves DOS short names like RUNNER~1 intact.

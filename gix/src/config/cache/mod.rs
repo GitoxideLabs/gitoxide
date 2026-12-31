@@ -55,7 +55,7 @@ impl crate::Repository {
         });
         // Share selection with pattern loading, retaining optional candidates before existence checks.
         let pattern_file_base = self.pattern_file_base();
-        self.config.excludes_file(&pattern_file_base, &mut |path| {
+        self.config.excludes_file(pattern_file_base, &mut |path| {
             dependencies.push(Dependency {
                 path: path.to_owned(),
                 kind: DependencyKind::Ignore,
@@ -68,7 +68,7 @@ impl crate::Repository {
             });
             self.config.attribute_global_paths(
                 self.options.permissions.attributes,
-                &pattern_file_base,
+                pattern_file_base,
                 &mut |path| {
                     dependencies.push(Dependency {
                         path: path.to_owned(),

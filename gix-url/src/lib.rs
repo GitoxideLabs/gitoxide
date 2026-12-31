@@ -413,7 +413,7 @@ impl Url {
     pub fn canonicalize(&mut self, current_dir: &std::path::Path) -> Result {
         if self.scheme == Scheme::File {
             let path = gix_path::from_bstr(Cow::Borrowed(self.path.as_ref()))?;
-            let abs_path = gix_path::realpath(path, current_dir)?;
+            let abs_path = gix_path::realpath::Options::default().resolve_relative(path, current_dir)?;
             self.path = gix_path::into_bstr(abs_path)?.into_owned();
         }
         Ok(())

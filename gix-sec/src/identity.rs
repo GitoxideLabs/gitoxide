@@ -301,7 +301,9 @@ mod impl_ {
         // for the usual case of paths already owned by the current token.
         if let Some(home) = gix_path::env::home_dir()
             && let Ok(cwd) = path.is_relative().then(std::env::current_dir).transpose()
-            && gix_path::realpath(path, cwd.as_deref()).is_ok_and(|resolved| resolved == home)
+            && gix_path::realpath::Options::default()
+                .resolve_relative(path, cwd.as_deref())
+                .is_ok_and(|resolved| resolved == home)
         {
             return Ok(true);
         }

@@ -730,7 +730,7 @@ fn alternate_dbs_query() -> gix_testtools::TestResult {
         git_accepts_missing_detour,
         "lookup through the alternate containing a missing detour agrees with Git"
     );
-    let realpath = |path: &str| gix_path::realpath(dir.join(path), None);
+    let realpath = |path: &str| gix_path::realpath(dir.join(path));
     let mut expected = vec![realpath("object_source/.git/objects")?];
     if git_accepts_missing_detour {
         expected.push(realpath("object_source/unreachable_source/objects")?);

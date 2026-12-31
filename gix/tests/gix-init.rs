@@ -319,7 +319,7 @@ mod config_mut {
 ";
         std::fs::write(&path, original)?;
         std::fs::write(&included, included_contents)?;
-        let _environment = _environment.set("GIT_CONFIG_GLOBAL", path.display().to_string());
+        let _environment = _environment.set("GIT_CONFIG_GLOBAL", "global.config");
         let mut options = options_for(Source::User)
             .lossy_config(true)
             .cli_overrides(["marker.cli=transient"])
@@ -364,10 +364,14 @@ mod config_mut {
             included_contents,
             "included files are untouched"
         );
+        let globals = gix::config(None, &options)?;
         assert_eq!(
-            gix::config(None, &options)?
-                .string("marker.value")
-                .expect("committed marker"),
+            globals.boolean("marker.included")?,
+            Some(true),
+            "standalone reads follow relative includes from relative global paths"
+        );
+        assert_eq!(
+            globals.string("marker.value").expect("committed marker"),
             "after",
             "standalone reads see the committed value"
         );

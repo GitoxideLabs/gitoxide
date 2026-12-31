@@ -75,7 +75,7 @@ mod snapshot {
                 if let gix_testtools::FixtureState::Uninitialized(path) = fixture {
                     let cwd = std::env::current_dir()?;
                     // Keep Windows verbatim prefixes out of the forward-slash config paths.
-                    let path = gix_path::realpath(path, None)?;
+                    let path = gix_path::realpath(path)?;
                     let config_path = path.join(".git/config");
                     let included_config = path.join(".git/included-config");
                     let sibling_source = path
@@ -118,7 +118,7 @@ mod snapshot {
                 }
                 Ok(())
             })?;
-        let common_git_dir = gix_path::realpath(fixture.join(".git"), None)?;
+        let common_git_dir = gix_path::realpath(fixture.join(".git"))?;
         let config_path = common_git_dir.join("config");
         let config_on_disk = std::fs::read(&config_path)?;
 

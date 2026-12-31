@@ -141,7 +141,7 @@ fn from_git_dir_matches_global_conditions_against_local_urls() -> TestResult {
 fn from_git_dir_with_worktree_extension() -> TestResult {
     let _environment = gix_testtools::isolate_git_environment()?;
     let fixture = crate::scripted_fixture_read_only("config_with_worktree_extension.sh")?;
-    let cwd = gix_path::realpath(&fixture, None)?;
+    let cwd = gix_path::realpath(&fixture)?;
     let git_dir = std::path::PathBuf::from("main-worktree/.git");
     let err = gix_config::File::from_git_dir(git_dir.clone(), None)
         .expect_err("a relative Git directory cannot be read without an explicit working directory");

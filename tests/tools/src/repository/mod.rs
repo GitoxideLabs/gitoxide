@@ -275,7 +275,9 @@ fn relative_to_repository_sibling_inner(path: &Path, repository: &Path) -> Optio
 }
 
 fn comparable_realpath(path: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
-    let realpath = gix_path::realpath(path, cwd).ok()?;
+    let realpath = gix_path::realpath::Options::default()
+        .resolve_relative(path, cwd)
+        .ok()?;
     #[cfg(windows)]
     {
         // Make equivalent existing paths such as `D:\a\gitoxide\source` and

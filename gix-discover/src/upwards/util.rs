@@ -56,7 +56,7 @@ fn same_directory(spelling: &Path, checked: &Path, link_len: Option<u64>) -> boo
     }
     // Use the same case-preserving resolution as case-sensitive `gitdir:` includes.
     gix_path::realpath::Options::strict()
-        .resolve(spelling, checked)
+        .resolve_relative(spelling, checked)
         .is_ok_and(|path| path == checked)
 }
 

@@ -18,7 +18,6 @@ mod update {
             gix_testtools::scripted_fixture_read_only("make_remote_repos.sh")
                 .expect("remote fixture is available")
                 .join("base"),
-            None,
         )
         .expect("the base repository path resolves")
         .to_string_lossy()
@@ -279,7 +278,7 @@ mod update {
             "make_fetch_worktrees.sh",
             [base_repo_path()],
         )?;
-        let root = gix_path::realpath(fixture, None)?;
+        let root = gix_path::realpath(fixture)?;
         let repo = root.join("worktree-root");
         let repo = gix::open_opts(repo, restricted())?;
         for (branch, path_from_root) in [

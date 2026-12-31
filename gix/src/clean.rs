@@ -205,8 +205,6 @@ impl Platform<'_> {
     /// Select and permanently remove worktree entries matching `patterns`.
     ///
     /// Uses the same pathspec and repository path rules as [`Self::dry_run()`].
-    /// If the worktree or Git directory path is relative, call [`Repository::make_paths_absolute()`]
-    /// before running cleanup from a directory other than the one where the repository was opened.
     ///
     /// Keep the worktree, index, and ignore rules stable from the start of the walk through deletion.
     /// Removals made before an I/O error or cancellation remain in effect.
@@ -264,14 +262,6 @@ impl Platform<'_> {
         let Some(workdir) = repo.workdir() else {
             bail!(unsupported("Need a worktree to clean, this is a bare repository"));
         };
-        // Relative repository paths are used by the walk and linked-worktree discovery.
-        if (workdir.is_relative() || repo.git_dir().is_relative())
-            && current_dir()? != repo.current_dir().canonicalize().or_error()?
-        {
-            bail!(validation(
-                "Cleanup with relative repository paths requires the repository's original working directory"
-            ));
-        }
         let workdir = workdir
             .canonicalize()
             .or_raise(|| message!("Could not resolve the worktree at {workdir:?}"))?;

@@ -1215,7 +1215,8 @@ fn unchanged_despite_filter() {
 fn clean_filter_receives_worktree_relative_path_from_worktree_root() -> gix_testtools::TestResult {
     // Use an absolute worktree path, as `gix` does.
     let cwd = std::env::current_dir()?;
-    let worktree = gix_path::realpath(fixture_path("status_filter_path"), cwd.as_path())?;
+    let worktree =
+        gix_path::realpath::Options::default().resolve_relative(fixture_path("status_filter_path"), cwd.as_path())?;
     assert_ne!(cwd, worktree, "the caller runs outside the worktree");
     let git_dir = worktree.join(".git");
     let object_hash = gix_testtools::object_hash();

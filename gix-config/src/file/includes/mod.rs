@@ -529,7 +529,7 @@ fn gitdir_matches(
         .ok_or_raise(|| not_found("The git directory must be provided to support `gitdir:` conditional includes"))?;
     let expanded_git_dir = gix_path::realpath::Options::default()
         .with_allow_missing_parents(allow_missing_git_dir_parents)
-        .resolve(git_dir, current_dir)
+        .resolve_relative(git_dir, current_dir)
         .or_raise(|| message("Could not resolve the git directory to its real path"))?;
     let expanded_git_dir = gix_path::to_unix_separators_on_windows(gix_path::into_bstr(expanded_git_dir)?);
 
@@ -561,7 +561,7 @@ fn gitdir_matches(
             .transpose()
             .or_error()?;
         let cwd = current_dir.or(process_cwd.as_deref());
-        let resolve_config = || gix_path::realpath(target_config_path, cwd);
+        let resolve_config = || gix_path::realpath::Options::default().resolve_relative(target_config_path, cwd);
         let real_config_path = if cfg!(unix) {
             let canonical = cwd.map_or_else(
                 || target_config_path.canonicalize(),

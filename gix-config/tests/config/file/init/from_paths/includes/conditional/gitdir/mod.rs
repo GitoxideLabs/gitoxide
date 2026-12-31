@@ -280,7 +280,7 @@ fn globbing_and_wildcards() -> TestResult {
 #[test]
 fn resolves_relative_gitdir_against_the_supplied_current_dir() -> TestResult {
     let fixture = gix_testtools::scripted_fixture_read_only("make_include_case.sh")?;
-    let cwd = gix_path::realpath(fixture.join(".git"), None)?;
+    let cwd = gix_path::realpath(fixture.join(".git"))?;
     let physical = gix_path::to_unix_separators_on_windows(gix_path::into_bstr(&cwd)?);
     let include = escape_backslashes(fixture.join("included"));
     let mut options = super::options_with_git_dir(std::path::Path::new("../.git"));
@@ -320,7 +320,7 @@ fn dot_slash_resolves_relative_config_paths_against_the_supplied_current_dir() -
         return Ok(());
     }
     let fixture = gix_testtools::scripted_fixture_read_only("multi-path-includes.sh")?;
-    let cwd = gix_path::realpath(fixture.join("sub"), None)?;
+    let cwd = gix_path::realpath(fixture.join("sub"))?;
     let _process_cwd = gix_testtools::set_current_dir(&fixture)?;
     let git_dir = cwd.join(".git");
     // `config` exists only in the process directory, `nested` only in the supplied directory.

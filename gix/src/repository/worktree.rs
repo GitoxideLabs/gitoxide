@@ -61,7 +61,7 @@ impl crate::Repository {
     /// Note that these need additional processing to become usable, but provide a first glimpse a typical worktree information.
     pub fn worktrees(&self) -> Result<Vec<worktree::Proxy<'_>>> {
         let mut res = Vec::new();
-        let iter = match std::fs::read_dir(self.current_dir().join(self.common_dir()).join("worktrees")) {
+        let iter = match std::fs::read_dir(self.common_dir().join("worktrees")) {
             Ok(iter) => iter,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(res),
             Err(err) => bail!(err),
@@ -81,8 +81,7 @@ impl crate::Repository {
     /// is included even if it is bare, matching `git worktree list`.
     ///
     /// Linked worktrees are listed immediately and opened during iteration. Opening errors are yielded
-    /// per entry. All returned repositories have absolute paths. Missing or inaccessible checkout directories are
-    /// allowed, as with
+    /// per entry. Missing or inaccessible checkout directories are allowed, as with
     /// [`Proxy::into_repo_with_possibly_inaccessible_worktree()`][worktree::Proxy::into_repo_with_possibly_inaccessible_worktree()].
     pub fn worktrees_including_main(&self) -> Result<impl Iterator<Item = Result<crate::Repository>> + '_> {
         Ok(std::iter::once_with(|| self.main_repo()).chain(
@@ -103,7 +102,7 @@ impl crate::Repository {
                 .workdir()
                 .map(ToOwned::to_owned)
         } else {
-            self.workdir().map(|path| self.current_dir().join(path))
+            self.workdir().map(ToOwned::to_owned)
         };
         let mut paths: Vec<_> = main.into_iter().collect();
         for proxy in self.worktrees()? {
@@ -130,22 +129,17 @@ impl crate::Repository {
     ///
     /// If this repository isn't a linked worktree and thus already "main", return a [clone](Clone::clone)
     /// of this in-memory repository handle. The main repository may be bare.
-    ///
-    /// The returned repository has absolute paths, leaving this handle unchanged. A cloned handle is anchored with
-    /// [`make_paths_absolute()`][Self::make_paths_absolute()].
     pub fn main_repo(&self) -> Result<crate::Repository> {
         if self.kind() == crate::repository::Kind::LinkedWorkTree {
             let options = self.options.clone_without_trust().open_path_as_is(true);
             crate::ThreadSafeRepository::open_opts_inner(
-                self.current_dir().join(self.common_dir()),
+                self.common_dir().to_owned(),
                 options,
                 Some((self, crate::open::RelatedRepositoryKind::MainRepository)),
             )
             .map(Into::into)
         } else {
-            let mut repo = self.clone();
-            repo.make_paths_absolute()?;
-            Ok(repo)
+            Ok(self.clone())
         }
     }
 
@@ -169,9 +163,7 @@ impl crate::Repository {
         use crate::repository::Kind;
 
         let resolve = |path: &Path| {
-            self.current_dir()
-                .join(path)
-                .canonicalize()
+            path.canonicalize()
                 .or_raise(|| message!("Could not resolve '{}'", path.display()))
         };
         let common_dir = resolve(self.common_dir())?;
@@ -205,7 +197,7 @@ impl crate::Repository {
             .parent()
             .zip(destination.file_name())
             .ok_or_raise(|| validation("The relocation destination must name a directory"))?;
-        let parent = resolve(parent)?;
+        let parent = resolve(&self.current_dir().join(parent))?;
         if !parent.is_dir() || parent.starts_with(&source) {
             bail!(validation(
                 "The destination parent must be a directory outside the repository"
@@ -293,13 +285,13 @@ impl crate::Repository {
         let attributes_base = if self.prefix()?.is_some() {
             self.pattern_file_base()
         } else {
-            self.current_dir().to_owned()
+            self.current_dir()
         };
         let mut cache = self
             .attributes_only_with_base(
                 &index,
                 gix_worktree::stack::state::attributes::Source::IdMapping,
-                &attributes_base,
+                attributes_base,
             )?
             .detach();
         let pipeline = gix_filter::Pipeline::new(
