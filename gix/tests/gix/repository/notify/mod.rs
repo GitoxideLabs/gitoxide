@@ -1235,9 +1235,7 @@ mod topology {
                             )
                         };
                         restored |= paths.iter().any(|change| change.path == "dir");
-                        sibling |= paths
-                            .iter()
-                            .any(|change| change.path == "sibling/file" || cfg!(windows) && change.path == "sibling");
+                        sibling |= paths.iter().any(|change| change.path == "sibling/file");
                     }
                     added |= out.statistics.added != 0;
                     added && restored && sibling

@@ -95,14 +95,26 @@ pub(super) fn long_path(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+/// Expand the 8.3 aliases in `path`, like `LONGNA~1.TXT`. Windows reports them if they were used to open it.
+///
+/// Names that vanished can't be expanded, and are kept as they are unless they contain a `~`, like the
+/// aliases that NTFS generates. Then return the closest surviving parent within `directory`, and `true`.
+/// Other aliases aren't recognized.
 pub(super) fn long_path_or_parent(path: &Path, directory: &Path) -> io::Result<(PathBuf, bool)> {
     let mut current = path;
     loop {
         match long_path(current) {
-            Ok(resolved) => return Ok((resolved, current != path)),
+            Ok(mut resolved) => {
+                let vanished = path.strip_prefix(current).expect("only parents of `path` are tried");
+                let widened = vanished.as_os_str().as_encoded_bytes().contains(&b'~');
+                if !widened {
+                    resolved.extend(vanished);
+                }
+                return Ok((resolved, widened));
+            }
             // A delete-pending component can already be inaccessible before it disappears.
-            // Reconcile its parent just as for a vanished name. Failure at the read's own
-            // root still propagates to the worker.
+            // Treat it like a vanished name. Failure at the read's own root still propagates
+            // to the worker.
             Err(error)
                 if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied)
                     && current != directory =>
@@ -159,16 +171,21 @@ mod tests {
             long_path(&short).is_err(),
             "a vanished alias cannot be resolved to an exact long filename"
         );
-        assert_eq!(
-            long_path_or_parent(&short, &root)?,
-            (root.clone(), true),
-            "vanished names widen to a surviving parent instead of publishing an unresolved alias"
-        );
-        assert_eq!(
-            long_path_or_parent(&root.join("missing/nested/file"), &root)?,
-            (root.clone(), true),
-            "multiple vanished ancestors widen only within the watched root"
-        );
+        for vanished in ["LONGNA~1.TXT", "missing/LONGNA~1/file"] {
+            assert_eq!(
+                long_path_or_parent(&root.join(vanished), &root)?,
+                (root.clone(), true),
+                "vanished names widen to a surviving parent instead of publishing an unresolved alias"
+            );
+        }
+        for vanished in ["short", "missing/nested/file"] {
+            let vanished = root.join(vanished);
+            assert_eq!(
+                long_path_or_parent(&vanished, &root)?,
+                (vanished, false),
+                "vanished names without `~` keep their exact event scope"
+            );
+        }
         std::fs::remove_dir(&root)?;
         assert!(
             long_path_or_parent(&path, &root).is_err(),

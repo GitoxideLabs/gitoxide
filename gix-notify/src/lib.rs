@@ -131,7 +131,7 @@
 //! Windows retains a 64 KiB read buffer per native directory registration, in addition to the
 //! bounded application queue. File watches share their parent's registration and filter sibling
 //! events. Shallow and outer directory reads remember immediate child directory names so that
-//! removal can invalidate just that subtree. Unresolved names, including possible short aliases,
+//! removal can invalidate just that subtree. Vanished names with a `~` may be short aliases and
 //! widen to a parent directory modification. Identity checks run before delivery and periodically
 //! while idle using [`Options::root_check_interval`]. A retained parent read can observe a missing
 //! child and rearm it on return. Losing an outer root still requires re-registration.
@@ -298,6 +298,7 @@ pub enum EventKind {
 pub enum PathKind {
     /// The backend did not identify the object reliably; it may be a directory.
     /// Windows directory notifications lack an object type even for ordinary file writes.
+    /// In these, [`EventKind::Modify`] of a watched directory doesn't extend to its entries, which have their own events.
     Any,
     /// A file or other non-directory entry, such as a symlink on Linux.
     File,

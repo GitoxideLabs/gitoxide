@@ -1574,7 +1574,7 @@ fn amending_a_detached_head_does_not_rescan_checkouts() -> TestResult {
     let head = open(&amended)?.git_dir().join("HEAD");
     let previous_head = std::fs::read(&head)?;
     let previous_contents = std::fs::read(&tracked)?;
-    // Prepare the amend before watching so vanished lock files cannot broaden a Windows event.
+    // Prepare the amend before watching to observe only the changes to `HEAD` and the tracked file.
     std::fs::write(&tracked, "amended\n")?;
     git(&amended, &["commit", "--amend", "-am", "amended"])?;
     let commit_id = open(&amended)?.head_id()?.detach();

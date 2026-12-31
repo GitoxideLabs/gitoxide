@@ -56,7 +56,7 @@ fn observe(watcher: &mut Watcher, receive: &mpsc::Receiver<()>, complete: impl F
 }
 
 #[test]
-fn recursive_delivery_preserves_unicode_and_widens_vanished_names() -> TestResult {
+fn recursive_delivery_preserves_unicode_and_vanished_names() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path().canonicalize()?;
     let nested = root.join("nested");
@@ -72,17 +72,27 @@ fn recursive_delivery_preserves_unicode_and_widens_vanished_names() -> TestResul
             .any(|event| event.kind == EventKind::Create && event.paths.contains(&original))
     });
     std::fs::rename(&original, &renamed)?;
-    observe(&mut watcher, &receive, |events| {
-        events.iter().any(|event| {
-            event.kind == EventKind::Modify && event.path_kind == PathKind::Directory && event.paths.contains(&nested)
-        }) && events
-            .iter()
-            .any(|event| event.kind == EventKind::Rename && event.paths.contains(&renamed))
+    let mut events = observe(&mut watcher, &receive, |events| {
+        [&original, &renamed].into_iter().all(|path| {
+            events
+                .iter()
+                .any(|event| event.kind == EventKind::Rename && event.paths.contains(path))
+        })
     });
     std::fs::remove_file(&renamed)?;
+    events.extend(observe(&mut watcher, &receive, |events| {
+        events
+            .iter()
+            .any(|event| event.kind == EventKind::Remove && event.paths.contains(&renamed))
+    }));
+    assert!(
+        events.iter().all(|event| event.path_kind != PathKind::Directory),
+        "a vanished name doesn't invalidate the other entries of its directory: {events:?}"
+    );
+    std::fs::remove_dir(&nested)?;
     observe(&mut watcher, &receive, |events| {
         events.iter().any(|event| {
-            event.kind == EventKind::Modify && event.path_kind == PathKind::Directory && event.paths.contains(&nested)
+            event.kind == EventKind::Remove && event.path_kind == PathKind::Directory && event.paths.contains(&nested)
         })
     });
     Ok(())
@@ -145,12 +155,17 @@ fn file_coverage_filters_siblings_and_survives_replacement() -> TestResult {
             .iter()
             .any(|event| event.kind == EventKind::Modify && event.paths.contains(&file))
     });
+    std::fs::remove_file(&sibling)?;
     std::fs::remove_file(&file)?;
-    observe(&mut watcher, &receive, |events| {
-        events.iter().any(|event| {
-            event.kind == EventKind::Modify && event.path_kind == PathKind::Directory && event.paths.contains(&root)
-        })
+    let events = observe(&mut watcher, &receive, |events| {
+        events
+            .iter()
+            .any(|event| event.kind == EventKind::Remove && event.paths.contains(&file))
     });
+    assert!(
+        events.iter().all(|event| event.paths == [file.clone()]),
+        "removing a sibling doesn't affect the watched file: {events:?}"
+    );
     Ok(())
 }
 

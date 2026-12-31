@@ -133,7 +133,7 @@ impl Read {
 
     // Remember only immediate directory names. A later removal may arrive after the
     // name can no longer be expanded. Enumerate after arming so changes race neither
-    // the initial baseline nor the name cache. Missing entries merely widen events.
+    // the initial baseline nor the name cache. Missing entries merely make events less precise.
     pub(super) fn remember_children(&mut self) {
         self.children.clear();
         if self.scope.directory
@@ -200,8 +200,9 @@ impl Read {
                 if direct && self.scope.directory {
                     if matches!(event.kind, EventKind::Remove | EventKind::Rename)
                         && let Some(name) = path.file_name()
+                        && self.children.remove(name)
                     {
-                        self.children.remove(name);
+                        event.path_kind = PathKind::Directory;
                     }
                     if !widened
                         && matches!(event.kind, EventKind::Create | EventKind::Rename)
