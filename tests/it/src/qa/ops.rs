@@ -298,6 +298,11 @@ fn validate_uses(job: &str, uses: &Uses<'_>) -> Result<()> {
 }
 
 fn validate_step(job: &str, step: &Value) -> Result<()> {
+    if let Some(steps) = step["parallel"].as_array() {
+        for step in steps {
+            validate_step(job, step)?;
+        }
+    }
     let Some(uses) = parse_uses(job, step)? else {
         return Ok(());
     };
@@ -1165,6 +1170,31 @@ mod tests {
             workflow["jobs"]["build"]["steps"][0]["with"]["persist-credentials"] = false.into();
             validate_workflow(path, &workflow)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn workflow_checks_include_parallel_steps() -> gix_error::TestResult {
+        let path = Path::new("build.yml");
+        let mut workflow = json!({"jobs": {"build": {"steps": [{"parallel": [
+            {"run": "echo build"},
+            {"uses": "actions/checkout@version", "with": {"persist-credentials": false}}
+        ]}]}}});
+        validate_workflow(path, &workflow)?;
+
+        let step = &mut workflow["jobs"]["build"]["steps"][0]["parallel"][1];
+        step["uses"] = "actions//checkout@version".into();
+        assert!(
+            validate_workflow(path, &workflow).is_err(),
+            "parallel steps must obey the same path rules"
+        );
+
+        let step = &mut workflow["jobs"]["build"]["steps"][0]["parallel"][1];
+        *step = json!({"uses": "actions/checkout@version"});
+        assert!(
+            validate_workflow(path, &workflow).is_err(),
+            "checkouts in parallel steps must explicitly disable credential persistence"
+        );
         Ok(())
     }
 
