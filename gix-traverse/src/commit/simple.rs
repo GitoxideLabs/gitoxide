@@ -260,21 +260,32 @@ fn paint_frontier(
     mut predicate: impl FnMut(&oid) -> Result<bool>,
 ) -> Result<Frontier> {
     let mut queue = paint::Queue::for_range(commit_graph, require_exact, PaintFlags::HIDDEN, PaintFlags::ENQUEUED);
-    let mut unhidden_tips = visible_tips.len();
     for &visible in visible_tips {
         queue.insert(&mut graph, visible, PaintFlags::VISIBLE)?;
     }
     for &hidden in hidden_tips {
-        if queue.insert(&mut graph, hidden, PaintFlags::HIDDEN)? {
-            unhidden_tips -= 1;
-        }
+        queue.insert(&mut graph, hidden, PaintFlags::HIDDEN)?;
     }
-    while unhidden_tips != 0 {
-        let Some((commit_id, flags, parent_ids)) = queue.pop(&mut graph) else {
-            break;
-        };
+    let mut remaining = visible_tips;
+    let mut check_tips = true;
+    while let Some((commit_id, flags, parent_ids)) = queue.pop(&mut graph) {
+        if check_tips {
+            // After inserting hidden commits, pop() also paints their cached ancestry.
+            // Hidden paint never disappears, so only recheck the first still-visible tip.
+            while let Some((tip, rest)) = remaining.split_first()
+                && graph
+                    .painted(tip)
+                    .is_some_and(|(flags, _)| flags.contains(PaintFlags::HIDDEN))
+            {
+                remaining = rest;
+            }
+            if remaining.is_empty() {
+                break;
+            }
+        }
         // Visible paint stops at the frontier. Only hidden paint needs to continue past it.
         let hidden = flags.contains(PaintFlags::HIDDEN);
+        check_tips = hidden;
         let color = if hidden {
             PaintFlags::HIDDEN
         } else {
@@ -291,9 +302,7 @@ fn paint_frontier(
                     continue;
                 }
             }
-            if queue.insert(&mut graph, parent_id, color)? && visible_tips.binary_search(&parent_id).is_ok() {
-                unhidden_tips -= 1;
-            }
+            queue.insert(&mut graph, parent_id, color)?;
         }
     }
     Ok(graph.into_frontier())

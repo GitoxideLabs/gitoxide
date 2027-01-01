@@ -485,6 +485,53 @@ fn short_visible_range_does_not_walk_shared_history_without_commit_graph() -> gi
 }
 
 #[test]
+fn cached_paint_hiding_the_last_tip_stops_before_loading_older_parents() -> gix_testtools::TestResult {
+    let (repo_dir, odb) = hidden_bug_repo("short_visible_range")?;
+    let commits = parse_commit_names(&repo_dir)?;
+    let hidden = commits["visible"];
+    let parent = commits["shared-63"];
+    let grandparent = commits["shared-62"];
+    for tips in [vec![parent], vec![parent, grandparent]] {
+        let lookups = Rc::new(Cell::new(0));
+        let walk = || {
+            Simple::new(
+                tips.iter().copied(),
+                CountingFind {
+                    inner: &odb,
+                    lookups: Rc::clone(&lookups),
+                },
+            )
+        };
+        let expected = tips.len() + 1;
+        assert!(
+            walk().hide([hidden])?.next().transpose()?.is_none(),
+            "all tips are hidden"
+        );
+        assert_eq!(
+            lookups.get(),
+            expected,
+            "the inputs already prove that every tip is hidden"
+        );
+        lookups.set(0);
+        let mut metadata = Default::default();
+        assert!(
+            walk()
+                .hide_with_cache(vec![hidden], &mut metadata)?
+                .next()
+                .transpose()?
+                .is_none(),
+            "all tips are hidden with shared metadata"
+        );
+        assert_eq!(
+            lookups.get(),
+            expected,
+            "shared metadata needs only the input commits too"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn merged_visible_range_stops_near_hidden_boundaries() -> gix_testtools::TestResult {
     let (repo_dir, odb) = hidden_bug_repo("merged_visible_range")?;
     let commits = parse_commit_names(&repo_dir)?;
