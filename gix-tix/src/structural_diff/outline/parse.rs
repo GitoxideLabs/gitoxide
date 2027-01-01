@@ -662,6 +662,16 @@ mod tests {
     use super::{Language, parse};
 
     #[test]
+    fn deeply_nested_markdown_does_not_crash() -> gix_testtools::TestResult {
+        // `tree-sitter-md` 0.5.3 overflowed a buffer with 255 open blocks, aborting the process.
+        let source = "> ".repeat(255) + "text\n";
+        let items = parse(&source, Language::Markdown)?;
+        assert_eq!(items.len(), 1, "without headings, there is only the document itself");
+        assert_eq!(&*items[0].content, source, "the document keeps all of its content");
+        Ok(())
+    }
+
+    #[test]
     fn mixed_markdown_headings_share_a_hierarchy() -> gix_testtools::TestResult {
         let items = parse(
             "Preamble
