@@ -9,9 +9,10 @@ on:
   pull_request:
   workflow_dispatch:
 
-# Keep every landed commit's exhaustive run, while cancelling obsolete PR runs.
+# Queue exhaustive runs for pushes to main one at a time. Cancel obsolete PR runs.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  group: ci-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || github.event.pull_request.number || github.run_id }}
+  queue: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'max' || 'single' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
