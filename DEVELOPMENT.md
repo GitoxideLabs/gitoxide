@@ -728,6 +728,35 @@ Use `just release` to publish crates with the repository's release defaults. Add
 `just roll-release <cargo-smart-release-args>` runs the release command and then triggers the GitHub binary workflow for the unique `v*` tag at `HEAD`.
 To trigger only that workflow, use `just run-release-workflow`. Workflow commands require an authenticated `gh` CLI.
 
+These two recipes use manual dispatch and default to `GitoxideLabs/gitoxide` unless overridden.
+For tests, use the [fork procedure](#testing-the-release-workflow) below instead.
+
+## Testing the release workflow
+
+Test [release.yml](.github/workflows/release.yml) in your own fork. **Test tags do not prevent
+publication.** Before testing, enable Actions and Discussions in the fork and set these repository
+Actions variables:
+
+- `DRY_RUN_RELEASE` to `true` so the release remains a draft.
+- `RELEASE_ANNOUNCEMENTS_URL` to the URL of a dedicated discussion in the fork with a title
+  such as `Test release announcements`. Start the title with the word `Test`. Prefer a locked
+  discussion to match the upstream announcement thread. Even draft releases generate
+  announcement comments.
+
+Use `vX.Y.Z-alpha.N-DO-NOT-USE` with the anticipated next gitoxide version and a fresh number.
+Verify that the only push destination is your fork. To push the commit to test without creating
+a local tag, use:
+
+```sh
+git remote get-url --push --all <remote>
+git push --no-follow-tags <remote> <commit>:refs/tags/<tag>
+```
+
+The push triggers the workflow. Do not use manual dispatch or the release recipes for testing.
+
+Check the workflow run, draft release, uploaded assets and announcement in your fork. Use a fresh
+tag for subsequent tests to avoid duplicate drafts and conflicting uploads.
+
 ## Git compatibility checks
 
 Git-version detection and fixture support live in [`gix-testtools`](tests/tools/src/lib.rs).
