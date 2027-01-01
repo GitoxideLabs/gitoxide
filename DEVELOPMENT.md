@@ -743,12 +743,13 @@ Actions variables:
   discussion to match the upstream announcement thread. Even draft releases generate
   announcement comments.
 
-Tag the commit to test with `vX.Y.Z-alpha.N-DO-NOT-USE`, using the anticipated next gitoxide
-version and a fresh number. Verify that the only push destination is your fork, then push the tag.
+Use `vX.Y.Z-alpha.N-DO-NOT-USE` with the anticipated next gitoxide version and a fresh number.
+Verify that the only push destination is your fork. To push the commit to test without creating
+a local tag, use:
 
 ```sh
 git remote get-url --push --all <remote>
-git push --no-follow-tags <remote> tag <tag>
+git push --no-follow-tags <remote> <commit>:refs/tags/<tag>
 ```
 
 The push triggers the workflow. Do not use manual dispatch or the release recipes for testing.
