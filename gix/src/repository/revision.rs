@@ -254,7 +254,12 @@ impl crate::Repository {
         base_commit_id: impl Into<gix_hash::ObjectId>,
         graph: &mut gix_revwalk::Graph<'_, '_, gix_revwalk::graph::Commit<gix_revision::merge_base::Flags>>,
     ) -> Result<gix_revision::ahead_behind_counts::Outcome> {
-        gix_revision::ahead_behind_counts(tip_commit_id.into(), base_commit_id.into(), graph)
+        gix_revision::ahead_behind_counts(
+            tip_commit_id.into(),
+            base_commit_id.into(),
+            graph,
+            gix_revision::ahead_behind_counts::Options { require_exact: true },
+        )
     }
 
     /// Start a containment query for an existing `target_commit_id`, using the supplied `graph` as-is.
