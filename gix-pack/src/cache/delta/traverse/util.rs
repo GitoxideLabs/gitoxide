@@ -1,57 +1,89 @@
-use std::marker::PhantomData;
+use gix_error::{ResourceExhaustionKind, Result, ResultExt, bail};
+use gix_parallel::{self as threading, Mutable};
 
-/// SAFETY: This type is used to allow access to a size-optimized vec of items that form a
-/// tree, and we need to access it concurrently with each thread taking its own root node,
-/// and working its way through all the reachable leaves.
+/// The amount of consecutive items guarded by one lock.
 ///
-/// The tree was built by decoding a pack whose entries refer to exactly one base. OFS_DELTA entries point
-/// backwards, while in-pack REF_DELTA entries are attached once their base object id is known.
-/// Ref children are removed from a shared lookup before attachment, so no child can be reached by two threads.
+/// Siblings are often close to each other in the pack, and workers usually operate on different parts of it. This makes it
+/// unlikely that two workers need the same lock, while the locks themselves take a negligible amount of memory.
+const ITEMS_PER_LOCK: usize = 1024;
+
+/// Exclusive references to all items of a slice, each of which can be taken once by any thread.
 ///
-/// Thus I believe it's impossible for this data structure to end up in a place where it violates its assumption.
-pub(super) struct ItemSliceSync<'a, T>
-where
-    T: Send,
-{
-    items: *mut T,
-    #[cfg(debug_assertions)]
-    len: usize,
-    phantom: PhantomData<&'a mut T>,
+/// This is what allows workers to obtain mutable access to individual items of a shared slice by index. An index that is
+/// used more than once, or is out of bounds, is an error, so the traversal doesn't rely on the tree being well-formed.
+pub(super) struct TakeOnce<'a, T> {
+    /// Locks are only held while taking a reference, never while using the item.
+    chunks: Vec<Mutable<Vec<Option<&'a mut T>>>>,
 }
 
-impl<'a, T> ItemSliceSync<'a, T>
-where
-    T: Send,
-{
-    pub(super) fn new(items: &'a mut [T]) -> Self {
-        ItemSliceSync {
-            items: items.as_mut_ptr(),
-            #[cfg(debug_assertions)]
-            len: items.len(),
-            phantom: PhantomData,
+impl<'a, T> TakeOnce<'a, T> {
+    pub(super) fn new(items: &'a mut [T]) -> Result<Self> {
+        let allocation_error = || {
+            gix_error::resource_exhaustion(
+                ResourceExhaustionKind::AllocationFailure,
+                "The pack delta tree is too large to traverse in memory",
+            )
+        };
+        let mut chunks = Vec::new();
+        chunks
+            .try_reserve_exact(items.len().div_ceil(ITEMS_PER_LOCK))
+            .or_raise(allocation_error)?;
+        for items in items.chunks_mut(ITEMS_PER_LOCK) {
+            let mut chunk = Vec::new();
+            chunk.try_reserve_exact(items.len()).or_raise(allocation_error)?;
+            chunk.extend(items.iter_mut().map(Some));
+            chunks.push(Mutable::new(chunk));
         }
+        Ok(TakeOnce { chunks })
     }
 
-    // SAFETY: The index must point into the slice and must not be reused concurrently.
-    #[expect(unsafe_code)]
-    pub(super) unsafe fn get_mut(&self, index: usize) -> &'a mut T {
-        #[cfg(debug_assertions)]
-        if index >= self.len {
-            panic!("index out of bounds: the len is {} but the index is {index}", self.len);
+    /// Return the item at `index`, or an error if there is no such item or if it was taken before.
+    pub(super) fn take(&self, index: usize) -> Result<&'a mut T> {
+        let item = self
+            .chunks
+            .get(index / ITEMS_PER_LOCK)
+            .and_then(|chunk| threading::lock(chunk).get_mut(index % ITEMS_PER_LOCK)?.take());
+        match item {
+            Some(item) => Ok(item),
+            None => bail!(gix_error::corruption(format!(
+                "Delta tree item {index} doesn't exist or has more than one parent"
+            ))),
         }
-        // SAFETY:
-        //    - The index is within the slice (required by documentation)
-        //    - We have mutable access to `items` as ensured by Self::new()
-        //    - This is the only method on this type giving access to items
-        //    - The documentation requires that this access is unique
-        unsafe { &mut *self.items.add(index) }
     }
 }
 
-// SAFETY: This is logically an &mut T, which is Send if T is Send
-// (note: this is different from &T, which also needs T: Sync)
-#[expect(unsafe_code)]
-unsafe impl<T> Send for ItemSliceSync<'_, T> where T: Send {}
-// SAFETY: This is logically an &mut T, which is Sync if T is Sync
-#[expect(unsafe_code)]
-unsafe impl<T> Sync for ItemSliceSync<'_, T> where T: Send {}
+#[cfg(test)]
+mod tests {
+    use super::{ITEMS_PER_LOCK, TakeOnce};
+
+    #[test]
+    fn each_item_can_be_taken_once() -> gix_testtools::TestResult {
+        let len = ITEMS_PER_LOCK + 1;
+        let mut items: Vec<_> = (0..len).collect();
+        let slots = TakeOnce::new(&mut items)?;
+        for index in [0, ITEMS_PER_LOCK - 1, ITEMS_PER_LOCK] {
+            let item = slots.take(index)?;
+            assert_eq!(*item, index, "the index selects the item across chunk boundaries");
+            *item = usize::MAX;
+            assert!(
+                slots.take(index).expect_err("it was taken already").is_corrupted(),
+                "a second reference to the same item is never handed out"
+            );
+        }
+        for index in [len, 2 * ITEMS_PER_LOCK, usize::MAX] {
+            assert!(
+                slots.take(index).expect_err("it is out of bounds").is_corrupted(),
+                "invalid indices don't panic"
+            );
+        }
+        assert_eq!(items[1], 1, "other items are unchanged");
+        assert_eq!(items[ITEMS_PER_LOCK], usize::MAX, "changes are made in place");
+        Ok(())
+    }
+
+    #[test]
+    fn no_items() -> gix_testtools::TestResult {
+        assert!(TakeOnce::<()>::new(&mut [])?.take(0).is_err());
+        Ok(())
+    }
+}

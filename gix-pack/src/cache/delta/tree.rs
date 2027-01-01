@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, num::NonZeroU32};
 
 use gix_error::{Message, ResourceExhaustionKind, Result, ResultExt, bail};
 
@@ -19,25 +19,56 @@ pub struct Item<T> {
     pub next_offset: crate::data::Offset,
     /// Data to store with each Item, effectively data associated with each entry in a pack.
     pub data: T,
-    /// Indices into our Tree's `items`, one for each pack entry that depends on us.
-    ///
-    /// Limited to u32 as that's the maximum amount of objects in a pack.
-    // SAFETY INVARIANT:
-    //    - only one Item in a tree may have any given child index. `future_child_offsets`
-    //      and `ref_child_indices` should also not contain any indices found in `children`.
-    //    - These indices should be in bounds for tree.child_items
-    children: Vec<u32>,
+    /// The first of the pack entries in `Tree::child_items` that depend on us. The others follow as its siblings.
+    first_child: Option<ChildIndex>,
+    /// The next entry in `Tree::child_items` that depends on the same base.
+    next_sibling: Option<ChildIndex>,
+}
+
+/// An index into `Tree::child_items`, stored with an offset of one to let `Option<ChildIndex>` fit into four bytes.
+///
+/// Limited to u32 as that's the maximum amount of objects in a pack.
+#[derive(Clone, Copy)]
+struct ChildIndex(NonZeroU32);
+
+impl ChildIndex {
+    fn new(index: usize) -> Result<Self> {
+        match u32::try_from(index)
+            .ok()
+            .and_then(|index| index.checked_add(1))
+            .and_then(NonZeroU32::new)
+        {
+            Some(index) => Ok(ChildIndex(index)),
+            None => bail!(gix_error::corruption(
+                "A pack can't have more objects than can be counted with 32 bits"
+            )),
+        }
+    }
+
+    fn get(self) -> u32 {
+        self.0.get() - 1
+    }
 }
 
 impl<T> Item<T> {
-    /// Get the children
-    // (we don't want to expose mutable access)
-    pub(super) fn children(&self) -> &[u32] {
-        &self.children
+    fn new(offset: crate::data::Offset, data: T) -> Self {
+        Item {
+            offset,
+            next_offset: 0,
+            data,
+            first_child: None,
+            next_sibling: None,
+        }
     }
 
-    pub(super) fn extend_children(&mut self, children: impl IntoIterator<Item = u32>) {
-        self.children.extend(children);
+    /// The index of our first child. Use [`Self::next_sibling()`] on it to reach the next one.
+    pub(super) fn first_child(&self) -> Option<u32> {
+        self.first_child.map(ChildIndex::get)
+    }
+
+    /// The index of the next item that depends on the same base.
+    pub(super) fn next_sibling(&self) -> Option<u32> {
+        self.next_sibling.map(ChildIndex::get)
     }
 }
 
@@ -76,9 +107,7 @@ impl<T> Tree<T> {
         self.root_items.len() + self.child_items.len()
     }
 
-    /// Returns self's root and child items.
-    ///
-    /// You can rely on them following the same `children` invariants as they did in the tree
+    /// Returns self's root and child items, along with the children that are still waiting for their base.
     pub(super) fn take_root_child_and_refs(self) -> (Vec<Item<T>>, Vec<Item<T>>, RefDeltaChildren) {
         (self.root_items, self.child_items, self.ref_child_indices)
     }
@@ -104,23 +133,11 @@ impl<T> Tree<T> {
         &mut self,
         pack_entries_end: crate::data::Offset,
     ) -> Result {
-        if !self.future_child_offsets.is_empty() {
-            for (parent_offset, child_index) in self.future_child_offsets.drain(..) {
-                // SAFETY invariants upheld:
-                //  - We are draining from future_child_offsets and adding to children, keeping things the same.
-                //  - We can rely on the `future_child_offsets` invariant to be sure that `children` is
-                //    not getting any indices that are already in use in `children` elsewhere
-                //  - The indices are in bounds for child_items since they were in bounds for future_child_offsets,
-                //    we can carry over the invariant.
-                if let Ok(i) = self.child_items.binary_search_by_key(&parent_offset, |i| i.offset) {
-                    self.child_items[i].children.push(child_index as u32);
-                } else if let Ok(i) = self.root_items.binary_search_by_key(&parent_offset, |i| i.offset) {
-                    self.root_items[i].children.push(child_index as u32);
-                } else {
-                    bail!(
-                        "The base at {parent_offset} was referred to by a ref-delta, but it was never added to the tree as if the pack was still thin.".corrupted()
-                    );
-                }
+        for (parent_offset, child_index) in std::mem::take(&mut self.future_child_offsets) {
+            if !self.link_child(parent_offset, child_index)? {
+                bail!(
+                    "The base at {parent_offset} was referred to by a ref-delta, but it was never added to the tree as if the pack was still thin.".corrupted()
+                );
             }
         }
 
@@ -133,13 +150,7 @@ impl<T> Tree<T> {
         self.assert_is_incrementing_and_update_next_offset(offset)?;
         Self::reserve_item(&mut self.root_items)?;
         self.last_seen = NodeKind::Root.into();
-        self.root_items.push(Item {
-            offset,
-            next_offset: 0,
-            data,
-            // SAFETY INVARIANT upheld: there are no children
-            children: Default::default(),
-        });
+        self.root_items.push(Item::new(offset, data));
         Ok(())
     }
 
@@ -154,37 +165,29 @@ impl<T> Tree<T> {
         self.assert_is_incrementing_and_update_next_offset(offset)?;
         Self::reserve_item(&mut self.child_items)?;
 
-        let next_child_index = self.child_items.len();
-        // SAFETY INVARIANT upheld:
-        // - This is one of two methods that modifies `children` and future_child_offsets. Out
-        //   of the two, it is the only one that produces new indices in the system.
-        // - This always pushes next_child_index to *either* `children` or `future_child_offsets`,
-        //   maintaining the cross-field invariant there.
-        // - This method will always push to child_items (at the end), incrementing
-        //   future values of next_child_index. This means next_child_index is always
-        //   unique for this method call.
-        // - As the only method producing new indices, this is the only time
-        //   next_child_index will be added to children/future_child_offsets, upholding the invariant.
-        // - Since next_child_index will always be a valid index by the end of this method,
-        //   this always produces valid in-bounds indices, upholding the bounds invariant.
-
-        if let Ok(i) = self.child_items.binary_search_by_key(&base_offset, |i| i.offset) {
-            self.child_items[i].children.push(next_child_index as u32);
-        } else if let Ok(i) = self.root_items.binary_search_by_key(&base_offset, |i| i.offset) {
-            self.root_items[i].children.push(next_child_index as u32);
-        } else {
-            self.future_child_offsets.push((base_offset, next_child_index));
-        }
-
+        let child_index = self.child_items.len();
         self.last_seen = NodeKind::Child.into();
-        self.child_items.push(Item {
-            offset,
-            next_offset: 0,
-            data,
-            // SAFETY INVARIANT upheld: there are no children
-            children: Default::default(),
-        });
+        self.child_items.push(Item::new(offset, data));
+        if !self.link_child(base_offset, child_index)? {
+            self.future_child_offsets.push((base_offset, child_index));
+        }
         Ok(())
+    }
+
+    /// Make the item at `child_index`, which must not have a parent yet, the first child of the item at `base_offset`.
+    /// Return `false` if there is no such base.
+    fn link_child(&mut self, base_offset: crate::data::Offset, child_index: usize) -> Result<bool> {
+        let index = ChildIndex::new(child_index)?;
+        let base = if let Ok(i) = self.child_items.binary_search_by_key(&base_offset, |i| i.offset) {
+            &mut self.child_items[i]
+        } else if let Ok(i) = self.root_items.binary_search_by_key(&base_offset, |i| i.offset) {
+            &mut self.root_items[i]
+        } else {
+            return Ok(false);
+        };
+        let next_sibling = base.first_child.replace(index);
+        self.child_items[child_index].next_sibling = next_sibling;
+        Ok(true)
     }
 
     /// Add a child whose base is identified by object id and may occur anywhere in the pack.
@@ -202,12 +205,7 @@ impl<T> Tree<T> {
         let child_index = self.child_items.len() as u32;
         self.ref_child_indices.entry(base_id).or_default().push(child_index);
         self.last_seen = NodeKind::Child.into();
-        self.child_items.push(Item {
-            offset,
-            next_offset: 0,
-            data,
-            children: Default::default(),
-        });
+        self.child_items.push(Item::new(offset, data));
         Ok(())
     }
 
@@ -247,8 +245,8 @@ mod tests {
         tree.add_root(24, ())?;
         tree.set_pack_entries_end_and_resolve_ref_offsets(32)?;
         assert_eq!(
-            tree.root_items[0].children(),
-            &[0],
+            tree.root_items[0].first_child(),
+            Some(0),
             "a later parent resolves the forward reference"
         );
         Ok(())
@@ -490,8 +488,8 @@ mod tests {
             assert_eq!(tree.child_items.len(), 1, "the ref-delta becomes the sole child");
             assert_eq!(tree.root_items[0].offset, offsets[0], "the base keeps its pack offset");
             assert_eq!(
-                tree.root_items[0].children(),
-                &[0],
+                tree.root_items[0].first_child(),
+                Some(0),
                 "the resolved base owns the ref-delta child"
             );
             assert_eq!(
@@ -539,7 +537,7 @@ mod tests {
         #[test]
         fn size_of_pack_tree_item() {
             let actual = std::mem::size_of::<[Item<()>; 7_500_000]>();
-            let expected = 300_000_000;
+            let expected = 180_000_000;
             assert!(
                 size_ok(actual, expected),
                 "we don't want these to grow unnoticed: {actual} <~ {expected}"
@@ -559,7 +557,7 @@ mod tests {
             }
 
             let actual = std::mem::size_of::<[Item<EntryWithDefault>; 7_500_000]>();
-            let sha1 = 840_000_000;
+            let sha1 = 720_000_000;
             let sha256_extra = 120_000_000;
             let expected = sha1 + sha256_extra;
             assert!(

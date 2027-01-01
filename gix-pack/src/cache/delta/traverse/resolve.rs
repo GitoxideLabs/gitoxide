@@ -9,7 +9,7 @@ use gix_utils::progress::Progress;
 
 use crate::{
     cache::delta::{
-        traverse::{Context, interrupted, util::ItemSliceSync},
+        traverse::{Context, interrupted, util::TakeOnce},
         tree::Item,
     },
     data::{
@@ -25,82 +25,67 @@ pub(super) struct DecodeOptions {
     pub(super) exact_entry_ranges: bool,
 }
 
-mod node {
-    use crate::cache::delta::{traverse::util::ItemSliceSync, tree::Item};
+/// A node in a delta tree, with exclusive access to its item data.
+struct Node<'a, 'items, T> {
+    item: &'a mut Item<T>,
+    child_items: &'a TakeOnce<'items, Item<T>>,
+}
 
-    /// A node in a delta tree, with exclusive access to its item data.
-    pub(crate) struct Node<'a, T: Send> {
-        // SAFETY INVARIANT: see Node::new(). That function is the only one used
-        // to create or modify these fields.
-        item: &'a mut Item<T>,
-        child_items: &'a ItemSliceSync<'a, Item<T>>,
+impl<T> Node<'_, '_, T> {
+    /// Return the pack byte range used to resolve this entry's header and compressed data.
+    fn entry_slice(&self) -> EntryRange {
+        self.item.offset..self.item.next_offset
     }
 
-    impl<'a, T: Send> Node<'a, T> {
-        /// SAFETY: `item.children` must uniquely reference elements in `child_items` that no other live item does.
-        /// All child items must uphold the same invariant.
-        #[expect(unsafe_code)]
-        pub(super) unsafe fn new(item: &'a mut Item<T>, child_items: &'a ItemSliceSync<'a, Item<T>>) -> Self {
-            Node { item, child_items }
-        }
+    /// Return the data associated with this node.
+    fn data(&mut self) -> &mut T {
+        &mut self.item.data
+    }
 
-        /// Return the pack byte range used to resolve this entry's header and compressed data.
-        pub fn entry_slice(&self) -> crate::data::EntryRange {
-            self.item.offset..self.item.next_offset
-        }
+    /// Return true if this node is known to be a base for other deltas by its offset.
+    fn has_children(&self) -> bool {
+        self.item.first_child().is_some()
+    }
 
-        /// Return the data associated with this node.
-        pub fn data(&mut self) -> &mut T {
-            &mut self.item.data
-        }
-
-        /// Return true if this node is a base for other deltas.
-        pub fn has_children(&self) -> bool {
-            !self.item.children().is_empty()
-        }
-
-        pub fn add_children(&mut self, children: impl IntoIterator<Item = u32>) {
-            self.item.extend_children(children);
-        }
-
-        /// Transform this node into an iterator over its children.
-        pub fn into_child_iter(self) -> impl Iterator<Item = Node<'a, T>> + 'a {
-            let children = self.child_items;
-            #[expect(unsafe_code)]
-            self.item.children().iter().map(move |&index| {
-                // SAFETY: Tree guarantees that each child index belongs to exactly one parent.
-                let item = unsafe { children.get_mut(index as usize) };
-                // SAFETY: The child inherits the same uniqueness guarantee.
-                unsafe { Node::new(item, children) }
-            })
-        }
+    /// Transform this node into an iterator over its children, followed by the nodes at the indices in `ref_delta_children`.
+    fn into_child_iter(self, ref_delta_children: Vec<u32>) -> impl Iterator<Item = Result<Self>> {
+        let child_items = self.child_items;
+        let mut next_child = self.item.first_child();
+        let mut ref_delta_children = ref_delta_children.into_iter();
+        std::iter::from_fn(move || {
+            let (index, is_linked) = match next_child.take() {
+                Some(index) => (index, true),
+                None => (ref_delta_children.next()?, false),
+            };
+            Some(child_items.take(index as usize).map(|item| {
+                if is_linked {
+                    next_child = item.next_sibling();
+                }
+                Node { item, child_items }
+            }))
+        })
     }
 }
 
-use node::Node;
-
-fn attach_ref_delta_children<T: Send>(
-    node: &mut Node<'_, T>,
+/// Return the indices of all items waiting for the object with the given `entry` and `decompressed` bytes as their base.
+fn take_ref_delta_children(
     entry: &data::Entry,
     decompressed: &[u8],
     ref_delta_children: Option<&super::SharedRefDeltaChildren>,
     object_hash: gix_hash::Kind,
-) -> Result {
+) -> Result<Vec<u32>> {
     let Some(ref_delta_children) = ref_delta_children else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     // Avoid hashing every remaining object once all pending ref-deltas have found their bases.
     if threading::lock(ref_delta_children).is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     let kind = entry.header.as_kind().expect("a fully resolved object has a base kind");
     let id = gix_object::compute_hash(object_hash, kind, decompressed)
         .or_raise(|| message("Failed to hash an object while resolving in-pack ref-deltas"))?;
-    if let Some(children) = threading::lock(ref_delta_children).remove(&id) {
-        node.add_children(children);
-    }
-    Ok(())
+    Ok(threading::lock(ref_delta_children).remove(&id).unwrap_or_default())
 }
 
 /// A parsed entry and its decompressed bytes, ready to serve as a delta base.
@@ -124,24 +109,22 @@ type SharedResolvedBase = OwnShared<ResolvedBase>;
 ///
 /// Work items can move between workers because each [`Node`] grants exclusive access to one item, while siblings
 /// share their parent only through an immutable [`SharedResolvedBase`].
-struct WorkItem<'a, T: Send> {
+struct WorkItem<'a, 'items, T> {
     /// The traversal level, with roots at level `0`.
     level: u16,
     /// The exclusive handle to the tree item being resolved.
-    node: Node<'a, T>,
+    node: Node<'a, 'items, T>,
     /// The resolved parent's entry and bytes needed to apply this node's delta, or `None` for roots.
     parent: Option<SharedResolvedBase>,
 }
 
-/// Resolve all delta trees from a shared, lock-free work-stealing pool.
-/// It's `unsafe` as there is safety-constraints on `items` and `child_items`.
+/// Resolve all delta trees from a shared work-stealing pool.
 ///
-/// SAFETY: `items` and `child_items` must originate from the same [`crate::cache::delta::Tree`].
-#[expect(clippy::too_many_arguments, unsafe_code)]
-#[deny(unsafe_op_in_unsafe_fn)]
-pub(super) unsafe fn all<T, F, MBFN, R>(
+/// `items` and `child_items` must originate from the same [`crate::cache::delta::Tree`].
+#[expect(clippy::too_many_arguments)]
+pub(super) fn all<T, F, MBFN, R>(
     items: &mut [Item<T>],
-    child_items: &ItemSliceSync<'_, Item<T>>,
+    child_items: &TakeOnce<'_, Item<T>>,
     thread_limit: Option<usize>,
     num_objects: usize,
     objects: gix_utils::progress::StepShared,
@@ -162,15 +145,10 @@ where
 {
     let work = items
         .iter_mut()
-        .map(|item| {
-            // SAFETY: Required from the caller, and each root item is unique.
-            #[expect(unsafe_code)]
-            let node = unsafe { Node::new(item, child_items) };
-            WorkItem {
-                level: 0,
-                node,
-                parent: None,
-            }
+        .map(|item| WorkItem {
+            level: 0,
+            node: Node { item, child_items },
+            parent: None,
         })
         .collect::<Vec<_>>();
 
@@ -218,7 +196,7 @@ where
 #[cfg(not(feature = "parallel"))]
 #[expect(clippy::too_many_arguments)]
 fn resolve_serial<T, F, MBFN, R>(
-    mut work: Vec<WorkItem<'_, T>>,
+    mut work: Vec<WorkItem<'_, '_, T>>,
     objects: gix_utils::progress::StepShared,
     size: gix_utils::progress::StepShared,
     progress: &dyn Progress,
@@ -273,7 +251,7 @@ where
 #[expect(clippy::too_many_arguments)]
 fn resolve_parallel<T, F, MBFN, R>(
     num_threads: usize,
-    work: Vec<WorkItem<'_, T>>,
+    work: Vec<WorkItem<'_, '_, T>>,
     objects: gix_utils::progress::StepShared,
     size: gix_utils::progress::StepShared,
     progress: &dyn Progress,
@@ -448,12 +426,12 @@ fn steal<T>(
 /// serial traversal pushes that item onto its `Vec`, while parallel traversal pushes it onto the current worker's deque
 /// and updates the shared count of unfinished work.
 #[expect(clippy::too_many_arguments)]
-fn resolve_task<'a, T, F, MBFN, R>(
+fn resolve_task<'a, 'items, T, F, MBFN, R>(
     WorkItem {
         level,
         mut node,
         parent,
-    }: WorkItem<'a, T>,
+    }: WorkItem<'a, 'items, T>,
     delta_bytes: &mut Vec<u8>,
     fully_resolved_delta_bytes: &mut Vec<u8>,
     inflate: &mut gix_zlib::Inflate,
@@ -465,7 +443,7 @@ fn resolve_task<'a, T, F, MBFN, R>(
     decode: DecodeOptions,
     objects: &gix_utils::progress::StepShared,
     size: &gix_utils::progress::StepShared,
-    mut push: impl FnMut(WorkItem<'a, T>),
+    mut push: impl FnMut(WorkItem<'a, 'items, T>),
 ) -> Result
 where
     T: Send,
@@ -517,21 +495,16 @@ where
             std::mem::take(fully_resolved_delta_bytes)
         },
     };
-    attach_ref_delta_children(
-        &mut node,
-        &resolved.entry,
-        &resolved.bytes,
-        ref_delta_children,
-        decode.object_hash,
-    )?;
-    let has_children = node.has_children();
+    let ref_delta_children =
+        take_ref_delta_children(&resolved.entry, &resolved.bytes, ref_delta_children, decode.object_hash)?;
+    let has_children = node.has_children() || !ref_delta_children.is_empty();
     inspect(&mut node, level, &resolved, progress, modify_base, objects, size)?;
     let mut reusable = if has_children {
         let resolved = OwnShared::new(resolved);
-        for child in node.into_child_iter() {
+        for child in node.into_child_iter(ref_delta_children) {
             push(WorkItem {
                 level: level + 1,
-                node: child,
+                node: child?,
                 parent: Some(OwnShared::clone(&resolved)),
             });
         }
@@ -565,7 +538,7 @@ where
 /// its end offset, the resolved object bytes, and its delta-tree level. Only a successful inspection increments the
 /// object counter and the total number of resolved bytes; inspector errors abort traversal.
 fn inspect<T, MBFN>(
-    node: &mut Node<'_, T>,
+    node: &mut Node<'_, '_, T>,
     level: u16,
     resolved: &ResolvedBase,
     progress: &dyn Progress,
@@ -706,10 +679,11 @@ mod tests {
             tree.set_pack_entries_end_and_resolve_ref_offsets(pack.len() as u64)?;
             let (_, mut children, _) = tree.take_root_child_and_refs();
             let mut child = children.pop().expect("the tree has one leaf delta");
-            let children = super::ItemSliceSync::new(&mut children);
-            // SAFETY: The leaf delta has no child indices.
-            #[expect(unsafe_code)]
-            let node = unsafe { super::Node::new(&mut child, &children) };
+            let children = super::TakeOnce::new(&mut children)?;
+            let node = super::Node {
+                item: &mut child,
+                child_items: &children,
+            };
             let object_hash = gix_hash::Kind::Sha1;
             let parent = super::OwnShared::new(super::ResolvedBase {
                 entry: data::Entry::from_bytes(&pack, base_offset, object_hash)?,
@@ -817,7 +791,7 @@ mod tests {
         tree.set_pack_entries_end_and_resolve_ref_offsets(pack.len() as u64)?;
         let (_, mut children, _) = tree.take_root_child_and_refs();
         let mut child = children.pop().expect("the tree has one leaf delta");
-        let children = super::ItemSliceSync::new(&mut children);
+        let children = super::TakeOnce::new(&mut children)?;
         let object_hash = gix_hash::Kind::Sha1;
         let parent = super::OwnShared::new(super::ResolvedBase {
             entry: data::Entry::from_bytes(&pack, base_offset, object_hash)?,
@@ -827,9 +801,10 @@ mod tests {
 
         // One byte for the base, four for the full instruction entry, and one for the result.
         for (limit, expected_instruction_len) in [(4, 0), (5, 4), (6, 4)] {
-            // SAFETY: The leaf delta has no child indices.
-            #[expect(unsafe_code)]
-            let node = unsafe { super::Node::new(&mut child, &children) };
+            let node = super::Node {
+                item: &mut child,
+                child_items: &children,
+            };
             let mut delta_bytes = Vec::new();
             let mut result = Vec::new();
             let mut inspected = false;

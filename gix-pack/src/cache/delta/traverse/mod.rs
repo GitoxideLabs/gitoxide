@@ -7,7 +7,7 @@ use gix_parallel::{Mutable, OwnShared};
 use gix_utils::progress::{self, DynNestedProgress, Progress};
 
 use crate::{
-    cache::delta::{Tree, traverse::util::ItemSliceSync, tree::Item},
+    cache::delta::{Tree, traverse::util::TakeOnce, tree::Item},
     data::{DecodeLimits, EntryRange},
 };
 
@@ -144,26 +144,23 @@ where
         let (mut root_items, mut child_items_vec, ref_delta_children) = self.take_root_child_and_refs();
         let ref_delta_children =
             (!ref_delta_children.is_empty()).then(|| OwnShared::new(Mutable::new(ref_delta_children)));
-        let child_items = ItemSliceSync::new(&mut child_items_vec);
-        // SAFETY: Both item slices come from the same Tree, whose child-index uniqueness invariant still holds.
-        #[expect(unsafe_code)]
-        unsafe {
-            resolve::all(
-                &mut root_items,
-                &child_items,
-                thread_limit,
-                num_objects,
-                object_counter.clone(),
-                size_counter,
-                &resolver_progress,
-                resolve,
-                resolve_data,
-                inspect_object,
-                ref_delta_children.clone(),
-                decode,
-                should_interrupt,
-            )?;
-        }
+        let child_items = TakeOnce::new(&mut child_items_vec)?;
+        resolve::all(
+            &mut root_items,
+            &child_items,
+            thread_limit,
+            num_objects,
+            object_counter.clone(),
+            size_counter,
+            &resolver_progress,
+            resolve,
+            resolve_data,
+            inspect_object,
+            ref_delta_children.clone(),
+            decode,
+            should_interrupt,
+        )?;
+        drop(child_items);
 
         if let Some(ref_delta_children) = ref_delta_children
             && let Some((base_id, _children)) = threading::lock(&ref_delta_children).first_key_value()
