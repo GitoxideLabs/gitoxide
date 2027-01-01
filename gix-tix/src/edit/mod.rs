@@ -155,8 +155,10 @@ pub(crate) fn edit_document_without_terminal(
     document: &[u8],
     filename: &str,
 ) -> Result<Option<Vec<u8>>> {
+    // Avoid the names of other edits and leftover files, and keep the `.md` extension for editors.
+    let extension = format!("{}.md", gix::utils::rng::usize(..));
     let mut tempfile = gix::tempfile::writable_at(
-        std::env::temp_dir().join(filename),
+        std::env::temp_dir().join(filename).with_extension(extension),
         gix::tempfile::ContainingDirectory::Exists,
         gix::tempfile::AutoRemove::Tempfile,
     )
@@ -414,6 +416,23 @@ mod tests {
             diagnostic.values["program"],
             editor_path.into(),
             "the missing editor path remains in metadata"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn edits_with_the_same_filename_use_separate_markdown_files() -> gix::error::TestResult {
+        let edited_path = || -> gix::Result<Vec<u8>> {
+            let editor = gix::command::prepare("printf %s \"$1\" > \"$1\"; : \"$@\"").with_shell();
+            let edited = edit_document_without_terminal(editor, b"original\n", "tix-editor-name.md")?;
+            Ok(edited.expect("the editor replaces the document with its path"))
+        };
+        let (first, second) = (edited_path()?, edited_path()?);
+        assert_ne!(first, second, "each edit has its own path");
+        assert!(
+            first.ends_with(b".md") && second.ends_with(b".md"),
+            "editors can recognize Markdown"
         );
         Ok(())
     }
