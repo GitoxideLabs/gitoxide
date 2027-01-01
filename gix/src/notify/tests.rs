@@ -1313,6 +1313,37 @@ fn precomposition_preserves_native_scopes_below_a_decomposed_root() {
 }
 
 #[test]
+fn worktree_directory_scope_depends_on_child_coverage() {
+    use plumbing::EventScope::{Entry, Subtree};
+
+    let now = Instant::now();
+    for (path, path_kind, scope, recursive, invalidated) in [
+        ("/repo", PathKind::Any, Entry, false, false),
+        ("/repo/src", PathKind::Directory, Entry, true, false),
+        ("/repo/src", PathKind::Directory, Subtree, true, true),
+        ("/repo/src/deep", PathKind::Directory, Entry, true, false),
+        ("/repo/src/deep", PathKind::Directory, Entry, false, true),
+        ("/repo/src/file", PathKind::Any, Entry, true, true),
+    ] {
+        let mut monitor = monitor();
+        monitor.worktree.registered.insert("/repo/src".into(), recursive);
+        let mut change = event(path, EventKind::Modify, path_kind);
+        change.scope = scope;
+        monitor.observe(&change, true, now);
+        assert_eq!(
+            monitor.take_changes(now).worktree.is_some(),
+            invalidated,
+            "{change:?}, recursive={recursive}"
+        );
+        assert_eq!(
+            monitor.maintenance.is_some(),
+            invalidated && path_kind == PathKind::Directory,
+            "only directory hints that can include child changes need inventory maintenance: {change:?}"
+        );
+    }
+}
+
+#[test]
 fn directory_replacement_rebuilds_native_handles() {
     let now = Instant::now();
     let mut monitor = monitor();
