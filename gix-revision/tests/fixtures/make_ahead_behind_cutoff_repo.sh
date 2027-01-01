@@ -20,6 +20,8 @@ record() {
   git tag "$scenario-base" "$base"
   git tag "$scenario-tip" "$tip"
   GIT_TEST_COMMIT_GRAPH=0 git -c core.commitGraph=false rev-list --left-right --count "$tip...$base" >"$scenario.count"
+  # gix-traverse hides the base directly, without first computing merge bases.
+  GIT_TEST_COMMIT_GRAPH=0 git -c core.commitGraph=false rev-list "$tip" "^$base" >"$scenario.baseline"
 }
 
 # Keep a long shared tail to check that neither walk needs to load it all.
@@ -72,3 +74,4 @@ record late "$(commit_at 500 "${parents[@]}")" -p "$root"
 # Git's revision walk still applies its date cutoff with a commit-graph.
 git -c core.commitGraph=true -c commitGraph.generationVersion=1 commit-graph write --reachable
 git -c core.commitGraph=true rev-list --left-right --count seven-tip...seven-base >seven.graph.count
+git -c core.commitGraph=true rev-list seven-tip ^seven-base >seven.graph.baseline

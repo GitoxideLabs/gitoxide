@@ -16,6 +16,7 @@ pub struct Simple<Find, Predicate, CommitGraph = gix_commitgraph::Graph> {
     state: simple::State,
     parents: Parents,
     sorting: simple::Sorting,
+    require_exact: bool,
 }
 
 /// Simple ancestors traversal, without the need to keep track of graph-state.
@@ -41,6 +42,7 @@ pub struct Topo<Find, Predicate> {
     parents_pool: Vec<topo::CommitIdx>,
     /// Graphless first-parent walks handle hidden side ancestry in the separate frontier walk.
     odb_first_parent_only: bool,
+    require_exact: bool,
     explore_queue: PriorityQueue<u64, topo::CommitIdx>,
     indegree_queue: PriorityQueue<u64, topo::CommitIdx>,
     topo_queue: topo::iter::Queue,

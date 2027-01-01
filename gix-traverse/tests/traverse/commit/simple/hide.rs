@@ -147,6 +147,63 @@ fn skewed_dates_do_not_expose_hidden_ancestors() -> gix_testtools::TestResult {
 }
 
 #[test]
+fn hidden_date_cutoff_matches_git_unless_exact() -> gix_testtools::TestResult {
+    fn ids(
+        walk: impl Iterator<Item = gix_error::Result<gix_traverse::commit::Info>>,
+    ) -> gix_error::Result<Vec<ObjectId>> {
+        walk.map(|item| item.map(|info| info.id)).collect()
+    }
+
+    let dir = fixture("../../../gix-revision/tests/fixtures/make_ahead_behind_cutoff_repo.sh")?;
+    let odb = odb_at(dir.join(".git/objects"))?;
+    let graph = commit_graph(odb.store_ref()).expect("the fixture writes a v1 graph");
+    let mut metadata = Default::default();
+    for scenario in ["tied", "six", "seven", "backdated", "late", "ordered", "skewed"] {
+        let tag = |side: &str| -> gix_testtools::TestResult<_> {
+            let hex = std::fs::read_to_string(dir.join(format!(".git/refs/tags/{scenario}-{side}")))?;
+            Ok(ObjectId::from_hex(hex.trim().as_bytes())?)
+        };
+        let tip_commit_id = tag("tip")?;
+        let base_commit_id = tag("base")?;
+        let baseline = rev_list_baseline(&dir, scenario)?;
+        let walk = || Simple::new([tip_commit_id], &odb);
+        let exact = [tip_commit_id];
+        if scenario == "seven" {
+            assert_eq!(baseline.len(), 2, "Git exposes the shared root beyond the date cutoff");
+            assert_eq!(
+                rev_list_baseline(&dir, "seven.graph")?,
+                baseline,
+                "Git applies its date cutoff even with a v1 graph"
+            );
+        }
+        assert_eq!(
+            ids(walk().with_commit_graph(Some(&graph)).hide([base_commit_id])?)?,
+            exact,
+            "{scenario}: a commit-graph prevents date-based exclusions from stopping early"
+        );
+        // Populate the cache with all ancestors first. Only the current walk may influence the cutoff.
+        for require_exact in [true, false] {
+            let expected = if require_exact { &exact[..] } else { &baseline[..] };
+            let simple = || walk().require_exact(require_exact);
+            let topo = gix_traverse::commit::topo::Builder::from_iters(&odb, [tip_commit_id], Some([base_commit_id]))
+                .require_exact(require_exact);
+            assert_eq!(
+                ids(simple().hide([base_commit_id])?)?,
+                expected,
+                "{scenario}: simple, exact={require_exact}"
+            );
+            assert_eq!(
+                ids(simple().hide_with_cache(vec![base_commit_id], &mut metadata)?)?,
+                expected,
+                "{scenario}: cached, exact={require_exact}"
+            );
+            assert_eq!(ids(topo.build()?)?, expected, "{scenario}: topo, exact={require_exact}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn skewed_hidden_boundaries_match_git() -> gix_testtools::TestResult {
     for (repo_name, visible, hidden) in [
         ("skewed_merge", vec!["visible"], vec!["hidden"]),
