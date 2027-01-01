@@ -135,7 +135,9 @@ mod is_active_platform {
             .map(|name| {
                 (
                     name.to_str().expect("valid"),
-                    platform.is_active(config, name, &mut attributes).expect("valid"),
+                    platform
+                        .is_active(module, config, name, &mut attributes)
+                        .expect("valid"),
                 )
             })
             .collect())
@@ -204,10 +206,11 @@ mod is_active_platform {
             &[
                 ("submodule", false),
                 ("a/b", false),
-                (".a/..c", true),
+                (".a/..c", false),
                 (r"a/d\", false),
                 (r"a\e", false)
-            ]
+            ],
+            r"`.a/..c` is excluded as well as its path is `a\c`"
         );
         Ok(())
     }
@@ -242,6 +245,79 @@ mod is_active_platform {
                 (r"a/d\", true),
                 (r"a\e", true)
             ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pathspecs_match_the_path_instead_of_the_name() -> gix_testtools::TestResult {
+        let root = gix_testtools::scripted_fixture_read_only("active-by-path.sh")?.join("clone");
+        let module =
+            gix_submodule::File::from_bytes(&std::fs::read(root.join(".gitmodules"))?, None, &Default::default())?;
+        let config = gix_config::File::from_bytes_no_includes(
+            &std::fs::read(root.join("config"))?,
+            gix_config::file::Metadata::default(),
+            Default::default(),
+        )?;
+        let baseline = std::fs::read_to_string(root.join("baseline.git"))?;
+        let expected: Vec<_> = module
+            .names()
+            .map(|name| {
+                let name = name.to_str().expect("valid");
+                (
+                    name,
+                    baseline.lines().any(|line| line == format!("submodule.{name}.url")),
+                )
+            })
+            .collect();
+        assert_eq!(
+            expected,
+            &[
+                ("docs", true),
+                ("libs/two", false),
+                ("libs/three", false),
+                ("excluded", true)
+            ],
+            "Git selects submodules by path"
+        );
+        assert_eq!(
+            assume_valid_active_state(&module, &config, Default::default())?,
+            expected,
+            "the active state is the same as in Git"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn submodules_without_a_valid_path_cannot_match_pathspecs() -> gix_testtools::TestResult {
+        let module = super::submodule(
+            r#"
+            [submodule "missing"]
+                url = ../source
+            [submodule "invalid"]
+                path = ../outside
+            "#,
+        );
+        let config = gix_config::File::from_str(
+            r#"
+            [submodule]
+                active = .
+            [submodule "missing"]
+                url = ../source
+            "#,
+        )?;
+        let mut platform = module.is_active_platform(&config, Default::default())?;
+        let mut attributes = |_: &BStr, _, _, _: &mut _| unreachable!("shouldn't be called");
+        assert!(
+            !platform.is_active(&module, &config, "missing".into(), &mut attributes)?,
+            "there is no path to match, and the URL doesn't matter if `submodule.active` is set"
+        );
+        assert!(
+            platform
+                .is_active(&module, &config, "invalid".into(), &mut attributes)
+                .expect_err("invalid paths aren't matched")
+                .is_validation(),
+            "the same error as when accessing the path"
         );
         Ok(())
     }
@@ -794,7 +870,7 @@ url = ../override
     )?;
     let mut active = file.is_active_platform(&config, Default::default())?;
     assert!(
-        active.is_active(&config, name, &mut |_, _, _, _| Ok(()))?,
+        active.is_active(&file, &config, name, &mut |_, _, _, _| Ok(()))?,
         "explicit activity uses the literal submodule name"
     );
     Ok(())
