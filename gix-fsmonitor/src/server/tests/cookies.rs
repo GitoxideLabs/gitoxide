@@ -53,6 +53,7 @@ fn event(path: PathBuf) -> Event {
         paths: vec![path],
         kind: EventKind::Create,
         path_kind: PathKind::File,
+        scope: gix_notify::EventScope::Subtree,
     }
 }
 
@@ -116,6 +117,7 @@ impl server::EventSource for Source {
                     ],
                     kind,
                     path_kind: PathKind::Directory,
+                    scope: gix_notify::EventScope::Subtree,
                 });
                 self.sequence += 1;
                 batch.sequence = self.sequence;

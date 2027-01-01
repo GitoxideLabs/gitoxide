@@ -7,7 +7,7 @@ use std::{
 };
 
 use gix_error::{ErrorExt, TestResult};
-use gix_notify::{Budget, Event, EventKind, Loss, Options, PathKind, SynchronizeError, Watch, Watcher};
+use gix_notify::{Budget, Event, EventKind, EventScope, Loss, Options, PathKind, SynchronizeError, Watch, Watcher};
 use gix_parallel::{Mutable, OwnShared, lock};
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 
@@ -89,6 +89,15 @@ fn recursive_delivery_preserves_unicode_and_vanished_names() -> TestResult {
         events.iter().all(|event| event.path_kind != PathKind::Directory),
         "a vanished name doesn't invalidate the other entries of its directory: {events:?}"
     );
+    // A literal name and an unresolved DOS alias are indistinguishable after removal.
+    let ambiguous = nested.join("LONGNA~1.TXT");
+    std::fs::write(&ambiguous, "temporary")?;
+    std::fs::remove_file(&ambiguous)?;
+    observe(&mut watcher, &receive, |events| {
+        events.iter().any(|event| {
+            event.kind == EventKind::Modify && event.scope == EventScope::Subtree && event.paths.contains(&nested)
+        })
+    });
     std::fs::remove_dir(&nested)?;
     observe(&mut watcher, &receive, |events| {
         events.iter().any(|event| {

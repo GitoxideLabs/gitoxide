@@ -141,6 +141,7 @@ fn observe(
                     paths: vec![path.clone()],
                     kind: EventKind::Modify,
                     path_kind: PathKind::File,
+                    scope: crate::EventScope::Entry,
                 });
             }
             *state = next;

@@ -156,5 +156,6 @@ pub(super) fn translate(event: notify::Event) -> Option<Event> {
         paths: event.paths,
         kind,
         path_kind,
+        scope: crate::EventScope::Subtree,
     })
 }

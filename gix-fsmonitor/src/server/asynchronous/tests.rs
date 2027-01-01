@@ -239,6 +239,7 @@ async fn async_responses_use_the_shared_loss_generation_and_deadline_rules() -> 
                 paths: vec![worktree.join("changed")],
                 kind: gix_notify::EventKind::Modify,
                 path_kind: gix_notify::PathKind::File,
+                scope: gix_notify::EventScope::Entry,
             }],
             loss,
             error: None,

@@ -22,8 +22,9 @@
 //!    Changing the desired watches with `replace()` also requires a new baseline. Otherwise,
 //!    reconcile the paths in each [`Event`] with the current filesystem. Its [`EventKind`] hints at
 //!    what changed, and its [`PathKind`] hints at whether a path names a file or directory; neither
-//!    is authoritative. Invalidate every supplied rename path, and consider descendants when a
-//!    directory changes. Keep draining while [`Batch::more`] indicates queued work, allowing other
+//!    is authoritative. Invalidate every supplied rename path. For watched directories, use
+//!    [`Event::scope`] to decide whether to revisit descendants. Keep draining while
+//!    [`Batch::more`] indicates queued work, allowing other
 //!    event-loop work between batches as needed.
 //!
 //! For a small set of individual names that can be missing or atomically replaced, use
@@ -131,10 +132,16 @@
 //! Windows retains a 64 KiB read buffer per native directory registration, in addition to the
 //! bounded application queue. File watches share their parent's registration and filter sibling
 //! events. Shallow and outer directory reads remember immediate child directory names so that
-//! removal can invalidate just that subtree. Vanished names with a `~` may be short aliases and
-//! widen to a parent directory modification. Identity checks run before delivery and periodically
+//! removal can invalidate just that subtree. Identity checks run before delivery and periodically
 //! while idle using [`Options::root_check_interval`]. A retained parent read can observe a missing
 //! child and rearm it on return. Losing an outer root still requires re-registration.
+//!
+//! Windows native notifications can report either a long name or its 8.3 alias without saying which.
+//! The backend expands existing aliases. Once a name disappears, it treats a `~` in the unresolved
+//! components as a possible generated alias and widens the event to a parent [`EventScope::Subtree`]
+//! unless it recognizes the directory. This can invalidate siblings of a literal `~` name. Conversely,
+//! a manually assigned alias without `~` is reported as written, so a watch for the long name can
+//! miss its removal or rename. Polling does not use this heuristic.
 //!
 //! # Async integration (`async` feature)
 //!
@@ -298,12 +305,23 @@ pub enum EventKind {
 pub enum PathKind {
     /// The backend did not identify the object reliably; it may be a directory.
     /// Windows directory notifications lack an object type even for ordinary file writes.
-    /// In these, [`EventKind::Modify`] of a watched directory doesn't extend to its entries, which have their own events.
     Any,
     /// A file or other non-directory entry, such as a symlink on Linux.
     File,
     /// A directory, whose descendants may need reconciliation as well.
     Directory,
+}
+
+/// How to reconcile a change when the affected path is itself a watched directory.
+///
+/// Without coverage of its children, either scope may be the only evidence that an entry changed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EventScope {
+    /// Reconcile the named entry itself. Changes to its watched children are reported separately.
+    Entry,
+    /// Reconcile the named entry and its descendants. A child event may be missing, for example
+    /// when polling detects only a directory timestamp change or a native name couldn't be resolved.
+    Subtree,
 }
 
 /// One related group of paths to reconcile.
@@ -315,6 +333,8 @@ pub struct Event {
     pub kind: EventKind,
     /// The affected object type, when known.
     pub path_kind: PathKind,
+    /// Whether a watched directory's children need reconciliation, independent of its type hint.
+    pub scope: EventScope,
 }
 
 /// Why incremental observations are insufficient.

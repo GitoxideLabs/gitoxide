@@ -10,7 +10,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ACTION_RENAMED_OLD_NAME, GetLongPathNameW,
 };
 
-use crate::{Event, EventKind, PathKind};
+use crate::{Event, EventKind, EventScope, PathKind};
 
 /// Decode the initialized portion of a `ReadDirectoryChangesW` buffer without assuming alignment.
 pub(super) fn events(directory: &Path, mut bytes: &[u8]) -> io::Result<Vec<Event>> {
@@ -59,6 +59,13 @@ pub(super) fn events(directory: &Path, mut bytes: &[u8]) -> io::Result<Vec<Event
         events.push(Event {
             paths: vec![directory.join(path)],
             kind,
+            // Creating and removing children also updates the directory's own metadata.
+            // A read covering the directory reports the affected children separately.
+            scope: if kind == EventKind::Modify {
+                EventScope::Entry
+            } else {
+                EventScope::Subtree
+            },
             // The record has no object type, and a filesystem lookup would race the change.
             path_kind: PathKind::Any,
         });
@@ -95,11 +102,12 @@ pub(super) fn long_path(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// Expand the 8.3 aliases in `path`, like `LONGNA~1.TXT`. Windows reports them if they were used to open it.
+/// Expand 8.3 names in `path`. For a possible vanished alias, return the closest surviving parent
+/// within `directory` and `true` so the caller can widen the invalidation.
 ///
-/// Names that vanished can't be expanded, and are kept as they are unless they contain a `~`, like the
-/// aliases that NTFS generates. Then return the closest surviving parent within `directory`, and `true`.
-/// Other aliases aren't recognized.
+/// `FILE_NOTIFY_INFORMATION` doesn't distinguish a short name from a long one, and `GetLongPathNameW`
+/// needs a live entry. Even a name cache can miss a file created and deleted between reads. Only apply
+/// the `~` fallback to the unresolved suffix, never to the successfully expanded prefix.
 pub(super) fn long_path_or_parent(path: &Path, directory: &Path) -> io::Result<(PathBuf, bool)> {
     let mut current = path;
     loop {
@@ -227,6 +235,11 @@ mod tests {
         assert_eq!(decoded.len(), expected.len(), "every native record is retained");
         for (index, (event, (_, kind))) in decoded.iter().zip(expected).enumerate() {
             assert_eq!(event.kind, kind, "both halves of a rename invalidate their paths");
+            assert_eq!(
+                event.scope == EventScope::Entry,
+                kind == EventKind::Modify,
+                "only direct modifications have independent child notifications"
+            );
             assert_eq!(
                 event.path_kind,
                 PathKind::Any,

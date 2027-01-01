@@ -760,6 +760,7 @@ unsafe extern "C-unwind" fn callback(
                     paths: vec![path.to_owned()],
                     kind,
                     path_kind,
+                    scope: crate::EventScope::Subtree,
                 });
             }
         }

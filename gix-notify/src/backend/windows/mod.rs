@@ -198,6 +198,7 @@ fn directory_event(path: PathBuf, kind: EventKind) -> Event {
         paths: vec![path],
         kind,
         path_kind: PathKind::Directory,
+        scope: crate::EventScope::Subtree,
     }
 }
 
@@ -657,7 +658,7 @@ impl Streams {
             self.check_roots()?;
         } else if self.canonical {
             let mut repairs = Vec::new();
-            let topology = |event: &&Event| event.kind != EventKind::Modify || event.path_kind == PathKind::Directory;
+            let topology = |event: &&Event| event.scope == crate::EventScope::Subtree;
             let mut paths = events.iter().filter(topology).flat_map(|event| &event.paths).peekable();
             if paths.peek().is_some() {
                 // Check missing registrations even if the name returned with different
@@ -760,6 +761,7 @@ mod tests {
             paths: vec![PathBuf::from(path)],
             kind: crate::EventKind::Create,
             path_kind: crate::PathKind::File,
+            scope: crate::EventScope::Subtree,
         }
     }
 
