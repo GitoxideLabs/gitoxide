@@ -26,6 +26,14 @@ defaults:
   run:
     shell: bash # Use `bash` even in the Windows jobs.
 
+env:
+  # A missing variable can compare equal to '0'. Use an empty string in its place.
+  RELEASE_MODE: >-
+    ${{ case(
+      contains(fromJSON('["true", "yes", "1"]'), vars.DRY_RUN_RELEASE || ''), 'draft',
+      contains(fromJSON('["false", "no", "0"]'), vars.DRY_RUN_RELEASE || ''), 'publish',
+      'invalid') }}
+
 jobs:
   # Create a draft release, initially with no binary assets attached.
   create-release:
@@ -39,6 +47,12 @@ jobs:
     #      VERSION: TEST-0.0.0
 
     steps:
+      - name: Reject an invalid DRY_RUN_RELEASE
+        if: env.RELEASE_MODE != 'draft' && env.RELEASE_MODE != 'publish'
+        run: |
+          echo '::error::Set the Actions variable DRY_RUN_RELEASE to "true", "yes" or "1" to keep the release a draft, or "false", "no" or "0" to allow publication.'
+          exit 1
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -82,6 +96,7 @@ jobs:
 
     outputs:
       version: ${{ env.VERSION }}
+      mode: ${{ env.RELEASE_MODE }}
 
   # Build for a particular feature and target, and attach an archive for it.
   build-release:
@@ -395,6 +410,15 @@ jobs:
       VERSION: ${{ needs.create-release.outputs.version }}
 
     steps:
+      # A partial rerun can reuse the draft job's outputs but see new repository variables.
+      - name: Check that the release mode still matches the draft
+        if: needs.create-release.outputs.mode != env.RELEASE_MODE
+        run: |
+          echo "::error::DRY_RUN_RELEASE must select the same mode as when the draft was created. Expected '$SAVED_MODE', got '$RELEASE_MODE'."
+          exit 1
+        env:
+          SAVED_MODE: ${{ needs.create-release.outputs.mode }}
+
       - name: Discover assets
         run: |
           gh release --repo="$REPOSITORY" view "$VERSION" --json assets --jq '.assets.[].name' > assets.txt
@@ -447,7 +471,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Publish the release
-        if: vars.DRY_RUN_RELEASE != 'true' && vars.DRY_RUN_RELEASE != 'yes' && vars.DRY_RUN_RELEASE != '1'
+        if: needs.create-release.outputs.mode == 'publish' && env.RELEASE_MODE == 'publish'
         run: gh release --repo="$REPOSITORY" edit "$VERSION" --draft=false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -530,6 +554,8 @@ jobs:
           }' -F discussionId="$DISCUSSION_ID" -F body="$comment_body"
 
   installation:
+    needs: [create-release]
+
     strategy:
       matrix:
         build: [win-msvc, win-gnu, win32-msvc, win32-gnu]
