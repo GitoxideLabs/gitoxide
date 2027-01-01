@@ -198,7 +198,7 @@ impl<F: Flags + Copy> Queue<F> {
             if let Some(commit_id) = self.revisit.pop() {
                 // Reopening a pruned edge isn't another step into excluded history.
                 let (flags, parents) = store.painted(&commit_id).expect("a pruned commit has paint");
-                return Some((commit_id, *flags, parents.clone()));
+                return Some((commit_id, *flags, SmallVec::from_slice(parents)));
             }
             if self.last_excluded && !self.still_interesting() {
                 // A backdated tip may have exposed an ancestor after its excluded child was queued.
@@ -212,37 +212,14 @@ impl<F: Flags + Copy> Queue<F> {
         } else if self.interesting == 0 && self.outside == 0 && self.ordered {
             return None;
         }
-        let (commit_id, time) = self.next_commit(store)?;
-        let (flags, parents) = store.painted(&commit_id).expect("queued commits have paint");
-        flags.remove(self.enqueued);
-        self.last_excluded = flags.contains(self.excluded);
-        if !self.last_excluded {
-            self.interesting -= 1;
-            self.last_interesting = time.expect("only excluded commits can be deferred");
-        }
-        Some((commit_id, *flags, parents.clone()))
-    }
 
-    fn still_interesting(&mut self) -> bool {
-        let newest = self.commits.peek().map(|((_, time, _), _)| *time);
-        if self.interesting != 0 || newest.is_some_and(|time| time >= self.last_interesting) {
-            self.lookahead = LOOKAHEAD;
-        } else {
-            self.lookahead -= 1;
-        }
-        self.lookahead != 0
-    }
-
-    fn next_commit(&mut self, store: &mut impl Store<F>) -> Option<(ObjectId, Option<SecondsSinceUnixEpoch>)> {
         // With corrected dates, defer excluded commits whose topological level is too low to
         // reach the next interesting commit. Deferred commits never participate in a date cutoff.
         while let Some((_, &(commit_id, level))) = self.commits.peek() {
+            let (flags, parents) = store.painted(&commit_id).expect("queued commits have paint");
+            let excluded = flags.contains(self.excluded);
             if let Some(level) = level
-                && store
-                    .painted(&commit_id)
-                    .expect("queued commits have paint")
-                    .0
-                    .contains(self.excluded)
+                && excluded
             {
                 self.deferred.insert(level, commit_id);
                 self.commits.pop_value();
@@ -257,9 +234,28 @@ impl<F: Flags + Copy> Queue<F> {
             }
             let ((generation, time, _), _) = self.commits.pop()?;
             self.outside -= usize::from(generation == u64::MAX);
-            return Some((commit_id, Some(time)));
+            flags.remove(self.enqueued);
+            self.last_excluded = excluded;
+            if !excluded {
+                self.interesting -= 1;
+                self.last_interesting = time;
+            }
+            return Some((commit_id, *flags, SmallVec::from_slice(parents)));
         }
-        self.deferred.pop_value().map(|id| (id, None))
+        let commit_id = self.deferred.pop_value()?;
+        let (flags, parents) = store.painted(&commit_id).expect("deferred commits have paint");
+        flags.remove(self.enqueued);
+        Some((commit_id, *flags, SmallVec::from_slice(parents)))
+    }
+
+    fn still_interesting(&mut self) -> bool {
+        let newest = self.commits.peek().map(|((_, time, _), _)| *time);
+        if self.interesting != 0 || newest.is_some_and(|time| time >= self.last_interesting) {
+            self.lookahead = LOOKAHEAD;
+        } else {
+            self.lookahead -= 1;
+        }
+        self.lookahead != 0
     }
 
     fn propagate_exclusion(&mut self, commit_id: ObjectId, parents: &[ObjectId]) {
