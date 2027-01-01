@@ -403,7 +403,9 @@ impl Diff {
                 if options.hide_modifications {
                     match file.path.kind {
                         ChangeKind::Added | ChangeKind::Deleted | ChangeKind::Renamed => {}
-                        ChangeKind::Modified if outline.as_ref().is_ok_and(|lines| !lines.is_empty()) => {}
+                        // Without an outline, there may be additions, deletions, or renames that can't be shown.
+                        ChangeKind::Modified
+                            if file.language.is_some() && !outline.as_ref().is_ok_and(Vec::is_empty) => {}
                         _ => return None,
                     }
                 }
@@ -2150,6 +2152,30 @@ mod tests {
                 "the whole outline contains {content}: {output}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn hiding_modifications_keeps_supported_files_whose_outline_is_unavailable() -> TestResult {
+        let repository = repository()?;
+        let mut diff = prepare_commit_with_repository(&repository, target(&repository, "tip", 0)?, "updated".into())?;
+        let file = diff
+            .files
+            .iter_mut()
+            .find(|file| file.path.path == "Cargo.toml")
+            .expect("the fixture modifies this file");
+        file.outline = Err("the reason".into());
+        let mut settings = crate::App::new(24).structural_diff_settings;
+        settings.options.hide_modifications = true;
+        let output = text(&View::new(&diff, &mut settings, &Palette::default(), false).lines);
+        assert!(
+            output.contains("M Cargo.toml") && output.contains("Outline unavailable: the reason"),
+            "the file might contain additions, so it stays visible with a warning: {output}"
+        );
+        assert!(
+            !output.contains("unsupported.txt"),
+            "files that can never have an outline stay hidden"
+        );
         Ok(())
     }
 
