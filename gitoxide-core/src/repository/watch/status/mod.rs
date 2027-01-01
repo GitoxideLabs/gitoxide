@@ -28,10 +28,14 @@ use crate::repository::status::{
 /// Options for watching status.
 #[derive(Clone, Copy)]
 pub struct StatusOptions {
+    /// Override the status I/O worker count for each repository.
     pub thread_limit: Option<usize>,
+    pub worktrees: Option<std::num::NonZeroUsize>,
     pub poll_interval: Duration,
     pub retry_interval: Duration,
 
+    /// Print the status log with terminal colors.
+    pub color: bool,
     /// How repository monitors share filesystem watches.
     pub pool: PoolMode,
     /// Enable live snapshots. The callback returns the terminal's (columns, rows) to use its alternate
@@ -54,19 +58,20 @@ pub enum PoolMode {
 }
 
 /// Show status from every checkout of the selected repositories, including newly
-/// discovered nested repositories. `open` selects the primary repository and can rediscover it on reload.
+/// discovered nested repositories. `open` rediscovers the primary `repo` on reload.
 /// Paths in `additional_repos` are opened directly using the primary repository's options without inheriting its trust.
+/// Each repository shares its status I/O workers across its checkouts.
 /// Use `settings` to configure watch pooling and refresh scheduling. When discovery exceeds the polling interval,
 /// recheck the live repositories before opening more nested repositories.
-/// Write events to `out` and diagnostics to `err`, enable terminal styling with `color`, and stop when
+/// Write events to `out` and diagnostics to `err`, use `settings` for terminal styling, and stop when
 /// `should_interrupt` returns true.
 pub fn status(
+    repo: Repository,
     mut open: impl FnMut() -> Result<Repository>,
     additional_repos: &[PathBuf],
     settings: StatusOptions,
     mut out: impl Write,
     mut err: impl Write,
-    color: bool,
     mut should_interrupt: impl FnMut() -> bool,
 ) -> Result<()> {
     if should_interrupt() {
@@ -80,7 +85,8 @@ pub fn status(
         PoolMode::PerRepository => Some(WatchPool::default()),
         PoolMode::Shared => shared_pool.clone(),
     };
-    let mut roots = vec![Root::new(&open()?, None, settings, pool_for_project())?];
+    let mut roots = vec![Root::new(&repo, None, settings, pool_for_project())?];
+    drop(repo);
     let directory = checkout_path(roots[0].project.monitor.layout());
     let base = directory.parent().unwrap_or(directory).to_owned();
     for path in additional_repos {
@@ -111,7 +117,7 @@ pub fn status(
         start: Instant::now(),
         view: &mut view,
         err: &mut err,
-        color,
+        color: settings.color,
         interactive: interactive.as_mut(),
     };
     'watch: loop {
@@ -221,7 +227,7 @@ pub fn status(
                     .iter()
                     .map(|root| &root.project)
                     .chain(next.values().map(|(_, p)| p));
-                body = Some(snapshot(projects, &retries, &base, color)?);
+                body = Some(snapshot(projects, &retries, &base, settings.color)?);
             }
             log.view.update(body, (interactive.terminal_size)()).or_error()?;
         } else {
@@ -383,10 +389,12 @@ impl Project {
         Ok(())
     }
 
-    fn new(repo: &Repository, settings: StatusOptions, pool: Option<WatchPool>) -> Result<Self> {
+    fn new(repo: &Repository, settings: StatusOptions, watch_pool: Option<WatchPool>) -> Result<Self> {
         Ok(Self {
             monitor: repo.monitor(gix::notify::Options {
-                watch_pool: pool,
+                watch_pool,
+                thread_pool: Some(repo.status_thread_pool(settings.thread_limit, Some(Duration::from_secs(5)))?),
+                worktree_limit: settings.worktrees,
                 all_worktrees: true,
                 poll_interval: settings.poll_interval,
                 retry_interval: settings.retry_interval,
@@ -479,6 +487,7 @@ impl Project {
         }
         let empty = Changes::default();
         let now = Instant::now();
+        let mut jobs = Vec::new();
         for layout in std::iter::once(selected).chain(self.monitor.other_worktrees()) {
             if self.monitor.is_primary_missing() || gix::interrupt::is_triggered() {
                 break;
@@ -516,15 +525,29 @@ impl Project {
             if !checkout.due(hints, now) {
                 continue;
             }
-            let mut lines = Vec::new();
-            let was_retrying = checkout.retry.is_some();
-            let result = checkout.refresh(&self.monitor, layout, hints, settings, &mut lines, &mut log);
+            jobs.push((layout, hints, std::mem::take(checkout), Vec::new(), false, Ok(())));
+        }
+        let pool = self
+            .monitor
+            .options()
+            .thread_pool
+            .as_ref()
+            .expect("watch status creates a status I/O pool for every project");
+        pool.for_each(
+            &mut jobs,
+            settings.worktrees.map_or(pool.size(), Into::into),
+            |(layout, hints, checkout, lines, redraw, result)| {
+                if !gix::interrupt::is_triggered() {
+                    *result = checkout.refresh(&self.monitor, layout, hints, settings, lines, redraw);
+                }
+            },
+        );
+        // Publish in discovery order regardless of which checkout finished first.
+        for (layout, _, mut checkout, lines, mut redraw, result) in jobs {
+            let directory = checkout_path(layout);
             match result {
                 Ok(()) => {
-                    checkout.retry = None;
-                    if was_retrying && let Some(interactive) = &mut log.interactive {
-                        interactive.redraw = true;
-                    }
+                    redraw |= checkout.retry.take().is_some();
                 }
                 Err(error) if !gix::interrupt::is_triggered() => {
                     // Reopening a checkout or reading HEAD can fail before status gets a chance to run.
@@ -535,9 +558,13 @@ impl Project {
                 }
                 Err(_) => break,
             }
+            if let Some(interactive) = &mut log.interactive {
+                interactive.redraw |= redraw;
+            }
             if !lines.is_empty() {
                 log.event(directory, &checkout.head, &lines)?;
             }
+            self.checkouts.insert(layout.git_dir.clone(), checkout);
         }
         let now = Instant::now();
         let poll_interval = self.monitor.options().poll_interval;
@@ -608,15 +635,15 @@ impl Checkout {
         hints: &Changes,
         settings: StatusOptions,
         lines: &mut Vec<String>,
-        log: &mut Log<'_, impl Write>,
+        redraw: &mut bool,
     ) -> Result<()> {
         let repo = monitor.open_worktree(&layout.git_dir)?;
         let initial = self.head.is_empty();
+        let interactive = settings.terminal_size.is_some();
         if self.handle.is_none() && layout.worktree.is_some() {
             self.handle = Some(monitor.worktree_status(
                 &repo,
                 monitor::Options {
-                    thread_limit: settings.thread_limit,
                     untracked_files: settings.untracked_files,
                     ..Default::default()
                 },
@@ -635,7 +662,7 @@ impl Checkout {
                 }
             }
             self.head = head;
-            self.tracking_stale = log.interactive.is_some() && layout.worktree.is_some();
+            self.tracking_stale = interactive && layout.worktree.is_some();
         }
         if initial && layout.worktree.is_none() {
             lines.push("bare repository · metadata only".into());
@@ -654,17 +681,16 @@ impl Checkout {
             }
         }
         // Keep ref changes visible even when status collection fails, and vice versa.
-        let refs_result =
-            if log.interactive.is_none() && (self.refs.is_none() || hints.references || self.retry.is_some()) {
-                display::references(&repo, layout.git_dir == monitor.layout().git_dir).map(|refs| {
-                    if let Some(previous) = self.refs.take() {
-                        display::ref_changes(previous, &refs, lines);
-                    }
-                    self.refs = Some(refs);
-                })
-            } else {
-                Ok(())
-            };
+        let refs_result = if !interactive && (self.refs.is_none() || hints.references || self.retry.is_some()) {
+            display::references(&repo, layout.git_dir == monitor.layout().git_dir).map(|refs| {
+                if let Some(previous) = self.refs.take() {
+                    display::ref_changes(previous, &refs, lines);
+                }
+                self.refs = Some(refs);
+            })
+        } else {
+            Ok(())
+        };
         if let Some(handle) = &mut self.handle
             && handle.refresh_due(Instant::now())
         {
@@ -675,14 +701,19 @@ impl Checkout {
                     if retrying {
                         lines.push("status available again".into());
                     }
-                    log.files(
-                        &repo,
-                        &refresh,
-                        &mut self.highlights,
-                        &mut self.entry_errors,
-                        lines,
-                        was_complete,
-                    );
+                    let changed = self.highlights.refresh(&refresh, &repo);
+                    if interactive {
+                        *redraw |= changed || !was_complete || !refresh.snapshot().is_complete();
+                    } else {
+                        display::status(
+                            &refresh,
+                            repo.workdir(),
+                            &mut self.entry_errors,
+                            lines,
+                            changed.then_some(&self.highlights),
+                            settings.color,
+                        );
+                    }
                 }
                 Err(error) => {
                     let Some(failure) = handle.refresh_failure() else {
@@ -691,24 +722,21 @@ impl Checkout {
                     if gix::interrupt::is_triggered() {
                         return Err(error);
                     }
-                    if !retrying || log.interactive.is_some() {
+                    if !retrying || interactive {
                         lines.push(format!("status unavailable · retrying · {}", failure.message));
                     }
                 }
             }
         }
-        if self.tracking_due()
-            && let Some(interactive) = &mut log.interactive
-        {
-            let tracking = match self
-                .ahead_behind
-                .resolve(&repo, |ahead, behind| display::ahead_behind(ahead, behind, log.color))
-            {
+        if interactive && self.tracking_due() {
+            let tracking = match self.ahead_behind.resolve(&repo, |ahead, behind| {
+                display::ahead_behind(ahead, behind, settings.color)
+            }) {
                 Ok(Some((_, upstream))) => format!(" · {upstream}"),
                 Ok(None) => String::new(),
                 Err(_) => " · [ahead/behind unavailable]".into(),
             };
-            interactive.redraw |= self.tracking != tracking;
+            *redraw |= self.tracking != tracking;
             self.tracking = tracking;
             self.tracking_stale = false;
         }
@@ -722,9 +750,11 @@ mod tests {
 
     fn interactive_settings() -> StatusOptions {
         StatusOptions {
-            thread_limit: None,
+            thread_limit: Some(2),
+            worktrees: None,
             poll_interval: Duration::from_millis(250),
             retry_interval: Duration::from_secs(5),
+            color: false,
             pool: PoolMode::None,
             terminal_size: Some(|| None),
             untracked_files: UntrackedFiles::Files,
@@ -901,6 +931,37 @@ mod tests {
             snapshot.lines().any(|line| line.starts_with("## status unavailable ")),
             "the checkout state comes before the label so it survives clipping"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn each_project_sizes_its_own_status_io_pool() -> gix::error::TestResult {
+        let fixture = gix_testtools::scripted_fixture_read_only("watch-status-pools.sh")?;
+        for (name, configured_threads) in [("one", 2), ("two", 3)] {
+            let repo = gix::open_opts(fixture.join(name), gix::open::Options::isolated())?;
+            for (thread_limit, expected) in [(None, configured_threads), (Some(1), 1)] {
+                let project = Project::new(
+                    &repo,
+                    StatusOptions {
+                        thread_limit,
+                        worktrees: None,
+                        poll_interval: Duration::from_secs(1),
+                        retry_interval: Duration::from_secs(1),
+                        color: false,
+                        pool: PoolMode::None,
+                        terminal_size: None,
+                        untracked_files: UntrackedFiles::Files,
+                    },
+                    None,
+                )?;
+                let pool = project.monitor.options().thread_pool.as_ref().expect("status I/O pool");
+                assert_eq!(
+                    pool.size(),
+                    expected,
+                    "{name} uses its own configured size unless the command sets a thread limit"
+                );
+            }
+        }
         Ok(())
     }
 }

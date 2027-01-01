@@ -1,6 +1,6 @@
 use filetime::FileTime;
 
-use gix_error::{Error, Result};
+use gix_error::{Result, ResultExt, bail, corruption, message};
 
 use crate::{Entry, State, Version, entry, extension};
 
@@ -8,22 +8,20 @@ mod entries;
 ///
 pub mod header;
 
-use gix_error::{ResultExt, bail, corruption, message};
-use gix_parallel::InOrderIter;
-
 use crate::util::read_u32;
 
 /// Options to define how to decode an index state [from bytes][State::from_bytes()].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Options {
-    /// If Some(_), we are allowed to use more than one thread. If Some(N), use no more than N threads. If Some(0)|None, use as many threads
-    /// as there are logical cores.
+    /// Limit the number of index decoding threads independently of status I/O workers.
+    /// Use `Some(1)` for serial decoding. Both `Some(0)` and `None` use the number of logical cores.
     ///
     /// This applies to loading extensions in parallel to entries if the common EOIE extension is available.
-    /// It also allows to use multiple threads for loading entries if the IEOT extension is present.
+    /// Entries can load in parallel with IEOT, or when a large V2 index has fixed-width entries.
     pub thread_limit: Option<usize>,
-    /// The minimum size in bytes to load extensions in their own thread, assuming there is enough `num_threads` available.
-    /// If set to 0, for example, extensions will always be read in their own thread if enough threads are available.
+    /// Only load extensions in a separate thread when their size exceeds this many bytes.
+    /// When entries could use all available threads, prioritize them unless the extensions
+    /// are larger than one thread's share of the entries.
     pub min_extension_block_in_bytes_for_threading: usize,
     /// Set the expected hash of this index if we are read as part of a `link` extension.
     ///
@@ -61,129 +59,73 @@ impl State {
             object_hash,
             version,
         );
-        let (entries, ext, data) = match start_of_extensions {
-            Some(offset) if num_threads > 1 => {
+        let uniform_entries = (num_threads > 1 && version == Version::V2 && num_entries >= 131_072)
+            .then(|| {
+                entries::uniform_v2(
+                    post_header_data,
+                    num_entries as usize,
+                    object_hash.len_in_bytes(),
+                    start_of_extensions.and_then(|offset| offset.checked_sub(header::SIZE)),
+                    num_threads,
+                )
+            })
+            .flatten();
+        let (entries, ext, data) = match (uniform_entries, start_of_extensions) {
+            (Some((entries, extensions)), _) => {
+                let (ext, data) = extension::decode::all(extensions, object_hash)?;
+                (entries, ext, data)
+            }
+            (None, Some(offset)) if num_threads > 1 => {
                 let extensions_data = &data[offset..];
-                let index_offsets_table = extension::index_entry_offset_table::find(extensions_data, object_hash);
-                let (entries_res, ext_res) = gix_parallel::threads(|scope| {
-                    let extension_loading =
-                        (extensions_data.len() > min_extension_block_in_bytes_for_threading).then({
-                            num_threads -= 1;
-                            || {
-                                gix_parallel::build_thread()
-                                    .name("gix-index.from_bytes.load-extensions".into())
-                                    .spawn_scoped(
-                                        scope,
-                                        gix_trace::in_thread(|| extension::decode::all(extensions_data, object_hash)),
-                                    )
-                                    .expect("valid name")
-                            }
-                        });
-                    let entries_res = match index_offsets_table {
-                        Some(entry_offsets) => {
-                            let chunk_size = (entry_offsets.len() as f32 / num_threads as f32).ceil() as usize;
-                            let entry_offsets_chunked = entry_offsets.chunks(chunk_size);
-                            let num_chunks = entry_offsets_chunked.len();
-                            let mut threads = Vec::with_capacity(num_chunks);
-                            for (id, chunks) in entry_offsets_chunked.enumerate() {
-                                let chunks = chunks.to_vec();
-                                threads.push(
-                                    gix_parallel::build_thread()
-                                        .name(format!("gix-index.from_bytes.read-entries.{id}"))
-                                        .spawn_scoped(
-                                            scope,
-                                            gix_trace::in_thread(move || {
-                                                let num_entries_for_chunks =
-                                                    chunks.iter().map(|c| c.num_entries).sum::<u32>() as usize;
-                                                let mut entries = vec_with_capacity(num_entries_for_chunks)?;
-                                                let path_backing_buffer_size_for_chunks =
-                                                    entries::estimate_path_storage_requirements_in_bytes(
-                                                        num_entries_for_chunks as u32,
-                                                        data.len() / num_chunks,
-                                                        start_of_extensions.map(|ofs| ofs / num_chunks),
-                                                        object_hash,
-                                                        version,
-                                                    );
-                                                let mut path_backing =
-                                                    vec_with_capacity(path_backing_buffer_size_for_chunks)?;
-                                                let mut is_sparse = false;
-                                                for offset in chunks {
-                                                    let (
-                                                        entries::Outcome {
-                                                            is_sparse: chunk_is_sparse,
-                                                        },
-                                                        _data,
-                                                    ) = entries::chunk(
-                                                        &data[offset.from_beginning_of_file as usize..],
-                                                        &mut entries,
-                                                        &mut path_backing,
-                                                        offset.num_entries,
-                                                        object_hash,
-                                                        version,
-                                                    )?;
-                                                    is_sparse |= chunk_is_sparse;
-                                                }
-                                                Ok::<_, Error>((
-                                                    id,
-                                                    EntriesOutcome {
-                                                        entries,
-                                                        path_backing,
-                                                        is_sparse,
-                                                    },
-                                                ))
-                                            }),
-                                        )
-                                        .expect("valid name"),
-                                );
-                            }
-                            let mut results =
-                                InOrderIter::from(threads.into_iter().map(|thread| thread.join().unwrap()));
-                            let mut acc = results.next().expect("have at least two results, one per thread");
-                            // We explicitly don't adjust the reserve in acc and rather allow for more copying
-                            // to happens as vectors grow to keep the peak memory size low.
-                            // NOTE: one day, we might use a memory pool for paths. We could encode the block of memory
-                            //       in some bytes in the path offset. That way there is more indirection/slower access
-                            //       to the path, but it would save time here.
-                            //       As it stands, `git` is definitely more efficient at this and probably uses less memory too.
-                            //       Maybe benchmarks can tell if that is noticeable later at 200/400GB/s memory bandwidth, or maybe just
-                            //       100GB/s on a single core.
-                            while let (Ok(lhs), Some(res)) = (acc.as_mut(), results.next()) {
-                                match res {
-                                    Ok(mut rhs) => {
-                                        lhs.is_sparse |= rhs.is_sparse;
-                                        let ofs = lhs.path_backing.len();
-                                        lhs.path_backing.append(&mut rhs.path_backing);
-                                        lhs.entries.extend(rhs.entries.into_iter().map(|mut e| {
-                                            e.path.start += ofs;
-                                            e.path.end += ofs;
-                                            e
-                                        }));
-                                    }
-                                    Err(err) => {
-                                        acc = Err(err);
-                                    }
-                                }
-                            }
-                            acc.map(|acc| (acc, &data[data.len() - object_hash.len_in_bytes()..]))
-                        }
-                        None => entries(
-                            post_header_data,
-                            path_backing_buffer_size,
-                            num_entries,
+                let offsets = extension::index_entry_offset_table::find(extensions_data, object_hash)
+                    .filter(|blocks| blocks.len() > 1);
+                let spare_thread = offsets.as_ref().is_none_or(|blocks| blocks.len() < num_threads);
+                let (entries, (ext, data)) = gix_parallel::threads(|scope| -> Result<_> {
+                    let extension_loading = if extensions_data.len() > min_extension_block_in_bytes_for_threading
+                        && (spare_thread || extensions_data.len() > offset / num_threads)
+                    {
+                        num_threads -= 1;
+                        Some(
+                            gix_parallel::build_thread()
+                                .name("gix-index.from_bytes.load-extensions".into())
+                                .spawn_scoped(
+                                    scope,
+                                    gix_trace::in_thread(|| extension::decode::all(extensions_data, object_hash)),
+                                )
+                                .or_raise(|| message("Could not start index extension decoder"))?,
+                        )
+                    } else {
+                        None
+                    };
+                    let entries = match offsets.filter(|_| num_threads > 1) {
+                        Some(blocks) => entries::parallel(
+                            &data[..offset],
+                            &blocks,
+                            num_entries as usize,
                             object_hash,
                             version,
-                        ),
+                            num_threads,
+                        )?,
+                        None => {
+                            entries(
+                                post_header_data,
+                                path_backing_buffer_size,
+                                num_entries,
+                                object_hash,
+                                version,
+                            )?
+                            .0
+                        }
                     };
-                    let ext_res = extension_loading.map_or_else(
-                        || extension::decode::all(extensions_data, object_hash),
-                        |thread| thread.join().unwrap(),
-                    );
-                    (entries_res, ext_res)
-                });
-                let (ext, data) = ext_res?;
-                (entries_res?.0, ext, data)
+                    let extensions = match extension_loading {
+                        Some(thread) => thread.join().expect("extension decoder did not panic")?,
+                        None => extension::decode::all(extensions_data, object_hash)?,
+                    };
+                    Ok((entries, extensions))
+                })?;
+                (entries, ext, data)
             }
-            None | Some(_) => {
+            (None, _) => {
                 let (entries, data) = entries(
                     post_header_data,
                     path_backing_buffer_size,
@@ -274,7 +216,7 @@ fn entries(
     let mut path_backing = vec_with_capacity(path_backing_buffer_size)?;
     entries::chunk(
         post_header_data,
-        &mut entries,
+        |entry| entries.push(entry),
         &mut path_backing,
         num_entries,
         object_hash,

@@ -85,20 +85,34 @@ where
 
     /// Configure the index-to-worktree rename tracking with `rewrites`, which is `None` by default.
     ///
-    /// Note that Git does not have configuration related to rename tracking of changes between the index
-    /// and the worktree. The closest there is can be obtained using [`crate::diff::new_rewrites()`], which refers
-    /// to rename tracking between trees.
+    /// Untracked files from the directory walk may participate. See [`Self::index_worktree_intent_to_add_renames()`]
+    /// for Git-style tracking limited to indexed paths.
     ///
     /// Also note that if `rewrites` are `Some()`, [`sorting`](index_worktree::Options::sorting) will automatically be
     /// configured to assure deterministic outcomes for rewrite solutions.
     pub fn index_worktree_rewrites(mut self, rewrites: impl Into<Option<gix_diff::Rewrites>>) -> Self {
         let rewrites = rewrites.into();
         self.index_worktree_options.rewrites = rewrites;
+        self.index_worktree_options.rewrites_tracked_only = false;
         if rewrites.is_some() && self.index_worktree_options.sorting.is_none() {
             self.index_worktree_options.sorting =
                 Some(gix_status::index_as_worktree_with_renames::Sorting::ByPathCaseSensitive);
         }
         self
+    }
+
+    /// Track worktree rewrites with intent-to-add destinations according to `status.renames` and `status.renameLimit`,
+    /// falling back to their `diff` counterparts. Ordinary untracked files are excluded from rewrite matching.
+    pub fn index_worktree_intent_to_add_renames(mut self) -> crate::Result<Self> {
+        self.index_worktree_options.rewrites =
+            self.repo
+                .configured_status_rewrites()?
+                .map(|rewrites| gix_diff::Rewrites {
+                    track_empty: true,
+                    ..rewrites
+                });
+        self.index_worktree_options.rewrites_tracked_only = true;
+        Ok(self)
     }
 
     /// Adjust all options related to the index-worktree status.
@@ -118,10 +132,23 @@ where
         self
     }
 
+    /// Skip constructing a second index when a validated cache-tree proves there are no staged changes.
+    /// The iterator still produces all status items. Its [`tree_index`](crate::status::Outcome::tree_index)
+    /// outcome is `None` when this shortcut is taken.
+    /// With optional writes enabled, a full match can also supply a missing cache-tree for writeback.
+    pub fn skip_tree_index_if_unchanged(mut self, enable: bool) -> Self {
+        self.skip_tree_index_if_unchanged = enable;
+        self
+    }
+
     /// Configure how rename tracking should be performed when looking at changes between the [head tree](Self::head_tree())
     /// and the index.
     pub fn tree_index_track_renames(mut self, renames: tree_index::TrackRenames) -> Self {
         self.tree_index_renames = renames;
         self
+    }
+
+    pub(super) fn status_repository(&self) -> Option<crate::Repository> {
+        (self.index.is_none() && !self.repo.index.for_status).then(|| self.repo.for_status())
     }
 }

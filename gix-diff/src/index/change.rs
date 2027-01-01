@@ -61,6 +61,7 @@ impl ChangeRef<'_, '_> {
                 index,
                 entry_mode,
                 id,
+                similarity,
                 copy,
             } => ChangeRef::Rewrite {
                 source_location: Cow::Owned(source_location.into_owned()),
@@ -71,6 +72,7 @@ impl ChangeRef<'_, '_> {
                 index,
                 entry_mode,
                 id: Cow::Owned(id.into_owned()),
+                similarity,
                 copy,
             },
         }

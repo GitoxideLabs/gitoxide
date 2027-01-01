@@ -677,7 +677,7 @@ fn is_dirty(repository: &gix::Repository, mut should_interrupt: impl FnMut() -> 
     let mut should_interrupt = || should_interrupt() || gix::interrupt::is_triggered();
     gix::error::ensure!(!should_interrupt(), "worktree loading was cancelled");
     let status = repository
-        .status(gix::progress::Discard)
+        .status(gix::progress::Discard, Some(repository.status_thread_pool(None, None)?))
         .or_raise(|| message("could not initialize worktree status"))?
         .untracked_files(gix::status::UntrackedFiles::Files)
         .into_iter(Vec::<BString>::new())

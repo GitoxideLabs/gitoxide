@@ -129,7 +129,10 @@ pub mod main_worktree {
             bytes.show_throughput(start);
 
             index.write(
-                Default::default(),
+                gix_index::write::Options {
+                    extensions: gix_index::write::Extensions::AllUnconditionally,
+                    ..Default::default()
+                },
                 repo.config.shared_repository_permissions,
                 repo.config.fsync.method_for(crate::config::fsync::Components::INDEX),
             )?;

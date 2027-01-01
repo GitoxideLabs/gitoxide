@@ -75,7 +75,7 @@ impl Listener {
         if cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "IPC startup cancelled"));
         }
-        match connect(path) {
+        match connect(path, TIMEOUT) {
             Ok(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::AddrInUse,
@@ -201,9 +201,17 @@ fn at_short_path<T>(path: &Path, operation: impl FnOnce(&Path) -> io::Result<T>)
     operation(&alias.join(name))
 }
 
-pub(crate) fn connect(path: &Path) -> io::Result<Stream> {
+pub(crate) fn connect(path: &Path, timeout: Duration) -> io::Result<Stream> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "filesystem monitor timeout is too large"))?;
     at_short_path(path, |path| {
-        let deadline = Instant::now() + TIMEOUT;
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "filesystem monitor connection timed out",
+            ));
+        }
         let address = SocketAddrUnix::new(path)?;
         let socket = UnixStream::from(net::socket(AddressFamily::UNIX, SocketType::STREAM, None)?);
         socket.set_nonblocking(true)?;
@@ -325,7 +333,7 @@ mod tests {
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout),
                 "the listener remains asleep without clients or source notifications"
             );
-            let client = connect(&path);
+            let client = connect(&path, TIMEOUT);
             let result = receive_finished.recv_timeout(Duration::from_secs(1));
             wake.wake();
             let _client = client?;
@@ -482,7 +490,7 @@ mod tests {
             original_directory,
             "binding preserves the process directory"
         );
-        let mut client = connect(&path)?;
+        let mut client = connect(&path, TIMEOUT)?;
         assert_eq!(
             std::env::current_dir()?,
             original_directory,
@@ -501,7 +509,10 @@ mod tests {
         drop(client);
         drop(listener);
         assert!(!path.exists(), "the long-path listener removes its own endpoint");
-        assert!(connect(&path).is_err(), "the endpoint is unavailable after shutdown");
+        assert!(
+            connect(&path, TIMEOUT).is_err(),
+            "the endpoint is unavailable after shutdown"
+        );
         assert_eq!(
             std::env::current_dir()?,
             original_directory,

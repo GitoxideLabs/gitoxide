@@ -559,7 +559,7 @@ fn safecrlf_does_not_prevent_status_or_diff() -> TestResult {
         !git_reports_same,
         "the CRLF worktree form matches the staged LF contents"
     );
-    let mut status = repo.status(gix::progress::Discard)?.into_iter(["same".into()])?;
+    let mut status = repo.status(gix::progress::Discard, None)?.into_iter(["same".into()])?;
     assert_eq!(
         status.next().transpose()?.is_some(),
         git_reports_same,

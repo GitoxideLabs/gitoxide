@@ -15,6 +15,7 @@ use crate::checkout::{chunk, entry};
 /// Use `files` to count each fully checked out file, and count the amount written `bytes`. If `should_interrupt` returns `true`, the
 /// operation will abort.
 /// `options` provide a lot of context on how to perform the operation.
+/// The existing cache-tree is preserved because checkout updates stat data without changing staged entries.
 ///
 /// Symlinks are created after regular files. On Windows, unresolved targets are retried while
 /// other links are created, allowing directory-link chains to resolve regardless of index order.
@@ -53,6 +54,7 @@ pub(crate) fn checkout_with_selection<Find>(
 where
     Find: gix_object::Find + Send + Clone,
 {
+    let tree = index.remove_tree();
     let paths = index.take_path_backing();
     let res = checkout_inner(
         index,
@@ -66,6 +68,7 @@ where
         selected,
     );
     index.return_path_backing(paths);
+    index.set_tree(tree);
     res
 }
 

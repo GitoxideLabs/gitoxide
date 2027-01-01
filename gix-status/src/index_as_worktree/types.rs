@@ -1,42 +1,31 @@
+use std::sync::atomic::AtomicBool;
+
 use bstr::BStr;
 use gix_error::{Exn, Result};
 use gix_index::entry;
 
 /// Options that control how the index status with a worktree is computed.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default)]
 pub struct Options {
     /// Capabilities of the file system which affect the status computation.
     pub fs: gix_fs::Capabilities,
-    /// The maximum number of threads. `None` and `Some(0)` use the available logical cores.
-    ///
-    /// Defaults to `Some(3)` on macOS, where more threads mostly add system time to `lstat` calls,
-    /// and `None` elsewhere. This cap can increase elapsed time when many worktree files need to be read
-    /// and hashed. In those cases, a higher limit or `None`/`Some(0)` can improve performance.
-    pub thread_limit: Option<usize>,
+    /// Shared workers for status, or `None` to run on the caller.
+    /// On macOS the pool limits concurrent batches of tracked-file metadata
+    /// lookups to four across all scans, including submodules.
+    pub thread_pool: Option<gix_parallel::ThreadPool>,
     /// Options that control how stat comparisons are made when checking if a file is fresh.
     pub stat: gix_index::entry::stat::Options,
     /// Use the internal lazy worktree metadata cache.
     ///
     /// Misses fall through to a live `lstat`, so this only affects performance.
-    /// Effective only on Windows.
+    /// Windows caches directory listings for tracked files. On macOS, a scan
+    /// with directory walk preparation retains only verified parent stats.
     pub fscache: bool,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Options {
-            fs: Default::default(),
-            // TODO(perf): Make worktree status scale (like they do on Linux) with more threads on macOS instead of capping them.
-            thread_limit: cfg!(target_os = "macos").then_some(3),
-            stat: Default::default(),
-            fscache: false,
-        }
-    }
 }
 
 /// The context for [`index_as_worktree()`](crate::index_as_worktree()).
 #[derive(Clone)]
-pub struct Context {
+pub struct Context<'a> {
     /// The pathspec to limit the amount of paths that are checked. Can be empty to allow all paths.
     ///
     /// Note that these are expected to have a [common_prefix()](gix_pathspec::Search::common_prefix()) according
@@ -52,6 +41,25 @@ pub struct Context {
     ///
     /// Note that for this to be correct, the attribute `stack` must be configured correctly as well.
     pub filter: gix_filter::Pipeline,
+    /// Optional filesystem-monitor validity for each index entry, in index order.
+    ///
+    /// Entry `FSMONITOR_VALID` flags alone are not used: the mask must reflect a fresh monitor query.
+    /// Valid files are skipped; files confirmed clean are marked valid. `None` disables monitor shortcuts.
+    /// Conflicts, intent-to-add entries, and submodules never use or gain validity.
+    /// Other skipped entries retain their incoming validity.
+    /// The caller must invalidate entries reported changed by the monitor before each call, and must
+    /// not change these bits concurrently. A length different from the index entry count is an error.
+    pub fsmonitor: Option<FsMonitor<'a>>,
+}
+
+/// Refreshed filesystem-monitor validity and changes recorded while checking entries.
+#[derive(Clone, Copy)]
+pub struct FsMonitor<'a> {
+    /// One validity bit per index entry, after applying the monitor response.
+    pub valid: &'a [AtomicBool],
+    /// Set when an invalid entry is confirmed clean, so its validity should be persisted.
+    /// The caller initializes this flag and must not clear it while status is running.
+    pub changed: &'a AtomicBool,
 }
 
 /// Provide additional information collected during the runtime of [`index_as_worktree()`](crate::index_as_worktree()).
@@ -186,11 +194,9 @@ pub enum EntryStatus<T = (), U = ()> {
     },
     /// There is no conflict and a change was discovered.
     Change(Change<T, U>),
-    /// The entry didn't change, but its state caused extra work that can be avoided next time if its stats would be updated to the
-    /// given stat.
+    /// The entry is clean. Refreshing its stat data or the index timestamp can avoid a content check next time.
     NeedsUpdate(
-        /// The new stats which represent what's currently in the working tree. If these replace the current stats in the entry,
-        /// next time this operation runs we can determine the actual state much faster.
+        /// The current worktree stat to record when refreshing the index.
         gix_index::entry::Stat,
     ),
     /// An index entry that corresponds to an untracked worktree file marked with `git add --intent-to-add`.

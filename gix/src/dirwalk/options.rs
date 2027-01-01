@@ -16,6 +16,7 @@ impl Options {
             ignored_for_deletion: Default::default(),
             emit_tracked: false,
             emit_untracked: Default::default(),
+            allow_untyped_untracked: false,
             emit_empty_directories: false,
             classify_untracked_bare_repositories: false,
             emit_collapsed: false,
@@ -40,6 +41,7 @@ impl From<Options> for gix_dir::walk::Options<'static> {
             ignored_for_deletion: v.ignored_for_deletion,
             emit_tracked: v.emit_tracked,
             emit_untracked: v.emit_untracked,
+            allow_untyped_untracked: v.allow_untyped_untracked,
             emit_empty_directories: v.emit_empty_directories,
             classify_untracked_bare_repositories: v.classify_untracked_bare_repositories,
             emit_collapsed: v.emit_collapsed,
@@ -122,6 +124,14 @@ impl Options {
     /// Controls the way untracked files are emitted. By default, this is happening immediately and without any simplification.
     pub fn emit_untracked(mut self, mode: EmissionMode) -> Self {
         self.emit_untracked = mode;
+        self
+    }
+
+    /// Allow monitored status to report a cached untracked file or symlink with
+    /// [`disk_kind`](gix_dir::Entry::disk_kind) set to `None`. Directories keep their types.
+    /// Defaults to `false`. Index-to-worktree rename detection always requests exact types.
+    pub fn allow_untyped_untracked(mut self, toggle: bool) -> Self {
+        self.allow_untyped_untracked = toggle;
         self
     }
 

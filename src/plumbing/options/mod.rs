@@ -29,9 +29,9 @@ pub struct Args {
     /// The amount of threads to use for some operations.
     ///
     /// If unset, the operation's default is used: usually one per logical core,
-    /// but fewer for some operations on macOS. For worktree status, this cap can increase elapsed time
-    /// when many worktree files need to be read and hashed; a higher limit may help.
-    /// A value of 0 allows all logical cores to be used.
+    /// but fewer for some operations on macOS. For status and watch status, this
+    /// overrides gitoxide.core.ioThreads and sets the I/O pool size per repository.
+    /// Index decoding still uses index.threads. A value of 0 allows all logical cores to be used.
     #[clap(long)]
     pub threads: Option<usize>,
 
@@ -348,6 +348,7 @@ pub mod watch {
         /// that left the status list. A full scan prints only changes after startup.
         /// ! marks an entry whose status is unknown. Incomplete scans still report readable files.
         /// Failed checkout refreshes retry at the interval set by `--retry-ms` until they succeed.
+        /// Idle status workers exit after five seconds and restart on demand.
         /// Rapid changes can coalesce between observations. Press Ctrl-C to stop.
         Status {
             /// Redraw a status snapshot for changed checkouts.
@@ -362,6 +363,10 @@ pub mod watch {
             /// Define how to show untracked files. Use `normal` to collapse directories (default).
             #[clap(long, short = 'u', require_equals = true)]
             untracked: Option<Option<super::status::Untracked>>,
+            /// Limit concurrent checkout inventories and status scans per repository.
+            /// Defaults to that repository's I/O pool size.
+            #[clap(long)]
+            worktrees: Option<std::num::NonZeroUsize>,
             /// How to pool filesystem watches.
             #[clap(long, value_enum, default_value_t = Pool::default())]
             pool: Pool,
@@ -593,7 +598,7 @@ pub mod status {
         RefChange,
         /// See if there are worktree modifications compared to the index, but do not check for untracked files.
         Modifications,
-        /// Ignore all submodule changes.
+        /// Ignore submodule changes, keeping initial additions and staged type changes.
         None,
     }
 
@@ -634,10 +639,10 @@ pub mod status {
 
     #[derive(Default, Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
     pub enum Format {
-        /// A basic format that is easy to read, and useful for a first glimpse as flat list.
+        /// Group changes by staging state and show details for dirty submodules (the default).
         #[default]
-        Simplified,
-        /// Output very similar to `git status --porcelain=2`.
+        Pretty,
+        /// Machine-readable output in the format of `git status --porcelain=v2`.
         PorcelainV2,
     }
 
@@ -646,25 +651,35 @@ pub mod status {
     pub struct Platform {
         /// Refresh this worktree's status on the terminal's alternate screen until Ctrl-C.
         ///
-        /// Watches the whole worktree without writing the index. On a terminal, long
-        /// lines and lists are shortened to fit. Redirect output for complete snapshots
-        /// separated by a blank line whenever the displayed status changes. Numbers in brackets
-        /// after filenames mark the most recent updates, including repeated edits to a modified file.
-        #[clap(long, visible_alias = "watch", conflicts_with_all = ["ignored", "skip_ignored_directory_checks", "statistics", "pathspec"])]
+        /// Watches the whole worktree without writing the index and displays a compact listing.
+        /// On a terminal, long lines and lists are shortened to fit. Redirect output for complete
+        /// snapshots separated by a blank line whenever the displayed status changes. Numbers in
+        /// brackets after filenames mark the most recent updates, including repeated edits to a file.
+        #[clap(long, visible_alias = "watch", conflicts_with_all = ["ignored", "skip_ignored_directory_checks", "statistics", "pathspec", "nul", "branch", "show_stash"])]
         pub monitor: bool,
         /// The way status data is displayed.
         #[clap(long, short = 'f')]
         pub format: Option<Format>,
+        /// Use NUL terminators and raw paths. Implies `--format=porcelain-v2`.
+        #[clap(long = "null", short = 'z')]
+        pub nul: bool,
+        /// Include branch and upstream headers in porcelain-v2 output.
+        #[clap(long, short = 'b')]
+        pub branch: bool,
+        /// Include the number of stash entries if there are any.
+        #[clap(long)]
+        pub show_stash: bool,
         /// If enabled, show ignored files and directories.
         #[clap(long)]
         pub ignored: Option<Option<Ignored>>,
         /// Skip checking ignored directory contents with `--ignored=collapsed`. Empty ignored trees may appear.
         #[clap(long)]
         pub skip_ignored_directory_checks: bool,
-        /// Define how to show untracked files. If set without a value, show all individual untracked files.
+        /// Define how to show untracked files. With no value, list individual files,
+        /// or collapse directories in monitored status.
         #[clap(long, short = 'u', require_equals = true)]
         pub untracked: Option<Option<Untracked>>,
-        /// Show ahead/behind commit counts relative to the current branch's fetch upstream.
+        /// Show branch information with ahead/behind counts even if `status.aheadBehind` is off.
         ///
         /// This uses locally available history without fetching. Counts are exact with a commit-graph.
         /// Without one, a date cutoff modeled on Git's revision walk can overcount commits with skewed timestamps.
@@ -683,7 +698,7 @@ pub mod status {
         /// Enable rename tracking between the index and the working tree, preventing the collapse of folders as well.
         #[clap(long, value_parser = ParseRenameFraction)]
         pub index_worktree_renames: Option<Option<f32>>,
-        /// Limit status to these Git path specifications.
+        /// Limit status to paths matching these Git path specifications.
         #[clap(value_parser = CheckPathSpec)]
         pub pathspec: Vec<BString>,
     }

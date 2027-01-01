@@ -529,14 +529,14 @@ mod tests {
 ///
 #[cfg(feature = "status")]
 pub mod status {
-    use std::ops::ControlFlow;
+    use std::{ops::ControlFlow, sync::mpsc};
 
     #[cfg(feature = "status-monitor")]
     use gix_error::ErrorExt;
     use gix_submodule::config;
 
     use super::Status;
-    use crate::{Result, Submodule};
+    use crate::{Result, Submodule, status::IndexUpdate};
 
     impl Submodule<'_> {
         /// Return the status of the submodule.
@@ -580,6 +580,7 @@ pub mod status {
                 ignore,
                 check_dirty,
                 adjust_options,
+                None,
                 #[cfg(feature = "status-monitor")]
                 None,
             )
@@ -593,6 +594,7 @@ pub mod status {
                 crate::status::Platform<'a, gix_utils::progress::Discard>,
             )
                 -> crate::status::Platform<'a, gix_utils::progress::Discard>,
+            index_updates: Option<&mpsc::Sender<IndexUpdate>>,
             #[cfg(feature = "status-monitor")] should_interrupt: Option<&(dyn Fn() -> bool + Sync)>,
         ) -> Result<Status> {
             #[cfg(feature = "status-monitor")]
@@ -638,6 +640,7 @@ pub mod status {
                 ignore,
                 check_dirty,
                 adjust_options,
+                index_updates,
                 #[cfg(feature = "status-monitor")]
                 should_interrupt,
             )
@@ -654,6 +657,7 @@ pub mod status {
                 crate::status::Platform<'a, gix_utils::progress::Discard>,
             )
                 -> crate::status::Platform<'a, gix_utils::progress::Discard>,
+            index_updates: Option<&mpsc::Sender<IndexUpdate>>,
             #[cfg(feature = "status-monitor")] should_interrupt: Option<&(dyn Fn() -> bool + Sync)>,
         ) -> Result<Self> {
             self.checked_out_head_id = repo.head_id().ok().map(crate::Id::detach);
@@ -664,12 +668,15 @@ pub mod status {
             if !self.state.worktree_checkout {
                 return Ok(self);
             }
-            let platform =
-                adjust_options(repo.status(gix_utils::progress::Discard)?).index_worktree_options_mut(|opts| {
-                    if ignore == config::Ignore::Untracked {
-                        opts.dirwalk_options = None;
-                    }
-                });
+            let platform = adjust_options(
+                repo.status(gix_utils::progress::Discard, None)?
+                    .skip_tree_index_if_unchanged(true),
+            )
+            .index_worktree_options_mut(|opts| {
+                if ignore == config::Ignore::Untracked {
+                    opts.dirwalk_options = None;
+                }
+            });
             #[cfg(feature = "status-monitor")]
             if let Some(should_interrupt) = should_interrupt {
                 // Fully collect even when `check_dirty` is `true`: dropping the iterator early
@@ -681,12 +688,19 @@ pub mod status {
                 self.changes = Some(changes);
                 return Ok(self);
             }
-            let statuses = platform.into_iter(None)?;
+            let mut statuses = platform.into_iter_inner(None, index_updates.is_some())?;
             let mut changes = Vec::new();
-            for change in statuses {
+            for change in statuses.by_ref() {
                 changes.push(change?);
                 if check_dirty {
                     break;
+                }
+            }
+            if let Some(index_updates) = index_updates
+                && let Some(mut outcome) = statuses.into_outcome()
+            {
+                for update in outcome.take_index_updates() {
+                    index_updates.send(update).ok();
                 }
             }
             self.changes = Some(changes);

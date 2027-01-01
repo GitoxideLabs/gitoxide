@@ -43,7 +43,7 @@ What follows is a high-level list of features and those which are planned:
 * [x] fetch
 * [ ] push
 * [x] blame (*plumbing*)
-* [x] status
+* [x] status (`gix status` for a Git-style view with submodule details, or `gix status --format=porcelain-v2` for machine-readable records)
 * [x] blob and tree-diff
 * [ ] merge
     - [x] blobs

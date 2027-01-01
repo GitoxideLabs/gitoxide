@@ -393,7 +393,7 @@ mod open {
             "Git reports the submodule's modified worktree"
         );
         let items = repo
-            .status(gix::progress::Discard)?
+            .status(gix::progress::Discard, None)?
             .index_worktree_submodules(gix::status::Submodule::AsConfigured { check_dirty: true })
             .into_index_worktree_iter(None)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
