@@ -414,8 +414,10 @@ jobs:
       - name: Check that the release mode still matches the draft
         if: needs.create-release.outputs.mode != env.RELEASE_MODE
         run: |
-          echo '::error::DRY_RUN_RELEASE must specify the same release mode as when the draft was created.'
+          echo "::error::DRY_RUN_RELEASE must select the same mode as when the draft was created. Expected '$SAVED_MODE', got '$RELEASE_MODE'."
           exit 1
+        env:
+          SAVED_MODE: ${{ needs.create-release.outputs.mode }}
 
       - name: Discover assets
         run: |
