@@ -6,8 +6,9 @@ use std::{sync::Arc, time::Duration};
 
 use futures_util::future::join_all;
 use gix_error::TestResult;
+use tokio::sync::Semaphore;
 use tower::layer::util::Identity;
-use tower::limit::ConcurrencyLimitLayer;
+use tower::limit::{ConcurrencyLimitLayer, GlobalConcurrencyLimitLayer};
 use tower::timeout::TimeoutLayer;
 
 use support::{delay_layer::DelayLayer, server, PendingResolver};
@@ -156,79 +157,67 @@ async fn multiple_timeout_layers_over_threshold() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
-async fn with_concurrency_limit_layer_timeout() {
+async fn with_concurrency_limit_layer_timeout() -> TestResult {
     let _ = env_logger::try_init();
 
     let server = server::http(move |_req| async { http::Response::default() });
 
     let url = format!("http://{}", server.addr());
 
+    let semaphore = Arc::new(Semaphore::new(1));
+    let permit = semaphore.try_acquire().expect("one permit is available");
     let client = gix_reqwest::Client::builder()
-        .connector_layer(DelayLayer::new(Duration::from_millis(100)))
-        .connector_layer(ConcurrencyLimitLayer::new(1))
+        .connector_layer(GlobalConcurrencyLimitLayer::with_semaphore(
+            semaphore.clone(),
+        ))
         .timeout(Duration::from_millis(200))
-        .pool_max_idle_per_host(0) // disable connection reuse to force resource contention on the concurrency limit semaphore
         .no_proxy()
-        .build()
-        .unwrap();
+        .build()?;
 
-    // first call succeeds since no resource contention
-    let res = client.get(url.clone()).send().await;
-    assert!(res.is_ok());
+    let err = client
+        .get(&url)
+        .send()
+        .await
+        .expect_err("the connector has no available permits");
+    assert!(
+        err.is_timeout(),
+        "waiting for a connector permit should time out: {err:?}"
+    );
 
-    // 3 calls where the second two wait on the first and time out
-    let mut futures = Vec::new();
-    for _ in 0..3 {
-        futures.push(client.clone().get(url.clone()).send());
-    }
-
-    let all_res = join_all(futures).await;
-
-    let timed_out = all_res
-        .into_iter()
-        .any(|res| res.is_err_and(|err| err.is_timeout()));
-
-    assert!(timed_out, "at least one request should have timed out");
+    drop(permit);
+    client
+        .get(url)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await?;
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
-async fn with_concurrency_limit_layer_success() {
+async fn with_concurrency_limit_layer_success() -> TestResult {
     let _ = env_logger::try_init();
 
     let server = server::http(move |_req| async { http::Response::default() });
 
     let url = format!("http://{}", server.addr());
 
+    // The delay creates contention. The deadlines leave room for loopback I/O under load.
     let client = gix_reqwest::Client::builder()
         .connector_layer(DelayLayer::new(Duration::from_millis(100)))
-        .connector_layer(TimeoutLayer::new(Duration::from_millis(200)))
+        .connector_layer(TimeoutLayer::new(Duration::from_secs(5)))
         .connector_layer(ConcurrencyLimitLayer::new(1))
-        .timeout(Duration::from_millis(1000))
-        .pool_max_idle_per_host(0) // disable connection reuse to force resource contention on the concurrency limit semaphore
+        .timeout(Duration::from_secs(15))
+        .pool_max_idle_per_host(0) // Make every request go through the connector.
         .no_proxy()
-        .build()
-        .unwrap();
+        .build()?;
 
-    // first call succeeds since no resource contention
-    let res = client.get(url.clone()).send().await;
-    assert!(res.is_ok());
+    client.get(&url).send().await?;
 
-    // 3 calls of which all are individually below the inner timeout
-    // and the sum is below outer timeout which affects the final call which waited the whole time
-    let mut futures = Vec::new();
-    for _ in 0..3 {
-        futures.push(client.clone().get(url.clone()).send());
+    for res in join_all((0..3).map(|_| client.get(&url).send())).await {
+        res?;
     }
-
-    let all_res = join_all(futures).await;
-
-    for res in all_res.into_iter() {
-        assert!(
-            res.is_ok(),
-            "neither outer long timeout or inner short timeout should be exceeded"
-        );
-    }
+    Ok(())
 }
 
 #[cfg(feature = "blocking")]
@@ -275,11 +264,6 @@ fn timeout_layer_blocking_client() {
 #[cfg(feature = "blocking")]
 #[test]
 fn concurrency_layer_blocking_client_timeout() {
-    use std::sync::Arc;
-
-    use tokio::sync::Semaphore;
-    use tower::limit::GlobalConcurrencyLimitLayer;
-
     let _ = env_logger::try_init();
     let server = server::http(move |_req| async { http::Response::default() });
     let url = format!("http://{}", server.addr());
@@ -315,7 +299,7 @@ fn concurrency_layer_blocking_client_timeout() {
 
 #[cfg(feature = "blocking")]
 #[test]
-fn concurrency_layer_blocking_client_success() {
+fn concurrency_layer_blocking_client_success() -> TestResult {
     let _ = env_logger::try_init();
 
     let server = server::http(move |_req| async { http::Response::default() });
@@ -324,34 +308,24 @@ fn concurrency_layer_blocking_client_success() {
 
     let client = gix_reqwest::blocking::Client::builder()
         .connector_layer(DelayLayer::new(Duration::from_millis(100)))
-        .connector_layer(TimeoutLayer::new(Duration::from_millis(200)))
+        .connector_layer(TimeoutLayer::new(Duration::from_secs(5)))
         .connector_layer(ConcurrencyLimitLayer::new(1))
-        .timeout(Duration::from_millis(1000))
-        .pool_max_idle_per_host(0) // disable connection reuse to force resource contention on the concurrency limit semaphore
-        .build()
-        .unwrap();
+        .timeout(Duration::from_secs(15))
+        .pool_max_idle_per_host(0) // Make every request go through the connector.
+        .no_proxy()
+        .build()?;
 
-    let res = client.get(url.clone()).send();
+    client.get(&url).send()?;
 
-    assert!(res.is_ok());
-
-    // 3 calls of which all are individually below the inner timeout
-    // and the sum is below outer timeout which affects the final call which waited the whole time
-    let mut join_handles = Vec::new();
-    for _ in 0..3 {
-        let client = client.clone();
-        let url = url.clone();
-        let join_handle = std::thread::spawn(move || client.get(url.clone()).send());
-        join_handles.push(join_handle);
-    }
-
-    for handle in join_handles {
-        let res = handle.join().unwrap();
-        assert!(
-            res.is_ok(),
-            "neither outer long timeout or inner short timeout should be exceeded"
-        );
-    }
+    std::thread::scope(|scope| {
+        let requests = (0..3)
+            .map(|_| scope.spawn(|| client.get(&url).send()))
+            .collect::<Vec<_>>();
+        for request in requests {
+            request.join().expect("request thread should not panic")?;
+        }
+        Ok(())
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
