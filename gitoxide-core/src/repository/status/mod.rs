@@ -15,6 +15,11 @@ use crate::OutputFormat;
 
 mod monitor;
 pub use monitor::monitor;
+pub(super) use monitor::{Highlights, write_snapshot};
+pub(super) mod view;
+
+pub(super) const STAGED_STYLE: console::Style = console::Style::new().green();
+pub(super) const WORKTREE_STYLE: console::Style = console::Style::new().red();
 
 pub enum Submodules {
     /// display all information about submodules, including ref changes, modifications and untracked files.
@@ -45,6 +50,8 @@ pub struct Options {
     pub skip_ignored_directory_checks: bool,
     pub format: Format,
     pub output_format: OutputFormat,
+    /// Style the status codes with terminal colors.
+    pub color: bool,
     pub submodules: Option<Submodules>,
     pub thread_limit: Option<usize>,
     pub statistics: bool,
@@ -115,8 +122,8 @@ pub fn show(
         ..
     } = options;
     let start = std::time::Instant::now();
-    if ahead_behind {
-        print_ahead_behind(&repo, &mut out)?;
+    if ahead_behind && let Some(header) = ahead_behind_header(&repo)? {
+        writeln!(out, "{header}").or_error()?;
     }
     let prefix = repo.prefix()?.unwrap_or(Path::new(""));
     let index_progress = progress.add_child("traverse index");
@@ -160,7 +167,9 @@ pub fn show(
             }
             Err(error) => return Err(error),
         };
-        print_item(&mut out, prefix, &item, None)?;
+        if write_item(&mut out, prefix, &item, None, options.color)? {
+            writeln!(out).or_error()?;
+        }
     }
     if gix::interrupt::is_triggered() {
         bail!(gix::error::cancelled("interrupted by user"));
@@ -182,49 +191,74 @@ pub fn show(
     Ok(())
 }
 
-fn print_ahead_behind(repo: &gix::Repository, out: &mut dyn io::Write) -> Result<()> {
-    let Some(mut branch) = repo.head()?.try_into_referent() else {
-        return Ok(());
-    };
-    let Some(upstream_name) = branch
-        .remote_tracking_ref_name(gix::remote::Direction::Fetch)
-        .transpose()
-        .or_raise(|| message("Could not resolve the current branch's upstream"))?
-    else {
-        return Ok(());
-    };
-    let Some(mut upstream) = repo.try_find_reference(upstream_name.as_ref())? else {
-        writeln!(
-            out,
-            "## {}...{} [gone]",
-            branch.name().shorten(),
-            upstream_name.shorten()
-        )
-        .or_error()?;
-        return Ok(());
-    };
-    let tip_commit_id = branch.peel_to_id()?;
-    let base_commit_id = upstream.peel_to_id()?;
-    let counts = repo
-        .ahead_behind_counts(tip_commit_id, base_commit_id, Default::default())
-        .or_raise(|| message("Could not count commits ahead of and behind the current branch's upstream"))?;
-    writeln!(
-        out,
-        "## {}...{} [ahead {}, behind {}]",
-        branch.name().shorten(),
-        upstream_name.shorten(),
-        counts.ahead,
-        counts.behind
-    )
-    .or_error()
+fn ahead_behind_header(repo: &gix::Repository) -> Result<Option<String>> {
+    Ok(AheadBehind::default()
+        .resolve(repo, |ahead, behind| format!("[ahead {ahead}, behind {behind}]"))?
+        .map(|(branch, upstream)| format!("## {branch}...{upstream}")))
 }
 
-fn print_item(
+#[derive(Default)]
+pub(super) struct AheadBehind {
+    // Shared ref notifications don't identify which upstream moved.
+    comparison: Option<(
+        gix::ObjectId,
+        gix::ObjectId,
+        gix::revision::plumbing::ahead_behind_counts::Outcome,
+    )>,
+}
+
+impl AheadBehind {
+    pub(super) fn resolve(
+        &mut self,
+        repo: &gix::Repository,
+        format_counts: impl FnOnce(usize, usize) -> String,
+    ) -> Result<Option<(String, String)>> {
+        let Some(mut branch) = repo.head()?.try_into_referent() else {
+            return Ok(None);
+        };
+        let Some(upstream_name) = branch
+            .remote_tracking_ref_name(gix::remote::Direction::Fetch)
+            .transpose()
+            .or_raise(|| message("Could not resolve the current branch's upstream"))?
+        else {
+            return Ok(None);
+        };
+        let branch_name = branch.name().shorten().to_string();
+        let name = upstream_name.shorten();
+        let Some(mut upstream) = repo.try_find_reference(upstream_name.as_ref())? else {
+            return Ok(Some((branch_name, format!("{name} [gone]"))));
+        };
+        let tip_commit_id = branch.peel_to_id()?.detach();
+        let base_commit_id = upstream.peel_to_id()?.detach();
+        let counts = match self.comparison {
+            Some((tip, base, counts)) if (tip, base) == (tip_commit_id, base_commit_id) => counts,
+            _ => {
+                let counts = repo
+                    .ahead_behind_counts(tip_commit_id, base_commit_id, Default::default())
+                    .or_raise(|| {
+                        message("Could not count commits ahead of and behind the current branch's upstream")
+                    })?;
+                self.comparison = Some((tip_commit_id, base_commit_id, counts));
+                counts
+            }
+        };
+        let status = format_counts(counts.ahead, counts.behind);
+        let upstream = if status.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name} {status}")
+        };
+        Ok(Some((branch_name, upstream)))
+    }
+}
+
+fn write_item(
     out: &mut dyn io::Write,
     prefix: &Path,
     item: &status::Item,
     mut quote_buf: Option<&mut Vec<u8>>,
-) -> Result<()> {
+    color: bool,
+) -> Result<bool> {
     use gix::diff::index::Change as Staged;
     use index_worktree::Item as Unstaged;
 
@@ -241,6 +275,7 @@ fn print_item(
                     "R"
                 }
             };
+            let code = STAGED_STYLE.apply_to(code).force_styling(color);
             write!(out, "{code:>2}  ").or_error()?;
         }
         status::Item::IndexWorktree(change) => {
@@ -248,7 +283,7 @@ fn print_item(
                 Unstaged::Modification { status, .. } => match status {
                     EntryStatus::Conflict { summary, .. } => summary.as_str(),
                     EntryStatus::Change(change) => change_code(change),
-                    EntryStatus::NeedsUpdate(_) => return Ok(()),
+                    EntryStatus::NeedsUpdate(_) => return Ok(false),
                     EntryStatus::IntentToAdd => "A",
                 },
                 Unstaged::DirectoryContents {
@@ -256,7 +291,7 @@ fn print_item(
                     collapsed_directory_status,
                 } => {
                     if collapsed_directory_status.is_some() {
-                        return Ok(());
+                        return Ok(false);
                     }
                     if entry.disk_kind.is_some_and(|kind| kind.is_dir()) {
                         slash = "/";
@@ -268,10 +303,16 @@ fn print_item(
                     "R"
                 }
             };
+            let code = WORKTREE_STYLE.apply_to(code).force_styling(color);
             write!(out, "{code:>3} ").or_error()?;
         }
     }
     let mut write_path = |out: &mut dyn io::Write, path: &BStr| -> Result<()> {
+        if prefix.as_os_str().is_empty()
+            && let Some(buf) = quote_buf.as_deref_mut()
+        {
+            return write!(out, "{}", gix::quote::for_display(path, buf)).or_error();
+        }
         let path = gix::path::from_bstr(path)?;
         let path = gix::path::relativize_with_prefix(&path, prefix);
         if let Some(buf) = quote_buf.as_deref_mut() {
@@ -286,7 +327,8 @@ fn print_item(
         write!(out, " → ").or_error()?;
     }
     write_path(out, item.location())?;
-    writeln!(out, "{slash}").or_error()
+    write!(out, "{slash}").or_error()?;
+    Ok(true)
 }
 
 fn change_code(change: &Change<(), gix::submodule::Status>) -> &'static str {
@@ -304,5 +346,34 @@ fn change_code(change: &Change<(), gix::submodule::Status>) -> &'static str {
                 "M"
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    #[test]
+    fn snapshot_quotes_staged_paths_with_invalid_utf8() -> gix::error::TestResult {
+        let item = status::Item::TreeIndex(gix::diff::index::Change::Deletion {
+            location: std::borrow::Cow::Borrowed(b"old-\xff".as_bstr()),
+            index: 0,
+            entry_mode: gix::index::entry::Mode::FILE,
+            id: std::borrow::Cow::Owned(gix::ObjectId::null(gix::hash::Kind::Sha1)),
+        });
+        let mut out = Vec::new();
+        assert!(
+            write_item(&mut out, Path::new(""), &item, Some(&mut Vec::new()), false)?,
+            "the staged item is printable"
+        );
+        writeln!(out)?;
+        assert_eq!(
+            String::from_utf8(out)?,
+            " D  \"old-\\xff\"\n",
+            "a Git path is displayable even if it cannot be represented by a native path"
+        );
+        Ok(())
     }
 }

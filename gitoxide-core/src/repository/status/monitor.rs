@@ -1,28 +1,37 @@
 use std::{
-    io::{self, Write},
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    io::Write,
+    ops::Bound,
     path::Path,
     time::{Duration, Instant},
 };
 
 use gix::{
     Repository, Result,
-    bstr::ByteSlice,
+    bstr::{BStr, BString, ByteSlice},
     error::{ResultExt, bail, unsupported},
-    notify::{Changes, RepositoryMonitor},
-    status::{UntrackedFiles, WorktreeStatusHandle, monitor::Snapshot},
+    notify::{Changes, RepositoryMonitor, Scope},
+    status::{
+        Item, UntrackedFiles, WorktreeStatusHandle,
+        monitor::{Change, ItemKey, Origin, Refresh, Snapshot},
+    },
 };
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::{Options, print_ahead_behind, print_item};
+use super::{
+    Options, ahead_behind_header,
+    view::{Frame, TerminalSize, View},
+    write_item,
+};
 
 /// Follow one checkout without writing its index. Return the terminal's (columns, rows)
-/// from `terminal_size`, or `None` to stream full, blank-line-separated snapshots.
+/// from `terminal_size` to use its alternate screen, or `None` to stream full snapshots.
 pub fn monitor(
     mut open: impl FnMut() -> Result<Repository>,
-    mut out: impl Write,
+    out: impl Write,
     mut err: impl Write,
     options: Options,
-    terminal_size: impl Fn() -> Option<(usize, usize)>,
+    terminal_size: impl Fn() -> Option<TerminalSize>,
     should_interrupt: impl Fn() -> bool + Sync,
 ) -> Result<()> {
     options.validate_format()?;
@@ -37,21 +46,23 @@ pub fn monitor(
     }
 
     let mut checkout = Checkout::default();
-    let mut view = View::default();
+    let mut view = View::new(out);
     while !should_interrupt() {
         let outcome = project.service_with_status(Instant::now(), &mut open, checkout.handle.iter_mut());
         if outcome.primary.is_some() || checkout.handle.as_ref().is_some_and(WorktreeStatusHandle::is_closed) {
             checkout = Checkout::default();
         }
+        checkout.highlights.note(&outcome.changes);
         for error in outcome.errors {
-            view.clear(&mut out).or_error()?;
+            view.invalidate();
             writeln!(err, "watch: {error:#}").or_error()?;
+            err.flush().or_error()?;
         }
 
         let now = Instant::now();
         let mut next = None;
         if project.is_primary_missing() {
-            next = Some("Waiting for the Git directory to return\n".to_owned());
+            next = Some("Waiting for the Git directory to return".into());
         } else if checkout.due(now) {
             let result = open()
                 .and_then(|repo| checkout.refresh(&project, &repo, &options, &outcome.changes, &should_interrupt));
@@ -74,13 +85,14 @@ pub fn monitor(
                             .filter(|at| *at > now)
                             .unwrap_or_else(|| Instant::now() + project.options().retry_interval),
                     );
-                    view.clear(&mut out).or_error()?;
+                    view.invalidate();
                     writeln!(err, "status: {error:#}").or_error()?;
-                    next = Some("Status unavailable, retrying…\n".to_owned());
+                    err.flush().or_error()?;
+                    next = Some("Status unavailable, retrying…".into());
                 }
             }
         }
-        view.update(&mut out, next, terminal_size()).or_error()?;
+        view.update(next, terminal_size()).or_error()?;
 
         let now = Instant::now();
         let wait = project
@@ -97,19 +109,15 @@ pub fn monitor(
             std::thread::sleep(wait);
         }
     }
-    // Leave the last snapshot in scrollback, with the cursor ready for the shell.
-    if view.size.is_some() {
-        out.write_all(b"\r\x1b[2K").or_error()?;
-        out.flush().or_error()?;
-    }
-    Ok(())
+    view.finish().or_error()
 }
 
 #[derive(Default)]
 struct Checkout {
     handle: Option<WorktreeStatusHandle>,
     retry_at: Option<Instant>,
-    header: Vec<u8>,
+    header: Option<String>,
+    highlights: Highlights,
 }
 
 impl Checkout {
@@ -127,7 +135,7 @@ impl Checkout {
         options: &Options,
         changes: &Changes,
         should_interrupt: impl Fn() -> bool + Sync,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<Frame>> {
         let settings = options.monitor_options(repo);
         let handle = match &mut self.handle {
             None => self.handle.insert(project.worktree_status(repo, settings)?),
@@ -146,20 +154,26 @@ impl Checkout {
                 || changes.configuration
                 || changes.layout);
         let refresh = handle.refresh(repo, should_interrupt)?;
+        let updated = self.highlights.refresh(&refresh, repo);
         if update_header {
-            self.header.clear();
-            print_ahead_behind(repo, &mut self.header)?;
+            self.header = ahead_behind_header(repo)?;
         }
         // Entry errors aren't part of the item delta.
-        if !update_header
-            && self.retry_at.is_none()
-            && was_complete
-            && refresh.snapshot().is_complete()
-            && !refresh.changed()
-        {
+        if !update_header && self.retry_at.is_none() && was_complete && refresh.snapshot().is_complete() && !updated {
             return Ok(None);
         }
-        render(repo, refresh.snapshot(), &self.header).map(Some)
+        let mut out = Frame::default();
+        if let Some(header) = &self.header {
+            out.heading(header);
+        }
+        write_snapshot(
+            &mut out,
+            repo.prefix()?.unwrap_or(Path::new("")),
+            refresh.snapshot(),
+            &self.highlights,
+            options.color,
+        )?;
+        Ok(Some(out))
     }
 }
 
@@ -186,144 +200,297 @@ impl Options {
     }
 }
 
-fn render(repo: &Repository, snapshot: &Snapshot, header: &[u8]) -> Result<String> {
-    let mut out = header.to_vec();
+#[derive(Default)]
+pub(in crate::repository) struct Highlights {
+    pending: BTreeMap<BString, bool>,
+    pending_bytes: usize,
+    sequence: u64,
+    rows: BTreeMap<Option<Origin>, BTreeSet<BString>>,
+}
+
+impl Highlights {
+    pub(in crate::repository) fn marker(&self, item: &Item) -> Option<u64> {
+        let (origin, path) = row_location(ItemKey::from(item));
+        self.rows
+            .get(&origin)
+            .is_some_and(|paths| paths.contains(path))
+            .then_some(self.sequence)
+    }
+
+    pub(in crate::repository) fn note(&mut self, changes: &Changes) {
+        use gix::notify::plumbing::{EventKind, PathKind};
+
+        let Some(Scope::Paths(paths)) = &changes.worktree else {
+            return;
+        };
+        // shortcut: retain known paths up to the watch budget, revisit if retry backlogs need a larger limit.
+        let limits = gix::notify::Options::default();
+        for change in paths {
+            let replaced_directory = change.path_kind == PathKind::Directory
+                && matches!(change.kind, EventKind::Create | EventKind::Remove | EventKind::Rename);
+            if let Some(replaced) = self.pending.get_mut(change.path.as_bstr()) {
+                *replaced |= replaced_directory;
+            } else if self.pending.len() < limits.max_scopes {
+                let bytes = self.pending_bytes.saturating_add(change.path.len());
+                if bytes <= limits.max_scope_bytes {
+                    self.pending.insert(change.path.clone(), replaced_directory);
+                    self.pending_bytes = bytes;
+                }
+            }
+        }
+    }
+
+    pub(in crate::repository) fn refresh(&mut self, refresh: &Refresh, repo: &Repository) -> bool {
+        let notified = std::mem::take(&mut self.pending);
+        self.pending_bytes = 0;
+        let Some(previous) = refresh.previous_id() else {
+            *self = Self::default();
+            return true;
+        };
+        if previous == refresh.snapshot().id() {
+            return false;
+        }
+        let mut changes = refresh.changes().peekable();
+        let changed = changes.peek().is_some();
+        let mut keys: BTreeSet<_> = changes.filter_map(Change::current).map(ItemKey::from).collect();
+        // Use the notifications because status can widen the scan or keep an edited item equal.
+        if !notified.is_empty() {
+            use gix::status::index_worktree::Item as WorktreeItem;
+
+            let ignore_case = repo
+                .config_snapshot()
+                .boolean(gix::config::tree::Core::IGNORE_CASE)
+                .unwrap_or_default();
+            let notified = if ignore_case {
+                let mut folded = BTreeMap::<_, bool>::new();
+                for (mut path, replaced) in notified {
+                    path.make_ascii_lowercase();
+                    *folded.entry(path).or_default() |= replaced;
+                }
+                folded
+            } else {
+                notified
+            };
+            let has_directory_replacements = notified.values().any(|replaced| *replaced);
+            let matches_path = |path: &BStr, directory: bool| {
+                let key = if ignore_case {
+                    Cow::Owned(path.as_bytes().to_ascii_lowercase())
+                } else {
+                    Cow::Borrowed(path.as_bytes())
+                };
+                if notified.contains_key(key.as_ref().as_bstr())
+                    || has_directory_replacements
+                        && key
+                            .iter()
+                            .enumerate()
+                            .any(|(index, byte)| *byte == b'/' && notified.get(key[..index].as_bstr()) == Some(&true))
+                {
+                    return true;
+                }
+                if !directory {
+                    return false;
+                }
+                let mut prefix = key.into_owned();
+                prefix.push(b'/');
+                notified
+                    .range::<BStr, _>((Bound::Included(prefix.as_bstr()), Bound::Unbounded))
+                    .next()
+                    .is_some_and(|(path, _)| path.starts_with(&prefix))
+            };
+            for item in refresh.snapshot().iter().flatten() {
+                let Item::IndexWorktree(worktree) = item else { continue };
+                let directory = matches!(worktree, WorktreeItem::DirectoryContents { entry, .. }
+                    if entry.disk_kind.is_some_and(|kind| kind.is_dir()));
+                if matches_path(item.location(), directory)
+                    || item.source_location().is_some_and(|source| matches_path(source, false))
+                {
+                    keys.insert(ItemKey::from(item));
+                }
+            }
+        }
+        if !changed && keys.is_empty() {
+            return false;
+        }
+        self.sequence = self.sequence.saturating_add(1);
+        self.rows.clear();
+        for key in keys {
+            let (origin, path) = row_location(key);
+            self.rows.entry(origin).or_default().insert(path.to_owned());
+        }
+        true
+    }
+}
+
+fn row_location(key: ItemKey<'_>) -> (Option<Origin>, &BStr) {
+    match key {
+        ItemKey::Staged(path) => (None, path),
+        ItemKey::Worktree(path, origin) => (Some(origin), path),
+    }
+}
+
+pub(in crate::repository) fn write_snapshot(
+    out: &mut Frame,
+    prefix: &Path,
+    snapshot: &Snapshot,
+    highlights: &Highlights,
+    color: bool,
+) -> Result<()> {
     let mut quote_buf = Vec::new();
-    let prefix = repo.prefix()?.unwrap_or(Path::new(""));
     for item in snapshot.iter().flatten() {
-        print_item(&mut out, prefix, item, Some(&mut quote_buf))?;
+        let mut text = Vec::new();
+        if !write_item(&mut text, prefix, item, Some(&mut quote_buf), color)? {
+            continue;
+        }
+        let marker = highlights.marker(item).map(|update| {
+            format!(
+                " {}",
+                console::style(format_args!("[{update}]"))
+                    .cyan()
+                    .bold()
+                    .force_styling(color)
+            )
+        });
+        out.detail(String::from_utf8(text).or_error()?, marker);
     }
     for error in snapshot.entry_errors() {
         let warning = format!("{}: {}", error.error(), error.probable_cause());
-        writeln!(
-            out,
-            "  ! {}",
-            gix::quote::for_display(warning.as_bytes().as_bstr(), &mut quote_buf)
-        )
-        .or_error()?;
+        out.detail(
+            format!(
+                "  ! {}",
+                gix::quote::for_display(warning.as_bytes().as_bstr(), &mut quote_buf)
+            ),
+            None,
+        );
     }
     if snapshot.is_clean() {
-        writeln!(out, "Working tree clean").or_error()?;
+        out.detail("Working tree clean", None);
     }
-    String::from_utf8(out).or_error()
-}
-
-#[derive(Default)]
-struct View {
-    body: String,
-    size: Option<(usize, usize)>,
-    rows: usize,
-}
-
-impl View {
-    fn clear(&mut self, out: &mut dyn Write) -> io::Result<()> {
-        if self.size.take().is_some() {
-            // The cursor rests on the footer. Erase only our rows, even when the list shrinks.
-            write!(out, "\r\x1b[2K{}", "\x1b[A\x1b[2K".repeat(self.rows))?;
-            self.rows = 0;
-            out.flush()?;
-        }
-        Ok(())
-    }
-
-    fn update(&mut self, out: &mut dyn Write, next: Option<String>, size: Option<(usize, usize)>) -> io::Result<()> {
-        let changed = next.as_ref().is_some_and(|body| *body != self.body);
-        if !changed && self.size == size {
-            return Ok(());
-        }
-        let first = self.body.is_empty();
-        if let Some(body) = next {
-            self.body = body;
-        }
-        let mut frame = Vec::new();
-        self.clear(&mut frame)?;
-        self.size = size;
-        if let Some((width, height)) = size {
-            let mut lines = self.body.lines();
-            for line in lines.by_ref().take(height.saturating_sub(1)) {
-                writeln!(frame, "{}", fit(line, width))?;
-                self.rows += 1;
-            }
-            let hidden = lines.count();
-            let mut footer = String::new();
-            if hidden != 0 {
-                footer = format!("+{hidden} more · ");
-            }
-            footer.push_str("Watching · Ctrl-C to stop");
-            write!(frame, "{}", fit(&footer, width))?;
-        } else {
-            if !first {
-                writeln!(frame)?;
-            }
-            frame.extend_from_slice(self.body.as_bytes());
-        }
-        out.write_all(&frame)?;
-        out.flush()
-    }
-}
-
-// Avoid wrapping into a row we can't account for on the next redraw.
-fn fit(line: &str, width: usize) -> std::borrow::Cow<'_, str> {
-    if line.width() < width {
-        return line.into();
-    }
-    if width < 2 {
-        return "".into();
-    }
-    let mut remaining = width - 2;
-    for (idx, ch) in line.char_indices() {
-        let Some(rest) = remaining.checked_sub(ch.width().unwrap_or(0)) else {
-            return format!("{}…", &line[..idx]).into();
-        };
-        remaining = rest;
-    }
-    line.into()
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::View;
+    use super::*;
 
     #[test]
-    fn repaint_erases_only_the_previous_rows_and_footer() -> gix::error::TestResult {
-        let mut view = View::default();
-        let mut out = Vec::new();
-        let size = Some((80, 3));
-        let body = "  ? first
-  ? second
-  ? third
-";
-        view.update(&mut out, Some(body.into()), size)?;
+    fn editing_a_staged_file_marks_only_the_worktree_row() -> gix::error::TestResult {
+        let fixture = gix_testtools::scripted_fixture_writable("index-entries-json.sh")?;
+        let root = fixture.path();
+        let repo = gix::open_opts(root, gix::open::Options::isolated())?;
+        let monitor = repo.monitor(Default::default())?;
+        let mut handle = monitor.worktree_status(&repo, Default::default())?;
+        std::fs::write(root.join("first"), "one")?;
+        let mut highlights = Highlights::default();
+        highlights.refresh(&handle.refresh(&repo, || false)?, &repo);
+
+        std::fs::write(root.join("first"), "two")?;
+        let changes = Changes::worktree_paths(["first"]);
+        highlights.note(&changes);
+        handle.invalidate_changes(&changes);
+        let refresh = handle.refresh(&repo, || false)?;
+        assert!(highlights.refresh(&refresh, &repo), "the worktree edit is visible");
+
+        let mut snapshot = Frame::default();
+        write_snapshot(&mut snapshot, Path::new(""), refresh.snapshot(), &highlights, false)?;
+        let snapshot = snapshot.to_string();
         assert_eq!(
-            String::from_utf8(std::mem::take(&mut out))?,
-            "  ? first
-  ? second
-+1 more · Watching · Ctrl-C to stop",
-            "the footer reserves one row and reports omitted paths"
-        );
-        view.update(&mut out, Some(body.into()), size)?;
-        assert!(out.is_empty(), "an unchanged display doesn't repaint");
-        view.update(&mut out, Some("Working tree clean\n".into()), size)?;
-        assert_eq!(
-            String::from_utf8(out)?,
-            "\r\x1b[2K\x1b[A\x1b[2K\x1b[A\x1b[2KWorking tree clean
-Watching · Ctrl-C to stop",
-            "shrinking the list leaves no stale lines and preserves earlier terminal output"
+            snapshot,
+            " A  first
+ A  later
+  M first [1]
+",
+            "editing a staged file does not mark its unchanged staged row"
         );
         Ok(())
     }
 
     #[test]
-    fn resize_refits_the_last_snapshot_without_a_refresh() -> gix::error::TestResult {
-        let mut view = View::default();
-        let mut out = Vec::new();
-        view.update(&mut out, Some("  ? 界界界\n".into()), Some((9, 5)))?;
-        assert!(out.starts_with("  ? 界…\n".as_bytes()), "wide characters don't wrap");
-        out.clear();
-        view.update(&mut out, None, Some((80, 5)))?;
+    fn scan_scope_does_not_mark_unedited_siblings() -> gix::error::TestResult {
+        let fixture = gix_testtools::scripted_fixture_writable_with_args(
+            "watch-status.sh",
+            None::<String>,
+            gix_testtools::Creation::Execute,
+        )?;
+        let root = fixture.path().join("primary");
+        let repo = gix::open_opts(&root, gix::open::Options::isolated())?;
+        let monitor = repo.monitor(Default::default())?;
+        let mut handle = monitor.worktree_status(
+            &repo,
+            gix::status::monitor::Options {
+                untracked_files: UntrackedFiles::Collapsed,
+                ..Default::default()
+            },
+        )?;
+        std::fs::write(root.join("dir/primary.txt"), "local edit")?;
+        std::fs::write(root.join("dir/new"), "one")?;
+        std::fs::create_dir(root.join("collapsed"))?;
+        std::fs::write(root.join("collapsed/child"), "one")?;
+        let mut highlights = Highlights::default();
+        highlights.refresh(&handle.refresh(&repo, || false)?, &repo);
+
+        std::fs::write(root.join("dir/new"), "two")?;
+        let changes = Changes::worktree_paths(["dir/new"]);
+        highlights.note(&changes);
+        handle.invalidate_changes(&changes);
+        let refresh = handle.refresh(&repo, || false)?;
         assert!(
-            String::from_utf8(out)?.contains("  ? 界界界\n"),
-            "the complete path is retained"
+            refresh.coverage().covers_worktree_path(b"dir/primary.txt".as_bstr()),
+            "the scan widens to the tracked sibling"
+        );
+        assert!(highlights.refresh(&refresh, &repo), "the untracked edit has a marker");
+        assert_eq!(
+            highlights.rows,
+            BTreeMap::from([(Some(Origin::Directory), BTreeSet::from([BString::from("dir/new")]))]),
+            "only the path from the edit receives a marker"
+        );
+        std::fs::write(root.join("collapsed/child"), "two")?;
+        let changes = Changes::worktree_paths(["collapsed/child"]);
+        highlights.note(&changes);
+        handle.invalidate_changes(&changes);
+        let next_batch = Changes {
+            worktree: Some(Scope::Paths(
+                (0..gix::notify::Options::default().max_scopes)
+                    .map(|idx| gix::notify::PathChange {
+                        path: format!("other/{idx}").into(),
+                        kind: gix::notify::plumbing::EventKind::Any,
+                        path_kind: gix::notify::plumbing::PathKind::File,
+                    })
+                    .collect(),
+            )),
+            ..Default::default()
+        };
+        highlights.note(&next_batch);
+        handle.invalidate_changes(&next_batch);
+        assert!(
+            highlights.refresh(&handle.refresh(&repo, || false)?, &repo),
+            "known edits still have markers when accumulated paths exceed the scan budget"
+        );
+        assert_eq!(
+            highlights.rows,
+            BTreeMap::from([(Some(Origin::Directory), BTreeSet::from([BString::from("collapsed")]))]),
+            "an edit beneath an untracked directory marks its collapsed row"
+        );
+        std::fs::write(root.join("dir/primary.txt"), "other edit")?;
+        let replacement = Changes {
+            worktree: Some(Scope::Paths(vec![gix::notify::PathChange {
+                path: "dir".into(),
+                kind: gix::notify::plumbing::EventKind::Rename,
+                path_kind: gix::notify::plumbing::PathKind::Directory,
+            }])),
+            ..Default::default()
+        };
+        highlights.note(&replacement);
+        handle.invalidate_changes(&replacement);
+        assert!(
+            highlights.refresh(&handle.refresh(&repo, || false)?, &repo),
+            "a directory replacement can change a dirty file without changing its status item"
+        );
+        assert!(
+            highlights
+                .rows
+                .get(&Some(Origin::Index))
+                .is_some_and(|paths| paths.contains(b"dir/primary.txt".as_bstr())),
+            "the tracked descendant is highlighted when only its directory was reported"
         );
         Ok(())
     }

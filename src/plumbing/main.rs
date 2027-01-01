@@ -137,11 +137,17 @@ pub fn main() -> Result<()> {
         Subcommands::Watch(mut command) => {
             let subcommand = command.cmd.take();
             let options = command.into_options()?;
-            if let Some(watch::Subcommand::Status { pool, additional_repos }) = subcommand {
+            if let Some(watch::Subcommand::Status {
+                interactive,
+                untracked,
+                pool,
+                additional_repos,
+            }) = subcommand
+            {
                 use core::repository::watch::PoolMode;
 
                 let out = std::io::stdout().lock();
-                let color = out.is_terminal() && std::env::var_os("NO_COLOR").is_none();
+                let color = status_color();
                 return core::repository::watch::status(
                     || repository(Mode::Lenient),
                     &additional_repos,
@@ -154,6 +160,8 @@ pub fn main() -> Result<()> {
                             watch::Pool::PerRepository => PoolMode::PerRepository,
                             watch::Pool::Shared => PoolMode::Shared,
                         },
+                        terminal_size: interactive.then_some(status_terminal_size),
+                        untracked_files: untracked.flatten().unwrap_or_default().into_untracked_files(),
                     },
                     out,
                     std::io::stderr().lock(),
@@ -416,13 +424,10 @@ pub fn main() -> Result<()> {
                         core::repository::status::Ignored::Collapsed
                     }
                 }),
-                untracked: untracked.map(|mode| match mode.unwrap_or_default() {
-                    crate::plumbing::options::status::Untracked::No => gix::status::UntrackedFiles::None,
-                    crate::plumbing::options::status::Untracked::Normal => gix::status::UntrackedFiles::Collapsed,
-                    crate::plumbing::options::status::Untracked::All => gix::status::UntrackedFiles::Files,
-                }),
+                untracked: untracked.map(|mode| mode.unwrap_or_default().into_untracked_files()),
                 output_format: format,
                 statistics,
+                color: status_color(),
                 ahead_behind,
                 thread_limit,
                 allow_write: !no_write,
@@ -436,19 +441,12 @@ pub fn main() -> Result<()> {
             };
             if monitor {
                 let out = std::io::stdout();
-                let interactive = out.is_terminal() && std::env::var_os("TERM").is_none_or(|term| term != "dumb");
                 core::repository::status::monitor(
                     || repository(Mode::Lenient),
                     out.lock(),
                     std::io::stderr().lock(),
                     options,
-                    || {
-                        interactive.then(|| {
-                            terminal_size::terminal_size().map_or((80, 24), |(width, height)| {
-                                (usize::from(width.0), usize::from(height.0))
-                            })
-                        })
-                    },
+                    status_terminal_size,
                     should_interrupt,
                 )
             } else {
@@ -1493,6 +1491,22 @@ pub fn main() -> Result<()> {
     Ok(())
 }
 
+fn status_terminal_size() -> Option<(usize, usize)> {
+    status_terminal().then(|| {
+        terminal_size::terminal_size().map_or((80, 24), |(width, height)| {
+            (usize::from(width.0), usize::from(height.0))
+        })
+    })
+}
+
+fn status_terminal() -> bool {
+    std::io::stdout().is_terminal() && std::env::var_os("TERM").is_none_or(|term| term != "dumb")
+}
+
+fn status_color() -> bool {
+    status_terminal() && std::env::var_os("NO_COLOR").is_none() && console::Term::stdout().features().colors_supported()
+}
+
 #[expect(
     clippy::bufreader_stdin,
     reason = "some callers read the input on another thread, but `StdinLock` isn't `Send`"
@@ -1667,13 +1681,14 @@ mod tests {
 
     #[test]
     fn watch_status_selects_its_own_coverage() -> gix::error::TestResult {
+        use crate::plumbing::options::status::Untracked;
         use clap::Parser;
         let Subcommands::Watch(platform) = Args::try_parse_from(["gix", "watch", "status"])?.cmd else {
             panic!("watch status selects the repository monitor")
         };
         use watch::Subcommand::Status;
         assert!(
-            matches!(platform.cmd, Some(Status { pool: watch::Pool::PerRepository, additional_repos }) if additional_repos.is_empty()),
+            matches!(platform.cmd, Some(Status { interactive: false, pool: watch::Pool::PerRepository, additional_repos, untracked: None }) if additional_repos.is_empty()),
             "status uses one pool per repository by default"
         );
         assert_eq!(platform.poll_ms, 250, "the default idle wait stays at 250 ms");
@@ -1686,6 +1701,8 @@ mod tests {
                 "gix",
                 "watch",
                 "status",
+                "--interactive",
+                "--untracked=normal",
                 "../one",
                 "../two",
                 "--retry-ms",
@@ -1698,9 +1715,9 @@ mod tests {
                 panic!("watch status selects the repository monitor")
             };
             assert!(
-                matches!(custom.cmd, Some(Status { pool, additional_repos })
+                matches!(custom.cmd, Some(Status { interactive: true, pool, additional_repos, untracked: Some(Some(Untracked::Normal)) })
                     if pool == expected && additional_repos == [PathBuf::from("../one"), PathBuf::from("../two")]),
-                "status accepts multiple repository paths with --pool {value}"
+                "interactive status accepts collapsed untracked directories and multiple repository paths with --pool {value}"
             );
             assert_eq!(
                 custom.retry_ms, 20,
