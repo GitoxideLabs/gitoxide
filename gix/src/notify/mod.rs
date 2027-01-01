@@ -272,7 +272,8 @@ pub enum WorktreeCoverage {
     /// Skip fully ignored directories without tracked paths, stop at nested repositories, and
     /// suppress events for ignored, untracked files.
     ///
-    /// Tracked files, directory changes, and events whose file type cannot be resolved remain visible.
+    /// Tracked files, directory content changes, and events whose file type cannot be resolved remain visible.
+    /// A watched directory's own metadata changes need no refresh when child events are reported separately.
     /// Each covered checkout retains tracked names, Git's exclude stack, and index-backed ignore blobs
     /// so ordinary file events can be filtered without opening a repository.
     #[default]
@@ -389,6 +390,12 @@ pub struct Options {
     pub checkout_filter: Option<Vec<PathBuf>>,
 
     /// Additional application dependencies, empty by default.
+    ///
+    /// On Windows, the native backend may report all watched siblings when a removed or renamed
+    /// name such as `other.txt` could be an 8.3 alias and Windows doesn't identify its spelling.
+    /// This trades occasional extra invalidations for not missing a change to the long name.
+    /// SQLite names such as `database.sqlite` and `database.sqlite-wal` cannot be 8.3 aliases:
+    /// creating or removing the WAL by that name does not invalidate the database itself.
     ///
     /// Paths need not be normalized or canonicalized by the caller; see [`InvalidationPath::path`].
     /// For example, on Unix:
@@ -2334,14 +2341,14 @@ impl RepositoryMonitor {
                         same_path(path, directory, self.ignore_case)
                     })
                     .is_some();
-                let registered_directory = known_directory
-                    && (self.worktree.registered.contains_key(path)
-                        || self.ignore_case
-                            && self
-                                .worktree
-                                .registered
-                                .keys()
-                                .any(|directory| same_path(path, directory, true)));
+                // A later stat can see a replacement. Only trust the native directory hint or
+                // an existing directory watch before discarding a redundant parent notification.
+                if (known_directory || event.path_kind == PathKind::Directory)
+                    && self.worktree.entry_only_directory(path, event, self.ignore_case)
+                {
+                    continue;
+                }
+                let registered_directory = known_directory && self.worktree.is_registered(path, self.ignore_case);
                 let directory = if event.path_kind == PathKind::Directory || known_directory {
                     Some(true)
                 } else {
@@ -2351,14 +2358,12 @@ impl RepositoryMonitor {
                 if is_directory && (self.ignore_aware() || registered_directory) {
                     if !self.ignore_aware() {
                         self.inventory_dirty = true;
-                    } else if event.kind != EventKind::Modify || self.worktree.registered.get(path) != Some(&true) {
-                        if self.changed_directories.len() >= self.options.max_scopes {
-                            self.inventory_dirty = true;
-                            self.directory_inventory = None;
-                            self.changed_directories.clear();
-                        } else {
-                            self.changed_directories.insert(path.to_owned());
-                        }
+                    } else if self.changed_directories.len() >= self.options.max_scopes {
+                        self.inventory_dirty = true;
+                        self.directory_inventory = None;
+                        self.changed_directories.clear();
+                    } else {
+                        self.changed_directories.insert(path.to_owned());
                     }
                     if self.inventory_dirty || !self.changed_directories.is_empty() {
                         self.maintenance = Some(now);
