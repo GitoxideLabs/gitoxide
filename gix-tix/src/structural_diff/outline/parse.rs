@@ -645,8 +645,9 @@ fn text<'a>(source: &'a str, node: Node<'_>) -> &'a str {
     &source[node.byte_range()]
 }
 
-/// Whitespace that keeps `node` in its source column, unless it is so far to the right
-/// that repeating this for each of many declarations on a line would use too much memory.
+/// Whitespace that keeps `node` in the same column as in `source`, the text it was parsed from.
+///
+/// This is limited, as repeating it for each of many declarations on a line could use too much memory.
 fn indentation(source: &str, node: Node<'_>) -> String {
     const MAX_WIDTH: usize = 256;
     let prefix = &source[node.start_byte() - node.start_position().column..node.start_byte()];
