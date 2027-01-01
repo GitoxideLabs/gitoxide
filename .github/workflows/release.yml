@@ -26,6 +26,14 @@ defaults:
   run:
     shell: bash # Use `bash` even in the Windows jobs.
 
+env:
+  # A missing variable can compare equal to '0'. Use an empty string in its place.
+  RELEASE_MODE: >-
+    ${{ case(
+      contains(fromJSON('["true", "yes", "1"]'), vars.DRY_RUN_RELEASE || ''), 'draft',
+      contains(fromJSON('["false", "no", "0"]'), vars.DRY_RUN_RELEASE || ''), 'publish',
+      'invalid') }}
+
 jobs:
   # Create a draft release, initially with no binary assets attached.
   create-release:
@@ -39,20 +47,11 @@ jobs:
     #      VERSION: TEST-0.0.0
 
     steps:
-      - name: Validate DRY_RUN_RELEASE
-        id: release-mode
-        env:
-          DRY_RUN_RELEASE: ${{ vars.DRY_RUN_RELEASE }}
+      - name: Reject an invalid DRY_RUN_RELEASE
+        if: env.RELEASE_MODE != 'draft' && env.RELEASE_MODE != 'publish'
         run: |
-          shopt -s nocasematch
-          case "$DRY_RUN_RELEASE" in
-          true | yes | 1 ) echo 'publish=false' >> "$GITHUB_OUTPUT" ;;
-          false | no | 0 ) echo 'publish=true' >> "$GITHUB_OUTPUT" ;;
-          * )
-            echo '::error::Set the Actions variable DRY_RUN_RELEASE to true, yes or 1 to keep a draft, or false, no or 0 to allow publication. Omit whitespace.'
-            exit 1
-            ;;
-          esac
+          echo '::error::Set the Actions variable DRY_RUN_RELEASE to true, yes or 1 to keep a draft, or false, no or 0 to allow publication. Omit whitespace.'
+          exit 1
 
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -97,7 +96,7 @@ jobs:
 
     outputs:
       version: ${{ env.VERSION }}
-      publish: ${{ steps.release-mode.outputs.publish }}
+      mode: ${{ env.RELEASE_MODE }}
 
   # Build for a particular feature and target, and attach an archive for it.
   build-release:
@@ -411,6 +410,13 @@ jobs:
       VERSION: ${{ needs.create-release.outputs.version }}
 
     steps:
+      # A partial rerun can reuse the draft job's outputs but see new repository variables.
+      - name: Check that the release mode still matches the draft
+        if: needs.create-release.outputs.mode != env.RELEASE_MODE
+        run: |
+          echo '::error::DRY_RUN_RELEASE must specify the same release mode as when the draft was created.'
+          exit 1
+
       - name: Discover assets
         run: |
           gh release --repo="$REPOSITORY" view "$VERSION" --json assets --jq '.assets.[].name' > assets.txt
@@ -463,7 +469,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Publish the release
-        if: needs.create-release.outputs.publish == 'true'
+        if: needs.create-release.outputs.mode == 'publish' && env.RELEASE_MODE == 'publish'
         run: gh release --repo="$REPOSITORY" edit "$VERSION" --draft=false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
