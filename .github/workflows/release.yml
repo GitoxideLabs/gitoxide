@@ -50,7 +50,7 @@ jobs:
       - name: Reject an invalid DRY_RUN_RELEASE
         if: env.RELEASE_MODE != 'draft' && env.RELEASE_MODE != 'publish'
         run: |
-          echo '::error::Set the Actions variable DRY_RUN_RELEASE to true, yes or 1 to keep a draft, or false, no or 0 to allow publication. Omit whitespace.'
+          echo '::error::Set the Actions variable DRY_RUN_RELEASE to "true", "yes" or "1" to keep the release a draft, or "false", "no" or "0" to allow publication.'
           exit 1
 
       - name: Checkout repository
