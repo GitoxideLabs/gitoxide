@@ -87,6 +87,9 @@ impl Parameter {
 }
 
 pub(super) fn parse(source: &str, language: Language) -> Result<Vec<Item>> {
+    if language == Language::Python && indented_too_deeply(source) {
+        bail!(message("Python input is indented too deeply to parse"));
+    }
     let source: Arc<str> = Arc::from(source);
     let grammar = match language {
         Language::Rust => tree_sitter_rust::LANGUAGE,
@@ -115,6 +118,21 @@ pub(super) fn parse(source: &str, language: Language) -> Result<Vec<Item>> {
         Language::Python => python_children(tree.root_node(), &source),
         Language::Toml => toml_children(tree.root_node(), &source),
         Language::Markdown => markdown(tree.root_node(), &source),
+    })
+}
+
+/// Whether `source` could have enough indentation levels to crash `tree-sitter-python`.
+///
+/// With 384 or more levels, its scanner can write past the end of a buffer, which aborts the process.
+/// Each level is at least a column wider than the one around it, so limiting columns limits levels.
+// TODO: remove this once there is a release with https://github.com/tree-sitter/tree-sitter-python/pull/351.
+fn indented_too_deeply(source: &str) -> bool {
+    const MAX_COLUMNS: usize = 256;
+    // The scanner adds up indentation across line continuations.
+    let source = source.replace("\\\r\n", "").replace("\\\n", "");
+    source.split(|c| !matches!(c, ' ' | '\t')).any(|blank| {
+        let columns: usize = blank.bytes().map(|b| if b == b'\t' { 8 } else { 1 }).sum();
+        columns > MAX_COLUMNS
     })
 }
 
@@ -825,6 +843,38 @@ Hidden prose
                 parse(&format!("fn f() {{ {body} }}"), Language::Rust)?.len(),
                 1,
                 "nesting in hidden function bodies doesn't matter"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deeply_indented_python_is_rejected_without_crashing() -> gix_testtools::TestResult {
+        let nested = |depth: usize, indent: fn(usize) -> String, body: &str| {
+            (0..depth)
+                .map(|columns| indent(columns) + "if x:\n")
+                .chain([indent(depth) + body + "\n"])
+                .collect::<String>()
+        };
+        let spaces = |columns| " ".repeat(columns);
+        let tabs = |columns| "\t".repeat(columns / 8) + &" ".repeat(columns % 8);
+        let continued = |columns| " \\\n".repeat(columns);
+        let continued_crlf = |columns| " \\\r\n".repeat(columns);
+        // Open strings take up space in the scanner's buffer, so fewer levels fit.
+        let interpolated = "f'{".repeat(255) + "x" + &"}'".repeat(255);
+
+        parse(&nested(200, spaces, "'a'"), Language::Python)?;
+        for source in [
+            nested(511, tabs, "'a'"),
+            nested(511, continued, "'a'"),
+            nested(511, continued_crlf, "'a'"),
+            nested(384, spaces, &interpolated),
+        ] {
+            let err = parse(&source, Language::Python).expect_err("the scanner could overflow its buffer");
+            assert!(
+                err.to_string()
+                    .starts_with("Python input is indented too deeply to parse"),
+                "the error names the reason: {err}"
             );
         }
         Ok(())
