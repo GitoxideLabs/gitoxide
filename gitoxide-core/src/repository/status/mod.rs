@@ -48,7 +48,8 @@ pub struct Options {
     pub submodules: Option<Submodules>,
     pub thread_limit: Option<usize>,
     pub statistics: bool,
-    /// Show exact commit counts relative to the current branch's locally available fetch upstream.
+    /// Show commit counts relative to the current branch's locally available fetch upstream.
+    /// Counts are exact with a commit-graph. Without one, a date cutoff can overcount when clocks are skewed.
     pub ahead_behind: bool,
     pub allow_write: bool,
     pub index_worktree_renames: Option<f32>,
@@ -205,11 +206,7 @@ fn print_ahead_behind(repo: &gix::Repository, out: &mut dyn io::Write) -> Result
     let tip_commit_id = branch.peel_to_id()?;
     let base_commit_id = upstream.peel_to_id()?;
     let counts = repo
-        .ahead_behind_counts(
-            tip_commit_id,
-            base_commit_id,
-            gix::revision::plumbing::ahead_behind_counts::Options { require_exact: true },
-        )
+        .ahead_behind_counts(tip_commit_id, base_commit_id, Default::default())
         .or_raise(|| message("Could not count commits ahead of and behind the current branch's upstream"))?;
     writeln!(
         out,
