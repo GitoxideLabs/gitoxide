@@ -1191,7 +1191,7 @@ mod topology {
             let outside = gix_testtools::tempfile::tempdir()?;
             let moved = outside.path().join("dir");
             std::fs::rename(root.join("dir"), &moved)?;
-            std::fs::write(root.join("sibling/file"), "also untracked")?;
+            std::fs::write(root.join("sibling/long-filename"), "also untracked")?;
             let (mut removed, mut sibling) = (false, false);
             wait_for(&mut project, &repo, "directory removal and sibling write", |out| {
                 assert!(
@@ -1204,7 +1204,7 @@ mod topology {
                             "removal lost incremental coverage: shared={shared}, recursive subscriber={recursive_subscriber}"
                         )
                     };
-                    sibling |= paths.iter().any(|change| change.path == "sibling/file");
+                    sibling |= paths.iter().any(|change| change.path == "sibling/long-filename");
                 }
                 removed |= out.statistics.removed != 0;
                 removed && sibling
@@ -1220,7 +1220,7 @@ mod topology {
             );
 
             std::fs::rename(&moved, root.join("dir"))?;
-            std::fs::remove_file(root.join("sibling/file"))?;
+            std::fs::remove_file(root.join("sibling/long-filename"))?;
             let (mut added, mut restored, mut sibling) = (false, false, false);
             wait_for(
                 &mut project,
@@ -1235,7 +1235,7 @@ mod topology {
                             )
                         };
                         restored |= paths.iter().any(|change| change.path == "dir");
-                        sibling |= paths.iter().any(|change| change.path == "sibling/file");
+                        sibling |= paths.iter().any(|change| change.path == "sibling/long-filename");
                     }
                     added |= out.statistics.added != 0;
                     added && restored && sibling
