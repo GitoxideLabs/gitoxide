@@ -484,7 +484,7 @@ rustup target add --toolchain stable wasm32-unknown-unknown wasm32-wasip1 wasm32
 # Windows x86-64 also needs:
 # rustup target add --toolchain stable i686-pc-windows-msvc
 cargo install --locked cargo-nextest --version 0.9.122
-cargo install --locked cargo-deny --version 0.20.0
+cargo install --locked cargo-deny --version 0.22.3
 cargo install --locked cargo-machete --version 0.9.1
 cargo install --locked cargo-semver-checks --version 0.51.0
 cargo install --locked cargo-auditable --version 0.7.6
