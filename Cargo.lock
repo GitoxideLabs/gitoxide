@@ -729,6 +729,7 @@ checksum = "dd750a4de70c5061be919fd94fc5a79d6edb134ca5c1b18e0826c8de9e4f72f3"
 dependencies = [
  "encode_unicode",
  "libc",
+ "unicode-width",
  "windows-link 0.101.0",
 ]
 
@@ -1550,6 +1551,7 @@ dependencies = [
  "anstream",
  "clap",
  "clap_complete",
+ "console",
  "crosstermion",
  "document-features",
  "env_logger",
@@ -1572,7 +1574,9 @@ dependencies = [
  "async-trait",
  "blocking",
  "bytesize",
+ "console",
  "crossbeam-channel",
+ "crossterm",
  "document-features",
  "dua-core",
  "futures-io",

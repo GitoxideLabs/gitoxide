@@ -338,7 +338,7 @@ pub mod watch {
 
     #[derive(Debug, clap::Subcommand)]
     pub enum Subcommand {
-        /// Log status, refs and layout changes across all worktrees until interrupted.
+        /// Watch status, refs and layout changes across all worktrees until interrupted.
         ///
         /// Follow new worktrees, unignored nested repositories and initialized submodules.
         /// Additional repository paths get the same coverage. Events outside the primary
@@ -350,6 +350,18 @@ pub mod watch {
         /// Failed checkout refreshes retry at the interval set by `--retry-ms` until they succeed.
         /// Rapid changes can coalesce between observations. Press Ctrl-C to stop.
         Status {
+            /// Redraw a status snapshot for changed checkouts.
+            ///
+            /// Headings show commits ahead (⇡) and behind (⇣) the locally known upstream, if configured.
+            /// Numbers in brackets after filenames mark the most recent updates in each checkout.
+            /// The alternate screen shows discovery failures until resolved and counts dirty
+            /// worktrees, total worktrees and repositories. Redirect output to stream full
+            /// snapshots without the footer.
+            #[clap(long)]
+            interactive: bool,
+            /// Define how to show untracked files. Use `normal` to collapse directories (default).
+            #[clap(long, short = 'u', require_equals = true)]
+            untracked: Option<Option<super::status::Untracked>>,
             /// How to pool filesystem watches.
             #[clap(long, value_enum, default_value_t = Pool::default())]
             pool: Pool,
@@ -604,10 +616,20 @@ pub mod status {
         /// Do not show untracked files.
         No,
         /// Collapse untracked directories when possible.
+        #[default]
         Normal,
         /// Show individual untracked files.
-        #[default]
         All,
+    }
+
+    impl Untracked {
+        pub fn into_untracked_files(self) -> gix::status::UntrackedFiles {
+            match self {
+                Self::No => gix::status::UntrackedFiles::None,
+                Self::Normal => gix::status::UntrackedFiles::Collapsed,
+                Self::All => gix::status::UntrackedFiles::Files,
+            }
+        }
     }
 
     #[derive(Default, Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
@@ -622,11 +644,12 @@ pub mod status {
     #[derive(Debug, clap::Parser)]
     #[command(about = "Compute repository status similar to `git status`")]
     pub struct Platform {
-        /// Refresh this worktree's status in place until Ctrl-C.
+        /// Refresh this worktree's status on the terminal's alternate screen until Ctrl-C.
         ///
         /// Watches the whole worktree without writing the index. On a terminal, long
         /// lines and lists are shortened to fit. Redirect output for complete snapshots
-        /// separated by a blank line whenever the displayed status changes.
+        /// separated by a blank line whenever the displayed status changes. Numbers in brackets
+        /// after filenames mark the most recent updates, including repeated edits to a modified file.
         #[clap(long, visible_alias = "watch", conflicts_with_all = ["ignored", "skip_ignored_directory_checks", "statistics", "pathspec"])]
         pub monitor: bool,
         /// The way status data is displayed.

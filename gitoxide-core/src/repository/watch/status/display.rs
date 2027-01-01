@@ -20,24 +20,45 @@ use gix::{
     },
 };
 
-pub(super) struct Log<'a> {
+use crate::repository::status::{
+    Highlights, STAGED_STYLE, WORKTREE_STYLE,
+    view::{TerminalSize, View},
+};
+
+pub(super) struct Interactive {
+    pub redraw: bool,
+    pub terminal_size: fn() -> Option<TerminalSize>,
+}
+
+impl Interactive {
+    pub fn new(terminal_size: fn() -> Option<TerminalSize>) -> Self {
+        Self {
+            redraw: false,
+            terminal_size,
+        }
+    }
+}
+
+pub(super) struct Log<'a, W: Write> {
     pub base: &'a Path,
     pub repository: Option<&'a Path>,
     pub start: Instant,
-    pub out: &'a mut dyn Write,
+    pub view: &'a mut View<W>,
     pub err: &'a mut dyn Write,
     pub color: bool,
+    pub interactive: Option<&'a mut Interactive>,
 }
 
-impl Log<'_> {
-    pub fn in_repository<'a>(&'a mut self, repository: Option<&'a Path>) -> Log<'a> {
+impl<W: Write> Log<'_, W> {
+    pub fn in_repository<'a>(&'a mut self, repository: Option<&'a Path>) -> Log<'a, W> {
         Log {
             base: repository.and_then(Path::parent).unwrap_or(self.base),
             repository,
             start: self.start,
-            out: self.out,
+            view: self.view,
             err: self.err,
             color: self.color,
+            interactive: self.interactive.as_deref_mut(),
         }
     }
 
@@ -51,26 +72,34 @@ impl Log<'_> {
     }
 
     pub fn event(&mut self, root: &Path, context: &str, lines: &[String]) -> Result<()> {
-        let (dim, bold, reset) = if self.color {
-            ("\x1b[2m", "\x1b[1;36m", "\x1b[0m")
-        } else {
-            ("", "", "")
-        };
+        if let Some(interactive) = &mut self.interactive {
+            interactive.redraw = true;
+            return Ok(());
+        }
         writeln!(
-            self.out,
-            "{dim}[{:8.3}s]{reset} {bold}## {}{reset}{}  {context}",
-            self.start.elapsed().as_secs_f64(),
-            self.label(root),
+            self.view.out,
+            "{} {}{}  {context}",
+            console::style(format_args!("[{:8.3}s]", self.start.elapsed().as_secs_f64()))
+                .dim()
+                .force_styling(self.color),
+            console::style(format_args!("## {}", self.label(root)))
+                .bold()
+                .cyan()
+                .force_styling(self.color),
             self.repository_label()
         )
         .or_error()?;
         for line in lines {
-            writeln!(self.out, "    {line}").or_error()?;
+            writeln!(self.view.out, "    {line}").or_error()?;
         }
         Ok(())
     }
 
     pub fn error(&mut self, root: &Path, error: &gix::Error) -> Result<()> {
+        if let Some(interactive) = &mut self.interactive {
+            self.view.invalidate();
+            interactive.redraw = true;
+        }
         writeln!(
             self.err,
             "[{:8.3}s] {}{}  retrying · {error:#}",
@@ -80,6 +109,30 @@ impl Log<'_> {
         )
         .or_error()
     }
+
+    pub fn files(
+        &mut self,
+        repo: &Repository,
+        refresh: &Refresh,
+        highlights: &mut Highlights,
+        previous_errors: &mut BTreeSet<String>,
+        lines: &mut Vec<String>,
+        was_complete: bool,
+    ) {
+        let changed = highlights.refresh(refresh, repo);
+        if let Some(interactive) = &mut self.interactive {
+            interactive.redraw |= changed || !was_complete || !refresh.snapshot().is_complete();
+        } else {
+            status(
+                refresh,
+                repo.workdir(),
+                previous_errors,
+                lines,
+                changed.then_some(&*highlights),
+                self.color,
+            );
+        }
+    }
 }
 
 pub(super) fn path(path: &Path) -> String {
@@ -87,8 +140,26 @@ pub(super) fn path(path: &Path) -> String {
     quote(&gix::path::to_unix_separators_on_windows(bytes))
 }
 
-fn quote(name: &BStr) -> String {
+pub(super) fn quote(name: &BStr) -> String {
     gix::quote::for_display(name, &mut Vec::new()).to_string()
+}
+
+pub(super) fn ahead_behind(ahead: usize, behind: usize, color: bool) -> String {
+    let mut status = String::new();
+    for (count, arrow, style) in [
+        (ahead, '⇡', console::Style::new().yellow()),
+        (behind, '⇣', console::Style::new().red()),
+    ] {
+        if count != 0 {
+            status.push_str(
+                &style
+                    .apply_to(format_args!("{arrow}{count}"))
+                    .force_styling(color)
+                    .to_string(),
+            );
+        }
+    }
+    status
 }
 
 pub(super) fn head(repo: &Repository) -> Result<String> {
@@ -180,11 +251,13 @@ struct Row<'a> {
     changed: bool,
 }
 
-pub(super) fn status(
+fn status(
     refresh: &Refresh,
     root: Option<&Path>,
     previous_errors: &mut BTreeSet<String>,
     lines: &mut Vec<String>,
+    highlights: Option<&Highlights>,
+    color: bool,
 ) {
     let snapshot = refresh.snapshot();
     let errors: BTreeSet<_> = snapshot
@@ -230,11 +303,24 @@ pub(super) fn status(
         lines.extend(errors.difference(previous_errors).map(|error| format!("!  {error}")));
         *previous_errors = errors;
     }
-    if rows.is_empty() {
+    if rows.is_empty() && highlights.is_none() {
         return;
     }
     for item in snapshot.iter().flatten() {
-        let Some(row) = rows.get_mut(item.location()) else {
+        let marked_directory = matches!(
+            item,
+            Item::IndexWorktree(Unstaged::DirectoryContents {
+                entry,
+                collapsed_directory_status: None
+            }) if entry.disk_kind.is_some_and(|kind| kind.is_dir())
+        ) && highlights.is_some_and(|highlights| highlights.marker(item).is_some());
+        let row = if marked_directory {
+            let row = rows.entry(item.location()).or_default();
+            row.changed = true;
+            row
+        } else if let Some(row) = rows.get_mut(item.location()) {
+            row
+        } else {
             continue;
         };
         match item {
@@ -288,21 +374,25 @@ pub(super) fn status(
         }
         let name = quote(name);
         if let Some(code) = row.conflict {
+            let code = WORKTREE_STYLE.apply_to(code).force_styling(color);
             lines.push(format!("{code} {name}"));
         } else if row.staged.is_some() || row.unstaged.is_some() {
             let source = row
                 .source
                 .map_or_else(String::new, |source| format!("{} -> ", quote(source)));
-            lines.push(format!(
-                "{}{} {source}{name}",
-                row.staged.unwrap_or(' '),
-                row.unstaged.unwrap_or(' ')
-            ));
+            let staged = STAGED_STYLE
+                .apply_to(row.staged.unwrap_or(' '))
+                .force_styling(color && row.staged.is_some());
+            let unstaged = WORKTREE_STYLE
+                .apply_to(row.unstaged.unwrap_or(' '))
+                .force_styling(color && row.unstaged.is_some());
+            lines.push(format!("{staged}{unstaged} {source}{name}"));
         } else if row.changed && !row.untracked {
             lines.push(format!(".. {name}"));
         }
         if row.untracked {
-            lines.push(format!("?? {name}{}", if row.directory { "/" } else { "" }));
+            let code = WORKTREE_STYLE.apply_to("??").force_styling(color);
+            lines.push(format!("{code} {name}{}", if row.directory { "/" } else { "" }));
         }
     }
 }

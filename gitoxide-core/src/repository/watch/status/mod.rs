@@ -7,18 +7,25 @@ use std::{
 
 use gix::{
     Repository, Result,
+    bstr::ByteSlice,
     error::ResultExt,
     notify::{
         Changes, CoverageStatus, Layout, Outcome, PrimaryChange, RepositoryMonitor, WorktreeChange, WorktreeCoverage,
         plumbing::{RegistrationBatch, WatchPool},
     },
-    status::{WorktreeStatusHandle, monitor},
+    status::{UntrackedFiles, WorktreeStatusHandle, monitor},
 };
 
 mod display;
-use display::{Log, References};
+use display::{Interactive, Log, References};
 
-/// Options for the status log.
+use crate::repository::status::{
+    AheadBehind, Highlights,
+    view::{Frame, TerminalSize, View},
+    write_snapshot,
+};
+
+/// Options for watching status.
 #[derive(Clone, Copy)]
 pub struct StatusOptions {
     pub thread_limit: Option<usize>,
@@ -27,6 +34,11 @@ pub struct StatusOptions {
 
     /// How repository monitors share filesystem watches.
     pub pool: PoolMode,
+    /// Enable live snapshots. The callback returns the terminal's (columns, rows) to use its alternate
+    /// screen, or `None` to stream full snapshots.
+    pub terminal_size: Option<fn() -> Option<TerminalSize>>,
+    /// How to show untracked paths. Use `UntrackedFiles::Files` to list each file.
+    pub untracked_files: UntrackedFiles,
 }
 
 /// Pooling policy for filesystem watches in the status log.
@@ -41,7 +53,7 @@ pub enum PoolMode {
     Shared,
 }
 
-/// Stream status transitions from every checkout of the selected repositories, including newly
+/// Show status from every checkout of the selected repositories, including newly
 /// discovered nested repositories. `open` selects the primary repository and can rediscover it on reload.
 /// Paths in `additional_repos` are opened directly using the primary repository's options without inheriting its trust.
 /// Use `settings` to configure watch pooling and refresh scheduling. When discovery exceeds the polling interval,
@@ -78,26 +90,31 @@ pub fn status(
         let repo = gix::open_opts(path, roots[0].options.clone_without_trust())?;
         roots.push(Root::new(&repo, Some(path), settings, pool_for_project())?);
     }
-    for root in &roots {
-        writeln!(
-            out,
-            "Watching {} and linked checkouts · Ctrl-C to stop",
-            display::path(checkout_path(root.project.monitor.layout()))
-        )
-        .or_error()?;
+    if settings.terminal_size.is_none() {
+        for root in &roots {
+            writeln!(
+                out,
+                "Watching {} and linked checkouts · Ctrl-C to stop",
+                display::path(checkout_path(root.project.monitor.layout()))
+            )
+            .or_error()?;
+        }
     }
     let multiple = roots.len() > 1;
     let mut nested = BTreeMap::<PathBuf, (usize, Project)>::new();
     let mut retries = BTreeMap::<PathBuf, Instant>::new();
+    let mut interactive = settings.terminal_size.map(Interactive::new);
+    let mut view = View::new(out);
     let mut log = Log {
         base: &base,
         repository: None,
         start: Instant::now(),
-        out: &mut out,
+        view: &mut view,
         err: &mut err,
         color,
+        interactive: interactive.as_mut(),
     };
-    loop {
+    'watch: loop {
         // Drop both maps within the batch even on interruption or an output error.
         let removals = shared_pool.as_ref().map(WatchPool::defer_removals);
         let mut previous = nested;
@@ -120,7 +137,7 @@ pub fn status(
                 if should_interrupt() {
                     // Release pending subscriptions before the batch installs them on drop.
                     drop(roots);
-                    return Ok(());
+                    break 'watch;
                 }
             }
             if let Err(error) = batch.finish() {
@@ -130,18 +147,28 @@ pub fn status(
         let mut initial = initial.into_iter();
         for (index, root) in roots.iter_mut().enumerate() {
             if index != 0 && should_interrupt() {
-                return Ok(());
+                break 'watch;
             }
             let outcome = initial.next().unwrap_or_else(|| root.poll(&mut open));
             deadline = deadline.min(root.project.refresh(outcome, settings, index != 0, &mut log)?);
             root.project.discover(index, &mut pending, &mut covered);
         }
         let mut next = BTreeMap::new();
+        // Carry failures forward only while discovery still reaches the directory.
+        let mut previous_retries = std::mem::take(&mut retries);
+        let retry_count = previous_retries.len();
         while let Some((directory, index)) = pending.pop_first() {
             if gix::interrupt::is_triggered() {
-                return Ok(());
+                break 'watch;
             }
-            if !covered.insert(directory.clone()) || retries.get(&directory).is_some_and(|at| *at > Instant::now()) {
+            if !covered.insert(directory.clone()) {
+                continue;
+            }
+            let retry = previous_retries.remove(&directory);
+            if let Some(at) = retry
+                && at > Instant::now()
+            {
+                retries.insert(directory, at);
                 continue;
             }
             let open = || gix::open_opts(&directory, roots[index].options.clone_without_trust());
@@ -150,6 +177,9 @@ pub fn status(
                 // A changed ignore file can retire the entire backlog. Always allow one
                 // attempt per pass and keep servicing already open projects.
                 _ if attempted_discovery && started.elapsed() >= settings.poll_interval => {
+                    if let Some(at) = retry {
+                        retries.insert(directory, at);
+                    }
                     deadline = started;
                     continue;
                 }
@@ -182,14 +212,27 @@ pub fn status(
         if let Some(&at) = retries.values().min() {
             deadline = deadline.min(at);
         }
-        retries.retain(|_, at| *at > Instant::now());
-        log.out.flush().or_error()?;
-        log.err.flush().or_error()?;
+        if let Some(interactive) = &mut log.interactive {
+            log.err.flush().or_error()?;
+            interactive.redraw |= retries.len() != retry_count;
+            let mut body = None;
+            if std::mem::take(&mut interactive.redraw) {
+                let projects = roots
+                    .iter()
+                    .map(|root| &root.project)
+                    .chain(next.values().map(|(_, p)| p));
+                body = Some(snapshot(projects, &retries, &base, color)?);
+            }
+            log.view.update(body, (interactive.terminal_size)()).or_error()?;
+        } else {
+            log.view.out.flush().or_error()?;
+            log.err.flush().or_error()?;
+        }
         drop(removals);
         nested = next;
         super::sleep(deadline.saturating_duration_since(Instant::now()));
     }
-    Ok(())
+    log.view.finish().or_error()
 }
 
 struct Root<'a> {
@@ -230,7 +273,116 @@ struct Project {
     recovering: bool,
 }
 
+#[derive(Default)]
+struct Totals<'a> {
+    repositories: BTreeSet<&'a Path>,
+    worktrees: BTreeSet<&'a Path>,
+    dirty: usize,
+}
+
+fn snapshot<'a>(
+    projects: impl Iterator<Item = &'a Project>,
+    retries: &BTreeMap<PathBuf, Instant>,
+    base: &Path,
+    color: bool,
+) -> Result<Frame> {
+    let mut frame = Frame::default();
+    for directory in retries.keys() {
+        frame.heading(format!(
+            "! Repository discovery failed, retrying · {}",
+            display::path(directory.strip_prefix(base).unwrap_or(directory))
+        ));
+    }
+    // Explicit paths may resolve to different checkouts later. Deduplicate only the display.
+    let mut totals = Totals::default();
+    for project in projects {
+        project.write_snapshot(&mut frame, base, color, &mut totals)?;
+    }
+    let worktrees = totals.worktrees.len();
+    let repositories = totals.repositories.len();
+    if frame.is_empty() {
+        frame.heading(if worktrees == 0 {
+            "No worktrees to check"
+        } else {
+            "Working trees clean"
+        });
+    }
+    frame.summary = Some(format!(
+        "{} dirty · {worktrees} {} · {repositories} {}",
+        totals.dirty,
+        if worktrees == 1 { "worktree" } else { "worktrees" },
+        if repositories == 1 {
+            "repository"
+        } else {
+            "repositories"
+        }
+    ));
+    Ok(frame)
+}
+
 impl Project {
+    fn write_snapshot<'a>(&'a self, out: &mut Frame, base: &Path, color: bool, totals: &mut Totals<'a>) -> Result<()> {
+        let selected = self.monitor.layout();
+        let label = |path: &Path| display::path(path.strip_prefix(base).unwrap_or(path));
+        if self.monitor.is_primary_missing() {
+            out.heading(format!("! Git directory missing · {}", label(checkout_path(selected))));
+            return Ok(());
+        }
+        totals.repositories.insert(&selected.common_dir);
+        if self.recovering {
+            out.heading(format!(
+                "! Watch coverage interrupted, rescanning · {}",
+                label(checkout_path(selected))
+            ));
+        }
+        for layout in std::iter::once(selected).chain(self.monitor.other_worktrees()) {
+            let Some(worktree) = &layout.worktree else { continue };
+            if !totals.worktrees.insert(&layout.git_dir) {
+                continue;
+            }
+            let checkout = self.checkouts.get(&layout.git_dir);
+            let head = checkout.map_or("", |checkout| checkout.head.as_str());
+            let handle = checkout.and_then(|checkout| checkout.handle.as_ref());
+            let retrying = checkout.is_some_and(|checkout| checkout.retry.is_some());
+            let failure = handle.and_then(WorktreeStatusHandle::refresh_failure);
+            let snapshot = handle.and_then(WorktreeStatusHandle::snapshot);
+            let state = match snapshot {
+                _ if retrying || failure.is_some() => "status unavailable · ",
+                Some(snapshot) if snapshot.is_clean() => continue,
+                Some(snapshot) => {
+                    if snapshot.iter().any(std::result::Result::is_ok) {
+                        totals.dirty += 1;
+                    }
+                    if snapshot.is_complete() {
+                        ""
+                    } else {
+                        "status incomplete · "
+                    }
+                }
+                None => "waiting for status · ",
+            };
+            let tracking = checkout.map_or("", |checkout| checkout.tracking.as_str());
+            out.heading(format!("## {state}{}  {head}{tracking}", label(worktree)));
+            if let Some(operation) = checkout.and_then(|checkout| checkout.operation.as_ref()) {
+                out.detail(format!("  Operation: {operation:?}"), None);
+            }
+            if retrying {
+                out.detail("  Status unavailable, retrying…", None);
+            } else if let Some(failure) = failure {
+                out.detail(
+                    format!(
+                        "  Status unavailable, retrying… {}",
+                        display::quote(failure.message.as_bytes().as_bstr())
+                    ),
+                    None,
+                );
+            } else if let Some((checkout, snapshot)) = checkout.zip(snapshot) {
+                write_snapshot(out, Path::new(""), snapshot, &checkout.highlights, color)?;
+            }
+        }
+        Ok(())
+    }
+
     fn new(repo: &Repository, settings: StatusOptions, pool: Option<WatchPool>) -> Result<Self> {
         Ok(Self {
             monitor: repo.monitor(gix::notify::Options {
@@ -272,7 +424,7 @@ impl Project {
         outcome: Outcome,
         settings: StatusOptions,
         identify_repository: bool,
-        log: &mut Log<'_>,
+        log: &mut Log<'_, impl Write>,
     ) -> Result<Instant> {
         let selected = self.monitor.layout();
         let root = checkout_path(selected);
@@ -352,13 +504,28 @@ impl Project {
                 }
                 *checkout = Checkout::default();
             }
+            // Shared references are reported on the primary, not on each linked checkout.
+            if log.interactive.is_some() && layout.worktree.is_some() {
+                checkout.tracking_stale |= outcome.changes.references
+                    || outcome.changes.configuration
+                    || hints.references
+                    || hints.configuration
+                    || hints.layout;
+            }
+            checkout.highlights.note(hints);
             if !checkout.due(hints, now) {
                 continue;
             }
             let mut lines = Vec::new();
-            let result = checkout.refresh(&self.monitor, layout, hints, settings, &mut lines);
+            let was_retrying = checkout.retry.is_some();
+            let result = checkout.refresh(&self.monitor, layout, hints, settings, &mut lines, &mut log);
             match result {
-                Ok(()) => checkout.retry = None,
+                Ok(()) => {
+                    checkout.retry = None;
+                    if was_retrying && let Some(interactive) = &mut log.interactive {
+                        interactive.redraw = true;
+                    }
+                }
                 Err(error) if !gix::interrupt::is_triggered() => {
                     // Reopening a checkout or reading HEAD can fail before status gets a chance to run.
                     if checkout.retry.is_none() {
@@ -396,11 +563,15 @@ impl Project {
 struct Checkout {
     handle: Option<WorktreeStatusHandle>,
     head: String,
+    tracking: String,
+    tracking_stale: bool,
+    ahead_behind: AheadBehind,
     refs: Option<References>,
     operation: Option<gix::state::InProgress>,
     retry: Option<Instant>,
 
     entry_errors: BTreeSet<String>,
+    highlights: Highlights,
 }
 
 impl Checkout {
@@ -414,7 +585,20 @@ impl Checkout {
             return now >= retry;
         }
 
-        self.head.is_empty() || !hints.is_empty() || self.handle.as_ref().is_some_and(|handle| handle.refresh_due(now))
+        self.head.is_empty()
+            || !hints.is_empty()
+            || self.tracking_due()
+            || self.handle.as_ref().is_some_and(|handle| handle.refresh_due(now))
+    }
+
+    // Defer history walks for hidden clean checkouts until they become visible.
+    fn tracking_due(&self) -> bool {
+        self.tracking_stale
+            && self
+                .handle
+                .as_ref()
+                .and_then(WorktreeStatusHandle::snapshot)
+                .is_some_and(|snapshot| !snapshot.is_clean())
     }
 
     fn refresh(
@@ -424,6 +608,7 @@ impl Checkout {
         hints: &Changes,
         settings: StatusOptions,
         lines: &mut Vec<String>,
+        log: &mut Log<'_, impl Write>,
     ) -> Result<()> {
         let repo = monitor.open_worktree(&layout.git_dir)?;
         let initial = self.head.is_empty();
@@ -432,7 +617,7 @@ impl Checkout {
                 &repo,
                 monitor::Options {
                     thread_limit: settings.thread_limit,
-                    untracked_files: gix::status::UntrackedFiles::Files,
+                    untracked_files: settings.untracked_files,
                     ..Default::default()
                 },
             )?);
@@ -441,8 +626,16 @@ impl Checkout {
         if self.head != head {
             if !self.head.is_empty() {
                 lines.push(format!("HEAD  {} -> {head}", self.head));
+                if let Some(handle) = &mut self.handle {
+                    // HEAD can change before its debounced notification reaches the status handle.
+                    handle.invalidate_changes(&Changes {
+                        references: true,
+                        ..Default::default()
+                    });
+                }
             }
             self.head = head;
+            self.tracking_stale = log.interactive.is_some() && layout.worktree.is_some();
         }
         if initial && layout.worktree.is_none() {
             lines.push("bare repository · metadata only".into());
@@ -461,26 +654,35 @@ impl Checkout {
             }
         }
         // Keep ref changes visible even when status collection fails, and vice versa.
-        let refs_result = if self.refs.is_none() || hints.references || self.retry.is_some() {
-            display::references(&repo, layout.git_dir == monitor.layout().git_dir).map(|refs| {
-                if let Some(previous) = self.refs.take() {
-                    display::ref_changes(previous, &refs, lines);
-                }
-                self.refs = Some(refs);
-            })
-        } else {
-            Ok(())
-        };
+        let refs_result =
+            if log.interactive.is_none() && (self.refs.is_none() || hints.references || self.retry.is_some()) {
+                display::references(&repo, layout.git_dir == monitor.layout().git_dir).map(|refs| {
+                    if let Some(previous) = self.refs.take() {
+                        display::ref_changes(previous, &refs, lines);
+                    }
+                    self.refs = Some(refs);
+                })
+            } else {
+                Ok(())
+            };
         if let Some(handle) = &mut self.handle
             && handle.refresh_due(Instant::now())
         {
             let retrying = handle.refresh_failure().is_some();
+            let was_complete = handle.snapshot().is_some_and(monitor::Snapshot::is_complete);
             match handle.refresh(&repo, gix::interrupt::is_triggered) {
                 Ok(refresh) => {
                     if retrying {
                         lines.push("status available again".into());
                     }
-                    display::status(&refresh, repo.workdir(), &mut self.entry_errors, lines);
+                    log.files(
+                        &repo,
+                        &refresh,
+                        &mut self.highlights,
+                        &mut self.entry_errors,
+                        lines,
+                        was_complete,
+                    );
                 }
                 Err(error) => {
                     let Some(failure) = handle.refresh_failure() else {
@@ -489,12 +691,216 @@ impl Checkout {
                     if gix::interrupt::is_triggered() {
                         return Err(error);
                     }
-                    if !retrying {
+                    if !retrying || log.interactive.is_some() {
                         lines.push(format!("status unavailable · retrying · {}", failure.message));
                     }
                 }
             }
         }
+        if self.tracking_due()
+            && let Some(interactive) = &mut log.interactive
+        {
+            let tracking = match self
+                .ahead_behind
+                .resolve(&repo, |ahead, behind| display::ahead_behind(ahead, behind, log.color))
+            {
+                Ok(Some((_, upstream))) => format!(" · {upstream}"),
+                Ok(None) => String::new(),
+                Err(_) => " · [ahead/behind unavailable]".into(),
+            };
+            interactive.redraw |= self.tracking != tracking;
+            self.tracking = tracking;
+            self.tracking_stale = false;
+        }
         refs_result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn interactive_settings() -> StatusOptions {
+        StatusOptions {
+            thread_limit: None,
+            poll_interval: Duration::from_millis(250),
+            retry_interval: Duration::from_secs(5),
+            pool: PoolMode::None,
+            terminal_size: Some(|| None),
+            untracked_files: UntrackedFiles::Files,
+        }
+    }
+
+    #[test]
+    fn interactive_refresh_counts_each_checkout_once_without_collecting_refs() -> gix::error::TestResult {
+        let root = gix_testtools::scripted_fixture_read_only("index-entries-json.sh")?;
+        let open = || gix::open_opts(&root, gix::open::Options::isolated());
+        let settings = interactive_settings();
+        let mut project = Project::new(&open()?, settings, None)?;
+        let outcome = project.poll(open);
+        project.refresh(
+            outcome,
+            settings,
+            false,
+            &mut Log {
+                base: &root,
+                repository: None,
+                start: Instant::now(),
+                view: &mut View::new(Vec::new()),
+                err: &mut Vec::new(),
+                color: false,
+                interactive: Some(&mut Interactive::new(|| None)),
+            },
+        )?;
+        let checkout = &project.checkouts[&project.monitor.layout().git_dir];
+        assert!(
+            checkout.refs.is_none() && !checkout.head.is_empty(),
+            "HEAD is independent of ref enumeration"
+        );
+        let frame = snapshot([&project, &project].into_iter(), &BTreeMap::new(), &root, false)?;
+        assert_eq!(frame.summary.as_deref(), Some("1 dirty · 1 worktree · 1 repository"));
+        assert_eq!(
+            frame.to_string().matches("## ").count(),
+            1,
+            "overlapping roots share one heading"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compact_tracking_colors_each_direction_separately() {
+        assert_eq!(display::ahead_behind(82, 7, false), "⇡82⇣7");
+        assert_eq!(display::ahead_behind(82, 0, false), "⇡82");
+        assert_eq!(display::ahead_behind(0, 7, false), "⇣7");
+        assert_eq!(display::ahead_behind(0, 0, true), "", "no stray color escapes");
+        assert_eq!(
+            display::ahead_behind(82, 7, true),
+            "\x1b[33m⇡82\x1b[0m\x1b[31m⇣7\x1b[0m"
+        );
+    }
+
+    #[test]
+    fn linked_tracking_follows_shared_refs_but_not_file_notifications() -> gix::error::TestResult {
+        let fixture = gix_testtools::scripted_fixture_writable_with_args(
+            "watch-status.sh",
+            None::<String>,
+            gix_testtools::Creation::Execute,
+        )?;
+        let root = fixture.path().join("primary");
+        let open = || gix::open_opts(&root, gix::open::Options::isolated());
+        let settings = interactive_settings();
+        let mut project = Project::new(&open()?, settings, None)?;
+        let initial = project.poll(open);
+        let linked = project
+            .monitor
+            .other_worktrees()
+            .next()
+            .expect("fixture has a linked checkout");
+        let file_event = gix::notify::WorktreeChanges {
+            registration: linked.registration.clone(),
+            git_dir: linked.git_dir.clone(),
+            worktree: fixture.path().join("linked"),
+            kind: WorktreeChange::Changed(Changes::worktree_paths(["dir/primary.txt"])),
+        };
+        let mut refresh = |outcome| -> Result<_> {
+            let mut interactive = Interactive::new(|| None);
+            project.refresh(
+                outcome,
+                settings,
+                false,
+                &mut Log {
+                    base: &root,
+                    repository: None,
+                    start: Instant::now(),
+                    view: &mut View::new(Vec::new()),
+                    err: &mut Vec::new(),
+                    color: false,
+                    interactive: Some(&mut interactive),
+                },
+            )?;
+            Ok((
+                interactive.redraw,
+                snapshot([&project].into_iter(), &BTreeMap::new(), &root, false)?.to_string(),
+            ))
+        };
+        let (_, initial) = refresh(initial)?;
+        assert!(initial.contains("origin/main ⇡1⇣1"), "{initial}");
+        gix_testtools::git(&root, "update-ref refs/remotes/origin/main topic")?;
+        let (_, after_edit) = refresh(Outcome {
+            other_worktrees: vec![file_event],
+            ..Default::default()
+        })?;
+        assert_eq!(after_edit, initial, "file events do not look up the upstream");
+        let shared_refs = || Outcome {
+            changes: Changes {
+                references: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (redraw, updated) = refresh(shared_refs())?;
+        assert!(redraw && updated.contains("origin/main\n"), "{updated}");
+        gix_testtools::git(&root, "update-ref -d refs/remotes/origin/main")?;
+        let (redraw, gone) = refresh(shared_refs())?;
+        assert!(redraw && gone.contains("origin/main [gone]"), "{gone}");
+        Ok(())
+    }
+
+    #[test]
+    fn pending_discovery_prevents_an_all_clear() -> gix::error::TestResult {
+        let base = Path::new("root");
+        let mut retries = BTreeMap::from([(base.join("nested"), Instant::now())]);
+        let render = |retries: &BTreeMap<PathBuf, Instant>| {
+            snapshot(std::iter::empty(), retries, base, false).map(|frame| frame.to_string())
+        };
+        assert_eq!(render(&retries)?, "! Repository discovery failed, retrying · nested\n");
+        retries.clear();
+        assert_eq!(
+            render(&retries)?,
+            "No worktrees to check\n",
+            "the warning disappears with the retry"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn snapshots_show_coverage_recovery_and_status_failure() -> gix::error::TestResult {
+        let (root, ()) = gix_testtools::scripted_fixture_read_only_with_post("index-entries-json.sh", 1, |fixture| {
+            if let gix_testtools::FixtureState::Uninitialized(path) = fixture {
+                std::fs::write(path.join(".git/index"), "invalid")?;
+            }
+            Ok(())
+        })?;
+        let repo = gix::open_opts(&root, gix::open::Options::isolated())?;
+        let mut project = Project::new(&repo, interactive_settings(), None)?;
+        project.recovering = true;
+        let mut handle = project.monitor.worktree_status(&repo, Default::default())?;
+        let git_dir = project.monitor.layout().git_dir.clone();
+        assert!(
+            handle.refresh(&repo, || false).is_err(),
+            "a corrupt index prevents refresh"
+        );
+        project.checkouts.entry(git_dir).or_default().handle = Some(handle);
+
+        let frame = snapshot([&project].into_iter(), &BTreeMap::new(), &root, false)?;
+        assert_eq!(
+            frame.summary.as_deref(),
+            Some("0 dirty · 1 worktree · 1 repository"),
+            "a failed refresh is not a known modification"
+        );
+        let snapshot = frame.to_string();
+        assert!(
+            snapshot.starts_with("! Watch coverage interrupted"),
+            "the recovery warning stays visible when the repository path is clipped"
+        );
+        assert!(
+            snapshot.contains("Status unavailable, retrying… ") && snapshot.contains("could not read index"),
+            "the snapshot reports the refresh failure and its cause: {snapshot}"
+        );
+        assert!(
+            snapshot.lines().any(|line| line.starts_with("## status unavailable ")),
+            "the checkout state comes before the label so it survives clipping"
+        );
+        Ok(())
     }
 }
