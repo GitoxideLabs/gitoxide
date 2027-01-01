@@ -580,21 +580,16 @@ fn additional_paths_keep_component_boundaries_debounce_and_loss_invalidations() 
 }
 
 #[test]
-fn additional_paths_ignore_modified_watched_parents_on_windows() {
-    for (path, kind, path_kind, matched) in [
-        // Elsewhere, like with kqueue, this can be all there is if an entry changed.
-        (
-            "/external/application",
-            EventKind::Modify,
-            PathKind::Any,
-            !cfg!(windows),
-        ),
-        // This directory isn't watched, so this can be all there is if `application` was renamed.
-        ("/external", EventKind::Modify, PathKind::Any, true),
-        ("/external/application/state", EventKind::Modify, PathKind::Any, true),
-        // Windows reports the parent as a directory if it doesn't know the name of a changed entry.
-        ("/external/application", EventKind::Modify, PathKind::Directory, true),
-        ("/external/application", EventKind::Rename, PathKind::Any, true),
+fn additional_paths_only_ignore_entry_changes_to_independently_watched_parents() {
+    use plumbing::EventScope::{Entry, Subtree};
+
+    for (path, kind, scope, matched) in [
+        ("/external/application", EventKind::Modify, Entry, false),
+        ("/external/application", EventKind::Modify, Subtree, true),
+        ("/external/application", EventKind::Rename, Subtree, true),
+        // This directory isn't watched, so its modification can be all we see if `application` moved.
+        ("/external", EventKind::Modify, Entry, true),
+        ("/external/application/state", EventKind::Modify, Entry, true),
     ] {
         let mut monitor = monitor();
         let now = Instant::now();
@@ -608,9 +603,11 @@ fn additional_paths_ignore_modified_watched_parents_on_windows() {
             .metadata
             .registered
             .insert("/external/application".into(), false);
-        monitor.observe(&event(path, kind, path_kind), false, now);
+        let mut change = event(path, kind, PathKind::Any);
+        change.scope = scope;
+        monitor.observe(&change, false, now);
         let (_, ids) = monitor.take_invalidations(now + monitor.options.metadata_debounce);
-        assert_eq!(!ids.is_empty(), matched, "{kind:?} {path_kind:?} at {path}");
+        assert_eq!(!ids.is_empty(), matched, "{kind:?} {scope:?} at {path}");
     }
 }
 

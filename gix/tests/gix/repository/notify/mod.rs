@@ -1141,7 +1141,7 @@ fn all_coverage_services_an_index_symlink_loop_without_opening_a_repository() ->
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", all(windows, feature = "status-monitor")))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod topology {
     use super::*;
 
@@ -1304,7 +1304,7 @@ mod topology {
         let (repo, _keep) = crate::util::basic_rw_repo()?;
         let directory = repo.git_dir().join("application");
         std::fs::create_dir(&directory)?;
-        let [state, neighbour] = ["state", "neighbour"].map(|name| directory.join(name));
+        let [state, neighbour] = ["database.sqlite", "database.sqlite-wal"].map(|name| directory.join(name));
         std::fs::write(&state, "before")?;
         let ids = [InvalidationId(1), InvalidationId(2)];
         let mut monitor = repo.monitor(Options {
@@ -1359,6 +1359,53 @@ mod topology {
         Ok(())
     }
 
+    #[test]
+    fn additional_paths_use_polled_parent_changes_for_timestamp_preserving_replacements() -> TestResult {
+        use gix::notify::plumbing::{self, BackendMode, WatchPool};
+
+        let repo = crate::basic_repo()?;
+        let fixture = gix_testtools::tempfile::tempdir()?;
+        let directory = fixture.path().join("application");
+        std::fs::create_dir(&directory)?;
+        let state = directory.join("state");
+        let replacement = fixture.path().join("replacement");
+        std::fs::write(&state, "before")?;
+        std::fs::write(&replacement, "change")?;
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)?
+            .set_modified(state.metadata()?.modified()?)?;
+        let id = InvalidationId(1);
+        let mut monitor = repo.monitor(Options {
+            watch_pool: Some(WatchPool::new(plumbing::Options {
+                backend: BackendMode::Poll,
+                poll_interval: Duration::from_millis(50),
+                ..Default::default()
+            })?),
+            worktree_coverage: None,
+            metadata: false,
+            additional_paths: vec![InvalidationPath {
+                id,
+                path: state.clone(),
+                changes: Changes::default(),
+            }],
+            ..Options::default()
+        })?;
+        let mut baseline = false;
+        wait_for(&mut monitor, &repo, "the polling baseline", |out| {
+            baseline |= out.additional_invalidations == [id];
+            baseline && out.coverage == CoverageStatus::Healthy
+        });
+        // PollWatcher compares directory timestamps at whole-second precision. Only the
+        // directory changes between snapshots, not the file's name, size or timestamp.
+        std::thread::sleep(Duration::from_secs(1));
+        std::fs::rename(replacement, state)?;
+        wait_for(&mut monitor, &repo, "the polled parent modification", |out| {
+            out.additional_invalidations == [id]
+        });
+        Ok(())
+    }
+
     pub(super) fn wait_for(
         monitor: &mut RepositoryMonitor,
         repo: &gix::Repository,
@@ -1380,6 +1427,7 @@ mod topology {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux", feature = "status-monitor"))]
     pub(super) fn wait_for_file_change(
         monitor: &mut RepositoryMonitor,
         repo: &gix::Repository,

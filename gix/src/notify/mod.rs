@@ -2467,13 +2467,9 @@ impl RepositoryMonitor {
                 }
             } else {
                 let mut additional = Changes::default();
-                // Creating or removing an entry also modifies its directory. Windows reports that without a type,
-                // and in addition to the entry if the directory is watched. Otherwise, and on other platforms,
-                // it can be the only event.
-                let only_itself = cfg!(windows)
-                    && event.kind == EventKind::Modify
-                    && event.path_kind == PathKind::Any
-                    && self.metadata.registered.contains_key(path);
+                // An unwatched ancestor's modification can be the only evidence of a moved directory.
+                let only_itself =
+                    event.scope == plumbing::EventScope::Entry && self.metadata.registered.contains_key(path);
                 for dependency in &self.options.additional_paths {
                     if strip_prefix(path, &dependency.path, self.ignore_case).is_some()
                         || !only_itself && strip_prefix(&dependency.path, path, self.ignore_case).is_some()
