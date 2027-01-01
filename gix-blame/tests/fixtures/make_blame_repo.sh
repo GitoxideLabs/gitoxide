@@ -136,7 +136,10 @@ cp empty-lines-histogram.txt empty-lines-myers.txt
     printf 'a\n'
   done
 } >histogram-common-tail.txt
-git add empty-lines-histogram.txt empty-lines-myers.txt histogram-common-tail.txt
+# Appending a copy of both lines makes it ambiguous which lines are new. The last 1 KiB is
+# common, so Git trims the last line before the diff and attributes it to the first commit.
+printf '%-600s\n' one two >myers-common-tail.txt
+git add empty-lines-histogram.txt empty-lines-myers.txt histogram-common-tail.txt myers-common-tail.txt
 git commit -q -m c4.5
 
 echo -e "line 0\nline 2\nline 3" > sub-directory/sub-directory.txt
@@ -165,7 +168,8 @@ echo -e "  line 1\n\n  line in between\n\n  line 2\n\n  line in between\n\n  lin
 cp empty-lines-histogram.txt empty-lines-myers.txt
 awk '{ print } NR == 2 { print "b" }' histogram-common-tail.txt >histogram-common-tail.tmp
 mv histogram-common-tail.tmp histogram-common-tail.txt
-git add empty-lines-histogram.txt empty-lines-myers.txt histogram-common-tail.txt
+printf '%-600s\n' one two >>myers-common-tail.txt
+git add empty-lines-histogram.txt empty-lines-myers.txt histogram-common-tail.txt myers-common-tail.txt
 git commit -q -m c5.4
 
 mv before-second-rename.txt after-second-rename.txt
@@ -318,3 +322,4 @@ git blame --porcelain histogram-common-tail.txt > .git/histogram-common-tail.bas
 git config --local diff.algorithm myers
 
 git blame --porcelain empty-lines-myers.txt > .git/empty-lines-myers.baseline
+git blame --porcelain myers-common-tail.txt > .git/myers-common-tail.baseline

@@ -842,13 +842,10 @@ fn blob_changes_from_data(
     diff_algorithm: gix_diff::blob::Algorithm,
     stats: &mut Statistics,
 ) -> Vec<Change> {
-    use gix_diff::blob::{Algorithm, Hunk};
+    use gix_diff::blob::Hunk;
 
-    let trimmed_bytes = if diff_algorithm == Algorithm::Histogram {
-        common_tail_bytes_to_trim(old_data, new_data)
-    } else {
-        0
-    };
+    // Git trims before it picks an algorithm, so this applies to all of them.
+    let trimmed_bytes = common_tail_bytes_to_trim(old_data, new_data);
     let (new_data, unchanged_tail) = new_data.split_at(new_data.len() - trimmed_bytes);
     let input = gix_diff::blob::InternedInput::new(&old_data[..old_data.len() - trimmed_bytes], new_data);
 
