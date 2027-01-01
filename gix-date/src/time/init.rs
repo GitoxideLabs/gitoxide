@@ -15,7 +15,12 @@ impl Time {
 
     /// Return the current local time, or `None` if the local time wasn't available.
     pub fn now_local() -> Option<Self> {
-        Some(Self::now_local_or_utc())
+        let tz = jiff::tz::TimeZone::try_system().ok()?;
+        let zdt = jiff::Timestamp::now().to_zoned_datetime(tz);
+        Some(Self {
+            seconds: zdt.timestamp().as_second(),
+            offset: zdt.offset().seconds(),
+        })
     }
 
     /// Return the current local time, or the one at UTC if the local time wasn't available.

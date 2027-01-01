@@ -16,6 +16,46 @@ fn is_set() {
     );
 }
 
+#[cfg(unix)]
+mod now_local {
+    use gix_date::Time;
+
+    #[test]
+    fn known_timezone() -> gix_testtools::TestResult {
+        if gix_testtools::run_in_isolated_process()? {
+            return Ok(());
+        }
+        let _env = gix_testtools::Env::new().set("TZ", "EST5");
+        let before = Time::now_utc().seconds;
+        let local = Time::now_local().expect("a valid local timezone is available");
+        let after = Time::now_utc().seconds;
+        assert_eq!(local.offset, -5 * 60 * 60);
+        assert!((before..=after).contains(&local.seconds));
+        assert_eq!(Time::now_local_or_utc().offset, local.offset);
+        Ok(())
+    }
+
+    #[test]
+    fn unavailable_timezone() -> gix_testtools::TestResult {
+        if gix_testtools::run_in_isolated_process()? {
+            return Ok(());
+        }
+        let dir = gix_testtools::tempfile::tempdir()?;
+        let missing = dir.path().join("missing-timezone");
+        let _env = gix_testtools::Env::new().set("TZ", missing.to_str().expect("UTF-8 temporary path"));
+        assert!(
+            Time::now_local().is_none(),
+            "an unavailable timezone must not be reported as local time"
+        );
+        let before = Time::now_utc().seconds;
+        let fallback = Time::now_local_or_utc();
+        let after = Time::now_utc().seconds;
+        assert_eq!(fallback.offset, 0, "the infallible variant falls back to UTC");
+        assert!((before..=after).contains(&fallback.seconds));
+        Ok(())
+    }
+}
+
 mod write_to {
     use bstr::ByteSlice;
     use gix_date::{SecondsSinceUnixEpoch, Time, parse::TimeBuf};
