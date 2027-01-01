@@ -22,6 +22,7 @@ pub struct Builder<Find, Predicate> {
     tips: Vec<ObjectId>,
     tips_seen: HashSet<ObjectId>,
     ends: Vec<ObjectId>,
+    require_exact: bool,
 }
 
 impl<Find> Builder<Find, fn(&oid) -> bool>
@@ -50,6 +51,7 @@ where
             tips: Default::default(),
             tips_seen: Default::default(),
             ends: Default::default(),
+            require_exact: false,
             predicate: |_| true,
         }
     }
@@ -70,6 +72,7 @@ where
             tips: self.tips,
             tips_seen: self.tips_seen,
             ends: self.ends,
+            require_exact: self.require_exact,
             predicate,
         }
     }
@@ -122,16 +125,23 @@ where
         self
     }
 
+    /// Like [`crate::commit::Simple::require_exact()`], disable the date cutoff when `require_exact` is true.
+    pub fn require_exact(mut self, require_exact: bool) -> Self {
+        self.require_exact = require_exact;
+        self
+    }
+
     /// Build a new [`Topo`] instance.
     ///
     /// Without a commit graph, this visits the visible history before yielding commits.
-    /// Hidden ancestry is limited with Git's date-based heuristic, as in [`crate::commit::Simple::hide()`];
-    /// extreme clock skew can leave hidden ancestors beyond the stopping point.
+    /// Unless [`Self::require_exact()`] is enabled, Git's date heuristic limits hidden ancestry,
+    /// which can leave hidden ancestors beyond the stopping point when clocks are skewed.
     /// With a commit graph containing an uncomputed-generation layer, this explores all reachable
     /// history and computes indegrees before yielding, while still using the graph for lookups.
     /// An unreadable graph parent edge restarts the walk from the object database and skips commits already yielded.
     pub fn build(self) -> Result<Topo<Find, Predicate>> {
         let mut w = Topo {
+            require_exact: self.require_exact,
             odb_first_parent_only: matches!(self.parents, Parents::First)
                 && (self.commit_graph.is_none() || self.ends.is_empty()),
             commit_graph: self.commit_graph,
@@ -229,6 +239,7 @@ where
                 &self.find,
                 None,
                 self.parents,
+                self.require_exact,
                 |id| {
                     let idx = intern(&mut self.commits, &mut self.commit_idx_by_id, id)?;
                     Ok(is_selected(&mut self.commits, &mut self.predicate, idx))

@@ -42,7 +42,12 @@ fn all_kinds_of_commit_graphs_match_git() -> TestResult {
                     "is-ancestor {case}"
                 );
                 assert_eq!(
-                    Some(ahead_behind_counts(expected.first, other_commit_id, graph)?),
+                    Some(ahead_behind_counts(
+                        expected.first,
+                        other_commit_id,
+                        graph,
+                        Default::default()
+                    )?),
                     expected.ahead_behind,
                     "ahead-behind {case}"
                 );
@@ -131,7 +136,7 @@ fn an_uncomputed_layer_disables_topological_cutoffs_even_for_computed_tips() -> 
     );
     let mut graph = gix_revision::Graph::new(&odb, Some(&cache));
     assert_eq!(
-        ahead_behind_counts(m19_commit_id, m10_commit_id, &mut graph)?,
+        ahead_behind_counts(m19_commit_id, m10_commit_id, &mut graph, Default::default())?,
         Outcome { ahead: 9, behind: 0 },
         "only the mainline above m10 is exclusive"
     );
@@ -218,7 +223,8 @@ fn recent_commits_do_not_walk_old_history() -> TestResult {
             ahead_behind_counts(
                 tag_commit_id(&root, "merge")?,
                 tag_commit_id(&root, "merge1")?,
-                &mut graph
+                &mut graph,
+                Default::default(),
             )?,
             Outcome { ahead: 3, behind: 1 },
             "merge has s2 and s3 on top of merge1"
@@ -235,7 +241,8 @@ fn recent_commits_do_not_walk_old_history() -> TestResult {
             ahead_behind_counts(
                 tag_commit_id(&root, "merge")?,
                 tag_commit_id(&root, "merge-m20")?,
-                &mut graph
+                &mut graph,
+                Default::default(),
             )?,
             Outcome { ahead: 1, behind: 2 },
             "each merge is exclusive and merge-m20 adds m20"
@@ -322,7 +329,7 @@ fn missing_corrected_dates_are_ignored() -> TestResult {
             );
         }
         assert_eq!(
-            ahead_behind_counts(top_commit_id, m19_commit_id, &mut graph)?,
+            ahead_behind_counts(top_commit_id, m19_commit_id, &mut graph, Default::default())?,
             Outcome { ahead: 6, behind: 0 },
             "top, merge, and the four commits on the side branch are exclusive despite missing dates"
         );

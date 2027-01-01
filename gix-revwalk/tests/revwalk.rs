@@ -1,3 +1,90 @@
+mod paint {
+    use gix_hash::ObjectId;
+    use gix_revwalk::{Graph, graph::Commit, paint::Queue};
+
+    bitflags::bitflags! {
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        struct Flags: u8 {
+            const VISIBLE = 1;
+            const HIDDEN = 2;
+            const ENQUEUED = 4;
+        }
+    }
+
+    #[test]
+    fn only_symmetric_differences_defer_exclusions_by_topological_level() -> gix_error::TestResult {
+        let dir = gix_testtools::scripted_fixture_read_only("make_paint_queue.sh")?;
+        let cache =
+            gix_commitgraph::Graph::from_info_dir(&dir.join(".git/objects/info"), gix_testtools::object_hash())?;
+        let mut roots: Vec<_> = cache.iter_commits().collect();
+        roots.sort_by_key(gix_commitgraph::file::Commit::committer_timestamp);
+        let older = roots[0].id().to_owned();
+        let newer = roots[1].id().to_owned();
+        let both = Flags::VISIBLE | Flags::HIDDEN;
+        for (mut queue, expected) in [
+            (
+                Queue::for_range(Some(&cache), false, Flags::HIDDEN, Flags::ENQUEUED),
+                newer,
+            ),
+            (Queue::new(Some(&cache), false, both, Flags::ENQUEUED), older),
+        ] {
+            let mut graph = Graph::new(gix_object::find::Never, Some(&cache));
+            queue.insert(&mut graph, older, Flags::VISIBLE)?;
+            queue.insert(&mut graph, newer, both)?;
+            assert_eq!(
+                queue.pop(&mut graph).map(|(id, _, _)| id),
+                Some(expected),
+                "ranges follow corrected dates, but a shared root cannot reach the other root"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn equal_dates_keep_insertion_order_and_new_paint_does_not_spend_an_extra_step() -> gix_error::TestResult {
+        let hash_len = gix_testtools::object_hash().len_in_bytes();
+        let ids: Vec<_> = (1..=7)
+            .map(|byte| ObjectId::from_bytes_or_panic(&vec![byte; hash_len]))
+            .collect();
+        for require_exact in [false, true] {
+            let mut graph = Graph::new(gix_object::find::Never, None);
+            let mut queue = Queue::for_range(None, require_exact, Flags::HIDDEN, Flags::ENQUEUED);
+            for &commit_id in &ids {
+                let commit = Commit {
+                    parents: Default::default(),
+                    commit_time: 0,
+                    generation: None,
+                    corrected_commit_date: None,
+                    data: Flags::empty(),
+                };
+                graph.insert(commit_id, commit);
+                queue.insert(&mut graph, commit_id, Flags::VISIBLE)?;
+                assert!(
+                    queue.insert(&mut graph, commit_id, Flags::HIDDEN)?,
+                    "the visible commit becomes hidden"
+                );
+            }
+            let actual: Vec<_> = std::iter::from_fn(|| queue.pop(&mut graph))
+                .map(|(id, flags, _)| {
+                    assert_eq!(
+                        flags,
+                        Flags::VISIBLE | Flags::HIDDEN,
+                        "propagate both colors but not the queue bit"
+                    );
+                    id
+                })
+                .collect();
+            let expected = if require_exact { &ids[..] } else { &ids[..5] };
+            assert_eq!(
+                actual, expected,
+                "each commit consumes at most one step, exact={require_exact}"
+            );
+            assert!(queue.pop(&mut graph).is_none(), "the cutoff is terminal");
+        }
+        Ok(())
+    }
+}
+
 mod graph {
     mod commit {
         use gix_testtools::size_ok;

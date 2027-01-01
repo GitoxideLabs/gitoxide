@@ -2691,6 +2691,7 @@ dependencies = [
 name = "gix-revwalk"
 version = "0.39.0"
 dependencies = [
+ "bitflags 2.13.2",
  "gix-commitgraph",
  "gix-date",
  "gix-error",

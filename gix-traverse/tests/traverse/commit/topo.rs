@@ -146,6 +146,32 @@ fn rejected_tips_and_parents_are_not_looked_up() -> gix_testtools::TestResult {
 }
 
 #[test]
+fn hidden_paint_follows_parents_skipped_while_a_merge_was_visible() -> gix_testtools::TestResult {
+    let dir = fixture("make_repo_for_hidden_bug.sh")?.join("unrelated_history_same_date");
+    let odb = crate::util::odb_at(dir.join(".git/objects"))?;
+    let commits = parse_commit_names(&dir)?;
+    // Equal dates let the visible merge be processed before hidden paint arrives from main.
+    // Its second parent (unrelated-7) must then hide the other tip, even if skipped earlier.
+    for parents in [Parents::First, Parents::All] {
+        let actual = topo::Builder::from_iters(
+            &odb,
+            [commits["merge"], commits["unrelated-6"]],
+            Some([commits["main-39"]]),
+        )
+        .parents(parents)
+        .with_predicate(|id| matches!(parents, Parents::First) || id != commits["unrelated-7"])
+        .build()?
+        .collect::<gix_error::Result<Vec<_>>>()?;
+        assert!(
+            actual.is_empty(),
+            "both tips are reachable from main, first parent only: {}",
+            matches!(parents, Parents::First)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn hidden_ancestry_ignores_the_visible_predicate() -> gix_testtools::TestResult {
     let repo_dir = fixture_dir()?.join("hidden-ends");
     let odb = crate::util::odb_at(repo_dir.join(".git/objects"))?;
