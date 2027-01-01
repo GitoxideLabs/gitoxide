@@ -29,8 +29,8 @@ without permission.
 ```bash
 git remote get-url --push --all "$remote"
 gh api "repos/$fork" --jq '{full_name, fork, parent: .parent.full_name, source: .source.full_name, has_discussions}'
-gh variable get DRY_RUN_RELEASE --repo "$fork"
-gh variable get RELEASE_ANNOUNCEMENTS_URL --repo "$fork"
+gh variable get DRY_RUN_RELEASE --repo "$fork" --json value
+gh variable get RELEASE_ANNOUNCEMENTS_URL --repo "$fork" --json value
 gh api graphql -F owner="${fork%/*}" -F name="${fork#*/}" -F number="$number" -f query='
   query($owner: String!, $name: String!, $number: Int!) {
     repository(owner: $owner, name: $name) {
