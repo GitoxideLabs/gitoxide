@@ -829,3 +829,32 @@ fn production_only_omits_test_fields_from_tuple_structures() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn many_declarations_on_one_line_do_not_repeat_the_whole_line() -> TestResult {
+    let count = 1_000;
+    for (source, language) in [
+        ("mod m {} ".repeat(count), Language::Rust),
+        (" ".repeat(10_000) + &"mod m {} ".repeat(count), Language::Rust),
+        ("a=1;".repeat(count), Language::Python),
+    ] {
+        let output = text(&PreparedDiff::new("", &source, language)?, &Options::default());
+        assert!(
+            output.len() < 1_000 * count,
+            "output grows with the number of declarations, not with its square: {}",
+            output.len()
+        );
+    }
+
+    let prepared = PreparedDiff::new("", "struct Pair(u32, u32);", Language::Rust)?;
+    assert_eq!(
+        text(&prepared, &Options::default()),
+        "\
++struct Pair(
++            u32,
++                 u32
++);",
+        "declarations on lines of ordinary length stay in their source columns"
+    );
+    Ok(())
+}

@@ -397,10 +397,10 @@ fn rust_item(node: Node<'_>, source: &Arc<str>) -> Option<Item> {
         item.test_only = inner_test_only(body, source);
         item.content.body = body.start_byte() + 1..body.end_byte() - 1;
         item.header = indented(source, node, node.start_byte()..body.start_byte() + 1);
-        let closing_prefix = &source[line_start(source, body.end_byte() - 1)..body.end_byte() - 1];
+        let closing_prefix = &source[body.end_byte() - body.end_position().column..body.end_byte() - 1];
         item.footer = format!(
             "{}{}",
-            if closing_prefix.chars().all(char::is_whitespace) {
+            if closing_prefix.chars().rev().all(char::is_whitespace) {
                 closing_prefix.to_owned()
             } else {
                 indentation(source, node)
@@ -645,11 +645,16 @@ fn text<'a>(source: &'a str, node: Node<'_>) -> &'a str {
     &source[node.byte_range()]
 }
 
+/// Whitespace that keeps `node` in the same column as in `source`, the text it was parsed from.
+///
+/// This is limited, as repeating it for each of many declarations on a line could use too much memory.
 fn indentation(source: &str, node: Node<'_>) -> String {
-    let prefix = &source[line_start(source, node.start_byte())..node.start_byte()];
+    const MAX_WIDTH: usize = 256;
+    let prefix = &source[node.start_byte() - node.start_position().column..node.start_byte()];
     prefix
         .chars()
         .map(|c| if c.is_whitespace() { c } else { ' ' })
+        .take(MAX_WIDTH)
         .collect()
 }
 
