@@ -594,6 +594,78 @@ fn from_existing_remove() -> gix_testtools::TestResult {
     Ok(())
 }
 #[test]
+fn edits_below_removed_tree_start_from_scratch() -> gix_testtools::TestResult {
+    let (storage, mut write, _num_writes_and_clear) = new_inmemory_writes();
+    let odb = StorageOdb::new(storage.clone());
+    let mut edit = gix_object::tree::Editor::new(Tree::default(), &odb, hash_kind());
+    edit.upsert(["a", "old"], EntryKind::Blob, any_blob())?
+        .upsert(["a", "sub", "old"], EntryKind::Blob, any_blob())?
+        .write(&mut write)?;
+
+    let actual = edit
+        .upsert(["a", "sub", "edited"], EntryKind::Blob, any_blob())?
+        .upsert(["a-b", "edited"], EntryKind::Blob, any_blob())?
+        .upsert(["a.b", "edited"], EntryKind::Blob, any_blob())?
+        .upsert(["ab", "edited"], EntryKind::Blob, any_blob())?
+        .remove(Some("a"))?
+        .upsert(["a", "sub", "new"], EntryKind::Blob, any_blob())?
+        .write(&mut write)?;
+    insta::assert_snapshot!(
+        crate::normalize_tree_snapshot(&display_tree(actual, &storage)),
+        "nothing of the removed `a` comes back, and trees with similar names keep their edits",
+        @r#"
+        Oid(1)
+        ├── a-b
+        │   └── edited Oid(2).100644
+        ├── a.b
+        │   └── edited Oid(2).100644
+        ├── a
+        │   └── sub
+        │       └── new Oid(2).100644
+        └── ab
+            └── edited Oid(2).100644
+    "#
+    );
+    Ok(())
+}
+
+#[test]
+fn replaced_tree_takes_precedence_over_earlier_edits_below_it() -> gix_testtools::TestResult {
+    let (storage, mut write, _num_writes_and_clear) = new_inmemory_writes();
+    let odb = StorageOdb::new(storage.clone());
+    let mut edit = gix_object::tree::Editor::new(Tree::default(), &odb, hash_kind());
+    edit.upsert(["by-file", "old"], EntryKind::Blob, any_blob())?
+        .upsert(["by-tree", "old"], EntryKind::Blob, any_blob())?
+        .upsert(["other", "file"], EntryKind::Blob, any_blob())?
+        .write(&mut write)?;
+    let other_tree_id = edit.get(Some("other")).expect("just written").oid;
+
+    let actual = edit
+        .upsert(["by-file", "edited"], EntryKind::Blob, any_blob())?
+        .upsert(["by-tree", "edited"], EntryKind::Blob, any_blob())?
+        .upsert(Some("by-file"), EntryKind::Blob, any_blob())?
+        .upsert(Some("by-tree"), EntryKind::Tree, other_tree_id)?
+        .upsert(["by-file", "new"], EntryKind::Blob, any_blob())?
+        .upsert(["by-tree", "new"], EntryKind::Blob, any_blob())?
+        .write(&mut write)?;
+    insta::assert_snapshot!(
+        crate::normalize_tree_snapshot(&display_tree(actual, &storage)),
+        "`by-tree` has the entries of `other` and `by-file` has none, except for what was added last",
+        @r#"
+        Oid(1)
+        ├── by-file
+        │   └── new Oid(2).100644
+        ├── by-tree
+        │   ├── file Oid(2).100644
+        │   └── new Oid(2).100644
+        └── other
+            └── file Oid(2).100644
+    "#
+    );
+    Ok(())
+}
+
+#[test]
 fn from_empty_invalid_write() -> gix_testtools::TestResult {
     let (storage, mut write, _num_writes_and_clear) = new_inmemory_writes();
     let odb = StorageOdb::new(storage.clone());

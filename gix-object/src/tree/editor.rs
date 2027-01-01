@@ -240,7 +240,7 @@ impl Editor<'_> {
                     debug_assert!(children.is_empty(), "we consume children before parents");
                     debug_assert_eq!(rela_path, **path_buf, "this should always be the root tree");
 
-                    // There may be left-over trees if they are replaced with blobs for example.
+                    // There may be left-over trees if a previous write failed.
                     match out(&tree) {
                         Ok(id) => {
                             let root_tree_id = id;
@@ -285,6 +285,7 @@ impl Editor<'_> {
             }
             let is_last = rela_path.peek().is_none();
             let mut needs_sorting = false;
+            let mut replaced_tree = false;
             let current_level_must_be_tree = !is_last || new_kind_is_tree;
             let check_type_change = |entry: &tree::Entry| entry.mode.is_tree() != current_level_must_be_tree;
             let tree_to_lookup = match cursor
@@ -318,7 +319,9 @@ impl Editor<'_> {
                                         }
                                     }
                                 }
-                                cursor.entries.remove(idx);
+                                if cursor.entries.remove(idx).mode.is_tree() {
+                                    forget_trees_at(&mut self.trees, path_with_component(path_buf.as_bstr(), name));
+                                }
                                 break;
                             } else {
                                 let entry = &cursor.entries[idx];
@@ -333,6 +336,7 @@ impl Editor<'_> {
                             let entry = &mut cursor.entries[idx];
                             if is_last && matches!(mode, UpsertMode::Normal) {
                                 // unconditionally overwrite what's there.
+                                replaced_tree = entry.mode.is_tree();
                                 entry.oid = id;
                                 needs_sorting = check_type_change(entry);
                                 entry.mode = kind.into();
@@ -369,6 +373,9 @@ impl Editor<'_> {
                 cursor.entries.sort();
             }
             if is_last && matches!(edit, EditMode::Upsert(_, _, UpsertMode::Normal)) {
+                if replaced_tree {
+                    forget_trees_at(&mut self.trees, path_with_component(path_buf.as_bstr(), name));
+                }
                 break;
             }
             let stop_at_unedited_empty_tree =
@@ -542,6 +549,21 @@ enum WriteMode {
     Normal,
     /// Perform less cleanup to assure parent-editor still stays intact
     FromCursor,
+}
+
+/// Remove the tree loaded for `path` and those loaded below it from `trees`, as the entry at `path` was removed or replaced.
+/// Otherwise, later edits and writes would use their outdated content.
+fn forget_trees_at(trees: &mut HashMap<BString, Tree, std::hash::RandomState>, path: BString) {
+    let mut forgotten = Vec::from_iter(trees.remove(&path).map(|tree| (path, tree)));
+    while let Some((mut path, tree)) = forgotten.pop() {
+        for entry in tree.entries.iter().filter(|entry| entry.mode.is_tree()) {
+            let prev_len = push_path_component(&mut path, &entry.filename);
+            if let Some(sub_tree) = trees.remove(&path) {
+                forgotten.push((path.clone(), sub_tree));
+            }
+            path.truncate(prev_len);
+        }
+    }
 }
 
 fn cmp_entry_with_name(a: &tree::Entry, filename: &BStr, is_tree: bool) -> Ordering {
