@@ -122,7 +122,7 @@ jobs:
             while IFS=$'\t' read -r toolchain target; do
               rustup target add --toolchain "$toolchain" "$target"
             done
-      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         if: matrix.just
         with:
           tool: just@${{ matrix.just_version }} # zizmor: ignore[unpinned-tools] Exact version in Cargo.toml's workspace.metadata.qa.tool-versions.
@@ -133,7 +133,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install the selected Rust tools
         if: join(matrix.tools, ',') != ''
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: ${{ join(matrix.tools, ',') }}
       - name: Install archive test dependencies
@@ -227,7 +227,7 @@ jobs:
             }
       - name: Run the selected checks in FreeBSD
         if: matrix.freebsd_release != ''
-        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
+        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
         with:
           release: ${{ matrix.freebsd_release }}
           sync: rsync
