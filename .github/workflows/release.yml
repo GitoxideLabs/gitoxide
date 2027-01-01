@@ -39,6 +39,21 @@ jobs:
     #      VERSION: TEST-0.0.0
 
     steps:
+      - name: Validate DRY_RUN_RELEASE
+        id: release-mode
+        env:
+          DRY_RUN_RELEASE: ${{ vars.DRY_RUN_RELEASE }}
+        run: |
+          shopt -s nocasematch
+          case "$DRY_RUN_RELEASE" in
+          true | yes | 1 ) echo 'publish=false' >> "$GITHUB_OUTPUT" ;;
+          false | no | 0 ) echo 'publish=true' >> "$GITHUB_OUTPUT" ;;
+          * )
+            echo '::error::Set the Actions variable DRY_RUN_RELEASE to true, yes or 1 to keep a draft, or false, no or 0 to allow publication. Omit whitespace.'
+            exit 1
+            ;;
+          esac
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -82,6 +97,7 @@ jobs:
 
     outputs:
       version: ${{ env.VERSION }}
+      publish: ${{ steps.release-mode.outputs.publish }}
 
   # Build for a particular feature and target, and attach an archive for it.
   build-release:
@@ -447,7 +463,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Publish the release
-        if: vars.DRY_RUN_RELEASE != 'true' && vars.DRY_RUN_RELEASE != 'yes' && vars.DRY_RUN_RELEASE != '1'
+        if: needs.create-release.outputs.publish == 'true'
         run: gh release --repo="$REPOSITORY" edit "$VERSION" --draft=false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -530,6 +546,8 @@ jobs:
           }' -F discussionId="$DISCUSSION_ID" -F body="$comment_body"
 
   installation:
+    needs: [create-release]
+
     strategy:
       matrix:
         build: [win-msvc, win-gnu, win32-msvc, win32-gnu]

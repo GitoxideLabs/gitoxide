@@ -725,6 +725,10 @@ measured for this restructuring.
 
 Use `just release` to publish crates with the repository's release defaults. Additional release-tool arguments can be passed to this recipe.
 
+The GitHub binary workflow requires the Actions variable `DRY_RUN_RELEASE`.
+Set it to `false`, `no` or `0` to allow publication,
+or `true`, `yes` or `1` to keep the release as a draft. Case is ignored. Whitespace is invalid.
+
 `just roll-release <cargo-smart-release-args>` runs the release command and then triggers the GitHub binary workflow for the unique `v*` tag at `HEAD`.
 To trigger only that workflow, use `just run-release-workflow`. Workflow commands require an authenticated `gh` CLI.
 
