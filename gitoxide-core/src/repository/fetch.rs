@@ -31,7 +31,7 @@ pub(crate) mod function {
     };
 
     use super::Options;
-    use crate::OutputFormat;
+    use crate::{OutputFormat, repository::quote};
 
     pub fn fetch<P>(
         repo: gix::Repository,
@@ -285,7 +285,7 @@ pub(crate) mod function {
             );
             match edit {
                 Some(edit) => {
-                    writeln!(out, " -> {} [{mode_and_type}]", edit.name)
+                    writeln!(out, " -> {} [{mode_and_type}]", quote(edit.name.as_bstr()))
                 }
                 None => writeln!(out, " [{mode_and_type}]"),
             }
@@ -313,7 +313,7 @@ pub(crate) mod function {
                             spec.to_ref().write_to(&mut err).or_error()?;
                             writeln!(err).or_error()?;
                         }
-                        writeln!(err, "\t{name}").or_error()?;
+                        writeln!(err, "\t{}", quote(name)).or_error()?;
                     }
                 }
             }

@@ -6,6 +6,8 @@ use gix::{
     traverse::commit::Parents,
 };
 
+use crate::repository::quote;
+
 /// Configure the starting commits, hidden ancestry, and order of a log traversal.
 pub struct Options {
     /// Revision expressions to walk, including exclusions and ranges, or `HEAD` if empty.
@@ -114,7 +116,7 @@ fn write_info(mut out: impl std::io::Write, info: &gix::revision::walk::Info<'_>
         out,
         "{} {}",
         info.id.to_hex_with_len(8),
-        title.map_or_else(|| "<no message>".into(), BString::from)
+        title.map_or_else(|| "<no message>".into(), quote)
     )
     .or_error()?;
 

@@ -7,6 +7,8 @@ use gix::{
     prelude::ObjectIdExt,
 };
 
+use crate::repository::quote;
+
 pub fn tree(
     mut repo: gix::Repository,
     out: &mut dyn std::io::Write,
@@ -110,11 +112,11 @@ fn write_changes(
     Ok(())
 }
 
-fn typed_location(mut location: BString, mode: EntryMode) -> BString {
+fn typed_location(mut location: BString, mode: EntryMode) -> String {
     if mode.is_tree() {
         location.push(b'/');
     }
-    location
+    quote(location)
 }
 
 fn resolve_revspec(

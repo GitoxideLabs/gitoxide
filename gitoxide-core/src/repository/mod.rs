@@ -1,9 +1,9 @@
 use std::fmt::Formatter;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gix::{
     Result,
-    bstr::BString,
+    bstr::{BString, ByteSlice},
     error::{ResultExt, message},
 };
 
@@ -65,6 +65,19 @@ pub fn init(directory: Option<PathBuf>) -> Result<gix::discover::repository::Pat
         gix::create::Options::default(),
     )
     .or_raise(|| message("Repository initialization failed"))
+}
+
+/// Return `text` as is if it is safe for display, or quoted and escaped if it is not.
+///
+/// To write many values, use [`gix::quote::for_display()`] directly as it can reuse a buffer.
+pub(crate) fn quote(text: impl AsRef<[u8]>) -> String {
+    gix::quote::for_display(text.as_ref().as_bstr(), &mut Vec::new()).to_string()
+}
+
+/// Like [`quote()`], but for a `path`, which is shown with slashes so its separators don't cause quoting on Windows.
+pub(crate) fn quote_path(path: &Path) -> String {
+    let bytes = path.as_os_str().as_encoded_bytes().as_bstr();
+    quote(&*gix::path::to_unix_separators_on_windows(bytes))
 }
 
 pub enum PathsOrPatterns {

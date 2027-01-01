@@ -25,7 +25,10 @@ pub(crate) mod function {
         ignore::Kind as IgnoreKind,
     };
 
-    use crate::{OutputFormat, repository::clean::Options};
+    use crate::{
+        OutputFormat,
+        repository::{clean::Options, quote_path},
+    };
 
     pub fn clean(
         repo: gix::Repository,
@@ -71,11 +74,11 @@ pub(crate) mod function {
             let diagnostic = match skip {
                 Some(Skip::Pathspec) => {
                     pruned_entries += 1;
-                    format_args!("prune \"{path}\"")
+                    format_args!("prune {path:?}")
                 }
                 Some(Skip::Pruned) => return Ok(()),
-                Some(Skip::UnknownKind) => format_args!("ignoring unreadable entry at \"{path}\" "),
-                Some(Skip::Untrackable) => format_args!("skipped untrackable entry at \"{path}\""),
+                Some(Skip::UnknownKind) => format_args!("ignoring unreadable entry at {path:?} "),
+                Some(Skip::Untrackable) => format_args!("skipped untrackable entry at {path:?}"),
                 Some(Skip::MissingOptions {
                     ignored,
                     directories,
@@ -91,7 +94,7 @@ pub(crate) mod function {
                             _ => "entry",
                         };
                         let flags = missing_flags(*ignored, *directories, *repositories);
-                        writeln!(err, "DBG: skipped {kind} at \"{path}\" - show with {flags}").or_error()?;
+                        writeln!(err, "DBG: skipped {kind} at {path:?} - show with {flags}").or_error()?;
                     }
                     return Ok(());
                 }
@@ -122,7 +125,7 @@ pub(crate) mod function {
                         Status::Ignored(gix::ignore::Kind::Expendable) => "(🗑️)",
                         _ => "",
                     };
-                    return writeln!(out, "{action}{suffix} {}{slash} {status}", display_path.display()).or_error();
+                    return writeln!(out, "{action}{suffix} {}{slash} {status}", quote_path(&display_path)).or_error();
                 }
             };
             if debug {

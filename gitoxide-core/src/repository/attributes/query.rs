@@ -8,7 +8,7 @@ pub struct Options {
 }
 
 pub(crate) mod function {
-    use std::{borrow::Cow, io, path::Path};
+    use std::{borrow::Cow, io};
 
     use gix::{
         Result,
@@ -21,6 +21,7 @@ pub(crate) mod function {
         repository::{
             PathsOrPatterns,
             attributes::query::{Options, attributes_cache},
+            quote, quote_path,
         },
     };
 
@@ -126,11 +127,11 @@ pub(crate) mod function {
             writeln!(
                 out,
                 "{}:{}:{}\t{}\t{}",
-                m.location.source.map(Path::to_string_lossy).unwrap_or_default(),
+                m.location.source.map(quote_path).unwrap_or_default(),
                 m.location.sequence_number,
-                m.pattern,
-                path,
-                m.assignment
+                quote(m.pattern.to_string()),
+                quote(path),
+                quote(m.assignment.to_string())
             )?;
         }
         Ok(())

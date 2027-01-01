@@ -6,7 +6,10 @@ use gix::{
     error::{ResultExt, bail},
 };
 
-use crate::{OutputFormat, is_dir_to_mode, repository::PathsOrPatterns};
+use crate::{
+    OutputFormat, is_dir_to_mode,
+    repository::{PathsOrPatterns, quote, quote_path},
+};
 
 pub mod query {
     use std::ffi::OsString;
@@ -104,11 +107,11 @@ fn print_match(
         Some(m) => writeln!(
             out,
             "{}:{}:{}\t{}",
-            m.source.map(std::path::Path::to_string_lossy).unwrap_or_default(),
+            m.source.map(quote_path).unwrap_or_default(),
             m.sequence_number,
-            m.pattern,
-            path
+            quote(m.pattern.to_string()),
+            quote(path)
         ),
-        None => writeln!(out, "::\t{path}"),
+        None => writeln!(out, "::\t{}", quote(path)),
     }
 }

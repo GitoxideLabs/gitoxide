@@ -33,7 +33,10 @@ pub(crate) mod function {
 
     use crate::{
         OutputFormat, is_dir_to_mode,
-        repository::index::entries::{Attributes, Options},
+        repository::{
+            index::entries::{Attributes, Options},
+            quote,
+        },
     };
 
     pub fn entries(
@@ -90,7 +93,7 @@ pub(crate) mod function {
             if let Some(attrs) = all_attrs.filter(|a| !a.is_empty()) {
                 writeln!(err, "All encountered attributes:").or_error()?;
                 for attr in attrs {
-                    writeln!(err, "\t{attr}", attr = attr.as_ref()).or_error()?;
+                    writeln!(err, "\t{}", quote(attr.as_ref().to_string())).or_error()?;
                 }
             }
         }
@@ -436,8 +439,7 @@ pub(crate) mod function {
             if !a.attributes.is_empty() {
                 buf.push_str(" (");
                 for assignment in a.attributes {
-                    use std::fmt::Write;
-                    write!(&mut buf, "{}", assignment.as_ref()).ok();
+                    buf.push_str(&quote(assignment.as_ref().to_string()));
                     buf.push_str(", ");
                 }
                 buf.pop();

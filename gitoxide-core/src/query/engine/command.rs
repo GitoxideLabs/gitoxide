@@ -145,7 +145,7 @@ mod trace_path {
 
     use gix::prelude::ObjectIdExt;
 
-    use crate::query::engine::update::FileMode;
+    use crate::{query::engine::update::FileMode, repository::quote};
 
     #[derive(Debug, Default, Copy, Clone)]
     pub struct Diff {
@@ -196,8 +196,8 @@ mod trace_path {
                         self.commit_time.format_or_unix(gix::date::time::format::SHORT),
                         id.shorten_or_id(),
                         self.mode.as_str(),
-                        path_by_id[&source_id],
-                        path_by_id[&self.file_id],
+                        quote(&path_by_id[&source_id]),
+                        quote(&path_by_id[&self.file_id]),
                     )
                 }
                 None => {
@@ -208,7 +208,7 @@ mod trace_path {
                         self.commit_time.format_or_unix(gix::date::time::format::SHORT),
                         id.shorten_or_id(),
                         self.mode.as_str(),
-                        path_by_id[&self.file_id]
+                        quote(&path_by_id[&self.file_id])
                     )
                 }
             }
