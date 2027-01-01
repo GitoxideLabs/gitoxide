@@ -57,6 +57,7 @@ fn from_empty_cursor() -> gix_testtools::TestResult {
         }),
     );
 
+    let cursor_tree_id = actual;
     let actual = edit.write(&mut write)?;
     insta::assert_snapshot!(crate::normalize_tree_snapshot(&display_tree(actual, &storage)), @r#"
         Oid(1)
@@ -79,9 +80,9 @@ fn from_empty_cursor() -> gix_testtools::TestResult {
         Some(&Entry {
             mode: EntryKind::Tree.into(),
             filename: "path".into(),
-            oid: null_id(),
+            oid: cursor_tree_id,
         }),
-        "the directory leading to the removed one is still present"
+        "the directory leading to the removed one is still present, with the id it was loaded from"
     );
     assert_eq!(
         edit.get(["some", "deeply", "nested", "path", "empty-dir-via-cursor"]),
@@ -221,6 +222,102 @@ fn from_existing_cursor() -> gix_testtools::TestResult {
     );
     Ok(())
 }
+#[test]
+fn cursor_at_existing_tree_keeps_its_entries() -> gix_testtools::TestResult {
+    let (storage, mut write, _num_writes_and_clear) = new_inmemory_writes();
+    let odb = StorageOdb::new_with_odb(storage.clone(), tree_odb()?);
+    let root_tree_id = crate::generated_tree_root_id()?;
+    let root_tree = find_tree(&odb, root_tree_id)?;
+    odb.access_count_and_clear();
+    let mut edit = gix_object::tree::Editor::new(root_tree, &odb, hash_kind());
+
+    edit.cursor_at(["file"])?;
+    assert_eq!(odb.access_count_and_clear(), 1, "the existing tree is loaded");
+    assert_eq!(
+        edit.write(&mut write)?,
+        root_tree_id,
+        "a cursor at an existing tree isn't an edit by itself"
+    );
+
+    edit.cursor_at(["file"])?
+        .upsert(Some("new"), EntryKind::Blob, any_blob())?;
+    let actual = edit.write(&mut write)?;
+    insta::assert_snapshot!(
+        crate::normalize_tree_snapshot(&(display_tree_with_odb(actual, &storage, &odb))),
+        "the new entry is added to the existing ones of `file`",
+        @r#"
+        Oid(1)
+        ├── bin Oid(2).100644
+        ├── bin.d Oid(2).100644
+        ├── file.to Oid(2).100644
+        ├── file.toml Oid(2).100644
+        ├── file.toml.bin Oid(2).100644
+        ├── file
+        │   ├── a Oid(2).100644
+        │   └── new Oid(3).100644
+        └── file0 Oid(2).100644
+    "#
+    );
+    Ok(())
+}
+
+#[test]
+fn cursor_at_unavailable_tree_leaves_its_entry_untouched() -> gix_testtools::TestResult {
+    let (storage, mut write, _num_writes_and_clear) = new_inmemory_writes();
+    let odb = StorageOdb::new(storage);
+    let unavailable = Entry {
+        mode: EntryKind::Tree.into(),
+        filename: "dir".into(),
+        oid: any_blob(),
+    };
+    let root_tree = Tree {
+        entries: vec![unavailable.clone()],
+    };
+    let root_tree_id = write(&root_tree)?;
+    let mut edit = gix_object::tree::Editor::new(root_tree, &odb, hash_kind());
+
+    let err = edit.cursor_at(Some("dir")).err().expect("the tree can't be loaded");
+    assert!(err.is_not_found(), "the missing tree is reported");
+    assert_eq!(
+        edit.get(Some("dir")),
+        Some(&unavailable),
+        "its entry still points to it"
+    );
+    assert_eq!(edit.write(&mut write)?, root_tree_id, "it's not lost when writing");
+    Ok(())
+}
+
+#[test]
+fn edits_through_null_placeholder_trees() -> gix_testtools::TestResult {
+    let (storage, mut write, _num_writes_and_clear) = new_inmemory_writes();
+    let odb = StorageOdb::new(storage.clone());
+    let mut edit = gix_object::tree::Editor::new(Tree::default(), &odb, hash_kind());
+
+    edit.upsert(Some("via-cursor"), EntryKind::Tree, null_id())?
+        .upsert(Some("via-editor"), EntryKind::Tree, null_id())?
+        .upsert(["via-editor", "file"], EntryKind::Blob, any_blob())?
+        .cursor_at(Some("via-cursor"))?
+        .upsert(Some("file"), EntryKind::Blob, any_blob())?;
+    assert_eq!(
+        odb.access_count_and_clear(),
+        0,
+        "there is no tree to find for a null-id"
+    );
+    let actual = edit.write(&mut write)?;
+    insta::assert_snapshot!(
+        crate::normalize_tree_snapshot(&display_tree(actual, &storage)),
+        "placeholders are like empty trees when a path leads through them",
+        @r#"
+        Oid(1)
+        ├── via-cursor
+        │   └── file Oid(2).100644
+        └── via-editor
+            └── file Oid(2).100644
+    "#
+    );
+    Ok(())
+}
+
 #[test]
 fn from_empty_removal() -> gix_testtools::TestResult {
     let (storage, mut write, num_writes_and_clear) = new_inmemory_writes();

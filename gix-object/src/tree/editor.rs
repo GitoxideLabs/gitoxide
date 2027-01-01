@@ -329,9 +329,9 @@ impl Editor<'_> {
                                 }
                             }
                         }
-                        EditMode::Upsert(kind, id, _mode) => {
+                        EditMode::Upsert(kind, id, mode) => {
                             let entry = &mut cursor.entries[idx];
-                            if is_last {
+                            if is_last && matches!(mode, UpsertMode::Normal) {
                                 // unconditionally overwrite what's there.
                                 entry.oid = id;
                                 needs_sorting = check_type_change(entry);
@@ -379,7 +379,8 @@ impl Editor<'_> {
                 EntryRef::Occupied(e) => e.into_mut(),
                 EntryRef::Vacant(_) if stop_at_unedited_empty_tree => break,
                 EntryRef::Vacant(e) => e.insert(
-                    if let Some(tree_id) = tree_to_lookup.filter(|tree_id| !tree_id.is_empty_tree()) {
+                    // Null-ids are placeholders, hence there is no tree to find.
+                    if let Some(tree_id) = tree_to_lookup.filter(|id| !id.is_empty_tree() && !id.is_null()) {
                         self.find.find_tree(&tree_id, &mut self.tree_buf)?.into()
                     } else {
                         Tree::default()
