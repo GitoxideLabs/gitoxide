@@ -61,6 +61,8 @@ impl CommitGraph<'_> {
 ///
 pub mod graph;
 
+pub mod paint;
+
 /// A utility type implementing a queue which can be used to automatically sort data by its time in ascending order.
 ///
 /// Note that the performance of this queue is very relevant to overall algorithm performance of many graph-walking algorithms,
