@@ -768,7 +768,7 @@ tests = [
         "--test",
         "gix",
         "-E",
-        "test(status::monitor::) | test(status_monitor::) | test(notify::status::)",
+        "test(status::monitor::) | test(status_monitor::) | test(notify::status::) | test(=repository::notify::topology::removing_and_restoring_an_untracked_directory_keeps_status_incremental)",
     ] },
     # Keep the serial status paths free of feature bundles that imply `parallel`.
     { args = [
