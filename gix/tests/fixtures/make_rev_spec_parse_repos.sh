@@ -410,6 +410,14 @@ EOF
   baseline "b^3^2"
   baseline "a^^3^2"
 
+  # Chained negative-parent ranges yield two commits, unlike the --verify baselines.
+  for spec in 'a~1^-' 'a~1^-2' 'a^2^-' 'b-tag^{commit}^-'; do
+    {
+      echo "$spec"
+      MSYS2_ARG_CONV_EXCL='*' git rev-parse "$spec"
+    } >> chained-parent-ranges.git
+  done
+
   # traversal from an annotated tag, which git peels to a commit first.
   # `b-tag` is annotated and points at `b`, a merge commit with two parents.
   baseline "b-tag^"

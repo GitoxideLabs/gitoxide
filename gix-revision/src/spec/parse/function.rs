@@ -74,44 +74,12 @@ pub fn parse(mut input: &BStr, delegate: &mut impl Delegate) -> Result {
 
 mod intercept {
     use crate::spec::parse::{Delegate, delegate};
-    use bstr::{BStr, BString};
+    use bstr::BStr;
 
     use gix_error::Result;
 
-    #[derive(PartialEq, Eq, Debug, Hash, Ord, PartialOrd, Clone)]
-    pub(crate) enum PrefixHintOwned {
-        MustBeCommit,
-        DescribeAnchor { ref_name: BString, generation: usize },
-    }
-
-    impl PrefixHintOwned {
-        pub fn to_ref(&self) -> delegate::PrefixHint<'_> {
-            match self {
-                PrefixHintOwned::MustBeCommit => delegate::PrefixHint::MustBeCommit,
-                PrefixHintOwned::DescribeAnchor { ref_name, generation } => delegate::PrefixHint::DescribeAnchor {
-                    ref_name: ref_name.as_ref(),
-                    generation: *generation,
-                },
-            }
-        }
-    }
-
-    impl<'a> From<delegate::PrefixHint<'a>> for PrefixHintOwned {
-        fn from(v: delegate::PrefixHint<'a>) -> Self {
-            match v {
-                delegate::PrefixHint::MustBeCommit => PrefixHintOwned::MustBeCommit,
-                delegate::PrefixHint::DescribeAnchor { generation, ref_name } => PrefixHintOwned::DescribeAnchor {
-                    ref_name: ref_name.to_owned(),
-                    generation,
-                },
-            }
-        }
-    }
-
     pub(crate) struct InterceptRev<'a, T> {
         pub inner: &'a mut T,
-        pub last_ref: Option<BString>, // TODO: smallvec to save the unnecessary allocation? Can't keep ref due to lifetime constraints in traits
-        pub last_prefix: Option<(gix_hash::Prefix, Option<PrefixHintOwned>)>,
         pub done: bool,
     }
 
@@ -122,8 +90,6 @@ mod intercept {
         pub fn new(delegate: &'a mut T) -> Self {
             InterceptRev {
                 inner: delegate,
-                last_ref: None,
-                last_prefix: None,
                 done: false,
             }
         }
@@ -144,7 +110,6 @@ mod intercept {
         T: Delegate,
     {
         fn find_ref(&mut self, name: &BStr) -> Result<()> {
-            self.last_ref = name.to_owned().into();
             self.inner.find_ref(name)
         }
 
@@ -153,7 +118,6 @@ mod intercept {
             prefix: gix_hash::Prefix,
             hint: Option<delegate::PrefixHint<'_>>,
         ) -> Result<()> {
-            self.last_prefix = Some((prefix, hint.map(Into::into)));
             self.inner.disambiguate_prefix(prefix, hint)
         }
 
@@ -498,6 +462,7 @@ where
             })?;
     }
 
+    let original = input;
     input = {
         if let Some(b'@') = sep {
             let mut past_sep = input[sep_pos.map_or(input.len(), |pos| pos + 1)..].as_bstr();
@@ -586,14 +551,14 @@ where
         }
     };
 
-    navigate(input, delegate)
+    navigate(input, original, delegate)
 }
 
-fn navigate<'a, T>(input: &'a BStr, delegate: &mut InterceptRev<'_, T>) -> Result<&'a BStr>
+fn navigate<'a, T>(input: &'a BStr, original: &'a BStr, delegate: &mut InterceptRev<'_, T>) -> Result<&'a BStr>
 where
     T: Delegate,
 {
-    use delegate::{Kind, Navigate, Revision};
+    use delegate::{Kind, Navigate};
     let mut cursor = 0;
     let done_msg = "navigation succeeded, but no revision was produced as intermediate step";
     while let Some(b) = input.get(cursor) {
@@ -637,22 +602,15 @@ where
                             validation(format!("delegate.kind({kind:?}) failed"))
                                 .with_input(past_sep.unwrap_or_default())
                         })?;
-                        if let Some((prefix, hint)) = delegate.last_prefix.take() {
-                            match &hint {
-                                Some(hint) => delegate.disambiguate_prefix(prefix, hint.to_ref().into()),
-                                None => delegate.disambiguate_prefix(prefix, None),
-                            }
-                            .or_raise(|| {
-                                validation(format!("delegate.disambiguate_prefix({hint:?}) failed"))
-                                    .with_input(past_sep.unwrap_or_default())
-                            })?;
-                        } else if let Some(name) = delegate.last_ref.take() {
-                            delegate.find_ref(name.as_bstr()).or_raise(|| {
-                                validation(format!("delegate.find_ref({name}) failed"))
-                                    .with_input(past_sep.unwrap_or_default())
-                            })?;
-                        } else {
+                        // In r^-n (r^n..r), the right endpoint must repeat the complete
+                        // revision before the shorthand, not just its initial anchor.
+                        let endpoint = original[..original.len() - input.len() + cursor - 1].as_bstr();
+                        if endpoint.is_empty() {
                             bail!(validation("unconsumed input").with_input(&input[cursor..]));
+                        }
+                        let remainder = revision(endpoint, delegate)?;
+                        if !remainder.is_empty() {
+                            bail!(validation("unconsumed input").with_input(remainder));
                         }
                         cursor += consumed;
                         let rest = input[cursor..].as_bstr();
