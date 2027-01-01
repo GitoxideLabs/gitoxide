@@ -5,8 +5,12 @@ description: Plan, run or verify a Gitoxide release.yml test in a fork using a D
 
 # Test the release workflow in a fork
 
+Read this skill in full before planning, running or verifying a test.
 Follow [Testing the release workflow](../../../DEVELOPMENT.md#testing-the-release-workflow).
 Review the workflow and relevant scripts at the exact commit to be tested.
+
+Use the request, Git remotes and read-only GitHub queries as needed to identify the intended fork.
+Don't rely on the order of the remotes. Ask if the fork is still unclear.
 
 ## Before triggering a run
 
@@ -50,8 +54,9 @@ Confirm all of the following:
 - `DRY_RUN_RELEASE` is `true`, `yes` or `1`. A test tag alone does not prevent publication.
 - Discussions are enabled in the fork. The dedicated test discussion exists and its URL exactly
   matches `RELEASE_ANNOUNCEMENTS_URL`. Its title starts with the word `test`, case insensitive,
-  optionally preceded by `[` or `(`. A bad URL can fail the run after publication. Even a draft run
-  posts a comment saying the version has been released.
+  optionally preceded by `[` or `(`. A bad URL can fail the run after publication.
+  Even in draft mode, `announce-release` posts a comment saying the version has been released.
+  It requires `publish-release` to succeed, so a failed archive build prevents the comment.
 
 Check `locked`. Prefer a locked discussion to match upstream. If it is unlocked, report before
 pushing that the test cannot verify whether the workflow can post to a locked discussion.
@@ -92,9 +97,17 @@ git push --no-follow-tags "${remote:?}" "${commit:?}:refs/tags/${tag:?}"
 
 ## Check the result
 
+For an existing test, look up the tag's commit ID on the fork with the GitHub API or `git ls-remote`.
+Avoid `git fetch`, which can change refs shared by worktrees. If the commit isn't local, use
+GitHub to read the workflow and scripts at that commit.
+
+```bash
+git ls-remote --exit-code --tags "https://github.com/$fork.git" "refs/tags/$tag" "refs/tags/$tag^{}"
+```
+
+For an annotated tag, use the `git ls-remote` line ending in `^{}`. If the tag is missing,
+report that you couldn't verify its target.
 Match the fork's `push` run by both `headBranch` (the tag name) and `headSha` (the commit ID).
-For an existing annotated tag, get the commit ID from the line ending in `^{}` in the output of
-`git ls-remote --tags "$(git remote get-url --push "$remote")" "refs/tags/$tag^{}"`.
 Set `run_id` to the matching run's `databaseId`. Track it through completion and inspect job and
 step outcomes, including skipped steps. Use `--log` to inspect relevant logs.
 
@@ -109,8 +122,11 @@ gh release view "$tag" --repo "$fork" --json tagName,isDraft,assets
 Repeat the release listing. Confirm that publication was skipped, exactly one matching release
 exists and it remains a draft. Check for the expected comment in the fork's test discussion.
 Verify that the test tag, run, release and announcement did not appear upstream. Distinguish
-unrelated release activity. If you suspect unexpected publication or upstream effects, stop
-further mutations, preserve evidence and tell the user immediately.
+unrelated release activity. Upstream posts announcements in a
+[shared discussion](https://github.com/GitoxideLabs/gitoxide/discussions/1693). If you can read
+upstream's `RELEASE_ANNOUNCEMENTS_URL`, check that it still points there.
+If you suspect unexpected publication or upstream effects, stop further mutations, preserve
+evidence and tell the user immediately.
 
 Compare the archives with the expected targets and features, including universal macOS builds.
 Check downloaded archives against `hashes.sha256` and inspect the contents affected by the change.
