@@ -75,6 +75,10 @@ async fn fetch_receives_pack_after_ready_with_no_done() -> TestResult {
                 reader.read_to_end(&mut pack).or_error()?;
                 Ok(true)
             },
+            |boundary| {
+                assert!(boundary.is_empty());
+                Ok(true)
+            },
             progress::Discard,
             &|| false,
             fetch::Context {

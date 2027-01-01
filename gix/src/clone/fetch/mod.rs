@@ -311,6 +311,7 @@ impl PrepareFetch {
                 &receiving_repo,
                 &mut progress,
                 should_interrupt,
+                self.pool.as_ref(),
                 /* is_initial_clone */ true,
             )
             .await?;

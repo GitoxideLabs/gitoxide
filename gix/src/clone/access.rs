@@ -34,6 +34,13 @@ impl PrepareFetch {
         Ok(self)
     }
 
+    /// Share `pool` with other operations for connectivity checking. By default a pool
+    /// is created on demand. Without the `parallel` feature all checks run inline.
+    pub fn with_thread_pool(mut self, pool: &gix_parallel::ThreadPool) -> Self {
+        self.pool = Some(pool.clone());
+        self
+    }
+
     /// Make this clone a shallow one with the respective choice of shallow-ness.
     pub fn with_shallow(mut self, shallow: crate::remote::fetch::Shallow) -> Self {
         self.shallow = shallow;

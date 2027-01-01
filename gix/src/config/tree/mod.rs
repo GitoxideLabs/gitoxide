@@ -72,6 +72,8 @@ pub(crate) mod root {
         /// The `status` section.
         #[cfg(feature = "status")]
         pub const STATUS: sections::Status = sections::Status;
+        /// The `transfer` section.
+        pub const TRANSFER: sections::Transfer = sections::Transfer;
         /// The `user` section.
         pub const USER: sections::User = sections::User;
         /// The `url` section.
@@ -111,6 +113,7 @@ pub(crate) mod root {
                 &Self::SSH,
                 #[cfg(feature = "status")]
                 &Self::STATUS,
+                &Self::TRANSFER,
                 &Self::USER,
                 &Self::URL,
                 &Self::WORKTREE,
@@ -122,9 +125,9 @@ pub(crate) mod root {
 mod sections;
 pub use sections::{
     Author, Branch, Checkout, Clone, Commit, Committer, Core, Credential, Extensions, Fetch, FsMonitor, Gitoxide, Gpg,
-    Http, Index, Init, Mailmap, Merge, Notes, Pack, Protocol, Push, Remote, Safe, Ssh, Url, User, Worktree, branch,
-    checkout, commit, core, credential, extensions, fetch, fsmonitor, gitoxide, gpg, http, index, merge, notes, pack,
-    protocol, push, remote, ssh,
+    Http, Index, Init, Mailmap, Merge, Notes, Pack, Protocol, Push, Remote, Safe, Ssh, Transfer, Url, User, Worktree,
+    branch, checkout, commit, core, credential, extensions, fetch, fsmonitor, gitoxide, gpg, http, index, merge, notes,
+    pack, protocol, push, remote, ssh,
 };
 #[cfg(feature = "blob-diff")]
 pub use sections::{Diff, diff};

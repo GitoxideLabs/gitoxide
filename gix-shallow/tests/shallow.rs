@@ -51,3 +51,17 @@ mod read {
         Ok(())
     }
 }
+
+#[test]
+fn prospective_boundary_is_sorted_and_can_become_empty() {
+    use gix_shallow::Update::{Shallow, Unshallow};
+    let a = gix_hash::Kind::Sha1.null();
+    let b = gix_hash::ObjectId::empty_tree(a.kind());
+    let ids = gix_shallow::apply(None, &[Shallow(b), Shallow(a), Shallow(a)]);
+    assert_eq!(
+        ids,
+        [a, a, b],
+        "preserve repeated shallow announcements in sorted order"
+    );
+    assert!(gix_shallow::apply(nonempty::NonEmpty::from_vec(ids), &[Unshallow(a), Unshallow(b)]).is_empty());
+}
