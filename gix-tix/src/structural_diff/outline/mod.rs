@@ -111,7 +111,8 @@ pub struct PreparedDiff {
 }
 
 impl PreparedDiff {
-    /// Parse both inputs using `language`. Malformed inputs return an error rather than exposing their bodies.
+    /// Parse both inputs using `language`. Malformed inputs return an error rather than exposing their bodies,
+    /// and so do inputs nested too deeply to process safely.
     pub fn new(before: &str, after: &str, language: Language) -> Result<Self> {
         let before = parse::parse(before, language).or_raise(|| message("Could not outline the old input"))?;
         let after = parse::parse(after, language).or_raise(|| message("Could not outline the new input"))?;

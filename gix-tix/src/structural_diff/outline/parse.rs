@@ -106,12 +106,42 @@ pub(super) fn parse(source: &str, language: Language) -> Result<Vec<Item>> {
             "Input contains syntax errors; refusing to display potentially non-structural code"
         ));
     }
+    // TOML values aren't outlined, and Markdown can't be nested deeply enough to overflow the stack.
+    if matches!(language, Language::Rust | Language::Python) && nested_too_deeply(tree.root_node()) {
+        bail!(message("Input is nested too deeply to outline"));
+    }
     Ok(match language {
         Language::Rust => rust_children(tree.root_node(), &source),
         Language::Python => python_children(tree.root_node(), &source),
         Language::Toml => toml_children(tree.root_node(), &source),
         Language::Markdown => markdown(tree.root_node(), &source),
     })
+}
+
+/// Whether recursing into nodes below `root`, or into items made from them, could overflow the stack.
+///
+/// Function bodies aren't outlined, so their often deep expressions don't count.
+fn nested_too_deeply(root: Node<'_>) -> bool {
+    const MAX_DEPTH: usize = 256;
+    let mut cursor = root.walk();
+    let mut parents = Vec::new();
+    loop {
+        let kind = cursor.node().kind();
+        let outlined = kind != "block" || parents.last() == Some(&"class_definition");
+        if outlined && cursor.goto_first_child() {
+            parents.push(kind);
+            if parents.len() > MAX_DEPTH {
+                return true;
+            }
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return false;
+            }
+            parents.pop();
+        }
+    }
 }
 
 fn rust_children(parent: Node<'_>, source: &Arc<str>) -> Vec<Item> {
@@ -213,11 +243,12 @@ fn test_attribute(node: Node<'_>, source: &str) -> bool {
         .named_children(&mut cursor)
         .filter(|node| !matches!(node.kind(), "line_comment" | "block_comment"))
         .collect();
-    cfg_without_tests(&tokens, source) == Some(false)
+    cfg_without_tests(&tokens, source, 32) == Some(false)
 }
 
-// Unknown platform and feature predicates must not hide potentially production code.
-fn cfg_without_tests(tokens: &[Node<'_>], source: &str) -> Option<bool> {
+// Predicates that are unknown, or nested beyond `max_depth`, must not hide potentially production code.
+fn cfg_without_tests(tokens: &[Node<'_>], source: &str, max_depth: usize) -> Option<bool> {
+    let max_depth = max_depth.checked_sub(1)?;
     if let [name] = tokens {
         return (text(source, *name) == "test").then_some(false);
     }
@@ -236,7 +267,7 @@ fn cfg_without_tests(tokens: &[Node<'_>], source: &str) -> Option<bool> {
     let mut values = children
         .split(|node| node.kind() == ",")
         .filter(|tokens| !tokens.is_empty())
-        .map(|tokens| cfg_without_tests(tokens, source));
+        .map(|tokens| cfg_without_tests(tokens, source, max_depth));
     match text(source, *name) {
         "all" | "any" => {
             let decisive = text(source, *name) == "any";
@@ -754,6 +785,48 @@ Hidden prose
             items[0].footer, "}",
             "an inline closing brace aligns with its container"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn deep_nesting_does_not_overflow_the_stack() -> gix_testtools::TestResult {
+        let modules = |depth| "mod a { ".repeat(depth) + &"} ".repeat(depth);
+        let tuples = |depth| format!("type T = {}u8{};", "(".repeat(depth), ",)".repeat(depth));
+        let cfgs = |depth| format!("#[cfg({}test{})] fn f() {{}}", "all(".repeat(depth), ")".repeat(depth));
+        let methods = |depth| {
+            format!(
+                "class A:\n def f(a={}1{}): pass\n",
+                "(".repeat(depth),
+                ",)".repeat(depth)
+            )
+        };
+        for (nested, language) in [
+            (&modules as &dyn Fn(usize) -> String, Language::Rust),
+            (&tuples, Language::Rust),
+            (&cfgs, Language::Rust),
+            (&methods, Language::Python),
+        ] {
+            assert_eq!(
+                parse(&nested(100), language)?.len(),
+                1,
+                "moderate nesting is still outlined"
+            );
+            let err = parse(&nested(10_000), language).expect_err("the nesting could overflow the stack");
+            assert!(
+                err.to_string().starts_with("Input is nested too deeply to outline"),
+                "the error names the reason: {err}"
+            );
+        }
+
+        let chain = format!("x{};", ".y()".repeat(10_000));
+        let inner_cfg = format!("#![cfg({}test{})]", "all(".repeat(10_000), ")".repeat(10_000));
+        for body in [chain, inner_cfg] {
+            assert_eq!(
+                parse(&format!("fn f() {{ {body} }}"), Language::Rust)?.len(),
+                1,
+                "nesting in hidden function bodies doesn't matter"
+            );
+        }
         Ok(())
     }
 }
