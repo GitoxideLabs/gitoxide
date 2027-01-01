@@ -206,10 +206,22 @@ fn hidden_walk_cache_preserves_date_cutoff_with_preloaded_ancestry() -> TestResu
         stock.iter().any(|info| info.id == root.detach()),
         "the stock date cutoff leaves the skewed root visible"
     );
+    for sorting in [Sorting::BreadthFirst, Sorting::TopoOrder, Sorting::DateOrder] {
+        assert_eq!(
+            ids(walk().sorting(sorting).require_exact(true).all()?)?,
+            [tip.to_string()],
+            "{sorting:?}: exact hiding reaches the shared root despite its future date"
+        );
+    }
+    assert_eq!(
+        ids(walk().require_exact(true).with_cache(&mut cache).all()?)?,
+        [tip.to_string()],
+        "attaching the cache preserves the exactness setting"
+    );
     assert_eq!(
         detached(walk().with_cache(&mut cache).all()?)?,
         stock,
-        "the cutoff only marks metadata loaded during the current paint"
+        "the default cutoff only marks metadata loaded during the current paint, even after an exact walk"
     );
     Ok(())
 }

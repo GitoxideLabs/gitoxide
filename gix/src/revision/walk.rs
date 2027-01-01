@@ -215,6 +215,7 @@ pub struct Platform<'repo, 'cache> {
     pub(crate) parents: gix_traverse::commit::Parents,
     pub(crate) use_commit_graph: Option<bool>,
     pub(crate) commit_graph: Option<gix_commitgraph::Graph>,
+    require_exact: bool,
     hidden_cache: Option<&'cache mut Cache<'repo>>,
 }
 
@@ -225,7 +226,7 @@ pub struct Platform<'repo, 'cache> {
 /// visible commits. The first compatible walk also pins the optional on-disk commit-graph so it
 /// need not be reopened for later walks.
 ///
-/// Tips, exclusions, the first-parent setting, and predicates can vary between walks: paint flags,
+/// Tips, exclusions, exactness, the first-parent setting, and predicates can vary between walks: paint flags,
 /// the hidden frontier, and predicate decisions are not cached. Other traversal modes currently
 /// bypass the cache. Retained metadata grows with the number of distinct commits seen by the batch.
 pub struct Cache<'repo> {
@@ -306,6 +307,7 @@ impl<'repo> Platform<'repo, 'repo> {
             use_commit_graph: None,
             commit_graph: None,
             boundary: Vec::new(),
+            require_exact: false,
             hidden_cache: None,
         }
     }
@@ -399,10 +401,20 @@ impl<'repo> Platform<'repo, '_> {
     /// The side effect of this is that commits can't be returned immediately as one still has to wait and see if they may be unwanted later.
     /// This makes traversals with hidden commits more costly, with a chance to traverse all commits if the hidden and non-hidden commits are disjoint.
     /// Use [`Self::with_cache()`] to reuse commit metadata across repeated breadth-first walks.
-    /// Without usable commit-graph generation numbers, Git's date-based stopping heuristic limits
-    /// hidden traversal; extreme clock skew can leave hidden ancestors beyond the stopping point.
+    /// With a commit-graph, exclusions are exact. Without one, Git's date heuristic can leave hidden
+    /// ancestors visible under clock skew. Use [`Self::require_exact()`] to disable it.
     pub fn with_hidden(mut self, tips: impl IntoIterator<Item = impl Into<ObjectId>>) -> Self {
         self.hidden = tips.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// If `require_exact` is true, follow hidden ancestry without relying on commit dates even when
+    /// no commit-graph is available. This can require visiting all available ancestors.
+    ///
+    /// This only affects [`Self::with_hidden()`], not explicit date cutoffs set by [`Self::sorting()`]
+    /// or [`Self::with_boundary()`]. The default is `false`.
+    pub fn require_exact(mut self, require_exact: bool) -> Self {
+        self.require_exact = require_exact;
         self
     }
 
@@ -444,6 +456,7 @@ impl<'repo> Platform<'repo, '_> {
             parents: self.parents,
             use_commit_graph: self.use_commit_graph,
             commit_graph: self.commit_graph,
+            require_exact: self.require_exact,
             hidden_cache: cache.into(),
         }
     }
@@ -466,6 +479,7 @@ impl<'repo: 'cache, 'cache> Platform<'repo, 'cache> {
             commit_graph,
             mut boundary,
             hidden,
+            require_exact,
             hidden_cache,
         } = self;
         if hidden_cache
@@ -496,6 +510,7 @@ impl<'repo: 'cache, 'cache> Platform<'repo, 'cache> {
             let inner = gix_traverse::commit::Simple::filtered(tips, objects, filter)
                 .parents(parents)
                 .with_commit_graph(graph)
+                .require_exact(require_exact)
                 .hide_with_cache(hidden, metadata)?;
             return Ok(revision::Walk {
                 repo,
@@ -511,6 +526,7 @@ impl<'repo: 'cache, 'cache> Platform<'repo, 'cache> {
                         .sorting(simple_sorting)?
                         .parents(parents)
                         .with_commit_graph(commit_graph)
+                        .require_exact(require_exact)
                         .hide(hidden)?,
                 )
             } else {
@@ -522,6 +538,7 @@ impl<'repo: 'cache, 'cache> Platform<'repo, 'cache> {
                         })
                         .parents(parents)
                         .with_commit_graph(commit_graph)
+                        .require_exact(require_exact)
                         .with_predicate(filter)
                         .build()?,
                 )
