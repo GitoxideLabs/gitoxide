@@ -237,10 +237,7 @@ fn raw_offset(input: &str) -> bool {
 }
 
 fn header_offset(input: &str) -> Option<i32> {
-    if !matches!(input.len(), 5 | 7)
-        || !input.starts_with(['+', '-'])
-        || !input.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
-    {
+    if !raw_offset(input) {
         return None;
     }
     let hours: i32 = input.get(1..3)?.parse().ok()?;
