@@ -28,6 +28,112 @@ fn normal_quit_restores_the_terminal() -> gix_error::TestResult {
 }
 
 #[test]
+fn an_automatic_forge_sync_error_is_visible_at_startup() -> gix_error::TestResult {
+    let repository = fixture()?;
+    let path = repository.path();
+    git(path, "remote add origin https://github.com/test/repo")?;
+    let reference = forge_notes_ref()?;
+    git(path, &format!("update-ref {reference} HEAD"))?;
+
+    let (mut terminal, _) = Pty::spawn(path, true)?;
+    terminal.wait_for(|output| contains(output, b"metadata"))?;
+    terminal.master.write_all(b"qq")?;
+    assert!(
+        terminal.wait_for_exit()?.success(),
+        "the automatic error leaves Tix usable"
+    );
+    Ok(())
+}
+
+fn forge_notes_ref() -> gix::Result<gix::refs::FullName> {
+    let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+    hasher.update(b"test/repo");
+    use gix::error::ResultExt;
+    gix::refs::FullName::try_from(format!(
+        "refs/worktree/tix/enrich-tree-ci/github/{}",
+        hasher.try_finalize()?
+    ))
+    .or_error()
+}
+
+#[test]
+fn osc_user_variable_follows_the_remote_tip_of_the_remembered_branch() -> gix_error::TestResult {
+    let repository = fixture()?;
+    let path = repository.path();
+    std::fs::write(path.join("tracked.txt"), "tip\n")?;
+    for command in [
+        "commit -am local-tip",
+        "remote add origin https://github.com/other/repo",
+        "remote add upstream https://github.com/test/repo",
+        "config branch.main.remote upstream",
+        "config branch.main.merge refs/heads/published",
+        "config tix.forge.syncInterval 0",
+        "update-ref refs/remotes/upstream/published main~2",
+        "symbolic-ref refs/worktree/tix/pins/HEAD refs/heads/main",
+        "checkout --detach main",
+    ] {
+        git(path, command)?;
+    }
+    let repo = gix::open_opts(
+        path,
+        gix::open::Options::isolated().cli_overrides([
+            "user.name=Fixture Author",
+            "user.email=fixture@example.com",
+            "commit.gpgSign=false",
+        ]),
+    )?;
+    let reference = forge_notes_ref()?;
+    let mut notes = repo.notes()?.with_commit_message(r#"{"observed_at":1,"retry_at":0}"#);
+    for (revision, status) in [("main~2", "failed"), ("main~1", "running"), ("main", "passed")] {
+        let tree_id = repo.rev_parse_single(revision)?.object()?.peel_to_commit()?.tree_id()?;
+        let run = serde_json::json!({"1": {
+            "number": 1, "attempt": 1, "updated_at": "", "skipped": false,
+            "ci": {"status": status, "pull_request": false},
+        }});
+        notes.replace_at_ref(reference.as_ref(), tree_id, serde_json::to_vec(&run)?)?;
+    }
+
+    let (mut terminal, _) = Pty::spawn(path, true)?;
+    let failed = b"\x1b]1337;SetUserVar=remote-branch-ci-status=ZmFpbHVyZQ==\x1b\\";
+    terminal.wait_for(|output| contains(output, failed))?;
+    let passed = b"\x1b]1337;SetUserVar=remote-branch-ci-status=c3VjY2Vzcw==\x1b\\";
+    let cleared = b"\x1b]1337;SetUserVar=remote-branch-ci-status\x1b\\";
+    for (keys, sequence) in [(b"vf".as_slice(), cleared.as_slice()), (b"f", failed)] {
+        let before = terminal.output.len();
+        terminal.master.write_all(keys)?;
+        terminal.wait_for(|output| contains(&output[before..], sequence))?;
+    }
+    terminal.master.write_all(b"v")?;
+    let updates: [(&[&str], &[u8]); 5] = [
+        (
+            &["update-ref refs/remotes/upstream/published main~1"],
+            b"\x1b]1337;SetUserVar=remote-branch-ci-status=cGVuZGluZw==\x1b\\",
+        ),
+        (&["update-ref refs/remotes/upstream/published main"], passed),
+        // Preserve the remote tip and cache while replacing the local history row.
+        (
+            &["checkout main", "commit --amend --allow-empty -m rewritten-local-tip"],
+            cleared,
+        ),
+        (&["update-ref refs/heads/main refs/remotes/upstream/published"], passed),
+        (&["update-ref -d refs/remotes/upstream/published"], cleared),
+    ];
+    for (commands, sequence) in updates {
+        let before = terminal.output.len();
+        for command in commands {
+            git(path, command)?;
+        }
+        terminal.wait_for(|output| contains(&output[before..], sequence))?;
+    }
+    terminal.master.write_all(b"qq")?;
+    assert!(
+        terminal.wait_for_exit()?.success(),
+        "publishing remote CI leaves Tix usable"
+    );
+    Ok(())
+}
+
+#[test]
 fn an_idle_session_recovers_when_its_working_directory_is_replaced() -> gix_error::TestResult {
     let repository = fixture()?;
     let cwd = repository.path().join("ignored-cwd");

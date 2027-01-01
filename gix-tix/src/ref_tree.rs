@@ -23,7 +23,7 @@ use crate::{
     graph_tiles::{Hit, Tile},
     history::{CommitIndex, Decoration, DecorationKind, Decorations, HistoryGraph, RefSnapshot},
     index_set::IndexSet,
-    ui::{decoration_style, notice_area, render_notice},
+    ui::{decoration_style, notice_area, render_background_progress, render_notice},
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -137,6 +137,7 @@ pub(crate) enum Input {
     PullRequests {
         refresh: bool,
     },
+    ForgeSync,
     OpenCommandMenu(Vec<gix::refs::FullName>),
     PinReferences {
         id: ObjectId,
@@ -237,7 +238,7 @@ impl Tree {
         self.leave_notice(NoticeKind::Error, message);
     }
 
-    fn leave_notice(&mut self, kind: NoticeKind, message: impl Into<String>) {
+    pub(crate) fn leave_notice(&mut self, kind: NoticeKind, message: impl Into<String>) {
         self.notice = Some(Notice {
             kind,
             text: message.into(),
@@ -251,6 +252,12 @@ impl Tree {
                 self.history_commits.insert(index.as_usize());
             }
         }
+    }
+
+    pub(crate) fn contains_history_commit(&self, graph: &HistoryGraph, commit_id: ObjectId) -> bool {
+        graph
+            .index(commit_id)
+            .is_some_and(|index| self.history_commits.contains(index.as_usize()))
     }
 
     pub(crate) fn rebuild(&mut self, graph: &HistoryGraph, refs: &RefSnapshot, decorations: &Decorations) {
@@ -371,6 +378,9 @@ impl Tree {
             return Input::Handled;
         }
         if let Some(action) = self.action(key, app) {
+            if action == Action::ForgeSync && key.kind != crossterm::event::KeyEventKind::Press {
+                return Input::Handled;
+            }
             return self.handle_action(action, app);
         }
         if key.code == KeyCode::Char('p')
@@ -456,7 +466,7 @@ impl Tree {
         self.topological_choice.is_some()
     }
 
-    pub(crate) fn commands(&self) -> Vec<Command> {
+    pub(crate) fn commands(&self, app: &App) -> Vec<Command> {
         let mut commands = Vec::new();
         if self.selected_pin_target().is_some() {
             commands.push(command_menu::command(
@@ -481,6 +491,9 @@ impl Tree {
                 "delete on remote",
                 true,
             ));
+        }
+        if app.forge_sync_available {
+            commands.push(command_menu::command(CommandId::ForgeSync, 0, "Forge sync", true));
         }
         commands.extend([
             command_menu::command(CommandId::Tags, 0, "tags", !self.hide_tags),
@@ -535,7 +548,7 @@ impl Tree {
         if key.modifiers.contains(KeyModifiers::SHIFT) {
             letter = letter.to_ascii_uppercase();
         }
-        self.commands()
+        self.commands(app)
             .into_iter()
             .find(|command| command.group == group && command.key() == Some(letter))
             .map(|command| command.action)
@@ -603,6 +616,7 @@ impl Tree {
             }
             Action::TogglePullRequests => Input::PullRequests { refresh: false },
             Action::RefreshPullRequests => Input::PullRequests { refresh: true },
+            Action::ForgeSync => Input::ForgeSync,
             Action::ToggleCountAnchor => {
                 self.toggle_count_anchor();
                 Input::Handled
@@ -839,7 +853,7 @@ impl Tree {
         }
         let [mut body, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
         frame.render_widget(Clear, area);
-        let commands = self.commands();
+        let commands = self.commands(app);
         let (_, active_prefix) = self.footer(app);
         let anchor = active_prefix.map_or(0, |(_, anchor)| anchor);
         let mut popup = active_prefix.map(|(group, _)| {
@@ -877,19 +891,25 @@ impl Tree {
                 })
             })
             .or_else(|| self.notice.clone());
+        let background_progress = app.background_progress().cloned();
+        let background_text = background_progress.as_ref().map(|progress| progress.text.as_str());
         let notice_bottom = footer
             .y
             .saturating_sub(popup.as_ref().map_or(0, |popup| popup.rows.len() as u16));
         let mut notice_area = notice
             .as_ref()
-            .and_then(|notice| notice_area(notice, body, body.y, notice_bottom));
+            .map(|notice| notice.text.as_str())
+            .or(background_text)
+            .and_then(|text| notice_area(text, body, body.y, notice_bottom));
         if notice.is_some() && notice_area.is_none() {
             app.cancel_held_prefix();
             popup = None;
             notice.clone_from(&self.notice);
             notice_area = notice
                 .as_ref()
-                .and_then(|notice| crate::ui::notice_area(notice, body, body.y, body.bottom()));
+                .map(|notice| notice.text.as_str())
+                .or(background_text)
+                .and_then(|text| crate::ui::notice_area(text, body, body.y, body.bottom()));
         }
         if let Some(notice_area) = notice_area {
             body.height = notice_area.y.saturating_sub(body.y);
@@ -1010,8 +1030,12 @@ impl Tree {
             self.mouse_overlay =
                 crate::ui::render_prefix_popup(frame, area, footer, anchor, popup, app.held_prefix_selection());
         }
-        if let (Some(area), Some(notice)) = (notice_area, notice.as_ref()) {
-            render_notice(frame, area, notice);
+        if let Some(area) = notice_area {
+            if let Some(notice) = &notice {
+                render_notice(frame, area, notice);
+            } else if let Some(progress) = &background_progress {
+                render_background_progress(frame, area, progress);
+            }
         }
     }
 
@@ -2582,6 +2606,7 @@ mod tests {
         let mut tree = Tree::default();
         let mut app = App::new(10);
         app.graphics_enabled = true;
+        assert!(app.set_forge_syncing(true));
         tree.rebuild(&graph, &refs, &decorations);
         let bounds = Rect::new(4, 2, 32, 8);
         let mut terminal = Terminal::new(TestBackend::new(40, 12))?;
@@ -2595,6 +2620,13 @@ mod tests {
             tree.draw(frame, bounds, Some(&graph), &mut app);
         })?;
 
+        let progress: String = (bounds.left()..bounds.right())
+            .map(|x| terminal.backend().buffer()[(x, bounds.bottom() - 2)].symbol())
+            .collect();
+        assert!(
+            progress.contains("syncing Forge CI…"),
+            "the ref-tree shows Forge progress"
+        );
         for y in 0..12 {
             for x in 0..40 {
                 if x < bounds.x || x >= bounds.right() || y < bounds.y || y >= bounds.bottom() {
@@ -3760,7 +3792,7 @@ exit 1
                 Outcome::Submit(command)
             );
         }
-        let commands = tree.commands();
+        let commands = tree.commands(&app);
         let mut menu = Menu::default();
         menu.open(&crate::command_picker_items(&commands));
         crate::command_menu_input(&Event::Paste("v tags".into()), &mut menu, &commands);
@@ -4843,7 +4875,7 @@ exit 1
         tree.rebuild(&graph, &refs, &decorations);
         tree.toggle();
         let prefix = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE);
-        let commands = tree.commands();
+        let commands = tree.commands(&app);
         for (suffix, position, command_id, shortcut) in [
             ('z', ViewportPosition::Center, CommandId::ViewportCenter, "zz"),
             ('t', ViewportPosition::Top, CommandId::ViewportTop, "zt"),
@@ -5033,7 +5065,7 @@ exit 1
         );
         tree.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), &mut app);
         assert!(
-            tree.commands()
+            tree.commands(&app)
                 .iter()
                 .all(|command| command.group != CommandGroup::Actions),
             "synthetic nodes offer no pin or deletion commands"

@@ -48,6 +48,7 @@ libc = { version = "0.2.183", optional = true }
 tempfile = { version = "3.26.0", optional = true }
 
 [target.'cfg(windows)'.dependencies]
+gix-sec = { version = "^0.17.0", path = "../gix-sec" }
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_IO", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_SystemServices", "Win32_Security", "Win32_Security_Authorization"] }
 
 [dev-dependencies]

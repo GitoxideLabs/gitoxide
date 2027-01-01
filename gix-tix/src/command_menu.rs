@@ -12,6 +12,7 @@ pub(crate) enum CommandId {
     Mailmap,
     Trailers,
     Refs,
+    ForgeCi,
     Hidden,
     Select,
     Reword,
@@ -45,9 +46,11 @@ pub(crate) enum CommandId {
     #[cfg(feature = "blocking-network-client")]
     Fetch,
     Push,
+    ForgeSync,
     StartReview,
     FinishReview,
     Squash,
+    Fixorb,
     SelectTree,
     SelectSubtree,
     Attach,
@@ -90,6 +93,7 @@ const BINDINGS: &[(CommandId, CommandGroup, &str, Action)] = {
         (Id::Mailmap, View, "vm", Action::ToggleMailmap),
         (Id::Trailers, View, "vt", Action::ToggleTrailers),
         (Id::Refs, View, "vr", Action::CycleRefs),
+        (Id::ForgeCi, View, "vf", Action::ToggleForgeCi),
         (Id::Hidden, View, "vh", Action::ToggleHidden),
         (Id::Select, View, "vc", Action::SelectEntry),
         (Id::Reword, Actions, "ao", Action::Reword),
@@ -113,9 +117,11 @@ const BINDINGS: &[(CommandId, CommandGroup, &str, Action)] = {
         #[cfg(feature = "blocking-network-client")]
         (Id::Fetch, Actions, "aF", Action::Fetch),
         (Id::Push, Actions, "aP", Action::Push),
+        (Id::ForgeSync, Actions, "ag", Action::ForgeSync),
         (Id::StartReview, Actions, "ar", Action::Review),
         (Id::FinishReview, Actions, "ar", Action::Review),
         (Id::Squash, Actions, "as", Action::Squash),
+        (Id::Fixorb, Actions, "af", Action::Fixorb),
         (Id::SelectTree, Actions, "", Action::SelectTree),
         (Id::SelectSubtree, Actions, "", Action::SelectSubtree),
         (Id::Attach, Actions, "ah", Action::Attach),
@@ -243,13 +249,14 @@ impl Command {
 
     pub(crate) fn help(&self, app: &App) -> &'static str {
         match self.id {
-            CommandId::Date => "Cycle author dates, committer dates, and no dates.",
+            CommandId::Date => "Cycle author/committer dates with optional offsets, or hide dates.",
             CommandId::Ids => "Cycle commit IDs, change IDs, and automatic IDs.",
             CommandId::Emails => "Show or hide full actor names and email addresses.",
             CommandId::Names => "Cycle all attribution, author only, and no names.",
             CommandId::Mailmap => "Toggle mailmap resolution of names and email addresses.",
             CommandId::Trailers => "Show or hide attribution trailers.",
             CommandId::Refs => "Cycle all, normal, and no reference labels.",
+            CommandId::ForgeCi => "Show or hide Forge CI status in history and in the terminal badge.",
             CommandId::Hidden => "Show or hide ancestry excluded by the history filter.",
             CommandId::Select => "Select a displayed entry number in the current tree.",
             CommandId::Reword => "Edit the selected commit's message and metadata.",
@@ -293,8 +300,10 @@ impl Command {
             #[cfg(feature = "blocking-network-client")]
             CommandId::Fetch => "Fetch the configured remote in the background.",
             CommandId::Push => "Push the active branch in the background.",
+            CommandId::ForgeSync => "Refresh GitHub Actions results for this worktree in the background.",
             CommandId::StartReview => "Choose a base and review the selected history as worktree changes.",
             CommandId::FinishReview => "Finish the review and return to its recorded checkout.",
+            CommandId::Fixorb => "Move matching hunks into fixups above their nearest ancestors. Keep any remainder.",
             CommandId::Squash => "Fold the selected commit into an eligible ancestor.",
             CommandId::SelectTree => "Start or adjust a tree selection for copying or moving commits.",
             CommandId::SelectSubtree => "Select the eligible subtree for copying or moving commits.",
@@ -327,6 +336,7 @@ impl Command {
 
     pub(crate) fn search_prefix(&self) -> &'static str {
         match self.group {
+            CommandGroup::Actions if self.id == CommandId::ForgeSync => "Actions",
             CommandGroup::Actions if self.id == CommandId::Discard => "Actions worktree",
             CommandGroup::Actions
                 if matches!(
@@ -367,8 +377,8 @@ pub(crate) fn commands(app: &App, decorations: &Decorations, has_verifiable_sign
     let mut push = |id, row, label, active| out.push(command(id, row, label, active));
 
     let (date_label, date_active) = match app.date_mode {
-        DateMode::Author => ("author date", true),
-        DateMode::Committer => ("committer date", true),
+        DateMode::AuthorWithOffset | DateMode::Author => ("author date", true),
+        DateMode::CommitterWithOffset | DateMode::Committer => ("committer date", true),
         DateMode::None => ("date", false),
     };
     push(CommandId::Date, 0, date_label, date_active);
@@ -394,6 +404,9 @@ pub(crate) fn commands(app: &App, decorations: &Decorations, has_verifiable_sign
         RefMode::None => "no refs",
     };
     push(CommandId::Refs, 0, refs_label, app.ref_mode != RefMode::None);
+    if app.forge_sync_available || app.forge_ci.has_records() {
+        push(CommandId::ForgeCi, 0, "forge CI", app.show_forge_ci);
+    }
     if app.has_hidden_filter {
         push(
             CommandId::Hidden,
@@ -411,7 +424,7 @@ pub(crate) fn commands(app: &App, decorations: &Decorations, has_verifiable_sign
     }
 
     let selected_is_segment = app.selected_is_segment();
-    if app.actions_visible() {
+    if app.commit_actions_visible() {
         if app.can_discard() {
             push(CommandId::Discard, 0, "discard", true);
         }
@@ -520,6 +533,9 @@ pub(crate) fn commands(app: &App, decorations: &Decorations, has_verifiable_sign
         if app.changes_focus.is_none() && app.can_squash() {
             push(CommandId::Squash, 1, "squash", true);
         }
+        if app.fixorb_source().is_some() {
+            push(CommandId::Fixorb, 1, "fixorb", true);
+        }
         if app.can_select_tree() {
             push(CommandId::SelectTree, 1, "select tree", true);
         }
@@ -529,6 +545,9 @@ pub(crate) fn commands(app: &App, decorations: &Decorations, has_verifiable_sign
         if app.changes_focus.is_none() && app.can_attach() {
             push(CommandId::Attach, 1, "attach", true);
         }
+    }
+    if app.forge_sync_available {
+        push(CommandId::ForgeSync, 1, "Forge sync", true);
     }
 
     if !selected_is_segment && let Some(row) = app.selected.and_then(|index| app.rows.get(index)) {
@@ -811,7 +830,11 @@ mod tests {
                 .expect("an eligible root offers both selection commands");
             assert_eq!(command.key(), None, "selection commands have no prefix shortcut");
         }
-        for old_key in ['y', 'm', 't', 'f'] {
+        assert!(!has(&catalog, CommandId::Fixorb), "the root cannot receive fixups");
+        app.select_commit(id(3));
+        assert!(has(&commands(&app, &decorations, false), CommandId::Fixorb));
+        app.select_commit(id(2));
+        for old_key in ['y', 'm', 't'] {
             assert_eq!(
                 shortcut_action(CommandGroup::Actions, old_key),
                 None,
@@ -1069,6 +1092,7 @@ mod tests {
             CommandId::Spill,
             CommandId::Split,
             CommandId::Squash,
+            CommandId::Fixorb,
         ] {
             assert!(
                 !has(&catalog, unavailable),

@@ -69,7 +69,7 @@ fn note_style() -> Style {
         .remove_modifier(Modifier::REVERSED)
 }
 
-pub(crate) fn notice_area(notice: &Notice, horizontal: Rect, top: u16, bottom: u16) -> Option<Rect> {
+pub(crate) fn notice_area(text: &str, horizontal: Rect, top: u16, bottom: u16) -> Option<Rect> {
     if horizontal.width == 0 || top >= bottom {
         return None;
     }
@@ -78,7 +78,7 @@ pub(crate) fn notice_area(notice: &Notice, horizontal: Rect, top: u16, bottom: u
         vertical: 0,
     });
     let height = u16::try_from(
-        Paragraph::new(notice.text.as_str())
+        Paragraph::new(text)
             .wrap(Wrap { trim: false })
             .line_count(horizontal.width),
     )
@@ -616,10 +616,7 @@ fn draw_history(
     mouse_regions.clear();
     app.mouse_graph = None;
     let background_progress = app.background_progress().cloned();
-    let background_notice = background_progress.as_ref().map(|progress| Notice {
-        kind: NoticeKind::Success,
-        text: progress.text.clone(),
-    });
+    let background_text = background_progress.as_ref().map(|progress| progress.text.as_str());
     let [mut body, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
     let full_body = body;
     let selected_segment = app.selected_is_segment();
@@ -784,8 +781,9 @@ fn draw_history(
     );
     let mut notice_area = notice
         .as_ref()
-        .or(background_notice.as_ref())
-        .and_then(|notice| notice_area(notice, notice_horizontal, body.y, notice_bottom));
+        .map(|notice| notice.text.as_str())
+        .or(background_text)
+        .and_then(|text| notice_area(text, notice_horizontal, body.y, notice_bottom));
     let popup_rows = prefix_popup.as_ref().map_or(0, |(_, popup)| popup.rows.len());
     let mut prefix_popup_allowed = prefix_popup
         .as_ref()
@@ -804,8 +802,9 @@ fn draw_history(
         notice = app.notice();
         notice_area = notice
             .as_ref()
-            .or(background_notice.as_ref())
-            .and_then(|notice| self::notice_area(notice, notice_horizontal, body.y, notice_bottom));
+            .map(|notice| notice.text.as_str())
+            .or(background_text)
+            .and_then(|text| self::notice_area(text, notice_horizontal, body.y, notice_bottom));
     }
     if let Some(notice_area) = notice_area {
         body.height = notice_area.y.saturating_sub(body.y);
@@ -869,7 +868,8 @@ fn draw_history(
         })
         .collect();
     let lanes = app.render_lanes(start..render_end);
-    let enrichment_gutter = Line::raw("🚧📝✔️✨").width() as u16;
+    let show_forge = app.show_forge_ci && app.forge_ci.has_records();
+    let enrichment_gutter = Line::raw("🚧📝✔️✨").width() as u16 + if show_forge { 2 } else { 0 };
     let has_duplicate_change_id = app.has_duplicate_change_ids();
     let change_id_gutter = if has_duplicate_change_id {
         Line::raw("👯‍♂️").width() as u16
@@ -956,6 +956,7 @@ fn draw_history(
                         id_mode,
                         change_id: app.change_id(row.id),
                         configured_author: app.configured_author(),
+                        author_aliases: &app.author_aliases,
                         show_author_name,
                         show_emails: app.show_emails && !compact_history,
                         show_trailers,
@@ -1331,6 +1332,15 @@ fn draw_history(
                     " ".repeat(2usize.saturating_sub(Line::raw(checks_marker).width()))
                 )),
                 Span::raw(if app.refackiewed(row.id) { "✨" } else { "  " }),
+                Span::raw(if show_forge {
+                    let forge_marker = app.tree_ci(row.id).map_or("", crate::forge::Ci::marker);
+                    format!(
+                        "{forge_marker}{}",
+                        " ".repeat(2usize.saturating_sub(Line::raw(forge_marker).width()))
+                    )
+                } else {
+                    String::new()
+                }),
             ])),
             Rect::new(body.x, y, enrichment_gutter, 1),
         );
@@ -1708,6 +1718,14 @@ fn draw_history(
         State::Cancelled => " · cancelled",
     };
     let mut footer_spans = vec![Span::raw(status)];
+    if show_forge && let Some(ci) = app.selected_history_commit().and_then(|id| app.tree_ci(id)) {
+        let scope = if ci.pull_request { "PR CI" } else { "CI" };
+        let stale = if app.forge_ci.stale { " (stale)" } else { "" };
+        footer_spans.push(Span::raw(format!(" · {scope} {}{stale}", ci.label())));
+        if let Some(upstream) = &ci.upstream {
+            footer_spans.push(Span::raw(format!(" from {upstream}")));
+        }
+    }
     let mut actions_prefix_spans = Vec::new();
     if app.actions_visible() {
         actions_prefix_spans.push(Span::raw(" · "));
@@ -1823,7 +1841,7 @@ fn scrolled_row_area(area: Rect, columns: std::ops::Range<usize>, offset: usize)
     Rect::new(area.x + start, area.y, end.saturating_sub(start), area.height)
 }
 
-fn render_background_progress(frame: &mut Frame<'_>, area: Rect, progress: &crate::app::BackgroundProgress) {
+pub(crate) fn render_background_progress(frame: &mut Frame<'_>, area: Rect, progress: &crate::app::BackgroundProgress) {
     frame.render_widget(
         Paragraph::new(progress.text.as_str())
             .wrap(Wrap { trim: false })
@@ -1882,7 +1900,7 @@ fn time_travel_shortcuts(
     decorations: &Decorations,
     worktree_changes: Option<&Changes>,
 ) -> Vec<Span<'static>> {
-    if !app.actions_visible()
+    if !app.commit_actions_visible()
         || !app.time_travel_shortcut_visible()
         || !decorations
             .values()
@@ -2235,20 +2253,20 @@ fn path_change_color(change: &crate::app::PathChange) -> Color {
     }
 }
 
-pub(crate) fn commit_diff_title(
-    row: &CommitRow,
-    title: &BStr,
-    mailmap: &gix::mailmap::Snapshot,
-    use_mailmap: bool,
-    show_emails: bool,
-) -> BString {
-    let author = author_label(row.author, mailmap, use_mailmap, show_emails && !row.author.is_bot());
-    let author = if row.author.is_bot() {
-        format!("[{author}]")
-    } else {
-        author
-    };
-    let mut out: BString = format!("{} {author} ", row.id.to_hex_with_len(7)).into();
+pub(crate) fn commit_diff_title(app: &App, row: &CommitRow, title: &BStr, mailmap: &gix::mailmap::Snapshot) -> BString {
+    let author = author_label(
+        row.author,
+        mailmap,
+        app.use_mailmap,
+        app.show_emails,
+        row.author.is_bot(),
+        &app.author_aliases,
+    );
+    let mut out: BString = format!("{} ", row.id.to_hex_with_len(7)).into();
+    if let Some(author) = author {
+        out.extend_from_slice(author.as_bytes());
+        out.push(b' ');
+    }
     out.extend_from_slice(title);
     out
 }
@@ -3172,6 +3190,7 @@ struct MetadataOptions<'a> {
     id_mode: IdMode,
     change_id: gix::hash::ChangeId,
     configured_author: Option<&'a gix::actor::Identity>,
+    author_aliases: &'a [(BString, String)],
     show_author_name: bool,
     show_emails: bool,
     show_trailers: bool,
@@ -3240,6 +3259,7 @@ fn metadata_columns<'a>(
         id_mode,
         change_id,
         configured_author,
+        author_aliases,
         show_author_name,
         show_emails,
         show_trailers,
@@ -3360,33 +3380,42 @@ fn metadata_columns<'a>(
     }
     let mut date_spans = Vec::new();
     let date = match date_mode {
-        DateMode::Author => Some(row.author_time),
-        DateMode::Committer => Some(row.committer_time),
+        DateMode::AuthorWithOffset => Some((row.author_time, true)),
+        DateMode::Author => Some((row.author_time, false)),
+        DateMode::CommitterWithOffset => Some((row.committer_time, true)),
+        DateMode::Committer => Some((row.committer_time, false)),
         DateMode::None => None,
     };
-    if let Some(date) = date {
+    if let Some((date, show_offset)) = date {
         date_spans.push(Span::styled(
             date.format_or_unix(gix::date::time::format::SHORT),
             color(Color::Blue),
         ));
+        if show_offset {
+            date_spans.push(Span::raw(" "));
+            date_spans.push(Span::styled(date_offset_label(date.offset), color(Color::LightBlue)));
+        }
         date_spans.push(Span::raw(" "));
     }
     let mut author_spans = Vec::new();
     let mut attribution_spans = Vec::new();
     if show_author_name {
-        let author = author_label(row.author, mailmap, use_mailmap, show_emails && !row.author.is_bot());
+        let copying_author = copy_feedback == Some(CopyKind::Author);
+        let author = author_label(
+            row.author,
+            mailmap,
+            use_mailmap,
+            show_emails,
+            row.author.is_bot(),
+            if copying_author { &[] } else { author_aliases },
+        );
         let mut author_style = actor_style(row.author, configured_author, mailmap);
-        if copy_feedback == Some(CopyKind::Author) {
+        if copying_author {
             author_style = author_style.fg(Color::Reset);
         }
-        author_spans.push(Span::styled(
-            if row.author.is_bot() {
-                format!("[{author}] ")
-            } else {
-                format!("{author} ")
-            },
-            author_style,
-        ));
+        if let Some(author) = author {
+            author_spans.push(Span::styled(format!("{author} "), author_style));
+        }
         if show_trailers {
             type Group = (&'static str, Vec<&'static str>, Vec<(String, Style)>);
             let mut groups: Vec<Group> = Vec::new();
@@ -3401,16 +3430,20 @@ fn metadata_columns<'a>(
                 let actors: Vec<_> = attributions
                     .iter()
                     .filter(|actor| actor.kind == kind)
-                    .map(|actor| {
+                    .filter_map(|actor| {
                         let name = if actor.author == row.author {
                             "*".to_owned()
                         } else {
-                            let name =
-                                author_label(actor.author, mailmap, use_mailmap, show_emails && !actor.is_agent());
-                            if actor.is_agent() { format!("[{name}]") } else { name }
+                            author_label(
+                                actor.author,
+                                mailmap,
+                                use_mailmap,
+                                show_emails,
+                                actor.is_agent(),
+                                author_aliases,
+                            )?
                         };
-                        let style = actor_style(actor.author, configured_author, mailmap);
-                        (name, style)
+                        Some((name, actor_style(actor.author, configured_author, mailmap)))
                     })
                     .collect();
                 if actors.is_empty() {
@@ -3517,6 +3550,7 @@ pub(crate) fn plain_history_metadata(
             id_mode: app.effective_id_mode(),
             change_id: app.change_id(row.id),
             configured_author: app.configured_author(),
+            author_aliases: &app.author_aliases,
             show_author_name: app.name_mode != NameMode::None,
             show_emails: app.show_emails,
             show_trailers: app.name_mode == NameMode::All && app.show_trailers,
@@ -3555,6 +3589,7 @@ pub(crate) fn todo_metadata(app: &App, row: &CommitRow, mailmap: &gix::mailmap::
             id_mode: IdMode::Off,
             change_id: row.id.into(),
             configured_author: app.configured_author(),
+            author_aliases: &app.author_aliases,
             show_author_name: app.name_mode != crate::app::NameMode::None,
             show_emails: app.show_emails,
             show_trailers: app.name_mode == crate::app::NameMode::All && app.show_trailers,
@@ -3591,12 +3626,40 @@ pub(crate) fn todo_metadata(app: &App, row: &CommitRow, mailmap: &gix::mailmap::
         .into_owned()
 }
 
+fn date_offset_label(offset: gix::date::OffsetInSeconds) -> String {
+    if offset % 900 == 0 {
+        return format!("{:+}", f64::from(offset) / 3600.0);
+    }
+    let sign = if offset < 0 { '-' } else { '+' };
+    let seconds = offset.unsigned_abs();
+    let hours = seconds / 3600;
+    let minutes = seconds / 60 % 60;
+    let seconds = seconds % 60;
+    if seconds == 0 {
+        format!("{sign}{hours}:{minutes:02}")
+    } else {
+        format!("{sign}{hours}:{minutes:02}:{seconds:02}")
+    }
+}
+
 fn author_label(
     author: &crate::app::Author,
     mailmap: &gix::mailmap::Snapshot,
     use_mailmap: bool,
     show_email: bool,
-) -> String {
+    is_agent: bool,
+    aliases: &[(BString, String)],
+) -> Option<String> {
+    let key = if author.email.is_empty() {
+        author.name
+    } else {
+        author.email
+    };
+    if (!show_email || is_agent)
+        && let Some((_, label)) = aliases.iter().rev().find(|(alias, _)| key.eq_ignore_ascii_case(alias))
+    {
+        return (!label.is_empty()).then(|| label.clone());
+    }
     let identity = gix::actor::IdentityRef {
         name: author.name,
         email: author.email,
@@ -3606,11 +3669,13 @@ fn author_label(
     } else {
         identity
     };
-    if show_email {
+    Some(if is_agent {
+        format!("[{}]", identity.name.to_str_lossy())
+    } else if show_email {
         format!("{} <{}>", identity.name.to_str_lossy(), identity.email.to_str_lossy())
     } else {
         identity.name.to_str_lossy().into_owned()
-    }
+    })
 }
 
 fn mapped_identity<'a>(
@@ -5337,10 +5402,11 @@ mod tests {
             id,
             crate::enrich::TreeEnrichment {
                 checks_pass: Some(BString::default()),
+                ..Default::default()
             },
         );
         app.set_patch_enrichment(id, crate::app::PatchEnrichmentState::Fresh { refackiewed: true });
-        let mut terminal = Terminal::new(TestBackend::new(80, 2))?;
+        let mut terminal = Terminal::new(TestBackend::new(100, 2))?;
         terminal.draw(|frame| draw(frame, &mut app, &Decorations::new()))?;
 
         let row = terminal.backend().buffer();
@@ -5462,6 +5528,7 @@ Native tests: 2s"
                         )
                         .into(),
                     ),
+                    ..Default::default()
                 },
             );
             terminal.draw(|frame| draw(frame, &mut app, &head))?;
@@ -5505,6 +5572,78 @@ Native tests: 2s"
             !rendered_line(&terminal, 0).contains("fast checks"),
             "unselected rows keep the checks emoji without their message title"
         );
+        app.selected = Some(0);
+        use crate::forge::{Ci, Status};
+        app.forge_ci.notes_tree_id = Some(id);
+        for (status, marker) in [(Status::Running, "⏳"), (Status::Passed, "🟢"), (Status::Failed, "🔴")] {
+            app.set_tree_enrichment(
+                id,
+                crate::enrich::TreeEnrichment {
+                    checks_pass: Some("© fast checks".into()),
+                    forge_ci: Some(Ci {
+                        status,
+                        pull_request: true,
+                        upstream: Some("project/repo".into()),
+                    }),
+                },
+            );
+            terminal.draw(|frame| draw(frame, &mut app, &head))?;
+            let row = terminal.backend().buffer();
+            assert_eq!(
+                row[(4, 0)].symbol(),
+                "©",
+                "forge CI keeps the local checks emoji visible"
+            );
+            assert_eq!(
+                row[(8, 0)].symbol(),
+                marker,
+                "the current forge CI state uses its own gutter slot"
+            );
+            assert_eq!(row[(10, 0)].symbol(), ">", "CI updates preserve the selection offset");
+        }
+        assert!(
+            rendered_line(&terminal, 1).contains("PR CI failed from project/repo"),
+            "the CI footer identifies the upstream repository"
+        );
+        app.forge_ci.conflict = Some((
+            id.to_string(),
+            Ci {
+                status: Status::Conflict,
+                pull_request: true,
+                upstream: None,
+            },
+        ));
+        terminal.draw(|frame| draw(frame, &mut app, &head))?;
+        assert!(
+            rendered_line(&terminal, 0).contains('⛔'),
+            "a conflict takes precedence over an older tree result"
+        );
+        assert!(rendered_line(&terminal, 1).contains("PR CI blocked by merge conflicts"));
+        app.forge_ci.conflict = None;
+        for (visible, selection_column) in [(false, 8), (true, 10)] {
+            app.update(Action::ToggleForgeCi);
+            terminal.draw(|frame| draw(frame, &mut app, &head))?;
+            let command = command_menu::commands(&app, &head, false)
+                .into_iter()
+                .find(|command| command.id == CommandId::ForgeCi)
+                .expect("cached CI makes the View toggle available");
+            assert_eq!(command.active, visible, "View reflects the current CI visibility");
+            assert_eq!(
+                rendered_line(&terminal, 0).contains('🔴'),
+                visible,
+                "the CI marker follows View"
+            );
+            assert_eq!(
+                rendered_line(&terminal, 1).contains("PR CI failed"),
+                visible,
+                "the CI footer follows View"
+            );
+            assert_eq!(
+                terminal.backend().buffer()[(selection_column, 0)].symbol(),
+                ">",
+                "hidden CI frees the gutter column"
+            );
+        }
         Ok(())
     }
 
@@ -5546,6 +5685,7 @@ Native tests: 2s"
             ids[2],
             crate::enrich::TreeEnrichment {
                 checks_pass: Some(BString::default()),
+                ..Default::default()
             },
         );
         app.set_patch_enrichment(ids[3], crate::app::PatchEnrichmentState::Fresh { refackiewed: true });
@@ -5667,6 +5807,7 @@ Native tests: 2s"
         app.set_active_branch(Some("topic".into()));
         app.start_background_task("fetching origin…");
         assert!(app.update_background_progress("fetching origin: indexing 40/100".into(), 40, 100));
+        assert!(app.set_forge_syncing(true));
         app.leave_attention("working tree notice");
         let mut terminal = Terminal::new(TestBackend::new(100, 5))?;
         let shows = |terminal: &Terminal<TestBackend>, text: &str| {
@@ -5763,7 +5904,13 @@ Native tests: 2s"
         app.finish_background_task();
         terminal.draw(|frame| draw(frame, &mut app, &Decorations::new()))?;
         assert!(
-            !shows(&terminal, "fetching origin"),
+            rendered_line(&terminal, 3).contains("syncing Forge CI…"),
+            "Forge progress uses the same message area when the other task finishes"
+        );
+        assert!(app.set_forge_syncing(false));
+        terminal.draw(|frame| draw(frame, &mut app, &Decorations::new()))?;
+        assert!(
+            !shows(&terminal, "syncing Forge CI…"),
             "a finished task releases the message area"
         );
         Ok(())
@@ -6249,10 +6396,12 @@ Native tests: 2s"
         };
         let mailmap =
             gix::mailmap::Snapshot::from_bytes(b"mapped author <mapped@example.com> author <author@example.com>\n");
-        let title = commit_diff_title(&row, b"subject".as_bstr(), &mailmap, true, false);
+        let mut app = App::new(1);
+        let title = commit_diff_title(&app, &row, b"subject".as_bstr(), &mailmap);
         assert_eq!(title, "0101010 mapped author subject");
+        app.show_emails = true;
         assert_eq!(
-            commit_diff_title(&row, b"subject".as_bstr(), &mailmap, true, true),
+            commit_diff_title(&app, &row, b"subject".as_bstr(), &mailmap),
             "0101010 mapped author <mapped@example.com> subject"
         );
         let changes = Changes {
@@ -6488,6 +6637,21 @@ Native tests: 2s"
         assert!(row.contains("Human <human@example.com>"));
         assert!(!row.contains("codex@openai.com"));
         assert!(!row.contains("noreply@anthropic.com"));
+
+        app.author_aliases = vec![
+            ("codex@openai.com".into(), "C".into()),
+            ("noreply@anthropic.com".into(), "Cl".into()),
+        ];
+        terminal.draw(|frame| draw(frame, &mut app, &Decorations::new()))?;
+        assert!(
+            rendered_row(&terminal).contains(" C Co, A: Cl, * Re: Human <human@example.com>"),
+            "labels replace agent names and brackets even in full-email mode"
+        );
+        assert_eq!(
+            commit_diff_title(&app, &app.rows[0], app.title(&app.rows[0]), &mailmap),
+            "0101010 C subject",
+            "commit diff headers use the same alias as history"
+        );
         Ok(())
     }
 
@@ -6585,6 +6749,73 @@ Native tests: 2s"
     }
 
     #[test]
+    fn cycles_dates_with_and_without_offsets() -> gix_error::TestResult {
+        let offsets = [
+            (0, "+0"),
+            (7200, "+2"),
+            (-28_800, "-8"),
+            (20_700, "+5.75"),
+            (1140, "+0:19"),
+            (1172, "+0:19:32"),
+        ];
+        let mut app = App::new(offsets.len());
+        app.extend_commits(
+            offsets
+                .iter()
+                .enumerate()
+                .map(|(index, &(offset, _))| Commit {
+                    id: gix::ObjectId::Sha1([index as u8 + 1; 20]),
+                    parent_ids: Default::default(),
+                    author_time: gix::date::Time::new(43_200, offset),
+                    committer_time: gix::date::Time::new(129_600, -1800),
+                    author: author(b"author", b"author@example.com"),
+                    attributions: 0..0,
+                    title: "subject".into(),
+                    metadata_loaded: true,
+                    is_empty: false,
+                    has_agent_marker: false,
+                    is_review: false,
+                    has_merge_replay: false,
+                    signature: SignatureState::Unsigned,
+                })
+                .collect::<Vec<_>>(),
+        );
+        complete(&mut app);
+        let mut terminal = Terminal::new(TestBackend::new(120, offsets.len() as u16 + 1))?;
+        terminal.draw(|frame| draw(frame, &mut app, &Decorations::new()))?;
+        for (index, (_, suffix)) in offsets.into_iter().enumerate() {
+            let y = index as u16;
+            let line = rendered_line(&terminal, y);
+            assert!(
+                line.contains(&format!("1970-01-01 {suffix} author")),
+                "offset in {line:?}"
+            );
+            let date_start = line.find("1970-01-01").expect("the date is visible");
+            let x = line[..date_start].chars().count() as u16;
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(x, y)].fg, Color::Blue, "the date keeps its color");
+            assert_eq!(buffer[(x + 11, y)].fg, Color::LightBlue, "the offset is lighter");
+        }
+
+        let mailmap = gix::mailmap::Snapshot::default();
+        for expected in [
+            "1970-01-01 author subject",
+            "1970-01-02 -0.5 author subject",
+            "1970-01-02 author subject",
+            "author subject",
+            "1970-01-01 +0 author subject",
+        ] {
+            app.update(Action::ToggleDate);
+            assert_eq!(
+                todo_metadata(&app, &app.rows[0], &mailmap),
+                expected,
+                "the date action advances to the next date and offset mode"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn renders_rows_decorations_selection_and_footer() -> Result<(), Box<dyn std::error::Error>> {
         let id = gix::ObjectId::Sha1([1; 20]);
         let mut app = App::new(2);
@@ -6627,12 +6858,12 @@ Native tests: 2s"
 
         assert_eq!(
             super::todo_metadata(&app, &app.rows[0], &mailmap),
-            "1970-01-01 mapped author subject",
+            "1970-01-01 +0 mapped author subject",
             "todo commit metadata uses the author date and excludes separately represented refs"
         );
 
         let footer_text = "#0 · view · z position · actions · enrich · copy · refs · ? · quit";
-        let selected_line = "        > @ 0101010 1970-01-01 mapped author subject";
+        let selected_line = "        > @ 0101010 1970-01-01 +0 mapped author subject";
         let mut expected = Buffer::with_lines([format!("{selected_line:<180}"), format!("{footer_text:<180}")]);
         for x in 0..selected_line.chars().count() as u16 {
             expected[(x, 0)].set_style(Style::default().add_modifier(Modifier::REVERSED));
@@ -6650,7 +6881,10 @@ Native tests: 2s"
         for x in 20..30 {
             expected[(x, 0)].set_style(Style::default().fg(Color::Blue).add_modifier(Modifier::REVERSED));
         }
-        for x in 31..45 {
+        for x in 31..33 {
+            expected[(x, 0)].set_style(Style::default().fg(Color::LightBlue).add_modifier(Modifier::REVERSED));
+        }
+        for x in 34..48 {
             expected[(x, 0)].set_style(Style::default().fg(Color::Green).add_modifier(Modifier::REVERSED));
         }
         expected[(selected_line.chars().count() as u16 + 2, 0)]
@@ -6778,18 +7012,20 @@ Native tests: 2s"
         app.update(Action::ToggleMailmap);
 
         app.update(Action::ToggleDate);
+        app.update(Action::ToggleDate);
         terminal.draw(|frame| super::draw(frame, &mut app, &decorations, &mailmap, None, None))?;
         assert!(
             rendered_row(&terminal).contains("1970-01-02"),
-            "the first d switches to the committer date"
+            "the second date cycle switches to the committer date"
         );
         assert!(rendered_line(&terminal, 1).contains("committer date"));
 
         app.update(Action::ToggleDate);
+        app.update(Action::ToggleDate);
         app.update(Action::ToggleName);
         terminal.draw(|frame| super::draw(frame, &mut app, &decorations, &mailmap, None, None))?;
         let row = rendered_row(&terminal);
-        assert!(!row.contains("1970-01-0"), "the second d hides dates");
+        assert!(!row.contains("1970-01-0"), "the fourth date cycle hides dates");
         assert!(
             !row.contains("author"),
             "the first n hides the author when there are no attributions"
@@ -7705,6 +7941,7 @@ Native tests: 2s"
         app.set_active_branch(Some("topic".into()));
         #[cfg(feature = "blocking-network-client")]
         app.set_fetch_remote(Some("origin".into()));
+        app.forge_sync_available = true;
         app.actions_expanded = true;
         let mut terminal = Terminal::new(TestBackend::new(160, 5))?;
 
@@ -7721,6 +7958,10 @@ Native tests: 2s"
         #[cfg(feature = "blocking-network-client")]
         assert!(popup.contains("Fetch"));
         assert!(popup.contains("Push"));
+        assert!(
+            popup.contains("Forge sync"),
+            "the worktree can sync forge CI from Actions"
+        );
         assert!(!popup.contains("cherry-"));
         let push = popup[..popup.find("Push").expect("the push action is visible")]
             .chars()
@@ -8758,7 +8999,7 @@ Native tests: 2s"
                     parent_ids: Default::default(),
                     author_time: gix::date::Time::default(),
                     committer_time: gix::date::Time::default(),
-                    author: author(b"author", b"author@example.com"),
+                    author: author(b"dev", b"author@example.com"),
                     attributions: 0..0,
                     title: if index == 0 {
                         "feat(scope)!: subject"
@@ -8885,8 +9126,8 @@ Native tests: 2s"
         let other_line = rendered_line(&shortened, 1);
         assert!(
             line.contains("│ @─┐")
-                && line.contains("1970-01-01 author +!")
-                && other_line.contains("1970-01-01 author")
+                && line.contains("1970-01-01 +0 dev +!")
+                && other_line.contains("1970-01-01 +0 dev")
                 && other_line.contains("~!"),
             "stacking does not minimize rows when shortening is sufficient: {line:?} / {other_line:?}"
         );
@@ -11453,7 +11694,7 @@ Clippy: 1s"
         let mut narrow_detail = Terminal::new(TestBackend::new(50, 3))?;
         narrow_detail.draw(|frame| draw(frame, &mut app, &Decorations::new()))?;
         assert!(
-            rendered_line(&narrow_detail, 0).contains("1970-01-01 author subject 1"),
+            rendered_line(&narrow_detail, 0).contains("1970-01-01 +0 author subject 1"),
             "a wide hidden title does not minimize visible history: {:?}",
             rendered_line(&narrow_detail, 0)
         );
@@ -11560,10 +11801,11 @@ Clippy: 1s"
             &decorations,
             &mailmap,
             MetadataOptions {
-                date_mode: DateMode::Committer,
+                date_mode: DateMode::CommitterWithOffset,
                 id_mode: IdMode::Commit,
                 change_id: row.id.into(),
                 configured_author: None,
+                author_aliases: &[],
                 show_author_name: true,
                 show_emails: false,
                 show_trailers: true,
@@ -11690,6 +11932,7 @@ Clippy: 1s"
                 id_mode: app.effective_id_mode(),
                 change_id: app.change_id(id),
                 configured_author: None,
+                author_aliases: &[],
                 show_author_name: false,
                 show_emails: false,
                 show_trailers: false,
@@ -11831,10 +12074,10 @@ Clippy: 1s"
         );
         app.set_lane(0, "● ");
 
-        let mut padded = Terminal::new(TestBackend::new(56, 3))?;
+        let mut padded = Terminal::new(TestBackend::new(59, 3))?;
         padded.draw(|frame| draw(frame, &mut app, &decorations))?;
         assert!(
-            rendered_line(&padded, 1).contains("1970-01-01 Byron Co: GPT [A] second-title"),
+            rendered_line(&padded, 1).contains("1970-01-01 +0 Byron Co: GPT [A] second-title"),
             "alignment padding falls away before metadata is minimized: {:?}",
             rendered_line(&padded, 1)
         );

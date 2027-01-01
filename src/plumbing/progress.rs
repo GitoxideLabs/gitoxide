@@ -103,10 +103,6 @@ static GIT_CONFIG: &[Record] = &[
         usage: Planned("Needed for correct checkout behaviour, similar to what git does"),
     },
     Record {
-        config: "core.untrackedCache",
-        usage: Planned("Needed for fast worktree operation"),
-    },
-    Record {
         config: "checkout.guess",
         usage: Planned(""),
     },

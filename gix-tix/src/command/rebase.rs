@@ -831,11 +831,11 @@ mod tests {
         assert!(document.contains("<!-- tix-rebase-state-v3"), "state is embedded");
         assert!(document.contains("`@pick "), "HEAD is the generated checkout");
         assert!(
-            document.contains("2000-01-02 author middle"),
+            document.contains("2000-01-02 +0 author middle"),
             "default TUI metadata is present"
         );
         assert!(
-            document.contains("2000-01-03 author tip"),
+            document.contains("2000-01-03 +0 author tip"),
             "the subject is always present"
         );
         Ok(())

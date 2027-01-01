@@ -19,7 +19,7 @@ test = false
 default = []
 ## Use scoped threads and channels to parallelize computations, and thread-safe primitives for shared ownership and mutation.
 ## Without this feature, computation helpers run serially and shared ownership uses `Rc` and `RefCell`.
-parallel = ["dep:crossbeam-channel", "dep:parking_lot"]
+parallel = ["dep:crossbeam-channel", "dep:crossbeam-deque", "dep:parking_lot"]
 ## Provide `OnceCell` in synchronized or unsynchronized form, selected by `parallel`.
 ## The external crate is needed for `get_or_try_init()` at the minimum supported Rust version.
 once_cell = ["dep:once_cell"]
@@ -41,6 +41,7 @@ path = "tests/parallel_shared.rs"
 [dependencies]
 gix-trace = { version = "^0.3.2", path = "../gix-trace" }
 crossbeam-channel = { version = "0.5.15", optional = true }
+crossbeam-deque = { version = "0.8.6", optional = true }
 parking_lot = { version = "0.13.0", default-features = false, optional = true }
 once_cell = { version = "1.21.3", optional = true }
 document-features = { version = "0.2.0", optional = true }

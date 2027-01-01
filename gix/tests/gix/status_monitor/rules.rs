@@ -82,7 +82,7 @@ fn change_indexed_rule(root: &Path, path: &str, rules: &str) -> TestResult {
 
 fn assert_matches_fresh_status(monitor: &WorktreeStatusHandle, root: &Path) -> TestResult {
     let mut fresh = open(root)?
-        .status(gix::progress::Discard)?
+        .status(gix::progress::Discard, None)?
         .index_worktree_options_mut(|options| {
             options.sorting = Some(gix::status::plumbing::index_as_worktree_with_renames::Sorting::ByPathCaseSensitive);
         })

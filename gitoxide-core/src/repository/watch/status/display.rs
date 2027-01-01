@@ -109,30 +109,6 @@ impl<W: Write> Log<'_, W> {
         )
         .or_error()
     }
-
-    pub fn files(
-        &mut self,
-        repo: &Repository,
-        refresh: &Refresh,
-        highlights: &mut Highlights,
-        previous_errors: &mut BTreeSet<String>,
-        lines: &mut Vec<String>,
-        was_complete: bool,
-    ) {
-        let changed = highlights.refresh(refresh, repo);
-        if let Some(interactive) = &mut self.interactive {
-            interactive.redraw |= changed || !was_complete || !refresh.snapshot().is_complete();
-        } else {
-            status(
-                refresh,
-                repo.workdir(),
-                previous_errors,
-                lines,
-                changed.then_some(&*highlights),
-                self.color,
-            );
-        }
-    }
 }
 
 pub(super) fn path(path: &Path) -> String {
@@ -251,7 +227,7 @@ struct Row<'a> {
     changed: bool,
 }
 
-fn status(
+pub(super) fn status(
     refresh: &Refresh,
     root: Option<&Path>,
     previous_errors: &mut BTreeSet<String>,

@@ -21,6 +21,7 @@ pub(crate) struct Enrichment {
 pub(crate) struct TreeEnrichment {
     /// One result per tree: `None` is unmarked, an empty message is a plain check mark.
     pub checks_pass: Option<BString>,
+    pub forge_ci: Option<crate::forge::Ci>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -98,7 +99,24 @@ pub(crate) fn load_tree(notes: &mut gix::note::Platform, tree_id: ObjectId) -> R
             .or_raise(|| message("tree.checks-pass is not a boolean"))?
             .unwrap_or(false)
             .then(|| config.string("tree.checks-pass-message").unwrap_or_default()),
+        forge_ci: None,
     })
+}
+
+pub(crate) fn load_tree_for_display(
+    repo: &gix::Repository,
+    notes: &mut gix::note::Platform<'_>,
+    forge_notes: Option<&mut gix::note::plumbing::State>,
+    tree_id: ObjectId,
+) -> Result<TreeEnrichment> {
+    let mut enrichment = load_tree(notes, tree_id)?;
+    if let Some(notes) = forge_notes {
+        enrichment.forge_ci = crate::forge::load_ci(repo, notes, tree_id).unwrap_or_else(|err| {
+            tracing::warn!(%tree_id, error = %err, "ignored malformed Forge CI note");
+            None
+        });
+    }
+    Ok(enrichment)
 }
 
 pub(crate) fn load_patch(

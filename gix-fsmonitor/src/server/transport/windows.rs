@@ -109,10 +109,12 @@ pub(crate) fn probe(path: &Path) -> io::Result<()> {
     }
 }
 
-pub(crate) fn connect(path: &Path) -> io::Result<Stream> {
+pub(crate) fn connect(path: &Path, timeout: Duration) -> io::Result<Stream> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "filesystem monitor timeout is too large"))?;
     let pipe = crate::pipe::name(&crate::normalize_endpoint(path)?)?;
     let name: Vec<_> = pipe.encode_wide().chain(Some(0)).collect();
-    let deadline = Instant::now() + TIMEOUT;
     loop {
         let remaining = deadline
             .checked_duration_since(Instant::now())
@@ -226,7 +228,7 @@ mod tests {
             replacement.accept()?.is_none(),
             "cancelling pending acceptance releases the endpoint and its native state"
         );
-        let client = connect(&path)?;
+        let client = connect(&path, TIMEOUT)?;
         replacement.wait(&wake, Duration::from_secs(1))?;
         let server = replacement
             .accept()?
@@ -252,7 +254,7 @@ mod tests {
         // Server startup supplies a normalized endpoint to the listener.
         let path = directory.path().canonicalize()?.join("ipc");
         let mut listener = Listener::bind(&path)?;
-        let mut client = connect(&path)?;
+        let mut client = connect(&path, TIMEOUT)?;
         let mut server = listener.accept()?.expect("the client already opened the named pipe");
 
         for stream in [&mut client, &mut server] {
@@ -322,7 +324,7 @@ mod tests {
             listener.accept()?.is_none(),
             "disconnecting rearms the listener before another client connects"
         );
-        drop(connect(&path)?);
+        drop(connect(&path, TIMEOUT)?);
         let mut probe = listener
             .accept()?
             .expect("closed probes still count as client activity");
@@ -332,7 +334,7 @@ mod tests {
             listener.accept()?.is_none(),
             "the listener is rearmed after a status probe"
         );
-        let _client = connect(&path)?;
+        let _client = connect(&path, TIMEOUT)?;
         assert!(
             listener.accept()?.is_some(),
             "handling a probe releases the pipe for reuse"
@@ -345,7 +347,7 @@ mod tests {
         let directory = gix_testtools::tempfile::tempdir()?;
         let path = directory.path().canonicalize()?.join("ipc");
         let mut listener = Listener::bind(&path)?;
-        let client = connect(&path)?;
+        let client = connect(&path, TIMEOUT)?;
         let mut server = listener
             .accept()?
             .expect("the client connects before acceptance is armed");
@@ -365,7 +367,7 @@ mod tests {
         drop(server);
         drop(client);
         assert!(listener.accept()?.is_none(), "a cancelled exchange rearms acceptance");
-        let _client = connect(&path)?;
+        let _client = connect(&path, TIMEOUT)?;
         assert!(
             listener.accept()?.is_some(),
             "a cancelled exchange releases the pipe for reuse"
@@ -384,7 +386,7 @@ mod tests {
             "acceptance is armed before the client connects"
         );
         let client = std::thread::spawn(move || -> gix_error::TestResult<Vec<u8>> {
-            let mut client = connect(&path)?;
+            let mut client = connect(&path, TIMEOUT)?;
             std::thread::sleep(Duration::from_millis(50));
             client.write_all(b"request")?;
             let mut output = vec![0; 1024 * 1024];

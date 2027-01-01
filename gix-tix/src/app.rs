@@ -378,7 +378,9 @@ pub(crate) enum NameMode {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum DateMode {
     #[default]
+    AuthorWithOffset,
     Author,
+    CommitterWithOffset,
     Committer,
     None,
 }
@@ -472,6 +474,7 @@ pub(crate) enum Action {
     ToggleEmail,
     ToggleTrailers,
     ToggleMailmap,
+    ToggleForgeCi,
     CycleRefs,
     ToggleRefs,
     SelectEntry,
@@ -522,7 +525,9 @@ pub(crate) enum Action {
     #[cfg(feature = "blocking-network-client")]
     Fetch,
     Push,
+    ForgeSync,
     Squash,
+    Fixorb,
     SelectTree,
     SelectSubtree,
     PreviousTreeLeaf,
@@ -589,6 +594,8 @@ pub(crate) enum Effect {
     #[cfg(feature = "blocking-network-client")]
     Fetch(BString),
     Push(BString),
+    ForgeSync,
+    Fixorb(ObjectId),
     Squash {
         source: ObjectId,
         target: ObjectId,
@@ -696,6 +703,9 @@ pub(crate) struct App {
     notes: HashMap<ObjectId, Vec<BString>>,
     enrichments: HashMap<ObjectId, crate::enrich::Enrichment>,
     tree_enrichments: HashMap<ObjectId, crate::enrich::TreeEnrichment>,
+    pub(crate) forge_ci: crate::forge::Snapshot,
+    pub(crate) show_forge_ci: bool,
+    pub(crate) forge_sync_available: bool,
     patch_enrichments: HashMap<ObjectId, PatchEnrichmentState>,
     graph: Option<Graph>,
     view_tips: HashSet<ObjectId>,
@@ -706,6 +716,7 @@ pub(crate) struct App {
     time_travel_animation: Option<(ObjectId, usize)>,
     attributions: Vec<Attribution>,
     configured_author: Option<gix::actor::Identity>,
+    pub(crate) author_aliases: Vec<(BString, String)>,
     #[cfg(test)]
     test_lanes: Vec<String>,
     pub selected: Option<usize>,
@@ -788,6 +799,7 @@ pub(crate) struct App {
     #[cfg(feature = "blocking-network-client")]
     fetch_remote: Option<BString>,
     background_progress: Option<BackgroundProgress>,
+    forge_sync_progress: Option<BackgroundProgress>,
     worktree_head_has_descendants: bool,
     worktree_head_unborn: bool,
     pending_rebase_conflict: Option<ObjectId>,
@@ -838,6 +850,9 @@ impl App {
             notes: HashMap::new(),
             enrichments: HashMap::new(),
             tree_enrichments: HashMap::new(),
+            forge_ci: crate::forge::Snapshot::default(),
+            show_forge_ci: true,
+            forge_sync_available: false,
             patch_enrichments: HashMap::new(),
             graph: None,
             view_tips: HashSet::new(),
@@ -848,6 +863,7 @@ impl App {
             time_travel_animation: None,
             attributions: Vec::new(),
             configured_author: None,
+            author_aliases: Vec::new(),
             #[cfg(test)]
             test_lanes: Vec::new(),
             selected: None,
@@ -938,6 +954,7 @@ impl App {
             #[cfg(feature = "blocking-network-client")]
             fetch_remote: None,
             background_progress: None,
+            forge_sync_progress: None,
             worktree_head_has_descendants: false,
             worktree_head_unborn: false,
             pending_rebase_conflict: None,
@@ -1060,8 +1077,12 @@ impl App {
         self.information_expanded = false;
     }
 
-    fn leave_notice(&mut self, kind: NoticeKind, message: impl Into<String>) {
+    pub(crate) fn leave_notice(&mut self, kind: NoticeKind, message: impl Into<String>) {
         self.undo_redo_confirmation = None;
+        self.leave_background_notice(kind, message);
+    }
+
+    pub(crate) fn leave_background_notice(&mut self, kind: NoticeKind, message: impl Into<String>) {
         self.notice = Some(Notice {
             kind,
             text: message.into(),
@@ -1189,6 +1210,25 @@ impl App {
         self.active_branch = branch;
     }
 
+    pub(crate) fn configure_author_display(&mut self, repository: Option<&gix::Repository>) {
+        self.configured_author = repository.and_then(crate::configured_author_identity);
+        self.author_aliases = repository
+            .and_then(|repo| repo.config_snapshot().plumbing().strings("tix.authorAlias"))
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|entry| {
+                let (key, label) = entry.split_once_str(b"=")?;
+                let key = key.trim();
+                let label = label.to_str().ok()?;
+                if key.is_empty() || label.chars().any(char::is_control) {
+                    return None;
+                }
+                Some((key.into(), label.to_owned()))
+            })
+            .collect();
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_configured_author(&mut self, author: Option<gix::actor::Identity>) {
         self.configured_author = author;
     }
@@ -1252,8 +1292,20 @@ impl App {
         self.background_progress = None;
     }
 
+    pub(crate) fn set_forge_syncing(&mut self, syncing: bool) -> bool {
+        if self.forge_sync_progress.is_some() == syncing {
+            return false;
+        }
+        self.forge_sync_progress = syncing.then(|| BackgroundProgress {
+            text: "syncing Forge CI…".into(),
+            completed: 0,
+            total: 0,
+        });
+        true
+    }
+
     pub(crate) fn background_progress(&self) -> Option<&BackgroundProgress> {
-        self.background_progress.as_ref()
+        self.background_progress.as_ref().or(self.forge_sync_progress.as_ref())
     }
 
     pub(crate) fn set_worktree_head_unborn(&mut self, unborn: bool) {
@@ -1660,6 +1712,16 @@ impl App {
 
     pub(crate) fn set_tree_enrichment(&mut self, id: ObjectId, enrichment: crate::enrich::TreeEnrichment) {
         self.tree_enrichments.insert(id, enrichment);
+    }
+
+    pub(crate) fn tree_ci(&self, id: ObjectId) -> Option<&crate::forge::Ci> {
+        self.forge_ci
+            .conflict(id)
+            .or_else(|| self.tree_enrichments.get(&id)?.forge_ci.as_ref())
+    }
+
+    pub(crate) fn clear_tree_enrichments(&mut self) {
+        self.tree_enrichments.clear();
     }
 
     pub(crate) fn checks_pass(&self, id: ObjectId) -> bool {
@@ -2323,6 +2385,7 @@ impl App {
                 | Action::ToggleName
                 | Action::ToggleTrailers
                 | Action::ToggleMailmap
+                | Action::ToggleForgeCi
                 | Action::CycleRefs
                 | Action::ToggleHidden
         ) {
@@ -2348,7 +2411,9 @@ impl App {
                 | Action::Rebase
                 | Action::RebaseUpdate
                 | Action::Push
+                | Action::ForgeSync
                 | Action::Squash
+                | Action::Fixorb
                 | Action::SelectTree
                 | Action::SelectSubtree
                 | Action::Stash
@@ -2541,9 +2606,11 @@ impl App {
             }
             Action::ToggleDate => {
                 self.date_mode = match self.date_mode {
-                    DateMode::Author => DateMode::Committer,
+                    DateMode::AuthorWithOffset => DateMode::Author,
+                    DateMode::Author => DateMode::CommitterWithOffset,
+                    DateMode::CommitterWithOffset => DateMode::Committer,
                     DateMode::Committer => DateMode::None,
-                    DateMode::None => DateMode::Author,
+                    DateMode::None => DateMode::AuthorWithOffset,
                 };
             }
             Action::CycleIds => {
@@ -2569,6 +2636,7 @@ impl App {
             }
             Action::ToggleTrailers => self.show_trailers = !self.show_trailers,
             Action::ToggleMailmap => self.use_mailmap = !self.use_mailmap,
+            Action::ToggleForgeCi => self.show_forge_ci = !self.show_forge_ci,
             Action::ToggleHistoryDisplay => self.history_display_expanded = !self.history_display_expanded,
             Action::ToggleViewport => self.viewport_expanded = !self.viewport_expanded,
             Action::ToggleActions if self.actions_visible() => {
@@ -2887,6 +2955,8 @@ impl App {
                     self.active_branch.clone().expect("push availability requires a branch"),
                 )];
             }
+            Action::ForgeSync if self.forge_sync_available => return vec![Effect::ForgeSync],
+            Action::Fixorb => return self.fixorb_source().map(Effect::Fixorb).into_iter().collect(),
             Action::Squash if self.can_squash() => {
                 let source = self.rows[self.selected.expect("squash requires a selection")].id;
                 self.squash_source = Some(source);
@@ -3970,6 +4040,24 @@ impl App {
                 .is_some_and(|row| self.hidden_branch_updates.contains_key(&row.id))
     }
 
+    pub(crate) fn fixorb_source(&self) -> Option<ObjectId> {
+        let source = self.cached_row(&self.selected_history_commit()?)?;
+        let [parent] = source.parent_ids.as_slice() else {
+            return None;
+        };
+        let parent = self.cached_row(parent)?;
+        (!self.has_conflict_marker()
+            && !source.is_empty
+            && [source, parent].iter().all(|row| {
+                row.parent_ids.len() == 1
+                    && !row.is_review
+                    && row.signature != SignatureState::PendingRebase
+                    && !self.hidden_rows.contains(&row.id)
+                    && !self.auto_merges.contains_key(&row.id)
+            }))
+        .then_some(source.id)
+    }
+
     pub(crate) fn can_squash(&self) -> bool {
         self.state == State::Complete
             && self.changes_focus.is_none()
@@ -4087,6 +4175,10 @@ impl App {
     }
 
     pub(crate) fn actions_visible(&self) -> bool {
+        self.forge_sync_available || self.commit_actions_visible()
+    }
+
+    pub(crate) fn commit_actions_visible(&self) -> bool {
         self.can_discard()
             || (!self.selected_is_segment() && (self.changes_focus != Some(ChangePane::Worktree) || self.can_amend()))
     }
@@ -8529,6 +8621,11 @@ mod tests {
         complete(&mut app);
         app.selected = app.rows.iter().position(|row| row.id == id(5));
 
+        assert_eq!(
+            app.update(Action::Fixorb),
+            vec![Effect::Fixorb(id(5))],
+            "fixorb uses the selected source"
+        );
         assert!(app.can_squash());
         assert!(app.update(Action::Squash).is_empty());
         assert!(app.squash_selection_active());
@@ -11249,11 +11346,11 @@ mod tests {
         app.update(Action::CycleChangesParent);
         app.update(Action::ToggleChanges);
 
-        assert_eq!(app.date_mode, DateMode::Committer);
-        app.update(Action::ToggleDate);
-        assert_eq!(app.date_mode, DateMode::None);
-        app.update(Action::ToggleDate);
-        assert_eq!(app.date_mode, DateMode::Author);
+        assert_eq!(
+            app.date_mode,
+            DateMode::Author,
+            "the first date cycle hides only the offset"
+        );
         assert_eq!(app.id_mode, IdMode::Off);
         app.update(Action::CycleIds);
         assert_eq!(app.id_mode, IdMode::Commit);

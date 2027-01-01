@@ -74,6 +74,10 @@ pub(crate) enum Edit<'a> {
     Remove {
         target: ObjectId,
     },
+    Fixorb {
+        root: ObjectId,
+        steps: HashMap<ObjectId, super::fixorb::Step>,
+    },
     Split {
         target: ObjectId,
         source: gix::objs::Commit,
@@ -1047,6 +1051,8 @@ fn perform_inner(
         _ => (None, None),
     };
     let mut insert_lower = None;
+    let mut fixorb = HashMap::new();
+    let mut distributed = None;
     let (root, replacement, inserted, reset_index, removed, repeat, mut split_upper) = match edit {
         Edit::Replace { target, commit } => (Some(target), Some(commit), false, false, false, false, None),
         Edit::Insert {
@@ -1064,12 +1070,17 @@ fn perform_inner(
             (Some(target), Some(upper), false, false, false, false, None)
         }
         Edit::Remove { target } => (Some(target), None, false, false, true, false, None),
+        Edit::Fixorb { root, steps } => {
+            fixorb = steps;
+            (Some(root), None, false, false, false, false, None)
+        }
         Edit::Split { target, source, upper } => (Some(target), Some(source), false, false, false, false, Some(upper)),
         Edit::Repeat { base, .. } | Edit::Travel { base, .. } => (Some(base), None, false, false, false, true, None),
     };
     let erase = removed && tree_mode == Tree::LeaveAsIs;
     let below = insert_lower.is_some();
-    let extra_commits = usize::from(split_upper.is_some() || below);
+    let extra_commits =
+        usize::from(split_upper.is_some() || below) + fixorb.values().filter(|step| step.fixup.is_some()).count();
 
     if inserted && let Some(parent_commit_id) = root {
         let parent = repo.find_commit(parent_commit_id)?.decode()?.into_owned()?;
@@ -1274,13 +1285,36 @@ fn perform_inner(
             Some(commit) => commit.clone(),
             None => repo.find_commit(old_id)?.decode()?.into_owned()?,
         };
-        let new_parents: Vec<_> = match lower_commit_id.filter(|_| Some(old_id) == root) {
+        let mut new_parents: Vec<_> = match lower_commit_id.filter(|_| Some(old_id) == root) {
             Some(commit_id) => vec![commit_id],
             None => old_parents
                 .iter()
                 .filter_map(|parent| auto_merge::mapped(*parent, &rewritten))
                 .collect(),
         };
+        let step = fixorb.remove(&old_id);
+        let replayed = step.is_some();
+        if let Some(step) = step {
+            if let Some(mut fixup) = step.fixup {
+                fixup.parents.push(new_parents[0]);
+                new_parents[0] = replay.write(fixup, None, CommitState::Unmarked(signature), false, &mut progress)?;
+                progress.processed += 1;
+                report(None, progress);
+            }
+            let Some(tree) = step.tree else {
+                gix::error::ensure!(
+                    repo.find_commit(new_parents[0])?.tree_id()? == commit.tree,
+                    "the distributed fixes do not reproduce the source tree"
+                );
+                distributed = Some(old_id);
+                rewritten.insert(old_id, Some(new_parents[0]));
+                auto.refs.rewritten(old_id, None);
+                progress.processed += 1;
+                report(Some(old_id), progress);
+                continue;
+            };
+            commit.tree = tree;
+        }
         if auto_merge::is_auto_merge(&commit) {
             let eager =
                 !header_only && conflict.is_none() && (auto.eager.contains(&old_id) || erase && !is_pending(&commit));
@@ -1361,9 +1395,11 @@ fn perform_inner(
                 Some(old_id) != root && (checkout_path.contains(&old_id) || optional)
             };
         eager_checkout_rewrite |= !repeat && eager;
-        let mut commit_tree_mode = if eager {
+        let mut commit_tree_mode = if replayed {
+            Tree::LeaveAsIs
+        } else if eager {
             Tree::CherryPick
-        } else if repeat || conflict.is_some() || optional || erase && is_pending(&commit) {
+        } else if repeat || conflict.is_some() || optional || tree_mode == Tree::LeaveAsIs && is_pending(&commit) {
             Tree::LeaveAsIsAndMark
         } else {
             tree_mode
@@ -1527,11 +1563,7 @@ fn perform_inner(
         stash_before_persist,
         rewritten,
         collapsed,
-        removed: if removed {
-            root.into_iter().collect()
-        } else {
-            HashSet::new()
-        },
+        removed: if removed { root } else { distributed }.into_iter().collect(),
         committer,
         expected_refs,
         checkout_reference: None,

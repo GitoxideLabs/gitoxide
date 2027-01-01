@@ -20,7 +20,7 @@ pub use futures_io;
 pub use gix_packetline as packetline;
 /// The patched HTTP client used by the `reqwest` backend and its configuration hooks.
 /// Obtain client, builder, and request types here instead of depending on upstream `reqwest`.
-#[cfg(feature = "http-client-reqwest")]
+#[cfg(any(feature = "http-client-reqwest", feature = "reqwest-client-rustls"))]
 pub use gix_reqwest;
 
 /// The version of the way client and server communicate.

@@ -283,6 +283,7 @@ impl App {
                     | Action::ToggleEmail
                     | Action::ToggleTrailers
                     | Action::ToggleMailmap
+                    | Action::ToggleForgeCi
                     | Action::CycleRefs
                     | Action::ToggleRefs
                     | Action::ToggleHistoryDisplay

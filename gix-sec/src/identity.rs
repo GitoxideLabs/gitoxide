@@ -40,6 +40,22 @@ pub fn is_path_owned_by_current_user(path: &Path) -> std::io::Result<bool> {
     impl_::is_path_owned_by_current_user(path)
 }
 
+/// Check ownership of an open Windows kernel object with `READ_CONTROL` access.
+///
+/// Uses the same Windows token and administrator-group rules as [`is_path_owned_by_current_user`].
+/// `path` identifies the handle in error messages.
+#[cfg(windows)]
+pub fn is_handle_owned_by_current_user(
+    handle: std::os::windows::io::BorrowedHandle<'_>,
+    path: &Path,
+) -> std::io::Result<bool> {
+    impl_::is_handle_owned_by_current_token(
+        handle,
+        path,
+        windows_sys::Win32::Security::Authorization::SE_KERNEL_OBJECT,
+    )
+}
+
 // Wasi doesn't have a concept of a user, so this is implicitly true.
 #[cfg(target_os = "wasi")]
 mod impl_ {
@@ -139,7 +155,7 @@ mod impl_ {
         mem::MaybeUninit,
         os::windows::{
             fs::OpenOptionsExt as _,
-            io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle},
+            io::{AsHandle as _, AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle},
         },
         path::{Component, Path, Prefix},
         ptr,
@@ -244,6 +260,7 @@ mod impl_ {
     pub fn is_path_owned_by_current_user(path: &Path) -> io::Result<bool> {
         use windows_sys::Win32::{
             Foundation::ERROR_INVALID_FUNCTION,
+            Security::Authorization::SE_FILE_OBJECT,
             Storage::FileSystem::{
                 FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_OPENED, GetFinalPathNameByHandleW,
                 READ_CONTROL, VOLUME_NAME_GUID,
@@ -291,7 +308,7 @@ mod impl_ {
             return Ok(false);
         }
 
-        let ownership = is_path_owned_by_current_token(path, &file);
+        let ownership = is_handle_owned_by_current_token(file.as_handle(), path, SE_FILE_OBJECT);
         if matches!(ownership, Ok(true)) {
             return ownership;
         }
@@ -310,14 +327,18 @@ mod impl_ {
         ownership
     }
 
-    fn is_path_owned_by_current_token(path: &Path, file: &std::fs::File) -> io::Result<bool> {
+    pub(super) fn is_handle_owned_by_current_token(
+        handle: BorrowedHandle<'_>,
+        path: &Path,
+        object_type: windows_sys::Win32::Security::Authorization::SE_OBJECT_TYPE,
+    ) -> io::Result<bool> {
         use windows_sys::Win32::{
             Foundation::{ERROR_INVALID_FUNCTION, ERROR_SUCCESS, LocalFree},
             Security::{
-                Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
-                CheckTokenMembership, EqualSid, IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-                TOKEN_ELEVATION_TYPE, TOKEN_LINKED_TOKEN, TOKEN_QUERY, TOKEN_USER, TokenElevationType,
-                TokenElevationTypeLimited, TokenLinkedToken, TokenUser, WinBuiltinAdministratorsSid,
+                Authorization::GetSecurityInfo, CheckTokenMembership, EqualSid, IsWellKnownSid,
+                OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_ELEVATION_TYPE, TOKEN_LINKED_TOKEN,
+                TOKEN_QUERY, TOKEN_USER, TokenElevationType, TokenElevationTypeLimited, TokenLinkedToken, TokenUser,
+                WinBuiltinAdministratorsSid,
             },
             System::Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken},
         };
@@ -328,8 +349,8 @@ mod impl_ {
                 let mut folder_owner = MaybeUninit::uninit();
                 let mut pdescriptor = MaybeUninit::uninit();
                 let result = GetSecurityInfo(
-                    file.as_raw_handle(),
-                    SE_FILE_OBJECT,
+                    handle.as_raw_handle(),
+                    object_type,
                     OWNER_SECURITY_INFORMATION,
                     folder_owner.as_mut_ptr(),
                     ptr::null_mut(),

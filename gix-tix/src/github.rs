@@ -1,18 +1,21 @@
 use std::{
+    collections::BTreeMap,
     io::Write,
     path::PathBuf,
     process::{Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use gix::{
     ObjectId, Result,
     bstr::{BString, ByteSlice},
     error::{ErrorExt, OptionExt, ResultExt, bail, message},
+    protocol::transport::gix_reqwest,
 };
+use gix_reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde::{Deserialize, Serialize};
 
-use crate::{edit, history};
+use crate::{edit, forge, history};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Repository {
@@ -78,8 +81,14 @@ fn github_url(url: &gix::url::Url) -> Option<String> {
 }
 
 pub(crate) fn repository(repo: &gix::Repository) -> Result<Repository> {
-    let preferred = repo
-        .head_name()?
+    find_repository(repo, repo.head_name()?.as_ref())?.ok_or_raise(|| message("PRs require a github.com fetch remote"))
+}
+
+pub(crate) fn find_repository(
+    repo: &gix::Repository,
+    branch: Option<&gix::refs::FullName>,
+) -> Result<Option<Repository>> {
+    let preferred = branch
         .and_then(|branch| {
             repo.branch_remote_name(branch.shorten(), gix::remote::Direction::Fetch)
                 .map(|name| name.as_bstr().to_owned())
@@ -91,11 +100,11 @@ pub(crate) fn repository(repo: &gix::Repository) -> Result<Repository> {
         && let Some(url) = remote.url(gix::remote::Direction::Fetch)
         && let Some(full_name) = github_url(url)
     {
-        return Ok(Repository {
+        return Ok(Some(Repository {
             full_name,
             remote: name.clone(),
             ssh: url.scheme == gix::url::Scheme::Ssh,
-        });
+        }));
     }
     for name in repo.remote_names() {
         let remote = repo.find_remote(name.as_bstr())?;
@@ -115,14 +124,414 @@ pub(crate) fn repository(repo: &gix::Repository) -> Result<Repository> {
             candidates.push(candidate);
         }
     }
-    if candidates.len() == 1 {
-        return Ok(candidates.remove(0));
+    if candidates.len() > 1 {
+        bail!(message(
+            "multiple GitHub repositories are configured; select one with the active branch's fetch remote"
+        ));
     }
-    bail!(message(if candidates.is_empty() {
-        "PRs require a github.com fetch remote"
+    Ok(candidates.pop())
+}
+
+pub(crate) fn ci_upstream(repo: &gix::Repository, branch: Option<&gix::refs::FullName>, fetch: &str) -> Option<String> {
+    let pinned_pr = branch.and_then(|branch| {
+        let config = repo.config_snapshot();
+        let reference = config.string_by("branch", Some(branch.shorten()), "tixPullRequest")?;
+        let (name, number) = reference
+            .to_str()
+            .ok()?
+            .strip_prefix("refs/tix/github/")?
+            .rsplit_once("/pull/")?;
+        let number = number.strip_suffix("/head")?.parse::<u64>().ok()?;
+        (valid_repository(name) && number != 0).then(|| name.to_owned())
+    });
+    pinned_pr
+        .or_else(|| {
+            let default = repo.remote_default_name(gix::remote::Direction::Fetch);
+            std::iter::once("upstream".into())
+                .chain(default)
+                .find_map(|name: BString| {
+                    let remote = repo.find_remote(name.as_bstr()).ok()?;
+                    github_url(remote.url(gix::remote::Direction::Fetch)?)
+                })
+        })
+        .filter(|name| !name.eq_ignore_ascii_case(fetch))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn ci_authorization(repo: &gix::Repository) -> Result<Option<HeaderValue>> {
+    let Some((service, account)) = keychain_selector(repo.config_snapshot().plumbing())? else {
+        return Ok(None);
+    };
+    gix::error::ensure!(
+        repo.git_dir_trust() == gix::sec::Trust::Full,
+        "GitHub Keychain authentication requires a trusted Git directory"
+    );
+    let service = service
+        .to_str()
+        .or_raise(|| message("GitHub Keychain service must be UTF-8"))?;
+    let account = account
+        .to_str()
+        .or_raise(|| message("GitHub Keychain account must be UTF-8"))?;
+    let entry = gix::credentials::keyring::Entry::new(service, account)
+        .or_raise(|| message("could not select the configured GitHub token in macOS Keychain"))?;
+    let secret = entry
+        .get_secret()
+        .or_raise(|| message("could not read the configured GitHub token from macOS Keychain"))?;
+    bearer_header(&secret).map(Some)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn ci_authorization(_repo: &gix::Repository) -> Result<Option<HeaderValue>> {
+    Ok(None)
+}
+
+#[cfg(target_os = "macos")]
+fn keychain_selector(config: &gix::config::File) -> Result<Option<(BString, BString)>> {
+    let user_config = |meta: &gix::config::file::Metadata| meta.source.kind() == gix::config::source::Kind::Global;
+    match (
+        config.string_implicit_filter("tix.forge.githubKeychainService", user_config),
+        config.string_implicit_filter("tix.forge.githubKeychainAccount", user_config),
+    ) {
+        (None, None) => Ok(None),
+        (Some(Some(service)), Some(Some(account))) if !service.is_empty() && !account.is_empty() => {
+            Ok(Some((service, account)))
+        }
+        _ => bail!(message(
+            "set both tix.forge.githubKeychainService and tix.forge.githubKeychainAccount in user Git config"
+        )),
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn bearer_header(secret: &[u8]) -> Result<HeaderValue> {
+    gix::error::ensure!(
+        !secret.is_empty() && secret.iter().all(u8::is_ascii_graphic),
+        "the configured GitHub token is empty or invalid"
+    );
+    let mut value = HeaderValue::from_bytes(&[b"Bearer ", secret].concat()).or_error()?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+fn ci_request(
+    client: &gix_reqwest::blocking::Client,
+    repository: &str,
+    pull_requests_only: bool,
+    head: Option<ObjectId>,
+    authorization: Option<HeaderValue>,
+) -> gix_reqwest::blocking::RequestBuilder {
+    let event = if pull_requests_only { "&event=pull_request" } else { "" };
+    let head = head.map_or_else(String::new, |id| format!("&head_sha={id}"));
+    api_request(
+        client,
+        repository,
+        &format!("actions/runs?per_page=100{event}{head}"),
+        authorization,
+    )
+}
+
+fn api_request(
+    client: &gix_reqwest::blocking::Client,
+    repository: &str,
+    path: &str,
+    authorization: Option<HeaderValue>,
+) -> gix_reqwest::blocking::RequestBuilder {
+    let request = client
+        .get(format!("https://api.github.com/repos/{repository}/{path}"))
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28");
+    match authorization {
+        Some(value) => request.header(AUTHORIZATION, value),
+        None => request,
+    }
+}
+
+pub(crate) fn fetch_ci(
+    repo: &gix::Repository,
+    repository: &str,
+    upstream: Option<&str>,
+    snapshot: &mut forge::Snapshot,
+    authorization: Option<HeaderValue>,
+) -> Result<forge::Fetch> {
+    let client = gix_reqwest::blocking::Client::builder()
+        .user_agent(concat!("gix-tix/", env!("CARGO_PKG_VERSION")))
+        .https_only(true)
+        .timeout(Duration::from_secs(10))
+        .build()
+        .or_error()?;
+    let mut records = BTreeMap::<ObjectId, forge::Runs>::new();
+    let mut retry_at = 0;
+    for (name, upstream) in upstream
+        .map(|name| (name, Some(name)))
+        .into_iter()
+        .chain([(repository, None)])
+    {
+        let mut requests = vec![None];
+        while let Some(head) = requests.pop() {
+            if retry_at > forge::unix_seconds() {
+                break;
+            }
+            let request = ci_request(&client, name, upstream.is_some(), head, authorization.clone());
+            match fetch_ci_repository(request, repo, name, upstream)? {
+                forge::Fetch::RateLimited(retry_at) => return Ok(forge::Fetch::RateLimited(retry_at)),
+                forge::Fetch::Updated {
+                    records: fetched,
+                    retry_at: deadline,
+                } => {
+                    retry_at = deadline;
+                    if head.is_none() {
+                        requests.extend(
+                            snapshot
+                                .missing_pending(repo, upstream, &fetched)?
+                                .into_iter()
+                                .map(Some),
+                        );
+                    }
+                    for (tree_id, runs) in fetched {
+                        let current = records.entry(tree_id).or_default();
+                        for (workflow, run) in runs {
+                            run.remember(current, workflow);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if retry_at <= forge::unix_seconds() {
+        snapshot.conflict = fetch_conflict(&client, repo, repository, upstream, authorization, &mut retry_at)
+            .unwrap_or_else(|err| {
+                tracing::warn!(error = %err, "could not check GitHub mergeability");
+                None
+            });
+    }
+    Ok(forge::Fetch::Updated { records, retry_at })
+}
+
+#[derive(Deserialize)]
+struct MergeStatus {
+    state: String,
+    head: PullHead,
+    mergeable: Option<bool>,
+    mergeable_state: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PullHead {
+    sha: String,
+}
+
+impl MergeStatus {
+    fn conflicts(&self, head: &str) -> bool {
+        self.state == "open"
+            && self.head.sha == head
+            && self.mergeable == Some(false)
+            && self.mergeable_state.as_deref() == Some("dirty")
+    }
+}
+
+fn fetch_conflict(
+    client: &gix_reqwest::blocking::Client,
+    repo: &gix::Repository,
+    repository: &str,
+    upstream: Option<&str>,
+    authorization: Option<HeaderValue>,
+    retry_at: &mut u64,
+) -> Result<Option<(String, forge::Ci)>> {
+    #[derive(Deserialize)]
+    struct Pull {
+        number: u64,
+        head: PullHead,
+    }
+    let mut tip = repo.head()?.id().map(gix::Id::detach);
+    let mut filter = None;
+    if let Some(branch) = history::active_branch(repo)?
+        && let Some(remote) = forge::remote_tracking_tip(repo, &branch)?
+    {
+        tip = Some(remote);
+        if let Some(name) = repo
+            .branch_remote_ref_name(branch.as_ref(), gix::remote::Direction::Fetch)
+            .transpose()?
+            && let Some(branch) = name.as_bstr().strip_prefix(b"refs/heads/")
+            && let Some((owner, _)) = repository.split_once('/')
+        {
+            filter = Some(format!("{owner}:{}", branch.to_str().or_error()?));
+        }
+    }
+    let Some(tip) = tip else {
+        return Ok(None);
+    };
+    let get = |path: &str, head: Option<&str>, retry_at: &mut u64| -> Result<_> {
+        let mut request = api_request(client, upstream.unwrap_or(repository), path, authorization.clone())
+            .build()
+            .or_error()?;
+        if let Some(head) = head {
+            request.url_mut().query_pairs_mut().append_pair("head", head);
+        }
+        let response = client
+            .execute(request)
+            .or_raise(|| message("could not fetch GitHub pull requests"))?;
+        *retry_at = rate_limit_reset(response.headers(), forge::unix_seconds());
+        response.error_for_status().or_error()
+    };
+    let pulls: Vec<Pull> = serde_json::from_reader(get(
+        "pulls?state=open&sort=updated&direction=desc&per_page=100",
+        filter.as_deref(),
+        retry_at,
+    )?)
+    .or_error()?;
+    let mut matching = pulls.into_iter().filter(|pr| tip == pr.head.sha.as_str());
+    let Some(pr) = matching.next() else { return Ok(None) };
+    // Two PRs at one SHA can have different bases and mergeability.
+    if matching.next().is_some() || *retry_at > forge::unix_seconds() {
+        return Ok(None);
+    }
+    let status: MergeStatus =
+        serde_json::from_reader(get(&format!("pulls/{}", pr.number), None, retry_at)?).or_error()?;
+    Ok(status.conflicts(&pr.head.sha).then(|| {
+        (
+            pr.head.sha,
+            forge::Ci {
+                status: forge::Status::Conflict,
+                pull_request: true,
+                upstream: upstream.map(str::to_owned),
+            },
+        )
+    }))
+}
+
+fn fetch_ci_repository(
+    request: gix_reqwest::blocking::RequestBuilder,
+    repo: &gix::Repository,
+    repository: &str,
+    upstream: Option<&str>,
+) -> Result<forge::Fetch> {
+    let response = request
+        .send()
+        .or_raise(|| message!("could not fetch GitHub Actions runs for {repository}"))?;
+    let now = forge::unix_seconds();
+    let retry_at = rate_limit_reset(response.headers(), now);
+    if let Err(err) = response.error_for_status_ref() {
+        use gix_reqwest::StatusCode;
+        #[derive(Deserialize)]
+        struct ApiError {
+            message: String,
+        }
+        if response.status() == StatusCode::TOO_MANY_REQUESTS
+            || (response.status() == StatusCode::FORBIDDEN
+                && (retry_at > now
+                    || serde_json::from_reader::<_, ApiError>(response)
+                        .is_ok_and(|body| body.message.contains("rate limit"))))
+        {
+            return Ok(forge::Fetch::RateLimited(if retry_at > now {
+                retry_at
+            } else {
+                now.saturating_add(60)
+            }));
+        }
+        return Err(err.and_raise(message!("could not read GitHub Actions runs for {repository}")));
+    }
+    let runs: WorkflowRuns =
+        serde_json::from_reader(response).or_raise(|| message("invalid GitHub Actions response"))?;
+    Ok(forge::Fetch::Updated {
+        records: runs.runs_by_tree(upstream, |sha| {
+            let Ok(commit_id) = ObjectId::from_hex(sha.as_bytes()) else {
+                return Ok(None);
+            };
+            if commit_id.kind() != repo.object_hash() {
+                return Ok(None);
+            }
+            let Some(commit) = repo.try_find_object(commit_id)? else {
+                return Ok(None);
+            };
+            Ok(Some(commit.try_into_commit().or_error()?.tree_id()?.detach()))
+        })?,
+        retry_at,
+    })
+}
+
+fn rate_limit_reset(headers: &gix_reqwest::header::HeaderMap, now: u64) -> u64 {
+    let number = |name| headers.get(name)?.to_str().ok()?.parse::<u64>().ok();
+    let reset = if number("x-ratelimit-remaining") == Some(0) {
+        number("x-ratelimit-reset").unwrap_or_else(|| now.saturating_add(60))
     } else {
-        "multiple GitHub repositories are configured; select one with the active branch's fetch remote"
-    }));
+        0
+    };
+    reset.max(number("retry-after").map_or(0, |seconds| now.saturating_add(seconds)))
+}
+
+#[derive(Deserialize)]
+struct WorkflowRuns {
+    workflow_runs: Vec<WorkflowRun>,
+}
+
+#[derive(Deserialize)]
+struct WorkflowRun {
+    head_sha: String,
+    workflow_id: u64,
+    run_number: u64,
+    run_attempt: u64,
+    updated_at: String,
+    event: String,
+    path: Option<String>,
+    status: String,
+    conclusion: Option<String>,
+}
+
+impl WorkflowRuns {
+    fn runs_by_tree(
+        &self,
+        upstream: Option<&str>,
+        mut tree: impl FnMut(&str) -> Result<Option<ObjectId>>,
+    ) -> Result<BTreeMap<ObjectId, forge::Runs>> {
+        use forge::Status;
+
+        let mut trees = BTreeMap::new();
+        let mut records = BTreeMap::new();
+        for run in &self.workflow_runs {
+            // GitHub attaches its updater to the branch tip without checking that commit.
+            if run.path.as_deref() == Some("dynamic/dependabot/dependabot-updates")
+                || (upstream.is_some() && run.event != "pull_request")
+            {
+                continue;
+            }
+            let tree_id = match trees.entry(run.head_sha.as_str()) {
+                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::btree_map::Entry::Vacant(entry) => *entry.insert(tree(&run.head_sha)?),
+            };
+            let Some(tree_id) = tree_id else {
+                continue;
+            };
+            let status = match run.status.as_str() {
+                "in_progress" => Status::Running,
+                "queued" | "requested" | "waiting" | "pending" => Status::Queued,
+                "completed" => match run.conclusion.as_deref() {
+                    Some("failure" | "timed_out" | "startup_failure" | "action_required") => Status::Failed,
+                    Some("success") => Status::Passed,
+                    _ => Status::Incomplete,
+                },
+                _ => Status::Incomplete,
+            };
+            forge::Run {
+                number: run.run_number,
+                attempt: run.run_attempt,
+                updated_at: run.updated_at.clone(),
+                skipped: run.status == "completed" && run.conclusion.as_deref() == Some("skipped"),
+                ci: forge::Ci {
+                    status,
+                    pull_request: matches!(run.event.as_str(), "pull_request" | "pull_request_target"),
+                    upstream: upstream.map(str::to_owned),
+                },
+            }
+            .remember(
+                records.entry(tree_id).or_default(),
+                upstream.map_or_else(
+                    || run.workflow_id.to_string(),
+                    |name| format!("{name}/{}", run.workflow_id),
+                ),
+            );
+        }
+        Ok(records)
+    }
 }
 
 impl PullRequest {
@@ -495,6 +904,193 @@ pub(crate) fn pin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn github_keychain_selector_comes_from_user_git_config() -> gix::error::TestResult {
+        use gix::config::{File, Source, file::Metadata};
+
+        let global = b"[tix \"forge\"]
+            githubKeychainService = example.github
+            githubKeychainAccount = Example";
+        let local = b"[tix \"forge\"]
+            githubKeychainAccount = Another";
+        let fixture =
+            |bytes: &[u8], source| File::from_bytes_no_includes(bytes, Metadata::from(source), Default::default());
+        let local_config = fixture(local, Source::Local)?;
+        assert!(
+            keychain_selector(&local_config)?.is_none(),
+            "repository config cannot select a credential"
+        );
+        let mut global_config = fixture(global, Source::User)?;
+        global_config.append(local_config)?;
+        assert_eq!(
+            keychain_selector(&global_config)?,
+            Some(("example.github".into(), "Example".into())),
+            "repository config cannot override any part of the user selector"
+        );
+        assert!(
+            keychain_selector(&fixture(local, Source::User)?).is_err(),
+            "a partial selector is diagnosed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_open_conflicting_pr_at_the_observed_head_blocks_ci() -> gix::error::TestResult {
+        let mut pr: MergeStatus = serde_json::from_str(
+            r#"{
+            "state":"open", "head":{"sha":"abc"}, "mergeable":false, "mergeable_state":"dirty"
+        }"#,
+        )?;
+        assert!(pr.conflicts("abc"), "GitHub confirmed a merge conflict");
+        assert!(!pr.conflicts("def"), "the PR moved during sync");
+        pr.mergeable = None;
+        assert!(!pr.conflicts("abc"), "GitHub may still be calculating mergeability");
+        pr.mergeable = Some(false);
+        pr.mergeable_state = Some("blocked".into());
+        assert!(!pr.conflicts("abc"), "branch protection is not a merge conflict");
+        pr.mergeable_state = Some("dirty".into());
+        pr.state = "closed".into();
+        assert!(!pr.conflicts("abc"), "closed PRs cannot block CI");
+        Ok(())
+    }
+
+    #[test]
+    fn workflow_requests_use_a_sensitive_bearer_header_only_when_configured() -> gix::error::TestResult {
+        let client = gix_reqwest::blocking::Client::builder().https_only(true).build()?;
+        let secret = b"test-token";
+        let request = ci_request(&client, "owner/repo", true, None, Some(bearer_header(secret)?)).build()?;
+        assert_eq!(
+            request.url().query(),
+            Some("per_page=100&event=pull_request"),
+            "the upstream request fetches PR runs within the same page limit"
+        );
+        assert_eq!(request.url().origin().ascii_serialization(), "https://api.github.com");
+        let header = &request.headers()[AUTHORIZATION];
+        assert_eq!(header, "Bearer test-token");
+        assert!(header.is_sensitive(), "request diagnostics redact the bearer header");
+        let head = ObjectId::null(gix::hash::Kind::Sha1);
+        let anonymous = ci_request(&client, "owner/repo", false, Some(head), None).build()?;
+        assert_eq!(
+            anonymous.url().query(),
+            Some(format!("per_page=100&head_sha={head}").as_str())
+        );
+        assert!(
+            !anonymous.headers().contains_key(AUTHORIZATION),
+            "an anonymous request has no credentials"
+        );
+        assert!(
+            bearer_header(b"borrowed\nheader").is_err(),
+            "malformed token bytes are rejected"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn actions_status_uses_the_latest_run_per_workflow_on_the_same_tree() -> gix::error::TestResult {
+        use forge::Status;
+
+        let run =
+            |head: &str, workflow_id, run_number, event: &str, status: &str, conclusion: Option<&str>| WorkflowRun {
+                head_sha: head.into(),
+                workflow_id,
+                run_number,
+                run_attempt: 1,
+                updated_at: String::new(),
+                event: event.into(),
+                path: Some(".github/workflows/ci.yml".into()),
+                status: status.into(),
+                conclusion: conclusion.map(str::to_owned),
+            };
+        let runs = WorkflowRuns {
+            workflow_runs: vec![
+                run("a", 1, 2, "push", "completed", Some("success")),
+                run("a-rewritten", 1, 1, "pull_request", "completed", Some("failure")),
+                run("b", 1, 3, "push", "completed", Some("failure")),
+                run("b", 2, 1, "pull_request", "in_progress", None),
+                run("c", 1, 4, "push", "completed", Some("timed_out")),
+                run("d", 1, 5, "push", "completed", Some("cancelled")),
+                run("d", 2, 1, "push", "completed", Some("success")),
+                run("e", 1, 6, "push", "completed", Some("success")),
+                WorkflowRun {
+                    path: Some("dynamic/dependabot/dependabot-updates".into()),
+                    ..run("e", 3, 1, "dynamic", "completed", Some("failure"))
+                },
+                run("f", 1, 1, "pull_request", "completed", Some("success")),
+                run("f", 2, 1, "pull_request", "completed", Some("failure")),
+                run("f", 2, 2, "pull_request", "completed", Some("skipped")),
+                run("g", 1, 1, "pull_request", "completed", Some("skipped")),
+            ],
+        };
+        let tree = |head: &str| Ok(Some(ObjectId::Sha1([head.as_bytes()[0]; 20])));
+        let records = runs.runs_by_tree(None, tree)?;
+        let ci = |head| forge::summarize(&records[&ObjectId::Sha1([head; 20])]).expect("the tree has a run");
+        assert_eq!(
+            ci(b'a').status,
+            Status::Passed,
+            "a newer run supersedes a failure on another commit of the same tree"
+        );
+        assert_eq!(ci(b'b').status, Status::Running, "an active workflow takes precedence");
+        assert!(ci(b'b').pull_request, "the active run's PR context is retained");
+        assert_eq!(ci(b'c').status, Status::Failed, "a timeout is a failed run");
+        assert_eq!(
+            ci(b'd').status,
+            Status::Incomplete,
+            "a canceled workflow leaves CI incomplete even if another workflow passes"
+        );
+        assert_eq!(
+            ci(b'e').status,
+            Status::Passed,
+            "Dependabot maintenance does not affect CI"
+        );
+        assert_eq!(
+            ci(b'f').status,
+            Status::Passed,
+            "a skipped run supersedes an older failure and lets passing CI take precedence"
+        );
+        assert_eq!(
+            ci(b'g').status,
+            Status::Incomplete,
+            "a tree with only skipped checks has no passing result"
+        );
+        let upstream = runs.runs_by_tree(Some("upstream/repo"), tree)?;
+        assert!(
+            !upstream.contains_key(&ObjectId::Sha1([b'c'; 20])),
+            "an unrelated upstream push does not contribute CI"
+        );
+        let earlier_pr = forge::summarize(&upstream[&ObjectId::Sha1([b'a'; 20])]).expect("a PR ran on this tree");
+        assert_eq!(
+            earlier_pr.status,
+            Status::Failed,
+            "a newer upstream push does not replace a PR run"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn actions_rate_limit_uses_the_later_reported_deadline() {
+        let mut headers = gix_reqwest::header::HeaderMap::new();
+        headers.insert(
+            "x-ratelimit-remaining",
+            gix_reqwest::header::HeaderValue::from_static("0"),
+        );
+        headers.insert(
+            "x-ratelimit-reset",
+            gix_reqwest::header::HeaderValue::from_static("3130"),
+        );
+        assert_eq!(
+            rate_limit_reset(&headers, 3000),
+            3130,
+            "an exhausted quota waits for the reset"
+        );
+        headers.insert("retry-after", gix_reqwest::header::HeaderValue::from_static("180"));
+        assert_eq!(
+            rate_limit_reset(&headers, 3000),
+            3180,
+            "the secondary limit can extend the wait"
+        );
+    }
 
     pub(crate) fn pull_request(
         repo: &gix::Repository,

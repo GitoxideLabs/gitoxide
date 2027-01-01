@@ -337,6 +337,10 @@ pub struct Options {
     /// Dropping the batch also installs watches for live monitors. Continue servicing the
     /// monitors to verify discovery and handle any registration failures.
     pub watch_pool: Option<plumbing::WatchPool>,
+    /// Shared workers for checkout inventories and status refreshes. `None` runs inline.
+    pub thread_pool: Option<gix_parallel::ThreadPool>,
+    /// Maximum concurrent inventories on the pool. Defaults to the pool size.
+    pub worktree_limit: Option<std::num::NonZeroUsize>,
     /// Publish repository metadata invalidations, including the index when worktree coverage is enabled.
     ///
     /// Defaults to `true`. If disabled, only worktree scopes and application IDs are published,
@@ -463,6 +467,8 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             watch_pool: None,
+            thread_pool: None,
+            worktree_limit: None,
             metadata: true,
             all_worktrees: false,
             worktree_filter: None,

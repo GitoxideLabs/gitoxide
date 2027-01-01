@@ -65,12 +65,21 @@ enum Command {
     /// Manage commit and tree enrichments.
     #[command(subcommand)]
     Enrich(enrich::Command),
+    /// Refresh information from the repository's forge.
+    #[command(subcommand)]
+    Forge(Forge),
     /// Add staged changes, or worktree changes when nothing is staged, to HEAD.
     Amend(Amend),
     /// Move changes introduced by HEAD into the worktree.
     Spill(Spill),
     /// Split HEAD by amending worktree changes into it and committing staged index changes on top.
     Split(Split),
+    /// Move matching hunks into fixup commits immediately above their nearest targets in the stack.
+    Fixorb {
+        /// Git revision or Tix change ID to distribute. Unmatched changes stay in this commit.
+        #[arg(value_name = "REV", default_value = "HEAD")]
+        revision: OsString,
+    },
     /// Save staged changes, or tracked and untracked changes with a clean index, in a stash associated with HEAD's change ID.
     Stash {
         #[command(subcommand)]
@@ -100,6 +109,12 @@ enum Command {
         #[command(subcommand)]
         command: Option<WorktrunkCommand>,
     },
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum Forge {
+    /// Synchronize CI results into the worktree's cache.
+    Sync,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -397,6 +412,11 @@ impl Platform {
         let command = match command {
             Command::RefTree(args) => return print_ref_tree(&repository, args),
             Command::Show(args) => return show(&repository, args),
+            Command::Forge(Forge::Sync) => {
+                let count = crate::forge::sync(&repository)?;
+                eprintln!("synced forge CI for {count} trees");
+                return Ok(());
+            }
             Command::Worktrunk { command } => {
                 if matches!(
                     &command,
@@ -454,7 +474,9 @@ impl Platform {
             crate::edit::rebase::session::ensure_idle(&repository)?;
         }
         match command {
-            Command::RefTree(_) | Command::Show(_) => unreachable!("display commands return before logging"),
+            Command::RefTree(_) | Command::Show(_) | Command::Forge(_) => {
+                unreachable!("read and sync commands return before edit handling")
+            }
             Command::Amend(args) => {
                 let graph = crate::edit::loaded_view_graph(&repository)?;
                 let output_repository = repository.clone();
@@ -488,6 +510,19 @@ impl Platform {
                     "spill",
                     selected_paths.as_deref(),
                 )?;
+            }
+            Command::Fixorb { revision } => {
+                let _guard = crate::edit::mutation_lock(&repository)?;
+                let (source, graph) = resolve_edit_target(&repository, &revision, "fixorb source")?;
+                if let Some(outcome) = crate::edit::fixorb::perform(&repository, &graph, source, |_| {})? {
+                    record_undo(&repository, "fixorb", Ok(outcome.ref_changes));
+                    print_ref_rewrites(&repository, &outcome.ref_rewrites)?;
+                    if let Some(notice) = outcome.notice {
+                        eprintln!("{notice}");
+                    }
+                } else {
+                    eprintln!("no hunks matched earlier commits in this stack");
+                }
             }
             Command::Split(args) => {
                 let graph = crate::edit::loaded_view_graph(&repository)?;
@@ -628,6 +663,7 @@ fn write_history(
     let authors = gix::parallel::OwnShared::new(gix::parallel::Mutable::new(crate::history::Authors::default()));
     let refs = crate::history::snapshot(repository, revisions, hide, false)?;
     let mut app = crate::app::App::new(usize::MAX);
+    app.configure_author_display(Some(repository));
     app.id_mode = crate::app::IdMode::Commit;
     let mut decorations = crate::history::Decorations::default();
     let mut history_graph = None;
@@ -700,14 +736,30 @@ fn write_history(
     }
 
     let mut checks_pass_messages = HashMap::new();
+    let mut forge_ci = HashMap::new();
+    let snapshot = crate::forge::Target::discover(repository)
+        .and_then(|target| target.map(|target| target.load(repository)).transpose())
+        .unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "ignored Forge CI snapshot");
+            None
+        })
+        .unwrap_or_default();
+    let mut forge_notes = snapshot.notes(repository).unwrap_or_else(|err| {
+        tracing::warn!(error = %err, "ignored Forge CI notes");
+        None
+    });
     let mut tree_enrichments = crate::enrich::open_tree(repository)?;
     for row in &app.rows {
-        let loaded = crate::enrich::tree_id(repository, row.id)
-            .and_then(|tree_id| crate::enrich::load_tree(&mut tree_enrichments, tree_id));
+        let loaded = crate::enrich::tree_id(repository, row.id).and_then(|tree_id| {
+            crate::enrich::load_tree_for_display(repository, &mut tree_enrichments, forge_notes.as_mut(), tree_id)
+        });
         match loaded {
             Ok(enrichment) => {
                 if let Some(message) = enrichment.checks_pass {
                     checks_pass_messages.insert(row.id, message);
+                }
+                if let Some(ci) = enrichment.forge_ci {
+                    forge_ci.insert(row.id, ci);
                 }
             }
             Err(err) => tracing::warn!(commit_id = %row.id, error = %err, "ignored malformed tix tree enrichment"),
@@ -728,21 +780,28 @@ fn write_history(
 
     let change_ids = crate::change_id::abbreviations(repository, app.rows.iter().map(|row| row.id), 7)?;
 
+    let marker = |id| {
+        let mut marker = crate::enrich::marker(
+            todo_ids.contains(&id),
+            enrichment_note_ids.contains(&id),
+            checks_pass_messages.get(&id).map(|message| message.as_bstr()),
+            refackiewed_ids.contains(&id),
+        );
+        marker.push_str(
+            snapshot
+                .conflict(id)
+                .or_else(|| forge_ci.get(&id))
+                .map_or("", crate::forge::Ci::marker),
+        );
+        marker
+    };
     let mailmap = repository.open_mailmap();
     let lanes = app.render_lanes(0..app.rows.len());
     let head = crate::decoration_head(&decorations);
     let enrichment_gutter = app
         .rows
         .iter()
-        .map(|row| {
-            Line::raw(crate::enrich::marker(
-                todo_ids.contains(&row.id),
-                enrichment_note_ids.contains(&row.id),
-                checks_pass_messages.get(&row.id).map(|message| message.as_bstr()),
-                refackiewed_ids.contains(&row.id),
-            ))
-            .width()
-        })
+        .map(|row| Line::raw(marker(row.id)).width())
         .max()
         .unwrap_or_default();
     let ambiguity_gutter = (!change_ids.ambiguous.is_empty()).then(|| Line::raw("💥").width());
@@ -756,12 +815,7 @@ fn write_history(
             note_ids.contains(&row.id),
             change_ids.values.get(&row.id).copied(),
         );
-        let enrichment_marker = crate::enrich::marker(
-            todo_ids.contains(&row.id),
-            enrichment_note_ids.contains(&row.id),
-            checks_pass_messages.get(&row.id).map(|message| message.as_bstr()),
-            refackiewed_ids.contains(&row.id),
-        );
+        let enrichment_marker = marker(row.id);
         let ambiguity_marker = if change_ids.ambiguous.contains(&row.id) {
             "💥"
         } else {
@@ -838,6 +892,26 @@ fn resolve_commit(
             }
         }
     }
+}
+
+fn resolve_edit_target(
+    repository: &gix::Repository,
+    revision: &OsStr,
+    description: &str,
+) -> Result<(gix::ObjectId, crate::history::HistoryGraph)> {
+    let (commit_id, resolved_graph) = resolve_commit(repository, revision, description)?;
+    let graph = match resolved_graph {
+        Some(graph) => graph,
+        None => {
+            let hidden = crate::history::available_hidden_revisions(repository, &[], true)?.0;
+            crate::edit::loaded_explicit_view_graph(
+                repository,
+                &["HEAD".into(), commit_id.to_string().into()],
+                &hidden,
+            )?
+        }
+    };
+    Ok((commit_id, graph))
 }
 
 fn transplant(repository: gix::Repository, args: Transplant) -> Result<()> {
@@ -3265,6 +3339,47 @@ mod tests {
     }
 
     #[test]
+    fn show_prints_offsets_even_when_they_match_the_configured_git_author() -> gix_error::TestResult {
+        let fixture = gix_testtools::scripted_fixture_read_only("history.sh")?;
+        let repository = crate::test_repository::open(fixture)?;
+        let mut output = Vec::new();
+        write_history(&repository, &[], &[OsString::from("v1")], &mut output)?;
+        let output = String::from_utf8(output)?;
+        assert!(
+            output.contains("2000-01-03 +0 author main"),
+            "UTC is explicit even when the configured author uses UTC\n{output}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn show_applies_configured_author_aliases_before_mailmap() -> gix_error::TestResult {
+        let fixture = gix_testtools::scripted_fixture_read_only("history.sh")?;
+        let repository = crate::test_repository::open_with(
+            fixture,
+            [
+                "tix.authorAlias=codex@openai.com=[older]",
+                "tix.authorAlias=CODEX@OPENAI.COM=[C]",
+                "tix.authorAlias=noreply@anthropic.com=",
+                "tix.authorAlias=opus 4.7=[O]",
+            ],
+        )?;
+        let mut output = Vec::new();
+        write_history(
+            &repository,
+            &[OsString::from("topic")],
+            &[OsString::from("v1")],
+            &mut output,
+        )?;
+        let output = String::from_utf8(output)?;
+        assert!(
+            output.contains("2000-01-04 +0 [C] Co: Human Coauthor As: [O]"),
+            "aliases match author emails and name-only attributions, and an empty alias omits a co-author\n{output}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn show_prints_the_complete_plain_history_view() -> gix_testtools::Result {
         let fixture = gix_testtools::scripted_fixture_writable("history.sh")?;
         let repository = crate::test_repository::open(fixture.path())?;
@@ -3547,6 +3662,40 @@ mod tests {
                 .any(|line| line.contains("base @ ") && line.contains(&short_head)),
             "a HEAD base separator retains the marker: {base:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fixorb_defaults_to_head_and_records_one_undo_without_consuming_local_changes() -> gix::error::TestResult {
+        let fixture = gix_testtools::scripted_fixture_writable_with_args(
+            "fixorb.sh",
+            ["base"],
+            gix_testtools::Creation::CopyFromReadOnly,
+        )?;
+        let repo = crate::test_repository::open(fixture.path())?;
+        let before = repo.head_commit()?;
+        let index = std::fs::read(repo.index_path())?;
+        Cli::try_parse_from(["tix", "fixorb"])?
+            .platform
+            .run_as_initialized(repo.clone().into_sync(), Invocation::Tix)?;
+        let tip = repo.head_commit()?;
+        assert_eq!(
+            tip.message_raw()?,
+            "fixup! corrections\n",
+            "the parent last changed this line"
+        );
+        assert_eq!(tip.tree_id()?, before.tree_id()?);
+        assert_eq!(
+            tip.parent_ids().next(),
+            before.parent_ids().next(),
+            "the target stays intact"
+        );
+        assert_eq!(std::fs::read(repo.index_path())?, index, "staged changes survive");
+        assert_eq!(std::fs::read(fixture.path().join("local"))?, b"unstaged");
+        crate::edit::undo::plan_undo(&repo)?
+            .expect("fixorb recorded the rewrite")
+            .apply(&repo)?;
+        assert_eq!(repo.head_id()?, before.id);
         Ok(())
     }
 
