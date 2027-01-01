@@ -198,6 +198,7 @@ fn directory_event(path: PathBuf, kind: EventKind) -> Event {
         paths: vec![path],
         kind,
         path_kind: PathKind::Directory,
+        scope: crate::EventScope::Subtree,
     }
 }
 
@@ -657,7 +658,7 @@ impl Streams {
             self.check_roots()?;
         } else if self.canonical {
             let mut repairs = Vec::new();
-            let topology = |event: &&Event| event.kind != EventKind::Modify || event.path_kind == PathKind::Directory;
+            let topology = |event: &&Event| event.scope == crate::EventScope::Subtree;
             let mut paths = events.iter().filter(topology).flat_map(|event| &event.paths).peekable();
             if paths.peek().is_some() {
                 // Check missing registrations even if the name returned with different
@@ -712,7 +713,9 @@ impl Streams {
             return Ok(Some(Completion::Wake));
         }
         if let Some(error) = error {
-            if error.raw_os_error() != Some(ERROR_NOTIFY_ENUM_DIR as i32) {
+            // A provider can reject the information class asynchronously. As with an
+            // overflow, rearm before publishing and require a new baseline for the gap.
+            if !read.fallback(&error) && error.raw_os_error() != Some(ERROR_NOTIFY_ENUM_DIR as i32) {
                 let path = read.path.clone();
                 if let Some(event) = self.reconcile(&path)? {
                     return Ok(Some(Completion::Events(vec![event])));
@@ -760,6 +763,7 @@ mod tests {
             paths: vec![PathBuf::from(path)],
             kind: crate::EventKind::Create,
             path_kind: crate::PathKind::File,
+            scope: crate::EventScope::Subtree,
         }
     }
 
@@ -850,13 +854,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn ready_completions_include_changes_buffered_before_a_cookie() -> gix_error::TestResult {
-        let directory = tempfile::tempdir()?;
-        let worktree = directory.path().join("worktree");
-        let cookies = directory.path().join("cookies");
-        std::fs::create_dir(&worktree)?;
-        std::fs::create_dir(&cookies)?;
+    pub(super) fn streams() -> gix_error::TestResult<Streams> {
         // SAFETY: INVALID_HANDLE_VALUE creates a new, unassociated completion port.
         let port = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, 1) };
         if port.is_null() {
@@ -864,13 +862,23 @@ mod tests {
         }
         // SAFETY: The successful call transfers ownership of this unique handle.
         let port = OwnShared::new(unsafe { OwnedHandle::from_raw_handle(port) });
-        let mut streams = Streams {
+        Ok(Streams {
             port,
             reads: BTreeMap::new(),
             directories: BTreeMap::new(),
             canonical: false,
             next_key: 0,
-        };
+        })
+    }
+
+    #[test]
+    fn ready_completions_include_changes_buffered_before_a_cookie() -> gix_error::TestResult {
+        let directory = tempfile::tempdir()?;
+        let worktree = directory.path().join("worktree");
+        let cookies = directory.path().join("cookies");
+        std::fs::create_dir(&worktree)?;
+        std::fs::create_dir(&cookies)?;
+        let mut streams = streams()?;
         streams.install(&[
             Watch {
                 path: worktree.clone(),
@@ -909,7 +917,7 @@ mod tests {
         Ok(())
     }
 
-    fn backend() -> Result<Backend> {
+    pub(super) fn backend() -> Result<Backend> {
         let options = crate::Options::default();
         let state = OwnShared::new(gix_parallel::Mutable::new(queue::State::new(options)));
         Backend::new(&[], queue::Sender::new(state, 0), options)

@@ -216,6 +216,7 @@ fn rename_retains_both_endpoints_without_requiring_them_to_exist() {
             paths: vec![from, to],
             kind: EventKind::Rename,
             path_kind: PathKind::Any,
+            scope: crate::EventScope::Subtree,
         }),
         "both sides need invalidation, and no stat call can reliably determine the old kind"
     );

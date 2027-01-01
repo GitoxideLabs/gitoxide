@@ -7,7 +7,7 @@ use std::{
 };
 
 use gix_error::{ErrorExt, TestResult};
-use gix_notify::{Budget, Event, EventKind, Loss, Options, PathKind, SynchronizeError, Watch, Watcher};
+use gix_notify::{Budget, Event, EventKind, EventScope, Loss, Options, PathKind, SynchronizeError, Watch, Watcher};
 use gix_parallel::{Mutable, OwnShared, lock};
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 
@@ -56,14 +56,14 @@ fn observe(watcher: &mut Watcher, receive: &mpsc::Receiver<()>, complete: impl F
 }
 
 #[test]
-fn recursive_delivery_preserves_unicode_and_widens_vanished_names() -> TestResult {
+fn recursive_delivery_preserves_unicode_and_vanished_names() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path().canonicalize()?;
     let nested = root.join("nested");
     std::fs::create_dir(&nested)?;
     let (mut watcher, receive) = watch(&root, true)?;
 
-    let original = nested.join("日本語-🦀");
+    let original = nested.join("日本語-🦀.sqlite-wal");
     let renamed = nested.join("Änderung-🦀");
     std::fs::write(&original, "created immediately after registration")?;
     observe(&mut watcher, &receive, |events| {
@@ -72,17 +72,46 @@ fn recursive_delivery_preserves_unicode_and_widens_vanished_names() -> TestResul
             .any(|event| event.kind == EventKind::Create && event.paths.contains(&original))
     });
     std::fs::rename(&original, &renamed)?;
-    observe(&mut watcher, &receive, |events| {
-        events.iter().any(|event| {
-            event.kind == EventKind::Modify && event.path_kind == PathKind::Directory && event.paths.contains(&nested)
-        }) && events
-            .iter()
-            .any(|event| event.kind == EventKind::Rename && event.paths.contains(&renamed))
+    let mut events = observe(&mut watcher, &receive, |events| {
+        [&original, &renamed].into_iter().all(|path| {
+            events
+                .iter()
+                .any(|event| event.kind == EventKind::Rename && event.paths.contains(path))
+        })
     });
     std::fs::remove_file(&renamed)?;
+    events.extend(observe(&mut watcher, &receive, |events| {
+        events
+            .iter()
+            .any(|event| event.kind == EventKind::Remove && event.paths.contains(&renamed))
+    }));
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.path_kind == PathKind::Directory && event.scope == EventScope::Subtree),
+        "a vanished name doesn't invalidate the other entries of its directory: {events:?}"
+    );
+    // Full records can distinguish literal names from aliases. Legacy reads cannot.
+    for name in ["LONGNA~1.TXT", "PLAIN.TXT"] {
+        let ambiguous = nested.join(name);
+        std::fs::write(&ambiguous, "temporary")?;
+        observe(&mut watcher, &receive, |events| {
+            events
+                .iter()
+                .any(|event| event.kind == EventKind::Create && event.paths.contains(&ambiguous))
+        });
+        std::fs::remove_file(&ambiguous)?;
+        observe(&mut watcher, &receive, |events| {
+            events.iter().any(|event| {
+                (event.kind == EventKind::Remove && event.paths.contains(&ambiguous))
+                    || invalidates_parent(event, &nested)
+            })
+        });
+    }
+    std::fs::remove_dir(&nested)?;
     observe(&mut watcher, &receive, |events| {
         events.iter().any(|event| {
-            event.kind == EventKind::Modify && event.path_kind == PathKind::Directory && event.paths.contains(&nested)
+            event.kind == EventKind::Remove && event.path_kind == PathKind::Directory && event.paths.contains(&nested)
         })
     });
     Ok(())
@@ -114,8 +143,10 @@ fn nonrecursive_coverage_excludes_descendants() -> TestResult {
 fn file_coverage_filters_siblings_and_survives_replacement() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path().canonicalize()?;
-    let file = root.join("watched");
-    let sibling = root.join("unwatched");
+    let file = root.join("database.sqlite");
+    let sibling = root.join("other.txt");
+    let wal = root.join("database.sqlite-wal");
+    std::fs::write(&wal, "baseline")?;
     std::fs::write(&file, "baseline")?;
     let (mut watcher, receive) = watch(&file, false)?;
 
@@ -127,8 +158,8 @@ fn file_coverage_filters_siblings_and_survives_replacement() -> TestResult {
             .any(|event| event.kind == EventKind::Modify && event.paths.contains(&file))
     });
     assert!(
-        events.iter().all(|event| !event.paths.contains(&sibling)),
-        "watching a file through its parent must not leak unrelated sibling events: {events:?}"
+        events.iter().all(|event| event.paths == [file.clone()]),
+        "a live short sibling must not invalidate the parent or leak its own name: {events:?}"
     );
 
     let replacement = root.join("replacement");
@@ -145,10 +176,91 @@ fn file_coverage_filters_siblings_and_survives_replacement() -> TestResult {
             .iter()
             .any(|event| event.kind == EventKind::Modify && event.paths.contains(&file))
     });
+    std::fs::remove_file(&wal)?;
     std::fs::remove_file(&file)?;
+    let events = observe(&mut watcher, &receive, |events| {
+        events
+            .iter()
+            .any(|event| event.kind == EventKind::Remove && event.paths.contains(&file))
+    });
+    assert!(
+        events.iter().all(|event| event.paths == [file.clone()]),
+        "removing the WAL doesn't affect the watched database: {events:?}"
+    );
+    Ok(())
+}
+
+fn invalidates_parent(event: &Event, root: &Path) -> bool {
+    event.kind == EventKind::Modify
+        && event.scope == EventScope::Subtree
+        && event.path_kind == PathKind::Directory
+        && event.paths == [root]
+}
+
+#[test]
+fn file_coverage_handles_short_neighbour_removal_and_rename() -> TestResult {
+    for rename in [false, true] {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let watched = root.join("watched");
+        let sibling = root.join("other.txt");
+        std::fs::write(&watched, "baseline")?;
+        std::fs::write(&sibling, "unrelated")?;
+        let (mut watcher, receive) = watch(&watched, false)?;
+        if rename {
+            std::fs::rename(&sibling, root.join("renamed-sibling"))?;
+        } else {
+            std::fs::remove_file(&sibling)?;
+        }
+        // A subsequent write on the same directory stream bounds the sibling observations.
+        std::fs::write(&watched, "changed")?;
+        let events = observe(&mut watcher, &receive, |events| {
+            events
+                .iter()
+                .any(|event| event.kind == EventKind::Modify && event.paths.contains(&watched))
+        });
+        assert!(
+            events.iter().all(|event| {
+                (event.kind == EventKind::Modify && event.paths == std::slice::from_ref(&watched))
+                    || invalidates_parent(event, &root)
+            }),
+            "only a subtree invalidation may stand in for an ambiguous sibling (rename={rename}): {events:?}"
+        );
+        std::fs::remove_file(&watched)?;
+        observe(&mut watcher, &receive, |events| {
+            events.iter().any(|event| {
+                (event.kind == EventKind::Remove && event.paths.contains(&watched)) || invalidates_parent(event, &root)
+            })
+        });
+    }
+    Ok(())
+}
+
+#[test]
+fn removing_through_a_dos_alias_invalidates_the_long_file_watch() -> TestResult {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let file = root.join("database.sqlite");
+    std::fs::write(&file, "baseline")?;
+    let input: Vec<_> = file.as_os_str().encode_wide().chain([0]).collect();
+    let mut short = vec![0; 32768];
+    // SAFETY: The input is NUL-terminated and the output holds the supplied number of UTF-16 units.
+    let len = unsafe { GetShortPathNameW(input.as_ptr(), short.as_mut_ptr(), short.len() as u32) } as usize;
+    assert!(len > 0 && len < short.len(), "the existing file has a native spelling");
+    let short = OsString::from_wide(&short[..len]);
+    let alias = root.join(Path::new(&short).file_name().expect("the existing file has a name"));
+    if alias == file {
+        // Volumes can disable 8.3 name creation.
+        return Ok(());
+    }
+    let (mut watcher, receive) = watch(&file, false)?;
+    std::fs::remove_file(&alias)?;
     observe(&mut watcher, &receive, |events| {
         events.iter().any(|event| {
-            event.kind == EventKind::Modify && event.path_kind == PathKind::Directory && event.paths.contains(&root)
+            (event.kind == EventKind::Remove && event.paths.contains(&file)) || invalidates_parent(event, &root)
         })
     });
     Ok(())

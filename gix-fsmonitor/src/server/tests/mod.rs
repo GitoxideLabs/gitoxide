@@ -3,7 +3,7 @@ mod source;
 
 use super::*;
 use gix_error::ErrorExt;
-use gix_notify::EventKind;
+use gix_notify::{EventKind, EventScope};
 
 #[cfg(unix)]
 #[test]
@@ -140,21 +140,48 @@ fn complete_coverage_keeps_ignored_candidates_and_directory_ambiguity() {
         paths: vec![root.join("ignored/target/file"), root.join(".git/index")],
         kind: EventKind::Modify,
         path_kind: PathKind::Any,
+        scope: EventScope::Subtree,
     });
     assert_eq!(
         paths,
         Some(vec![b"ignored/target/file".to_vec(), b"ignored/target/file/".to_vec()]),
         "provider coverage ignores Git ignore rules and excludes only administrative files"
     );
-    #[cfg(windows)]
     assert_eq!(
         layout.paths(Event {
             paths: vec![root.clone(), root.join("created")],
             kind: EventKind::Modify,
             path_kind: PathKind::Any,
+            scope: EventScope::Entry,
         }),
-        Some(vec![b"created".to_vec(), b"created/".to_vec()]),
-        "Windows root metadata changes preserve the incremental child candidates"
+        Some(vec![b"created".to_vec()]),
+        "root metadata changes preserve independently reported child candidates"
+    );
+    for (scope, expected) in [
+        (EventScope::Entry, vec![]),
+        (EventScope::Subtree, vec![b"nested/".to_vec()]),
+    ] {
+        assert_eq!(
+            layout.paths(Event {
+                paths: vec![root.join("nested")],
+                kind: EventKind::Modify,
+                path_kind: PathKind::Directory,
+                scope,
+            }),
+            Some(expected),
+            "only subtree hints require recursive reconciliation of a watched directory"
+        );
+    }
+    assert!(
+        layout
+            .paths(Event {
+                paths: vec![root.clone()],
+                kind: EventKind::Modify,
+                path_kind: PathKind::Any,
+                scope: EventScope::Subtree,
+            })
+            .is_none(),
+        "a polled root modification can be the only evidence of a changed child"
     );
     for kind in [EventKind::Any, EventKind::Modify] {
         assert!(
@@ -162,7 +189,8 @@ fn complete_coverage_keeps_ignored_candidates_and_directory_ambiguity() {
                 .paths(Event {
                     paths: vec![root.clone()],
                     kind,
-                    path_kind: PathKind::Directory
+                    path_kind: PathKind::Directory,
+                    scope: EventScope::Subtree,
                 })
                 .is_none(),
             "root-level directory scopes require full invalidation even for vanished Windows names"
@@ -187,7 +215,8 @@ fn git_path_conversion_preserves_non_utf8_bytes_and_rejects_unknown_paths() {
         layout.paths(Event {
             paths: vec![root.join(path)],
             kind: EventKind::Modify,
-            path_kind: PathKind::File
+            path_kind: PathKind::File,
+            scope: EventScope::Entry,
         }),
         Some(vec![b"raw-\xff".to_vec()]),
         "Git's Unix path conversion preserves non-UTF-8 names"
@@ -198,7 +227,8 @@ fn git_path_conversion_preserves_non_utf8_bytes_and_rejects_unknown_paths() {
                 .paths(Event {
                     paths,
                     kind: EventKind::Any,
-                    path_kind: PathKind::Any
+                    path_kind: PathKind::Any,
+                    scope: EventScope::Subtree,
                 })
                 .is_none(),
             "an unlocated event cannot certify an empty change list"
@@ -213,7 +243,8 @@ fn git_path_conversion_preserves_non_utf8_bytes_and_rejects_unknown_paths() {
                 layout.paths(Event {
                     paths: vec![root.join("a\u{308}")],
                     kind: EventKind::Modify,
-                    path_kind: PathKind::File
+                    path_kind: PathKind::File,
+                    scope: EventScope::Entry,
                 }),
                 Some(vec![expected.as_bytes().to_vec()]),
                 "Unicode composition follows repository configuration independently of native event delivery"

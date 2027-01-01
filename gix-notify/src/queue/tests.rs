@@ -6,6 +6,7 @@ fn event(path: &str) -> Event {
         paths: vec![path.into()],
         kind: EventKind::Modify,
         path_kind: PathKind::Any,
+        scope: crate::EventScope::Subtree,
     }
 }
 

@@ -375,6 +375,7 @@ fn an_index_rename_bypasses_batching_only_for_its_own_paths() {
             paths: vec!["/repo/prepared-index".into(), "/repo/.git/index".into()],
             kind: EventKind::Rename,
             path_kind: PathKind::File,
+            scope: plumbing::EventScope::Subtree,
         };
         let mut out = Outcome::default();
         if shared {
@@ -523,6 +524,7 @@ fn event(path: impl Into<PathBuf>, kind: EventKind, path_kind: PathKind) -> Even
         paths: vec![path.into()],
         kind,
         path_kind,
+        scope: plumbing::EventScope::Subtree,
     }
 }
 
@@ -574,6 +576,83 @@ fn additional_paths_keep_component_boundaries_debounce_and_loss_invalidations() 
             lost.worktree, expected.worktree,
             "loss retains custom scopes without built-in checkout coverage"
         );
+    }
+}
+
+#[test]
+fn additional_paths_only_ignore_entry_changes_to_independently_watched_parents() {
+    use plumbing::EventScope::{Entry, Subtree};
+
+    for (path, kind, scope, matched) in [
+        ("/external/application", EventKind::Modify, Entry, false),
+        ("/external/application", EventKind::Modify, Subtree, true),
+        ("/external/application", EventKind::Rename, Subtree, true),
+        // This directory isn't watched, so its modification can be all we see if `application` moved.
+        ("/external", EventKind::Modify, Entry, true),
+        ("/external/application/state", EventKind::Modify, Entry, true),
+    ] {
+        let mut monitor = monitor();
+        let now = Instant::now();
+        monitor.options.worktree_coverage = None;
+        monitor.options.additional_paths = vec![InvalidationPath {
+            id: InvalidationId(1),
+            path: "/external/application/state".into(),
+            changes: Changes::default(),
+        }];
+        monitor
+            .metadata
+            .registered
+            .insert("/external/application".into(), false);
+        let mut change = event(path, kind, PathKind::Any);
+        change.scope = scope;
+        monitor.observe(&change, false, now);
+        let (_, ids) = monitor.take_invalidations(now + monitor.options.metadata_debounce);
+        assert_eq!(!ids.is_empty(), matched, "{kind:?} {scope:?} at {path}");
+    }
+}
+
+#[test]
+fn watched_directory_metadata_does_not_invalidate_git_dependencies() {
+    let now = Instant::now();
+    for metadata in [false, true] {
+        for (path, path_kind, refresh) in [
+            ("/REPO", PathKind::Any, false),
+            ("/REPO/.git", PathKind::Directory, false),
+            ("/repo/.git/info", PathKind::Any, false),
+            ("/repo/.git/info/exclude", PathKind::Any, true),
+            ("/repo/.git/config", PathKind::Any, true),
+            ("/repo/.git/refs/heads", PathKind::Directory, false),
+            ("/repo/.git/refs/heads/main", PathKind::Any, metadata),
+            ("/repo/unwatched", PathKind::Directory, true),
+        ] {
+            let mut monitor = monitor();
+            monitor.options.metadata = metadata;
+            monitor.ignore_case = true;
+            monitor.metadata.registered = BTreeMap::from([
+                ("/repo".into(), false),
+                ("/repo/.git".into(), false),
+                ("/repo/.git/info".into(), false),
+                ("/repo/.git/refs".into(), true),
+            ]);
+            for path in ["/repo/.git/info/exclude", "/repo/unwatched/missing/exclude"] {
+                monitor.layout.dependencies.push(Dependency {
+                    path: path.into(),
+                    kind: DependencyKind::Ignore,
+                });
+            }
+            let mut change = event(path, EventKind::Modify, path_kind);
+            change.scope = plumbing::EventScope::Entry;
+            monitor.observe(&change, false, now);
+            let changes = monitor.take_changes(now + monitor.options.metadata_debounce);
+            assert_eq!(
+                !changes.is_empty(),
+                refresh,
+                "{path} with metadata={metadata}: {changes:?}"
+            );
+            if !refresh {
+                assert!(monitor.maintenance.is_none(), "no watch refresh for {path}");
+            }
+        }
     }
 }
 
@@ -1234,6 +1313,37 @@ fn precomposition_preserves_native_scopes_below_a_decomposed_root() {
 }
 
 #[test]
+fn worktree_directory_scope_depends_on_child_coverage() {
+    use plumbing::EventScope::{Entry, Subtree};
+
+    let now = Instant::now();
+    for (path, path_kind, scope, recursive, invalidated) in [
+        ("/repo", PathKind::Any, Entry, false, false),
+        ("/repo/src", PathKind::Directory, Entry, true, false),
+        ("/repo/src", PathKind::Directory, Subtree, true, true),
+        ("/repo/src/deep", PathKind::Directory, Entry, true, false),
+        ("/repo/src/deep", PathKind::Directory, Entry, false, true),
+        ("/repo/src/file", PathKind::Any, Entry, true, true),
+    ] {
+        let mut monitor = monitor();
+        monitor.worktree.registered.insert("/repo/src".into(), recursive);
+        let mut change = event(path, EventKind::Modify, path_kind);
+        change.scope = scope;
+        monitor.observe(&change, true, now);
+        assert_eq!(
+            monitor.take_changes(now).worktree.is_some(),
+            invalidated,
+            "{change:?}, recursive={recursive}"
+        );
+        assert_eq!(
+            monitor.maintenance.is_some(),
+            invalidated && path_kind == PathKind::Directory,
+            "only directory hints that can include child changes need inventory maintenance: {change:?}"
+        );
+    }
+}
+
+#[test]
 fn directory_replacement_rebuilds_native_handles() {
     let now = Instant::now();
     let mut monitor = monitor();
@@ -1508,6 +1618,7 @@ fn pathless_events_and_lost_coverage_invalidate_conservatively() {
             paths: Vec::new(),
             kind,
             path_kind: PathKind::File,
+            scope: plumbing::EventScope::Subtree,
         };
         let mut monitor = monitor();
         monitor.process_batch(true, batch(None, vec![event]), now, &mut Outcome::default());

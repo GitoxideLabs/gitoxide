@@ -90,7 +90,12 @@ pub fn function(
             writeln!(err, "Notification error: {error:?}").or_error()?;
         }
         for event in batch.events {
-            writeln!(out, "{:?} ({:?}): {:?}", event.kind, event.path_kind, event.paths).or_error()?;
+            writeln!(
+                out,
+                "{:?} ({:?}, {:?}): {:?}",
+                event.kind, event.path_kind, event.scope, event.paths
+            )
+            .or_error()?;
         }
         out.flush().or_error()?;
         err.flush().or_error()?;

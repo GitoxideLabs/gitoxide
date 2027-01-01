@@ -1141,7 +1141,7 @@ fn all_coverage_services_an_index_symlink_loop_without_opening_a_repository() ->
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", all(windows, feature = "status-monitor")))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod topology {
     use super::*;
 
@@ -1191,7 +1191,7 @@ mod topology {
             let outside = gix_testtools::tempfile::tempdir()?;
             let moved = outside.path().join("dir");
             std::fs::rename(root.join("dir"), &moved)?;
-            std::fs::write(root.join("sibling/file"), "also untracked")?;
+            std::fs::write(root.join("sibling/long-filename"), "also untracked")?;
             let (mut removed, mut sibling) = (false, false);
             wait_for(&mut project, &repo, "directory removal and sibling write", |out| {
                 assert!(
@@ -1204,7 +1204,7 @@ mod topology {
                             "removal lost incremental coverage: shared={shared}, recursive subscriber={recursive_subscriber}"
                         )
                     };
-                    sibling |= paths.iter().any(|change| change.path == "sibling/file");
+                    sibling |= paths.iter().any(|change| change.path == "sibling/long-filename");
                 }
                 removed |= out.statistics.removed != 0;
                 removed && sibling
@@ -1220,7 +1220,7 @@ mod topology {
             );
 
             std::fs::rename(&moved, root.join("dir"))?;
-            std::fs::remove_file(root.join("sibling/file"))?;
+            std::fs::remove_file(root.join("sibling/long-filename"))?;
             let (mut added, mut restored, mut sibling) = (false, false, false);
             wait_for(
                 &mut project,
@@ -1235,9 +1235,7 @@ mod topology {
                             )
                         };
                         restored |= paths.iter().any(|change| change.path == "dir");
-                        sibling |= paths
-                            .iter()
-                            .any(|change| change.path == "sibling/file" || cfg!(windows) && change.path == "sibling");
+                        sibling |= paths.iter().any(|change| change.path == "sibling/long-filename");
                     }
                     added |= out.statistics.added != 0;
                     added && restored && sibling
@@ -1301,6 +1299,113 @@ mod topology {
         Ok(())
     }
 
+    #[test]
+    fn additional_paths_ignore_changes_to_neighbouring_files() -> TestResult {
+        let (repo, _keep) = crate::util::basic_rw_repo()?;
+        let directory = repo.git_dir().join("application");
+        std::fs::create_dir(&directory)?;
+        let [state, neighbour] = ["database.sqlite", "database.sqlite-wal"].map(|name| directory.join(name));
+        std::fs::write(&state, "before")?;
+        let ids = [InvalidationId(1), InvalidationId(2)];
+        let mut monitor = repo.monitor(Options {
+            worktree_coverage: None,
+            additional_paths: [&state, &neighbour]
+                .into_iter()
+                .zip(ids)
+                .map(|(path, id)| InvalidationPath {
+                    id,
+                    path: path.clone(),
+                    changes: Changes::default(),
+                })
+                .collect(),
+            ..Options::default()
+        })?;
+        let mut reported_until_quiet = |description: &str| {
+            let (mut reported, mut quiet_since) = (Vec::new(), Instant::now());
+            wait_for(&mut monitor, &repo, description, |out| {
+                reported.extend_from_slice(&out.additional_invalidations);
+                if out.statistics.received != 0 || !out.additional_invalidations.is_empty() {
+                    quiet_since = Instant::now();
+                }
+                !reported.is_empty() && quiet_since.elapsed() >= Duration::from_millis(500)
+            });
+            reported.sort();
+            reported.dedup();
+            reported
+        };
+        assert_eq!(
+            reported_until_quiet("the baseline"),
+            ids,
+            "registration reports all paths"
+        );
+        std::fs::write(&neighbour, "created")?;
+        assert_eq!(
+            reported_until_quiet("the creation"),
+            ids[1..],
+            "creating a file only affects that file"
+        );
+        std::fs::remove_file(&neighbour)?;
+        assert_eq!(
+            reported_until_quiet("the removal"),
+            ids[1..],
+            "removing a file only affects that file"
+        );
+        std::fs::write(&state, "after")?;
+        assert_eq!(
+            reported_until_quiet("the write"),
+            ids[..1],
+            "changes to the other file are still reported"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn additional_paths_use_polled_parent_changes_for_timestamp_preserving_replacements() -> TestResult {
+        use gix::notify::plumbing::{self, BackendMode, WatchPool};
+
+        let repo = crate::basic_repo()?;
+        let fixture = gix_testtools::tempfile::tempdir()?;
+        let directory = fixture.path().join("application");
+        std::fs::create_dir(&directory)?;
+        let state = directory.join("state");
+        let replacement = fixture.path().join("replacement");
+        std::fs::write(&state, "before")?;
+        std::fs::write(&replacement, "change")?;
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)?
+            .set_modified(state.metadata()?.modified()?)?;
+        let id = InvalidationId(1);
+        let mut monitor = repo.monitor(Options {
+            watch_pool: Some(WatchPool::new(plumbing::Options {
+                backend: BackendMode::Poll,
+                poll_interval: Duration::from_millis(50),
+                ..Default::default()
+            })?),
+            worktree_coverage: None,
+            metadata: false,
+            additional_paths: vec![InvalidationPath {
+                id,
+                path: state.clone(),
+                changes: Changes::default(),
+            }],
+            ..Options::default()
+        })?;
+        let mut baseline = false;
+        wait_for(&mut monitor, &repo, "the polling baseline", |out| {
+            baseline |= out.additional_invalidations == [id];
+            baseline && out.coverage == CoverageStatus::Healthy
+        });
+        // PollWatcher compares directory timestamps at whole-second precision. Only the
+        // directory changes between snapshots, not the file's name, size or timestamp.
+        std::thread::sleep(Duration::from_secs(1));
+        std::fs::rename(replacement, state)?;
+        wait_for(&mut monitor, &repo, "the polled parent modification", |out| {
+            out.additional_invalidations == [id]
+        });
+        Ok(())
+    }
+
     pub(super) fn wait_for(
         monitor: &mut RepositoryMonitor,
         repo: &gix::Repository,
@@ -1322,6 +1427,7 @@ mod topology {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux", feature = "status-monitor"))]
     pub(super) fn wait_for_file_change(
         monitor: &mut RepositoryMonitor,
         repo: &gix::Repository,

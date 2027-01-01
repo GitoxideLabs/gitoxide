@@ -103,6 +103,7 @@ fn observe(queue: &OwnedFd, mut files: Vec<FileWatch>, sender: &queue::Sender, i
                     paths: vec![file.path.clone()],
                     kind: EventKind::Modify,
                     path_kind: PathKind::File,
+                    scope: crate::EventScope::Entry,
                 });
             }
         }
