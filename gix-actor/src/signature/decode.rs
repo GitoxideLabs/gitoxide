@@ -2,6 +2,7 @@ pub(crate) mod function {
     use bstr::ByteSlice;
     use gix_error::OptionExt;
     use gix_error::Result;
+    use gix_error::ResultExt;
     use gix_error::validation;
 
     use crate::{IdentityRef, SignatureRef};
@@ -16,9 +17,11 @@ pub(crate) mod function {
         let time_len = i.iter().position(|b| !is_time_byte(*b)).unwrap_or(i.len());
         let (time, rest) = i.split_at(time_len);
         *i = rest;
-        // SAFETY: The parser validated that there are only ASCII characters with `is_time_byte()`.
-        #[expect(unsafe_code)]
-        let time = unsafe { std::str::from_utf8_unchecked(time) };
+        // `is_time_byte()` accepted only ASCII bytes, so this conversion cannot fail. Validate it
+        // rather than assume it, so the crate needs no `unsafe` code to build the `&str`.
+        let time = time
+            .to_str()
+            .or_raise(|| validation("Signature time contains non-ASCII bytes"))?;
 
         Ok(SignatureRef {
             name: identity.name,
