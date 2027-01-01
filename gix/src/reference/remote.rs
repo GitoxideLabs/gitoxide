@@ -63,6 +63,7 @@ impl<'repo> Reference<'repo> {
     }
 
     /// Count commits unique to this local branch (`ahead`) and to its upstream (`behind`).
+    /// Use `options` to control accuracy without a commit-graph as in [`crate::Repository::ahead_behind_counts()`].
     ///
     /// Return `None` for references other than local branches, or if the upstream is unconfigured, unmapped, or missing.
     /// Invalid tracking configuration and failures reading refs or history are errors.
@@ -71,7 +72,10 @@ impl<'repo> Reference<'repo> {
     /// allowed by the repository's [configuration section filter](crate::open::Options::filter_config_section()).
     /// If an upstream reference is found, this peels the branch in place as in [`peel_to_id()`](Self::peel_to_id()).
     #[cfg(feature = "revision")]
-    pub fn ahead_behind_counts(&mut self) -> Result<Option<gix_revision::ahead_behind_counts::Outcome>> {
+    pub fn ahead_behind_counts(
+        &mut self,
+        options: gix_revision::ahead_behind_counts::Options,
+    ) -> Result<Option<gix_revision::ahead_behind_counts::Outcome>> {
         if self.name().category() != Some(Category::LocalBranch) {
             return Ok(None);
         }
@@ -83,7 +87,7 @@ impl<'repo> Reference<'repo> {
         };
         let tip_commit_id = self.peel_to_id()?;
         self.repo
-            .ahead_behind_counts(tip_commit_id, upstream.peel_to_id()?)
+            .ahead_behind_counts(tip_commit_id, upstream.peel_to_id()?, options)
             .map(Some)
     }
 }

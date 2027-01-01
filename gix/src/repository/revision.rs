@@ -207,9 +207,12 @@ impl crate::Repository {
         gix_revision::merge_base::is_ancestor(ancestor_commit_id.into(), descendant_commit_id.into(), graph)
     }
 
-    /// Count commits reachable exclusively from `tip_commit_id` or `base_commit_id`, matching
-    /// `git rev-list --left-right --count tip...base`. The result's `ahead` count belongs to the tip,
-    /// and its `behind` count belongs to the base. Equal commits return zero for both counts.
+    /// Count commits reachable exclusively from `tip_commit_id` or `base_commit_id`.
+    /// With a commit-graph the result is exact. Without one, the default `options` allow a date cutoff
+    /// that can overcount with skewed commit dates. Set [`require_exact`](gix_revision::ahead_behind_counts::Options::require_exact)
+    /// to prevent this.
+    /// The result's `ahead` count belongs to the tip, and its `behind` count belongs to the base.
+    /// Equal commits return zero for both counts.
     /// Shallow boundaries and missing parent objects end the available history; both input commits must exist.
     /// Active object replacements are respected.
     ///
@@ -221,25 +224,30 @@ impl crate::Repository {
         &self,
         tip_commit_id: impl Into<gix_hash::ObjectId>,
         base_commit_id: impl Into<gix_hash::ObjectId>,
+        options: gix_revision::ahead_behind_counts::Options,
     ) -> Result<gix_revision::ahead_behind_counts::Outcome> {
         let mut graph = self.revision_graph()?;
-        self.ahead_behind_counts_with_graph(tip_commit_id, base_commit_id, &mut graph)
+        self.ahead_behind_counts_with_graph(tip_commit_id, base_commit_id, &mut graph, options)
     }
 
-    /// Count commits unique to the checked-out branch and its upstream, as in
-    /// `git rev-list --left-right --count HEAD...@{upstream}`.
+    /// Count commits unique to the checked-out branch and its upstream, using `options` to control
+    /// accuracy without a commit-graph as in [`Self::ahead_behind_counts()`].
     ///
     /// Return `None` for a detached or unborn HEAD. Otherwise, see
     /// [`Reference::ahead_behind_counts()`](crate::Reference::ahead_behind_counts()) for how the upstream is resolved.
     #[cfg(feature = "revision")]
-    pub fn head_ahead_behind_counts(&self) -> Result<Option<gix_revision::ahead_behind_counts::Outcome>> {
+    pub fn head_ahead_behind_counts(
+        &self,
+        options: gix_revision::ahead_behind_counts::Options,
+    ) -> Result<Option<gix_revision::ahead_behind_counts::Outcome>> {
         match self.head_ref()? {
-            Some(mut branch) => branch.ahead_behind_counts(),
+            Some(mut branch) => branch.ahead_behind_counts(options),
             None => Ok(None),
         }
     }
 
-    /// Like [`ahead_behind_counts()`](Self::ahead_behind_counts()), but reuses cached commits in `graph`.
+    /// Like [`Self::ahead_behind_counts()`], but reuses cached commits in `graph`.
+    /// The same `options` control accuracy when `graph` has no commit-graph.
     /// Its flags are automatically cleared. Traversal failures are returned as errors.
     /// The supplied graph is used as-is. To traverse the repository's visible history, build it with
     /// [`Self::revision_graph()`].
@@ -253,13 +261,9 @@ impl crate::Repository {
         tip_commit_id: impl Into<gix_hash::ObjectId>,
         base_commit_id: impl Into<gix_hash::ObjectId>,
         graph: &mut gix_revwalk::Graph<'_, '_, gix_revwalk::graph::Commit<gix_revision::merge_base::Flags>>,
+        options: gix_revision::ahead_behind_counts::Options,
     ) -> Result<gix_revision::ahead_behind_counts::Outcome> {
-        gix_revision::ahead_behind_counts(
-            tip_commit_id.into(),
-            base_commit_id.into(),
-            graph,
-            gix_revision::ahead_behind_counts::Options { require_exact: true },
-        )
+        gix_revision::ahead_behind_counts(tip_commit_id.into(), base_commit_id.into(), graph, options)
     }
 
     /// Start a containment query for an existing `target_commit_id`, using the supplied `graph` as-is.

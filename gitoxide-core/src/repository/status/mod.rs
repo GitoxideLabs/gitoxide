@@ -205,7 +205,11 @@ fn print_ahead_behind(repo: &gix::Repository, out: &mut dyn io::Write) -> Result
     let tip_commit_id = branch.peel_to_id()?;
     let base_commit_id = upstream.peel_to_id()?;
     let counts = repo
-        .ahead_behind_counts(tip_commit_id, base_commit_id)
+        .ahead_behind_counts(
+            tip_commit_id,
+            base_commit_id,
+            gix::revision::plumbing::ahead_behind_counts::Options { require_exact: true },
+        )
         .or_raise(|| message("Could not count commits ahead of and behind the current branch's upstream"))?;
     writeln!(
         out,

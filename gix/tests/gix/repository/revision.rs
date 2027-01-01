@@ -76,7 +76,7 @@ fn head_ahead_behind_counts_match_git_when_tracking_config_is_trusted() -> TestR
                 .split_once('\t')
                 .expect("Git emits tab-separated counts");
             assert_eq!(
-                repo.head_ahead_behind_counts()?,
+                repo.head_ahead_behind_counts(Default::default())?,
                 (trust == Trust::Full).then_some(Outcome {
                     ahead: ahead.parse()?,
                     behind: behind.parse()?
@@ -88,7 +88,11 @@ fn head_ahead_behind_counts_match_git_when_tracking_config_is_trusted() -> TestR
 
     for case in ["excluded", "gone", "unconfigured", "unborn"] {
         let repo = crate::util::named_subrepo_opts(fixture, case, crate::util::restricted())?;
-        assert_eq!(repo.head_ahead_behind_counts()?, None, "{case}: no upstream to count");
+        assert_eq!(
+            repo.head_ahead_behind_counts(Default::default())?,
+            None,
+            "{case}: no upstream to count"
+        );
     }
 
     let repo = crate::util::named_subrepo_opts(
@@ -96,9 +100,14 @@ fn head_ahead_behind_counts_match_git_when_tracking_config_is_trusted() -> TestR
         "detached",
         crate::util::restricted().config_overrides(["branch.main.remote=.", "branch.main.merge=refs/heads/topic"]),
     )?;
-    assert_eq!(repo.head_ahead_behind_counts()?, None, "HEAD is detached");
     assert_eq!(
-        repo.find_reference("refs/heads/main")?.ahead_behind_counts()?,
+        repo.head_ahead_behind_counts(Default::default())?,
+        None,
+        "HEAD is detached"
+    );
+    assert_eq!(
+        repo.find_reference("refs/heads/main")?
+            .ahead_behind_counts(Default::default())?,
         Some(Outcome { ahead: 2, behind: 1 }),
         "a local branch can be compared with its upstream without checking it out"
     );
@@ -109,7 +118,7 @@ fn head_ahead_behind_counts_match_git_when_tracking_config_is_trusted() -> TestR
         crate::util::restricted().filter_config_section(|meta| meta.source != gix::config::Source::Local),
     )?;
     assert_eq!(
-        repo.head_ahead_behind_counts()?,
+        repo.head_ahead_behind_counts(Default::default())?,
         None,
         "explicit section filters still apply"
     );
@@ -120,7 +129,7 @@ fn head_ahead_behind_counts_match_git_when_tracking_config_is_trusted() -> TestR
         crate::util::restricted().config_overrides(["remote.origin.fetch=refs/heads/**:refs/tracking/*"]),
     )?;
     assert!(
-        repo.head_ahead_behind_counts().is_err(),
+        repo.head_ahead_behind_counts(Default::default()).is_err(),
         "a malformed fetch refspec is an error"
     );
     Ok(())
@@ -594,7 +603,7 @@ fn replacements_disable_automatic_commit_graphs_like_git() -> TestResult {
         "ignored replacements retain original ancestry"
     );
     assert_eq!(
-        repo.ahead_behind_counts(tip_commit_id, root_commit_id)?,
+        repo.ahead_behind_counts(tip_commit_id, root_commit_id, Default::default())?,
         gix::revision::plumbing::ahead_behind_counts::Outcome { ahead: 2, behind: 0 },
         "ignored replacements retain original counts"
     );
@@ -652,12 +661,12 @@ fn assert_history_queries_match_git(
             behind: behind.parse()?,
         };
         assert_eq!(
-            repo.ahead_behind_counts(tip_commit_id, base_commit_id)?,
+            repo.ahead_behind_counts(tip_commit_id, base_commit_id, Default::default())?,
             expected,
             "counts match Git: {line}"
         );
         assert_eq!(
-            repo.ahead_behind_counts_with_graph(tip_commit_id, base_commit_id, graph)?,
+            repo.ahead_behind_counts_with_graph(tip_commit_id, base_commit_id, graph, Default::default())?,
             expected,
             "reused counts match Git: {line}"
         );
