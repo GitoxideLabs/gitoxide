@@ -7,7 +7,7 @@ use std::{
 use gix_error::{Result, message};
 use gix_parallel::{Mutable, OwnShared, lock};
 
-use crate::{Budget, EventKind, Loss, Options, PathKind, Watch, Watcher, WatcherBackend, queue};
+use crate::{Budget, EventScope, Loss, Options, PathKind, Watch, Watcher, WatcherBackend, queue};
 
 type Queue = OwnShared<Mutable<queue::State>>;
 type Pending = BTreeMap<usize, (Queue, BTreeMap<PathBuf, bool>)>;
@@ -626,13 +626,8 @@ fn distribute(source: &Queue, subscribers: &Subscribers, files_only: bool) {
                     if files_only {
                         return event.paths.iter().any(|path| subscriber.paths.contains_key(path));
                     }
-                    // Windows may widen an unresolved name to a parent modification.
-                    let may_affect_descendants = cfg!(windows) && event.path_kind == PathKind::Directory
-                        || event.path_kind != PathKind::File
-                            && matches!(
-                                event.kind,
-                                EventKind::Create | EventKind::Remove | EventKind::Rename | EventKind::Any
-                            );
+                    let may_affect_descendants =
+                        event.scope == EventScope::Subtree && event.path_kind != PathKind::File;
                     event
                         .paths
                         .iter()

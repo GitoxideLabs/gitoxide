@@ -196,6 +196,7 @@ impl Read {
                         event.kind = EventKind::Modify;
                     }
                     event.path_kind = PathKind::Directory;
+                    event.scope = crate::EventScope::Subtree;
                 }
                 if direct && self.scope.directory {
                     if matches!(event.kind, EventKind::Remove | EventKind::Rename)

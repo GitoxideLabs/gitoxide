@@ -375,6 +375,7 @@ fn an_index_rename_bypasses_batching_only_for_its_own_paths() {
             paths: vec!["/repo/prepared-index".into(), "/repo/.git/index".into()],
             kind: EventKind::Rename,
             path_kind: PathKind::File,
+            scope: plumbing::EventScope::Subtree,
         };
         let mut out = Outcome::default();
         if shared {
@@ -523,6 +524,7 @@ fn event(path: impl Into<PathBuf>, kind: EventKind, path_kind: PathKind) -> Even
         paths: vec![path.into()],
         kind,
         path_kind,
+        scope: plumbing::EventScope::Subtree,
     }
 }
 
@@ -1543,6 +1545,7 @@ fn pathless_events_and_lost_coverage_invalidate_conservatively() {
             paths: Vec::new(),
             kind,
             path_kind: PathKind::File,
+            scope: plumbing::EventScope::Subtree,
         };
         let mut monitor = monitor();
         monitor.process_batch(true, batch(None, vec![event]), now, &mut Outcome::default());
