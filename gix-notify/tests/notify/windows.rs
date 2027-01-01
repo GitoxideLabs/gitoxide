@@ -63,7 +63,7 @@ fn recursive_delivery_preserves_unicode_and_vanished_names() -> TestResult {
     std::fs::create_dir(&nested)?;
     let (mut watcher, receive) = watch(&root, true)?;
 
-    let original = nested.join("日本語-🦀");
+    let original = nested.join("日本語-🦀.sqlite-wal");
     let renamed = nested.join("Änderung-🦀");
     std::fs::write(&original, "created immediately after registration")?;
     observe(&mut watcher, &receive, |events| {
@@ -86,18 +86,31 @@ fn recursive_delivery_preserves_unicode_and_vanished_names() -> TestResult {
             .any(|event| event.kind == EventKind::Remove && event.paths.contains(&renamed))
     }));
     assert!(
-        events.iter().all(|event| event.path_kind != PathKind::Directory),
+        !events
+            .iter()
+            .any(|event| event.path_kind == PathKind::Directory && event.scope == EventScope::Subtree),
         "a vanished name doesn't invalidate the other entries of its directory: {events:?}"
     );
-    // A literal name and an unresolved DOS alias are indistinguishable after removal.
-    let ambiguous = nested.join("LONGNA~1.TXT");
-    std::fs::write(&ambiguous, "temporary")?;
-    std::fs::remove_file(&ambiguous)?;
-    observe(&mut watcher, &receive, |events| {
-        events.iter().any(|event| {
-            event.kind == EventKind::Modify && event.scope == EventScope::Subtree && event.paths.contains(&nested)
-        })
-    });
+    // Full records can distinguish literal names from aliases. Legacy reads cannot.
+    for name in ["LONGNA~1.TXT", "PLAIN.TXT"] {
+        let ambiguous = nested.join(name);
+        std::fs::write(&ambiguous, "temporary")?;
+        observe(&mut watcher, &receive, |events| {
+            events
+                .iter()
+                .any(|event| event.kind == EventKind::Create && event.paths.contains(&ambiguous))
+        });
+        std::fs::remove_file(&ambiguous)?;
+        observe(&mut watcher, &receive, |events| {
+            events.iter().any(|event| {
+                (event.kind == EventKind::Remove && event.paths.contains(&ambiguous))
+                    || (event.kind == EventKind::Modify
+                        && event.scope == EventScope::Subtree
+                        && event.path_kind == PathKind::Directory
+                        && event.paths.contains(&nested))
+            })
+        });
+    }
     std::fs::remove_dir(&nested)?;
     observe(&mut watcher, &receive, |events| {
         events.iter().any(|event| {
@@ -133,7 +146,7 @@ fn nonrecursive_coverage_excludes_descendants() -> TestResult {
 fn file_coverage_filters_siblings_and_survives_replacement() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path().canonicalize()?;
-    let file = root.join("watched");
+    let file = root.join("database.sqlite-wal");
     let sibling = root.join("unwatched");
     std::fs::write(&file, "baseline")?;
     let (mut watcher, receive) = watch(&file, false)?;

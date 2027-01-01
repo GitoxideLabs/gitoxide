@@ -1,7 +1,7 @@
 use std::{
     cell::UnsafeCell,
     collections::BTreeSet,
-    ffi::OsString,
+    ffi::{OsString, c_void},
     fs::File,
     io,
     mem::size_of,
@@ -14,7 +14,8 @@ use std::{
 
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, INVALID_HANDLE_VALUE,
+        ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_PARAMETER,
+        ERROR_IO_PENDING, ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, HANDLE, INVALID_HANDLE_VALUE,
     },
     Globalization::{CSTR_EQUAL, CompareStringOrdinal},
     Storage::FileSystem::{
@@ -23,12 +24,17 @@ use windows_sys::Win32::{
         FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
         FILE_NOTIFY_CHANGE_SECURITY, FILE_NOTIFY_CHANGE_SIZE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
         FILE_SHARE_WRITE, FileCaseSensitiveInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-        OPEN_EXISTING, ReadDirectoryChangesW,
+        OPEN_EXISTING, ReadDirectoryChangesW, ReadDirectoryNotifyFullInformation,
     },
-    System::IO::{CancelIoEx, CreateIoCompletionPort, OVERLAPPED},
+    System::{
+        IO::{CancelIoEx, CreateIoCompletionPort, LPOVERLAPPED_COMPLETION_ROUTINE, OVERLAPPED},
+        LibraryLoader::{GetModuleHandleA, GetProcAddress},
+        SystemServices::FILE_CS_FLAG_CASE_SENSITIVE_DIR,
+    },
 };
 
-use crate::{Event, EventKind, PathKind};
+use super::decode;
+use crate::{Event, EventKind, EventScope, PathKind};
 
 // Network directory notifications reject buffers larger than 64 KiB. u32 provides DWORD alignment.
 const BUFFER_WORDS: usize = 16 * 1024;
@@ -40,6 +46,34 @@ const FILTER: u32 = FILE_NOTIFY_CHANGE_FILE_NAME
     | FILE_NOTIFY_CHANGE_CREATION
     | FILE_NOTIFY_CHANGE_SECURITY;
 
+type ReadDirectoryChangesEx = unsafe extern "system" fn(
+    HANDLE,
+    *mut c_void,
+    u32,
+    i32,
+    u32,
+    *mut u32,
+    *mut OVERLAPPED,
+    LPOVERLAPPED_COMPLETION_ROUTINE,
+    i32,
+) -> i32;
+
+fn read_directory_changes_ex() -> Option<ReadDirectoryChangesEx> {
+    // SAFETY: Kernel32 is loaded for the lifetime of this process. Both names are
+    // NUL-terminated and the function type matches the documented system ABI.
+    unsafe {
+        let module = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
+        if module.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(module, c"ReadDirectoryChangesExW".as_ptr().cast())?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            ReadDirectoryChangesEx,
+        >(proc))
+    }
+}
+
 pub(super) struct Read {
     pub(super) path: PathBuf,
     scope: super::Scope,
@@ -50,6 +84,7 @@ pub(super) struct Read {
     // The kernel mutates these allocations while the worker inspects the remaining fields.
     buffer: Box<UnsafeCell<[u32; BUFFER_WORDS]>>,
     overlapped: Box<UnsafeCell<OVERLAPPED>>,
+    full: Option<ReadDirectoryChangesEx>,
     pending: bool,
 }
 
@@ -71,6 +106,7 @@ impl Read {
             children: BTreeSet::new(),
             buffer: Box::new(UnsafeCell::new([0; BUFFER_WORDS])),
             overlapped: Box::new(UnsafeCell::new(OVERLAPPED::default())),
+            full: read_directory_changes_ex(),
             pending: false,
         };
         out.check_root()?;
@@ -81,32 +117,68 @@ impl Read {
         if self.pending {
             return Err(io::Error::other("a directory notification read is already pending"));
         }
-        // SAFETY: The preceding completion was dequeued (or this is the first read), so no native
-        // operation accesses the status block. Its stable allocation is exclusively owned here.
-        unsafe { self.overlapped.get().write(OVERLAPPED::default()) };
-        // SAFETY: No read is pending. Both boxed allocations remain at fixed addresses until
-        // Streams dequeues the completion, including after cancellation. UnsafeCell permits the
-        // kernel's writes while the worker reads unrelated fields through shared references.
-        let success = unsafe {
-            ReadDirectoryChangesW(
-                self.file.as_raw_handle(),
-                self.buffer.get().cast(),
-                size_of::<[u32; BUFFER_WORDS]>() as u32,
-                self.scope.recursive.into(),
-                FILTER,
-                std::ptr::null_mut(),
-                self.overlapped.get(),
-                None,
-            )
-        } != 0;
-        if !success {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
-                return Err(error);
+        loop {
+            let file = self.file.as_raw_handle();
+            let buffer = self.buffer.get().cast();
+            let size = size_of::<[u32; BUFFER_WORDS]>() as u32;
+            let recursive = self.scope.recursive.into();
+            let overlapped = self.overlapped.get();
+            // SAFETY: No read is pending. Both boxed allocations remain at fixed addresses until
+            // Streams dequeues the completion, including after cancellation. UnsafeCell permits the
+            // kernel's writes while the worker reads unrelated fields through shared references.
+            let success = unsafe {
+                overlapped.write(OVERLAPPED::default());
+                match self.full {
+                    Some(read) => read(
+                        file,
+                        buffer,
+                        size,
+                        recursive,
+                        FILTER,
+                        std::ptr::null_mut(),
+                        overlapped,
+                        None,
+                        ReadDirectoryNotifyFullInformation,
+                    ),
+                    None => ReadDirectoryChangesW(
+                        file,
+                        buffer,
+                        size,
+                        recursive,
+                        FILTER,
+                        std::ptr::null_mut(),
+                        overlapped,
+                        None,
+                    ),
+                }
+            } != 0;
+            if !success {
+                let error = io::Error::last_os_error();
+                if self.fallback(&error) {
+                    continue;
+                }
+                if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+                    return Err(error);
+                }
             }
+            self.pending = true;
+            return Ok(());
         }
-        self.pending = true;
-        Ok(())
+    }
+
+    // Older kernels may export ExW but reject the full information class. Support
+    // also varies by filesystem, so only downgrade this handle, at most once.
+    pub(super) fn fallback(&mut self, error: &io::Error) -> bool {
+        matches!(
+            error.raw_os_error().map(|code| code as u32),
+            Some(
+                ERROR_INVALID_FUNCTION
+                    | ERROR_INVALID_LEVEL
+                    | ERROR_INVALID_PARAMETER
+                    | ERROR_NOT_SUPPORTED
+                    | ERROR_CALL_NOT_IMPLEMENTED
+            )
+        ) && self.full.take().is_some()
     }
 
     pub(super) fn complete(&mut self) {
@@ -170,61 +242,69 @@ impl Read {
         // SAFETY: The completed read no longer accesses this initialized allocation; the byte
         // count has been bounded by its size. Decoding copies all paths before the next native read.
         let buffer = unsafe { std::slice::from_raw_parts(self.buffer.get().cast::<u8>(), bytes as usize) };
-        let mut events = super::decode::events(&self.path, buffer)?;
+        let records = decode::records(&self.path, buffer, self.full.is_some())?;
+        self.resolve(records)
+    }
+
+    fn resolve(&mut self, records: Vec<decode::Record>) -> io::Result<Vec<Event>> {
+        let mut events = Vec::with_capacity(records.len());
         let mut refresh_names = false;
-        for event in &mut events {
-            for path in &mut event.paths {
-                let (mut resolved, widened) = super::decode::long_path_or_parent(path, &self.path)?;
-                let direct = path.parent() == Some(&self.path);
-                if widened {
-                    // An exact, previously observed directory name is not a short alias.
-                    // Descendant deletions can arrive after that entire subtree vanished.
-                    if resolved == self.path
-                        && let Ok(relative) = path.strip_prefix(&self.path)
-                        && let Some(name) = relative.iter().next()
-                        && self.children.contains(name)
-                    {
-                        resolved.push(name);
-                    }
-                    if resolved != *path {
-                        // An unresolved alias might have retired a cached long name.
-                        // Don't use stale evidence for later records in this buffer.
-                        if resolved == self.path && self.scope.directory {
-                            self.children.clear();
-                            refresh_names = true;
-                        }
-                        event.kind = EventKind::Modify;
-                    }
-                    event.path_kind = PathKind::Directory;
-                    event.scope = crate::EventScope::Subtree;
+        for decode::Record {
+            path,
+            kind,
+            name,
+            departed,
+            mut path_kind,
+        } in records
+        {
+            let (resolved, widened) = decode::long_path_or_parent(&path, &self.path, name, departed, &self.children)?;
+            if widened {
+                // An unresolved alias might have retired a cached long name.
+                // Don't use stale evidence for later records in this buffer.
+                if resolved == self.path && self.scope.directory {
+                    self.children.clear();
+                    refresh_names = true;
                 }
-                if direct && self.scope.directory {
-                    if matches!(event.kind, EventKind::Remove | EventKind::Rename)
-                        && let Some(name) = path.file_name()
-                        && self.children.remove(name)
-                    {
-                        event.path_kind = PathKind::Directory;
-                    }
-                    if !widened
-                        && matches!(event.kind, EventKind::Create | EventKind::Rename)
-                        && resolved.symlink_metadata().is_ok_and(|metadata| metadata.is_dir())
-                        && let Some(name) = resolved.file_name()
-                    {
-                        self.children.insert(name.to_owned());
-                    }
+                if self.scope.directory || resolved == self.path {
+                    events.push(super::directory_event(resolved, EventKind::Modify));
                 }
-                *path = resolved;
+                continue;
             }
+            // Widened parent invalidations above must reach file watches too: the
+            // unresolved name may have been an alias of the watched file itself.
+            if !self.scope.directory && !self.accepts_file(&resolved) {
+                continue;
+            }
+            if self.scope.directory && path.parent() == Some(&self.path) {
+                if departed
+                    && let Some(name) = path.file_name()
+                    && self.children.remove(name)
+                {
+                    path_kind = PathKind::Directory;
+                }
+                if !departed
+                    && matches!(kind, EventKind::Create | EventKind::Rename)
+                    && resolved.symlink_metadata().is_ok_and(|metadata| metadata.is_dir())
+                    && let Some(name) = resolved.file_name()
+                {
+                    self.children.insert(name.to_owned());
+                }
+            }
+            events.push(Event {
+                paths: vec![resolved],
+                kind,
+                path_kind,
+                // Changes to children also update the directory's own metadata.
+                // The read reports affected children separately.
+                scope: if kind == EventKind::Modify {
+                    EventScope::Entry
+                } else {
+                    EventScope::Subtree
+                },
+            });
         }
         if refresh_names {
             self.remember_children();
-        }
-        if !self.scope.directory {
-            events.retain(|event| {
-                event.paths.iter().any(|path| {
-                    self.accepts_file(path) || (event.path_kind == PathKind::Directory && path == &self.path)
-                })
-            });
         }
         Ok(events)
     }
@@ -304,6 +384,156 @@ fn case_sensitive(file: &File) -> io::Result<bool> {
             _ => Err(error),
         };
     }
-    // FILE_CS_FLAG_CASE_SENSITIVE_DIR, without requiring the unrelated SystemServices feature.
-    Ok(info.Flags & 1 != 0)
+    Ok(info.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        super::{Scope, directory_event, tests::backend},
+        *,
+    };
+    use decode::{Name, Record};
+
+    fn record(path: &Path, kind: EventKind, name: Name) -> Record {
+        Record {
+            path: path.to_owned(),
+            kind,
+            name,
+            departed: matches!(kind, EventKind::Remove | EventKind::Rename),
+            path_kind: PathKind::Any,
+        }
+    }
+
+    #[test]
+    fn live_modifications_report_only_ordinary_directories() -> gix_error::TestResult {
+        use super::super::{Watch, collect_ready, tests::streams};
+        use std::{
+            os::windows::fs::{OpenOptionsExt, symlink_dir},
+            time::{Duration, SystemTime},
+        };
+        use windows_sys::Win32::{
+            Foundation::ERROR_PRIVILEGE_NOT_HELD,
+            Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES},
+        };
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let nested = root.join("directory");
+        let file = root.join("file");
+        let link = root.join("link");
+        std::fs::create_dir(&nested)?;
+        std::fs::write(&file, "baseline")?;
+        let mut entries = vec![(&nested, true), (&file, false)];
+        match symlink_dir(&nested, &link) {
+            Ok(()) => entries.push((&link, false)),
+            Err(err)
+                if err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD as i32)
+                    || err.kind() == io::ErrorKind::Unsupported => {}
+            Err(err) => return Err(err.into()),
+        }
+        let mut streams = streams()?;
+        streams.install(&[Watch {
+            path: root,
+            recursive: false,
+        }])?;
+        let full = streams
+            .reads
+            .values()
+            .next()
+            .expect("one directory read")
+            .full
+            .is_some();
+        for (path, ordinary_directory) in entries {
+            // Change the link's metadata, not the target directory's.
+            File::options()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)?
+                .set_modified(SystemTime::UNIX_EPOCH)?;
+            let (events, loss) = collect_ready(Duration::from_secs(5), crate::Options::default(), |timeout| {
+                streams.receive(timeout)
+            })?;
+            assert_eq!(loss, None, "a metadata update does not lose coverage");
+            let expected = if full && ordinary_directory {
+                PathKind::Directory
+            } else {
+                PathKind::Any
+            };
+            assert!(
+                events.iter().any(|event| event.kind == EventKind::Modify
+                    && event.scope == EventScope::Entry
+                    && event.path_kind == expected
+                    && event.paths.contains(path)),
+                "expected {expected:?} entry modification for {path:?}: {events:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn file_filters_keep_ambiguous_invalidations_but_not_known_siblings() -> gix_error::TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let backend = backend()?;
+        let file = root.join("database.sqlite-wal");
+        let mut read = Read::new(
+            &backend.port,
+            1,
+            &root,
+            Scope {
+                files: vec![file.clone()],
+                ..Scope::default()
+            },
+        )?;
+        let alias = root.join("PLAIN.TXT");
+        let events = read.resolve(vec![
+            record(&alias, EventKind::Remove, Name::Long),
+            record(&alias, EventKind::Rename, Name::Unknown),
+            record(&alias, EventKind::Modify, Name::Dos),
+            record(&file, EventKind::Remove, Name::Unknown),
+        ])?;
+        let parent = directory_event(root, EventKind::Modify);
+        assert_eq!(
+            events,
+            [
+                parent.clone(),
+                parent,
+                Event {
+                    paths: vec![file],
+                    kind: EventKind::Remove,
+                    scope: EventScope::Subtree,
+                    path_kind: PathKind::Any,
+                }
+            ],
+            "a parent rescan covers the file without publishing a possible alias or unrelated sibling"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_removals_retire_directory_evidence_in_the_same_buffer() -> gix_error::TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let backend = backend()?;
+        let mut read = Read::new(&backend.port, 1, &root, Scope::directory(true))?;
+        read.children.insert("cached".into());
+        let events = read.resolve(vec![
+            record(&root.join("cached"), EventKind::Modify, Name::Unknown),
+            record(&root.join("ALIAS"), EventKind::Remove, Name::Unknown),
+            record(&root.join("cached"), EventKind::Remove, Name::Unknown),
+        ])?;
+        assert_eq!(
+            events[0].scope,
+            EventScope::Entry,
+            "the cached spelling allows an exact modification"
+        );
+        let parent = directory_event(root, EventKind::Modify);
+        assert_eq!(
+            events[1..],
+            [parent.clone(), parent],
+            "an unknown alias may have retired the cached name"
+        );
+        Ok(())
+    }
 }

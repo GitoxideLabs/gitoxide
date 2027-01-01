@@ -136,12 +136,13 @@
 //! while idle using [`Options::root_check_interval`]. A retained parent read can observe a missing
 //! child and rearm it on return. Losing an outer root still requires re-registration.
 //!
-//! Windows native notifications can report either a long name or its 8.3 alias without saying which.
-//! The backend expands existing aliases. Once a name disappears, it treats a `~` in the unresolved
-//! components as a possible generated alias and widens the event to a parent [`EventScope::Subtree`]
-//! unless it recognizes the directory. This can invalidate siblings of a literal `~` name. Conversely,
-//! a manually assigned alias without `~` is reported as written, so a watch for the long name can
-//! miss its removal or rename. Polling does not use this heuristic.
+//! On Windows, the native backend requests `ReadDirectoryNotifyFullInformation` to distinguish
+//! long names from DOS aliases, falling back to `ReadDirectoryChangesW` per unsupported handle.
+//! Legacy records and some rename records do not identify the spelling. The backend expands live
+//! aliases, but a replacement cannot establish a departed entry's name. Unresolved components that
+//! could be 8.3 aliases widen the event to a parent [`EventScope::Subtree`] unless a previously
+//! observed directory name disambiguates them. Even names without `~` can be aliases; names that
+//! cannot fit 8.3, such as `database.sqlite-wal`, do not require this widening.
 //!
 //! # Async integration (`async` feature)
 //!
@@ -304,7 +305,7 @@ pub enum EventKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PathKind {
     /// The backend did not identify the object reliably; it may be a directory.
-    /// Windows directory notifications lack an object type even for ordinary file writes.
+    /// Windows can report this even for ordinary file writes.
     Any,
     /// A file or other non-directory entry, such as a symlink on Linux.
     File,
