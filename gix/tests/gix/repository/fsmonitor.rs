@@ -73,19 +73,16 @@ fn embedded_server_uses_linked_worktree_layout_and_idle_options() -> gix_error::
         main.git_dir().canonicalize()?,
         "linked worktree contexts retain the main repository's shared Git directory"
     );
+    let idle_timeout = Duration::from_millis(200);
+    let started = Instant::now();
     let handle = linked.fsmonitor_server(Options {
-        idle_timeout: Some(Duration::from_millis(200)),
+        idle_timeout: Some(idle_timeout),
         ..Default::default()
     })?;
-    drop(linked);
     assert_eq!(
         handle.endpoint(),
         endpoint,
         "linked worktrees use their private administrative IPC endpoint"
-    );
-    assert!(
-        ipc::query(&endpoint, ipc::Request::Message(b""))?.ends_with(b"\0/\0"),
-        "clients independently locate the owned server after its repository handle is dropped"
     );
     // An IPC status probe counts as a connection and extends the idle timeout.
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -98,9 +95,22 @@ fn embedded_server_uses_linked_worktree_layout_and_idle_options() -> gix_error::
     }
     handle.wait()?;
     assert!(
+        started.elapsed() >= idle_timeout,
+        "the server must not exit before its idle deadline"
+    );
+    assert!(
         !ipc::is_running(&endpoint)?,
         "idle shutdown releases the linked worktree's endpoint"
     );
+
+    // A delayed client can miss the entire idle window. Test IPC on the same endpoint without a deadline.
+    let handle = linked.fsmonitor_server(Options::default())?;
+    drop(linked);
+    assert!(
+        ipc::query(&endpoint, ipc::Request::Message(b""))?.ends_with(b"\0/\0"),
+        "clients independently locate the owned server after its repository handle is dropped"
+    );
+    handle.shutdown()?;
 
     let handle = main.fsmonitor_server(Options::default())?;
     #[cfg(any(target_os = "macos", windows))]
