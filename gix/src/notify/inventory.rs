@@ -157,7 +157,17 @@ pub(super) fn additional_watches(paths: &[InvalidationPath]) -> Result<BTreeMap<
                         break;
                     }
                 }
-                Ok(_) => {}
+                Ok(_) if candidate == dependency.path => {}
+                // Some filesystems report a missing child rather than NotADirectory for a blocked path.
+                Ok(_) => {
+                    return Err(
+                        std::io::Error::from(std::io::ErrorKind::NotADirectory).and_raise(message!(
+                            "cannot watch {} because {} is not a directory",
+                            dependency.path.display(),
+                            candidate.display()
+                        )),
+                    );
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => {
                     return Err(err.and_raise(message!(
