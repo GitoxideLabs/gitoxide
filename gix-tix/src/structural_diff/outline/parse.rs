@@ -124,16 +124,19 @@ pub(super) fn parse(source: &str, language: Language) -> Result<Vec<Item>> {
 /// Whether `source` could have enough indentation levels to crash `tree-sitter-python`.
 ///
 /// With 384 or more levels, its scanner can write past the end of a buffer, which aborts the process.
-/// Each level is at least a column wider than the one around it, so limiting columns limits levels.
+/// Each level is at least a column wider than the one around it, so at most 256 levels fit in 256 columns,
+/// and every further level needs a wider run of whitespace of its own. So a few wider runs are harmless.
 // TODO: remove this once there is a release with https://github.com/tree-sitter/tree-sitter-python/pull/351.
 fn indented_too_deeply(source: &str) -> bool {
     const MAX_COLUMNS: usize = 256;
+    const MAX_WIDER_RUNS: usize = 100;
     // The scanner adds up indentation across line continuations.
     let source = source.replace("\\\r\n", "").replace("\\\n", "");
-    source.split(|c| !matches!(c, ' ' | '\t')).any(|blank| {
+    let wider_runs = source.split(|c| !matches!(c, ' ' | '\t')).filter(|blank| {
         let columns: usize = blank.bytes().map(|b| if b == b'\t' { 8 } else { 1 }).sum();
         columns > MAX_COLUMNS
-    })
+    });
+    wider_runs.count() > MAX_WIDER_RUNS
 }
 
 /// Whether recursing into nodes below `root`, or into items made from them, could overflow the stack.
@@ -870,14 +873,31 @@ Hidden prose
         let tabs = |columns| "\t".repeat(columns / 8) + &" ".repeat(columns % 8);
         let continued = |columns| " \\\n".repeat(columns);
         let continued_crlf = |columns| " \\\r\n".repeat(columns);
+        // This backslash is part of the comment, so it doesn't continue the line.
+        let after_comment = |columns| "#\\\n".to_string() + &" ".repeat(columns);
         // Open strings take up space in the scanner's buffer, so fewer levels fit.
         let interpolated = "f'{".repeat(255) + "x" + &"}'".repeat(255);
 
-        parse(&nested(200, spaces, "'a'"), Language::Python)?;
+        parse(&nested(356, spaces, &interpolated), Language::Python)?;
+        let wide = spaces(1000);
+        let padded = format!(
+            "a = '{wide}'
+b = '''
+{wide}'''
+c = (1,
+{wide}2)
+"
+        );
+        assert_eq!(
+            parse(&padded, Language::Python)?.len(),
+            3,
+            "a few wide runs of whitespace are harmless"
+        );
         for source in [
             nested(511, tabs, "'a'"),
             nested(511, continued, "'a'"),
             nested(511, continued_crlf, "'a'"),
+            nested(511, after_comment, "'a'"),
             nested(384, spaces, &interpolated),
         ] {
             let err = parse(&source, Language::Python).expect_err("the scanner could overflow its buffer");
