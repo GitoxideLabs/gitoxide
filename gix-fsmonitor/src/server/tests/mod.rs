@@ -147,7 +147,6 @@ fn complete_coverage_keeps_ignored_candidates_and_directory_ambiguity() {
         Some(vec![b"ignored/target/file".to_vec(), b"ignored/target/file/".to_vec()]),
         "provider coverage ignores Git ignore rules and excludes only administrative files"
     );
-    #[cfg(windows)]
     assert_eq!(
         layout.paths(Event {
             paths: vec![root.clone(), root.join("created")],
@@ -155,8 +154,34 @@ fn complete_coverage_keeps_ignored_candidates_and_directory_ambiguity() {
             path_kind: PathKind::Any,
             scope: EventScope::Entry,
         }),
-        Some(vec![b"created".to_vec(), b"created/".to_vec()]),
-        "Windows root metadata changes preserve the incremental child candidates"
+        Some(vec![b"created".to_vec()]),
+        "root metadata changes preserve independently reported child candidates"
+    );
+    for (scope, expected) in [
+        (EventScope::Entry, vec![]),
+        (EventScope::Subtree, vec![b"nested/".to_vec()]),
+    ] {
+        assert_eq!(
+            layout.paths(Event {
+                paths: vec![root.join("nested")],
+                kind: EventKind::Modify,
+                path_kind: PathKind::Directory,
+                scope,
+            }),
+            Some(expected),
+            "only subtree hints require recursive reconciliation of a watched directory"
+        );
+    }
+    assert!(
+        layout
+            .paths(Event {
+                paths: vec![root.clone()],
+                kind: EventKind::Modify,
+                path_kind: PathKind::Any,
+                scope: EventScope::Subtree,
+            })
+            .is_none(),
+        "a polled root modification can be the only evidence of a changed child"
     );
     for kind in [EventKind::Any, EventKind::Modify] {
         assert!(

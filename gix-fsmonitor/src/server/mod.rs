@@ -509,14 +509,13 @@ impl Layout {
             let Some(relative) = self.relative_to(&path, &self.worktree) else {
                 continue;
             };
+            let entry_only = event.scope == gix_notify::EventScope::Entry;
+            // Git treats a directory path as a subtree. Under recursive coverage its metadata
+            // changes need no candidate: affected children have independent events.
+            if entry_only && (relative.as_os_str().is_empty() || event.path_kind == PathKind::Directory) {
+                continue;
+            }
             if relative.as_os_str().is_empty() {
-                // Windows parent sentinels report root metadata changes alongside child events.
-                if cfg!(windows)
-                    && event.kind == gix_notify::EventKind::Modify
-                    && event.path_kind != PathKind::Directory
-                {
-                    continue;
-                }
                 return None;
             }
             let path = gix_path::to_unix_separators_on_windows(gix_path::into_bstr(relative).ok()?);
@@ -532,7 +531,7 @@ impl Layout {
             if event.path_kind != PathKind::Directory {
                 paths.push(path.clone());
             }
-            if event.path_kind != PathKind::File {
+            if !entry_only && event.path_kind != PathKind::File {
                 let mut directory = path;
                 directory.push(b'/');
                 paths.push(directory);
