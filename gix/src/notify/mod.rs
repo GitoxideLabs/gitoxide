@@ -963,6 +963,34 @@ impl Domain {
         })
     }
 
+    fn is_registered(&self, path: &Path, ignore_case: bool) -> bool {
+        self.registered.contains_key(path)
+            || ignore_case && self.registered.keys().any(|directory| same_path(path, directory, true))
+    }
+
+    // A shallow watch covers the directory itself and its children, not grandchildren.
+    // Recursive coverage alone doesn't establish that an untyped write is a directory event.
+    fn entry_only_directory(&self, path: &Path, event: &Event, ignore_case: bool) -> bool {
+        if event.scope != plumbing::EventScope::Entry || event.kind != EventKind::Modify {
+            return false;
+        }
+        match event.path_kind {
+            PathKind::File => false,
+            PathKind::Any => self.is_registered(path, ignore_case),
+            PathKind::Directory => {
+                path.ancestors().any(|root| {
+                    self.registered
+                        .get(root)
+                        .is_some_and(|recursive| *recursive || root == path)
+                }) || ignore_case
+                    && self.registered.iter().any(|(root, recursive)| {
+                        strip_prefix(path, root, true)
+                            .is_some_and(|relative| *recursive || relative.as_os_str().is_empty())
+                    })
+            }
+        }
+    }
+
     fn retire_directory(&mut self, path: &Path) {
         if !self.rebuild
             && self
@@ -2468,8 +2496,7 @@ impl RepositoryMonitor {
             } else {
                 let mut additional = Changes::default();
                 // An unwatched ancestor's modification can be the only evidence of a moved directory.
-                let only_itself =
-                    event.scope == plumbing::EventScope::Entry && self.metadata.registered.contains_key(path);
+                let only_itself = self.metadata.entry_only_directory(path, event, self.ignore_case);
                 for dependency in &self.options.additional_paths {
                     if strip_prefix(path, &dependency.path, self.ignore_case).is_some()
                         || !only_itself && strip_prefix(&dependency.path, path, self.ignore_case).is_some()
@@ -2510,7 +2537,11 @@ impl RepositoryMonitor {
                     self.metadata_dirty = true;
                     self.maintenance = Some(now);
                 }
-                let (mut classified, refresh) = if self.shared_metadata {
+                // Git depends on directory contents, not their timestamps. Explicit application
+                // subscriptions above can still name the directory itself.
+                let (mut classified, refresh) = if only_itself {
+                    (Changes::default(), false)
+                } else if self.shared_metadata {
                     classify_metadata_scoped(path, &self.layout, self.ignore_case, MetadataScope::Other)
                 } else if self.all_worktrees_enabled() {
                     classify_metadata_scoped(path, &self.layout, self.ignore_case, MetadataScope::Primary)

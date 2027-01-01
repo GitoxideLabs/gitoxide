@@ -612,6 +612,51 @@ fn additional_paths_only_ignore_entry_changes_to_independently_watched_parents()
 }
 
 #[test]
+fn watched_directory_metadata_does_not_invalidate_git_dependencies() {
+    let now = Instant::now();
+    for metadata in [false, true] {
+        for (path, path_kind, refresh) in [
+            ("/REPO", PathKind::Any, false),
+            ("/REPO/.git", PathKind::Directory, false),
+            ("/repo/.git/info", PathKind::Any, false),
+            ("/repo/.git/info/exclude", PathKind::Any, true),
+            ("/repo/.git/config", PathKind::Any, true),
+            ("/repo/.git/refs/heads", PathKind::Directory, false),
+            ("/repo/.git/refs/heads/main", PathKind::Any, metadata),
+            ("/repo/unwatched", PathKind::Directory, true),
+        ] {
+            let mut monitor = monitor();
+            monitor.options.metadata = metadata;
+            monitor.ignore_case = true;
+            monitor.metadata.registered = BTreeMap::from([
+                ("/repo".into(), false),
+                ("/repo/.git".into(), false),
+                ("/repo/.git/info".into(), false),
+                ("/repo/.git/refs".into(), true),
+            ]);
+            for path in ["/repo/.git/info/exclude", "/repo/unwatched/missing/exclude"] {
+                monitor.layout.dependencies.push(Dependency {
+                    path: path.into(),
+                    kind: DependencyKind::Ignore,
+                });
+            }
+            let mut change = event(path, EventKind::Modify, path_kind);
+            change.scope = plumbing::EventScope::Entry;
+            monitor.observe(&change, false, now);
+            let changes = monitor.take_changes(now + monitor.options.metadata_debounce);
+            assert_eq!(
+                !changes.is_empty(),
+                refresh,
+                "{path} with metadata={metadata}: {changes:?}"
+            );
+            if !refresh {
+                assert!(monitor.maintenance.is_none(), "no watch refresh for {path}");
+            }
+        }
+    }
+}
+
+#[test]
 fn application_only_coverage_does_not_classify_git_dependencies() {
     let mut monitor = monitor();
     let now = Instant::now();
