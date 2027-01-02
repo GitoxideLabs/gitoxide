@@ -121,7 +121,7 @@ pub fn file(
 
     let mut diff_state = gix_diff::tree::State::default();
     let mut previous_revisions = BTreeMap::new();
-    let mut previous_entry: Option<(ObjectId, Option<BString>, ObjectId)> = None;
+    let mut previous_entry: Option<(ObjectId, Option<BString>, PathEntry)> = None;
     let mut deferred = Vec::new();
     let mut paths_may_differ = false;
     let mut blame_path = if options.debug_track_path {
@@ -186,7 +186,7 @@ pub fn file(
                         source_file_path: current_file_path.to_owned(),
                         previous_source_file_path: None,
                         commit_id: suspect,
-                        blob_id: entry.unwrap_or(gix_hash::Kind::shortest().null()),
+                        blob_id: entry.map_or_else(|| gix_hash::Kind::shortest().null(), |entry| entry.id),
                         previous_blob_id: gix_hash::Kind::shortest().null(),
                         parent_index: 0,
                     };
@@ -209,9 +209,10 @@ pub fn file(
             )?;
         }
 
-        let Some(entry_id) = entry else {
+        let Some(entry) = entry else {
             continue;
         };
+        let entry_id = entry.id;
 
         // This block asserts that, for every `UnblamedHunk`, all lines in the *Blamed File* are
         // identical to the corresponding lines in the *Source File*.
@@ -248,8 +249,9 @@ pub fn file(
             }
         }
 
+        let mut parent_entries = SmallVec::<[Option<PathEntry>; 2]>::new();
         for (pid, (parent_id, parent_commit_time)) in parent_ids.iter().enumerate() {
-            if let Some(parent_entry_id) = find_path_entry_in_commit(
+            let parent_entry = find_path_entry_in_commit(
                 &odb,
                 parent_id,
                 current_file_path,
@@ -257,36 +259,50 @@ pub fn file(
                 &mut buf,
                 &mut buf2,
                 &mut stats,
-            )? {
-                if entry_id == parent_entry_id {
-                    previous_entry = Some((*parent_id, source_file_name, parent_entry_id));
+            )?;
+            parent_entries.push(parent_entry);
+            if let Some(parent_entry) = parent_entry {
+                if entry_id == parent_entry.id {
+                    previous_entry = Some((*parent_id, source_file_name, parent_entry));
                     pass_blame_from_to(suspect, *parent_id, &mut hunks_to_blame);
                     queue.insert(*parent_commit_time, *parent_id);
                     continue 'outer;
                 }
                 if pid == 0 {
-                    previous_entry = Some((*parent_id, source_file_name.clone(), parent_entry_id));
+                    previous_entry = Some((*parent_id, source_file_name.clone(), parent_entry));
                 }
             }
         }
 
         let mut previous_revision = None;
         let more_than_one_parent = parent_ids.len() > 1;
-        for (index, (parent_id, parent_commit_time)) in parent_ids.iter().enumerate() {
+        for (index, ((parent_id, parent_commit_time), parent_entry)) in
+            parent_ids.iter().zip(parent_entries).enumerate()
+        {
             queue.insert(*parent_commit_time, *parent_id);
-            let changes_for_file_path = tree_diff_at_file_path(
-                &odb,
-                current_file_path,
-                suspect,
-                *parent_id,
-                graph,
-                &mut stats,
-                &mut diff_state,
-                resource_cache,
-                &mut buf2,
-                &mut buf3,
-                options.rewrites,
-            )?;
+            // Both paths were already looked up. If both are non-tree entries, the tree
+            // diff would report a modification of this path without looking for renames.
+            let changes_for_file_path = match parent_entry {
+                Some(parent_entry) if !entry.mode.is_tree() && !parent_entry.mode.is_tree() => {
+                    Some(TreeDiffChange::Modification {
+                        previous_id: parent_entry.id,
+                        id: entry_id,
+                    })
+                }
+                _ => tree_diff_at_file_path(
+                    &odb,
+                    current_file_path,
+                    suspect,
+                    *parent_id,
+                    graph,
+                    &mut stats,
+                    &mut diff_state,
+                    resource_cache,
+                    &mut buf2,
+                    &mut buf3,
+                    options.rewrites,
+                )?,
+            };
             let Some(modification) = changes_for_file_path else {
                 if more_than_one_parent {
                     // None of the changes affected the file we’re currently blaming.
@@ -907,6 +923,12 @@ fn common_tail_bytes_to_trim(before: &[u8], after: &[u8]) -> usize {
         .map_or(0, |newline| common_len - newline - 1)
 }
 
+#[derive(Clone, Copy)]
+struct PathEntry {
+    id: ObjectId,
+    mode: gix_object::tree::EntryMode,
+}
+
 fn find_path_entry_in_commit(
     odb: &impl gix_object::Find,
     commit: &gix_hash::oid,
@@ -915,7 +937,7 @@ fn find_path_entry_in_commit(
     buf: &mut Vec<u8>,
     buf2: &mut Vec<u8>,
     stats: &mut Statistics,
-) -> Result<Option<ObjectId>> {
+) -> Result<Option<PathEntry>> {
     let tree_id = root_tree_id(graph, commit)?;
     let tree_iter = odb
         .find_tree_iter(&tree_id, buf)
@@ -930,7 +952,10 @@ fn find_path_entry_in_commit(
         )
         .or_raise(|| message("Couldn't find commit or tree in the object database"))?;
     stats.trees_decoded -= 1;
-    Ok(res.map(|e| e.oid))
+    Ok(res.map(|e| PathEntry {
+        id: e.oid,
+        mode: e.mode,
+    }))
 }
 
 type ParentIds = SmallVec<[(gix_hash::ObjectId, i64); 2]>;
@@ -1027,13 +1052,13 @@ fn initial_state(
 ) -> Result<InitialState> {
     match start {
         Start::Commit(suspect) => {
-            let blamed_file_entry_id = find_path_entry_in_commit(&odb, &suspect, file_path, graph, buf, buf2, stats)?
+            let blamed_file_entry = find_path_entry_in_commit(&odb, &suspect, file_path, graph, buf, buf2, stats)?
                 .ok_or_raise(|| {
-                message!("The file to blame at \"{file_path}\" wasn't found in the first commit at {suspect}")
-                    .not_found()
-            })?;
+                    message!("The file to blame at \"{file_path}\" wasn't found in the first commit at {suspect}")
+                        .not_found()
+                })?;
             let blamed_file_blob = odb
-                .find_blob(&blamed_file_entry_id, buf)
+                .find_blob(&blamed_file_entry.id, buf)
                 .or_raise(|| message("Could not find existing blob or commit"))?
                 .data
                 .to_vec();
@@ -1087,7 +1112,7 @@ fn initial_state(
 
             let mut out = Vec::new();
 
-            let Some(first_suspect_entry_id) =
+            let Some(first_suspect_entry) =
                 find_path_entry_in_commit(odb, &first_suspect, file_path, graph, buf, buf2, stats)?
             else {
                 // File does not exist in the starting commit. Treat the requested
@@ -1107,7 +1132,7 @@ fn initial_state(
             };
 
             let first_suspect_blob = odb
-                .find_blob(&first_suspect_entry_id, buf)
+                .find_blob(&first_suspect_entry.id, buf)
                 .or_raise(|| message("Could not find existing blob or commit"))?
                 .data
                 .to_vec();
